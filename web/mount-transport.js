@@ -49,8 +49,12 @@ const MAX_PENDING_REKEY_BYTES = 4 * 1024 * 1024;
 const PSK_RATE_LIMIT_WINDOW_MS = 60_000;
 const PSK_RATE_LIMIT_PER_USER = 5;
 const PSK_RATE_LIMIT_TOTAL = 32;
+const RELAY_ID_BASE = 0x80000000;
+const SAFE_CLOSE_ERRNOS = new Set(['EACCES', 'EAGAIN', 'EPERM', 'ESTALE']);
+const OWNER_REJECT_CLOSE_DELAY_MS = 50;
 const EMPTY_U8 = new Uint8Array(0);
 
+const safeCloseErrno = value => (typeof value === 'string' && SAFE_CLOSE_ERRNOS.has(value) ? value : 'ENODEV');
 const frameError = errno => Object.assign(new Error(errno === 'ENOTCONN' ? 'The shared folder is disconnected.' : errno), { errno });
 const textEncoder = new TextEncoder(), textDecoder = new TextDecoder('utf-8', { fatal: true });
 
@@ -191,15 +195,125 @@ function resolvePinnedIdentity(command, options, role) {
   return { peerPublicKey: resolvedPk, peerKeyId: resolvedKid };
 }
 
+export function parseMounterEndpointId(mounterId) {
+  if (typeof mounterId !== 'string') return null;
+  const match = /^mounter:(0|[1-9][0-9]*):([^:]*)$/.exec(mounterId);
+  if (!match) return null;
+  const uid = Number(match[1]);
+  if (!Number.isSafeInteger(uid) || uid < 0 || uid >= RELAY_ID_BASE) return null;
+  return { uid, principalId: match[2] };
+}
+
+function extractOptionalUsername(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const raw = obj.username !== undefined ? obj.username : obj.user;
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== 'string' || !raw || raw.length > 128) throw frameError('EACCES');
+  if (obj.username !== undefined && obj.user !== undefined && obj.username !== obj.user) {
+    throw frameError('EACCES');
+  }
+  return raw;
+}
+
+export function resolveAnnouncedClientPrincipal(info) {
+  if (!info || typeof info !== 'object') throw frameError('EACCES');
+  const parsed = parseMounterEndpointId(info.mounterId);
+  if (!parsed) throw frameError('EACCES');
+  const hasPeerIdentity = info.peerIdentity !== undefined && info.peerIdentity !== null;
+  const hasIdentity = info.identity !== undefined && info.identity !== null;
+  if (!hasPeerIdentity && !hasIdentity) throw frameError('EACCES');
+  if (hasPeerIdentity) {
+    const uid = info.peerIdentity?.uid;
+    if (!Number.isSafeInteger(uid) || uid !== parsed.uid) throw frameError('EACCES');
+  }
+  if (hasIdentity) {
+    const id = info.identity?.id;
+    if (!Number.isSafeInteger(id) || id !== parsed.uid) throw frameError('EACCES');
+    if (info.identity.principal_id !== undefined && info.identity.principal_id !== null) {
+      if (typeof info.identity.principal_id !== 'string' || info.identity.principal_id !== parsed.principalId) {
+        throw frameError('EACCES');
+      }
+    }
+  }
+  const peerUser = hasPeerIdentity ? extractOptionalUsername(info.peerIdentity) : null;
+  const identUser = hasIdentity ? extractOptionalUsername(info.identity) : null;
+  if (peerUser !== null && identUser !== null && peerUser !== identUser) {
+    throw frameError('EACCES');
+  }
+  return {
+    uid: parsed.uid,
+    relayUid: RELAY_ID_BASE + parsed.uid,
+    principalId: parsed.principalId || null,
+    user: peerUser ?? identUser ?? null,
+    mounterId: info.mounterId,
+  };
+}
+
+export function validateAdmittedClaimPrincipal(claim, expected) {
+  if (!claim || typeof claim !== 'object' || !expected || typeof expected !== 'object') {
+    throw frameError('EACCES');
+  }
+  if (expected.authMode !== 'pinned' && expected.authMode !== 'sas') {
+    throw frameError('EACCES');
+  }
+  if (typeof expected.peerKeyIdHex !== 'string' || !KEY_ID_HEX_RE.test(expected.peerKeyIdHex)) {
+    throw frameError('EACCES');
+  }
+  const parsedMounter = parseMounterEndpointId(expected.mounterId);
+  if (!parsedMounter || !Number.isSafeInteger(expected.uid) || parsedMounter.uid !== expected.uid) {
+    throw frameError('EACCES');
+  }
+  if (claim.export_id !== expected.exportId
+    || claim.session !== expected.session
+    || claim.transport !== expected.transport
+    || claim.password_auth !== expected.passwordProtected) {
+    throw frameError('EACCES');
+  }
+  const claimUid = claim.peer_identity?.uid;
+  if (!Number.isSafeInteger(claimUid) || claimUid < 0 || claimUid >= RELAY_ID_BASE || claimUid !== expected.uid) {
+    throw frameError('EACCES');
+  }
+  if (expected.authMode === 'sas') {
+    if (expected.sasConfirmedUid !== claimUid
+      || typeof expected.sasFingerprint !== 'string'
+      || !expected.sasFingerprint) {
+      throw frameError('EACCES');
+    }
+  }
+  const claimUser = extractOptionalUsername(claim.peer_identity);
+  if (claimUser !== null && claimUser !== expected.user) {
+    throw frameError('EACCES');
+  }
+  if (claim.mounter_id !== undefined && claim.mounter_id !== expected.mounterId) {
+    throw frameError('EACCES');
+  }
+}
+
 function lookupClientKeyInTable(table, info) {
   if (!table) return undefined;
+  const peerUid = info.peerIdentity?.uid;
+  const identUid = info.identity?.id;
+  if (peerUid !== undefined && identUid !== undefined && peerUid !== identUid) {
+    throw frameError('EACCES');
+  }
+  const uid = peerUid ?? identUid;
+  const parsedMounter = parseMounterEndpointId(info.mounterId);
+  if (parsedMounter && uid !== undefined && parsedMounter.uid !== uid) {
+    throw frameError('EACCES');
+  }
+  const peerUser = extractOptionalUsername(info.peerIdentity);
+  const identUser = extractOptionalUsername(info.identity);
+  if (peerUser !== null && identUser !== null && peerUser !== identUser) {
+    throw frameError('EACCES');
+  }
+  const user = peerUser ?? identUser;
   const keys = [];
   if (typeof info.mounterId === 'string' && info.mounterId) keys.push(info.mounterId);
-  const uid = info.peerIdentity?.uid ?? info.identity?.id;
   if (Number.isSafeInteger(uid)) {
     keys.push(String(uid));
-    if (uid >= 0 && uid < 0x80000000) keys.push(String(0x80000000 + uid));
+    if (uid >= 0 && uid < RELAY_ID_BASE) keys.push(String(RELAY_ID_BASE + uid));
   }
+  if (typeof user === 'string' && user) keys.push(user);
   let resolved;
   for (const key of keys) {
     let val;
@@ -256,6 +370,12 @@ function dispatchMountSas(detail, callback) {
   }
 }
 
+function dispatchMountSasDismiss(detail) {
+  if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.CustomEvent === 'function') {
+    try { globalThis.dispatchEvent(new globalThis.CustomEvent('os:mount-sas-dismiss', { detail })); } catch {}
+  }
+}
+
 export function mountTransport(options = {}) {
   const {
     p2p = true,
@@ -291,7 +411,14 @@ export function mountTransport(options = {}) {
   let hasPortConfirmSas = false;
   let sasRequestSeq = 0;
   let pendingSasDecision = null;
+  let activeSasDismissDetail = null;
   let pqcMod = null;
+  let requirePeerPrincipal = Boolean(options.requirePeerPrincipal);
+  let peerUid = null, peerRelayUid = null, peerUser = null, peerPrincipalId = null;
+  let authMode = null, sasConfirmedUid = null;
+  let peerNoticeSent = false;
+  let peerSocketClosed = false;
+  let pendingCloseHandles = null;
 
   let tunnelState = 'idle'; // idle | connecting | handshaking-init | await-server-hello | await-client-hello | await-client-finished | await-sas-confirm | await-psk-proof | await-psk-ack | established
   let handshakeStarted = false;
@@ -342,9 +469,26 @@ export function mountTransport(options = {}) {
     }
   };
 
+  const flushPendingSocketClose = () => {
+    if (!pendingCloseHandles) return;
+    const { timer, ws, dc, pc, reason, useReason } = pendingCloseHandles;
+    pendingCloseHandles = null;
+    if (timer !== null) clearTimeout(timer);
+    try {
+      if (ws && (ws.readyState === undefined || ws.readyState < 2)) {
+        if (useReason) ws.close(1000, reason);
+        else ws.close();
+      }
+    } catch {}
+    try { dc?.close(); } catch {}
+    try { pc?.close(); } catch {}
+  };
+
   const close = errno => {
     if (closed) return;
     const reason = errno ?? 'ENODEV';
+    const isOwnerReject = role === 'owner' && SAFE_CLOSE_ERRNOS.has(reason);
+    const shouldDelayClose = isOwnerReject && (peerNoticeSent || typeof options.onOwnerReject === 'function');
     tell({ type: 'closed', errno: reason, handshakeStarted, pskAttempted });
     closed = true;
     clearTimeout(readyTimer);
@@ -356,6 +500,11 @@ export function mountTransport(options = {}) {
       pendingSasDecision = null;
       try { resolve(false); } catch {}
     }
+    if (activeSasDismissDetail) {
+      const dismissDetail = activeSasDismissDetail;
+      activeSasDismissDetail = null;
+      dispatchMountSasDismiss(dismissDetail);
+    }
     wirePartial = EMPTY_U8;
     pendingWireBytes = 0;
     deferredInbound.length = 0;
@@ -364,15 +513,32 @@ export function mountTransport(options = {}) {
     pendingAfterRekeyBytes = 0;
     wipeSecrets();
     freeWasmHandles();
-    try {
-      if (role === 'owner' && (reason === 'EACCES' || reason === 'EAGAIN' || reason === 'ESTALE')) {
-        socket?.close(1000, reason);
-      } else {
-        socket?.close();
+    const ws = socket, dc = data, pc = peer;
+    socket = null; data = null; peer = null;
+    if (ws) { ws.onmessage = ws.onerror = ws.onclose = null; }
+    if (dc) { dc.onopen = dc.onmessage = dc.onerror = dc.onclose = null; }
+    if (shouldDelayClose) {
+      if (typeof options.onOwnerReject === 'function') {
+        const notify = options.onOwnerReject;
+        queueMicrotask(() => { try { notify(reason); } catch {} });
       }
-    } catch {}
-    try { data?.close(); } catch {}
-    try { peer?.close(); } catch {}
+      const wsOpen = ws && (ws.readyState === undefined || ws.readyState < 2);
+      if (wsOpen || dc || pc) {
+        const timer = setTimeout(flushPendingSocketClose, OWNER_REJECT_CLOSE_DELAY_MS);
+        timer?.unref?.();
+        pendingCloseHandles = { timer, ws, dc, pc, reason, useReason: true };
+      }
+    } else {
+      try {
+        if (isOwnerReject) {
+          ws?.close(1000, reason);
+        } else {
+          ws?.close();
+        }
+      } catch {}
+      try { dc?.close(); } catch {}
+      try { pc?.close(); } catch {}
+    }
     try { port.close(); } catch {}
   };
 
@@ -550,6 +716,17 @@ export function mountTransport(options = {}) {
     if (nextMounter !== undefined && nextMounter !== null) {
       if (typeof nextMounter !== 'string' || !nextMounter) throw frameError('EACCES');
       if (mounterId !== null && mounterId !== nextMounter) throw frameError('EACCES');
+      const parsedMounter = parseMounterEndpointId(nextMounter);
+      if (peerUid !== null) {
+        if (!parsedMounter || parsedMounter.uid !== peerUid) throw frameError('EACCES');
+        if (peerPrincipalId !== null && parsedMounter.principalId !== peerPrincipalId) throw frameError('EACCES');
+      } else if (role === 'owner' && requirePeerPrincipal) {
+        throw frameError('EACCES');
+      } else if (role === 'owner' && parsedMounter) {
+        peerUid = parsedMounter.uid;
+        peerRelayUid = RELAY_ID_BASE + parsedMounter.uid;
+        peerPrincipalId = parsedMounter.principalId || null;
+      }
       mounterId = nextMounter;
     }
     if (nextPw !== undefined) {
@@ -653,26 +830,70 @@ export function mountTransport(options = {}) {
         if (pendingSasDecision?.requestId === requestId) pendingSasDecision = null;
       });
     }
+    let defaultSuppressed = false;
     if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.CustomEvent === 'function') {
       let claimed = false;
       let responsePromise = null;
+      let activeEvent = null;
       const eventDetail = {
         ...detail,
+        get claimed() { return claimed; },
         respond(value) {
           if (claimed) return;
           claimed = true;
+          try { activeEvent?.preventDefault?.(); } catch {}
           responsePromise = Promise.resolve(value);
         },
       };
       try {
-        globalThis.dispatchEvent(new globalThis.CustomEvent('os:mount-sas-confirm', { detail: eventDetail }));
+        activeEvent = new globalThis.CustomEvent('os:mount-sas-confirm', { detail: eventDetail, cancelable: true });
+        globalThis.dispatchEvent(activeEvent);
       } catch {
         return null;
       }
-      if (!claimed || !responsePromise) return null;
-      return responsePromise.then(ok => ok === true, () => false);
+      if (claimed && responsePromise) {
+        return responsePromise.then(ok => ok === true, () => false);
+      }
+      if (activeEvent.defaultPrevented) {
+        defaultSuppressed = true;
+      }
+      if (!defaultSuppressed && typeof options.defaultConfirmSas === 'function') {
+        const defaultResult = options.defaultConfirmSas(detail);
+        if (defaultResult === null || defaultResult === undefined) return null;
+        return Promise.resolve(defaultResult).then(ok => ok === true, () => false);
+      }
+      if (!defaultSuppressed) {
+        try {
+          activeEvent = new globalThis.CustomEvent('os:mount-sas-confirm-default', { detail: eventDetail, cancelable: true });
+          globalThis.dispatchEvent(activeEvent);
+        } catch {
+          return null;
+        }
+        if (claimed && responsePromise) {
+          return responsePromise.then(ok => ok === true, () => false);
+        }
+      }
+      return null;
+    }
+    if (typeof options.defaultConfirmSas === 'function') {
+      const defaultResult = options.defaultConfirmSas(detail);
+      if (defaultResult === null || defaultResult === undefined) return null;
+      return Promise.resolve(defaultResult).then(ok => ok === true, () => false);
     }
     return null;
+  };
+
+  const sendOwnerClosedNotice = errno => {
+    if (role !== 'owner' || !session || session.is_established() !== true) return;
+    if (usePasswordAuth) {
+      sendPskReject(errno);
+    } else {
+      try {
+        const closedFrame = new Uint8Array(encodeFrame({ type: 'closed', errno }));
+        sendRawWire(wrapWireFrame(session.seal(closedFrame)), frameRoute);
+        peerNoticeSent = true;
+      } catch {}
+    }
   };
 
   const ensurePeerAuthenticated = async (activeSession, beforeAwaitSas = null) => {
@@ -684,18 +905,29 @@ export function mountTransport(options = {}) {
     if (typeof sasFingerprint !== 'string' || !sasFingerprint || !KEY_ID_HEX_RE.test(peerKeyIdHex)) {
       throw frameError('EACCES');
     }
+    if (role === 'owner' && requirePeerPrincipal) {
+      const parsedMounter = parseMounterEndpointId(mounterId);
+      if (!Number.isSafeInteger(peerUid) || !parsedMounter || parsedMounter.uid !== peerUid) {
+        sendOwnerClosedNotice('EACCES');
+        throw frameError('EACCES');
+      }
+    }
     const actualKidBytes = parseKeyId(peerKeyIdHex);
     if (peerPublicKey || peerKeyId) {
       if (peerKeyId && !constantTimeEqualBytes(actualKidBytes, peerKeyId)) {
+        sendOwnerClosedNotice('EACCES');
         throw frameError('EACCES');
       }
       if (peerPublicKey) {
         const expectedPkKid = new Uint8Array(await crypto.subtle.digest('SHA-384', peerPublicKey));
         if (closed) return false;
         if (!constantTimeEqualBytes(actualKidBytes, expectedPkKid)) {
+          sendOwnerClosedNotice('EACCES');
           throw frameError('EACCES');
         }
       }
+      authMode = 'pinned';
+      sasConfirmedUid = null;
       if (typeof beforeAwaitSas === 'function') beforeAwaitSas();
       return true;
     }
@@ -703,43 +935,44 @@ export function mountTransport(options = {}) {
     // before emitting `ready`, deriving/sending PSK_PROOF, calling `/admit`, or
     // unlocking any filesystem traffic. Fail closed (`EACCES`) BEFORE sending
     // `ClientFinished` when no SAS confirmer is registered at all.
+    if (peerSocketClosed) {
+      throw frameError('ENODEV');
+    }
     tunnelState = 'await-sas-confirm';
-    const pendingConfirm = startSasConfirmation({
+    const sasDetail = {
       shareId: exportId,
       sessionId,
       role,
       sasFingerprint,
       peerKeyIdHex,
-    });
+      ...(role === 'owner' ? {
+        peerUid,
+        relayUid: peerRelayUid,
+        mounterId,
+        ...(peerUser ? { peerUser } : {}),
+        ...(peerPrincipalId ? { peerPrincipalId } : {}),
+      } : {}),
+    };
+    const pendingConfirm = startSasConfirmation(sasDetail);
     if (!pendingConfirm) {
-      if (role === 'owner' && session?.is_established() === true) {
-        if (usePasswordAuth) {
-          sendPskReject('EACCES');
-        } else {
-          try {
-            const closedFrame = new Uint8Array(encodeFrame({ type: 'closed', errno: 'EACCES' }));
-            sendRawWire(wrapWireFrame(session.seal(closedFrame)), frameRoute);
-          } catch {}
-        }
-      }
+      sendOwnerClosedNotice('EACCES');
       throw frameError('EACCES');
     }
+    activeSasDismissDetail = { shareId: exportId, sessionId, role };
     if (typeof beforeAwaitSas === 'function') beforeAwaitSas();
-    const confirmed = await pendingConfirm;
+    let confirmed = false;
+    try {
+      confirmed = await pendingConfirm;
+    } finally {
+      activeSasDismissDetail = null;
+    }
     if (closed) return false;
     if (confirmed !== true) {
-      if (role === 'owner' && session?.is_established() === true) {
-        if (usePasswordAuth) {
-          sendPskReject('EACCES');
-        } else {
-          try {
-            const closedFrame = new Uint8Array(encodeFrame({ type: 'closed', errno: 'EACCES' }));
-            sendRawWire(wrapWireFrame(session.seal(closedFrame)), frameRoute);
-          } catch {}
-        }
-      }
+      sendOwnerClosedNotice('EACCES');
       throw frameError('EACCES');
     }
+    authMode = 'sas';
+    sasConfirmedUid = role === 'owner' ? peerUid : null;
     return true;
   };
 
@@ -797,6 +1030,7 @@ export function mountTransport(options = {}) {
       const code = errno === 'EAGAIN' ? PSK_REJECT_EAGAIN : PSK_REJECT_EACCES;
       const rejectFrame = new Uint8Array([PSK_CTRL_REJECT, PSK_CTRL_VERSION, code]);
       sendRawWire(wrapWireFrame(session.seal(rejectFrame)), frameRoute);
+      peerNoticeSent = true;
     } catch {}
   };
 
@@ -846,7 +1080,23 @@ export function mountTransport(options = {}) {
     tunnelState = 'established';
     clearTimeout(readyTimer);
     dispatchMountSas({ shareId: exportId, role, sasFingerprint, peerKeyIdHex }, onSasFingerprint);
-    tell({ type: 'ready', mode: frameRoute, shareId: exportId, role, sasFingerprint, peerKeyIdHex });
+    tell({
+      type: 'ready',
+      mode: frameRoute,
+      shareId: exportId,
+      role,
+      sasFingerprint,
+      peerKeyIdHex,
+      authMode,
+      ...(role === 'owner' ? {
+        peerUid,
+        relayUid: peerRelayUid,
+        mounterId,
+        peerUser,
+        peerPrincipalId,
+        sasConfirmedUid,
+      } : {}),
+    });
     tell({ type: 'transport', mode: frameRoute });
   };
 
@@ -1244,11 +1494,17 @@ export function mountTransport(options = {}) {
 
   const closeAfterPendingInbound = errno => {
     if (closed) return;
-    if (errno === 'ENODEV' && pendingWireBytes > 0 && tunnelState !== 'await-sas-confirm') {
+    const reason = errno ?? 'ENODEV';
+    // Always chain `ENODEV` onto `tunnelChain` (except while waiting on user SAS
+    // input or initial carrier readiness) because `handleTunnelMessage` decrements
+    // `pendingWireBytes` before async completion; otherwise an immediate WS close
+    // with an empty reason can race past an already-received encrypted `closedFrame`.
+    if (reason === 'ENODEV' && tunnelState !== 'await-sas-confirm' && tunnelState !== 'connecting') {
+      peerSocketClosed = true;
       tunnelChain = tunnelChain.then(() => close('ENODEV'));
       return;
     }
-    close(errno);
+    close(reason);
   };
 
   const configure = dc => {
@@ -1303,10 +1559,11 @@ export function mountTransport(options = {}) {
     if (!command || typeof command !== 'object') { close('EIO'); return; }
     if (command.type === 'close') {
       if (command.notifyPeer === true && !closed && tunnelState === 'established'
-        && session?.is_established() && ['EACCES', 'EAGAIN', 'ESTALE'].includes(command.errno)) {
+        && session?.is_established() && SAFE_CLOSE_ERRNOS.has(command.errno)) {
         try {
           const closedFrame = new Uint8Array(encodeFrame({ type: 'closed', errno: command.errno }));
           sendRawWire(wrapWireFrame(session.seal(closedFrame)), frameRoute);
+          peerNoticeSent = true;
         } catch {}
       }
       close(command.errno ?? 'ENODEV');
@@ -1355,6 +1612,43 @@ export function mountTransport(options = {}) {
       if (requiredRoute === 'p2p' && (!p2p || typeof RtcCtor() !== 'function')) { close('EPROTONOSUPPORT'); return; }
 
       try {
+        if (command.requirePeerPrincipal === true) requirePeerPrincipal = true;
+        if (role === 'owner') {
+          const optPrincipal = options.expectedPeerPrincipal;
+          if (optPrincipal) {
+            if (!Number.isSafeInteger(optPrincipal.uid) || optPrincipal.uid < 0 || optPrincipal.uid >= RELAY_ID_BASE) {
+              throw frameError('EACCES');
+            }
+            peerUid = optPrincipal.uid;
+            peerRelayUid = RELAY_ID_BASE + optPrincipal.uid;
+            peerUser = optPrincipal.user ?? null;
+            peerPrincipalId = optPrincipal.principalId ?? null;
+            if (typeof optPrincipal.mounterId === 'string' && optPrincipal.mounterId) {
+              mounterId = optPrincipal.mounterId;
+            }
+          }
+          if (command.expectedPeerUid !== undefined && command.expectedPeerUid !== null) {
+            if (!Number.isSafeInteger(command.expectedPeerUid) || command.expectedPeerUid < 0 || command.expectedPeerUid >= RELAY_ID_BASE) {
+              throw frameError('EACCES');
+            }
+            if (peerUid !== null && peerUid !== command.expectedPeerUid) throw frameError('EACCES');
+            peerUid = command.expectedPeerUid;
+            peerRelayUid = RELAY_ID_BASE + command.expectedPeerUid;
+          }
+          if (command.expectedPeerUser !== undefined && command.expectedPeerUser !== null) {
+            if (typeof command.expectedPeerUser !== 'string' || !command.expectedPeerUser || command.expectedPeerUser.length > 128) {
+              throw frameError('EACCES');
+            }
+            if (peerUser !== null && peerUser !== command.expectedPeerUser) throw frameError('EACCES');
+            peerUser = command.expectedPeerUser;
+          }
+          if (command.expectedPeerPrincipalId !== undefined && command.expectedPeerPrincipalId !== null) {
+            if (typeof command.expectedPeerPrincipalId !== 'string') throw frameError('EACCES');
+            if (peerPrincipalId !== null && peerPrincipalId !== command.expectedPeerPrincipalId) throw frameError('EACCES');
+            peerPrincipalId = command.expectedPeerPrincipalId || null;
+          }
+          if (requirePeerPrincipal && peerUid === null) throw frameError('EACCES');
+        }
         mergeRelayMetadata(command);
         const rawPsk = command.psk ?? options.psk;
         if (rawPsk != null) {
@@ -1433,7 +1727,7 @@ export function mountTransport(options = {}) {
         }
       };
       socket.onerror = () => close('ENODEV');
-      socket.onclose = () => closeAfterPendingInbound('ENODEV');
+      socket.onclose = event => closeAfterPendingInbound(safeCloseErrno(event?.reason));
     } else if (command.type === 'frame' && !closed) {
       try {
         const plain = toUint8Array(command.bytes);
@@ -1448,10 +1742,14 @@ export function mountTransport(options = {}) {
   port.start();
   return {
     port: channel.port2,
-    close: () => close('ENODEV'),
+    close: () => {
+      if (closed) { flushPendingSocketClose(); return; }
+      close('ENODEV');
+    },
     rekey: () => triggerRekey(),
     get sasFingerprint() { return sasFingerprint; },
     get peerKeyIdHex() { return peerKeyIdHex; },
+    get authMode() { return authMode; },
     get sendEpoch() { return session ? session.send_epoch() : sendEpoch; },
     get recvEpoch() { return session ? session.recv_epoch() : recvEpoch; },
     get established() { return tunnelState === 'established' && !closed; },
@@ -1469,9 +1767,20 @@ export function mountListener(options = {}) {
     identitySeed: _ignoredSeed,
     ...transportBaseOptions
   } = options;
-  const channel = new MessageChannel(), port = channel.port1, clients = new Map();
+  const channel = new MessageChannel(), port = channel.port1, clients = new Map(), rejectedSessions = new Set();
   const WsCtor = options.WebSocket ?? globalThis.WebSocket;
   let socket, closed = false, timer, listenExportId = '';
+  const sendReject = (session, errno) => {
+    if (!session || rejectedSessions.has(session)) return;
+    const reason = safeCloseErrno(errno);
+    const wsOpen = (options.WebSocket ?? globalThis.WebSocket)?.OPEN ?? 1;
+    if (socket?.readyState === wsOpen) {
+      rejectedSessions.add(session);
+      try {
+        socket.send(JSON.stringify({ type: 'reject', session, errno: reason }));
+      } catch {}
+    }
+  };
   let sharedIdentitySeed = null;
   let sharedKeyIdHex = null;
   let sharedNonceCache = null;
@@ -1519,6 +1828,7 @@ export function mountListener(options = {}) {
     try { socket?.close(); } catch {}
     for (const transport of clients.values()) transport.close();
     clients.clear();
+    rejectedSessions.clear();
     if (sharedIdentitySeed) { sharedIdentitySeed.fill(0); sharedIdentitySeed = null; }
     sharedKeyIdHex = null;
     if (sharedNonceCache) { try { sharedNonceCache.free(); } catch {} sharedNonceCache = null; }
@@ -1535,10 +1845,7 @@ export function mountListener(options = {}) {
       return;
     }
     if (data.type === 'reject') {
-      const wsOpen = (options.WebSocket ?? globalThis.WebSocket)?.OPEN ?? 1;
-      if (socket?.readyState === wsOpen) {
-        socket.send(JSON.stringify({ type: 'reject', session: data.session, errno: data.errno }));
-      }
+      sendReject(data.session, data.errno);
       return;
     }
     if (data.type !== 'listen' || socket || closed) return;
@@ -1561,25 +1868,28 @@ export function mountListener(options = {}) {
         else if (message.type === 'closed') close(message.errno);
         else if (message.type === 'client') {
           if (clients.size >= 16 || clients.has(message.session)) throw new Error('too many clients');
+          let announcedPrincipal = null;
           let resolvedClientKeyId = null;
+          const clientInfo = {
+            exportId: listenExportId,
+            session: message.session,
+            peerIdentity: message.peer_identity,
+            identity: message.identity,
+            mounterId: message.mounter_id,
+          };
           try {
-            resolvedClientKeyId = resolveExpectedClientKeyId(options, {
-              exportId: listenExportId,
-              session: message.session,
-              peerIdentity: message.peer_identity,
-              identity: message.identity,
-              mounterId: message.mounter_id,
-            });
+            announcedPrincipal = resolveAnnouncedClientPrincipal(clientInfo);
+            resolvedClientKeyId = resolveExpectedClientKeyId(options, clientInfo);
           } catch {
-            const wsOpen = (options.WebSocket ?? globalThis.WebSocket)?.OPEN ?? 1;
-            if (socket?.readyState === wsOpen) {
-              socket.send(JSON.stringify({ type: 'reject', session: message.session, errno: 'EACCES' }));
-            }
+            sendReject(message.session, 'EACCES');
             return;
           }
           const transport = mountTransport({
             ...transportBaseOptions,
             ...(resolvedClientKeyId ? { expectedClientKeyId: resolvedClientKeyId } : {}),
+            expectedPeerPrincipal: announcedPrincipal,
+            requirePeerPrincipal: true,
+            onOwnerReject: errno => sendReject(message.session, errno),
             getIdentitySeed,
             getNonceCache,
           });
@@ -1588,6 +1898,7 @@ export function mountListener(options = {}) {
         } else if (message.type === 'disconnected') {
           clients.get(message.session)?.close();
           clients.delete(message.session);
+          rejectedSessions.delete(message.session);
           port.postMessage(message);
         }
       } catch { close('EIO'); }
@@ -1911,10 +2222,18 @@ function queryListenerIdentity(port) {
 export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
   const listeners = new Map();
   const exportSecrets = new Map();
+  const verifiedSessions = new Map();
+  const clearVerifiedForExport = id => {
+    const prefix = `${id}:`;
+    for (const key of verifiedSessions.keys()) {
+      if (key.startsWith(prefix)) verifiedSessions.delete(key);
+    }
+  };
   const clearSecret = id => {
     const entry = exportSecrets.get(id);
     if (entry?.psk) entry.psk.fill(0);
     exportSecrets.delete(id);
+    clearVerifiedForExport(id);
   };
 
   const rpc = async args => {
@@ -1927,6 +2246,15 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
       clearSecret(args.id);
       try { return await exportRelayRpc(args, credential(), options); }
       finally { port.postMessage({ type: 'close' }); port.close(); }
+    }
+    if (args.op === 'admit') {
+      const sessionKey = `${args.id}:${args.session}`;
+      const expected = verifiedSessions.get(sessionKey);
+      if (!expected) throw frameError('EACCES');
+      verifiedSessions.delete(sessionKey);
+      const claim = await exportRelayRpc(args, credential(), options);
+      validateAdmittedClaimPrincipal(claim, expected);
+      return claim;
     }
     if (args.op !== 'publish') return exportRelayRpc(args, credential(), options);
     if (rawPassword !== undefined && rawPassword !== null && typeof rawPassword !== 'string') {
@@ -2013,15 +2341,18 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
               channel.close();
               return;
             }
+            let announcedPrincipal = null;
             let expectedClientKeyId = null;
+            const clientInfo = {
+              exportId: args.id,
+              session: data.session,
+              peerIdentity: data.peer_identity,
+              identity: data.identity,
+              mounterId: data.mounter_id,
+            };
             try {
-              expectedClientKeyId = resolveExpectedClientKeyId(options, {
-                exportId: args.id,
-                session: data.session,
-                peerIdentity: data.peer_identity,
-                identity: data.identity,
-                mounterId: data.mounter_id,
-              });
+              announcedPrincipal = resolveAnnouncedClientPrincipal(clientInfo);
+              expectedClientKeyId = resolveExpectedClientKeyId(options, clientInfo);
             } catch {
               port.postMessage({ type: 'reject', session: data.session, errno: 'EACCES' });
               channel.postMessage({ type: 'close', errno: 'EACCES' });
@@ -2032,7 +2363,7 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
             if (isPw) {
               // Enforce strict online PSK rate limit (5/min per peer, 32/min total)
               // before comparing any PSK_PROOF.
-              const peerKey = data.mounter_id || String(data.peer_identity?.uid ?? data.identity?.id ?? '');
+              const peerKey = announcedPrincipal.mounterId;
               attemptToken = currentSecret.rateLimiter.reserve(peerKey);
               if (!attemptToken) {
                 port.postMessage({ type: 'reject', session: data.session, errno: 'EAGAIN' });
@@ -2041,7 +2372,7 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
                 return;
               }
             }
-            const confirmSasFn = options.onConfirmSas ?? options.confirmSas;
+            const confirmSasFn = options.onConfirmSas ?? options.confirmSas ?? listener.onConfirmSas;
             const sessionExpires = Math.min(grant.expires, Number.isFinite(data.expires) ? data.expires : grant.expires);
             const baseConnect = {
               type: 'connect',
@@ -2053,7 +2384,11 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
               sessionId: data.session,
               relaySessionNonce: data.relay_session_nonce,
               exporterId: data.exporter_id,
-              mounterId: data.mounter_id,
+              mounterId: announcedPrincipal.mounterId,
+              expectedPeerUid: announcedPrincipal.uid,
+              expectedPeerUser: announcedPrincipal.user,
+              expectedPeerPrincipalId: announcedPrincipal.principalId,
+              requirePeerPrincipal: true,
               passwordProtected: isPw,
               exportSalt: currentSecret.exportSalt ?? null,
               deferAccept: true,
@@ -2068,32 +2403,55 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
             // `PSK_PROOF` verifies in constant time!
             let pskAttempted = false;
             let established = false;
+            let portSasConfirmedUid = null;
+            let activeSasAbort = null;
+            const sessionKey = `${args.id}:${data.session}`;
             const waitReady = new Promise((resReady, rejReady) => {
               channel.onmessage = ({ data: msg }) => {
                 if (msg.type === 'handshake-started') return;
                 if (msg.type === 'psk-attempted') { pskAttempted = true; return; }
                 if (msg.type === 'confirm-sas') {
-                  if (typeof confirmSasFn !== 'function') {
+                  if (typeof confirmSasFn !== 'function'
+                    || (msg.peerUid !== undefined && msg.peerUid !== announcedPrincipal.uid)
+                    || (msg.mounterId !== undefined && msg.mounterId !== announcedPrincipal.mounterId)) {
                     try { channel.postMessage({ type: 'sas-decision', requestId: msg.requestId, confirmed: false }); } catch {}
                     return;
                   }
-                  void Promise.resolve().then(() => confirmSasFn({
+                  const sasPromptDetail = {
                     shareId: msg.shareId ?? args.id,
                     sessionId: msg.sessionId ?? data.session,
                     role: msg.role ?? 'owner',
                     sasFingerprint: msg.sasFingerprint,
                     peerKeyIdHex: msg.peerKeyIdHex,
-                  })).then(
-                    ok => { try { channel.postMessage({ type: 'sas-decision', requestId: msg.requestId, confirmed: ok === true }); } catch {} },
-                    () => { try { channel.postMessage({ type: 'sas-decision', requestId: msg.requestId, confirmed: false }); } catch {} },
+                    peerUid: announcedPrincipal.uid,
+                    relayUid: announcedPrincipal.relayUid,
+                    mounterId: announcedPrincipal.mounterId,
+                    ...(announcedPrincipal.user ? { peerUser: announcedPrincipal.user } : {}),
+                    ...(announcedPrincipal.principalId ? { peerPrincipalId: announcedPrincipal.principalId } : {}),
+                  };
+                  const controller = new AbortController();
+                  activeSasAbort = controller;
+                  void Promise.resolve().then(() => confirmSasFn(sasPromptDetail, { signal: controller.signal })).then(
+                    ok => {
+                      if (activeSasAbort === controller) activeSasAbort = null;
+                      const approved = ok === true && !controller.signal.aborted;
+                      if (approved) portSasConfirmedUid = announcedPrincipal.uid;
+                      try { channel.postMessage({ type: 'sas-decision', requestId: msg.requestId, confirmed: approved }); } catch {}
+                    },
+                    () => {
+                      if (activeSasAbort === controller) activeSasAbort = null;
+                      try { channel.postMessage({ type: 'sas-decision', requestId: msg.requestId, confirmed: false }); } catch {}
+                    },
                   );
                   return;
                 }
                 if (msg.type === 'ready') {
+                  activeSasAbort = null;
                   established = true;
                   channel.onmessage = null;
                   resReady(msg);
                 } else if (msg.type === 'closed') {
+                  if (activeSasAbort) { activeSasAbort.abort(); activeSasAbort = null; }
                   if (msg.pskAttempted) pskAttempted = true;
                   channel.onmessage = null;
                   rejReady(frameError(msg.errno ?? 'EACCES'));
@@ -2109,6 +2467,30 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
             });
             void waitReady.then(async readyMsg => {
               if (isPw && attemptToken) currentSecret.rateLimiter.refund(attemptToken);
+              const mode = readyMsg.authMode;
+              if ((mode !== 'pinned' && mode !== 'sas')
+                || typeof readyMsg.peerKeyIdHex !== 'string'
+                || !KEY_ID_HEX_RE.test(readyMsg.peerKeyIdHex)
+                || readyMsg.peerUid !== announcedPrincipal.uid
+                || readyMsg.mounterId !== announcedPrincipal.mounterId) {
+                throw frameError('EACCES');
+              }
+              if (expectedClientKeyId) {
+                if (mode !== 'pinned' || !constantTimeEqualBytes(parseKeyId(readyMsg.peerKeyIdHex), expectedClientKeyId)) {
+                  throw frameError('EACCES');
+                }
+              }
+              let confirmedUid = null;
+              if (mode === 'sas') {
+                if (typeof readyMsg.sasFingerprint !== 'string' || !readyMsg.sasFingerprint
+                  || readyMsg.sasConfirmedUid !== announcedPrincipal.uid) {
+                  throw frameError('EACCES');
+                }
+                if (typeof confirmSasFn === 'function' && portSasConfirmedUid !== announcedPrincipal.uid) {
+                  throw frameError('EACCES');
+                }
+                confirmedUid = announcedPrincipal.uid;
+              }
               if (typeof options.onSasFingerprint === 'function' && readyMsg.sasFingerprint) {
                 try {
                   options.onSasFingerprint({
@@ -2120,22 +2502,58 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
                   });
                 } catch {}
               }
-              await attachClient({
-                publisherSession: listener.session,
-                export_id: args.id,
+              verifiedSessions.set(sessionKey, {
+                exportId: args.id,
                 session: data.session,
-                ticket: data.admission,
                 transport: kind,
-                port: channel,
+                passwordProtected: isPw,
+                uid: announcedPrincipal.uid,
+                relayUid: announcedPrincipal.relayUid,
+                user: announcedPrincipal.user,
+                principalId: announcedPrincipal.principalId,
+                mounterId: announcedPrincipal.mounterId,
+                peerKeyIdHex: readyMsg.peerKeyIdHex,
+                authMode: mode,
+                sasFingerprint: readyMsg.sasFingerprint ?? null,
+                sasConfirmedUid: confirmedUid,
               });
+              try {
+                await attachClient({
+                  publisherSession: listener.session,
+                  export_id: args.id,
+                  session: data.session,
+                  ticket: data.admission,
+                  transport: kind,
+                  port: channel,
+                  expected_peer_uid: announcedPrincipal.uid,
+                  expected_mounter_id: announcedPrincipal.mounterId,
+                  ...(announcedPrincipal.user ? { expected_peer_user: announcedPrincipal.user } : {}),
+                  peer_key_id_hex: readyMsg.peerKeyIdHex,
+                  auth_mode: mode,
+                  ...(mode === 'sas' ? {
+                    sas_fingerprint: readyMsg.sasFingerprint,
+                    sas_confirmed_uid: confirmedUid,
+                  } : {}),
+                });
+              } finally {
+                verifiedSessions.delete(sessionKey);
+              }
               try { channel.postMessage({ type: 'accept' }); } catch {}
             }).catch(error => {
+              verifiedSessions.delete(sessionKey);
               if (isPw && attemptToken && !established && !pskAttempted) {
                 currentSecret.rateLimiter.refund(attemptToken);
               }
-              const errno = ['EAGAIN', 'EACCES', 'ESTALE'].includes(error?.errno) ? error.errno : 'ENODEV';
-              try { port.postMessage({ type: 'reject', session: data.session, errno }); } catch {}
+              const errno = SAFE_CLOSE_ERRNOS.has(error?.errno) ? error.errno : 'ENODEV';
+              if (activeSasAbort) { activeSasAbort.abort(); activeSasAbort = null; }
               try { channel.postMessage({ type: 'close', errno, notifyPeer: established }); } catch {}
+              if (established) {
+                queueMicrotask(() => {
+                  try { port.postMessage({ type: 'reject', session: data.session, errno }); } catch {}
+                });
+              } else {
+                try { port.postMessage({ type: 'reject', session: data.session, errno }); } catch {}
+              }
               try { channel.close(); } catch {}
             });
           }

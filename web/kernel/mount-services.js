@@ -40,6 +40,56 @@ function activeClientKeyResolver() {
   return typeof mountClientKeyResolver === 'function' ? mountClientKeyResolver : null;
 }
 
+async function requestHostMountSasConfirm(detail, { signal } = {}) {
+  if (!detail || detail.role !== 'owner' || signal?.aborted) return false;
+  if (typeof globalThis.openWindowMountTransport !== 'function') return false;
+  let bridgePort = null;
+  try {
+    bridgePort = await globalThis.openWindowMountTransport('sas-confirm');
+  } catch {
+    return false;
+  }
+  if (!bridgePort || signal?.aborted) {
+    try { bridgePort?.postMessage?.({ type: 'close' }); bridgePort?.close?.(); } catch {}
+    return false;
+  }
+  return await new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener?.('abort', onAbort);
+      try { bridgePort.onmessage = null; bridgePort.onmessageerror = null; bridgePort.close(); } catch {}
+      resolve(value === true);
+    };
+    const onAbort = () => {
+      try {
+        bridgePort.postMessage({
+          type: 'dismiss',
+          shareId: detail.shareId,
+          sessionId: detail.sessionId,
+          role: detail.role,
+        });
+      } catch {}
+      finish(false);
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    bridgePort.onmessage = ({ data }) => {
+      if (data?.type === 'sas-decision' && data.requestId === 1) {
+        finish(data.confirmed === true);
+      }
+    };
+    bridgePort.onmessageerror = () => finish(false);
+    bridgePort.addEventListener?.('close', () => finish(false), { once: true });
+    bridgePort.start?.();
+    try {
+      bridgePort.postMessage({ type: 'confirm-sas', requestId: 1, ...detail });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
 function annotateExportGrant(entry) {
   if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') return entry;
   const exporterKeyId = globalThis.exportRelayCall?.exporterKeyId?.(entry.id) ?? null;
@@ -174,8 +224,18 @@ function ensureRegistry() {
       const s = registry.session;
       if (!s || s.uid !== owner_uid) throw fail('EACCES');
       relayCredential(s);
-      const port = publishers.get(publisher_pid) ?? (await globalThis.openWindowMountTransport?.('listener').catch(() => null)) ?? mountListener().port;
-      return { port, session: s.id, credential: () => relayCredential(s) };
+      const suppliedPort = publishers.get(publisher_pid);
+      const windowPort = suppliedPort ?? (await globalThis.openWindowMountTransport?.('listener').catch(() => null));
+      const port = windowPort ?? mountListener().port;
+      return {
+        port,
+        session: s.id,
+        credential: () => relayCredential(s),
+        // Window-hosted listeners run `os:mount-sas-confirm` and the default host
+        // confirmation modal directly on `window`. If publication fell back to a
+        // Worker-local listener, bridge owner SAS prompts to the host page here.
+        ...(windowPort ? {} : { onConfirmSas: requestHostMountSasConfirm }),
+      };
     }, ({ port, publisherSession, ...header }) => {
       checkedSession(publisherSession);
       return globalThis.kernel.accept_export_port(publisherSession, JSON.stringify(header), port);

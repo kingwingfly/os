@@ -2868,22 +2868,92 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("UI share address invalid pinned format: {ui_addr:?}"),
     )?;
 
-    // Ad-hoc unpinned mounter connecting to UI export WITHOUT SAS confirmation on owner MUST fail closed.
-    let unconfirmed_ui = receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'nosas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
-        json!(ui_addr)
+    // Default shipped owner SAS confirmation dialog prompts (never auto-accepts silently!),
+    // displays shareId, role, client identity, sasFingerprint, and peerKeyIdHex, and rejecting
+    // returns EACCES (never ENOTCONN).
+    receiver.page.evaluate(&format!(
+        "window.__mountSas = window.__mountSas.filter(s => s?.shareId !== {}); window.__defaultRejectedAttach = window.os.attachShared({{ address: {}, name: 'nosas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e));",
+        json!(ui_share_id),
+        json!(ui_addr),
     ))?;
+    owner.page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            "(() => {{ const d = document.querySelector('dialog[data-mount-sas-dialog][open]'); return Boolean(d && d.dataset.shareId === {}); }})()",
+            json!(ui_share_id)
+        ),
+    )?;
+    let default_dialog_info = owner.page.evaluate(
+        r#"(() => {
+            const d = document.querySelector('dialog[data-mount-sas-dialog][open]');
+            return d ? {
+                shareId: d.dataset.shareId || '',
+                role: d.dataset.role || '',
+                sasFingerprint: d.dataset.sasFingerprint || '',
+                peerKeyId: d.dataset.peerKeyId || '',
+                relayUid: d.dataset.relayUid || '',
+                mounterId: d.dataset.mounterId || '',
+                text: d.textContent || '',
+            } : null;
+        })()"#,
+    )?;
+    assert_eq_val(&default_dialog_info["shareId"], &json!(ui_share_id), "default SAS dialog shareId")?;
+    assert_eq_val(&default_dialog_info["role"], &json!("owner"), "default SAS dialog role")?;
+    assert_eq_val(
+        &default_dialog_info["relayUid"],
+        &json!(receiver.relay_uid.to_string()),
+        "default SAS dialog displays client relay UID",
+    )?;
+    assert_true(
+        default_dialog_info["peerKeyId"]
+            .as_str()
+            .is_some_and(|k| k.len() == 96 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))),
+        format!("default SAS dialog missing valid peerKeyId: {default_dialog_info}"),
+    )?;
+    assert_true(
+        default_dialog_info["sasFingerprint"]
+            .as_str()
+            .is_some_and(|s| s.len() == 29),
+        format!("default SAS dialog missing SAS fingerprint: {default_dialog_info}"),
+    )?;
+    owner.page.evaluate("document.querySelector('dialog[data-mount-sas-dialog] button[data-mount-sas-reject]')?.click();")?;
+    let unconfirmed_ui = receiver.page.evaluate_async("window.__defaultRejectedAttach")?;
     assert_true(
         unconfirmed_ui.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
-        format!("expected EACCES when owner has no SAS confirmer for ad-hoc UI mounter, got {unconfirmed_ui}"),
+        format!("expected EACCES when owner rejects default SAS dialog for ad-hoc UI mounter, got {unconfirmed_ui}"),
     )?;
 
-    // Install explicit out-of-band SAS confirmation queue on owner's Window (never auto-accepts).
+    // Suppressing the default dialog via `event.preventDefault()` without `respond()` fails closed with EACCES.
+    owner.page.evaluate(
+        r#"(() => {
+            window.__suppressMountSas = e => { e.preventDefault(); };
+            window.addEventListener('os:mount-sas-confirm', window.__suppressMountSas);
+        })()"#,
+    )?;
+    let suppressed_ui = receiver.page.evaluate_async(&format!(
+        "window.os.attachShared({{ address: {}, name: 'nosas2', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
+        json!(ui_addr)
+    ))?;
+    owner.page.evaluate("window.removeEventListener('os:mount-sas-confirm', window.__suppressMountSas);")?;
+    assert_eq_val(
+        &owner.page.evaluate("Boolean(document.querySelector('dialog[data-mount-sas-dialog][open]'))")?,
+        &json!(false),
+        "preventDefault suppresses default SAS dialog",
+    )?;
+    assert_true(
+        suppressed_ui.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
+        format!("expected EACCES when default SAS confirmer is suppressed, got {suppressed_ui}"),
+    )?;
+
+    // Install explicit out-of-band SAS confirmation queue on owner's Window (never auto-accepts;
+    // takes precedence over the default dialog via `preventDefault()` + `detail.respond(...)`).
     owner.page.evaluate(
         r#"(() => {
             window.__pendingMountSas = [];
             window.__mountSasConfirmHandler = e => {
                 if (!e?.detail?.respond) return;
+                e.preventDefault();
                 let resolve;
                 const promise = new Promise(r => { resolve = r; });
                 window.__pendingMountSas.push({
@@ -2891,6 +2961,8 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
                     role: e.detail.role,
                     sasFingerprint: e.detail.sasFingerprint,
                     peerKeyIdHex: e.detail.peerKeyIdHex,
+                    peerUid: e.detail.peerUid,
+                    relayUid: e.detail.relayUid,
                     resolve,
                 });
                 e.detail.respond(promise);
@@ -2908,6 +2980,11 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         READY,
         POLL,
         &format!("window.__pendingMountSas.some(p => p.shareId === {})", json!(ui_share_id)),
+    )?;
+    assert_eq_val(
+        &owner.page.evaluate("Boolean(document.querySelector('dialog[data-mount-sas-dialog][open]'))")?,
+        &json!(false),
+        "custom os:mount-sas-confirm listener takes precedence over default dialog",
     )?;
     owner.page.evaluate(&format!(
         "(() => {{ const p = window.__pendingMountSas.find(x => x.shareId === {}); p?.resolve(false); window.__pendingMountSas = []; }})()",

@@ -31,7 +31,10 @@ import {
   mountListener,
   mountTransport,
   parseKeyId,
+  parseMounterEndpointId,
   parseShareAddress,
+  resolveAnnouncedClientPrincipal,
+  validateAdmittedClaimPrincipal,
 } from '../web/mount-transport.js';
 import { MountRelay } from '../crates/worker/mount-relay.js';
 
@@ -2641,5 +2644,545 @@ test('H2: zero offline password verifier in ServerHello, in-tunnel mutual PSK_PR
       .filter(e => e.data instanceof Uint8Array && e.data.byteLength >= 5 && e.data[4] === 0x10);
     assert.equal(dataFramesAfter.length, 0, 'rejected SAS MUST never transmit PSK_PROOF');
     assert.equal(admitCount, 0);
+  }
+});
+
+test('B1: strict principal binding rejects pinned or SAS-confirmed /admit UID mismatch and inconsistent announcements with EACCES', async t => {
+  const { ownerKp, mounterKp, strangerKp } = await makePeerKeypairs();
+
+  // Helper unit checks for parseMounterEndpointId / resolveAnnouncedClientPrincipal / validateAdmittedClaimPrincipal.
+  assert.deepEqual(parseMounterEndpointId('mounter:202:' + 'b'.repeat(64)), { uid: 202, principalId: 'b'.repeat(64) });
+  assert.deepEqual(parseMounterEndpointId('mounter:0:'), { uid: 0, principalId: '' });
+  for (const bad of ['', 'exporter:202:', 'mounter:01:', 'mounter:-1:', 'mounter:2147483648:', 'mounter:202:a:b', 'mounter:abc:']) {
+    assert.equal(parseMounterEndpointId(bad), null, `expected invalid mounterId: ${bad}`);
+  }
+  assert.throws(
+    () => resolveAnnouncedClientPrincipal({
+      mounterId: 'mounter:202:' + 'b'.repeat(64),
+      peerIdentity: { uid: 303 },
+      identity: { id: 202, principal_id: 'b'.repeat(64) },
+    }),
+    err => err.errno === 'EACCES',
+  );
+  assert.throws(
+    () => resolveAnnouncedClientPrincipal({
+      mounterId: 'mounter:202:' + 'b'.repeat(64),
+      peerIdentity: { uid: 202 },
+      identity: { id: 303, principal_id: 'b'.repeat(64) },
+    }),
+    err => err.errno === 'EACCES',
+  );
+  assert.throws(
+    () => resolveAnnouncedClientPrincipal({
+      mounterId: 'mounter:202:' + 'b'.repeat(64),
+      peerIdentity: { uid: 202 },
+      identity: { id: 202, principal_id: 'c'.repeat(64) },
+    }),
+    err => err.errno === 'EACCES',
+  );
+  assert.throws(
+    () => validateAdmittedClaimPrincipal(
+      {
+        export_id: 'e1', session: 's1', transport: 'relay', password_auth: false,
+        peer_identity: { uid: 202, gid: 202, groups: [] },
+      },
+      {
+        exportId: 'e1', session: 's1', transport: 'relay', passwordProtected: false,
+        uid: 202, mounterId: 'mounter:202:', peerKeyIdHex: mounterKp.key_id_hex,
+        authMode: 'sas', sasFingerprint: 'ABCD-1234-5678-90AB-CDEF-0123', sasConfirmedUid: 303,
+      },
+    ),
+    err => err.errno === 'EACCES',
+  );
+
+  // 1. Pinned client (uid 202) completes ML-DSA-87 handshake, active malicious relay swaps
+  //    `/admit` response to uid 303 -> adapter rejects with EACCES and closes the mount immediately!
+  {
+    const relay = createRelayHarness();
+    const exportId = crypto.randomUUID();
+    let seenAttach = null;
+    let admitErr = null;
+    let serverServed = 0;
+
+    const swappingFetch = async (url, init) => {
+      const resp = await relay.fetchFn(url, init);
+      if (String(url).includes(`/api/mounts/admit/${exportId}/`) && resp.ok) {
+        const claim = await resp.json();
+        return Response.json({
+          ...claim,
+          peer_identity: { uid: strangerIdentity.id, gid: strangerIdentity.id, groups: [] },
+        });
+      }
+      return resp;
+    };
+
+    const listener = mountListener({
+      p2p: false,
+      origin: ORIGIN,
+      WebSocket: relay.MockWebSocket,
+      identitySeed: ownerKp.seed.slice(),
+      expectedClientKeyIds: {
+        [mounterIdentity.id]: mounterKp.key_id_hex,
+        [strangerIdentity.id]: strangerKp.key_id_hex,
+      },
+    });
+    const adapter = exportRelayAdapter(
+      async () => ({ port: listener.port, session: 's-b1-pin', credential: credHeader(ownerIdentity) }),
+      async header => {
+        seenAttach = header;
+        try {
+          await adapter({ op: 'admit', id: header.export_id, session: header.session, ticket: header.ticket });
+        } catch (err) {
+          admitErr = err;
+          throw err;
+        }
+        serverServed++;
+      },
+      { fetchFn: swappingFetch },
+    );
+    t.after(async () => { try { await adapter({ op: 'revoke', id: exportId }); } catch {} listener.close(); });
+    const pub = await adapter({
+      op: 'publish', publisher_pid: 31, owner_uid: 101,
+      id: exportId, name: 'b1-pin', expires_at: Date.now() + 60_000,
+      transports: ['relay'], write: false, execute: false,
+    });
+
+    const connector = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    const client = await connectExportTransport(connector.port, {
+      id: exportId, transport: 'relay',
+      identitySeed: mounterKp.seed.slice(),
+      expectedPeerKeyId: pub.exporter_key_id,
+      fetchFn: swappingFetch,
+    }, credHeader(mounterIdentity));
+    t.after(() => client.close());
+
+    await assert.rejects(client.request({ op: 'stat' }), err => err.errno === 'EACCES');
+    assert.equal(admitErr?.errno, 'EACCES', 'mismatched /admit UID must throw EACCES');
+    assert.equal(serverServed, 0, 'mount with swapped /admit UID must NEVER be served');
+    assert.equal(seenAttach?.expected_peer_uid, mounterIdentity.id);
+    assert.equal(seenAttach?.expected_mounter_id, `mounter:${mounterIdentity.id}:${mounterIdentity.principal_id}`);
+    assert.equal(seenAttach?.peer_key_id_hex, mounterKp.key_id_hex);
+    assert.equal(seenAttach?.auth_mode, 'pinned');
+  }
+
+  // 2. Unpinned SAS-confirmed mount presents client identity (uid/relayUid/mounterId) to owner
+  //    AND rejects with EACCES if `/admit` returns a different UID than the owner confirmed!
+  {
+    const relay = createRelayHarness();
+    const exportId = crypto.randomUUID();
+    let sasDetail = null;
+    let seenAttach = null;
+    let admitErr = null;
+
+    const swappingFetch = async (url, init) => {
+      const resp = await relay.fetchFn(url, init);
+      if (String(url).includes(`/api/mounts/admit/${exportId}/`) && resp.ok) {
+        const claim = await resp.json();
+        return Response.json({
+          ...claim,
+          peer_identity: { uid: strangerIdentity.id, gid: strangerIdentity.id, groups: [] },
+        });
+      }
+      return resp;
+    };
+
+    const listener = mountListener({
+      p2p: false,
+      origin: ORIGIN,
+      WebSocket: relay.MockWebSocket,
+      identitySeed: ownerKp.seed.slice(),
+    });
+    const adapter = exportRelayAdapter(
+      async () => ({ port: listener.port, session: 's-b1-sas', credential: credHeader(ownerIdentity) }),
+      async header => {
+        seenAttach = header;
+        try {
+          await adapter({ op: 'admit', id: header.export_id, session: header.session, ticket: header.ticket });
+        } catch (err) {
+          admitErr = err;
+          throw err;
+        }
+      },
+      {
+        fetchFn: swappingFetch,
+        onConfirmSas: detail => {
+          sasDetail = detail;
+          return true;
+        },
+      },
+    );
+    t.after(async () => { try { await adapter({ op: 'revoke', id: exportId }); } catch {} listener.close(); });
+    const pub = await adapter({
+      op: 'publish', publisher_pid: 32, owner_uid: 101,
+      id: exportId, name: 'b1-sas', expires_at: Date.now() + 60_000,
+      transports: ['relay'], write: false, execute: false,
+    });
+
+    const connector = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    const client = await connectExportTransport(connector.port, {
+      id: exportId, transport: 'relay',
+      identitySeed: mounterKp.seed.slice(),
+      expectedPeerKeyId: pub.exporter_key_id,
+      fetchFn: swappingFetch,
+    }, credHeader(mounterIdentity));
+    t.after(() => client.close());
+
+    await assert.rejects(client.request({ op: 'stat' }), err => err.errno === 'EACCES');
+    assert.equal(sasDetail?.peerUid, mounterIdentity.id);
+    assert.equal(sasDetail?.relayUid, 0x80000000 + mounterIdentity.id);
+    assert.equal(sasDetail?.mounterId, `mounter:${mounterIdentity.id}:${mounterIdentity.principal_id}`);
+    assert.equal(seenAttach?.auth_mode, 'sas');
+    assert.equal(seenAttach?.sas_confirmed_uid, mounterIdentity.id);
+    assert.equal(seenAttach?.sas_fingerprint, sasDetail?.sasFingerprint);
+    assert.equal(admitErr?.errno, 'EACCES');
+  }
+
+  // 3. Calling adapter({ op: 'admit' }) without a completed verified handshake fails closed with EACCES.
+  {
+    const relay = createRelayHarness();
+    const exportId = crypto.randomUUID();
+    const listener = mountListener({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    const adapter = exportRelayAdapter(
+      async () => ({ port: listener.port, session: 's-b1-unver', credential: credHeader(ownerIdentity) }),
+      async () => {},
+      { fetchFn: relay.fetchFn },
+    );
+    t.after(async () => { try { await adapter({ op: 'revoke', id: exportId }); } catch {} listener.close(); });
+    await adapter({
+      op: 'publish', publisher_pid: 33, owner_uid: 101,
+      id: exportId, name: 'b1-unver', expires_at: Date.now() + 60_000,
+      transports: ['relay'], write: false, execute: false,
+    });
+    await assert.rejects(
+      adapter({ op: 'admit', id: exportId, session: crypto.randomUUID(), ticket: 'fake' }),
+      err => err.errno === 'EACCES',
+    );
+  }
+});
+
+test('New High 1: default owner SAS confirmer precedence, preventDefault suppression, and dismiss event', async t => {
+  const { ownerKp, mounterKp } = await makePeerKeypairs();
+
+  const withBus = () => {
+    const bus = new EventTarget();
+    const origDispatch = globalThis.dispatchEvent;
+    globalThis.dispatchEvent = ev => bus.dispatchEvent(ev);
+    return {
+      bus,
+      restore() {
+        if (origDispatch === undefined) delete globalThis.dispatchEvent;
+        else globalThis.dispatchEvent = origDispatch;
+      },
+    };
+  };
+
+  // 1. Default owner SAS confirmer fires when no `os:mount-sas-confirm` handler claims it.
+  {
+    const { restore } = withBus();
+    t.after(restore);
+    const { DirectWS } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=def1`;
+    let defaultSeen = null;
+    const owner = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS, identitySeed: ownerKp.seed.slice(),
+      defaultConfirmSas: detail => { defaultSeen = detail; return Promise.resolve(true); },
+    });
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: mounterKp.seed.slice(), expectedPeerKeyId: ownerKp.key_id_hex,
+    });
+    t.after(() => { owner.close(); target.close(); });
+    attachMockOsfsServer(owner.port, () => ({ Ok: { viaDefault: true } }));
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    assert.deepEqual(await client.request({ op: 'stat' }), { viaDefault: true });
+    assert.equal(defaultSeen?.shareId, exportId);
+    assert.equal(defaultSeen?.role, 'owner');
+    assert.match(defaultSeen?.sasFingerprint ?? '', SAS_RE);
+    assert.equal(defaultSeen?.peerKeyIdHex, mounterKp.key_id_hex);
+    assert.equal(defaultSeen?.peerUid, 2);
+    assert.equal(defaultSeen?.relayUid, 0x80000002);
+  }
+
+  // 2. Higher-priority `os:mount-sas-confirm` handler takes precedence over default handler.
+  {
+    const { bus, restore } = withBus();
+    t.after(restore);
+    let defaultCalls = 0;
+    let customCalls = 0;
+    bus.addEventListener('os:mount-sas-confirm-default', ev => {
+      defaultCalls++;
+      ev.detail.respond(false);
+    });
+    bus.addEventListener('os:mount-sas-confirm', ev => {
+      customCalls++;
+      ev.preventDefault();
+      ev.detail.respond(Promise.resolve(true));
+    });
+    const { DirectWS } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=def2`;
+    const owner = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS, identitySeed: ownerKp.seed.slice(),
+      defaultConfirmSas: () => { defaultCalls++; return false; },
+    });
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: mounterKp.seed.slice(), expectedPeerKeyId: ownerKp.key_id_hex,
+    });
+    t.after(() => { owner.close(); target.close(); });
+    attachMockOsfsServer(owner.port, () => ({ Ok: { customWon: true } }));
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    assert.deepEqual(await client.request({ op: 'stat' }), { customWon: true });
+    assert.equal(customCalls, 1);
+    assert.equal(defaultCalls, 0);
+  }
+
+  // 3. `os:mount-sas-confirm` calling `preventDefault()` without `respond()` suppresses default and fails closed (EACCES).
+  {
+    const { bus, restore } = withBus();
+    t.after(restore);
+    let defaultCalls = 0;
+    bus.addEventListener('os:mount-sas-confirm', ev => { ev.preventDefault(); });
+    const { DirectWS } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=def3`;
+    const owner = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS, identitySeed: ownerKp.seed.slice(),
+      defaultConfirmSas: () => { defaultCalls++; return true; },
+    });
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: mounterKp.seed.slice(), expectedPeerKeyId: ownerKp.key_id_hex,
+    });
+    t.after(() => { owner.close(); target.close(); });
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    await assert.rejects(client.request({ op: 'stat' }), err => err.errno === 'EACCES');
+    assert.equal(defaultCalls, 0);
+  }
+
+  // 4. `os:mount-sas-dismiss` fires when the transport closes while awaiting owner SAS decision.
+  {
+    const { bus, restore } = withBus();
+    t.after(restore);
+    const dismissed = [];
+    bus.addEventListener('os:mount-sas-dismiss', ev => dismissed.push(ev.detail));
+    let promptShown;
+    const waited = new Promise(r => { promptShown = r; });
+    const { DirectWS } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const sessionId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${sessionId}?ticket=def4`;
+    const owner = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS, identitySeed: ownerKp.seed.slice(),
+      defaultConfirmSas: () => { promptShown(); return new Promise(() => {}); },
+    });
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: mounterKp.seed.slice(), expectedPeerKeyId: ownerKp.key_id_hex,
+    });
+    t.after(() => { owner.close(); target.close(); });
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    await waited;
+    owner.close();
+    assert.equal(dismissed.length, 1);
+    assert.equal(dismissed[0].shareId, exportId);
+    assert.equal(dismissed[0].sessionId, sessionId);
+  }
+});
+
+test('#850: immediate empty-reason WS onclose racing behind encrypted closedFrame(EACCES) delivers EACCES (never ENOTCONN)', async t => {
+  const realPqc = await loadPqcTunnel();
+  const { ownerKp, mounterKp } = await makePeerKeypairs();
+  const exportId = crypto.randomUUID();
+  const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
+  const nonceB64 = realPqc.wasm_encode_base64url(nonceBytes);
+  const exporterId = 'exporter:1:o';
+  const mounterId = 'mounter:2:m';
+  const prologue = realPqc.wasm_build_prologue('shared-mount', exportId, nonceBytes, mounterId, exporterId);
+
+  // 1. Target receives encrypted closedFrame('EACCES') immediately followed by empty-reason WS onclose
+  //    (both synchronously and after a microtask when `pendingWireBytes` is already decremented to 0).
+  for (const closeMode of ['sync', 'mid-chain']) {
+    let respHandle = null;
+    let respSession = null;
+    let targetWs = null;
+    class RacingWS {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        this.bufferedAmount = 0;
+        targetWs = this;
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'ready', role: 'target', expires: Date.now() + 60_000,
+              relay_session_nonce: nonceB64, exporter_id: exporterId, mounter_id: mounterId,
+              password_protected: false,
+            }),
+          });
+        });
+      }
+      send(raw) {
+        if (!(raw instanceof ArrayBuffer)) return;
+        const u8 = new Uint8Array(raw);
+        const msg = u8.slice(4, 4 + new DataView(u8.buffer).getUint32(0));
+        if (msg[0] === 0x01) {
+          const cache = new realPqc.WasmNonceReplayCache(4);
+          respHandle = realPqc.WasmTunnelResponder.accept_with_cache(
+            ownerKp.seed.slice(), prologue, 'stream', null, mounterKp.key_id.slice(), true, null, msg, cache,
+          );
+          const sh = respHandle.server_hello();
+          cache.free();
+          queueMicrotask(() => this.onmessage?.({ data: wrapWire(sh) }));
+        } else if (msg[0] === 0x03) {
+          respSession = respHandle.finish(msg);
+          respHandle.free();
+          respHandle = null;
+          // Simulate owner rejecting SAS: emit encrypted closedFrame('EACCES') then empty-reason WS close!
+          const jsonBytes = enc.encode(JSON.stringify({ type: 'closed', errno: 'EACCES' }));
+          const plain = new Uint8Array(4 + jsonBytes.length);
+          new DataView(plain.buffer).setUint32(0, jsonBytes.length);
+          plain.set(jsonBytes, 4);
+          const sealed = wrapWire(respSession.seal(plain));
+          queueMicrotask(() => {
+            this.onmessage?.({ data: sealed });
+            if (closeMode === 'sync') {
+              this.readyState = 3;
+              this.onclose?.({ code: 1000, reason: '' });
+            } else {
+              queueMicrotask(() => {
+                this.readyState = 3;
+                this.onclose?.({ code: 1000, reason: '' });
+              });
+            }
+          });
+        }
+      }
+      close() {
+        this.readyState = 3;
+        try { respSession?.close(); respSession?.free(); } catch {}
+        try { respHandle?.free(); } catch {}
+      }
+    }
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: RacingWS,
+      identitySeed: mounterKp.seed.slice(), expectedPeerKeyId: ownerKp.key_id_hex,
+    });
+    t.after(() => target.close());
+    const client = attachPortTransport(target.port);
+    await client.connect({
+      transport: 'relay', expires: Date.now() + 60_000,
+      url: `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=race-${closeMode}`,
+    });
+    await assert.rejects(
+      client.request({ op: 'stat' }),
+      err => err.errno === 'EACCES',
+      `closeMode=${closeMode}: expected EACCES, never ENOTCONN`,
+    );
+    assert.ok(targetWs);
+  }
+
+  // 2. socket.onclose honors safe errno event.reason (EACCES/EAGAIN/EPERM/ESTALE) and clamps unknown to ENODEV -> ENOTCONN.
+  for (const [reason, expected] of [
+    ['EACCES', 'EACCES'],
+    ['EAGAIN', 'EAGAIN'],
+    ['EPERM', 'EPERM'],
+    ['ESTALE', 'ESTALE'],
+    ['UNSAFE_REASON', 'ENOTCONN'],
+    ['', 'ENOTCONN'],
+  ]) {
+    class CloseReasonWS {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        this.bufferedAmount = 0;
+        queueMicrotask(() => {
+          this.readyState = 3;
+          this.onclose?.({ code: 1000, reason });
+        });
+      }
+      send() {}
+      close() { this.readyState = 3; }
+    }
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: CloseReasonWS,
+      identitySeed: mounterKp.seed.slice(), expectedPeerKeyId: ownerKp.key_id_hex,
+    });
+    t.after(() => target.close());
+    const client = attachPortTransport(target.port);
+    await assert.rejects(
+      client.connect({
+        transport: 'relay', expires: Date.now() + 60_000,
+        url: `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=cr`,
+      }),
+      err => err.errno === expected,
+      `reason=${reason}: expected ${expected}`,
+    );
+  }
+
+  // 3. Owner rejecting SAS sends encrypted closedFrame + listener reject BEFORE channel socket.close runs.
+  {
+    const events = [];
+    const relay = createRelayHarness();
+    class SpyWS extends relay.MockWebSocket {
+      send(data) {
+        if (this.url.includes('/api/mounts/listen/') && typeof data === 'string') {
+          const parsed = JSON.parse(data);
+          if (parsed.type === 'reject') events.push(`listener-reject:${parsed.errno}`);
+        } else if (this.url.includes('/api/mounts/channel/') && data instanceof ArrayBuffer) {
+          const u8 = new Uint8Array(data);
+          if (u8.byteLength >= 5 && u8[4] === 0x10) events.push('channel-encrypted-frame');
+        }
+        return super.send(data);
+      }
+      close(code, reason) {
+        if (this.url.includes('/api/mounts/channel/') && reason === 'EACCES') {
+          events.push(`channel-close:${reason}`);
+        }
+        return super.close(code, reason);
+      }
+    }
+    const listener = mountListener({
+      p2p: false, origin: ORIGIN, WebSocket: SpyWS,
+      identitySeed: ownerKp.seed.slice(),
+      onConfirmSas: async () => false,
+    });
+    const adapter = exportRelayAdapter(
+      async () => ({ port: listener.port, session: 's-order', credential: credHeader(ownerIdentity) }),
+      async () => { throw new Error('must not admit rejected SAS'); },
+      { fetchFn: relay.fetchFn },
+    );
+    t.after(async () => { try { await adapter({ op: 'revoke', id: exportId }); } catch {} listener.close(); });
+    const pub = await adapter({
+      op: 'publish', publisher_pid: 34, owner_uid: 101,
+      id: exportId, name: 'order-sas', expires_at: Date.now() + 60_000,
+      transports: ['relay'], write: false, execute: false,
+    });
+    const connector = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    const client = await connectExportTransport(connector.port, {
+      id: exportId, transport: 'relay',
+      expectedPeerKeyId: pub.exporter_key_id,
+      fetchFn: relay.fetchFn,
+    }, credHeader(mounterIdentity));
+    t.after(() => client.close());
+    await assert.rejects(client.request({ op: 'stat' }), err => err.errno === 'EACCES');
+    assert.ok(events.includes('channel-encrypted-frame'), `missing encrypted closedFrame: ${events}`);
+    assert.ok(events.includes('listener-reject:EACCES'), `missing listener reject: ${events}`);
+    const frameIdx = events.indexOf('channel-encrypted-frame');
+    const rejectIdx = events.indexOf('listener-reject:EACCES');
+    const closeIdx = events.indexOf('channel-close:EACCES');
+    assert.ok(frameIdx < rejectIdx, `closedFrame should queue before listener reject: ${events}`);
+    if (closeIdx !== -1) {
+      assert.ok(rejectIdx < closeIdx, `listener reject must precede channel close: ${events}`);
+    }
   }
 });

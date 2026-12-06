@@ -33,6 +33,7 @@ const credDeadlineMs = who => Number.isSafeInteger(who?.expires_at) ? who.expire
 const credHandle = who => (typeof who?.ns === 'string' && typeof who?.cred_hash === 'string' && typeof who?.instance_id === 'string')
   ? { ns: who.ns, cred_hash: who.cred_hash, instance_id: who.instance_id } : null;
 const REVALIDATE_INTERVAL_MS = 2000;
+const SAFE_CLOSE_ERRNOS = new Set(['EACCES', 'EAGAIN', 'EPERM', 'ESTALE']);
 async function body(request) {
   if (request.method !== 'POST') throw bad('EINVAL');
   const reader = request.body?.getReader(); let text = '', size = 0; const decoder = new TextDecoder();
@@ -351,7 +352,7 @@ export class MountRelay {
         if (typeof event.data !== 'string' || event.data.length > 1024) throw bad('E2BIG');
         const message = JSON.parse(event.data);
         if (message.type !== 'reject' || !id(message.session)) throw bad('EINVAL');
-        const reason = message.errno === 'EACCES' || message.errno === 'EAGAIN' ? message.errno : 'ENODEV';
+        const reason = SAFE_CLOSE_ERRNOS.has(message.errno) ? message.errno : 'ENODEV';
         this.closeSession(message.session, reason);
       } catch { void this.finish('EIO'); }
     });
@@ -405,7 +406,7 @@ export class MountRelay {
       });
     });
     server.addEventListener('close', event => {
-      const reason = role === 'owner' && (event?.reason === 'EACCES' || event?.reason === 'EAGAIN' || event?.reason === 'ESTALE')
+      const reason = role === 'owner' && SAFE_CLOSE_ERRNOS.has(event?.reason)
         ? event.reason
         : 'ENODEV';
       queue = queue.then(() => this.closeSession(session, reason));

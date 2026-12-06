@@ -2,7 +2,7 @@ import { verifyRelease, refreshOnlineTrustRoot, decodeBase64UrlStrict } from './
 import { installSelectMenus } from './select-menu.js';
 import { inspectFaststart } from './faststart.mjs';
 import { uploadFile, Cancelled } from './upload.mjs';
-import { exec, closeConsole, grantConsole, revokeConsole, attachConsole, loginSession, configureSeatSharing, configureLoginServices, startLoginServices, signalLoginServices, endLoginSession, restartLoginSession, rebootMachine, machineInit, seatStatus, setSeatActive, bootStatus, bootMenuInspect, closeCleanRoot, cloudStatus, cloudSignInKernel, cloudSignOutKernel, revokeCloudTokensOnly, attachCloudSysroot, overlayDebugState } from './kernel/page.js';
+import { exec, closeConsole, grantConsole, revokeConsole, attachConsole, loginSession, configureSeatSharing, configureLoginServices, startLoginServices, signalLoginServices, endLoginSession, restartLoginSession, rebootMachine, machineInit, seatStatus, setSeatActive, bootStatus, bootMenuInspect, closeCleanRoot, cloudStatus, cloudSignInKernel, cloudSignOutKernel, revokeCloudTokensOnly, attachCloudSysroot, overlayDebugState, installDefaultMountSasConfirm, dismissMountSasDialogs } from './kernel/page.js';
 import { kernelCall, kernelPort, vaultStatus, vaultLock } from './kernel/protocol.js';
 import {
   pqcCloudStatus,
@@ -34,6 +34,7 @@ import { installStage0BootMenu } from './stage0-menu.js';
 
 installLocalFiles();
 installStage0BootMenu();
+installDefaultMountSasConfirm();
 
 const changed = (reason = null) => window.dispatchEvent(new CustomEvent('os:changed', { detail: reason }));
 
@@ -653,6 +654,7 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
 async function cloudSignOut() {
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
+  dismissMountSasDialogs();
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
   const lockRes = await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(err => ({
@@ -769,6 +771,7 @@ async function identityChanged(reason = null) {
   // one-time secret dialogs from the DOM, and wipe Worker vault custody BEFORE switching/refreshing!
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
+  dismissMountSasDialogs();
   await pqcLockVault({
     origin: location.origin,
     kernelPort: kernelPort(),
@@ -912,6 +915,7 @@ function installDesktopActionBridge() {
     // Codex H1 + H5: Ensure normal PID 1 poweroff closes displayed secret dialogs and wipes Worker custody.
     purgeAllPendingSaKeys();
     dismissOneTimeSecretDialogs();
+    dismissMountSasDialogs();
     void pqcLockVault({ origin: location.origin, kernelPort: port, clearServerShare: false }).catch(() => {});
   });
   port.on('vault-session-invalidated', info => {
@@ -1081,6 +1085,7 @@ window.os = {
   pqcLockVault: (opts = {}) => {
     purgeAllPendingSaKeys();
     dismissOneTimeSecretDialogs();
+    dismissMountSasDialogs();
     return pqcLockVault({ origin: location.origin, kernelPort: kernelPort(), ...opts });
   },
   pqcRecoverPassword: (u, rk, np, opts = {}) => pqcRecoverPassword(u, rk, np, { origin: location.origin, kernelPort: kernelPort(), onSessionRotated: handleSessionRotated, ...opts }),

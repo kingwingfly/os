@@ -680,5 +680,54 @@ test('publish validates exporter_key_id, omits relay pin on connect, and preserv
     targetServer2.emit('close', { code: 1000, reason: 'EAGAIN' });
     await flushMicrotasks();
     assert.deepEqual(JSON.parse(ownerServer2.sent[0]), { type: 'closed', errno: 'ENODEV' });
+
+    // Owner close and listener reject forward safe errno reasons (EACCES, EAGAIN, EPERM, ESTALE)
+    // and clamp unknown/arbitrary close reasons to ENODEV.
+    for (const [rawReason, expectedErrno] of [
+      ['EACCES', 'EACCES'],
+      ['EAGAIN', 'EAGAIN'],
+      ['EPERM', 'EPERM'],
+      ['ESTALE', 'ESTALE'],
+      ['CUSTOM_REASON', 'ENODEV'],
+      ['', 'ENODEV'],
+    ]) {
+      const c = await (await exportDo.fetch(new Request('https://mount/api/mounts/connect/' + exportId, {
+        method: 'POST',
+        headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+        body: JSON.stringify({ write: false, execute: false }),
+      }))).json();
+      const idx = pairs.length;
+      exportDo.socket(grant, c.session, 'owner', null);
+      exportDo.socket(grant, c.session, 'target', null);
+      const oSrv = pairs[idx].server;
+      const tSrv = pairs[idx + 1].server;
+      tSrv.sent.length = 0;
+      oSrv.emit('close', { code: 1000, reason: rawReason });
+      await flushMicrotasks();
+      assert.deepEqual(JSON.parse(tSrv.sent[0]), { type: 'closed', errno: expectedErrno });
+      assert.equal(tSrv.closed?.reason, expectedErrno);
+    }
+
+    // Listener reject forwards EPERM and ESTALE as well as EACCES/EAGAIN, clamping unknown errnos.
+    const listenerSrv = pairs[0].server;
+    for (const [rawErrno, expectedErrno] of [
+      ['EPERM', 'EPERM'],
+      ['ESTALE', 'ESTALE'],
+      ['EBADF', 'ENODEV'],
+    ]) {
+      const c = await (await exportDo.fetch(new Request('https://mount/api/mounts/connect/' + exportId, {
+        method: 'POST',
+        headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+        body: JSON.stringify({ write: false, execute: false }),
+      }))).json();
+      const idx = pairs.length;
+      exportDo.socket(grant, c.session, 'owner', null);
+      exportDo.socket(grant, c.session, 'target', null);
+      const tSrv = pairs[idx + 1].server;
+      tSrv.sent.length = 0;
+      listenerSrv.emit('message', { data: JSON.stringify({ type: 'reject', session: c.session, errno: rawErrno }) });
+      await flushMicrotasks();
+      assert.deepEqual(JSON.parse(tSrv.sent[0]), { type: 'closed', errno: expectedErrno });
+    }
   });
 });

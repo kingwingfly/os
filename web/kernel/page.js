@@ -2,19 +2,304 @@
 // boundary; the kernel Worker owns process Workers, pipe buffers and the process table.
 import { kernelCall, kernelPort, onKernelPort } from './protocol.js';
 import { requireExecutionSupport } from './capabilities.js';
-import { mountConnector, mountListener } from '../mount-transport.js';
+import { KEY_ID_HEX_RE, mountConnector, mountListener } from '../mount-transport.js';
+
+const pendingMountSasQueue = [];
+let activeMountSasPrompt = null;
+let defaultMountSasInstalled = false;
+
+function matchesMountSasFilter(entry, filter) {
+  if (!filter) return true;
+  if (filter.shareId && entry.shareId !== filter.shareId) return false;
+  if (filter.sessionId && entry.sessionId !== filter.sessionId) return false;
+  if (filter.role && entry.role !== filter.role) return false;
+  return true;
+}
+
+function showNextMountSasPrompt() {
+  if (activeMountSasPrompt || pendingMountSasQueue.length === 0) return;
+  if (typeof document === 'undefined' || !document.body) {
+    while (pendingMountSasQueue.length > 0) {
+      pendingMountSasQueue.shift().settle(false);
+    }
+    return;
+  }
+  const entry = pendingMountSasQueue.shift();
+  if (entry.settled) {
+    showNextMountSasPrompt();
+    return;
+  }
+  const { detail } = entry;
+  const dialog = document.createElement('dialog');
+  dialog.dataset.mountSasDialog = '1';
+  dialog.dataset.shareId = String(detail.shareId);
+  if (detail.sessionId) dialog.dataset.sessionId = String(detail.sessionId);
+  dialog.dataset.role = String(detail.role);
+  dialog.dataset.sasFingerprint = String(detail.sasFingerprint);
+  dialog.dataset.peerKeyId = String(detail.peerKeyIdHex);
+  if (Number.isSafeInteger(detail.peerUid)) dialog.dataset.peerUid = String(detail.peerUid);
+  if (Number.isSafeInteger(detail.relayUid)) dialog.dataset.relayUid = String(detail.relayUid);
+  if (typeof detail.mounterId === 'string' && detail.mounterId) dialog.dataset.mounterId = detail.mounterId;
+  if (typeof detail.peerUser === 'string' && detail.peerUser) dialog.dataset.peerUser = detail.peerUser;
+  dialog.setAttribute('aria-label', 'Confirm Remote Mount SAS Fingerprint');
+  dialog.style.cssText = 'position:fixed;inset:0;margin:auto;z-index:2147483100;max-width:540px;width:calc(100vw - 40px);padding:18px 20px;border:1px solid #444;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 20px 50px rgba(0,0,0,0.6);font-family:system-ui,sans-serif;';
+
+  const heading = document.createElement('h3');
+  heading.textContent = 'Confirm Remote Mount Connection';
+  heading.style.cssText = 'margin:0 0 6px;font-size:16px;';
+
+  const subtitle = document.createElement('p');
+  subtitle.textContent = 'An unpinned remote peer completed a post-quantum tunnel handshake. Verify the client identity and compare the Short Authentication String (SAS) out-of-band with the peer before allowing access.';
+  subtitle.style.cssText = 'margin:0 0 12px;font-size:12px;line-height:1.45;color:#b8c0cc;';
+
+  const sasLabel = document.createElement('div');
+  sasLabel.textContent = 'SAS Fingerprint (SHA-384)';
+  sasLabel.style.cssText = 'font-size:11px;text-transform:uppercase;letter-spacing:0.05em;color:#9ca3af;margin-bottom:4px;';
+
+  const sasValue = document.createElement('pre');
+  sasValue.dataset.mountSasValue = '1';
+  sasValue.textContent = String(detail.sasFingerprint);
+  sasValue.style.cssText = 'margin:0 0 12px;padding:10px 12px;background:#0e1014;color:#fef08a;border:1px solid #3f4451;border-radius:6px;font-size:15px;font-weight:700;letter-spacing:0.06em;text-align:center;user-select:all;';
+
+  const meta = document.createElement('dl');
+  meta.style.cssText = 'margin:0 0 14px;display:grid;grid-template-columns:max-content 1fr;gap:6px 12px;font-size:12px;';
+  const addRow = (label, value, mono = false) => {
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    dt.style.cssText = 'color:#9ca3af;font-weight:600;';
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    dd.style.cssText = mono
+      ? 'margin:0;color:#e5e7eb;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;word-break:break-all;user-select:all;'
+      : 'margin:0;color:#e5e7eb;word-break:break-word;';
+    meta.append(dt, dd);
+  };
+  addRow('Share ID', String(detail.shareId), true);
+  addRow('Role', String(detail.role));
+  if (typeof detail.peerUser === 'string' && detail.peerUser) {
+    addRow('Client User', detail.peerUser);
+  }
+  if (Number.isSafeInteger(detail.peerUid)) {
+    const uidText = Number.isSafeInteger(detail.relayUid)
+      ? `${detail.peerUid} (relay UID ${detail.relayUid})`
+      : String(detail.peerUid);
+    addRow('Client UID', uidText, true);
+  }
+  if (typeof detail.mounterId === 'string' && detail.mounterId) {
+    addRow('Client Identity', detail.mounterId, true);
+  }
+  addRow('Peer Key ID', String(detail.peerKeyIdHex), true);
+
+  const actions = document.createElement('div');
+  actions.style.cssText = 'display:flex;gap:8px;justify-content:flex-end;';
+
+  const rejectBtn = document.createElement('button');
+  rejectBtn.type = 'button';
+  rejectBtn.dataset.mountSasReject = '1';
+  rejectBtn.textContent = 'Reject';
+  rejectBtn.style.cssText = 'padding:7px 14px;border-radius:6px;border:1px solid #4b5563;background:#262932;color:#e5e7eb;cursor:pointer;';
+
+  const confirmBtn = document.createElement('button');
+  confirmBtn.type = 'button';
+  confirmBtn.dataset.mountSasConfirm = '1';
+  confirmBtn.textContent = 'Confirm & Allow';
+  confirmBtn.style.cssText = 'padding:7px 14px;border-radius:6px;border:1px solid #3b82f6;background:#2563eb;color:#ffffff;font-weight:600;cursor:pointer;';
+
+  entry.dialog = dialog;
+  activeMountSasPrompt = entry;
+
+  const finish = approved => {
+    if (activeMountSasPrompt === entry) activeMountSasPrompt = null;
+    try { if (dialog.open) dialog.close(); } catch {}
+    dialog.remove();
+    entry.settle(approved === true);
+    showNextMountSasPrompt();
+  };
+  entry.dismiss = () => finish(false);
+
+  rejectBtn.onclick = () => finish(false);
+  confirmBtn.onclick = () => finish(true);
+  dialog.addEventListener('cancel', ev => {
+    ev.preventDefault();
+    finish(false);
+  });
+
+  actions.append(rejectBtn, confirmBtn);
+  dialog.append(heading, subtitle, sasLabel, sasValue, meta, actions);
+  document.body.appendChild(dialog);
+  if (typeof dialog.showModal === 'function') {
+    try { dialog.showModal(); } catch { dialog.show(); }
+  } else {
+    dialog.show();
+  }
+  // Default focus on Reject so accidental Enter fails closed.
+  rejectBtn.focus();
+}
+
+export function dismissMountSasDialogs(filter = null) {
+  for (let i = pendingMountSasQueue.length - 1; i >= 0; i--) {
+    const entry = pendingMountSasQueue[i];
+    if (matchesMountSasFilter(entry, filter)) {
+      pendingMountSasQueue.splice(i, 1);
+      entry.settle(false);
+    }
+  }
+  if (activeMountSasPrompt && matchesMountSasFilter(activeMountSasPrompt, filter)) {
+    activeMountSasPrompt.dismiss?.();
+  }
+}
+
+export function promptMountSasConfirmation(detail) {
+  if (!detail || typeof detail !== 'object'
+    || detail.role !== 'owner'
+    || typeof detail.shareId !== 'string' || !detail.shareId
+    || typeof detail.sasFingerprint !== 'string' || !detail.sasFingerprint
+    || typeof detail.peerKeyIdHex !== 'string' || !KEY_ID_HEX_RE.test(detail.peerKeyIdHex)
+    || (!Number.isSafeInteger(detail.peerUid) && (typeof detail.mounterId !== 'string' || !detail.mounterId))
+    || typeof document === 'undefined' || !document.body) {
+    return Promise.resolve(false);
+  }
+  return new Promise(resolve => {
+    const entry = {
+      shareId: detail.shareId,
+      sessionId: detail.sessionId ?? '',
+      role: detail.role,
+      detail,
+      dialog: null,
+      dismiss: null,
+      settled: false,
+      settle(value) {
+        if (this.settled) return;
+        this.settled = true;
+        resolve(value === true);
+      },
+    };
+    pendingMountSasQueue.push(entry);
+    showNextMountSasPrompt();
+  });
+}
+
+export function confirmMountSasOnPage(detail) {
+  if (!detail || typeof detail !== 'object') return Promise.resolve(false);
+  if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.CustomEvent === 'function') {
+    let claimed = false;
+    let responsePromise = null;
+    let activeEvent = null;
+    const eventDetail = {
+      ...detail,
+      get claimed() { return claimed; },
+      respond(value) {
+        if (claimed) return;
+        claimed = true;
+        try { activeEvent?.preventDefault?.(); } catch {}
+        responsePromise = Promise.resolve(value);
+      },
+    };
+    try {
+      activeEvent = new globalThis.CustomEvent('os:mount-sas-confirm', { detail: eventDetail, cancelable: true });
+      globalThis.dispatchEvent(activeEvent);
+    } catch {
+      return Promise.resolve(false);
+    }
+    if (claimed && responsePromise) {
+      return responsePromise.then(ok => ok === true, () => false);
+    }
+    if (activeEvent.defaultPrevented) {
+      return Promise.resolve(false);
+    }
+  }
+  if (detail.role === 'owner') {
+    return promptMountSasConfirmation(detail);
+  }
+  return Promise.resolve(false);
+}
+
+export function installDefaultMountSasConfirm() {
+  if (defaultMountSasInstalled || typeof window === 'undefined' || typeof document === 'undefined') {
+    return;
+  }
+  defaultMountSasInstalled = true;
+  // Invoked by `mountTransport` strictly AFTER cancelable `os:mount-sas-confirm`
+  // completes without any higher-priority handler calling `detail.respond(...)`
+  // or `event.preventDefault()`. Never auto-accepts silently.
+  window.addEventListener('os:mount-sas-confirm-default', event => {
+    if (!event || event.defaultPrevented || event.detail?.claimed || typeof event.detail?.respond !== 'function') {
+      return;
+    }
+    if (event.detail.role !== 'owner') return;
+    event.detail.respond(promptMountSasConfirmation(event.detail));
+  });
+  window.addEventListener('os:mount-sas-dismiss', event => {
+    dismissMountSasDialogs(event?.detail ?? null);
+  });
+}
+
+function createSasConfirmBridge() {
+  const { port1, port2 } = new MessageChannel();
+  let closed = false;
+  let activeFilter = null;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    if (activeFilter) {
+      dismissMountSasDialogs(activeFilter);
+      activeFilter = null;
+    }
+    try { port1.close(); } catch {}
+  };
+  port1.onmessage = ({ data }) => {
+    if (closed || !data || typeof data !== 'object') return;
+    if (data.type === 'dismiss' || data.type === 'close') {
+      if (data.shareId || data.sessionId) {
+        dismissMountSasDialogs({ shareId: data.shareId, sessionId: data.sessionId, role: data.role });
+      }
+      close();
+      return;
+    }
+    if (data.type === 'confirm-sas') {
+      const { requestId, type: _t, ...detail } = data;
+      activeFilter = { shareId: detail.shareId, sessionId: detail.sessionId, role: detail.role };
+      void confirmMountSasOnPage(detail).then(
+        confirmed => {
+          activeFilter = null;
+          if (!closed) {
+            try { port1.postMessage({ type: 'sas-decision', requestId, confirmed: confirmed === true }); } catch {}
+          }
+          close();
+        },
+        () => {
+          activeFilter = null;
+          if (!closed) {
+            try { port1.postMessage({ type: 'sas-decision', requestId, confirmed: false }); } catch {}
+          }
+          close();
+        },
+      );
+    }
+  };
+  port1.onmessageerror = close;
+  port1.addEventListener?.('close', close);
+  port1.start?.();
+  return { port: port2, close };
+}
 
 globalThis.loaderStats = { compiled: 0 };
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof globalThis.Worker === 'function') {
+  installDefaultMountSasConfirm();
   // Lazily register the blind Window WebRTC broker only when a Window page actually opens a
   // client-kernel Worker (active on both `/` and `/shell.html`, never during `/console.html?standalone=1`
   // offline boot or inside nested Workers).
   onKernelPort(kport => {
     kport.on('mount-transport-open', ({ id, kind, p2p }) => {
       try {
-        const handle = kind === 'listener'
-          ? mountListener({ p2p: p2p !== false })
-          : mountConnector({ p2p: p2p !== false });
+        const handle = kind === 'sas-confirm'
+          ? createSasConfirmBridge()
+          : kind === 'listener'
+            ? mountListener({
+              p2p: p2p !== false,
+              defaultConfirmSas: detail => (detail?.role === 'owner' ? promptMountSasConfirmation(detail) : null),
+            })
+            : mountConnector({ p2p: p2p !== false });
         void kport.request('gui_mount_transport_port', { id, port: handle.port }, [handle.port]).catch(() => {
           handle.close();
         });
@@ -156,10 +441,12 @@ function createOverlayWebRtcPeer(role) {
 globalThis.addEventListener('os:signal', ({ detail }) => { void kernelCall('deliver_signal', detail).catch(() => {}); });
 globalThis.addEventListener('os:changed', () => { void kernelCall('reconcile').catch(() => {}); });
 globalThis.addEventListener('os:login-changed', event => {
+  dismissMountSasDialogs();
   if (event?.detail?.skipKernelRefresh) return;
   void kernelCall('login_refresh').catch(() => {});
 });
 globalThis.addEventListener('pagehide', event => {
+  dismissMountSasDialogs();
   // Preserve the mounted `os-cowfs` root across bfcache suspension (Codex Finding #16):
   // flush dirty writes without releasing the writer lock or closing the filesystem when
   // `event.persisted` is true; only close & prune on non-persisted page teardown.
