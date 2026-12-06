@@ -7,6 +7,7 @@ mod container;
 mod e2e;
 mod oci;
 mod package;
+mod tls;
 use os_image::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Image, Kind, ML_DSA_87_SEED_LEN, Release,
     RotationSignatures, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,

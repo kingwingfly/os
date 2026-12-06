@@ -1,9 +1,10 @@
 //! Host-native OCI Distribution v1.1 CLI (`cargo xtask oci ...`) built on pure-Rust std
-//! `TcpStream` HTTP/1.1 with zero external HTTP crates (`docs/architecture/contract.md` §2.15; #81).
+//! `TcpStream` HTTP/1.1 + native `rustls` TLS 1.3 (`https://`) with zero external HTTP crates
+//! (`docs/architecture/contract.md` §2.15; #81).
 
+use crate::tls::{self, TlsProfile};
 use abi::Errno;
 use abi::fs::{OpenOptions, Timespec, WriteAt};
-use os_oci::OciReference;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use cowfs::native_sqlite::{NativePackStore, NativeSqliteHeadStore};
@@ -11,35 +12,38 @@ use cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciClient, OciHttpReply, OciPushOptions,
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, OciTransport, SetuidPolicy,
     attach_pqc_signature, export_and_push_oci_image, export_cowfs_oci_tar_layer,
-    import_oci_tar_layers, mirror_oci_artifact, push_cowfs_snapshot,
-    verify_pqc_referrers,
+    import_oci_tar_layers, mirror_oci_artifact, push_cowfs_snapshot, verify_pqc_referrers,
 };
 use cowtree::{VolumeId, WriterMode};
 use os_image::{
     ALG_ML_DSA_87, ML_DSA_87_SEED_LEN, SIGNING_DOMAIN_OCI_ARTIFACT_V3, Trust, key_id_hex,
     mldsa87_public_key_from_seed, sign_mldsa87, unhex,
 };
+use os_oci::OciReference;
+use rustls::ClientConfig;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
-use std::path::Path;
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use vfs::{BoxFuture, Cred, Filesystem};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const OCI_HELP: &str = "\
-cargo xtask oci push-snapshot --store DIR --volume VOL [--snapshot SNAP] --registry URL --ref REPO:TAG [--shard-max N] [AUTH]\n\
-cargo xtask oci pull-snapshot --store DIR --volume VOL [--snapshot NAME] --registry URL --ref REPO:TAG (--trust FILE | --allow-unsigned-dev) [AUTH]\n\
+cargo xtask oci push-snapshot --store DIR --volume VOL [--snapshot SNAP] --registry URL --ref REPO:TAG [--shard-max N] [AUTH] [TLS]\n\
+cargo xtask oci pull-snapshot --store DIR --volume VOL [--snapshot NAME] --registry URL --ref REPO:TAG (--trust FILE | --allow-unsigned-dev) [AUTH] [TLS]\n\
 cargo xtask oci import-tar --store DIR --volume VOL [--snapshot NAME] [--strip-setuid] --tar FILE [--tar FILE ...] [--diff-id SHA256]\n\
 cargo xtask oci export-tar --store DIR --volume VOL [--snapshot SNAP] --out FILE [--uncompressed]\n\
-cargo xtask oci push-tar (--store DIR --volume VOL [--snapshot SNAP] | --root DIR) --registry URL --ref REPO:TAG [--arch ARCH] [--os OS] [--uncompressed] [AUTH]\n\
-cargo xtask oci sign --registry URL --ref REPO:TAG --key-file FILE [AUTH]\n\
-cargo xtask oci verify --registry URL --ref REPO:TAG --trust FILE [AUTH]\n\
-cargo xtask oci mirror --src-registry URL --src-ref REPO:TAG --dst-registry URL --dst-ref REPO:TAG [--referrers] [SRC/DST AUTH]\n\
-AUTH: [--user U --password P] | [--token T --instance I]";
+cargo xtask oci push-tar (--store DIR --volume VOL [--snapshot SNAP] | --root DIR) --registry URL --ref REPO:TAG [--arch ARCH] [--os OS] [--uncompressed] [AUTH] [TLS]\n\
+cargo xtask oci sign --registry URL --ref REPO:TAG --key-file FILE [AUTH] [TLS]\n\
+cargo xtask oci verify --registry URL --ref REPO:TAG --trust FILE [AUTH] [TLS]\n\
+cargo xtask oci mirror --src-registry URL --src-ref REPO:TAG --dst-registry URL --dst-ref REPO:TAG [--referrers] [SRC/DST AUTH] [SRC/DST TLS]\n\
+AUTH: [--user U --password P] | [--token T --instance I]\n\
+TLS:  [--tls-profile third-party|os-strict] [--ca-cert FILE] (os-strict requires --ca-cert)";
 
 #[derive(Clone, Debug, Default)]
 pub struct NativeAuth {
@@ -49,23 +53,70 @@ pub struct NativeAuth {
     pub instance: Option<String>,
 }
 
-/// Pure-Rust `std::net::TcpStream` HTTP/1.1 [`OciTransport`] for local/host registries.
+impl NativeAuth {
+    fn has_credentials(&self) -> bool {
+        (self.token.is_some() && self.instance.is_some())
+            || (self.user.is_some() && self.password.is_some())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// Pure-Rust `std::net::TcpStream` HTTP/1.1 + native `rustls` TLS 1.3 [`OciTransport`] for
+/// local and remote OCI Distribution v1.1 registries.
 pub struct NativeOciTransport {
+    base_scheme: Scheme,
     base_host: String,
     base_port: u16,
     auth: NativeAuth,
+    tls_config: Option<Arc<ClientConfig>>,
 }
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
+const MAX_RESPONSE_HEADERS: usize = 512;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const IO_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl NativeOciTransport {
     pub fn new(base_url: &str, auth: NativeAuth) -> Result<Self> {
-        let (host, port, _) = parse_http_url(base_url)?;
+        let (scheme, host, port, _) = parse_http_url(base_url)?;
+        if scheme == Scheme::Https {
+            tls::parse_server_name(&host)?;
+        }
+        if scheme == Scheme::Http && !is_loopback_host(&host) && auth.has_credentials() {
+            return Err(format!(
+                "refusing to transmit registry credentials over cleartext http:// to non-loopback host '{host}' (use https://)"
+            )
+            .into());
+        }
         Ok(Self {
+            base_scheme: scheme,
             base_host: host,
             base_port: port,
             auth,
+            tls_config: None,
         })
+    }
+
+    /// Override the TLS 1.3 [`ClientConfig`] used for `https://` requests (defaults to
+    /// [`tls::third_party_tls_config`]`(None)` when unset).
+    pub fn with_tls_config(mut self, tls_config: Arc<ClientConfig>) -> Self {
+        self.tls_config = Some(tls_config);
+        self
     }
 
     fn execute(
@@ -75,40 +126,53 @@ impl NativeOciTransport {
         headers: &[(String, String)],
         body: &[u8],
     ) -> vfs::Result<OciHttpReply> {
-        if method.bytes().any(|b| matches!(b, b'\r' | b'\n' | b' '))
-            || url.bytes().any(|b| matches!(b, b'\r' | b'\n'))
+        if !is_valid_http_token(method)
+            || url.is_empty()
+            || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#')
         {
             return Err(Errno::EINVAL);
         }
-        let (host, port, path_and_query) = if url.starts_with("http://") {
+        let (scheme, host, port, path_and_query) = if has_http_or_https_scheme(url) {
             parse_http_url(url).map_err(|_| Errno::EINVAL)?
+        } else if url.starts_with("//") {
+            return Err(Errno::EINVAL);
         } else if url.starts_with('/') {
-            (self.base_host.clone(), self.base_port, url.to_string())
+            (
+                self.base_scheme,
+                self.base_host.clone(),
+                self.base_port,
+                url.to_string(),
+            )
         } else {
             return Err(Errno::EPROTONOSUPPORT);
         };
-        let same_origin = host.eq_ignore_ascii_case(&self.base_host) && port == self.base_port;
+
+        // Never allow downgrading an https:// base transport to cleartext http://.
+        if self.base_scheme == Scheme::Https && scheme == Scheme::Http {
+            return Err(Errno::EACCES);
+        }
+
+        let same_origin = scheme == self.base_scheme
+            && hosts_match(&host, &self.base_host)
+            && port == self.base_port;
         for (k, v) in headers {
-            if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | b':'))
-                || v.bytes().any(|b| matches!(b, b'\r' | b'\n'))
+            if !is_valid_header_name(k)
+                || k.eq_ignore_ascii_case("host")
+                || v.bytes().any(|b| b < 0x20 || b == 0x7f)
             {
                 return Err(Errno::EINVAL);
             }
-            if !same_origin
-                && (k.eq_ignore_ascii_case("authorization")
-                    || k.eq_ignore_ascii_case("x-process-token")
-                    || k.eq_ignore_ascii_case("x-os-instance"))
-            {
+            if !same_origin && is_cross_origin_restricted_header(k) {
+                return Err(Errno::EACCES);
+            }
+            if scheme == Scheme::Http && !is_loopback_host(&host) && is_sensitive_auth_header(k) {
                 return Err(Errno::EACCES);
             }
         }
 
-        let mut stream = TcpStream::connect((host.as_str(), port)).map_err(|_| Errno::ENOTCONN)?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-
+        let host_header = format_host_header(scheme, &host, port);
         let mut req = format!(
-            "{method} {path_and_query} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n"
+            "{method} {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n"
         );
         let mut has_len = false;
         for (k, v) in headers {
@@ -125,81 +189,263 @@ impl NativeOciTransport {
         }
         req.push_str("\r\n");
 
-        stream
-            .write_all(req.as_bytes())
-            .map_err(|_| Errno::ENOTCONN)?;
-        if !body.is_empty() {
-            stream.write_all(body).map_err(|_| Errno::ENOTCONN)?;
-        }
-        stream.flush().map_err(|_| Errno::ENOTCONN)?;
-
-        let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader.read_line(&mut status_line).map_err(|_| Errno::EIO)?;
-        let mut parts = status_line.split_ascii_whitespace();
-        let _http_ver = parts.next().ok_or(Errno::EIO)?;
-        let status: u16 = parts
-            .next()
-            .and_then(|s| s.parse().ok())
-            .ok_or(Errno::EIO)?;
-
-        let mut resp_headers: Vec<(String, String)> = Vec::new();
-        let mut content_length: Option<usize> = None;
-        let mut chunked = false;
-        loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(|_| Errno::EIO)?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
+        match scheme {
+            Scheme::Http => {
+                let mut stream = connect_tcp(&host, port)?;
+                let reply = round_trip_http(&mut stream, method, req.as_bytes(), body)?;
+                let _ = stream.shutdown(Shutdown::Both);
+                Ok(reply)
             }
-            let trimmed = line.trim_end_matches(['\r', '\n']);
-            if let Some((k, v)) = trimmed.split_once(':') {
-                let key = k.trim().to_string();
-                let val = v.trim().to_string();
-                if key.eq_ignore_ascii_case("content-length") {
-                    content_length = val.parse().ok();
-                } else if key.eq_ignore_ascii_case("transfer-encoding")
-                    && val.to_ascii_lowercase().contains("chunked")
-                {
-                    chunked = true;
+            Scheme::Https => {
+                let tls_cfg = match &self.tls_config {
+                    Some(cfg) => Arc::clone(cfg),
+                    None => tls::third_party_tls_config(None).map_err(|_| Errno::EIO)?,
+                };
+                let server_name = tls::parse_server_name(&host).map_err(|_| Errno::EINVAL)?;
+                let tcp = connect_tcp(&host, port)?;
+                let conn =
+                    rustls::ClientConnection::new(tls_cfg, server_name).map_err(|_| Errno::EIO)?;
+                let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+                while tls_stream.conn.is_handshaking() {
+                    tls_stream
+                        .conn
+                        .complete_io(&mut tls_stream.sock)
+                        .map_err(|e| {
+                            if e.kind() == ErrorKind::InvalidData {
+                                Errno::EACCES
+                            } else {
+                                Errno::ENOTCONN
+                            }
+                        })?;
                 }
-                resp_headers.push((key, val));
+                let reply = round_trip_http(&mut tls_stream, method, req.as_bytes(), body)?;
+                // Graceful TLS shutdown: emit close_notify without blocking on peer EOF.
+                tls_stream.conn.send_close_notify();
+                while tls_stream.conn.wants_write() {
+                    if tls_stream.conn.write_tls(&mut tls_stream.sock).is_err() {
+                        break;
+                    }
+                }
+                let _ = tls_stream.sock.flush();
+                let _ = tls_stream.sock.shutdown(Shutdown::Both);
+                Ok(reply)
             }
         }
-
-        let resp_body = if method.eq_ignore_ascii_case("HEAD")
-            || status == 204
-            || status == 304
-            || (100..200).contains(&status)
-        {
-            Vec::new()
-        } else if chunked {
-            read_chunked_body(&mut reader)?
-        } else if let Some(len) = content_length {
-            if len > MAX_HTTP_BODY_BYTES {
-                return Err(Errno::EFBIG);
-            }
-            let mut buf = vec![0u8; len];
-            reader.read_exact(&mut buf).map_err(|_| Errno::EIO)?;
-            buf
-        } else {
-            let mut buf = Vec::new();
-            reader
-                .take((MAX_HTTP_BODY_BYTES as u64) + 1)
-                .read_to_end(&mut buf)
-                .map_err(|_| Errno::EIO)?;
-            if buf.len() > MAX_HTTP_BODY_BYTES {
-                return Err(Errno::EFBIG);
-            }
-            buf
-        };
-
-        Ok(OciHttpReply {
-            status,
-            headers: resp_headers,
-            body: resp_body,
-        })
     }
+}
+
+fn connect_tcp(host: &str, port: u16) -> vfs::Result<TcpStream> {
+    let addrs = (host, port)
+        .to_socket_addrs()
+        .map_err(|_| Errno::ENOTCONN)?;
+    for addr in addrs {
+        if let Ok(stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            return Ok(stream);
+        }
+    }
+    Err(Errno::ENOTCONN)
+}
+
+fn round_trip_http<S: Read + Write>(
+    stream: &mut S,
+    method: &str,
+    req_head: &[u8],
+    body: &[u8],
+) -> vfs::Result<OciHttpReply> {
+    stream.write_all(req_head).map_err(|_| Errno::ENOTCONN)?;
+    if !body.is_empty() {
+        stream.write_all(body).map_err(|_| Errno::ENOTCONN)?;
+    }
+    stream.flush().map_err(|_| Errno::ENOTCONN)?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    if read_bounded_line(&mut reader, &mut status_line, MAX_HEADER_LINE_BYTES)? == 0 {
+        return Err(Errno::EIO);
+    }
+    let mut parts = status_line.split_ascii_whitespace();
+    let http_ver = parts.next().ok_or(Errno::EIO)?;
+    if !http_ver.starts_with("HTTP/1.") {
+        return Err(Errno::EIO);
+    }
+    let status: u16 = parts
+        .next()
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse().ok())
+        .filter(|&code| (100..=599).contains(&code))
+        .ok_or(Errno::EIO)?;
+
+    let mut resp_headers: Vec<(String, String)> = Vec::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = read_bounded_line(&mut reader, &mut line, MAX_HEADER_LINE_BYTES)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if resp_headers.len() >= MAX_RESPONSE_HEADERS {
+            return Err(Errno::EIO);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_string();
+            let val = v.trim().to_string();
+            if key.eq_ignore_ascii_case("content-length") {
+                let parsed: usize = val.parse().map_err(|_| Errno::EIO)?;
+                if let Some(prev) = content_length
+                    && prev != parsed
+                {
+                    return Err(Errno::EIO);
+                }
+                content_length = Some(parsed);
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.to_ascii_lowercase().contains("chunked")
+            {
+                chunked = true;
+            }
+            resp_headers.push((key, val));
+        }
+    }
+
+    let resp_body = if method.eq_ignore_ascii_case("HEAD")
+        || status == 204
+        || status == 304
+        || (100..200).contains(&status)
+    {
+        Vec::new()
+    } else if chunked {
+        read_chunked_body(&mut reader)?
+    } else if let Some(len) = content_length {
+        if len > MAX_HTTP_BODY_BYTES {
+            return Err(Errno::EFBIG);
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf).map_err(|_| Errno::EIO)?;
+        buf
+    } else {
+        let mut buf = Vec::new();
+        reader
+            .take((MAX_HTTP_BODY_BYTES as u64) + 1)
+            .read_to_end(&mut buf)
+            .map_err(|_| Errno::EIO)?;
+        if buf.len() > MAX_HTTP_BODY_BYTES {
+            return Err(Errno::EFBIG);
+        }
+        buf
+    };
+
+    Ok(OciHttpReply {
+        status,
+        headers: resp_headers,
+        body: resp_body,
+    })
+}
+
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    out: &mut String,
+    max_bytes: usize,
+) -> vfs::Result<usize> {
+    out.clear();
+    let mut raw = Vec::new();
+    let n = reader
+        .take((max_bytes as u64) + 1)
+        .read_until(b'\n', &mut raw)
+        .map_err(|_| Errno::EIO)?;
+    if raw.len() > max_bytes {
+        return Err(Errno::EIO);
+    }
+    let text = String::from_utf8(raw).map_err(|_| Errno::EIO)?;
+    *out = text;
+    Ok(n)
+}
+
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+fn is_valid_header_name(s: &str) -> bool {
+    is_valid_http_token(s)
+}
+
+fn is_sensitive_auth_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("x-process-token")
+}
+
+fn is_cross_origin_restricted_header(name: &str) -> bool {
+    is_sensitive_auth_header(name) || name.eq_ignore_ascii_case("x-os-instance")
+}
+
+fn hosts_match(a: &str, b: &str) -> bool {
+    let na = a.strip_suffix('.').unwrap_or(a);
+    let nb = b.strip_suffix('.').unwrap_or(b);
+    na.eq_ignore_ascii_case(nb)
+}
+
+/// Returns `true` only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`,
+/// `::ffff:127.0.0.0/8`), where local cleartext development/test registries are permitted.
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if trimmed
+        .strip_suffix('.')
+        .unwrap_or(trimmed)
+        .eq_ignore_ascii_case("localhost")
+    {
+        return true;
+    }
+    match trimmed.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
+fn format_host_header(scheme: Scheme, host: &str, port: u16) -> String {
+    let formatted_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == scheme.default_port() {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{port}")
+    }
+}
+
+fn has_http_or_https_scheme(url: &str) -> bool {
+    (url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://"))
+        || (url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://"))
 }
 
 impl OciTransport for NativeOciTransport {
@@ -228,44 +474,94 @@ impl OciTransport for NativeOciTransport {
     }
 }
 
-fn parse_http_url(url: &str) -> Result<(String, u16, String)> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("only http:// URLs are supported by xtask oci (got {url})"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].to_string()),
+fn parse_http_url(url: &str) -> Result<(Scheme, String, u16, String)> {
+    if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
+        return Err(format!("invalid characters in URL {url:?}").into());
+    }
+    let (scheme, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
+        (Scheme::Https, &url[8..])
+    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
+        (Scheme::Http, &url[7..])
+    } else {
+        return Err(format!("only http:// and https:// URLs are supported by xtask oci (got {url})").into());
+    };
+    let (authority, path) = match rest.find(['/', '?']) {
+        Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
+        Some(idx) => (&rest[..idx], format!("/{}", &rest[idx..])),
         None => (rest, "/".to_string()),
     };
-    let (host, port) = match authority.rsplit_once(':') {
-        Some((h, p)) if !h.contains(']') || authority.contains("]:") => {
-            (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>()?)
+    if authority.is_empty() {
+        return Err(format!("empty host in URL {url}").into());
+    }
+    if authority.contains('@') || authority.contains('\\') {
+        return Err(format!("invalid authority in URL {url}").into());
+    }
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_raw, tail)) = after_open.split_once(']') else {
+            return Err(format!("unclosed IPv6 bracket in URL {url}").into());
+        };
+        let v6: Ipv6Addr = ipv6_raw
+            .parse()
+            .map_err(|_| format!("invalid IPv6 host in URL {url}"))?;
+        let port = if tail.is_empty() {
+            scheme.default_port()
+        } else if let Some(port_raw) = tail.strip_prefix(':') {
+            parse_nonzero_port(port_raw, url)?
+        } else {
+            return Err(format!("invalid IPv6 authority suffix in URL {url}").into());
+        };
+        (v6.to_string(), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err(format!("unexpected bracket in URL {url}").into());
         }
-        _ => (authority.trim_matches(['[', ']']).to_string(), 80),
+        match authority.rsplit_once(':') {
+            Some((h, p)) => {
+                if h.contains(':') {
+                    return Err(format!("IPv6 literal must be bracketed in URL {url}").into());
+                }
+                (h.to_string(), parse_nonzero_port(p, url)?)
+            }
+            None => (authority.to_string(), scheme.default_port()),
+        }
     };
     if host.is_empty() {
         return Err(format!("empty host in URL {url}").into());
     }
-    Ok((host, port, path))
+    Ok((scheme, host, port, path))
+}
+
+fn parse_nonzero_port(raw: &str, url: &str) -> Result<u16> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid port '{raw}' in URL {url}").into());
+    }
+    let port: u16 = raw
+        .parse()
+        .map_err(|_| format!("invalid port '{raw}' in URL {url}"))?;
+    if port == 0 {
+        return Err(format!("port 0 is not allowed in URL {url}").into());
+    }
+    Ok(port)
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> vfs::Result<Vec<u8>> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
-        if reader.read_line(&mut size_line).map_err(|_| Errno::EIO)? == 0 {
+        if read_bounded_line(reader, &mut size_line, MAX_HEADER_LINE_BYTES)? == 0 {
             return Err(Errno::EIO);
         }
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16).map_err(|_| Errno::EIO)?;
         if chunk_len == 0 {
-            loop {
+            for _ in 0..=MAX_RESPONSE_HEADERS {
                 let mut trailer = String::new();
-                let n = reader.read_line(&mut trailer).map_err(|_| Errno::EIO)?;
+                let n = read_bounded_line(reader, &mut trailer, MAX_HEADER_LINE_BYTES)?;
                 if n == 0 || trailer == "\r\n" || trailer == "\n" {
-                    break;
+                    return Ok(out);
                 }
             }
-            break;
+            return Err(Errno::EIO);
         }
         let start = out.len();
         let end = start.checked_add(chunk_len).ok_or(Errno::EFBIG)?;
@@ -278,8 +574,10 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> vfs::Result<Vec<u8>> {
             .map_err(|_| Errno::EIO)?;
         let mut crlf = [0u8; 2];
         reader.read_exact(&mut crlf).map_err(|_| Errno::EIO)?;
+        if crlf != *b"\r\n" {
+            return Err(Errno::EIO);
+        }
     }
-    Ok(out)
 }
 
 fn now_timespec() -> Timespec {
@@ -424,6 +722,70 @@ fn parse_bool_flag(opts: &BTreeMap<String, Vec<String>>, flag: &str) -> Result<b
     Ok(parsed)
 }
 
+fn get_unique_opt<'a>(
+    opts: &'a BTreeMap<String, Vec<String>>,
+    flag: &str,
+) -> Result<Option<&'a str>> {
+    let Some(vals) = opts.get(flag) else {
+        return Ok(None);
+    };
+    if vals.len() > 1 {
+        return Err(format!("duplicate option {flag}").into());
+    }
+    Ok(vals.first().map(String::as_str))
+}
+
+fn parse_tls_options(
+    opts: &BTreeMap<String, Vec<String>>,
+    prefix: &str,
+) -> Result<(TlsProfile, Option<PathBuf>)> {
+    let profile_flag = format!("--{prefix}tls-profile");
+    let ca_flag = format!("--{prefix}ca-cert");
+    let raw_profile = match get_unique_opt(opts, &profile_flag)? {
+        Some(v) => Some(v),
+        None if !prefix.is_empty() => get_unique_opt(opts, "--tls-profile")?,
+        None => None,
+    };
+    let profile = match raw_profile {
+        Some(raw) => TlsProfile::parse(raw).map_err(Box::<dyn std::error::Error>::from)?,
+        None => TlsProfile::ThirdParty,
+    };
+    let raw_ca = match get_unique_opt(opts, &ca_flag)? {
+        Some(v) => Some(v),
+        None if !prefix.is_empty() => get_unique_opt(opts, "--ca-cert")?,
+        None => None,
+    };
+    if let Some(path) = raw_ca
+        && path.is_empty()
+    {
+        return Err(format!("empty value for {ca_flag}").into());
+    }
+    if profile == TlsProfile::OsStrict && raw_ca.is_none() {
+        let required_ca = if prefix.is_empty() {
+            "--ca-cert".to_string()
+        } else {
+            format!("--{prefix}ca-cert (or --ca-cert)")
+        };
+        return Err(format!(
+            "{profile_flag} os-strict requires {required_ca} <path> (pinned ML-DSA-87 trust anchor)"
+        )
+        .into());
+    }
+    Ok((profile, raw_ca.map(PathBuf::from)))
+}
+
+fn build_transport_from_opts(
+    registry: &str,
+    auth: NativeAuth,
+    opts: &BTreeMap<String, Vec<String>>,
+    prefix: &str,
+) -> Result<NativeOciTransport> {
+    let (profile, ca_cert) = parse_tls_options(opts, prefix)?;
+    let tls_cfg = tls::client_config_for_profile(profile, ca_cert.as_deref())
+        .map_err(Box::<dyn std::error::Error>::from)?;
+    Ok(NativeOciTransport::new(registry, auth)?.with_tls_config(tls_cfg))
+}
+
 pub fn run(args: Vec<String>) -> Result<()> {
     let Some((sub, rest)) = args.split_first() else {
         println!("{OCI_HELP}");
@@ -458,7 +820,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let allow_public_unencrypted = parse_bool_flag(&opts, "--allow-public-unencrypted")?;
             let client = OciClient::new(
                 registry,
-                Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
+                Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
             let resp = run_sync(push_cowfs_snapshot(
                 &*head,
@@ -495,7 +857,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             }
             let client = OciClient::new(
                 registry,
-                Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
+                Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
             let resp = run_sync(cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
                 &client,
@@ -517,6 +879,11 @@ pub fn run(args: Vec<String>) -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         "import-tar" => {
+            if opts.contains_key("--tls-profile") || opts.contains_key("--ca-cert") {
+                let (profile, ca_cert) = parse_tls_options(&opts, "")?;
+                let _ = tls::client_config_for_profile(profile, ca_cert.as_deref())
+                    .map_err(Box::<dyn std::error::Error>::from)?;
+            }
             let (head, packs) = open_native_stores(Path::new(req("--store")?))?;
             let vol = VolumeId(req("--volume")?.to_string());
             let tar_paths = opts.get("--tar").ok_or("missing required option --tar")?;
@@ -565,6 +932,11 @@ pub fn run(args: Vec<String>) -> Result<()> {
             );
         }
         "export-tar" => {
+            if opts.contains_key("--tls-profile") || opts.contains_key("--ca-cert") {
+                let (profile, ca_cert) = parse_tls_options(&opts, "")?;
+                let _ = tls::client_config_for_profile(profile, ca_cert.as_deref())
+                    .map_err(Box::<dyn std::error::Error>::from)?;
+            }
             let (head, packs) = open_native_stores(Path::new(req("--store")?))?;
             let vol = VolumeId(req("--volume")?.to_string());
             let mode = match get("--snapshot") {
@@ -598,7 +970,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
             let client = OciClient::new(
                 registry,
-                Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
+                Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
             let export_opts = OciTarExportOptions {
                 compress: !parse_bool_flag(&opts, "--uncompressed")?,
@@ -677,7 +1049,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let mut seed = load_mldsa87_seed(Path::new(req("--key-file")?))?;
             let client = OciClient::new(
                 registry,
-                Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
+                Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
             let (subject_digest, subject_mt, subject_bytes) =
                 run_sync(client.get_manifest(&oci_ref.repo, &oci_ref.reference))?;
@@ -711,7 +1083,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let trust = Trust::parse(&fs::read(req("--trust")?)?)?;
             let client = OciClient::new(
                 registry,
-                Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
+                Rc::new(build_transport_from_opts(registry, auth_for(""), &opts, "")?),
             );
             let (subject_digest, key_id) = run_sync(verify_pqc_referrers(
                 &client,
@@ -736,11 +1108,21 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let dst_ref = OciReference::parse(req("--dst-ref")?).ok_or("invalid --dst-ref")?;
             let src_client = OciClient::new(
                 src_reg,
-                Rc::new(NativeOciTransport::new(src_reg, auth_for("src-"))?),
+                Rc::new(build_transport_from_opts(
+                    src_reg,
+                    auth_for("src-"),
+                    &opts,
+                    "src-",
+                )?),
             );
             let dst_client = OciClient::new(
                 dst_reg,
-                Rc::new(NativeOciTransport::new(dst_reg, auth_for("dst-"))?),
+                Rc::new(build_transport_from_opts(
+                    dst_reg,
+                    auth_for("dst-"),
+                    &opts,
+                    "dst-",
+                )?),
             );
             let digest = run_sync(mirror_oci_artifact(
                 &src_client,
@@ -807,5 +1189,462 @@ mod tests {
                 parse_cli_opts(&sv(&[&format!("{flag}=bogus"), &format!("{flag}=true")])).unwrap();
             assert!(parse_bool_flag(&bad_then_good, flag).is_err());
         }
+    }
+
+    #[test]
+    fn url_parsing_and_host_header_elide_default_ports_and_preserve_ipv6() {
+        let (s, h, p, path) = parse_http_url("https://registry.example.com/v2/").unwrap();
+        assert_eq!((s, h.as_str(), p, path.as_str()), (Scheme::Https, "registry.example.com", 443, "/v2/"));
+        assert_eq!(format_host_header(s, &h, p), "registry.example.com");
+
+        let (s, h, p, path) = parse_http_url("https://registry.example.com:8443/v2/app").unwrap();
+        assert_eq!((s, h.as_str(), p, path.as_str()), (Scheme::Https, "registry.example.com", 8443, "/v2/app"));
+        assert_eq!(format_host_header(s, &h, p), "registry.example.com:8443");
+
+        let (s, h, p, path) = parse_http_url("http://127.0.0.1?q=1").unwrap();
+        assert_eq!((s, h.as_str(), p, path.as_str()), (Scheme::Http, "127.0.0.1", 80, "/?q=1"));
+        assert_eq!(format_host_header(s, &h, p), "127.0.0.1");
+
+        let (s, h, p, path) = parse_http_url("https://[::1]/v2/").unwrap();
+        assert_eq!((s, h.as_str(), p, path.as_str()), (Scheme::Https, "::1", 443, "/v2/"));
+        assert_eq!(format_host_header(s, &h, p), "[::1]");
+
+        let (s, h, p, _) = parse_http_url("https://[::1]:9443/v2/").unwrap();
+        assert_eq!(format_host_header(s, &h, p), "[::1]:9443");
+
+        for bad in [
+            "ftp://example.com/v2/",
+            "https://user:pass@example.com/v2/",
+            "https://example.com:0/v2/",
+            "https://[::1/v2/",
+            "https://::1/v2/",
+            "https://example.com/v2/\r\nX-Injected: 1",
+            "https://example.com/v2/\x00",
+            "https://example.com/v2/#frag",
+            "https://example.com\\evil/v2/",
+        ] {
+            assert!(parse_http_url(bad).is_err(), "expected URL rejection for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn loopback_host_classification() {
+        for allowed in [
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "127.0.0.1",
+            "127.255.254.1",
+            "::1",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "[::ffff:127.0.0.42]",
+        ] {
+            assert!(is_loopback_host(allowed), "expected loopback for {allowed:?}");
+        }
+        for remote in [
+            "registry.example.com",
+            "evil.localhost",
+            "localhost.evil.com",
+            "10.0.0.1",
+            "192.168.1.1",
+            "128.0.0.1",
+            "::",
+            "::ffff:10.0.0.1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_loopback_host(remote), "expected non-loopback for {remote:?}");
+        }
+    }
+
+    #[test]
+    fn tls_cli_option_parsing_and_os_strict_requires_ca_cert() {
+        let empty = parse_cli_opts(&sv(&[])).unwrap();
+        assert_eq!(parse_tls_options(&empty, "").unwrap(), (TlsProfile::ThirdParty, None));
+
+        let missing_ca = parse_cli_opts(&sv(&["--tls-profile", "os-strict"])).unwrap();
+        let err = parse_tls_options(&missing_ca, "").unwrap_err().to_string();
+        assert!(err.contains("--ca-cert"), "unexpected error: {err}");
+
+        let strict_alias_missing = parse_cli_opts(&sv(&["--tls-profile=strict"])).unwrap();
+        assert!(parse_tls_options(&strict_alias_missing, "").is_err());
+
+        let strict_ok =
+            parse_cli_opts(&sv(&["--tls-profile", "os-strict", "--ca-cert", "/tmp/ca.pem"]))
+                .unwrap();
+        assert_eq!(
+            parse_tls_options(&strict_ok, "").unwrap(),
+            (TlsProfile::OsStrict, Some(PathBuf::from("/tmp/ca.pem")))
+        );
+
+        let third_party_ca =
+            parse_cli_opts(&sv(&["--tls-profile=third-party", "--ca-cert=/tmp/extra.pem"]))
+                .unwrap();
+        assert_eq!(
+            parse_tls_options(&third_party_ca, "").unwrap(),
+            (TlsProfile::ThirdParty, Some(PathBuf::from("/tmp/extra.pem")))
+        );
+
+        let bogus = parse_cli_opts(&sv(&["--tls-profile", "tls12"])).unwrap();
+        assert!(parse_tls_options(&bogus, "").is_err());
+
+        let dup =
+            parse_cli_opts(&sv(&["--tls-profile", "third-party", "--tls-profile", "os-strict"]))
+                .unwrap();
+        assert!(parse_tls_options(&dup, "").is_err());
+
+        // Mirror inherits shared --tls-profile / --ca-cert unless overridden per side.
+        let mirror_opts = parse_cli_opts(&sv(&[
+            "--tls-profile",
+            "os-strict",
+            "--ca-cert",
+            "/etc/os/ca.pem",
+            "--dst-tls-profile",
+            "third-party",
+        ]))
+        .unwrap();
+        assert_eq!(
+            parse_tls_options(&mirror_opts, "src-").unwrap(),
+            (TlsProfile::OsStrict, Some(PathBuf::from("/etc/os/ca.pem")))
+        );
+        assert_eq!(
+            parse_tls_options(&mirror_opts, "dst-").unwrap(),
+            (TlsProfile::ThirdParty, Some(PathBuf::from("/etc/os/ca.pem")))
+        );
+
+        let mirror_src_missing_ca = parse_cli_opts(&sv(&[
+            "--src-tls-profile",
+            "os-strict",
+            "--dst-ca-cert",
+            "/etc/os/dst.pem",
+        ]))
+        .unwrap();
+        assert!(parse_tls_options(&mirror_src_missing_ca, "src-").is_err());
+    }
+
+    #[test]
+    fn refuses_cleartext_non_loopback_auth_downgrade_cross_origin_and_crlf() {
+        let authed = NativeAuth {
+            user: Some("alice".into()),
+            password: Some("secret".into()),
+            ..NativeAuth::default()
+        };
+        assert!(NativeOciTransport::new("http://registry.example.com", authed.clone()).is_err());
+
+        let token_authed = NativeAuth {
+            token: Some("tok".into()),
+            instance: Some("inst".into()),
+            ..NativeAuth::default()
+        };
+        assert!(NativeOciTransport::new("http://10.0.0.5:5000", token_authed).is_err());
+
+        // Direct Authorization header to non-loopback http:// must fail BEFORE connecting.
+        let plain_remote =
+            NativeOciTransport::new("http://registry.example.com", NativeAuth::default()).unwrap();
+        assert_eq!(
+            plain_remote
+                .execute(
+                    "GET",
+                    "/v2/",
+                    &[("Authorization".into(), "Bearer secret".into())],
+                    &[],
+                )
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            plain_remote
+                .execute(
+                    "GET",
+                    "/v2/",
+                    &[("X-Process-Token".into(), "secret".into())],
+                    &[],
+                )
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // https:// base transport refuses downgrade to http:// and cross-origin Authorization.
+        let https_remote =
+            NativeOciTransport::new("https://registry.example.com", authed).unwrap();
+        assert_eq!(
+            https_remote
+                .execute("GET", "http://registry.example.com/v2/", &[], &[])
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            https_remote
+                .execute(
+                    "GET",
+                    "https://other.example.com/v2/",
+                    &[("Authorization".into(), "Bearer secret".into())],
+                    &[],
+                )
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // CRLF and control characters in method, URL, and headers are rejected.
+        assert_eq!(
+            https_remote.execute("GET\r\n", "/v2/", &[], &[]).unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            https_remote
+                .execute("GET", "/v2/\r\nX-Evil: 1", &[], &[])
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            https_remote
+                .execute("GET", "//evil.example.com/v2/", &[], &[])
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            https_remote
+                .execute("GET", "/v2/", &[("X-Bad\r\n".into(), "v".into())], &[])
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            https_remote
+                .execute("GET", "/v2/", &[("X-Ok".into(), "bad\x00val".into())], &[])
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert_eq!(
+            https_remote
+                .execute("GET", "/v2/", &[("Host".into(), "spoof.example".into())], &[])
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+    }
+
+    #[test]
+    fn allows_cleartext_loopback_http_with_authorization() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut req_lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                req_lines.push(line);
+            }
+            let body = b"{\"ok\":true}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+            sock.write_all(body).unwrap();
+            sock.flush().unwrap();
+            req_lines
+        });
+
+        let auth = NativeAuth {
+            user: Some("dev".into()),
+            password: Some("pass".into()),
+            ..NativeAuth::default()
+        };
+        let transport = NativeOciTransport::new(&format!("http://127.0.0.1:{port}"), auth).unwrap();
+        let hdrs = transport.token_auth_headers();
+        let reply = transport.execute("GET", "/v2/", &hdrs, &[]).unwrap();
+        let req_lines = server.join().unwrap();
+
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"{\"ok\":true}");
+        assert!(
+            req_lines
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(&format!("Host: 127.0.0.1:{port}\r\n"))),
+            "missing expected Host header: {req_lines:?}"
+        );
+        assert!(
+            req_lines
+                .iter()
+                .any(|l| l.starts_with("Authorization: Basic ")),
+            "expected loopback Authorization header: {req_lines:?}"
+        );
+    }
+
+    #[test]
+    fn loopback_https_os_strict_mldsa87_mlkem1024_roundtrip_and_untrusted_rejection() {
+        let bundle = tls::test_certs::generate_mldsa87_self_signed(
+            "localhost",
+            &["localhost"],
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        );
+        let server_cfg =
+            tls::os_strict_server_config(vec![bundle.cert_der.clone()], bundle.key_der).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_cfg_clone = Arc::clone(&server_cfg);
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(server_cfg_clone).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock).unwrap();
+            }
+            let kx = tls.conn.negotiated_key_exchange_group().map(|g| g.name());
+            let cipher = tls.conn.negotiated_cipher_suite();
+            let version = tls.conn.protocol_version();
+
+            let mut reader = BufReader::new(&mut tls);
+            let mut req_lines = Vec::new();
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+                req_lines.push(line);
+            }
+            drop(reader);
+
+            let body = b"{\"schemaVersion\":2,\"pqc\":\"os-strict\"}";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nDocker-Distribution-Api-Version: registry/2.0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            tls.write_all(resp.as_bytes()).unwrap();
+            tls.write_all(body).unwrap();
+            tls.flush().unwrap();
+            tls.conn.send_close_notify();
+            while tls.conn.wants_write() {
+                if tls.conn.write_tls(&mut tls.sock).is_err() {
+                    break;
+                }
+            }
+            let _ = tls.sock.flush();
+            (version, cipher, kx, req_lines)
+        });
+
+        let client_tls = tls::os_strict_tls_config_from_pem(&bundle.cert_pem).unwrap();
+        let transport = NativeOciTransport::new(
+            &format!("https://127.0.0.1:{port}"),
+            NativeAuth {
+                user: Some("pqc".into()),
+                password: Some("secret".into()),
+                ..NativeAuth::default()
+            },
+        )
+        .unwrap()
+        .with_tls_config(client_tls);
+
+        let hdrs = transport.token_auth_headers();
+        let reply = transport.execute("GET", "/v2/", &hdrs, &[]).unwrap();
+        let (version, cipher, kx, req_lines) = server.join().unwrap();
+
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body, b"{\"schemaVersion\":2,\"pqc\":\"os-strict\"}");
+        assert_eq!(version, Some(rustls::ProtocolVersion::TLSv1_3));
+        assert_eq!(
+            cipher,
+            Some(rustls::crypto::aws_lc_rs::cipher_suite::TLS13_AES_256_GCM_SHA384)
+        );
+        assert_eq!(kx, Some(rustls::NamedGroup::MLKEM1024));
+        assert!(
+            req_lines
+                .iter()
+                .any(|l| l.starts_with("Authorization: Basic "))
+        );
+
+        // Untrusted ML-DSA-87 server cert must fail closed during TLS handshake.
+        let untrusted_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let untrusted_port = untrusted_listener.local_addr().unwrap().port();
+        let server_cfg_untrusted = Arc::clone(&server_cfg);
+        let untrusted_server = std::thread::spawn(move || {
+            let Ok((tcp, _)) = untrusted_listener.accept() else {
+                return;
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(server_cfg_untrusted).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 16];
+            let _ = tls.read(&mut buf);
+        });
+
+        let other_ca = tls::test_certs::generate_mldsa87_self_signed(
+            "localhost",
+            &["localhost"],
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        );
+        let wrong_client_tls = tls::os_strict_tls_config_from_pem(&other_ca.cert_pem).unwrap();
+        let wrong_transport = NativeOciTransport::new(
+            &format!("https://127.0.0.1:{untrusted_port}"),
+            NativeAuth::default(),
+        )
+        .unwrap()
+        .with_tls_config(wrong_client_tls);
+
+        let err = wrong_transport.execute("GET", "/v2/", &[], &[]).unwrap_err();
+        let _ = untrusted_server.join();
+        assert_eq!(err, Errno::EACCES, "expected EACCES on untrusted TLS cert");
+
+        // Verify default third_party_tls_config(None) rejects self-signed cert too.
+        let default_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let default_port = default_listener.local_addr().unwrap().port();
+        let server_cfg_default = Arc::clone(&server_cfg);
+        let default_server = std::thread::spawn(move || {
+            let Ok((tcp, _)) = default_listener.accept() else {
+                return;
+            };
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(server_cfg_default).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            let mut buf = [0u8; 16];
+            let _ = tls.read(&mut buf);
+        });
+        let default_transport = NativeOciTransport::new(
+            &format!("https://127.0.0.1:{default_port}"),
+            NativeAuth::default(),
+        )
+        .unwrap();
+        let default_err = default_transport
+            .execute("GET", "/v2/", &[], &[])
+            .unwrap_err();
+        let _ = default_server.join();
+        assert_eq!(
+            default_err,
+            Errno::EACCES,
+            "default third_party trust roots must reject untrusted self-signed cert"
+        );
+
+        // Verify build_transport_from_opts end-to-end with --tls-profile os-strict --ca-cert FILE.
+        let ca_path = std::env::temp_dir().join(format!(
+            "xtask-oci-test-ca-{}-{}.pem",
+            std::process::id(),
+            now_timespec().nsec
+        ));
+        fs::write(&ca_path, &bundle.cert_pem).unwrap();
+        let cli_opts = parse_cli_opts(&sv(&[
+            "--tls-profile",
+            "os-strict",
+            "--ca-cert",
+            ca_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let cli_transport = build_transport_from_opts(
+            &format!("https://127.0.0.1:{default_port}"),
+            NativeAuth::default(),
+            &cli_opts,
+            "",
+        );
+        let _ = fs::remove_file(&ca_path);
+        assert!(cli_transport.is_ok(), "expected os-strict --ca-cert build to succeed");
     }
 }
