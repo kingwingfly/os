@@ -1548,6 +1548,29 @@ pub(crate) fn list_pending_volume_revocations(
     }
 }
 
+/// Add `target_uid` as a manual member of `group_id` inside the caller's active SQLite transaction,
+/// bumping `policy_epoch`, revoking stale credentials, and enqueuing durable volume key revocations
+/// whenever adding the user triggers a group-scoped `deny` policy (H3).
+fn add_org_group_member_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    group_id: &str,
+    target_uid: u32,
+) -> (u64, Option<String>) {
+    let before_snap = snapshot_org_user_volume_access(db, org_id, org_slug, target_uid);
+    db.run(
+        "INSERT OR IGNORE INTO org_group_members(group_id, uid) VALUES(?, ?)",
+        vec![text(group_id), int(target_uid)],
+    );
+    let epoch = crate::iam::bump_policy_epoch(db, org_id);
+    let _ = crate::iam::revoke_stale_org_credentials(db, org_id, epoch, Some(target_uid));
+    let lost = diff_and_enqueue_volume_revocations(db, before_snap);
+    let drain_tenant = (!lost.is_empty()).then(|| org_tenant_name(org_slug));
+    (epoch, drain_tenant)
+}
+
+/// Remove pending revocation outbox row helper separator comment preserved below.
 pub(crate) fn delete_pending_volume_revocation(db: &mut Db, id: &str) {
     if !has_table(db, "pending_volume_revocations") {
         return;
@@ -3224,7 +3247,7 @@ pub async fn handle(
             let Ok(body) = req.json::<GroupMemberReq>().await else {
                 return Ok(Reply::error("Invalid group member request", 400));
             };
-            api::run(state, move |db| {
+            let (reply, revoke_plan) = crate::db::transact(state, move |db| {
                 let caller = match resolve_api_caller(
                     db,
                     proc_token.as_deref(),
@@ -3233,11 +3256,11 @@ pub async fn handle(
                     guest.as_deref(),
                 ) {
                     Ok(Some(c)) => c,
-                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                    Err(r) => return r,
+                    Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if !caller.allows_org(db, &org.id)
                     || caller.forced_ro()
@@ -3252,7 +3275,7 @@ pub async fn handle(
                     )
                     .is_ok()
                 {
-                    return Reply::error("Requires Owner or Admin role", 403);
+                    return ((Reply::error("Requires Owner or Admin role", 403), None), false);
                 }
                 let group_id = format!("grp:{}:{group_slug}", org.slug);
                 if db
@@ -3262,26 +3285,39 @@ pub async fn handle(
                     )
                     .is_empty()
                 {
-                    return Reply::error("Group not found", 404);
+                    return ((Reply::error("Group not found", 404), None), false);
                 }
                 let Some(target) = db.user(&body.username) else {
-                    return Reply::error("Cloud account not found", 404);
+                    return ((Reply::error("Cloud account not found", 404), None), false);
                 };
                 if member_role(db, &org.id, target.id).is_none() {
-                    return Reply::error("Account must be a member of the organization first", 400);
+                    return (
+                        (
+                            Reply::error("Account must be a member of the organization first", 400),
+                            None,
+                        ),
+                        false,
+                    );
                 }
-                db.run(
-                    "INSERT OR IGNORE INTO org_group_members(group_id, uid) VALUES(?, ?)",
-                    vec![text(&group_id), int(target.id)],
-                );
-                let epoch = crate::iam::bump_policy_epoch(db, &org.id);
-                Reply::ok(json!({
-                    "group_id": group_id,
-                    "uid": target.id,
-                    "username": body.username,
-                    "policy_epoch": epoch,
-                }))
-            })
+                let (epoch, tenant) =
+                    add_org_group_member_db(db, &org.id, &org.slug, &group_id, target.id);
+                (
+                    (
+                        Reply::ok(json!({
+                            "group_id": group_id,
+                            "uid": target.id,
+                            "username": body.username,
+                            "policy_epoch": epoch,
+                        })),
+                        tenant,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = revoke_plan {
+                try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         // DELETE /api/cloud/orgs/:org/groups/:group/members/:username
@@ -5269,5 +5305,72 @@ mod security_tests {
         let mut expected_kids = vec![alice_kem, bob_kem, carol_kem];
         expected_kids.sort();
         assert_eq!(lost_wild[0].revoked_recipient_kids, expected_kids);
+    }
+
+    #[test]
+    fn h3_add_group_member_triggers_revocation_on_group_deny_policy() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 2001, "owner_g");
+        crate::test_sql::user(&mut db, 2002, "alice_g");
+        let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
+        db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+            uid: 2002,
+            user_id: "u-alice-g".into(),
+            key_version: 1,
+            kdf_json: None,
+            recovery_salt_b64: None,
+            auth_pk_b64: None,
+            recovery_pk_b64: None,
+            ml_kem_1024_pk_b64: Some(kp_alice.kem_public_key_b64.clone()),
+            ml_dsa_87_pk_b64: Some(kp_alice.public_jwk.pub_b64.clone()),
+            pw_wrapped_at_rest: None,
+            recovery_wrapped_at_rest: None,
+            keyless: false,
+            updated_at: now,
+        });
+        let alice_kem = user_pqc_key_any_lock(&db, 2002).unwrap().kem_kid_hex;
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES(?, 2001, 'owner', ?), (?, 2002, 'editor', ?)",
+            vec![text(DEFAULT_ORG_ID), int(now), text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) VALUES('grp:default:restricted', ?, 'restricted', 'Restricted', ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, created_by, created_at, state) \
+             VALUES('sr:default:default:secret', ?, ?, 'secret', 'Secret', 'cowfs', 'org-default', 'sr_default_default_secret', 2001, ?, 'ready')",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_NS_ID), int(now)],
+        );
+        let rules_json = serde_json::json!([{
+            "denied_principals": ["group:default:restricted"],
+            "exception_principals": [],
+            "denied_permissions": ["volume.read", "volume.write"],
+            "condition": null
+        }])
+        .to_string();
+        db.run(
+            "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+             VALUES('dp-restricted', ?, 'sr:default:default:secret', 'Deny restricted', ?, 2001, ?)",
+            vec![text(DEFAULT_ORG_ID), text(&rules_json), int(now)],
+        );
+        assert!(list_pending_volume_revocations(&db, "org-default", None).is_empty());
+
+        // Adding Alice to `restricted` activates the group deny policy -> MUST enqueue revocation!
+        let (_epoch, drain) = add_org_group_member_db(
+            &mut db,
+            DEFAULT_ORG_ID,
+            DEFAULT_ORG_SLUG,
+            "grp:default:restricted",
+            2002,
+        );
+        assert_eq!(drain.as_deref(), Some("org-default"));
+        let rows = list_pending_volume_revocations(&db, "org-default", None);
+        assert_eq!(rows.len(), 1);
+        let cmd: crate::storage_do::RevokeMemberKeysCmd =
+            serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(cmd.volume_id.as_ref().map(|v| v.0.as_str()), Some("sr_default_default_secret"));
+        assert_eq!(cmd.revoked_recipient_kids, vec![alice_kem]);
     }
 }

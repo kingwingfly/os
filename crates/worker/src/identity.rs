@@ -1675,223 +1675,266 @@ pub async fn handle_top_route(
                 return Ok(Some(Reply::error("OIDC ID token signature verification failed", 401)));
             }
 
-            let reply = api::run(state, move |db| {
-                let now = auth::now();
-                if now >= claims.exp {
-                    return Reply::error("OIDC token expired during verification", 401);
-                }
-                if let Some(p) = &resolved.verified_provider
-                    && get_org_oidc_raw(db, &p.org_id, &p.slug).as_ref() != Some(p)
-                {
-                    return Reply::error("OIDC provider changed during verification", 403);
-                }
-                let existing_link = db
-                    .rows::<OidcLinkRow>(
-                        "SELECT id, uid, provider_scope, issuer, subject, email, linked_at \
-                         FROM user_oidc_links WHERE provider_scope = ? AND issuer = ? AND subject = ?",
-                        vec![text(&resolved.scope_label), text(&claims.iss), text(&claims.sub)],
-                    )
-                    .pop();
-
-                // Mode A: Link this verified OIDC subject to the currently signed-in global user!
-                if body.link_to_current_user {
-                    let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref())
-                    {
-                        Ok(uid) => uid,
-                        Err(r) => return r,
-                    };
-                    if let Some(ref ex) = existing_link
-                        && ex.uid != uid
-                    {
-                        return Reply::error("OIDC identity is already linked to another account", 409);
-                    }
-                    let link_id = existing_link
-                        .as_ref()
-                        .map(|e| e.id.clone())
-                        .unwrap_or_else(|| format!("oidc-{}", &auth::random_token()[..16]));
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
+                let mut drain_tenant: Option<String> = None;
+                let reply = (|| -> Reply {
                     let now = auth::now();
-                    db.run(
-                        "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, email, linked_at) \
-                         VALUES(?, ?, ?, ?, ?, ?, ?) \
-                         ON CONFLICT(provider_scope, issuer, subject) DO UPDATE SET email = excluded.email, provider_scope = excluded.provider_scope",
-                        vec![
-                            text(&link_id),
-                            int(uid),
-                            text(&resolved.scope_label),
-                            text(&claims.iss),
-                            text(&claims.sub),
-                            claims.email.as_deref().into(),
-                            int(now),
-                        ],
-                    );
-                    if let Some(ref oid) = resolved.org_id {
-                        record_audit(
-                            db,
-                            oid,
-                            uid,
-                            &format!("user:{}", db.username(uid)),
-                            "oidc.identity.link",
-                            &resolved.scope_label,
-                            "allow",
-                            &format!("sub={}", claims.sub),
-                        );
+                    if now >= claims.exp {
+                        return Reply::error("OIDC token expired during verification", 401);
                     }
-                    return Reply::ok(json!({
-                        "linked": true,
-                        "link": LinkedOidcIdentityRecord {
-                            id: link_id,
-                            uid,
-                            provider_scope: resolved.scope_label,
-                            issuer: claims.iss,
-                            subject: claims.sub,
-                            email: claims.email,
-                            linked_at: now,
-                        },
-                    }));
-                }
+                    if let Some(p) = &resolved.verified_provider
+                        && get_org_oidc_raw(db, &p.org_id, &p.slug).as_ref() != Some(p)
+                    {
+                        return Reply::error("OIDC provider changed during verification", 403);
+                    }
+                    let existing_link = db
+                        .rows::<OidcLinkRow>(
+                            "SELECT id, uid, provider_scope, issuer, subject, email, linked_at \
+                             FROM user_oidc_links WHERE provider_scope = ? AND issuer = ? AND subject = ?",
+                            vec![text(&resolved.scope_label), text(&claims.iss), text(&claims.sub)],
+                        )
+                        .pop();
 
-                // Mode B: Sign in (or auto-provision global user + link), sync org groups, issue SSO cookie!
-                let (uid, provisioned) = if let Some(link) = existing_link {
-                    let Some((_, u)) = db.user_by_id(link.uid) else {
-                        return Reply::error("Linked cloud account no longer exists", 403);
-                    };
-                    if u.locked {
-                        return Reply::error("Cloud account is locked", 403);
-                    }
-                    (link.uid, false)
-                } else {
-                    if !resolved.auto_provision {
-                        return Reply::error(
-                            "No cloud account linked to this OIDC identity and auto-provisioning is disabled",
-                            403,
-                        );
-                    }
-                    let base = sanitize_oidc_username(
-                        claims.preferred_username.as_deref(),
-                        claims.email.as_deref(),
-                        &claims.sub,
-                    );
-                    let mut chosen = base.clone();
-                    let mut n = 1u32;
-                    while db.user(&chosen).is_some() || db.group(&chosen).is_some() {
-                        chosen = format!("{base}-{n}");
-                        n += 1;
-                    }
-                    let home = format!("/guest/{chosen}");
-                    let gid = db.next_id(Id::Group);
-                    db.set_group(&chosen, gid);
-                    let new_uid = db.next_id(Id::User);
-                    // OIDC auto-provisioned accounts start in explicit `keyless = true` state with
-                    // an immutable `user_id` until enrolled via `POST /api/cloud-auth/enroll-vault`.
-                    db.set_user(
-                        &chosen,
-                        &User {
-                            id: new_uid,
-                            group: gid,
-                            groups: [GUEST].into(),
-                            home: home.clone(),
-                            locked: false,
-                            salt: String::new(),
-                            hash: String::new(),
-                        },
-                    );
-                    db.init_keyless_pqc_user(new_uid, &auth::new_user_id(), auth::now());
-                    let profile = crate::iam::ensure_oslogin_profile(db, new_uid);
-                    let (home_uid, home_gid) = profile
-                        .as_ref()
-                        .map(|p| (p.posix_uid, p.posix_gid))
-                        .unwrap_or((new_uid, gid));
-                    if db.node("/guest").is_some_and(|nd| nd.directory) && db.node(&home).is_none() {
-                        db.set_node(&home, &Node::directory(home_uid, home_gid, 0o700));
-                    }
-                    let link_id = format!("oidc-{}", &auth::random_token()[..16]);
-                    db.run(
-                        "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, email, linked_at) \
-                         VALUES(?, ?, ?, ?, ?, ?, ?)",
-                        vec![
-                            text(&link_id),
-                            int(new_uid),
-                            text(&resolved.scope_label),
-                            text(&claims.iss),
-                            text(&claims.sub),
-                            claims.email.as_deref().into(),
-                            int(auth::now()),
-                        ],
-                    );
-                    (new_uid, true)
-                };
-
-                // Ensure org membership & optional OIDC group-claim -> Org group sync!
-                let mut synced_groups = Vec::new();
-                if let (Some(org_id), Some(org_slug)) =
-                    (resolved.org_id.as_deref(), resolved.org_slug.as_deref())
-                {
-                    let now = auth::now();
-                    let mut changed = member_role(db, org_id, uid).is_none();
-                    if changed {
+                    // Mode A: Link this verified OIDC subject to the currently signed-in global user!
+                    if body.link_to_current_user {
+                        let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref())
+                        {
+                            Ok(uid) => uid,
+                            Err(r) => return r,
+                        };
+                        if let Some(ref ex) = existing_link
+                            && ex.uid != uid
+                        {
+                            return Reply::error("OIDC identity is already linked to another account", 409);
+                        }
+                        let link_id = existing_link
+                            .as_ref()
+                            .map(|e| e.id.clone())
+                            .unwrap_or_else(|| format!("oidc-{}", &auth::random_token()[..16]));
+                        let now = auth::now();
                         db.run(
-                            "INSERT OR IGNORE INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, 'viewer', ?)",
-                            vec![text(org_id), int(uid), int(now)],
+                            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, email, linked_at) \
+                             VALUES(?, ?, ?, ?, ?, ?, ?) \
+                             ON CONFLICT(provider_scope, issuer, subject) DO UPDATE SET email = excluded.email, provider_scope = excluded.provider_scope",
+                            vec![
+                                text(&link_id),
+                                int(uid),
+                                text(&resolved.scope_label),
+                                text(&claims.iss),
+                                text(&claims.sub),
+                                claims.email.as_deref().into(),
+                                int(now),
+                            ],
                         );
+                        if let Some(ref oid) = resolved.org_id {
+                            record_audit(
+                                db,
+                                oid,
+                                uid,
+                                &format!("user:{}", db.username(uid)),
+                                "oidc.identity.link",
+                                &resolved.scope_label,
+                                "allow",
+                                &format!("sub={}", claims.sub),
+                            );
+                        }
+                        return Reply::ok(json!({
+                            "linked": true,
+                            "link": LinkedOidcIdentityRecord {
+                                id: link_id,
+                                uid,
+                                provider_scope: resolved.scope_label,
+                                issuer: claims.iss,
+                                subject: claims.sub,
+                                email: claims.email,
+                                linked_at: now,
+                            },
+                        }));
                     }
-                    if resolved.sync_groups {
-                        let (updated, synced) = reconcile_provider_groups(
+
+                    // Mode B: Sign in (or auto-provision global user + link), sync org groups, issue SSO cookie!
+                    let (uid, provisioned) = if let Some(link) = existing_link {
+                        let Some((_, u)) = db.user_by_id(link.uid) else {
+                            return Reply::error("Linked cloud account no longer exists", 403);
+                        };
+                        if u.locked {
+                            return Reply::error("Cloud account is locked", 403);
+                        }
+                        (link.uid, false)
+                    } else {
+                        if !resolved.auto_provision {
+                            return Reply::error(
+                                "No cloud account linked to this OIDC identity and auto-provisioning is disabled",
+                                403,
+                            );
+                        }
+                        let base = sanitize_oidc_username(
+                            claims.preferred_username.as_deref(),
+                            claims.email.as_deref(),
+                            &claims.sub,
+                        );
+                        let mut chosen = base.clone();
+                        let mut n = 1u32;
+                        while db.user(&chosen).is_some() || db.group(&chosen).is_some() {
+                            chosen = format!("{base}-{n}");
+                            n += 1;
+                        }
+                        let home = format!("/guest/{chosen}");
+                        let gid = db.next_id(Id::Group);
+                        db.set_group(&chosen, gid);
+                        let new_uid = db.next_id(Id::User);
+                        // OIDC auto-provisioned accounts start in explicit `keyless = true` state with
+                        // an immutable `user_id` until enrolled via `POST /api/cloud-auth/enroll-vault`.
+                        db.set_user(
+                            &chosen,
+                            &User {
+                                id: new_uid,
+                                group: gid,
+                                groups: [GUEST].into(),
+                                home: home.clone(),
+                                locked: false,
+                                salt: String::new(),
+                                hash: String::new(),
+                            },
+                        );
+                        db.init_keyless_pqc_user(new_uid, &auth::new_user_id(), auth::now());
+                        let profile = crate::iam::ensure_oslogin_profile(db, new_uid);
+                        let (home_uid, home_gid) = profile
+                            .as_ref()
+                            .map(|p| (p.posix_uid, p.posix_gid))
+                            .unwrap_or((new_uid, gid));
+                        if db.node("/guest").is_some_and(|nd| nd.directory) && db.node(&home).is_none() {
+                            db.set_node(&home, &Node::directory(home_uid, home_gid, 0o700));
+                        }
+                        let link_id = format!("oidc-{}", &auth::random_token()[..16]);
+                        db.run(
+                            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, email, linked_at) \
+                             VALUES(?, ?, ?, ?, ?, ?, ?)",
+                            vec![
+                                text(&link_id),
+                                int(new_uid),
+                                text(&resolved.scope_label),
+                                text(&claims.iss),
+                                text(&claims.sub),
+                                claims.email.as_deref().into(),
+                                int(auth::now()),
+                            ],
+                        );
+                        (new_uid, true)
+                    };
+
+                    // Ensure org membership & optional OIDC group-claim -> Org group sync (enqueuing
+                    // durable volume revocations if group removal or deny-group addition drops access).
+                    let mut synced_groups = Vec::new();
+                    if let (Some(org_id), Some(org_slug)) =
+                        (resolved.org_id.as_deref(), resolved.org_slug.as_deref())
+                    {
+                        let (synced, tenant) = sync_oidc_login_org_membership_db(
+                            db,
+                            org_id,
+                            org_slug,
+                            uid,
+                            &resolved.scope_label,
+                            resolved.sync_groups,
+                            &claims.groups,
+                        );
+                        synced_groups = synced;
+                        drain_tenant = tenant;
+                        let uname = db.username(uid);
+                        record_audit(
                             db,
                             org_id,
                             uid,
-                            &resolved.scope_label,
-                            &claims.groups,
+                            &format!("user:{uname}"),
+                            "oidc.session.login",
+                            &format!("org:{org_slug}"),
+                            "allow",
+                            &format!("provider={} synced_groups={:?}", resolved.scope_label, synced_groups),
                         );
-                        changed |= updated;
-                        synced_groups = synced;
                     }
-                    if changed {
-                        bump_policy_epoch(db, org_id);
-                    }
-                    let uname = db.username(uid);
-                    record_audit(
-                        db,
-                        org_id,
-                        uid,
-                        &format!("user:{uname}"),
-                        "oidc.session.login",
-                        &format!("org:{org_slug}"),
-                        "allow",
-                        &format!("provider={} synced_groups={:?}", resolved.scope_label, synced_groups),
-                    );
-                }
 
-                let (mut sess_body, session_token) = auth::issue(db, key.as_deref(), uid);
-                let new_key = auth::token_hash(&session_token);
-                record_session_auth_meta(
-                    db,
-                    &new_key,
-                    "oidc",
-                    Some(&resolved.scope_label),
-                    resolved.org_id.as_deref(),
-                );
-                sess_body["signed_in"] = json!(true);
-                sess_body["auth_method"] = json!("oidc");
-                sess_body["provider"] = json!(resolved.scope_label);
-                sess_body["provisioned"] = json!(provisioned);
-                sess_body["synced_groups"] = json!(synced_groups);
-                let pqc = crate::api::ensure_user_pqc_row(db, uid);
-                sess_body["user_id"] = json!(pqc.user_id);
-                sess_body["key_version"] = json!(pqc.key_version);
-                sess_body["keyless"] = json!(pqc.keyless);
-                sess_body["ml_kem_1024_pk_b64"] = json!(pqc.ml_kem_1024_pk_b64);
-                sess_body["ml_dsa_87_pk_b64"] = json!(pqc.ml_dsa_87_pk_b64);
-                if !pqc.keyless {
-                    sess_body["recovery_salt_b64"] =
-                        json!(crate::api::effective_recovery_salt_b64(&pqc));
-                }
-                Reply::ok(sess_body).cookie(auth::cookie(https, &session_token, auth::TTL))
+                    let (mut sess_body, session_token) = auth::issue(db, key.as_deref(), uid);
+                    let new_key = auth::token_hash(&session_token);
+                    record_session_auth_meta(
+                        db,
+                        &new_key,
+                        "oidc",
+                        Some(&resolved.scope_label),
+                        resolved.org_id.as_deref(),
+                    );
+                    sess_body["signed_in"] = json!(true);
+                    sess_body["auth_method"] = json!("oidc");
+                    sess_body["provider"] = json!(resolved.scope_label);
+                    sess_body["provisioned"] = json!(provisioned);
+                    sess_body["synced_groups"] = json!(synced_groups);
+                    let pqc = crate::api::ensure_user_pqc_row(db, uid);
+                    sess_body["user_id"] = json!(pqc.user_id);
+                    sess_body["key_version"] = json!(pqc.key_version);
+                    sess_body["keyless"] = json!(pqc.keyless);
+                    sess_body["ml_kem_1024_pk_b64"] = json!(pqc.ml_kem_1024_pk_b64);
+                    sess_body["ml_dsa_87_pk_b64"] = json!(pqc.ml_dsa_87_pk_b64);
+                    if !pqc.keyless {
+                        sess_body["recovery_salt_b64"] =
+                            json!(crate::api::effective_recovery_salt_b64(&pqc));
+                    }
+                    Reply::ok(sess_body).cookie(auth::cookie(https, &session_token, auth::TTL))
+                })();
+                let commit = reply.commit;
+                let drain = if commit { drain_tenant } else { None };
+                ((reply, drain), commit)
             })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
             Ok(Some(reply))
         }
 
         _ => Ok(None),
     }
+}
+
+/// Ensure org membership and reconcile OIDC-synced org groups inside the caller's SQLite
+/// transaction, enqueuing durable volume key revocations if group removal or deny-group addition
+/// transitions effective volume access `allowed -> denied` (H3).
+fn sync_oidc_login_org_membership_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    uid: u32,
+    provider_scope: &str,
+    sync_groups: bool,
+    claimed_groups: &[String],
+) -> (Vec<String>, Option<String>) {
+    let now = auth::now();
+    let needs_member = member_role(db, org_id, uid).is_none();
+    let before_snap = (sync_groups || needs_member)
+        .then(|| crate::tenancy::snapshot_org_user_volume_access(db, org_id, org_slug, uid));
+    let mut changed = needs_member;
+    if needs_member {
+        db.run(
+            "INSERT OR IGNORE INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, 'viewer', ?)",
+            vec![text(org_id), int(uid), int(now)],
+        );
+    }
+    let mut synced_groups = Vec::new();
+    if sync_groups {
+        let (updated, synced) =
+            reconcile_provider_groups(db, org_id, uid, provider_scope, claimed_groups);
+        changed |= updated;
+        synced_groups = synced;
+    }
+    let mut drain_tenant = None;
+    if changed {
+        let epoch = bump_policy_epoch(db, org_id);
+        let _ = revoke_stale_org_credentials(db, org_id, epoch, Some(uid));
+        if let Some(snap) = before_snap {
+            let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, snap);
+            if !lost.is_empty() {
+                drain_tenant = Some(os_cloud_iam::tenancy::org_tenant_name(org_slug));
+            }
+        }
+    }
+    (synced_groups, drain_tenant)
 }
 
 // ---------------------------------------------------------------------------
@@ -2017,6 +2060,10 @@ fn upsert_org_oidc_provider_db(
         .as_ref()
         .is_some_and(|old| (old.enabled != 0) != enabled);
 
+    let before_snap = (existing.is_some() && group_policy_changed).then(|| {
+        crate::tenancy::snapshot_org_volume_access(db, org_id, org_slug, None, &["*".to_owned()])
+    });
+
     let id = if let Some(ref old) = existing {
         if trust_changed {
             // Rotate provider ID so old user_oidc_links, SSO sessions (including `sessions` rows
@@ -2080,9 +2127,12 @@ fn upsert_org_oidc_provider_db(
 
     if trust_changed || group_policy_changed || enabled_changed {
         let epoch = bump_policy_epoch(db, org_id);
-        if trust_changed || (enabled_changed && !enabled) {
+        if trust_changed || group_policy_changed || (enabled_changed && !enabled) {
             revoke_stale_org_credentials(db, org_id, epoch, None);
         }
+    }
+    if let Some(snap) = before_snap {
+        let _ = crate::tenancy::diff_and_enqueue_volume_revocations(db, snap);
     }
 
     (
@@ -3311,16 +3361,16 @@ pub async fn handle_org_route(
                 Ok(v) => v,
                 Err(r) => return Ok(Some(r)),
             };
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let (rec, rotated) = upsert_org_oidc_provider_db(
                     db,
@@ -3341,6 +3391,10 @@ pub async fn handle_org_route(
                     parsed.allow_classical_rsa,
                     parsed.enabled,
                 );
+                let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
+                let drain = (!crate::tenancy::list_pending_volume_revocations(db, &tenant, None)
+                    .is_empty())
+                .then_some(tenant);
                 let actor = caller_actor_principal(&caller);
                 record_audit(
                     db,
@@ -3354,8 +3408,12 @@ pub async fn handle_org_route(
                 );
                 let mut reply = Reply::ok(json!({ "provider": rec }));
                 reply.status = 201;
-                reply
-            })
+                ((reply, drain), true)
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         (Method::Patch, ["oidc", "providers", prov_slug]) => {
@@ -3368,16 +3426,16 @@ pub async fn handle_org_route(
                 Ok(v) => v,
                 Err(r) => return Ok(Some(r)),
             };
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let (rec, rotated) = match patch_org_oidc_provider_db(
                     db,
@@ -3389,8 +3447,12 @@ pub async fn handle_org_route(
                     static_json_patch,
                 ) {
                     Ok(v) => v,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
+                let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
+                let drain = (!crate::tenancy::list_pending_volume_revocations(db, &tenant, None)
+                    .is_empty())
+                .then_some(tenant);
                 let actor = caller_actor_principal(&caller);
                 record_audit(
                     db,
@@ -3405,27 +3467,38 @@ pub async fn handle_org_route(
                         rec.slug, rec.allow_classical_rsa
                     ),
                 );
-                Reply::ok(json!({ "provider": rec }))
-            })
+                ((Reply::ok(json!({ "provider": rec })), drain), true)
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         (Method::Delete, ["oidc", "providers", prov_slug]) => {
             let prov_slug = (*prov_slug).to_owned();
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let Some(provider) = get_org_oidc_raw(db, &org.id, &prov_slug) else {
-                    return Reply::error("Organization OIDC provider not found", 404);
+                    return ((Reply::error("Organization OIDC provider not found", 404), None), false);
                 };
                 let id = provider.id;
+                let before_snap = crate::tenancy::snapshot_org_volume_access(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    None,
+                    &["*".to_owned()],
+                );
                 revoke_oidc_provider_sessions(db, &id);
                 db.run(
                     "DELETE FROM org_group_members WHERE source_kind='oidc' AND provider_id=?",
@@ -3438,6 +3511,9 @@ pub async fn handle_org_route(
                 db.run("DELETE FROM org_oidc_providers WHERE id=?", vec![text(&id)]);
                 let epoch = bump_policy_epoch(db, &org.id);
                 revoke_stale_org_credentials(db, &org.id, epoch, None);
+                let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+                let drain = (!lost.is_empty())
+                    .then(|| os_cloud_iam::tenancy::org_tenant_name(&org.slug));
                 let actor = caller_actor_principal(&caller);
                 record_audit(
                     db,
@@ -3449,8 +3525,12 @@ pub async fn handle_org_route(
                     "allow",
                     "",
                 );
-                Reply::ok(json!({ "deleted": id }))
-            })
+                ((Reply::ok(json!({ "deleted": id })), drain), true)
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         // -------------------------------------------------------------------
@@ -4893,5 +4973,154 @@ mod security_tests {
             &format!("session.{explicit_pqc_key}"),
             now
         ));
+    }
+
+    #[test]
+    fn h3_oidc_group_sync_removal_and_provider_policy_change_enqueue_revocation() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 3001, "owner_o");
+        crate::test_sql::user(&mut db, 3002, "alice_o");
+        let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
+        db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+            uid: 3002,
+            user_id: "u-alice-o".into(),
+            key_version: 1,
+            kdf_json: None,
+            recovery_salt_b64: None,
+            auth_pk_b64: None,
+            recovery_pk_b64: None,
+            ml_kem_1024_pk_b64: Some(kp_alice.kem_public_key_b64.clone()),
+            ml_dsa_87_pk_b64: Some(kp_alice.public_jwk.pub_b64.clone()),
+            pw_wrapped_at_rest: None,
+            recovery_wrapped_at_rest: None,
+            keyless: false,
+            updated_at: now,
+        });
+        let alice_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+            &kp_alice.kem_public_key_b64,
+            "alice_kem",
+        )
+        .unwrap();
+        let alice_kem = pqc_auth::volume_key_id_hex(&alice_pk);
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:default', 3001, 'owner', ?), ('org:default', 3002, 'viewer', ?)",
+            vec![int(now), int(now)],
+        );
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) VALUES('grp:default:eng', 'org:default', 'eng', 'Eng', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, created_by, created_at, state) \
+             VALUES('sr:default:default:engvol', 'org:default', 'ns:default:default', 'engvol', 'EngVol', 'cowfs', 'org-default', 'sr_default_default_engvol', 3001, ?, 'ready')",
+            vec![int(now)],
+        );
+        // Restrict `engvol` so only `group:default:eng` members have access (denying other org viewers).
+        let deny_rules = serde_json::json!([{
+            "denied_principals": ["allOrgMembers"],
+            "exception_principals": ["group:default:eng"],
+            "denied_permissions": ["volume.read", "volume.write"],
+            "condition": null
+        }])
+        .to_string();
+        db.run(
+            "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+             VALUES('dp-eng-only', 'org:default', 'sr:default:default:engvol', 'Eng only', ?, 3001, ?)",
+            vec![text(&deny_rules), int(now)],
+        );
+        let (prov, _) = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            3001,
+            "idp",
+            "IDP",
+            "https://idp.example.test",
+            "cid",
+            "aud",
+            None,
+            Some(r#"{"keys":[]}"#),
+            None,
+            "groups",
+            true,
+            false,
+            false,
+            true,
+        );
+
+        // 1. First OIDC login grants `eng` group -> no revocation.
+        let (synced1, drain1) = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:default",
+            "default",
+            3002,
+            &prov.id,
+            true,
+            &["eng".into()],
+        );
+        assert_eq!(synced1, vec!["eng".to_string()]);
+        assert!(drain1.is_none());
+        assert!(
+            crate::tenancy::list_pending_volume_revocations(&db, "org-default", None).is_empty()
+        );
+
+        // 2. Subsequent OIDC login drops `eng` group claim -> MUST enqueue durable revocation!
+        let (synced2, drain2) = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:default",
+            "default",
+            3002,
+            &prov.id,
+            true,
+            &[],
+        );
+        assert!(synced2.is_empty());
+        assert_eq!(drain2.as_deref(), Some("org-default"));
+        let rows = crate::tenancy::list_pending_volume_revocations(&db, "org-default", None);
+        assert_eq!(rows.len(), 1);
+        let cmd: crate::storage_do::RevokeMemberKeysCmd =
+            serde_json::from_str(&rows[0].payload_json).unwrap();
+        assert_eq!(
+            cmd.volume_id.as_ref().map(|v| v.0.as_str()),
+            Some("sr_default_default_engvol")
+        );
+        assert_eq!(cmd.revoked_recipient_kids, vec![alice_kem.clone()]);
+        crate::tenancy::delete_pending_volume_revocation(&mut db, &rows[0].id);
+
+        // 3. Re-add `eng` via login, then disable `sync_groups` on the OIDC provider -> MUST enqueue revocation!
+        let _ = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:default",
+            "default",
+            3002,
+            &prov.id,
+            true,
+            &["eng".into()],
+        );
+        let _ = upsert_org_oidc_provider_db(
+            &mut db,
+            "org:default",
+            "default",
+            3001,
+            "idp",
+            "IDP",
+            "https://idp.example.test",
+            "cid",
+            "aud",
+            None,
+            Some(r#"{"keys":[]}"#),
+            None,
+            "groups",
+            false,
+            false,
+            false,
+            true,
+        );
+        let rows2 = crate::tenancy::list_pending_volume_revocations(&db, "org-default", None);
+        assert_eq!(rows2.len(), 1);
+        let cmd2: crate::storage_do::RevokeMemberKeysCmd =
+            serde_json::from_str(&rows2[0].payload_json).unwrap();
+        assert_eq!(cmd2.revoked_recipient_kids, vec![alice_kem]);
     }
 }

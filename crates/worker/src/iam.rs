@@ -303,6 +303,121 @@ pub fn list_org_tag_bindings(db: &Db, org_id: &str) -> Vec<TagBindingRecord> {
     .collect()
 }
 
+/// Delete a governed tag key (and cascading values/bindings), bumping `policy_epoch`, revoking
+/// stale org credentials, and enqueuing durable volume key revocations wherever conditional volume
+/// access transitioned `allowed -> denied` (H3).
+fn delete_tag_key_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    key_id: &str,
+) -> (u64, usize, Option<String>) {
+    let before_snap = crate::tenancy::snapshot_org_volume_access(
+        db,
+        org_id,
+        org_slug,
+        None,
+        &["*".to_owned()],
+    );
+    db.run("DELETE FROM tag_bindings WHERE key_id = ?", vec![text(key_id)]);
+    db.run("DELETE FROM tag_values WHERE key_id = ?", vec![text(key_id)]);
+    db.run("DELETE FROM tag_keys WHERE id = ?", vec![text(key_id)]);
+    let epoch = bump_policy_epoch(db, org_id);
+    let revoked = revoke_stale_org_credentials(db, org_id, epoch, None);
+    let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+    let drain = (!lost.is_empty()).then(|| os_cloud_iam::tenancy::org_tenant_name(org_slug));
+    (epoch, revoked, drain)
+}
+
+/// Delete a governed tag value (and cascading bindings) with atomic H3 volume revocation snapshot.
+fn delete_tag_value_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    val_id: &str,
+) -> (u64, usize, Option<String>) {
+    let before_snap = crate::tenancy::snapshot_org_volume_access(
+        db,
+        org_id,
+        org_slug,
+        None,
+        &["*".to_owned()],
+    );
+    db.run("DELETE FROM tag_bindings WHERE value_id = ?", vec![text(val_id)]);
+    db.run("DELETE FROM tag_values WHERE id = ?", vec![text(val_id)]);
+    let epoch = bump_policy_epoch(db, org_id);
+    let revoked = revoke_stale_org_credentials(db, org_id, epoch, None);
+    let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+    let drain = (!lost.is_empty()).then(|| os_cloud_iam::tenancy::org_tenant_name(org_slug));
+    (epoch, revoked, drain)
+}
+
+/// Bind or update a governed tag value on `resource_id` with atomic H3 volume revocation snapshot
+/// (covers both updating a tag away from an allow-condition value and binding a deny-condition tag).
+#[allow(clippy::too_many_arguments)]
+fn bind_tag_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    key_id: &str,
+    val_id: &str,
+    bound_by: u32,
+    now: u64,
+) -> (u64, usize, Option<String>) {
+    let before_snap = crate::tenancy::snapshot_org_volume_access(
+        db,
+        org_id,
+        org_slug,
+        Some(resource_id),
+        &["*".to_owned()],
+    );
+    db.run(
+        "INSERT INTO tag_bindings(resource_id, org_id, key_id, value_id, bound_by, bound_at) \
+         VALUES(?, ?, ?, ?, ?, ?) \
+         ON CONFLICT(resource_id, key_id) DO UPDATE SET value_id = excluded.value_id, bound_by = excluded.bound_by, bound_at = excluded.bound_at",
+        vec![
+            text(resource_id),
+            text(org_id),
+            text(key_id),
+            text(val_id),
+            int(bound_by),
+            int(now),
+        ],
+    );
+    let epoch = bump_policy_epoch(db, org_id);
+    let revoked = revoke_stale_org_credentials(db, org_id, epoch, None);
+    let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+    let drain = (!lost.is_empty()).then(|| os_cloud_iam::tenancy::org_tenant_name(org_slug));
+    (epoch, revoked, drain)
+}
+
+/// Unbind a governed tag key from `resource_id` with atomic H3 volume revocation snapshot.
+fn unbind_tag_db(
+    db: &mut Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: &str,
+    key_id: &str,
+) -> (u64, usize, Option<String>) {
+    let before_snap = crate::tenancy::snapshot_org_volume_access(
+        db,
+        org_id,
+        org_slug,
+        Some(resource_id),
+        &["*".to_owned()],
+    );
+    db.run(
+        "DELETE FROM tag_bindings WHERE resource_id = ? AND key_id = ?",
+        vec![text(resource_id), text(key_id)],
+    );
+    let epoch = bump_policy_epoch(db, org_id);
+    let revoked = revoke_stale_org_credentials(db, org_id, epoch, None);
+    let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+    let drain = (!lost.is_empty()).then(|| os_cloud_iam::tenancy::org_tenant_name(org_slug));
+    (epoch, revoked, drain)
+}
+
 #[derive(Deserialize)]
 struct BindingRow {
     id: String,
@@ -1491,7 +1606,7 @@ pub async fn handle_org_route(
 
         (Method::Delete, ["tags", "keys", key_name]) => {
             let key_name = (*key_name).to_owned();
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1500,10 +1615,10 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_iam(
                     db,
@@ -1514,23 +1629,29 @@ pub async fn handle_org_route(
                     "iam.tags.manage",
                     true,
                 ) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let key_id = tag_key_id_for(&org.slug, &key_name);
                 if !list_tag_keys(db, &org.id).iter().any(|k| k.id == key_id) {
-                    return Reply::error("Governed tag key not found", 404);
+                    return ((Reply::error("Governed tag key not found", 404), None), false);
                 }
-                db.run("DELETE FROM tag_bindings WHERE key_id = ?", vec![text(&key_id)]);
-                db.run("DELETE FROM tag_values WHERE key_id = ?", vec![text(&key_id)]);
-                db.run("DELETE FROM tag_keys WHERE id = ?", vec![text(&key_id)]);
-                let epoch = bump_policy_epoch(db, &org.id);
-                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                Reply::ok(json!({
-                    "deleted": key_id,
-                    "policy_epoch": epoch,
-                    "revoked_credentials": revoked,
-                }))
-            })
+                let (epoch, revoked, drain) = delete_tag_key_db(db, &org.id, &org.slug, &key_id);
+                (
+                    (
+                        Reply::ok(json!({
+                            "deleted": key_id,
+                            "policy_epoch": epoch,
+                            "revoked_credentials": revoked,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         (Method::Post, ["tags", "keys", key_name, "values"]) => {
@@ -1611,7 +1732,7 @@ pub async fn handle_org_route(
         (Method::Delete, ["tags", "keys", key_name, "values", val_name]) => {
             let key_name = (*key_name).to_owned();
             let val_name = (*val_name).to_owned();
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1620,10 +1741,10 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_iam(
                     db,
@@ -1634,22 +1755,32 @@ pub async fn handle_org_route(
                     "iam.tags.manage",
                     true,
                 ) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let val_id = tag_value_id_for(&org.slug, &key_name, &val_name);
                 if !list_tag_values(db, &org.id).iter().any(|v| v.id == val_id) {
-                    return Reply::error("Governed tag value not found", 404);
+                    return (
+                        (Reply::error("Governed tag value not found", 404), None),
+                        false,
+                    );
                 }
-                db.run("DELETE FROM tag_bindings WHERE value_id = ?", vec![text(&val_id)]);
-                db.run("DELETE FROM tag_values WHERE id = ?", vec![text(&val_id)]);
-                let epoch = bump_policy_epoch(db, &org.id);
-                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                Reply::ok(json!({
-                    "deleted": val_id,
-                    "policy_epoch": epoch,
-                    "revoked_credentials": revoked,
-                }))
-            })
+                let (epoch, revoked, drain) = delete_tag_value_db(db, &org.id, &org.slug, &val_id);
+                (
+                    (
+                        Reply::ok(json!({
+                            "deleted": val_id,
+                            "policy_epoch": epoch,
+                            "revoked_credentials": revoked,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         (Method::Get, ["tags", "bindings"]) => {
@@ -1710,7 +1841,7 @@ pub async fn handle_org_route(
             let Ok(body) = req.json::<BindTagReq>().await else {
                 return Ok(Some(Reply::error("Invalid tag binding request", 400)));
             };
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1719,13 +1850,19 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if resolve_resource(db, &org.id, &org.slug, &body.resource_id).is_none() {
-                    return Reply::error("Target resource not found in organization", 404);
+                    return (
+                        (
+                            Reply::error("Target resource not found in organization", 404),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 if let Err(r) = require_iam(
                     db,
@@ -1736,7 +1873,7 @@ pub async fn handle_org_route(
                     "iam.tags.bind",
                     true,
                 ) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let key_id = tag_key_id_for(&org.slug, &body.key);
                 let val_id = tag_value_id_for(&org.slug, &body.key, &body.value);
@@ -1744,24 +1881,25 @@ pub async fn handle_org_route(
                     .iter()
                     .any(|v| v.id == val_id && v.key_id == key_id)
                 {
-                    return Reply::error("Governed tag key/value not found", 404);
+                    return (
+                        (
+                            Reply::error("Governed tag key/value not found", 404),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 let now = auth::now();
-                db.run(
-                    "INSERT INTO tag_bindings(resource_id, org_id, key_id, value_id, bound_by, bound_at) \
-                     VALUES(?, ?, ?, ?, ?, ?) \
-                     ON CONFLICT(resource_id, key_id) DO UPDATE SET value_id = excluded.value_id, bound_by = excluded.bound_by, bound_at = excluded.bound_at",
-                    vec![
-                        text(&body.resource_id),
-                        text(&org.id),
-                        text(&key_id),
-                        text(&val_id),
-                        int(caller.uid),
-                        int(now),
-                    ],
+                let (epoch, revoked, drain) = bind_tag_db(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &body.resource_id,
+                    &key_id,
+                    &val_id,
+                    caller.uid,
+                    now,
                 );
-                let epoch = bump_policy_epoch(db, &org.id);
-                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
                 let binding = TagBindingRecord {
                     resource_id: body.resource_id,
                     org_id: org.id,
@@ -1772,12 +1910,22 @@ pub async fn handle_org_route(
                     bound_by: caller.uid,
                     bound_at: now,
                 };
-                Reply::ok(json!({
-                    "binding": binding,
-                    "policy_epoch": epoch,
-                    "revoked_credentials": revoked,
-                }))
-            })
+                (
+                    (
+                        Reply::ok(json!({
+                            "binding": binding,
+                            "policy_epoch": epoch,
+                            "revoked_credentials": revoked,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         (Method::Delete, ["tags", "bindings"]) => {
@@ -1795,7 +1943,7 @@ pub async fn handle_org_route(
                     }
                 },
             };
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1804,13 +1952,13 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if !valid_resource_id_for_org(&org.slug, &resource_id) {
-                    return Reply::error("Invalid resource_id", 400);
+                    return ((Reply::error("Invalid resource_id", 400), None), false);
                 }
                 if let Err(r) = require_iam(
                     db,
@@ -1821,21 +1969,27 @@ pub async fn handle_org_route(
                     "iam.tags.bind",
                     true,
                 ) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let key_id = tag_key_id_for(&org.slug, &key_name);
-                db.run(
-                    "DELETE FROM tag_bindings WHERE resource_id = ? AND key_id = ?",
-                    vec![text(&resource_id), text(&key_id)],
-                );
-                let epoch = bump_policy_epoch(db, &org.id);
-                let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                Reply::ok(json!({
-                    "unbound": { "resource_id": resource_id, "key": key_name },
-                    "policy_epoch": epoch,
-                    "revoked_credentials": revoked,
-                }))
-            })
+                let (epoch, revoked, drain) =
+                    unbind_tag_db(db, &org.id, &org.slug, &resource_id, &key_id);
+                (
+                    (
+                        Reply::ok(json!({
+                            "unbound": { "resource_id": resource_id, "key": key_name },
+                            "policy_epoch": epoch,
+                            "revoked_credentials": revoked,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         // -------------------------------------------------------------------
@@ -2866,5 +3020,206 @@ mod profile_tests {
         assert!(profile_access(&db, "org:a", &caller, 7, true));
         db.run("UPDATE users SET locked=1 WHERE id=8", vec![]);
         assert!(!profile_access(&db, "org:a", &caller, 8, false));
+    }
+
+    #[test]
+    fn h3_tag_unbind_update_and_delete_enqueue_volume_revocation() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 4001, "owner_t");
+        crate::test_sql::user(&mut db, 4002, "alice_t");
+        let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
+        db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+            uid: 4002,
+            user_id: "u-alice-t".into(),
+            key_version: 1,
+            kdf_json: None,
+            recovery_salt_b64: None,
+            auth_pk_b64: None,
+            recovery_pk_b64: None,
+            ml_kem_1024_pk_b64: Some(kp_alice.kem_public_key_b64.clone()),
+            ml_dsa_87_pk_b64: Some(kp_alice.public_jwk.pub_b64.clone()),
+            pw_wrapped_at_rest: None,
+            recovery_wrapped_at_rest: None,
+            keyless: false,
+            updated_at: now,
+        });
+        let alice_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+            &kp_alice.kem_public_key_b64,
+            "alice_kem",
+        )
+        .unwrap();
+        let alice_kem = pqc_auth::volume_key_id_hex(&alice_pk);
+        db.run(
+            "DELETE FROM org_members WHERE org_id = 'org:default' AND uid = 4002",
+            vec![],
+        );
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:default', 4001, 'owner', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, created_by, created_at, state) \
+             VALUES('sr:default:default:tagged', 'org:default', 'ns:default:default', 'tagged', 'Tagged', 'cowfs', 'org-default', 'sr_default_default_tagged', 4001, ?, 'ready')",
+            vec![int(now)],
+        );
+        let key_id = tag_key_id_for("default", "env");
+        let val_prod = tag_value_id_for("default", "env", "prod");
+        let val_dev = tag_value_id_for("default", "env", "dev");
+        let seed_tags = |db: &mut Db| {
+            db.run(
+                "INSERT OR IGNORE INTO tag_keys(id, org_id, short_name, description, created_by, created_at) VALUES(?, 'org:default', 'env', '', 4001, ?)",
+                vec![text(&key_id), int(now)],
+            );
+            db.run(
+                "INSERT OR IGNORE INTO tag_values(id, org_id, key_id, short_name, description, created_by, created_at) VALUES(?, 'org:default', ?, 'prod', '', 4001, ?), (?, 'org:default', ?, 'dev', '', 4001, ?)",
+                vec![text(&val_prod), text(&key_id), int(now), text(&val_dev), text(&key_id), int(now)],
+            );
+        };
+        seed_tags(&mut db);
+        let cond_json = serde_json::json!({
+            "title": "prod only",
+            "expression": "resource.matchTag('env', 'prod')"
+        })
+        .to_string();
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, condition_json, created_by, created_at) \
+             VALUES('b-tag', 'org:default', 'sr:default:default:tagged', 'user:alice_t', 'roles/sysroot.reader', ?, 4001, ?)",
+            vec![text(&cond_json), int(now)],
+        );
+        let take_revoked = |db: &mut Db| -> Vec<(Option<String>, Vec<String>)> {
+            let rows = crate::tenancy::list_pending_volume_revocations(db, "org-default", None);
+            let mut out = Vec::new();
+            for r in rows {
+                let cmd: crate::storage_do::RevokeMemberKeysCmd =
+                    serde_json::from_str(&r.payload_json).unwrap();
+                out.push((cmd.volume_id.map(|v| v.0), cmd.revoked_recipient_kids));
+                crate::tenancy::delete_pending_volume_revocation(db, &r.id);
+            }
+            out
+        };
+
+        // 1. Bind `env=prod` -> grants access (no revocation), then UNBIND -> enqueues revocation!
+        let (_, _, d_grant) = bind_tag_db(
+            &mut db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            &key_id,
+            &val_prod,
+            4001,
+            now,
+        );
+        assert!(d_grant.is_none());
+        assert!(take_revoked(&mut db).is_empty());
+        let explain = check_permission(
+            &db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            Some("sysroot"),
+            Some("cowfs"),
+            4002,
+            "sysroot.roots.mount_ro",
+        );
+        assert!(
+            explain.allowed,
+            "expected alice_t allowed while env=prod bound: explain={explain:?} tags={:?} bindings={:?}",
+            list_org_tag_bindings(&db, "org:default"),
+            list_explicit_bindings(&db, "org:default"),
+        );
+
+        let (_, _, d_unbind) = unbind_tag_db(
+            &mut db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            &key_id,
+        );
+        let after_unbind = check_permission(
+            &db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            Some("sysroot"),
+            Some("cowfs"),
+            4002,
+            "sysroot.roots.mount_ro",
+        );
+        assert!(
+            !after_unbind.allowed,
+            "expected alice_t denied after unbind: after={after_unbind:?} tags={:?} bindings={:?}",
+            list_org_tag_bindings(&db, "org:default"),
+            list_explicit_bindings(&db, "org:default"),
+        );
+        assert_eq!(d_unbind.as_deref(), Some("org-default"));
+        assert_eq!(
+            take_revoked(&mut db),
+            vec![(Some("sr_default_default_tagged".into()), vec![alice_kem.clone()])]
+        );
+
+        // 2. Re-bind `env=prod`, then UPDATE to `env=dev` -> enqueues revocation!
+        let _ = bind_tag_db(
+            &mut db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            &key_id,
+            &val_prod,
+            4001,
+            now,
+        );
+        let (_, _, d_update) = bind_tag_db(
+            &mut db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            &key_id,
+            &val_dev,
+            4001,
+            now,
+        );
+        assert_eq!(d_update.as_deref(), Some("org-default"));
+        assert_eq!(
+            take_revoked(&mut db),
+            vec![(Some("sr_default_default_tagged".into()), vec![alice_kem.clone()])]
+        );
+
+        // 3. Re-bind `env=prod`, then DELETE tag value `prod` -> enqueues revocation!
+        let _ = bind_tag_db(
+            &mut db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            &key_id,
+            &val_prod,
+            4001,
+            now,
+        );
+        let (_, _, d_val) = delete_tag_value_db(&mut db, "org:default", "default", &val_prod);
+        assert_eq!(d_val.as_deref(), Some("org-default"));
+        assert_eq!(
+            take_revoked(&mut db),
+            vec![(Some("sr_default_default_tagged".into()), vec![alice_kem.clone()])]
+        );
+
+        // 4. Re-seed & bind `env=prod`, then DELETE tag key `env` -> enqueues revocation!
+        seed_tags(&mut db);
+        let _ = bind_tag_db(
+            &mut db,
+            "org:default",
+            "default",
+            "sr:default:default:tagged",
+            &key_id,
+            &val_prod,
+            4001,
+            now,
+        );
+        let (_, _, d_key) = delete_tag_key_db(&mut db, "org:default", "default", &key_id);
+        assert_eq!(d_key.as_deref(), Some("org-default"));
+        assert_eq!(
+            take_revoked(&mut db),
+            vec![(Some("sr_default_default_tagged".into()), vec![alice_kem])]
+        );
     }
 }

@@ -643,6 +643,56 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 cloud_auth_password_db(db, key.as_deref(), &origin, &session_secret, https, body)
             })
         }
+        (Method::Get, "/api/cloud-auth/rotation-volumes") => {
+            let query = transact(state, move |db| {
+                (prepare_rotation_volumes_query(db, key.as_deref()), false)
+            })?;
+            let (uid, personal_tenant, kem_kid_hex, tenants) = match query {
+                Err(reply) => return Ok(reply),
+                Ok(None) => return Ok(Reply::ok(json!({ "ok": true, "volumes": [] }))),
+                Ok(Some(q)) => q,
+            };
+            let mut fetched = Vec::new();
+            for tenant in tenants {
+                if let Err(err) =
+                    crate::tenancy::drain_pending_volume_revocations(env, state, &tenant, None)
+                        .await
+                {
+                    worker::console_error!(
+                        "rotation-volumes failed to drain pending revocations for tenant={}: {err}",
+                        tenant
+                    );
+                    return Ok(Reply::error(
+                        "Unable to verify pending volume revocations; retry identity rotation",
+                        503,
+                    ));
+                }
+                match crate::storage_do::fetch_rotation_volumes(env, &tenant, &kem_kid_hex).await {
+                    Ok(vols) => {
+                        if !vols.is_empty() {
+                            fetched.push((tenant, vols));
+                        }
+                    }
+                    Err(err) => {
+                        worker::console_error!(
+                            "rotation-volumes failed to query tenant={}: {err}",
+                            tenant
+                        );
+                        return Ok(Reply::error(
+                            "Unable to inspect encrypted volumes; retry identity rotation",
+                            503,
+                        ));
+                    }
+                }
+            }
+            let reply = transact(state, move |db| {
+                (
+                    assemble_rotation_volumes_response(db, uid, &personal_tenant, fetched),
+                    false,
+                )
+            })?;
+            Ok(reply)
+        }
         (Method::Post, "/api/cloud-auth/rotate-identity") => {
             if auth::limited(req, env, "rotate-identity").await? {
                 return Ok(Reply::error(
@@ -3339,6 +3389,96 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     .cookie(auth::cookie(https, &token, auth::TTL))
 }
 
+type RotationVolumesQuery = (u32, String, String, Vec<String>);
+
+fn prepare_rotation_volumes_query(
+    db: &Db,
+    key: Option<&str>,
+) -> std::result::Result<Option<RotationVolumesQuery>, Reply> {
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    }
+    let Some(pqc) = db.user_pqc_keys(who.id) else {
+        return Ok(None);
+    };
+    if pqc.keyless {
+        return Ok(None);
+    }
+    let Some(kem_b64) = pqc.ml_kem_1024_pk_b64.as_deref() else {
+        return Ok(None);
+    };
+    let Ok(kem_pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+        kem_b64,
+        "ml_kem_1024_pk",
+    ) else {
+        return Err(storage_integrity_error("corrupt stored ml_kem_1024_pk_b64"));
+    };
+    let kem_kid_hex = pqc_auth::volume_key_id_hex(&kem_pk);
+    let personal_tenant = format!("u{}", who.id);
+    let mut tenants_set = std::collections::BTreeSet::new();
+    tenants_set.insert(personal_tenant.clone());
+    tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
+    Ok(Some((
+        who.id,
+        personal_tenant,
+        kem_kid_hex,
+        tenants_set.into_iter().collect(),
+    )))
+}
+
+fn assemble_rotation_volumes_response(
+    db: &Db,
+    uid: u32,
+    personal_tenant: &str,
+    fetched: Vec<(String, Vec<crate::storage_do::RotationVolumeDoInfo>)>,
+) -> Reply {
+    use std::collections::HashSet;
+    let mut out = Vec::new();
+    for (tenant, vols) in fetched {
+        let is_personal = tenant == personal_tenant;
+        for vol in vols {
+            if !is_personal
+                && (!vol.sole_owner
+                    || !crate::tenancy::user_can_write_tenant_volume(
+                        db,
+                        uid,
+                        &tenant,
+                        &vol.volume_id,
+                    ))
+            {
+                continue;
+            }
+            let Some(dir) = crate::tenancy::list_volume_member_keys(db, &tenant, &vol.volume_id)
+            else {
+                continue;
+            };
+            let revoked: HashSet<&str> = vol.revoked_kids.iter().map(String::as_str).collect();
+            let members: Vec<_> = dir
+                .members
+                .into_iter()
+                .filter(|m| !revoked.contains(m.kem_kid_hex.as_str()))
+                .collect();
+            out.push(json!({
+                "tenant": tenant,
+                "volume_id": vol.volume_id,
+                "head_epoch": vol.head_epoch,
+                "populated": vol.populated,
+                "sole_owner": vol.sole_owner,
+                "meta": vol.meta,
+                "wraps": vol.wraps,
+                "sealed_keyring_b64": vol.sealed_keyring_b64,
+                "members": members,
+                "granters": dir.granters,
+            }));
+        }
+    }
+    Reply::ok(json!({ "ok": true, "volumes": out }))
+}
+
 fn cloud_auth_rotate_identity_db_with_outbox(
     db: &mut Db,
     key: Option<&str>,
@@ -3350,6 +3490,15 @@ fn cloud_auth_rotate_identity_db_with_outbox(
     let uid_opt = key
         .filter(|k| auth::signed_in(db, Some(k)))
         .map(|k| auth::identity(db, Some(k)).id);
+    let extra_tenants: Vec<String> = body
+        .get("volume_handoffs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.get("tenant").and_then(Value::as_str).map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let reply = cloud_auth_rotate_identity_db(db, key, origin, session_secret, https, body);
     let tenants = if reply.status == 200
         && let Some(uid) = uid_opt
@@ -3357,6 +3506,7 @@ fn cloud_auth_rotate_identity_db_with_outbox(
         let mut set = std::collections::BTreeSet::new();
         set.insert(format!("u{uid}"));
         set.extend(crate::tenancy::user_org_tenants(db, uid));
+        set.extend(extra_tenants);
         set.into_iter()
             .filter(|t| !crate::tenancy::list_pending_volume_revocations(db, t, None).is_empty())
             .collect()
@@ -6395,5 +6545,121 @@ mod cloud_auth_pqc_tests {
             parse_unlock_share_delete_opts(Some("1"), br#"{"strict_volatile":false}"#),
             Err(r) if r.status == 400
         ));
+    }
+
+    #[test]
+    fn rotation_volumes_query_and_assembly_filters_org_and_revoked_members() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 10, "alice");
+        crate::test_sql::user(&mut db, 11, "bob");
+        crate::test_sql::user(&mut db, 12, "carol");
+
+        // Unauthenticated returns 401.
+        assert!(matches!(
+            prepare_rotation_volumes_query(&db, None),
+            Err(r) if r.status == 401
+        ));
+
+        let (_, tok) = auth::issue(&mut db, None, 10);
+        let sess_key = auth::token_hash(&tok);
+        // Keyless user returns Ok(None) -> empty volumes list.
+        db.init_keyless_pqc_user(10, "u-alice", now);
+        assert!(matches!(
+            prepare_rotation_volumes_query(&db, Some(&sess_key)),
+            Ok(None)
+        ));
+
+        let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
+        let kp_bob = pqc_auth::generate_sa_keypair().unwrap();
+        let kp_carol = pqc_auth::generate_sa_keypair().unwrap();
+        for (uid, id, kp) in [
+            (10u32, "u-alice", &kp_alice),
+            (11, "u-bob", &kp_bob),
+            (12, "u-carol", &kp_carol),
+        ] {
+            db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+                uid,
+                user_id: id.into(),
+                key_version: 1,
+                kdf_json: None,
+                recovery_salt_b64: None,
+                auth_pk_b64: None,
+                recovery_pk_b64: None,
+                ml_kem_1024_pk_b64: Some(kp.kem_public_key_b64.clone()),
+                ml_dsa_87_pk_b64: Some(kp.public_jwk.pub_b64.clone()),
+                pw_wrapped_at_rest: None,
+                recovery_wrapped_at_rest: None,
+                keyless: false,
+                updated_at: now,
+            });
+        }
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:default', 10, 'owner', ?), ('org:default', 11, 'editor', ?), ('org:default', 12, 'viewer', ?)",
+            vec![crate::db::int(now), crate::db::int(now), crate::db::int(now)],
+        );
+        let Ok(Some((uid, personal, kem_kid, tenants))) =
+            prepare_rotation_volumes_query(&db, Some(&sess_key))
+        else {
+            panic!("expected enrolled user query");
+        };
+        assert_eq!(uid, 10);
+        assert_eq!(personal, "u10");
+        assert!(tenants.contains(&"u10".to_string()));
+        assert!(tenants.contains(&"org-default".to_string()));
+        assert!(!kem_kid.is_empty());
+
+        let bob_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+            &kp_bob.kem_public_key_b64,
+            "bob_kem",
+        )
+        .unwrap();
+        let bob_kid = pqc_auth::volume_key_id_hex(&bob_pk);
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let meta = cowtree::VolumeEncryptionMeta::encrypted(lin, 1).unwrap();
+        let mk_info = |vid: &str, sole_owner: bool, revoked_kids: Vec<String>| {
+            crate::storage_do::RotationVolumeDoInfo {
+                volume_id: vid.into(),
+                head_epoch: 0,
+                populated: true,
+                sole_owner,
+                meta: meta.clone(),
+                wraps: vec![],
+                sealed_keyring_b64: Some("Q09XSw".into()),
+                revoked_kids,
+            }
+        };
+        let reply = assemble_rotation_volumes_response(
+            &db,
+            10,
+            "u10",
+            vec![
+                ("u10".into(), vec![mk_info("home", true, vec![])]),
+                (
+                    "org-default".into(),
+                    vec![
+                        mk_info("org-solo", true, vec![bob_kid.clone()]),
+                        mk_info("org-shared", false, vec![]),
+                    ],
+                ),
+            ],
+        );
+        assert_eq!(reply.status, 200);
+        assert_eq!(reply.body["ok"], json!(true));
+        let vols = reply.body["volumes"].as_array().unwrap();
+        assert_eq!(vols.len(), 2, "multi-member org-shared must be omitted");
+        assert_eq!(vols[0]["tenant"], json!("u10"));
+        assert_eq!(vols[0]["volume_id"], json!("home"));
+        assert_eq!(vols[0]["sealed_keyring_b64"], json!("Q09XSw"));
+        assert_eq!(vols[1]["tenant"], json!("org-default"));
+        assert_eq!(vols[1]["volume_id"], json!("org-solo"));
+        let org_members = vols[1]["members"].as_array().unwrap();
+        assert!(
+            !org_members
+                .iter()
+                .any(|m| m["kem_kid_hex"].as_str() == Some(bob_kid.as_str())),
+            "revoked member Bob must be filtered out of rotation-volumes members"
+        );
+        assert!(!vols[1]["granters"].as_array().unwrap().is_empty());
     }
 }

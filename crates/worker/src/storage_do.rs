@@ -11,7 +11,10 @@ use abi::{
     remote_volume::{self as w, Operation as Op, Response as Reply},
     volume::CowfsGcResp,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use cowtree::{
     BlockLoc, CasDigest, Digest, ENVELOPE_EDGE_LEVEL_ANY, ENVELOPE_TAG_BYTES, EnvelopeKind,
     KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KEYRING_ENTRY_BYTES, KEYRING_FIXED_HEADER_BYTES,
@@ -97,7 +100,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE nodes(digest TEXT PRIMARY KEY,kind INTEGER NOT NULL,data_b64 TEXT NOT NULL,created_at INTEGER NOT NULL)",
     "CREATE TABLE node_edges(parent TEXT NOT NULL,child TEXT NOT NULL,PRIMARY KEY(parent,child))",
     "CREATE TABLE node_blocks(parent TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(parent,digest))",
-    "CREATE TABLE packs(pack_id TEXT PRIMARY KEY,size INTEGER NOT NULL,entry_count INTEGER NOT NULL,status TEXT NOT NULL,etag TEXT,created_at INTEGER NOT NULL,retain_until INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE packs(pack_id TEXT PRIMARY KEY,size INTEGER NOT NULL,entry_count INTEGER NOT NULL,status TEXT NOT NULL,etag TEXT,created_at INTEGER NOT NULL,retain_until INTEGER NOT NULL DEFAULT 0,owner_volume TEXT)",
     "CREATE TABLE pack_entries(pack_id TEXT NOT NULL,offset INTEGER NOT NULL,end_offset INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(pack_id,offset))",
     "CREATE TABLE blocks(digest TEXT PRIMARY KEY,pack_id TEXT NOT NULL,loc TEXT NOT NULL)",
     "CREATE INDEX blocks_pack ON blocks(pack_id)",
@@ -214,6 +217,45 @@ pub(crate) struct RevokeMemberKeysCmd {
     /// to verify `handoffs` signatures (the rotating user's previous and/or replacement signing key).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub handoff_granter_dsa_pks_b64: Vec<String>,
+}
+
+/// Per-volume rotation handoff that failed permanent validation (`EINVAL`/`EACCES`/`ESTALE`)
+/// during `/internal/revoke-member-keys` and fell back to `IdentityRotation` revocation so the
+/// tenant revocation outbox never deadlocks.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SkippedRotationHandoff {
+    pub volume_id: String,
+    pub errno: String,
+}
+
+/// HTTP 200 payload returned by `/internal/revoke-member-keys`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RevokeMemberKeysOutcome {
+    pub revoked_volumes: usize,
+    #[serde(default)]
+    pub skipped_handoffs: Vec<SkippedRotationHandoff>,
+}
+
+/// Internal Authority -> StorageVolume DO query for `GET /api/cloud-auth/rotation-volumes`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ListRotationVolumesCmd {
+    pub tenant: String,
+    pub recipient_kid_hex: String,
+}
+
+/// Per-volume snapshot returned by `/internal/list-rotation-volumes` so the browser vault worker
+/// can unwrap each volume's current DEK and build signed `volume_handoffs` before rotation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RotationVolumeDoInfo {
+    pub volume_id: String,
+    pub head_epoch: u64,
+    pub populated: bool,
+    pub sole_owner: bool,
+    pub meta: VolumeEncryptionMeta,
+    pub wraps: Vec<w::StoredDekWrap>,
+    pub sealed_keyring_b64: Option<String>,
+    #[serde(default)]
+    pub revoked_kids: Vec<String>,
 }
 
 /// Returned by `Action::Begin` so `PackGateway` validates `COWP` v2 pack trailers and entry flags
@@ -421,7 +463,7 @@ pub(crate) async fn deliver_revoke_member_keys_cmd(
         .with_headers(headers)
         .with_body(Some(serde_json::to_string(cmd)?.into()));
     let req = Request::new_with_init("https://storage/internal/revoke-member-keys", &init)?;
-    let resp = stub.fetch_with_request(req).await?;
+    let mut resp = stub.fetch_with_request(req).await?;
     if resp.status_code() != 200 {
         return Err(Error::RustError(format!(
             "storage_do revoke-member-keys for tenant={} status={}",
@@ -429,7 +471,56 @@ pub(crate) async fn deliver_revoke_member_keys_cmd(
             resp.status_code()
         )));
     }
+    if let Ok(text) = resp.text().await
+        && let Ok(outcome) = serde_json::from_str::<RevokeMemberKeysOutcome>(&text)
+        && !outcome.skipped_handoffs.is_empty()
+    {
+        console_error!(
+            "storage_do revoke-member-keys for tenant={} skipped {} handoff(s) (fallback revocation applied): {:?}",
+            cmd.tenant,
+            outcome.skipped_handoffs.len(),
+            outcome.skipped_handoffs
+        );
+    }
     Ok(())
+}
+
+/// Query a tenant's `StorageVolume` DO for encrypted volumes holding a non-revoked DEK wrap for
+/// `recipient_kid_hex`. Uninitialized tenants (no SQLite tables and no R2 checkpoint anchor)
+/// return `Ok(vec![])` without bootstrapping a checkpoint; transient DO/R2 errors fail closed.
+pub(crate) async fn fetch_rotation_volumes(
+    env: &Env,
+    tenant: &str,
+    recipient_kid_hex: &str,
+) -> Result<Vec<RotationVolumeDoInfo>> {
+    #[derive(Deserialize)]
+    struct ListResp {
+        volumes: Vec<RotationVolumeDoInfo>,
+    }
+    let ns = env.durable_object("STORAGE")?;
+    let stub = ns.get_by_name(&format!("tenant:{tenant}"))?;
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let cmd = ListRotationVolumesCmd {
+        tenant: tenant.to_owned(),
+        recipient_kid_hex: recipient_kid_hex.to_owned(),
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(serde_json::to_string(&cmd)?.into()));
+    let req = Request::new_with_init("https://storage/internal/list-rotation-volumes", &init)?;
+    let mut resp = stub.fetch_with_request(req).await?;
+    if resp.status_code() != 200 {
+        return Err(Error::RustError(format!(
+            "storage_do list-rotation-volumes for tenant={} status={}",
+            tenant,
+            resp.status_code()
+        )));
+    }
+    let parsed: ListResp = serde_json::from_str(&resp.text().await?)
+        .map_err(|e| Error::RustError(format!("invalid list-rotation-volumes response: {e}")))?;
+    Ok(parsed.volumes)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -510,6 +601,9 @@ impl DurableObject for StorageVolume {
         }
         if req.path() == "/internal/revoke-member-keys" {
             return self.revoke_member_keys(&mut req).await;
+        }
+        if req.path() == "/internal/list-rotation-volumes" {
+            return self.list_rotation_volumes(&mut req).await;
         }
         if req.path() == "/internal/registry" {
             return self.handle_registry(req).await;
@@ -936,7 +1030,7 @@ impl StorageVolume {
                 Err(_) => return error(Errno::EIO),
             };
             if !has_anchor {
-                return Response::from_json(&serde_json::json!({ "revoked_volumes": 0 }));
+                return Response::from_json(&RevokeMemberKeysOutcome::default());
             }
         }
         if let Err(e) = self.ensure_ready(&tenant).await {
@@ -944,23 +1038,76 @@ impl StorageVolume {
         }
         let result = tx(&self.state, move |db| {
             let before = checkpoint(db)?;
-            let count = apply_revoke_member_keys_cmd(db, &cmd)?;
-            if count > 0 {
+            let outcome = apply_revoke_member_keys_cmd(db, &cmd)?;
+            if outcome.revoked_volumes > 0 {
                 advance(db, &before)?;
             }
-            Ok(count)
+            Ok(outcome)
         });
         match result {
-            Ok(count) => {
-                if count > 0 {
+            Ok(outcome) => {
+                if outcome.revoked_volumes > 0 {
                     self.ready.set(false);
                     if let Err(e) = self.finish_checkpoint(&tenant).await {
                         return error(e);
                     }
                     self.ready.set(true);
                 }
-                Response::from_json(&serde_json::json!({ "revoked_volumes": count }))
+                Response::from_json(&outcome)
             }
+            Err(e) => error(e),
+        }
+    }
+
+    async fn list_rotation_volumes(&self, req: &mut Request) -> Result<Response> {
+        let cmd: ListRotationVolumesCmd = match serde_json::from_str(&req.text().await?) {
+            Ok(c) => c,
+            Err(_) => return error(Errno::EINVAL),
+        };
+        if !w::is_valid_key_id_hex(&cmd.recipient_kid_hex) {
+            return error(Errno::EINVAL);
+        }
+        let tenant = cmd.tenant.clone();
+        if self
+            .env
+            .durable_object("STORAGE")?
+            .id_from_name(&format!("tenant:{tenant}"))?
+            != self.state.id()
+        {
+            return error(Errno::EACCES);
+        }
+        let _guard = self.gate.lock().await;
+        let has_tables = match tx(&self.state, |db| {
+            Ok(!strings(
+                db,
+                "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB '__miniflare_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB 'sqlite_*'",
+                vec![],
+            )
+            .is_empty())
+        }) {
+            Ok(v) => v,
+            Err(e) => return error(e),
+        };
+        if !has_tables {
+            let bucket = match self.env.bucket("FILES") {
+                Ok(b) => b,
+                Err(_) => return error(Errno::EIO),
+            };
+            let anchor_key = format!("t/{tenant}/meta/checkpoint.json");
+            let has_anchor = match bucket.head(anchor_key).await {
+                Ok(opt) => opt.is_some(),
+                Err(_) => return error(Errno::EIO),
+            };
+            if !has_anchor {
+                return Response::from_json(&serde_json::json!({ "volumes": [] }));
+            }
+        }
+        if let Err(e) = self.ensure_ready(&tenant).await {
+            return error(e);
+        }
+        let kid = cmd.recipient_kid_hex;
+        match tx(&self.state, move |db| list_rotation_volumes_db(db, &kid)) {
+            Ok(volumes) => Response::from_json(&serde_json::json!({ "volumes": volumes })),
             Err(e) => error(e),
         }
     }
@@ -1560,6 +1707,15 @@ fn migrate_wave_e_columns(db: &mut Db) {
             vec![],
         );
     }
+    if number(
+        db,
+        "SELECT 1 n FROM pragma_table_info('packs') WHERE name='owner_volume'",
+        vec![],
+    )
+    .is_none()
+    {
+        db.run("ALTER TABLE packs ADD COLUMN owner_volume TEXT", vec![]);
+    }
 }
 
 #[derive(Deserialize)]
@@ -1760,6 +1916,22 @@ fn copy_volume_encryption_for_fork(
         );
     }
     dst_head.encryption = Some(child_meta);
+    if dst_head.root != CasDigest::ZERO
+        && number(
+            db,
+            "SELECT 1 n FROM packs WHERE owner_volume = ? LIMIT 1",
+            vec![text(&src.0)],
+        )
+        .is_some()
+        && let Ok(marks) = mark(db, vec![hex(&dst_head.root)])
+    {
+        for pid in marks.packs {
+            db.run(
+                "UPDATE packs SET owner_volume = NULL WHERE pack_id = ? AND owner_volume IS NOT NULL",
+                vec![text(&pid)],
+            );
+        }
+    }
     Ok(())
 }
 
@@ -1882,19 +2054,140 @@ fn validate_revoke_member_keys_cmd(cmd: &RevokeMemberKeysCmd) -> VResult<()> {
     if !cmd.handoffs.is_empty() && cmd.reason != RevocationReason::IdentityRotation {
         return Err(Errno::EINVAL);
     }
-    for h in &cmd.handoffs {
-        validate_volume(&h.volume_id)?;
-        h.update.validate()?;
-        validate_sealed_keyring_bytes(&h.update.sealed_keyring)?;
-    }
-    for pk_b64 in &cmd.handoff_granter_dsa_pks_b64 {
-        auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
-            pk_b64,
-            "handoff_granter_dsa_pk_b64",
-        )
-        .map_err(|_| Errno::EINVAL)?;
-    }
     Ok(())
+}
+
+/// Inspect all encrypted volumes in this tenant DO and return snapshots for those holding a
+/// non-revoked DEK wrap targeting `recipient_kid_hex`.
+fn list_rotation_volumes_db(
+    db: &Db,
+    recipient_kid_hex: &str,
+) -> VResult<Vec<RotationVolumeDoInfo>> {
+    if !w::is_valid_key_id_hex(recipient_kid_hex) {
+        return Err(Errno::EINVAL);
+    }
+    #[derive(Deserialize)]
+    struct WrapRow {
+        recipient_kid_hex: String,
+        granter_kid_hex: String,
+        origin_lineage_id: String,
+        key_epoch: u32,
+        wrap_json: String,
+    }
+    #[derive(Deserialize)]
+    struct ActiveWrapInfo {
+        origin_lineage_id: String,
+        key_epoch: u32,
+        recipient_kid_hex: String,
+        pending_rotation_handoff: u8,
+    }
+    let vol_ids = strings(
+        db,
+        "SELECT volume_id v FROM volume_encryption WHERE mode = 'encrypted' ORDER BY volume_id",
+        vec![],
+    );
+    let mut out = Vec::new();
+    for vid in vol_ids {
+        let v = VolumeId(vid);
+        if is_kid_revoked(db, &v, recipient_kid_hex) {
+            continue;
+        }
+        let Some(meta) = load_encryption_meta(db, &v)? else {
+            continue;
+        };
+        if !meta.mode.is_encrypted() {
+            continue;
+        }
+        let cur_lineage_hex = lineage_id_to_hex(&meta.origin_lineage_id);
+        let rows = db.rows::<WrapRow>(
+            "SELECT recipient_kid_hex, granter_kid_hex, origin_lineage_id, key_epoch, wrap_json \
+             FROM volume_dek_wraps \
+             WHERE volume_id = ?1 AND recipient_kid_hex = ?2 \
+             ORDER BY CASE WHEN origin_lineage_id = ?3 THEN 0 ELSE 1 END, key_epoch DESC",
+            vec![text(&v.0), text(recipient_kid_hex), text(&cur_lineage_hex)],
+        );
+        if rows.is_empty() {
+            continue;
+        }
+        let mut wraps = Vec::with_capacity(rows.len());
+        for row in rows {
+            wraps.push(w::StoredDekWrap {
+                recipient_kid_hex: row.recipient_kid_hex,
+                granter_kid_hex: row.granter_kid_hex,
+                origin_lineage_id: lineage_id_from_hex(&row.origin_lineage_id)
+                    .map_err(|_| Errno::EIO)?,
+                key_epoch: row.key_epoch,
+                wrap_json: row.wrap_json,
+            });
+        }
+        let all_wraps = db.rows::<ActiveWrapInfo>(
+            "SELECT origin_lineage_id, key_epoch, recipient_kid_hex, pending_rotation_handoff \
+             FROM volume_dek_wraps w \
+             WHERE w.volume_id = ?1 \
+               AND NOT EXISTS(SELECT 1 FROM volume_revoked_kids r WHERE r.volume_id = ?1 AND r.recipient_kid_hex = w.recipient_kid_hex)",
+            vec![text(&v.0)],
+        );
+        let mut has_cur_rev = false;
+        let mut rem_cur_active = 0usize;
+        let mut has_any_rev = false;
+        let mut rem_any_active = 0usize;
+        for wrow in &all_wraps {
+            let is_caller = wrow.recipient_kid_hex == recipient_kid_hex;
+            let is_cur =
+                wrow.origin_lineage_id == cur_lineage_hex && wrow.key_epoch == meta.key_epoch;
+            if is_caller {
+                has_any_rev = true;
+                if is_cur {
+                    has_cur_rev = true;
+                }
+            } else if wrow.pending_rotation_handoff == 0 {
+                rem_any_active += 1;
+                if is_cur {
+                    rem_cur_active += 1;
+                }
+            }
+        }
+        let sole_owner =
+            (has_cur_rev && rem_cur_active == 0) || (has_any_rev && rem_any_active == 0);
+        let load_keyring = |lineage: &LineageId, ep: KeyEpoch| -> VResult<Option<String>> {
+            string(
+                db,
+                "SELECT sealed_keyring v FROM volume_keyrings \
+                 WHERE volume_id = ? AND origin_lineage_id = ? AND key_epoch = ?",
+                vec![text(&v.0), text(&lineage_id_to_hex(lineage)), int(ep)],
+            )
+            .map(|b64| {
+                STANDARD
+                    .decode(b64)
+                    .map(|raw| URL_SAFE_NO_PAD.encode(raw))
+                    .map_err(|_| Errno::EIO)
+            })
+            .transpose()
+        };
+        let mut sealed_keyring_b64 = load_keyring(&meta.origin_lineage_id, meta.key_epoch)?;
+        if sealed_keyring_b64.is_none()
+            && let Some(first) = wraps.first()
+            && (first.origin_lineage_id != meta.origin_lineage_id
+                || first.key_epoch != meta.key_epoch)
+        {
+            sealed_keyring_b64 = load_keyring(&first.origin_lineage_id, first.key_epoch)?;
+        }
+        let h_opt = head(db, &v).ok();
+        let head_epoch = h_opt.as_ref().map(|h| h.epoch).unwrap_or(0);
+        let populated = h_opt.is_some_and(|h| h.root != CasDigest::ZERO);
+        let revoked_kids = list_revoked_kids(db, &v);
+        out.push(RotationVolumeDoInfo {
+            volume_id: v.0,
+            head_epoch,
+            populated,
+            sole_owner,
+            meta,
+            wraps,
+            sealed_keyring_b64,
+            revoked_kids,
+        });
+    }
+    Ok(out)
 }
 
 /// Apply revocation to one encrypted volume. Returns `Ok((meta, changed))`.
@@ -2101,28 +2394,38 @@ fn apply_revoke_on_volume(
     .map(|(m, _)| m)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffApply {
+    Applied,
+    AlreadyDone,
+    NotApplicable,
+}
+
 /// Apply one pre-signed identity-rotation `KeyEpochUpdate` handoff targeting `replacement_kid`.
-/// Returns `Ok(true)` if the handoff was applied (or was already applied idempotently), `Ok(false)`
-/// if the volume was absent or had already moved to an incompatible epoch/lineage (so the caller
-/// safely falls back to the non-stranding `IdentityRotation` revocation path), and `Err(...)` if a
-/// wrap signature, commitment, or revoked-recipient constraint fails.
+/// Returns `Ok(HandoffApply::Applied)` when the handoff mutated the volume, `AlreadyDone` if it
+/// was already applied idempotently (no checkpoint bump needed), `NotApplicable` if the volume was
+/// absent or unencrypted, and `Err(EINVAL | EACCES | ESTALE)` when the handoff fails permanent
+/// validation (incompatible epoch/lineage, revoked co-recipient, bad signature, or malformed
+/// wrap/keyring) so the caller records it in `skipped_handoffs` and still applies the volume's
+/// non-stranding `IdentityRotation` revocation without deadlocking the tenant outbox.
 fn apply_rotation_handoff(
     db: &mut Db,
     handoff: &VolumeHandoffCmd,
     revoked_kids: &[String],
     replacement_kid: Option<&str>,
     granter_dsa_pks_b64: &[String],
-) -> VResult<bool> {
+) -> VResult<HandoffApply> {
     let v = &handoff.volume_id;
+    validate_volume(v)?;
     let update = &handoff.update;
     let Some(mut meta) = load_encryption_meta(db, v)? else {
-        return Ok(false);
+        return Ok(HandoffApply::NotApplicable);
     };
     if !meta.mode.is_encrypted() {
-        return Ok(false);
+        return Ok(HandoffApply::NotApplicable);
     }
     if meta.origin_lineage_id != update.origin_lineage_id {
-        return Ok(false);
+        return Err(Errno::ESTALE);
     }
     let all_revoked = revoked_kids.iter().all(|k| {
         is_kid_revoked(db, v, k)
@@ -2134,7 +2437,7 @@ fn apply_rotation_handoff(
             .is_none()
     });
     if all_revoked && meta.key_epoch >= update.new_key_epoch {
-        return Ok(true);
+        return Ok(HandoffApply::AlreadyDone);
     }
     let has_own_wraps = own_lineage_wrap_count(db, v, &meta.origin_lineage_id) > 0;
     let head_epoch = head(db, v).map(|h| h.epoch).unwrap_or(0);
@@ -2146,20 +2449,22 @@ fn apply_rotation_handoff(
         && meta.min_write_epoch == KEY_EPOCH_INITIAL + 1
         && update.new_key_epoch == KEY_EPOCH_INITIAL;
     let expected_next = meta.key_epoch.checked_add(1).ok_or(Errno::ENOSPC)?;
-    if !fork_seed && update.new_key_epoch != expected_next {
-        return Ok(false);
+    if !fork_seed
+        && (update.new_key_epoch < meta.min_write_epoch || update.new_key_epoch != expected_next)
+    {
+        return Err(Errno::ESTALE);
     }
 
     update.validate()?;
     validate_sealed_keyring_bytes(&update.sealed_keyring)?;
     let mut allowed_vks = Vec::with_capacity(granter_dsa_pks_b64.len());
     for pk_b64 in granter_dsa_pks_b64 {
-        let pk = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        if let Ok(pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
             pk_b64,
             "handoff_granter_dsa_pk_b64",
-        )
-        .map_err(|_| Errno::EINVAL)?;
-        allowed_vks.push((pqc_auth::volume_key_id_hex(&pk), pk));
+        ) {
+            allowed_vks.push((pqc_auth::volume_key_id_hex(&pk), pk));
+        }
     }
     if allowed_vks.is_empty() {
         return Err(Errno::EACCES);
@@ -2231,10 +2536,13 @@ fn apply_rotation_handoff(
     meta.rekey_required = false;
     meta.validate()?;
     save_encryption_meta(db, v, &meta)?;
-    Ok(true)
+    Ok(HandoffApply::Applied)
 }
 
-fn apply_revoke_member_keys_cmd(db: &mut Db, cmd: &RevokeMemberKeysCmd) -> VResult<usize> {
+fn apply_revoke_member_keys_cmd(
+    db: &mut Db,
+    cmd: &RevokeMemberKeysCmd,
+) -> VResult<RevokeMemberKeysOutcome> {
     validate_revoke_member_keys_cmd(cmd)?;
     let excluded: HashSet<&str> = cmd
         .exclude_volume_ids
@@ -2242,7 +2550,7 @@ fn apply_revoke_member_keys_cmd(db: &mut Db, cmd: &RevokeMemberKeysCmd) -> VResu
         .map(|v| v.0.as_str())
         .collect();
     let mut handled_vols: HashSet<String> = HashSet::new();
-    let mut updated = 0usize;
+    let mut outcome = RevokeMemberKeysOutcome::default();
     if cmd.reason == RevocationReason::IdentityRotation {
         for h in &cmd.handoffs {
             if let Some(ref target) = cmd.volume_id
@@ -2253,15 +2561,33 @@ fn apply_revoke_member_keys_cmd(db: &mut Db, cmd: &RevokeMemberKeysCmd) -> VResu
             if excluded.contains(h.volume_id.0.as_str()) {
                 continue;
             }
-            if apply_rotation_handoff(
+            match apply_rotation_handoff(
                 db,
                 h,
                 &cmd.revoked_recipient_kids,
                 cmd.replacement_recipient_kid.as_deref(),
                 &cmd.handoff_granter_dsa_pks_b64,
-            )? {
-                handled_vols.insert(h.volume_id.0.clone());
-                updated += 1;
+            ) {
+                Ok(HandoffApply::Applied) => {
+                    handled_vols.insert(h.volume_id.0.clone());
+                    outcome.revoked_volumes += 1;
+                }
+                Ok(HandoffApply::AlreadyDone) => {
+                    handled_vols.insert(h.volume_id.0.clone());
+                }
+                Ok(HandoffApply::NotApplicable) => {}
+                Err(e @ (Errno::EINVAL | Errno::EACCES | Errno::ESTALE)) => {
+                    // Permanent per-volume handoff rejection: skip applying this handoff, record
+                    // it in `skipped_handoffs`, and fall through so this volume STILL receives
+                    // `IdentityRotation` revocation (keeping `pending_rotation_handoff = 1` for
+                    // sole-owner populated volumes) without aborting unrelated volumes or sticking
+                    // the tenant revocation outbox.
+                    outcome.skipped_handoffs.push(SkippedRotationHandoff {
+                        volume_id: h.volume_id.0.clone(),
+                        errno: format!("{e:?}"),
+                    });
+                }
+                Err(e) => return Err(e),
             }
         }
     }
@@ -2303,7 +2629,7 @@ fn apply_revoke_member_keys_cmd(db: &mut Db, cmd: &RevokeMemberKeysCmd) -> VResu
                 true,
             )?;
             if changed {
-                updated += 1;
+                outcome.revoked_volumes += 1;
             }
         } else if meta.mode.is_encrypted() {
             // Fresh pre-initialized volume with no data/wraps yet: still record revoked kids so
@@ -2320,11 +2646,11 @@ fn apply_revoke_member_keys_cmd(db: &mut Db, cmd: &RevokeMemberKeysCmd) -> VResu
                 }
             }
             if any_new {
-                updated += 1;
+                outcome.revoked_volumes += 1;
             }
         }
     }
-    Ok(updated)
+    Ok(outcome)
 }
 
 #[cfg(test)]
@@ -2346,6 +2672,7 @@ fn apply_tenant_key_revocation(
             handoff_granter_dsa_pks_b64: Vec::new(),
         },
     )
+    .map(|o| o.revoked_volumes)
 }
 
 /// Zero-knowledge structural check of a canonical `COWK` v2 sealed `LineageKeyring` header.
@@ -2532,7 +2859,10 @@ pub(crate) fn validate_pack_for_encryption_with_restore(
                 }
             }
             let epoch_ok = if allow_historical_restore {
-                !meta.rekey_required && key_epoch <= meta.key_epoch
+                // During initial empty-volume encrypted snapshot restore with a multi-entry
+                // `sealed_keyring`, inherited ancestor-lineage packs carry the parent lineage's
+                // independent `key_epoch >= 1` (which may exceed the child's `meta.key_epoch`).
+                !meta.rekey_required
             } else {
                 meta.allows_write_epoch(key_epoch)
             };
@@ -2598,7 +2928,7 @@ fn verify_pack_epoch_for_commit(
                 return Err(Errno::EINVAL.into());
             }
             let epoch_ok = if allow_historical_restore {
-                !meta.rekey_required && pack_epoch <= meta.key_epoch
+                !meta.rekey_required
             } else {
                 meta.allows_write_epoch(pack_epoch)
             };
@@ -2667,17 +2997,6 @@ fn verify_existing_node_encryption(
     Ok(())
 }
 
-fn infer_initial_lineage_from_nodes(
-    root: &Digest,
-    nodes: &[(Digest, Vec<u8>)],
-) -> Option<LineageId> {
-    let (_, bytes) = nodes.iter().find(|(d, _)| d == root)?;
-    if !is_encrypted_envelope(bytes) {
-        return None;
-    }
-    let env = inspect_outer_envelope(bytes).ok()?;
-    (!env.origin_lineage_id.is_zero()).then_some(env.origin_lineage_id)
-}
 fn save(db: &mut Db, h: &VolumeHead) {
     db.run(
         "INSERT OR REPLACE INTO volumes VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -2897,6 +3216,10 @@ fn clear_volume_keep_revoked(db: &mut Db, v: &VolumeId) {
     db.run(
         "DELETE FROM staged_pack_entries WHERE pin NOT IN (SELECT id FROM staging_pins)",
         vec![],
+    );
+    db.run(
+        "UPDATE packs SET owner_volume = NULL WHERE owner_volume = ?",
+        vec![text(&v.0)],
     );
 }
 fn clear_volume(db: &mut Db, v: &VolumeId) {
@@ -3236,82 +3559,90 @@ fn dispatch_with_fork_policy(
                     .ok_or(Errno::EACCES)?;
                 let range_end = last.checked_add(1).ok_or(Errno::EACCES)?;
                 let now_ts = auth::now();
-                let payload_bytes = number(
+                let expected_entries = number(
                     db,
-                    "SELECT COALESCE(MAX(end_offset), 0) n FROM pack_entries WHERE pack_id = ?",
+                    "SELECT entry_count n FROM packs WHERE pack_id = ?",
                     vec![text(&pack_id.0)],
-                )
-                .unwrap_or(0);
-                // Sealing validates contiguous, disjoint payload entries in `[0, payload_bytes)`.
-                // Count authorized bytes covering the requested payload intersection, including
-                // entries staged by this live writer.
-                let payload_req_end = range_end.min(payload_bytes);
-                let payload_req_len = payload_req_end.saturating_sub(first);
-                let covered = if payload_req_len > 0 {
-                    number(
+                );
+                let total_entries = number(
+                    db,
+                    "SELECT COUNT(*) n FROM pack_entries WHERE pack_id = ?",
+                    vec![text(&pack_id.0)],
+                );
+                let valid_index = expected_entries.is_some()
+                    && total_entries == expected_entries
+                    && total_entries != Some(0);
+                // H7: A pack created/sealed exclusively by `v` with zero foreign volume references
+                // keeps ownership even after individual unreachable entries expire from `v`'s
+                // `volume_blocks` while another live entry stays visible (so `cowfsck` trailer
+                // checks and full-pack OCI export continue to succeed without leaking foreign
+                // volumes' packs).
+                let exclusive_owner =
+                    valid_index && is_exclusive_pack_owner(db, &pack_id.0, &v, now_ts);
+                if !exclusive_owner {
+                    let payload_bytes = number(
                         db,
-                        "SELECT COALESCE(SUM(MIN(e.end_offset,?3)-MAX(e.offset,?2)),0) n
-                         FROM pack_entries e WHERE e.pack_id=?1 AND e.offset<?3 AND e.end_offset>?2 AND
-                         (EXISTS(SELECT 1 FROM volume_blocks b WHERE b.volume=?4 AND b.digest=e.digest)
-                          OR EXISTS(SELECT 1 FROM staging_pins s JOIN writer_leases l USING(volume,incarnation,fence)
-                            JOIN staged_blocks b ON b.pin=s.id WHERE s.volume=?4 AND s.pack_id=?1 AND s.verified=1
-                            AND l.owner=?5 AND s.expires>?6 AND l.expires>?6 AND b.digest=e.digest AND b.offset=e.offset))",
-                        vec![
-                            text(&pack_id.0),
-                            int(first),
-                            int(payload_req_end),
-                            text(&v.0),
-                            text(&g.owner),
-                            int(now_ts),
-                        ],
+                        "SELECT COALESCE(MAX(end_offset), 0) n FROM pack_entries WHERE pack_id = ?",
+                        vec![text(&pack_id.0)],
                     )
-                } else {
-                    Some(0)
-                };
-                if covered != Some(payload_req_len) {
-                    return Err(Errno::EACCES.into());
-                }
-                // Trailer + footer bytes `[payload_bytes, size)` summarize every entry in the pack,
-                // so allow reading them ONLY when EVERY `pack_entries` row of `pack_id` belongs to
-                // volume `v` (zero foreign-volume blocks in the pack).
-                if range_end > payload_bytes {
-                    let expected_entries = number(
-                        db,
-                        "SELECT entry_count n FROM packs WHERE pack_id = ?",
-                        vec![text(&pack_id.0)],
-                    );
-                    let total_entries = number(
-                        db,
-                        "SELECT COUNT(*) n FROM pack_entries WHERE pack_id = ?",
-                        vec![text(&pack_id.0)],
-                    );
-                    let foreign_entries = number(
-                        db,
-                        "SELECT COUNT(*) n FROM pack_entries e
-                         WHERE e.pack_id = ?1
-                           AND NOT (
-                             EXISTS(SELECT 1 FROM volume_blocks b WHERE b.volume = ?2 AND b.digest = e.digest)
-                             OR EXISTS(
-                               SELECT 1 FROM staging_pins s JOIN writer_leases l USING(volume,incarnation,fence)
-                               JOIN staged_blocks b ON b.pin = s.id
-                               WHERE s.volume = ?2 AND s.pack_id = ?1 AND s.verified = 1
-                                 AND l.owner = ?3 AND s.expires > ?4 AND l.expires > ?4
-                                 AND b.digest = e.digest AND b.offset = e.offset
-                             )
-                           )",
-                        vec![
-                            text(&pack_id.0),
-                            text(&v.0),
-                            text(&g.owner),
-                            int(now_ts),
-                        ],
-                    );
-                    if expected_entries.is_none()
-                        || total_entries != expected_entries
-                        || total_entries == Some(0)
-                        || foreign_entries != Some(0)
-                    {
+                    .unwrap_or(0);
+                    // Sealing validates contiguous, disjoint payload entries in `[0, payload_bytes)`.
+                    // Count authorized bytes covering the requested payload intersection, including
+                    // entries staged by this live writer.
+                    let payload_req_end = range_end.min(payload_bytes);
+                    let payload_req_len = payload_req_end.saturating_sub(first);
+                    let covered = if payload_req_len > 0 {
+                        number(
+                            db,
+                            "SELECT COALESCE(SUM(MIN(e.end_offset,?3)-MAX(e.offset,?2)),0) n
+                             FROM pack_entries e WHERE e.pack_id=?1 AND e.offset<?3 AND e.end_offset>?2 AND
+                             (EXISTS(SELECT 1 FROM volume_blocks b WHERE b.volume=?4 AND b.digest=e.digest)
+                              OR EXISTS(SELECT 1 FROM staging_pins s JOIN writer_leases l USING(volume,incarnation,fence)
+                                JOIN staged_blocks b ON b.pin=s.id WHERE s.volume=?4 AND s.pack_id=?1 AND s.verified=1
+                                AND l.owner=?5 AND s.expires>?6 AND l.expires>?6 AND b.digest=e.digest AND b.offset=e.offset))",
+                            vec![
+                                text(&pack_id.0),
+                                int(first),
+                                int(payload_req_end),
+                                text(&v.0),
+                                text(&g.owner),
+                                int(now_ts),
+                            ],
+                        )
+                    } else {
+                        Some(0)
+                    };
+                    if covered != Some(payload_req_len) {
                         return Err(Errno::EACCES.into());
+                    }
+                    // Trailer + footer bytes `[payload_bytes, size)` summarize every entry in the
+                    // pack. For shared or legacy (`owner_volume IS NULL`) packs, allow reading them
+                    // ONLY when EVERY `pack_entries` row belongs to volume `v`.
+                    if range_end > payload_bytes {
+                        let foreign_entries = number(
+                            db,
+                            "SELECT COUNT(*) n FROM pack_entries e
+                             WHERE e.pack_id = ?1
+                               AND NOT (
+                                 EXISTS(SELECT 1 FROM volume_blocks b WHERE b.volume = ?2 AND b.digest = e.digest)
+                                 OR EXISTS(
+                                   SELECT 1 FROM staging_pins s JOIN writer_leases l USING(volume,incarnation,fence)
+                                   JOIN staged_blocks b ON b.pin = s.id
+                                   WHERE s.volume = ?2 AND s.pack_id = ?1 AND s.verified = 1
+                                     AND l.owner = ?3 AND s.expires > ?4 AND l.expires > ?4
+                                     AND b.digest = e.digest AND b.offset = e.offset
+                                 )
+                               )",
+                            vec![
+                                text(&pack_id.0),
+                                text(&v.0),
+                                text(&g.owner),
+                                int(now_ts),
+                            ],
+                        );
+                        if !valid_index || foreign_entries != Some(0) {
+                            return Err(Errno::EACCES.into());
+                        }
                     }
                 }
             }
@@ -3386,6 +3717,10 @@ fn rpc_with_fork_policy(
                         }
                     }
                     VolumeEncryptionMode::Encrypted => {
+                        let populated_genesis = h.root != CasDigest::ZERO || !nodes.is_empty();
+                        if populated_genesis && initial_epoch.is_none() {
+                            return Err(Errno::EINVAL.into());
+                        }
                         if let Some(ref he) = h.encryption
                             && !he.origin_lineage_id.is_zero()
                             && he.origin_lineage_id != existing.origin_lineage_id
@@ -3419,6 +3754,10 @@ fn rpc_with_fork_policy(
                         VolumeEncryptionMeta::public_unencrypted()
                     }
                     VolumeEncryptionMode::Encrypted => {
+                        let populated_genesis = h.root != CasDigest::ZERO || !nodes.is_empty();
+                        if populated_genesis && initial_epoch.is_none() {
+                            return Err(Errno::EINVAL.into());
+                        }
                         let lineage = if let Some(ref upd) = initial_epoch {
                             if upd.new_key_epoch != KEY_EPOCH_INITIAL {
                                 return Err(Errno::EINVAL.into());
@@ -3435,10 +3774,6 @@ fn rpc_with_fork_policy(
                             && !he.origin_lineage_id.is_zero()
                         {
                             he.origin_lineage_id
-                        } else if let Some(inferred) =
-                            infer_initial_lineage_from_nodes(&h.root, &nodes)
-                        {
-                            inferred
                         } else {
                             generate_lineage_id()?
                         };
@@ -3448,6 +3783,7 @@ fn rpc_with_fork_policy(
             };
             verify_nodes(
                 db,
+                v,
                 h.root,
                 &nodes,
                 NodeScope::SuppliedOnly,
@@ -3782,6 +4118,13 @@ fn rpc_with_fork_policy(
         } => {
             let h = head(db, v)?;
             compare(db, &h, &expected, g)?;
+            let existing = ensure_volume_encryption(db, v)?;
+            // B3: Once a `PublicUnencrypted` catalog sysroot has committed (`epoch >= 1`), it is
+            // permanently immutable — refuse `ReformatVolume` even while the initial writer lease
+            // is live and zero readers are pinned.
+            if !existing.mode.is_encrypted() && h.epoch >= 1 {
+                return Err(Errno::EROFS.into());
+            }
             readers(db, v)?;
             if new.volume != *v {
                 return Err(Errno::EINVAL.into());
@@ -3794,7 +4137,6 @@ fn rpc_with_fork_policy(
             {
                 return Err(Errno::EINVAL.into());
             }
-            let existing = ensure_volume_encryption(db, v)?;
             let target_mode = encryption_mode
                 .or_else(|| new.encryption.as_ref().map(|e| e.mode))
                 .unwrap_or(existing.mode);
@@ -3813,6 +4155,10 @@ fn rpc_with_fork_policy(
                     VolumeEncryptionMeta::public_unencrypted()
                 }
                 VolumeEncryptionMode::Encrypted => {
+                    let populated_genesis = new.root != CasDigest::ZERO || !nodes.is_empty();
+                    if populated_genesis && initial_epoch.is_none() {
+                        return Err(Errno::EINVAL.into());
+                    }
                     let lineage = if let Some(ref upd) = initial_epoch {
                         if upd.new_key_epoch != KEY_EPOCH_INITIAL {
                             return Err(Errno::EINVAL.into());
@@ -3829,10 +4175,6 @@ fn rpc_with_fork_policy(
                         && !ne.origin_lineage_id.is_zero()
                     {
                         ne.origin_lineage_id
-                    } else if let Some(inferred) =
-                        infer_initial_lineage_from_nodes(&new.root, &nodes)
-                    {
-                        inferred
                     } else {
                         generate_lineage_id()?
                     };
@@ -3847,6 +4189,7 @@ fn rpc_with_fork_policy(
             };
             verify_nodes(
                 db,
+                v,
                 new.root,
                 &nodes,
                 NodeScope::SuppliedOnly,
@@ -4050,6 +4393,11 @@ fn rpc_with_fork_policy(
             mode,
             initial_epoch,
         } => {
+            if !mode.is_encrypted()
+                && load_encryption_meta(db, v)?.is_some_and(|m| m.mode.is_encrypted())
+            {
+                return Err(Errno::EACCES.into());
+            }
             if wrap_count(db, v) > 0 {
                 return Err(Errno::EEXIST.into());
             }
@@ -4234,6 +4582,54 @@ fn visible_pack(db: &Db, v: &VolumeId, pack: &str) -> bool {
     number(db, "SELECT 1 n FROM blocks b JOIN volume_blocks v ON v.digest=b.digest WHERE b.pack_id=? AND v.volume=? LIMIT 1",
            vec![text(pack), text(&v.0)]).is_some()
 }
+fn clear_foreign_pack_owner(db: &mut Db, pack_id: &str, v: &VolumeId) {
+    db.run(
+        "UPDATE packs SET owner_volume = NULL WHERE pack_id = ? AND owner_volume IS NOT NULL AND owner_volume != ?",
+        vec![text(pack_id), text(&v.0)],
+    );
+}
+fn is_exclusive_pack_owner(db: &Db, pack_id: &str, v: &VolumeId, now_ts: u64) -> bool {
+    if string(
+        db,
+        "SELECT owner_volume v FROM packs WHERE pack_id = ? AND owner_volume IS NOT NULL",
+        vec![text(pack_id)],
+    )
+    .as_deref()
+        != Some(v.0.as_str())
+    {
+        return false;
+    }
+    let has_foreign_block = number(
+        db,
+        "SELECT 1 n FROM pack_entries e \
+         JOIN volume_blocks vb ON vb.digest = e.digest \
+         WHERE e.pack_id = ?1 AND vb.volume != ?2 LIMIT 1",
+        vec![text(pack_id), text(&v.0)],
+    )
+    .is_some();
+    if has_foreign_block {
+        return false;
+    }
+    let has_foreign_stage = number(
+        db,
+        "SELECT 1 n FROM staging_pins sp \
+         WHERE sp.pack_id = ?1 AND sp.volume != ?2 AND sp.expires > ?3 LIMIT 1",
+        vec![text(pack_id), text(&v.0), int(now_ts)],
+    )
+    .is_some();
+    if has_foreign_stage {
+        return false;
+    }
+    number(
+        db,
+        "SELECT 1 n FROM staging_pins sp \
+         JOIN staged_blocks sb ON sb.pin = sp.id \
+         JOIN pack_entries e ON e.pack_id = ?1 AND e.digest = sb.digest \
+         WHERE sp.volume != ?2 AND sp.expires > ?3 LIMIT 1",
+        vec![text(pack_id), text(&v.0), int(now_ts)],
+    )
+    .is_none()
+}
 fn change_ref(db: &mut Db, table: &str, v: &VolumeId, digest: &str, add: bool) -> bool {
     let args = vec![text(&v.0), text(digest)];
     if add {
@@ -4404,6 +4800,7 @@ impl NodeScope<'_> {
 /// `COWE` v2 plaintext `outer_edges` & `outer_blocks` without ever reading `enc_payload`.
 fn verify_nodes(
     db: &mut Db,
+    v: &VolumeId,
     root: Digest,
     nodes: &[(Digest, Vec<u8>)],
     scope: NodeScope,
@@ -4411,11 +4808,13 @@ fn verify_nodes(
     meta: &VolumeEncryptionMeta,
 ) -> VolResult<()> {
     let mut scratch = meta.clone();
-    verify_nodes_with_restore(db, root, nodes, scope, admitted, &mut scratch, None)
+    verify_nodes_with_restore(db, v, root, nodes, scope, admitted, &mut scratch, None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn verify_nodes_with_restore(
     db: &mut Db,
+    v: &VolumeId,
     root: Digest,
     nodes: &[(Digest, Vec<u8>)],
     scope: NodeScope,
@@ -4440,26 +4839,36 @@ fn verify_nodes_with_restore(
                 if env.origin_lineage_id.is_zero() {
                     return Err(Errno::EINVAL.into());
                 }
-                if !meta.allows_lineage(&env.origin_lineage_id) {
-                    if restore_keyring_entries.is_some()
-                        && env.kind == EnvelopeKind::Node
-                        && *d != root
-                        && meta.ancestor_lineages.len() < max_ancestors
-                    {
-                        meta.ancestor_lineages.push(env.origin_lineage_id);
+                // H5: Ordinary commits/genesis (`restore_keyring_entries.is_none()`) MUST carry
+                // the volume's own `origin_lineage_id` on every newly uploaded node/root. Already-
+                // stored inherited ancestor nodes remain reachable by digest via `outer_edges`.
+                let is_own_lineage = env.origin_lineage_id == meta.origin_lineage_id;
+                let is_root = *d == root || env.kind == EnvelopeKind::RootObject;
+                if !is_own_lineage {
+                    if restore_keyring_entries.is_some() && !is_root {
+                        if !meta.ancestor_lineages.contains(&env.origin_lineage_id) {
+                            if meta.ancestor_lineages.len() >= max_ancestors {
+                                return Err(Errno::EINVAL.into());
+                            }
+                            meta.ancestor_lineages.push(env.origin_lineage_id);
+                        }
                     } else {
                         return Err(Errno::EINVAL.into());
                     }
-                } else if restore_keyring_entries.is_some()
-                    && *d == root
-                    && env.origin_lineage_id != meta.origin_lineage_id
-                {
-                    return Err(Errno::EINVAL.into());
                 }
+                // H8: During initial empty-volume encrypted snapshot restore with a multi-entry
+                // `sealed_keyring`, inherited ancestor-lineage nodes have independent parent epoch
+                // counters (`key_epoch >= 1`, even if `> meta.key_epoch`), own-lineage nodes stay
+                // within `1..=meta.key_epoch`, and the root MUST match exact `meta.key_epoch`.
                 let epoch_ok = if restore_keyring_entries.is_some() {
                     !meta.rekey_required
-                        && env.key_epoch >= KEY_EPOCH_INITIAL
-                        && env.key_epoch <= meta.key_epoch
+                        && if is_root {
+                            env.key_epoch == meta.key_epoch
+                        } else if is_own_lineage {
+                            env.key_epoch >= KEY_EPOCH_INITIAL && env.key_epoch <= meta.key_epoch
+                        } else {
+                            env.key_epoch >= KEY_EPOCH_INITIAL
+                        }
                 } else {
                     meta.allows_write_epoch(env.key_epoch)
                 };
@@ -4471,10 +4880,13 @@ fn verify_nodes_with_restore(
                         if env.outer_edges.is_empty() {
                             return Err(Errno::EIO.into());
                         }
+                        // M2: Reject wildcard `0xff` child levels on `EncryptedRootEnvelope` outer
+                        // edges; every subvolume edge must declare its exact verified `node_level`.
                         for &(child, edge_level) in &env.outer_edges {
-                            let expected = (edge_level != ENVELOPE_EDGE_LEVEL_ANY)
-                                .then_some(i16::from(edge_level));
-                            children.push((key.clone(), child, expected));
+                            if edge_level == ENVELOPE_EDGE_LEVEL_ANY {
+                                return Err(Errno::EINVAL.into());
+                            }
+                            children.push((key.clone(), child, Some(i16::from(edge_level))));
                         }
                         -1i16
                     }
@@ -4499,6 +4911,7 @@ fn verify_nodes_with_restore(
                                 }
                                 let loc = block(db, &bd)?.ok_or(Errno::EIO)?;
                                 validate_block_loc_for_mode(VolumeEncryptionMode::Encrypted, &loc)?;
+                                clear_foreign_pack_owner(db, &loc.pack_id.0, v);
                                 db.run(
                                     "INSERT OR IGNORE INTO node_blocks VALUES(?,?)",
                                     vec![text(&key), text(&bd)],
@@ -4563,6 +4976,7 @@ fn verify_nodes_with_restore(
                                     {
                                         return Err(Errno::EIO.into());
                                     }
+                                    clear_foreign_pack_owner(db, &loc.pack_id.0, v);
                                     db.run(
                                         "INSERT OR IGNORE INTO node_blocks VALUES(?,?)",
                                         vec![text(&key), text(&bd)],
@@ -4708,27 +5122,37 @@ fn stage_objects(
                 if env.origin_lineage_id.is_zero() {
                     return Err(Errno::EINVAL.into());
                 }
-                if !meta.allows_lineage(&env.origin_lineage_id) {
-                    if allow_historical && env.kind == EnvelopeKind::Node {
-                        if !seen_ancestors.contains(&env.origin_lineage_id)
-                            && seen_ancestors.len() >= max_ancestors
-                        {
-                            return Err(Errno::EINVAL.into());
-                        }
-                        seen_ancestors.insert(env.origin_lineage_id);
-                    } else {
-                        return Err(Errno::EINVAL.into());
-                    }
-                } else if allow_historical
-                    && env.kind == EnvelopeKind::RootObject
-                    && env.origin_lineage_id != meta.origin_lineage_id
+                if env.kind == EnvelopeKind::RootObject
+                    && env
+                        .outer_edges
+                        .iter()
+                        .any(|&(_, edge_level)| edge_level == ENVELOPE_EDGE_LEVEL_ANY)
                 {
                     return Err(Errno::EINVAL.into());
                 }
+                let is_own_lineage = env.origin_lineage_id == meta.origin_lineage_id;
+                let is_root = env.kind == EnvelopeKind::RootObject;
+                if !is_own_lineage {
+                    if allow_historical && !is_root {
+                        if !seen_ancestors.contains(&env.origin_lineage_id) {
+                            if seen_ancestors.len() >= max_ancestors {
+                                return Err(Errno::EINVAL.into());
+                            }
+                            seen_ancestors.insert(env.origin_lineage_id);
+                        }
+                    } else {
+                        return Err(Errno::EINVAL.into());
+                    }
+                }
                 let epoch_ok = if allow_historical {
                     !meta.rekey_required
-                        && env.key_epoch >= KEY_EPOCH_INITIAL
-                        && env.key_epoch <= meta.key_epoch
+                        && if is_root {
+                            env.key_epoch == meta.key_epoch
+                        } else if is_own_lineage {
+                            env.key_epoch >= KEY_EPOCH_INITIAL && env.key_epoch <= meta.key_epoch
+                        } else {
+                            env.key_epoch >= KEY_EPOCH_INITIAL
+                        }
                 } else {
                     meta.allows_write_epoch(env.key_epoch)
                 };
@@ -4999,8 +5423,8 @@ fn commit(
         }
         verify_pack_epoch_for_commit(db, &p.pack_id.0, &meta, !pins.is_empty(), allow_historical)?;
         db.run(
-            "UPDATE packs SET status='sealed' WHERE pack_id=?",
-            vec![text(&p.pack_id.0)],
+            "UPDATE packs SET status='sealed', owner_volume = CASE WHEN owner_volume = ?2 THEN owner_volume ELSE NULL END WHERE pack_id=?1",
+            vec![text(&p.pack_id.0), text(&v.0)],
         );
         consumed.extend(pins);
     }
@@ -5023,6 +5447,7 @@ fn commit(
         {
             return Err(Errno::EIO.into());
         }
+        clear_foreign_pack_owner(db, &loc.pack_id.0, v);
         // Keep a healthy canonical location shared by existing volumes. Restore verification
         // evicts corrupt locations, allowing a verified replacement to become canonical.
         if existing.is_none() {
@@ -5036,6 +5461,7 @@ fn commit(
     let orig_ancestor_len = meta.ancestor_lineages.len();
     verify_nodes_with_restore(
         db,
+        v,
         r.new_root,
         &r.put_nodes,
         scope,
@@ -5142,14 +5568,15 @@ fn begin(
         if existing != size as u64 {
             return Err(Errno::EIO.into());
         }
+        clear_foreign_pack_owner(db, &p.0, v);
     } else {
         let used = used_quota_bytes(db)?;
         if used.saturating_add(size.into()) > quota {
             return Err(Errno::EDQUOT.into());
         }
         db.run(
-            "INSERT INTO packs(pack_id,size,entry_count,status,created_at) VALUES(?,?,0,'staged',?)",
-            vec![text(&p.0), int(size), int(auth::now())],
+            "INSERT INTO packs(pack_id,size,entry_count,status,created_at,owner_volume) VALUES(?,?,0,'staged',?,?)",
+            vec![text(&p.0), int(size), int(auth::now()), text(&v.0)],
         );
     }
     let id = auth::random_token();
@@ -5238,8 +5665,8 @@ fn seal(
         vec![text(&p.0), int(key_epoch)],
     );
     db.run(
-        "UPDATE packs SET entry_count=?,etag=? WHERE pack_id=?",
-        vec![int(entry_count), text(&etag), text(&p.0)],
+        "UPDATE packs SET entry_count=?1,etag=?2,owner_volume = CASE WHEN owner_volume = ?4 THEN owner_volume ELSE NULL END WHERE pack_id=?3",
+        vec![int(entry_count), text(&etag), text(&p.0), text(&v.0)],
     );
     db.run(
         "UPDATE staging_pins SET verified=1,expires=? WHERE id=?",
@@ -6012,6 +6439,8 @@ mod security_tests {
         };
         let mut subvols = std::collections::BTreeMap::new();
         subvols.insert("default".into(), subvol_root);
+        let mut subvol_levels = std::collections::BTreeMap::new();
+        subvol_levels.insert("default".into(), if use_internal { 1u8 } else { 0u8 });
         let root = RootObject {
             format_version: cowtree::COWFS_FORMAT_VERSION,
             features: 0,
@@ -6023,7 +6452,7 @@ mod security_tests {
             allocated_bytes: 0,
             inode_count: 3,
         };
-        let (root_digest, root_bytes) = ctx.seal_root(&root).unwrap();
+        let (root_digest, root_bytes) = ctx.seal_root_with_levels(&root, &subvol_levels).unwrap();
         out_nodes.push((root_digest, root_bytes));
         (root_digest, leaf_digest, out_nodes)
     }
@@ -6248,7 +6677,7 @@ mod security_tests {
         // Create other_vol and verify scoped reader on other_vol cannot see vol's leaf1 or blk_digest.
         let lineage2 = generate_lineage_id().unwrap();
         let dek_other = cowtree::VolumeDek::generate().unwrap();
-        let ctx_other = cowtree::PackEncryptionCtx::new(lineage2, 1, dek_other).unwrap();
+        let ctx_other = cowtree::PackEncryptionCtx::new(lineage2, 1, dek_other.clone()).unwrap();
         let (other_root, _, other_nodes) =
             make_encrypted_tree(&other_vol, &ctx_other, b"other-vol", None, false);
         run_rpc(
@@ -6259,7 +6688,12 @@ mod security_tests {
                 head: empty_head(&other_vol, other_root, 1),
                 nodes: other_nodes,
                 encryption_mode: Some(VolumeEncryptionMode::Encrypted),
-                initial_epoch: None,
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lineage2,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lineage2, 1, &dek_other)],
+                    sealed_keyring: vec![],
+                }),
             },
         )
         .unwrap();
@@ -6404,7 +6838,7 @@ mod security_tests {
         // Create valid encrypted private volume.
         let lineage = generate_lineage_id().unwrap();
         let dek = cowtree::VolumeDek::generate().unwrap();
-        let ctx = cowtree::PackEncryptionCtx::new(lineage, 1, dek).unwrap();
+        let ctx = cowtree::PackEncryptionCtx::new(lineage, 1, dek.clone()).unwrap();
         let (enc_root, _, enc_nodes) = make_encrypted_tree(&priv_vol, &ctx, b"secret", None, false);
         run_rpc(
             &mut db,
@@ -6414,7 +6848,12 @@ mod security_tests {
                 head: empty_head(&priv_vol, enc_root, 1),
                 nodes: enc_nodes,
                 encryption_mode: None,
-                initial_epoch: None,
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lineage,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lineage, 1, &dek)],
+                    sealed_keyring: vec![],
+                }),
             },
         )
         .unwrap();
@@ -6710,7 +7149,12 @@ mod security_tests {
                 head: empty_head(&sr_vol, sr_enc_root, 2),
                 nodes: sr_enc_nodes,
                 encryption_mode: Some(VolumeEncryptionMode::Encrypted),
-                initial_epoch: None,
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lineage,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lineage, 1, &dek)],
+                    sealed_keyring: vec![],
+                }),
             },
         )
         .unwrap() else {
@@ -6908,9 +7352,18 @@ mod security_tests {
             VolErr::new(Errno::EINVAL)
         );
 
-        // 6. Initialize empty encrypted volume, then seed epoch-1 wraps via RotateKeyEpoch!
+        // 6. Atomically create populated encrypted genesis volume WITH epoch-1 wraps (M4)!
         let ctx1 = cowtree::PackEncryptionCtx::new(lineage, 1, dek1.clone()).unwrap();
         let (root1, leaf1, nodes1) = make_encrypted_tree(&vol, &ctx1, b"epoch-1-data", None, false);
+        let mut kr1 = cowtree::LineageKeyring::new();
+        kr1.insert(lineage, 1, dek1.clone()).unwrap();
+        let sealed_kr1 = kr1.seal_keyring(lineage, 1, &dek1).unwrap();
+        let epoch1_upd = w::KeyEpochUpdate {
+            origin_lineage_id: lineage,
+            new_key_epoch: 1,
+            wraps: vec![valid_w_alice.clone(), valid_w_bob, valid_w_carol],
+            sealed_keyring: sealed_kr1.clone(),
+        };
         run_rpc(
             &mut db,
             &alice_admin,
@@ -6919,7 +7372,7 @@ mod security_tests {
                 head: empty_head(&vol, root1, 1),
                 nodes: nodes1,
                 encryption_mode: Some(VolumeEncryptionMode::Encrypted),
-                initial_epoch: None,
+                initial_epoch: Some(epoch1_upd.clone()),
             },
         )
         .unwrap();
@@ -6935,25 +7388,6 @@ mod security_tests {
             panic!("expected Attached");
         };
         let lease = w::Fence::from(&att);
-        let mut kr1 = cowtree::LineageKeyring::new();
-        kr1.insert(lineage, 1, dek1.clone()).unwrap();
-        let sealed_kr1 = kr1.seal_keyring(lineage, 1, &dek1).unwrap();
-        let epoch1_upd = w::KeyEpochUpdate {
-            origin_lineage_id: lineage,
-            new_key_epoch: 1,
-            wraps: vec![valid_w_alice.clone(), valid_w_bob, valid_w_carol],
-            sealed_keyring: sealed_kr1.clone(),
-        };
-        run_rpc(
-            &mut db,
-            &alice_admin,
-            &vol,
-            Op::RotateKeyEpoch {
-                lease,
-                update: epoch1_upd.clone(),
-            },
-        )
-        .unwrap();
         // Second epoch-1 overwrite is rejected (EINVAL).
         assert_eq!(
             run_rpc(
@@ -7335,7 +7769,11 @@ mod security_tests {
             allocated_bytes: 0,
             inode_count: 3,
         };
-        let (e2_root, e2_root_bytes) = ctx2.seal_root(&e2_root_obj).unwrap();
+        let mut subvol_levels_e2 = std::collections::BTreeMap::new();
+        subvol_levels_e2.insert("default".into(), 0u8);
+        let (e2_root, e2_root_bytes) = ctx2
+            .seal_root_with_levels(&e2_root_obj, &subvol_levels_e2)
+            .unwrap();
         let Reply::Receipt(rec_e2) = run_rpc(
             &mut db,
             &alice_admin,
@@ -7852,18 +8290,23 @@ mod security_tests {
         // Attempt to splice plaintext leaf `pub_leaf_d` into encrypted volume root -> EINVAL!
         let mut splice_subvols = std::collections::BTreeMap::new();
         splice_subvols.insert("default".into(), pub_leaf_d);
+        let mut splice_levels = std::collections::BTreeMap::new();
+        splice_levels.insert("default".into(), 0u8);
         let (splice_root_d, splice_root_b) = ctx1
-            .seal_root(&RootObject {
-                format_version: cowtree::COWFS_FORMAT_VERSION,
-                features: 0,
-                volume_uuid: enc_vol.0.clone(),
-                subvols: splice_subvols,
-                next_ino: 4,
-                generation: 2,
-                parent_root: Some(enc_root0),
-                allocated_bytes: 0,
-                inode_count: 1,
-            })
+            .seal_root_with_levels(
+                &RootObject {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: enc_vol.0.clone(),
+                    subvols: splice_subvols,
+                    next_ino: 4,
+                    generation: 2,
+                    parent_root: Some(enc_root0),
+                    allocated_bytes: 0,
+                    inode_count: 1,
+                },
+                &splice_levels,
+            )
             .unwrap();
         assert_eq!(
             run_rpc(
@@ -8270,8 +8713,9 @@ mod security_tests {
             }],
             handoff_granter_dsa_pks_b64: vec![alice_old.dsa_pk_b64.clone()],
         };
-        let count = apply_revoke_member_keys_cmd(&mut db, &rot_cmd).unwrap();
-        assert_eq!(count, 3);
+        let outcome = apply_revoke_member_keys_cmd(&mut db, &rot_cmd).unwrap();
+        assert_eq!(outcome.revoked_volumes, 3);
+        assert!(outcome.skipped_handoffs.is_empty());
 
         // 1. `handoff_vol`: immediately advanced to epoch 2, `alice_new` wrap saved, `alice_old` purged & revoked!
         let ho_meta = load_encryption_meta(&db, &handoff_vol).unwrap().unwrap();
@@ -8753,7 +9197,9 @@ mod security_tests {
             handoffs: Vec::new(),
             handoff_granter_dsa_pks_b64: Vec::new(),
         };
-        assert_eq!(apply_revoke_member_keys_cmd(&mut db, &cmd).unwrap(), 2);
+        let outcome = apply_revoke_member_keys_cmd(&mut db, &cmd).unwrap();
+        assert_eq!(outcome.revoked_volumes, 2);
+        assert!(outcome.skipped_handoffs.is_empty());
         // `sr_keep` MUST retain Bob's wrap and NOT set rekey_required!
         assert!(!is_kid_revoked(&db, &sr_keep, &bob.kem_kid_hex));
         assert!(!load_encryption_meta(&db, &sr_keep).unwrap().unwrap().rekey_required);
@@ -8780,7 +9226,7 @@ mod security_tests {
         let lin_b = generate_lineage_id().unwrap();
         let dek = cowtree::VolumeDek::generate().unwrap();
         let ctx_a = cowtree::PackEncryptionCtx::new(lin_a, 1, dek.clone()).unwrap();
-        let ctx_b = cowtree::PackEncryptionCtx::new(lin_b, 1, dek).unwrap();
+        let ctx_b = cowtree::PackEncryptionCtx::new(lin_b, 1, dek.clone()).unwrap();
 
         let (ra0, _, na0) = make_encrypted_tree(&vol_a, &ctx_a, b"init-a", None, false);
         run_rpc(
@@ -8791,7 +9237,12 @@ mod security_tests {
                 head: empty_head(&vol_a, ra0, 1),
                 nodes: na0,
                 encryption_mode: Some(VolumeEncryptionMode::Encrypted),
-                initial_epoch: None,
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_a,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_a, 1, &dek)],
+                    sealed_keyring: vec![],
+                }),
             },
         )
         .unwrap();
@@ -8894,10 +9345,27 @@ mod security_tests {
                 head: empty_head(&vol_b, rb0, 1),
                 nodes: nb0,
                 encryption_mode: Some(VolumeEncryptionMode::Encrypted),
-                initial_epoch: None,
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_b,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_b, 1, &dek)],
+                    sealed_keyring: vec![],
+                }),
             },
         )
         .unwrap();
+        let Reply::Attached { head: att_b, .. } = run_rpc(
+            &mut db,
+            &g_unscoped,
+            &vol_b,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached for vol_b");
+        };
+        let lease_b = w::Fence::from(&att_b);
         let shared_pack =
             cowtree::encode_encrypted_pack(&ctx_a, &[b"vol-a-owned", b"vol-b-foreign"]).unwrap();
         let sh_size = shared_pack.bytes.len() as u64;
@@ -8924,7 +9392,7 @@ mod security_tests {
             ("etag-sh".into(), shared_pack.entries.clone()),
         )
         .unwrap();
-        // `vol_a` commits ONLY entry 0 (entry 1 is NOT in `vol_a`'s `volume_blocks`).
+        // `vol_a` commits ONLY entry 0, while `vol_b` commits entry 1 (making `shared_pack` shared across volumes!).
         let (ra2, _, na2) = make_encrypted_tree(
             &vol_a,
             &ctx_a,
@@ -8945,8 +9413,56 @@ mod security_tests {
                     expected_epoch: att_a.epoch + 1,
                     new_root: ra2,
                     put_nodes: na2,
-                    put_packs: vec![sh_meta],
+                    put_packs: vec![sh_meta.clone()],
                     put_blocks: vec![shared_pack.locations[0].clone()],
+                    committed_at: now(),
+                },
+            },
+        )
+        .unwrap();
+        let sh_begin_b = begin(
+            &mut db,
+            &g_unscoped,
+            &vol_b,
+            lease_b,
+            &shared_pack.pack_id,
+            sh_size as u32,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let sh_meta_b = seal(
+            &mut db,
+            &g_unscoped,
+            &vol_b,
+            lease_b,
+            &shared_pack.pack_id,
+            &sh_begin_b.id,
+            1,
+            ("etag-sh".into(), shared_pack.entries.clone()),
+        )
+        .unwrap();
+        let (rb1, _, nb1) = make_encrypted_tree(
+            &vol_b,
+            &ctx_b,
+            b"shared-b",
+            Some((shared_pack.locations[1].0, 13)),
+            false,
+        );
+        run_rpc(
+            &mut db,
+            &g_unscoped,
+            &vol_b,
+            Op::Commit {
+                request: w::CommitRequest {
+                    op_id: [53u8; 16],
+                    volume: vol_b.clone(),
+                    expected_incarnation: att_b.incarnation,
+                    expected_fence: att_b.fence,
+                    expected_epoch: att_b.epoch,
+                    new_root: rb1,
+                    put_nodes: nb1,
+                    put_packs: vec![sh_meta_b],
+                    put_blocks: vec![shared_pack.locations[1].clone()],
                     committed_at: now(),
                 },
             },
@@ -9084,7 +9600,11 @@ mod security_tests {
             allocated_bytes: 0,
             inode_count: 1,
         };
-        let (root_d, root_b) = ctx_ep3.seal_root(&root_obj).unwrap();
+        let mut root_levels = std::collections::BTreeMap::new();
+        root_levels.insert("default".into(), 0u8);
+        let (root_d, root_b) = ctx_ep3
+            .seal_root_with_levels(&root_obj, &root_levels)
+            .unwrap();
 
         run_rpc(
             &mut db,
@@ -9376,5 +9896,1304 @@ mod security_tests {
             run_rpc(&mut db, &g, &vol, Op::Commit { request: req_plain }).unwrap_err(),
             VolErr::new(Errno::ESTALE)
         );
+    }
+
+    #[test]
+    fn new_high_1_rejected_rotation_handoff_skips_per_volume_and_lists_rotation_volumes() {
+        let mut db = init_test_db("org-acme");
+        let alice_old = TestIdentity::generate();
+        let alice_new = TestIdentity::generate();
+        let bob = TestIdentity::generate();
+        let carol = TestIdentity::generate();
+        let rogue = TestIdentity::generate();
+        let g_old = alice_old.grant("org-acme", "alice-tok", true);
+
+        let mk_vol = |db: &mut Db,
+                      name: &str,
+                      wraps_for: &[&TestIdentity],
+                      sealed_kr: Vec<u8>|
+         -> (VolumeId, LineageId, cowtree::VolumeDek) {
+            let v = VolumeId(name.into());
+            let lin = generate_lineage_id().unwrap();
+            let dek = cowtree::VolumeDek::generate().unwrap();
+            let ctx = cowtree::PackEncryptionCtx::new(lin, 1, dek.clone()).unwrap();
+            let (r0, _, n0) = make_encrypted_tree(&v, &ctx, name.as_bytes(), None, false);
+            let wraps = wraps_for
+                .iter()
+                .map(|id| alice_old.wrap_for(id, lin, 1, &dek))
+                .collect();
+            run_rpc(
+                db,
+                &g_old,
+                &v,
+                Op::CreateVolume {
+                    head: empty_head(&v, r0, 1),
+                    nodes: n0,
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: Some(w::KeyEpochUpdate {
+                        origin_lineage_id: lin,
+                        new_key_epoch: 1,
+                        wraps,
+                        sealed_keyring: sealed_kr,
+                    }),
+                },
+            )
+            .unwrap();
+            (v, lin, dek)
+        };
+
+        // Create a real COWK v2 sealed keyring on `vol-good` to verify `list_rotation_volumes_db`
+        // re-encodes it with unpadded base64url.
+        let v_good_id = VolumeId("vol-good".into());
+        let lin_good = generate_lineage_id().unwrap();
+        let dek_good = cowtree::VolumeDek::generate().unwrap();
+        let mut kr_good = cowtree::LineageKeyring::new();
+        kr_good.insert(lin_good, 1, dek_good.clone()).unwrap();
+        let sealed_kr_good = kr_good.seal_keyring(lin_good, 1, &dek_good).unwrap();
+        {
+            let ctx = cowtree::PackEncryptionCtx::new(lin_good, 1, dek_good.clone()).unwrap();
+            let (r0, _, n0) = make_encrypted_tree(&v_good_id, &ctx, b"good", None, false);
+            run_rpc(
+                &mut db,
+                &g_old,
+                &v_good_id,
+                Op::CreateVolume {
+                    head: empty_head(&v_good_id, r0, 1),
+                    nodes: n0,
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: Some(w::KeyEpochUpdate {
+                        origin_lineage_id: lin_good,
+                        new_key_epoch: 1,
+                        wraps: vec![alice_old.wrap_for(&alice_old, lin_good, 1, &dek_good)],
+                        sealed_keyring: sealed_kr_good.clone(),
+                    }),
+                },
+            )
+            .unwrap();
+        }
+        let (v_rev_recip, lin_rev, _) = mk_vol(&mut db, "vol-revoked-recip", &[&alice_old, &bob], vec![]);
+        let (v_stale, lin_stale, _) = mk_vol(&mut db, "vol-stale-epoch", &[&alice_old, &carol], vec![]);
+        let (v_bad_sig, lin_bad, _) = mk_vol(&mut db, "vol-bad-sig", &[&alice_old], vec![]);
+        let (v_plain, _, _) = mk_vol(&mut db, "vol-plain", &[&alice_old], vec![]);
+
+        // Concurrently revoke Bob on `vol-revoked-recip` AFTER the rotation handoff was prepared.
+        apply_tenant_key_revocation(&mut db, Some(&v_rev_recip), &[bob.kem_kid_hex.clone()])
+            .unwrap();
+
+        // Advance `vol-stale-epoch` to epoch 2 BEFORE the stale epoch-2 handoff arrives.
+        let Reply::Attached { head: st_att, .. } = run_rpc(
+            &mut db,
+            &g_old,
+            &v_stale,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        let dek_st2 = cowtree::VolumeDek::generate().unwrap();
+        run_rpc(
+            &mut db,
+            &g_old,
+            &v_stale,
+            Op::RotateKeyEpoch {
+                lease: w::Fence::from(&st_att),
+                update: w::KeyEpochUpdate {
+                    origin_lineage_id: lin_stale,
+                    new_key_epoch: 2,
+                    wraps: vec![
+                        alice_old.wrap_for(&alice_old, lin_stale, 2, &dek_st2),
+                        alice_old.wrap_for(&carol, lin_stale, 2, &dek_st2),
+                    ],
+                    sealed_keyring: vec![],
+                },
+            },
+        )
+        .unwrap();
+
+        // Verify `list_rotation_volumes_db` before rotation returns accurate `sole_owner`,
+        // `populated` (even at `head_epoch == 0` genesis!), `sealed_keyring_b64`, and `revoked_kids`.
+        let listed = list_rotation_volumes_db(&db, &alice_old.kem_kid_hex).unwrap();
+        assert_eq!(listed.len(), 5);
+        let good_info = listed.iter().find(|v| v.volume_id == "vol-good").unwrap();
+        assert!(good_info.populated);
+        assert_eq!(good_info.head_epoch, 0);
+        assert!(good_info.sole_owner);
+        assert_eq!(
+            good_info.sealed_keyring_b64.as_deref(),
+            Some(URL_SAFE_NO_PAD.encode(&sealed_kr_good).as_str())
+        );
+        let rev_info = listed
+            .iter()
+            .find(|v| v.volume_id == "vol-revoked-recip")
+            .unwrap();
+        assert!(rev_info.sole_owner, "Bob was revoked, so Alice is now sole owner");
+        assert!(rev_info.revoked_kids.contains(&bob.kem_kid_hex));
+        let stale_info = listed
+            .iter()
+            .find(|v| v.volume_id == "vol-stale-epoch")
+            .unwrap();
+        assert!(!stale_info.sole_owner, "Carol holds an active epoch-2 wrap");
+        assert_eq!(stale_info.wraps[0].key_epoch, 2);
+
+        // Submit ONE tenant-wide `IdentityRotation` command mixing 3 rejected handoffs + 1 valid handoff.
+        let dek_new = cowtree::VolumeDek::generate().unwrap();
+        let cmd = RevokeMemberKeysCmd {
+            tenant: "org-acme".into(),
+            volume_id: None,
+            exclude_volume_ids: Vec::new(),
+            revoked_recipient_kids: vec![alice_old.kem_kid_hex.clone()],
+            reason: RevocationReason::IdentityRotation,
+            replacement_recipient_kid: Some(alice_new.kem_kid_hex.clone()),
+            handoffs: vec![
+                VolumeHandoffCmd {
+                    volume_id: v_rev_recip.clone(),
+                    update: w::KeyEpochUpdate {
+                        origin_lineage_id: lin_rev,
+                        new_key_epoch: 2,
+                        wraps: vec![
+                            alice_old.wrap_for(&alice_new, lin_rev, 2, &dek_new),
+                            alice_old.wrap_for(&bob, lin_rev, 2, &dek_new),
+                        ],
+                        sealed_keyring: vec![],
+                    },
+                },
+                VolumeHandoffCmd {
+                    volume_id: v_stale.clone(),
+                    update: w::KeyEpochUpdate {
+                        origin_lineage_id: lin_stale,
+                        new_key_epoch: 2,
+                        wraps: vec![
+                            alice_old.wrap_for(&alice_new, lin_stale, 2, &dek_new),
+                            alice_old.wrap_for(&carol, lin_stale, 2, &dek_new),
+                        ],
+                        sealed_keyring: vec![],
+                    },
+                },
+                VolumeHandoffCmd {
+                    volume_id: v_bad_sig.clone(),
+                    update: w::KeyEpochUpdate {
+                        origin_lineage_id: lin_bad,
+                        new_key_epoch: 2,
+                        wraps: vec![rogue.wrap_for(&alice_new, lin_bad, 2, &dek_new)],
+                        sealed_keyring: vec![],
+                    },
+                },
+                VolumeHandoffCmd {
+                    volume_id: v_good_id.clone(),
+                    update: w::KeyEpochUpdate {
+                        origin_lineage_id: lin_good,
+                        new_key_epoch: 2,
+                        wraps: vec![alice_old.wrap_for(&alice_new, lin_good, 2, &dek_new)],
+                        sealed_keyring: vec![],
+                    },
+                },
+            ],
+            handoff_granter_dsa_pks_b64: vec![alice_old.dsa_pk_b64.clone()],
+        };
+        let outcome = apply_revoke_member_keys_cmd(&mut db, &cmd)
+            .expect("rejected per-volume handoffs must NEVER abort the tenant batch or deadlock outbox");
+        assert_eq!(outcome.revoked_volumes, 5);
+        assert_eq!(
+            outcome.skipped_handoffs,
+            vec![
+                SkippedRotationHandoff {
+                    volume_id: "vol-revoked-recip".into(),
+                    errno: "EACCES".into(),
+                },
+                SkippedRotationHandoff {
+                    volume_id: "vol-stale-epoch".into(),
+                    errno: "ESTALE".into(),
+                },
+                SkippedRotationHandoff {
+                    volume_id: "vol-bad-sig".into(),
+                    errno: "EACCES".into(),
+                },
+            ]
+        );
+
+        // Valid handoff succeeded atomically.
+        let m_good = load_encryption_meta(&db, &v_good_id).unwrap().unwrap();
+        assert_eq!(m_good.key_epoch, 2);
+        assert!(!m_good.rekey_required);
+        assert!(is_kid_revoked(&db, &v_good_id, &alice_old.kem_kid_hex));
+
+        // Sole-owner volumes whose handoffs were skipped (or absent) retained `pending_rotation_handoff = 1`
+        // AND received `rekey_required = true`, `min_write_epoch = 2`!
+        for solo in [&v_rev_recip, &v_bad_sig, &v_plain] {
+            let m = load_encryption_meta(&db, solo).unwrap().unwrap();
+            assert_eq!(m.key_epoch, 1);
+            assert!(m.rekey_required);
+            assert_eq!(m.min_write_epoch, 2);
+            assert!(is_kid_pending_rotation(&db, solo, &alice_old.kem_kid_hex));
+            assert!(!is_kid_revoked(&db, solo, &alice_old.kem_kid_hex));
+            assert_eq!(
+                number(
+                    &db,
+                    "SELECT pending_rotation_handoff n FROM volume_dek_wraps WHERE volume_id = ? AND recipient_kid_hex = ?",
+                    vec![text(&solo.0), text(&alice_old.kem_kid_hex)],
+                ),
+                Some(1)
+            );
+        }
+
+        // Multi-member stale-epoch volume purged `alice_old` and bumped `min_write_epoch = 3` (Carol stays active).
+        let m_stale = load_encryption_meta(&db, &v_stale).unwrap().unwrap();
+        assert_eq!(m_stale.key_epoch, 2);
+        assert!(m_stale.rekey_required);
+        assert_eq!(m_stale.min_write_epoch, 3);
+        assert!(is_kid_revoked(&db, &v_stale, &alice_old.kem_kid_hex));
+        assert!(!is_kid_revoked(&db, &v_stale, &carol.kem_kid_hex));
+
+        // Replaying the same command is idempotent (0 mutations / no spurious checkpoint bump).
+        let replay = apply_revoke_member_keys_cmd(&mut db, &cmd).unwrap();
+        assert_eq!(replay.revoked_volumes, 0);
+        assert_eq!(replay.skipped_handoffs.len(), 2);
+    }
+
+    #[test]
+    fn b3_refuses_reformat_on_committed_public_unencrypted_sysroot() {
+        let mut db = init_test_db("org-acme");
+        let alice = TestIdentity::generate();
+        let mut g = alice.grant("org-acme", "alice-tok", true);
+        g.allow_public_unencrypted = true;
+        let vol = VolumeId("sr_acme_default_public".into());
+        let (r0, n0) = make_plaintext_tree(&vol, b"sysroot-v0", None);
+        let Reply::Head(created) = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::CreateVolume {
+                head: empty_head(&vol, r0, 1),
+                nodes: n0,
+                encryption_mode: Some(VolumeEncryptionMode::PublicUnencrypted),
+                initial_epoch: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Head");
+        };
+        assert_eq!(created.epoch, 0);
+
+        // Uncommitted (`epoch == 0`) public sysroot may still be reformatted while leased during initial build.
+        let Reply::Attached { head: att0, .. } = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        let (r0_b, n0_b) = make_plaintext_tree(&vol, b"sysroot-v0-reformatted", None);
+        let Reply::Head(reformatted) = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::ReformatVolume {
+                expected: att0,
+                head: empty_head(&vol, r0_b, 1),
+                nodes: n0_b,
+                encryption_mode: Some(VolumeEncryptionMode::PublicUnencrypted),
+                initial_epoch: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected reformatted Head");
+        };
+        assert_eq!(reformatted.epoch, 0);
+
+        // Attach the initial writer lease and publish commit (`epoch == 1`).
+        let Reply::Attached { head: att, .. } = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        let (r1, n1) = make_plaintext_tree(&vol, b"sysroot-published", None);
+        let Reply::Receipt(rec) = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::Commit {
+                request: w::CommitRequest {
+                    op_id: [71u8; 16],
+                    volume: vol.clone(),
+                    expected_incarnation: att.incarnation,
+                    expected_fence: att.fence,
+                    expected_epoch: att.epoch,
+                    new_root: r1,
+                    put_nodes: n1,
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now(),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected Receipt");
+        };
+        assert_eq!(rec.head.epoch, 1);
+
+        // Even while the initial writer lease is STILL live and zero readers are pinned,
+        // `ReformatVolume` on a committed `PublicUnencrypted` volume MUST fail with `EROFS`!
+        let (r_evil, n_evil) = make_plaintext_tree(&vol, b"tampered", None);
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::ReformatVolume {
+                    expected: rec.head,
+                    head: empty_head(&vol, r_evil, 1),
+                    nodes: n_evil,
+                    encryption_mode: Some(VolumeEncryptionMode::PublicUnencrypted),
+                    initial_epoch: None,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EROFS)
+        );
+    }
+
+    #[test]
+    fn h5_rejects_newly_uploaded_ancestor_lineage_nodes_on_ordinary_stage_and_commit() {
+        let mut db = init_test_db("org-acme");
+        let alice = TestIdentity::generate();
+        let mut g = alice.grant("org-acme", "alice-tok", true);
+        let parent = VolumeId("h5-parent".into());
+        let child = VolumeId("h5-child".into());
+        let p_lin = generate_lineage_id().unwrap();
+        let p_dek = cowtree::VolumeDek::generate().unwrap();
+        let p_ctx1 = cowtree::PackEncryptionCtx::new(p_lin, 1, p_dek.clone()).unwrap();
+        let (pr, p_leaf, pn) = make_encrypted_tree(&parent, &p_ctx1, b"inherited", None, false);
+        run_rpc(
+            &mut db,
+            &g,
+            &parent,
+            Op::CreateVolume {
+                head: empty_head(&parent, pr, 1),
+                nodes: pn,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: p_lin,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, p_lin, 1, &p_dek)],
+                    sealed_keyring: vec![],
+                }),
+            },
+        )
+        .unwrap();
+
+        g.fork_destination = Some(child.0.clone());
+        let Reply::Head(child_h) = run_rpc(
+            &mut db,
+            &g,
+            &parent,
+            Op::Fork {
+                request: w::ForkRequest {
+                    source_volume: parent.clone(),
+                    source_root: pr,
+                    source_snapshot: None,
+                    new_volume: child.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now(),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected forked Head");
+        };
+        let c_lin = child_h.encryption.as_ref().unwrap().origin_lineage_id;
+        assert_ne!(c_lin, p_lin);
+
+        // Rekey child to epoch 2 with its own DEK.
+        let Reply::Attached { head: att, .. } = run_rpc(
+            &mut db,
+            &g,
+            &child,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        let lease = w::Fence::from(&att);
+        let c_dek2 = cowtree::VolumeDek::generate().unwrap();
+        run_rpc(
+            &mut db,
+            &g,
+            &child,
+            Op::RotateKeyEpoch {
+                lease,
+                update: w::KeyEpochUpdate {
+                    origin_lineage_id: c_lin,
+                    new_key_epoch: 2,
+                    wraps: vec![alice.wrap_for(&alice, c_lin, 2, &c_dek2)],
+                    sealed_keyring: vec![],
+                },
+            },
+        )
+        .unwrap();
+
+        // Forge a newly uploaded node & root encrypted under ancestor `p_lin` at matching epoch 2!
+        let p_ctx2 = cowtree::PackEncryptionCtx::new(p_lin, 2, p_dek).unwrap();
+        let (bad_root, bad_leaf, bad_nodes) =
+            make_encrypted_tree(&child, &p_ctx2, b"forged-parent-dek-write", None, false);
+        let bad_leaf_bytes = bad_nodes
+            .iter()
+            .find(|(d, _)| *d == bad_leaf)
+            .unwrap()
+            .1
+            .clone();
+
+        // 1. Ordinary `StageObjects` MUST reject newly uploaded ancestor-lineage node (`EINVAL`).
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &child,
+                Op::StageObjects {
+                    lease,
+                    nodes: vec![(bad_leaf, bad_leaf_bytes.clone())],
+                    packs: vec![],
+                    blocks: vec![],
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+
+        // 2. Ordinary `Commit` with newly uploaded ancestor-lineage root/leaf MUST fail (`EINVAL`).
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &child,
+                Op::Commit {
+                    request: w::CommitRequest {
+                        op_id: [72u8; 16],
+                        volume: child.clone(),
+                        expected_incarnation: att.incarnation,
+                        expected_fence: att.fence,
+                        expected_epoch: att.epoch,
+                        new_root: bad_root,
+                        put_nodes: bad_nodes,
+                        put_packs: vec![],
+                        put_blocks: vec![],
+                        committed_at: now(),
+                    },
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+
+        // 3. Own-lineage child root wrapping a newly uploaded ancestor-lineage leaf MUST fail (`EINVAL`).
+        let c_ctx2 = cowtree::PackEncryptionCtx::new(c_lin, 2, c_dek2).unwrap();
+        let mut bad_subvols = std::collections::BTreeMap::new();
+        bad_subvols.insert("default".into(), bad_leaf);
+        let mut levels0 = std::collections::BTreeMap::new();
+        levels0.insert("default".into(), 0u8);
+        let (mix_root, mix_root_b) = c_ctx2
+            .seal_root_with_levels(
+                &RootObject {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: child.0.clone(),
+                    subvols: bad_subvols,
+                    next_ino: 4,
+                    generation: 2,
+                    parent_root: Some(pr),
+                    allocated_bytes: 0,
+                    inode_count: 1,
+                },
+                &levels0,
+            )
+            .unwrap();
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &child,
+                Op::Commit {
+                    request: w::CommitRequest {
+                        op_id: [73u8; 16],
+                        volume: child.clone(),
+                        expected_incarnation: att.incarnation,
+                        expected_fence: att.fence,
+                        expected_epoch: att.epoch,
+                        new_root: mix_root,
+                        put_nodes: vec![(bad_leaf, bad_leaf_bytes), (mix_root, mix_root_b)],
+                        put_packs: vec![],
+                        put_blocks: vec![],
+                        committed_at: now(),
+                    },
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+
+        // 4. Own-lineage child root referencing the ALREADY-STORED inherited ancestor leaf `p_leaf` succeeds!
+        let mut ok_subvols = std::collections::BTreeMap::new();
+        ok_subvols.insert("default".into(), p_leaf);
+        let (ok_root, ok_root_b) = c_ctx2
+            .seal_root_with_levels(
+                &RootObject {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: child.0.clone(),
+                    subvols: ok_subvols,
+                    next_ino: 4,
+                    generation: 2,
+                    parent_root: Some(pr),
+                    allocated_bytes: 0,
+                    inode_count: 1,
+                },
+                &levels0,
+            )
+            .unwrap();
+        run_rpc(
+            &mut db,
+            &g,
+            &child,
+            Op::Commit {
+                request: w::CommitRequest {
+                    op_id: [74u8; 16],
+                    volume: child.clone(),
+                    expected_incarnation: att.incarnation,
+                    expected_fence: att.fence,
+                    expected_epoch: att.epoch,
+                    new_root: ok_root,
+                    put_nodes: vec![(ok_root, ok_root_b)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now(),
+                },
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn h7_single_volume_pack_ownership_survives_unreachable_entry_expiry() {
+        let mut db = init_test_db("org-acme");
+        // Verify idempotent migration check works cleanly.
+        migrate_wave_e_columns(&mut db);
+        let alice = TestIdentity::generate();
+        let vol_a = VolumeId("h7-solo".into());
+        let mut g_a = alice.grant("org-acme", "tok-a", false);
+        g_a.scope.volume_ids = vec![vol_a.0.clone()];
+
+        let lin_a = generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let ctx_a = cowtree::PackEncryptionCtx::new(lin_a, 1, dek.clone()).unwrap();
+        let (r0, _, n0) = make_encrypted_tree(&vol_a, &ctx_a, b"init", None, false);
+        run_rpc(
+            &mut db,
+            &g_a,
+            &vol_a,
+            Op::CreateVolume {
+                head: empty_head(&vol_a, r0, 1),
+                nodes: n0,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_a,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_a, 1, &dek)],
+                    sealed_keyring: vec![],
+                }),
+            },
+        )
+        .unwrap();
+        let Reply::Attached { head: att, .. } = run_rpc(
+            &mut db,
+            &g_a,
+            &vol_a,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        let lease = w::Fence::from(&att);
+
+        // Seal a 2-entry pack exclusively for `vol_a`.
+        let pack = cowtree::encode_encrypted_pack(&ctx_a, &[b"keep-live-0", b"expire-dead-1"])
+            .unwrap();
+        let p_size = pack.bytes.len() as u64;
+        let payload_end = u64::from(pack.entries[1].offset + pack.entries[1].len);
+        let b_rep = begin(
+            &mut db,
+            &g_a,
+            &vol_a,
+            lease,
+            &pack.pack_id,
+            p_size as u32,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let p_meta = seal(
+            &mut db,
+            &g_a,
+            &vol_a,
+            lease,
+            &pack.pack_id,
+            &b_rep.id,
+            1,
+            ("etag-h7".into(), pack.entries.clone()),
+        )
+        .unwrap();
+
+        // Commit both entry 0 and entry 1 in root1 (two leaf subvols).
+        let (_, leaf0, nodes_l0) = make_encrypted_tree(
+            &vol_a,
+            &ctx_a,
+            b"live",
+            Some((pack.locations[0].0, 11)),
+            false,
+        );
+        let (_, leaf1, nodes_l1) = make_encrypted_tree(
+            &vol_a,
+            &ctx_a,
+            b"dead",
+            Some((pack.locations[1].0, 13)),
+            false,
+        );
+        let l0_b = nodes_l0.into_iter().find(|(d, _)| *d == leaf0).unwrap().1;
+        let l1_b = nodes_l1.into_iter().find(|(d, _)| *d == leaf1).unwrap().1;
+        let mut subvols1 = std::collections::BTreeMap::new();
+        subvols1.insert("default".into(), leaf0);
+        subvols1.insert("temp".into(), leaf1);
+        let mut levels1 = std::collections::BTreeMap::new();
+        levels1.insert("default".into(), 0u8);
+        levels1.insert("temp".into(), 0u8);
+        let (r1, r1_b) = ctx_a
+            .seal_root_with_levels(
+                &RootObject {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: vol_a.0.clone(),
+                    subvols: subvols1,
+                    next_ino: 10,
+                    generation: 2,
+                    parent_root: Some(r0),
+                    allocated_bytes: 0,
+                    inode_count: 2,
+                },
+                &levels1,
+            )
+            .unwrap();
+        run_rpc(
+            &mut db,
+            &g_a,
+            &vol_a,
+            Op::Commit {
+                request: w::CommitRequest {
+                    op_id: [75u8; 16],
+                    volume: vol_a.clone(),
+                    expected_incarnation: att.incarnation,
+                    expected_fence: att.fence,
+                    expected_epoch: att.epoch,
+                    new_root: r1,
+                    put_nodes: vec![(leaf0, l0_b), (leaf1, l1_b), (r1, r1_b)],
+                    put_packs: vec![p_meta],
+                    put_blocks: pack.locations.clone(),
+                    committed_at: now(),
+                },
+            },
+        )
+        .unwrap();
+
+        // Commit root2 dropping `temp` (entry 1 becomes unreachable) and expire its grace pin!
+        let mut subvols2 = std::collections::BTreeMap::new();
+        subvols2.insert("default".into(), leaf0);
+        let mut levels2 = std::collections::BTreeMap::new();
+        levels2.insert("default".into(), 0u8);
+        let (r2, r2_b) = ctx_a
+            .seal_root_with_levels(
+                &RootObject {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: vol_a.0.clone(),
+                    subvols: subvols2,
+                    next_ino: 11,
+                    generation: 3,
+                    parent_root: Some(r1),
+                    allocated_bytes: 0,
+                    inode_count: 1,
+                },
+                &levels2,
+            )
+            .unwrap();
+        run_rpc(
+            &mut db,
+            &g_a,
+            &vol_a,
+            Op::Commit {
+                request: w::CommitRequest {
+                    op_id: [76u8; 16],
+                    volume: vol_a.clone(),
+                    expected_incarnation: att.incarnation,
+                    expected_fence: att.fence,
+                    expected_epoch: att.epoch + 1,
+                    new_root: r2,
+                    put_nodes: vec![(r2, r2_b)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now(),
+                },
+            },
+        )
+        .unwrap();
+        db.run("UPDATE grace_pins SET expires = 1", vec![]);
+        db.run(
+            "UPDATE volume_roots SET expires = 1 WHERE expires > 0",
+            vec![],
+        );
+        ensure_volume_index(&mut db, &vol_a);
+        assert!(visible_block(&db, &vol_a, &hex(&pack.locations[0].0)));
+        assert!(!visible_block(&db, &vol_a, &hex(&pack.locations[1].0)));
+
+        let stat_range = |db: &mut Db, range: &str| {
+            dispatch(
+                db,
+                Command {
+                    grant: g_a.clone(),
+                    volume: vol_a.clone(),
+                    action: Action::Stat {
+                        pack_id: pack.pack_id.clone(),
+                        read: true,
+                        range: Some(range.into()),
+                    },
+                },
+                64 * 1024 * 1024,
+                0,
+            )
+        };
+        // Even with entry 1 expired from `volume_blocks`, `vol_a` is the sole `owner_volume`, so
+        // trailer+footer (`cowfsck`), footer-only, AND full-pack (`oci_snapshot`) reads ALL succeed!
+        assert!(stat_range(&mut db, &format!("bytes={payload_end}-{}", p_size - 1)).is_ok());
+        assert!(stat_range(&mut db, &format!("bytes={}-{}", p_size - 56, p_size - 1)).is_ok());
+        assert!(stat_range(&mut db, &format!("bytes=0-{}", p_size - 1)).is_ok());
+
+        // Legacy/shared pack (`owner_volume = NULL`) with an expired unreachable entry MUST fail closed (`EACCES`).
+        db.run(
+            "UPDATE packs SET owner_volume = NULL WHERE pack_id = ?",
+            vec![text(&pack.pack_id.0)],
+        );
+        assert_eq!(
+            stat_range(&mut db, &format!("bytes={payload_end}-{}", p_size - 1)).unwrap_err(),
+            VolErr::new(Errno::EACCES)
+        );
+        assert_eq!(
+            stat_range(&mut db, &format!("bytes=0-{}", p_size - 1)).unwrap_err(),
+            VolErr::new(Errno::EACCES)
+        );
+        // Pack owned by another volume also returns `EACCES` on trailer/footer/full pack.
+        db.run(
+            "UPDATE packs SET owner_volume = 'other-vol' WHERE pack_id = ?",
+            vec![text(&pack.pack_id.0)],
+        );
+        assert_eq!(
+            stat_range(&mut db, &format!("bytes={payload_end}-{}", p_size - 1)).unwrap_err(),
+            VolErr::new(Errno::EACCES)
+        );
+    }
+
+    #[test]
+    fn h8_encrypted_oci_restore_allows_ancestor_epoch_above_child_epoch() {
+        let mut db = init_test_db("org-acme");
+        let alice = TestIdentity::generate();
+        let g = alice.grant("org-acme", "alice-tok", true);
+        let dst = VolumeId("h8-child-restore".into());
+
+        // Parent was at epoch 5 when forked into child now at epoch 2 (`5 > 2`)!
+        let parent_lin = generate_lineage_id().unwrap();
+        let child_lin = generate_lineage_id().unwrap();
+        let dek_p5 = cowtree::VolumeDek::generate().unwrap();
+        let dek_c1 = cowtree::VolumeDek::generate().unwrap();
+        let dek_c2 = cowtree::VolumeDek::generate().unwrap();
+        let dek_c3 = cowtree::VolumeDek::generate().unwrap();
+        let mut kr = cowtree::LineageKeyring::new();
+        kr.insert(parent_lin, 5, dek_p5.clone()).unwrap();
+        kr.insert(child_lin, 1, dek_c1.clone()).unwrap();
+        kr.insert(child_lin, 2, dek_c2.clone()).unwrap();
+        let sealed_kr = kr.seal_keyring(child_lin, 2, &dek_c2).unwrap();
+
+        run_rpc(
+            &mut db,
+            &g,
+            &dst,
+            Op::InitVolumeMode {
+                mode: VolumeEncryptionMode::Encrypted,
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: child_lin,
+                    new_key_epoch: 2,
+                    wraps: vec![alice.wrap_for(&alice, child_lin, 2, &dek_c2)],
+                    sealed_keyring: sealed_kr,
+                }),
+            },
+        )
+        .unwrap();
+        let Reply::Attached { head: rcv_h, .. } =
+            run_rpc(&mut db, &g, &dst, Op::BeginReceive {}).unwrap()
+        else {
+            panic!("expected Attached");
+        };
+        let lease = w::Fence::from(&rcv_h);
+
+        // Inherited parent-lineage epoch-5 pack & leaf (epoch 5 > child meta.key_epoch 2).
+        let ctx_p5 = cowtree::PackEncryptionCtx::new(parent_lin, 5, dek_p5).unwrap();
+        let ctx_c1 = cowtree::PackEncryptionCtx::new(child_lin, 1, dek_c1).unwrap();
+        let ctx_c2 = cowtree::PackEncryptionCtx::new(child_lin, 2, dek_c2).unwrap();
+        let ctx_c3 = cowtree::PackEncryptionCtx::new(child_lin, 3, dek_c3).unwrap();
+        let p5_pack = cowtree::encode_encrypted_pack(&ctx_p5, &[b"parent-epoch-5-blk"]).unwrap();
+        let b_rep = begin(
+            &mut db,
+            &g,
+            &dst,
+            lease,
+            &p5_pack.pack_id,
+            p5_pack.bytes.len() as u32,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        assert!(b_rep.allow_historical_restore_epochs);
+        let p5_meta = seal(
+            &mut db,
+            &g,
+            &dst,
+            lease,
+            &p5_pack.pack_id,
+            &b_rep.id,
+            5,
+            ("etag-p5".into(), p5_pack.entries.clone()),
+        )
+        .unwrap();
+        let (_, p5_leaf, p5_nodes) = make_encrypted_tree(
+            &dst,
+            &ctx_p5,
+            b"parent-ep5",
+            Some((p5_pack.locations[0].0, 18)),
+            false,
+        );
+        let p5_leaf_b = p5_nodes.into_iter().find(|(d, _)| *d == p5_leaf).unwrap().1;
+        let (_, c1_leaf, c1_nodes) = make_encrypted_tree(&dst, &ctx_c1, b"child-ep1", None, false);
+        let c1_leaf_b = c1_nodes.into_iter().find(|(d, _)| *d == c1_leaf).unwrap().1;
+
+        // Negative 1: own-lineage node above `meta.key_epoch` (`3 > 2`) MUST still be rejected!
+        let (_, c3_leaf, c3_nodes) = make_encrypted_tree(&dst, &ctx_c3, b"future-ep3", None, false);
+        let c3_leaf_b = c3_nodes.into_iter().find(|(d, _)| *d == c3_leaf).unwrap().1;
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &dst,
+                Op::StageObjects {
+                    lease,
+                    nodes: vec![(c3_leaf, c3_leaf_b)],
+                    packs: vec![],
+                    blocks: vec![],
+                },
+            )
+            .unwrap_err(),
+            VolErr::rekey_required()
+        );
+
+        // Negative 2: root with stale own-lineage epoch (`1 != 2`) MUST be rejected!
+        let (c1_root, _, c1_rnodes) = make_encrypted_tree(&dst, &ctx_c1, b"stale-root", None, false);
+        let c1_root_b = c1_rnodes.into_iter().find(|(d, _)| *d == c1_root).unwrap().1;
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &dst,
+                Op::StageObjects {
+                    lease,
+                    nodes: vec![(c1_root, c1_root_b)],
+                    packs: vec![],
+                    blocks: vec![],
+                },
+            )
+            .unwrap_err(),
+            VolErr::rekey_required()
+        );
+
+        // Negative 3: root with ancestor lineage MUST be rejected (`EINVAL`)!
+        let (p5_root, _, p5_rnodes) = make_encrypted_tree(&dst, &ctx_p5, b"anc-root", None, false);
+        let p5_root_b = p5_rnodes.into_iter().find(|(d, _)| *d == p5_root).unwrap().1;
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &dst,
+                Op::StageObjects {
+                    lease,
+                    nodes: vec![(p5_root, p5_root_b)],
+                    packs: vec![],
+                    blocks: vec![],
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+
+        // Positive: exact `(child_lin, 2)` root referencing inherited `(parent_lin, 5)` leaf + `(child_lin, 1)` leaf succeeds!
+        let mut subvols = std::collections::BTreeMap::new();
+        subvols.insert("default".into(), p5_leaf);
+        subvols.insert("child".into(), c1_leaf);
+        let mut levels = std::collections::BTreeMap::new();
+        levels.insert("default".into(), 0u8);
+        levels.insert("child".into(), 0u8);
+        let (root_d, root_b) = ctx_c2
+            .seal_root_with_levels(
+                &RootObject {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: dst.0.clone(),
+                    subvols,
+                    next_ino: 8,
+                    generation: 2,
+                    parent_root: None,
+                    allocated_bytes: 0,
+                    inode_count: 2,
+                },
+                &levels,
+            )
+            .unwrap();
+        run_rpc(
+            &mut db,
+            &g,
+            &dst,
+            Op::StageObjects {
+                lease,
+                nodes: vec![
+                    (p5_leaf, p5_leaf_b),
+                    (c1_leaf, c1_leaf_b),
+                    (root_d, root_b),
+                ],
+                packs: vec![p5_meta],
+                blocks: p5_pack.locations,
+            },
+        )
+        .unwrap();
+        let Reply::Receipt(rec) = run_rpc(
+            &mut db,
+            &g,
+            &dst,
+            Op::Receive {
+                request: w::CommitRequest {
+                    op_id: [77u8; 16],
+                    volume: dst.clone(),
+                    expected_incarnation: rcv_h.incarnation,
+                    expected_fence: rcv_h.fence,
+                    expected_epoch: rcv_h.epoch,
+                    new_root: root_d,
+                    put_nodes: vec![],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now(),
+                },
+                snapshot: Some("restored-fork".into()),
+            },
+        )
+        .unwrap() else {
+            panic!("expected Receipt");
+        };
+        let meta = rec.head.encryption.unwrap();
+        assert_eq!(meta.origin_lineage_id, child_lin);
+        assert_eq!(meta.key_epoch, 2);
+        assert_eq!(meta.ancestor_lineages, vec![parent_lin]);
+    }
+
+    #[test]
+    fn m2_rejects_wildcard_0xff_subvolume_edge_level_on_encrypted_root() {
+        let mut db = init_test_db("org-acme");
+        let alice = TestIdentity::generate();
+        let g = alice.grant("org-acme", "alice-tok", true);
+        let vol = VolumeId("m2-strict-levels".into());
+        let lin = generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let ctx = cowtree::PackEncryptionCtx::new(lin, 1, dek.clone()).unwrap();
+        let (r0, leaf0, n0) = make_encrypted_tree(&vol, &ctx, b"m2", None, false);
+        let leaf0_b = n0.iter().find(|(d, _)| *d == leaf0).unwrap().1.clone();
+
+        let mut subvols = std::collections::BTreeMap::new();
+        subvols.insert("default".into(), leaf0);
+        let root_obj = RootObject {
+            format_version: cowtree::COWFS_FORMAT_VERSION,
+            features: 0,
+            volume_uuid: vol.0.clone(),
+            subvols,
+            next_ino: 4,
+            generation: 1,
+            parent_root: None,
+            allocated_bytes: 0,
+            inode_count: 1,
+        };
+        // `seal_root` emits wildcard `0xff` (`ENVELOPE_EDGE_LEVEL_ANY`).
+        let (wild_root, wild_root_b) = ctx.seal_root(&root_obj).unwrap();
+        let upd = w::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 1,
+            wraps: vec![alice.wrap_for(&alice, lin, 1, &dek)],
+            sealed_keyring: vec![],
+        };
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::CreateVolume {
+                    head: empty_head(&vol, wild_root, 1),
+                    nodes: vec![(leaf0, leaf0_b), (wild_root, wild_root_b.clone())],
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: Some(upd.clone()),
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+
+        // Create with exact level 0 succeeds; staging & committing wildcard `0xff` fails `EINVAL`.
+        run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::CreateVolume {
+                head: empty_head(&vol, r0, 1),
+                nodes: n0,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(upd),
+            },
+        )
+        .unwrap();
+        let Reply::Attached { head: att, .. } = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::StageObjects {
+                    lease: w::Fence::from(&att),
+                    nodes: vec![(wild_root, wild_root_b.clone())],
+                    packs: vec![],
+                    blocks: vec![],
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::Commit {
+                    request: w::CommitRequest {
+                        op_id: [78u8; 16],
+                        volume: vol.clone(),
+                        expected_incarnation: att.incarnation,
+                        expected_fence: att.fence,
+                        expected_epoch: att.epoch,
+                        new_root: wild_root,
+                        put_nodes: vec![(wild_root, wild_root_b)],
+                        put_packs: vec![],
+                        put_blocks: vec![],
+                        committed_at: now(),
+                    },
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+        // Wrong explicit child level (1 for a level-0 leaf) is also rejected (`EIO`).
+        let mut wrong_levels = std::collections::BTreeMap::new();
+        wrong_levels.insert("default".into(), 1u8);
+        let (wrong_root, wrong_root_b) = ctx
+            .seal_root_with_levels(&root_obj, &wrong_levels)
+            .unwrap();
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::Commit {
+                    request: w::CommitRequest {
+                        op_id: [79u8; 16],
+                        volume: vol.clone(),
+                        expected_incarnation: att.incarnation,
+                        expected_fence: att.fence,
+                        expected_epoch: att.epoch,
+                        new_root: wrong_root,
+                        put_nodes: vec![(wrong_root, wrong_root_b)],
+                        put_packs: vec![],
+                        put_blocks: vec![],
+                        committed_at: now(),
+                    },
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EIO)
+        );
+    }
+
+    #[test]
+    fn m4_rejects_wrapless_populated_encrypted_genesis_on_create_and_reformat() {
+        let mut db = init_test_db("org-acme");
+        let alice = TestIdentity::generate();
+        let g = alice.grant("org-acme", "alice-tok", true);
+        let vol = VolumeId("m4-genesis".into());
+        let lin = generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let ctx = cowtree::PackEncryptionCtx::new(lin, 1, dek.clone()).unwrap();
+        let (r0, _, n0) = make_encrypted_tree(&vol, &ctx, b"genesis", None, false);
+
+        // Fresh CreateVolume with populated encrypted genesis and `initial_epoch: None` -> `EINVAL`!
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::CreateVolume {
+                    head: empty_head(&vol, r0, 1),
+                    nodes: n0.clone(),
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: None,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+        // Same after pre-initializing `volume_encryption` via `InitVolumeMode(None)` -> still `EINVAL`!
+        let vol_pre = VolumeId("m4-preinit".into());
+        let Reply::EncryptionMeta(pre_meta) = run_rpc(
+            &mut db,
+            &g,
+            &vol_pre,
+            Op::InitVolumeMode {
+                mode: VolumeEncryptionMode::Encrypted,
+                initial_epoch: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected EncryptionMeta");
+        };
+        let pre_ctx =
+            cowtree::PackEncryptionCtx::new(pre_meta.origin_lineage_id, 1, dek.clone()).unwrap();
+        let (rp, _, np) = make_encrypted_tree(&vol_pre, &pre_ctx, b"pre", None, false);
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol_pre,
+                Op::CreateVolume {
+                    head: empty_head(&vol_pre, rp, 1),
+                    nodes: np,
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: None,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+
+        // Atomic CreateVolume WITH `initial_epoch: Some(...)` succeeds.
+        let Reply::Head(created) = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::CreateVolume {
+                head: empty_head(&vol, r0, 1),
+                nodes: n0,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin, 1, &dek)],
+                    sealed_keyring: vec![],
+                }),
+            },
+        )
+        .unwrap() else {
+            panic!("expected Head");
+        };
+
+        // Attach writer lease before `ReformatVolume`.
+        let Reply::Attached { head: att_m4, .. } = run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::AttachRw {
+                mode: WriterMode::Exclusive,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Attached");
+        };
+        let _ = created;
+
+        // ReformatVolume with populated encrypted genesis and `initial_epoch: None` -> `EINVAL`!
+        let lin2 = generate_lineage_id().unwrap();
+        let dek2 = cowtree::VolumeDek::generate().unwrap();
+        let ctx2 = cowtree::PackEncryptionCtx::new(lin2, 1, dek2.clone()).unwrap();
+        let (r2, _, n2) = make_encrypted_tree(&vol, &ctx2, b"reformat", None, false);
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &g,
+                &vol,
+                Op::ReformatVolume {
+                    expected: att_m4.clone(),
+                    head: empty_head(&vol, r2, 1),
+                    nodes: n2.clone(),
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: None,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+        // Atomic ReformatVolume WITH `initial_epoch: Some(...)` succeeds!
+        run_rpc(
+            &mut db,
+            &g,
+            &vol,
+            Op::ReformatVolume {
+                expected: att_m4,
+                head: empty_head(&vol, r2, 1),
+                nodes: n2,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin2,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin2, 1, &dek2)],
+                    sealed_keyring: vec![],
+                }),
+            },
+        )
+        .unwrap();
     }
 }
