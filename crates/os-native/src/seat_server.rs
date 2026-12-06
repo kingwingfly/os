@@ -839,13 +839,83 @@ impl RawRecordWriter {
     }
 }
 
+/// Bounded queue limits for outbound seat plaintext chunks retained while an automatic
+/// PCS rekey completes at an epoch record/byte boundary.
+const MAX_PENDING_APP_CHUNKS: usize = 64;
+const MAX_PENDING_APP_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (2x FRAME_TEXT_MAX)
+
 pub(crate) struct SharedTunnelState {
     pub(crate) session: TunnelSession,
     pub(crate) pending_control: VecDeque<Vec<u8>>,
+    pub(crate) pending_data: VecDeque<Vec<u8>>,
+    pub(crate) pending_data_bytes: usize,
 }
 
-/// Thread-safe ordered `pqc-tunnel` `Stream` writer guaranteeing that `RekeyResponse` control
-/// frames queued by the reader are ALWAYS written BEFORE any subsequent higher-epoch frame,
+impl SharedTunnelState {
+    pub(crate) fn new(session: TunnelSession) -> Self {
+        Self {
+            session,
+            pending_control: VecDeque::new(),
+            pending_data: VecDeque::new(),
+            pending_data_bytes: 0,
+        }
+    }
+
+    /// Drain all queued control records (`RekeyResponse` / `RekeyInit`) FIRST, then seal as many
+    /// retained FIFO application data chunks as fit inside the active epoch.
+    ///
+    /// Never drops an already-sequenced control frame or a queued data chunk behind a failing
+    /// `seal()`: when `would_exceed_epoch(chunk.len())` or `EpochLimitReached` hits, emits
+    /// `RekeyInit` independently and leaves the chunk in `pending_data` until rotation completes.
+    fn drain_ready_records(&mut self) -> (Vec<Vec<u8>>, Option<String>) {
+        let mut out: Vec<Vec<u8>> = self.pending_control.drain(..).collect();
+        while let Some(chunk_len) = self.pending_data.front().map(Vec::len) {
+            if !self.session.is_established() {
+                return (out, Some("pqc-tunnel is not established".into()));
+            }
+            let at_hard_limit = self.session.would_exceed_epoch(chunk_len);
+            if (self.session.needs_rekey() || at_hard_limit) && !self.session.has_pending_rekey() {
+                match self.session.initiate_rekey() {
+                    Ok(rk) => out.push(rk),
+                    Err(e) => return (out, Some(format!("pqc-tunnel rekey init: {e}"))),
+                }
+            }
+            if at_hard_limit {
+                // Leave `chunk` at the head of `pending_data`; it will be flushed automatically
+                // once `RekeyCompleted` (or `RekeyResponse`) rotates `send` to `new_epoch`.
+                break;
+            }
+            let seal_res = {
+                let chunk = self.pending_data.front().expect("checked front");
+                self.session.seal(chunk)
+            };
+            match seal_res {
+                Ok(sealed) => {
+                    if let Some(done) = self.pending_data.pop_front() {
+                        self.pending_data_bytes =
+                            self.pending_data_bytes.saturating_sub(done.len());
+                    }
+                    out.push(sealed);
+                }
+                Err(pqc_tunnel::TunnelError::EpochLimitReached(_)) => {
+                    if !self.session.has_pending_rekey() {
+                        match self.session.initiate_rekey() {
+                            Ok(rk) => out.push(rk),
+                            Err(e) => return (out, Some(format!("pqc-tunnel rekey init: {e}"))),
+                        }
+                    }
+                    break;
+                }
+                Err(e) => return (out, Some(format!("pqc-tunnel seal: {e}"))),
+            }
+        }
+        (out, None)
+    }
+}
+
+/// Thread-safe ordered `pqc-tunnel` `Stream` writer guaranteeing that `RekeyResponse` /
+/// `RekeyInit` control frames are ALWAYS written BEFORE any subsequent higher-epoch frame,
+/// retaining application chunks across hard epoch-cap rekeys without stalling or reordering,
 /// with strict lock ordering (`raw` async mutex -> `state` sync mutex) and zero deadlock risk.
 #[derive(Clone)]
 pub(crate) struct PqcStreamWriter {
@@ -861,14 +931,17 @@ impl PqcStreamWriter {
         }
     }
 
-    pub(crate) async fn flush_control(&self) -> Result<(), String> {
+    pub(crate) async fn flush_pending(&self) -> Result<(), String> {
         let mut raw = self.raw.lock().await;
-        let frames: Vec<Vec<u8>> = {
+        let (frames, err) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.pending_control.drain(..).collect()
+            st.drain_ready_records()
         };
         for f in frames {
             raw.write_record(&f).await?;
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
         Ok(())
     }
@@ -880,31 +953,50 @@ impl PqcStreamWriter {
         if payload.len() > FRAME_TEXT_MAX {
             return Err("seat frame exceeds maximum length".into());
         }
+        let num_chunks = payload.len().div_ceil(MAX_FRAME_PLAINTEXT_LEN);
         let mut raw = self.raw.lock().await;
-        let records: Vec<Vec<u8>> = {
+        let (records, err): (Vec<Vec<u8>>, Option<String>) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.session.is_established() {
                 return Err("pqc-tunnel is not established".into());
             }
-            let mut out: Vec<Vec<u8>> = st.pending_control.drain(..).collect();
-            for chunk in payload.chunks(MAX_FRAME_PLAINTEXT_LEN) {
-                if st.session.needs_rekey() && !st.session.has_pending_rekey() {
-                    let rk = st
-                        .session
-                        .initiate_rekey()
-                        .map_err(|e| format!("pqc-tunnel rekey init: {e}"))?;
-                    out.push(rk);
+            if st.pending_data.len().saturating_add(num_chunks) > MAX_PENDING_APP_CHUNKS
+                || st.pending_data_bytes.saturating_add(payload.len()) > MAX_PENDING_APP_BYTES
+            {
+                let (mut flushed, _) = st.drain_ready_records();
+                if st.pending_data.len().saturating_add(num_chunks) > MAX_PENDING_APP_CHUNKS
+                    || st.pending_data_bytes.saturating_add(payload.len()) > MAX_PENDING_APP_BYTES
+                {
+                    // Ensure any pending rekey control is still flushed even on queue full.
+                    if (st.session.needs_rekey() || st.session.would_exceed_epoch(payload.len()))
+                        && !st.session.has_pending_rekey()
+                        && let Ok(rk) = st.session.initiate_rekey()
+                    {
+                        flushed.push(rk);
+                    }
+                    (flushed, Some("pqc-tunnel pending rekey queue full".into()))
+                } else {
+                    for chunk in payload.chunks(MAX_FRAME_PLAINTEXT_LEN) {
+                        st.pending_data.push_back(chunk.to_vec());
+                        st.pending_data_bytes += chunk.len();
+                    }
+                    let (more, err) = st.drain_ready_records();
+                    flushed.extend(more);
+                    (flushed, err)
                 }
-                let sealed = st
-                    .session
-                    .seal(chunk)
-                    .map_err(|e| format!("pqc-tunnel seal: {e}"))?;
-                out.push(sealed);
+            } else {
+                for chunk in payload.chunks(MAX_FRAME_PLAINTEXT_LEN) {
+                    st.pending_data.push_back(chunk.to_vec());
+                    st.pending_data_bytes += chunk.len();
+                }
+                st.drain_ready_records()
             }
-            out
         };
         for rec in records {
             raw.write_record(&rec).await?;
+        }
+        if let Some(e) = err {
+            return Err(e);
         }
         Ok(())
     }
@@ -944,6 +1036,8 @@ impl PqcStreamWriter {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.session.close();
             st.pending_control.clear();
+            st.pending_data.clear();
+            st.pending_data_bytes = 0;
         }
         let mut raw = self.raw.lock().await;
         raw.close_graceful().await;
@@ -1019,9 +1113,16 @@ pub(crate) fn spawn_pqc_stream_reader(
                         st.pending_control.push_back(response_frame);
                         Ok(Some((Vec::new(), true)))
                     }
-                    Ok(ReceivedFrame::RekeyCompleted { .. } | ReceivedFrame::RekeyIgnored) => {
-                        Ok(None)
+                    Ok(ReceivedFrame::RekeyCompleted { .. }) => {
+                        let need_flush =
+                            !st.pending_control.is_empty() || !st.pending_data.is_empty();
+                        if need_flush {
+                            Ok(Some((Vec::new(), true)))
+                        } else {
+                            Ok(None)
+                        }
                     }
+                    Ok(ReceivedFrame::RekeyIgnored) => Ok(None),
                     Err(e) => Err(format!("pqc-tunnel open failed: {e}")),
                 }
             };
@@ -1031,7 +1132,7 @@ pub(crate) fn spawn_pqc_stream_reader(
                 Ok(Some((_, true))) => {
                     let w = pqc_writer.clone();
                     tokio::spawn(async move {
-                        let _ = w.flush_control().await;
+                        let _ = w.flush_pending().await;
                     });
                 }
                 Ok(Some((pt, false))) => {
@@ -1300,10 +1401,7 @@ async fn serve_tcp_or_ws(handle: Arc<SeatServerHandle>, stream: TcpStream) {
         }
     };
 
-    let state = Arc::new(Mutex::new(SharedTunnelState {
-        session,
-        pending_control: VecDeque::new(),
-    }));
+    let state = Arc::new(Mutex::new(SharedTunnelState::new(session)));
     let raw_writer = if is_http_ws {
         RawRecordWriter::WebSocket {
             writer,
@@ -1956,7 +2054,21 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
     if !require_masked && masked {
         return Err("RFC 6455 violation: masked server ws frame".into());
     }
+    let is_control = opcode >= 0x8;
+    if is_control {
+        if !matches!(opcode, 0x8 | 0x9 | 0xA) {
+            return Err(format!("unsupported ws control opcode 0x{opcode:x}"));
+        }
+        if !fin {
+            return Err("RFC 6455 violation: fragmented ws control frame".into());
+        }
+    } else if !matches!(opcode, 0x0 | 0x1 | 0x2) {
+        return Err(format!("unsupported ws opcode 0x{opcode:x}"));
+    }
     let len_code = hdr[1] & 0x7f;
+    if is_control && len_code > 125 {
+        return Err("RFC 6455 violation: ws control frame > 125 bytes or extended length".into());
+    }
     let payload_len: usize = match len_code {
         0..=125 => usize::from(len_code),
         126 => {
@@ -1965,7 +2077,11 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
                 .read_exact(&mut b)
                 .await
                 .map_err(|e| format!("ws len16: {e}"))?;
-            usize::from(u16::from_be_bytes(b))
+            let n = u16::from_be_bytes(b);
+            if n < 126 {
+                return Err("RFC 6455 violation: nonminimal 16-bit ws payload length".into());
+            }
+            usize::from(n)
         }
         127 => {
             let mut b = [0u8; 8];
@@ -1974,6 +2090,12 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
                 .await
                 .map_err(|e| format!("ws len64: {e}"))?;
             let n = u64::from_be_bytes(b);
+            if (n & (1u64 << 63)) != 0 {
+                return Err("RFC 6455 violation: 64-bit ws payload length MSB must be 0".into());
+            }
+            if n < 65_536 {
+                return Err("RFC 6455 violation: nonminimal 64-bit ws payload length".into());
+            }
             if n > max_payload_len as u64 {
                 return Err(format!("ws frame exceeds {max_payload_len} bytes"));
             }
@@ -1981,16 +2103,12 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
         }
         _ => unreachable!(),
     };
-    if payload_len > max_payload_len {
+    if is_control {
+        if opcode == 0x8 && payload_len == 1 {
+            return Err("RFC 6455 violation: ws close frame payload cannot be 1 byte".into());
+        }
+    } else if payload_len > max_payload_len {
         return Err(format!("ws frame exceeds {max_payload_len} bytes"));
-    }
-    if opcode >= 0x8 {
-        if !fin {
-            return Err("RFC 6455 violation: fragmented ws control frame".into());
-        }
-        if payload_len > 125 {
-            return Err("RFC 6455 violation: ws control frame > 125 bytes".into());
-        }
     }
     let mut mask = [0u8; 4];
     if masked {
@@ -2324,4 +2442,214 @@ async fn concurrent_unix_listener_preserves_live_socket_and_checks_bound_inode()
     assert!(!sock.exists(), "dropping active guard removes its own bound socket");
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn seat_ws_allows_125b_ping_during_49b_client_finished_and_rejects_nonminimal_lengths() {
+    use pqc_tunnel::{CLIENT_FINISHED_LEN, TunnelInitiator};
+
+    // 1. Valid 100-byte and 125-byte Ping control frames during 49-byte ClientFinished flight!
+    let (mut client_end, server_end) = tokio::io::duplex(4096);
+    let (srv_r, srv_w) = tokio::io::split(server_end);
+    let mut srv_reader = BufReader::new(srv_r);
+    let mut srv_writer = srv_w;
+    let mut frag = None;
+
+    let ping_payload = vec![0xABu8; 125];
+    let cf_payload = vec![0x03u8; CLIENT_FINISHED_LEN];
+    let ping_copy = ping_payload.clone();
+    let cf_copy = cf_payload.clone();
+    let client_task = tokio::spawn(async move {
+        // Send 125-byte masked Ping (> 49B ClientFinished data cap), then 49-byte ClientFinished.
+        ws_write_frame(&mut client_end, 0x9, &ping_copy, true)
+            .await
+            .unwrap();
+        ws_write_frame(&mut client_end, 0x2, &cf_copy, true)
+            .await
+            .unwrap();
+        // Verify server replied with an unmasked 125-byte Pong!
+        let mut r = BufReader::new(client_end);
+        let pong = ws_read_raw_frame_bounded(&mut r, false, 0)
+            .await
+            .unwrap()
+            .expect("pong");
+        assert_eq!(pong.opcode, 0xA);
+        assert_eq!(pong.payload, ping_copy);
+    });
+
+    let got_cf = read_ws_binary_record(
+        &mut srv_reader,
+        Some(&mut srv_writer),
+        true,
+        &mut frag,
+        CLIENT_FINISHED_LEN,
+        CLIENT_FINISHED_LEN,
+    )
+    .await
+    .expect("125B ping must be allowed during 49B ClientFinished")
+    .expect("ClientFinished bytes");
+    assert_eq!(got_cf, cf_payload);
+    client_task.await.unwrap();
+
+    // 2. Data frame of 50 bytes during 49-byte ClientFinished flight MUST still reject!
+    let (mut c2, s2) = tokio::io::duplex(1024);
+    ws_write_frame(&mut c2, 0x2, &[0x03u8; CLIENT_FINISHED_LEN + 1], true)
+        .await
+        .unwrap();
+    let mut r2 = BufReader::new(s2);
+    let mut frag2 = None;
+    let mut sink: Option<&mut tokio::io::DuplexStream> = None;
+    assert!(
+        read_ws_binary_record(
+            &mut r2,
+            sink.as_deref_mut(),
+            true,
+            &mut frag2,
+            CLIENT_FINISHED_LEN,
+            CLIENT_FINISHED_LEN,
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Nonminimal 16-bit length encoding (len_code=126 with length=125) rejected per RFC 6455 §5.2!
+    let mut nonmin16 = vec![0x82u8, 0x80 | 126, 0x00, 125, 0, 0, 0, 0];
+    nonmin16.resize(nonmin16.len() + 125, 0);
+    let Err(err16) = ws_read_raw_frame_bounded(&mut &nonmin16[..], true, 1024).await else {
+        panic!("expected nonminimal 16-bit ws length rejection");
+    };
+    assert!(err16.contains("nonminimal 16-bit"), "got: {err16}");
+
+    // 4. Nonminimal 64-bit length encoding (len_code=127 with length=65535) rejected per RFC 6455 §5.2!
+    let mut nonmin64 = vec![0x82u8, 0x80 | 127];
+    nonmin64.extend_from_slice(&65_535u64.to_be_bytes());
+    let Err(err64) = ws_read_raw_frame_bounded(&mut &nonmin64[..], true, 128 * 1024).await else {
+        panic!("expected nonminimal 64-bit ws length rejection");
+    };
+    assert!(err64.contains("nonminimal 64-bit"), "got: {err64}");
+
+    // 5. 64-bit length with MSB set rejected per RFC 6455 §5.2!
+    let mut msb_set = vec![0x82u8, 0x80 | 127];
+    msb_set.extend_from_slice(&(1u64 << 63).to_be_bytes());
+    let Err(err_msb) = ws_read_raw_frame_bounded(&mut &msb_set[..], true, 128 * 1024).await else {
+        panic!("expected 64-bit MSB ws length rejection");
+    };
+    assert!(err_msb.contains("MSB"), "got: {err_msb}");
+
+    // 6. Control frame using 16-bit extended length (even for len=10) rejected per RFC 6455 §5.5!
+    let ctrl_ext = vec![0x89u8, 0x80 | 126, 0x00, 10, 0, 0, 0, 0];
+    assert!(
+        ws_read_raw_frame_bounded(&mut &ctrl_ext[..], true, 1024)
+            .await
+            .is_err()
+    );
+
+    // 7. H4 regression: PqcStreamWriter at hard record AND byte epoch limits sends `RekeyInit`
+    //    independently, retains application payload, and automatically flushes after rotation!
+    let id_i = IdentityKeypair::generate().unwrap();
+    let id_r = IdentityKeypair::generate().unwrap();
+    let prologue = seat_tunnel_prologue(false);
+    let mut cache = NonceReplayCache::with_default_capacity();
+    let (init, msg1) = TunnelInitiator::start(
+        &id_i,
+        TunnelConfig {
+            prologue: prologue.clone(),
+            mode: FramingMode::Stream,
+            peer_auth: PeerAuth::PinnedPublicKey(id_r.public_key().to_vec()),
+            include_local_pk: false,
+            psk: None,
+        },
+    )
+    .unwrap();
+    let (mut resp, msg2) = TunnelResponder::accept(
+        &id_r,
+        TunnelConfig {
+            prologue,
+            mode: FramingMode::Stream,
+            peer_auth: PeerAuth::PinnedPublicKey(id_i.public_key().to_vec()),
+            include_local_pk: false,
+            psk: None,
+        },
+        &msg1,
+        &mut cache,
+    )
+    .unwrap();
+    let (mut sess_i, cf) = init.finish(&msg2).unwrap();
+    let sess_r = resp.finish(&cf).unwrap();
+
+    // Jump initiator to MAX_BYTES_PER_EPOCH - 5 so a normal JSON line exceeds remaining allowance!
+    sess_i.tighten_send_epoch_usage(1, pqc_tunnel::MAX_BYTES_PER_EPOCH - 5);
+
+    let (cli_sock, srv_sock) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(cli_sock);
+    let (sr, sw) = tokio::io::split(srv_sock);
+
+    let cli_state = Arc::new(Mutex::new(SharedTunnelState::new(sess_i)));
+    let cli_writer = PqcStreamWriter::new(RawRecordWriter::Tcp(Box::new(cw)), Arc::clone(&cli_state));
+    let (_cli_rx, cli_task) = spawn_pqc_stream_reader(
+        BufReader::new(Box::new(cr)),
+        false,
+        false,
+        None,
+        Arc::clone(&cli_state),
+        cli_writer.clone(),
+    );
+
+    let srv_state = Arc::new(Mutex::new(SharedTunnelState::new(sess_r)));
+    let srv_writer = PqcStreamWriter::new(RawRecordWriter::Tcp(Box::new(sw)), Arc::clone(&srv_state));
+    let (mut srv_rx, srv_task) = spawn_pqc_stream_reader(
+        BufReader::new(Box::new(sr)),
+        false,
+        false,
+        None,
+        Arc::clone(&srv_state),
+        srv_writer.clone(),
+    );
+
+    // Write exceeds the 5-byte remaining allowance -> must emit RekeyInit, retain payload,
+    // rotate to epoch 1 when responder returns RekeyResp, and deliver the exact JSON line!
+    let msg_a = r#"{"type":"ping","seq":1,"pad":"exceeds-5-bytes"}"#;
+    cli_writer
+        .send_json_line(msg_a)
+        .await
+        .expect("send at byte cap must not fail/stall");
+    let got_a = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+        .await
+        .expect("timed out waiting for flushed message after byte-cap rekey")
+        .expect("event");
+    match got_a {
+        ReaderEvent::Text(ref s) => assert_eq!(s, msg_a),
+        ReaderEvent::Err(e) => panic!("unexpected reader error: {e}"),
+        ReaderEvent::Closed => panic!("unexpected reader close"),
+        ReaderEvent::Ping(_) => panic!("unexpected ping"),
+    }
+    assert_eq!(cli_writer.epochs(), (1, 1));
+    assert_eq!(srv_writer.epochs(), (1, 1));
+
+    // Now test hard RECORD cap on epoch 1 -> rotates cleanly to epoch 2 and delivers msg_b!
+    cli_state
+        .lock()
+        .unwrap()
+        .session
+        .tighten_send_epoch_usage(pqc_tunnel::MAX_RECORDS_PER_EPOCH, 0);
+    let msg_b = r#"{"type":"ping","seq":2,"pad":"at-record-cap"}"#;
+    cli_writer
+        .send_json_line(msg_b)
+        .await
+        .expect("send at record cap must not fail/stall");
+    let got_b = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+        .await
+        .expect("timed out waiting for flushed message after record-cap rekey")
+        .expect("event");
+    match got_b {
+        ReaderEvent::Text(ref s) => assert_eq!(s, msg_b),
+        ReaderEvent::Err(e) => panic!("unexpected reader error: {e}"),
+        ReaderEvent::Closed => panic!("unexpected reader close"),
+        ReaderEvent::Ping(_) => panic!("unexpected ping"),
+    }
+    assert_eq!(cli_writer.epochs(), (2, 2));
+    assert_eq!(srv_writer.epochs(), (2, 2));
+
+    cli_task.abort();
+    srv_task.abort();
 }

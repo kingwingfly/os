@@ -22,16 +22,36 @@ export const FRAME_PQC_DATAGRAM = 0x02;
 export const OVERLAY_PROLOGUE_CHANNEL_KIND = 'overlay';
 export const OVERLAY_PQC_FRAME_OVERHEAD = 29;
 export const OVERLAY_ENDPOINT_ID_MAX_LEN = 128;
+export const OVERLAY_PQC_ENVELOPE_HEADER_BUDGET =
+  1 + 1 + OVERLAY_ENDPOINT_ID_MAX_LEN + 1 + OVERLAY_ENDPOINT_ID_MAX_LEN; // 259 B
+export const OVERLAY_PQC_MTU_OVERHEAD =
+  OVERLAY_PQC_ENVELOPE_HEADER_BUDGET + OVERLAY_PQC_FRAME_OVERHEAD; // 288 B
 export const OVERLAY_MAX_PQC_DATAGRAM_BYTES = 2048;
 export const OVERLAY_SIGNAL_MAX_BYTES = 32 * 1024;
+export const OVERLAY_MAX_PEER_CIDRS = 16;
 export const ML_DSA_87_PUBLIC_KEY_LEN = 2592;
 export const TUN_MIN_MTU = 1280;
 export const TUN_DEFAULT_MTU = 1420;
 export const TUN_MAX_MTU = 1500;
 
+const MIN_INNER_L3_MTU = 68; // RFC 791 IPv4 minimum MTU
 const PQC_MSG_CLIENT_FINISHED = 0x03;
+const PQC_FRAME_REKEY_INIT = 0x11;
+const PQC_FRAME_REKEY_RESP = 0x12;
 const MAX_WS_BUFFERED_BYTES = 1024 * 1024; // 1 MiB backpressure threshold
 const MAX_PENDING_TX_PER_PEER = 16;
+const MAX_PENDING_CONTROL_ENVELOPES = 64;
+const MAX_REKEY_RETRANSMITS = 8;
+const DEFAULT_REKEY_RETRY_BASE_MS = 250;
+const MAX_REKEY_RETRY_MS = 4000;
+const MAX_SIGNAL_QUEUE_LEN = 256;
+const MAX_RECENT_SIGNALS = 64;
+const RECENT_SIGNAL_TTL_MS = 5000;
+const MAX_SIGNAL_RETRIES = 6;
+const DEFAULT_SIGNAL_RETRY_BASE_MS = 150;
+const MAX_SIGNAL_RETRY_MS = 4000;
+const DEFAULT_SIGNAL_PACE_BURST = 8;
+const DEFAULT_SIGNAL_PACE_DELAY_MS = 25;
 const NONCE_REPLAY_CACHE_CAPACITY = 4096;
 const HEX96_RE = /^[0-9a-fA-F]{96}$/;
 const ENVELOPE_ID_RE = /^[A-Za-z0-9._:@-]{1,128}$/;
@@ -51,6 +71,10 @@ let hostCtx = {
   fetchFn: null,
   WebSocketCtor: null,
   WebTransportCtor: null,
+  rekeyRetryBaseMs: DEFAULT_REKEY_RETRY_BASE_MS,
+  signalRetryBaseMs: DEFAULT_SIGNAL_RETRY_BASE_MS,
+  signalPaceBurst: DEFAULT_SIGNAL_PACE_BURST,
+  signalPaceDelayMs: DEFAULT_SIGNAL_PACE_DELAY_MS,
 };
 
 export function configureOverlayTransport({
@@ -61,6 +85,10 @@ export function configureOverlayTransport({
   fetchFn,
   WebSocketCtor,
   WebTransportCtor,
+  rekeyRetryBaseMs,
+  signalRetryBaseMs,
+  signalPaceBurst,
+  signalPaceDelayMs,
 }) {
   hostCtx = {
     kernel,
@@ -70,6 +98,22 @@ export function configureOverlayTransport({
     fetchFn: typeof fetchFn === 'function' ? fetchFn : null,
     WebSocketCtor: typeof WebSocketCtor === 'function' ? WebSocketCtor : null,
     WebTransportCtor: typeof WebTransportCtor === 'function' ? WebTransportCtor : null,
+    rekeyRetryBaseMs:
+      Number.isFinite(rekeyRetryBaseMs) && rekeyRetryBaseMs > 0
+        ? Math.trunc(rekeyRetryBaseMs)
+        : DEFAULT_REKEY_RETRY_BASE_MS,
+    signalRetryBaseMs:
+      Number.isFinite(signalRetryBaseMs) && signalRetryBaseMs > 0
+        ? Math.trunc(signalRetryBaseMs)
+        : DEFAULT_SIGNAL_RETRY_BASE_MS,
+    signalPaceBurst:
+      Number.isFinite(signalPaceBurst) && signalPaceBurst > 0
+        ? Math.trunc(signalPaceBurst)
+        : DEFAULT_SIGNAL_PACE_BURST,
+    signalPaceDelayMs:
+      Number.isFinite(signalPaceDelayMs) && signalPaceDelayMs >= 0
+        ? Math.trunc(signalPaceDelayMs)
+        : DEFAULT_SIGNAL_PACE_DELAY_MS,
   };
 }
 
@@ -119,16 +163,21 @@ export function validEnvelopeId(id) {
 }
 
 /**
- * Lower inner TUN MTU by `[0x02]` relay envelope header + `pqc-tunnel` `FRAME_OVERHEAD` (`29` B),
- * clamped to `[1280, outerMtu]` matching `abi::overlay::effective_pqc_inner_mtu` identically.
+ * Compute the exact inner TUN MTU ceiling guaranteeing that an encrypted `[0x02]` envelope
+ * fits within `min(outerMtu, OVERLAY_MAX_PQC_DATAGRAM_BYTES)` even for worst-case
+ * `OVERLAY_ENDPOINT_ID_MAX_LEN` (`128` B) source and destination endpoint IDs
+ * (`1 + 1 + 128 + 1 + 128 + 29 = 288` B), matching `abi::overlay::effective_pqc_inner_mtu`.
+ *
+ * NEVER returns a value exceeding `outerMtu - OVERLAY_PQC_MTU_OVERHEAD` (returns `0` when
+ * `localIdLen > 128` or `outerMtu <= 288`).
  */
 export function computePqcInnerMtu(outerMtu, localIdLen = 27) {
+  const localLen = Number.isFinite(localIdLen) ? Math.trunc(localIdLen) : 0;
+  if (localLen < 0 || localLen > OVERLAY_ENDPOINT_ID_MAX_LEN) return 0;
   const base = Number.isFinite(outerMtu) ? Math.trunc(outerMtu) : TUN_DEFAULT_MTU;
-  const clampedOuter = Math.max(TUN_MIN_MTU, Math.min(TUN_MAX_MTU, base));
-  const srcBudget = Math.max(48, Math.min(OVERLAY_ENDPOINT_ID_MAX_LEN, Math.trunc(localIdLen || 0)));
-  const dstBudget = 48;
-  const overhead = 3 + srcBudget + dstBudget + OVERLAY_PQC_FRAME_OVERHEAD;
-  return Math.max(TUN_MIN_MTU, Math.min(clampedOuter, clampedOuter - overhead));
+  if (base <= OVERLAY_PQC_MTU_OVERHEAD) return 0;
+  const clampedOuter = Math.min(OVERLAY_MAX_PQC_DATAGRAM_BYTES, base);
+  return Math.min(TUN_MAX_MTU, clampedOuter - OVERLAY_PQC_MTU_OVERHEAD);
 }
 
 /**
@@ -287,25 +336,143 @@ function isForbiddenIpv6(bytes) {
   return false;
 }
 
-function packetDstKey(pkt) {
+function ipv4ToBytes(str) {
+  if (typeof str !== 'string') return null;
+  const parts = str.split('.');
+  if (parts.length !== 4) return null;
+  const out = new Uint8Array(4);
+  for (let i = 0; i < 4; i++) {
+    const p = parts[i];
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(p)) return null;
+    const v = Number(p);
+    if (v > 255) return null;
+    out[i] = v;
+  }
+  return out;
+}
+
+function maskPrefixBytes(bytes, prefixLen) {
+  const out = new Uint8Array(bytes.length);
+  const full = Math.floor(prefixLen / 8);
+  const rem = prefixLen % 8;
+  for (let i = 0; i < full; i++) out[i] = bytes[i];
+  if (rem > 0 && full < bytes.length) {
+    out[full] = bytes[full] & ((0xff << (8 - rem)) & 0xff);
+  }
+  return out;
+}
+
+export function parseIpCidr(raw) {
+  if (typeof raw !== 'string') return null;
+  const slash = raw.indexOf('/');
+  if (slash <= 0 || slash !== raw.lastIndexOf('/')) return null;
+  const ipStr = raw.slice(0, slash);
+  const pfxStr = raw.slice(slash + 1);
+  if (!/^(0|[1-9][0-9]{0,2})$/.test(pfxStr)) return null;
+  const prefixLen = Number(pfxStr);
+  if (ipStr.includes(':')) {
+    if (prefixLen > 128) return null;
+    const bytes = ipv6ToBytes(ipStr);
+    if (!bytes) return null;
+    return { version: 6, net: maskPrefixBytes(bytes, prefixLen), prefixLen };
+  }
+  if (prefixLen > 32) return null;
+  const bytes = ipv4ToBytes(ipStr);
+  if (!bytes) return null;
+  return { version: 4, net: maskPrefixBytes(bytes, prefixLen), prefixLen };
+}
+
+function parseAllowedPeerCidrsStrict(raw, label = 'allowed_peer_cidrs') {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw)) {
+    throw Object.assign(new Error(`${label} must be an array of CIDRs`), { errno: 'EINVAL' });
+  }
+  if (raw.length > OVERLAY_MAX_PEER_CIDRS) {
+    throw Object.assign(new Error(`${label} exceeds max ${OVERLAY_MAX_PEER_CIDRS} entries`), {
+      errno: 'EINVAL',
+    });
+  }
+  const out = [];
+  for (const entry of raw) {
+    const parsed = parseIpCidr(entry);
+    if (!parsed) {
+      throw Object.assign(new Error(`invalid CIDR '${String(entry)}' in ${label}`), {
+        errno: 'EINVAL',
+      });
+    }
+    out.push(parsed);
+  }
+  return out;
+}
+
+function cidrContainsBytes(cidr, version, ipBytes) {
+  if (!cidr || cidr.version !== version) return false;
+  const full = Math.floor(cidr.prefixLen / 8);
+  const rem = cidr.prefixLen % 8;
+  for (let i = 0; i < full; i++) {
+    if (ipBytes[i] !== cidr.net[i]) return false;
+  }
+  if (rem > 0) {
+    const mask = (0xff << (8 - rem)) & 0xff;
+    if ((ipBytes[full] & mask) !== cidr.net[full]) return false;
+  }
+  return true;
+}
+
+/**
+ * Check whether an IP address (`version` 4 or 6, raw byte slice) is permitted by a parsed (or raw
+ * string) CIDR allowlist strictly matching the SAME IP family. Empty/null list means unrestricted.
+ * Any malformed string CIDR fails closed (`false`).
+ */
+export function ipAllowedByCidrs(cidrs, version, ipBytes) {
+  if (!cidrs || cidrs.length === 0) return true;
+  if (!Array.isArray(cidrs)) return false;
+  for (const entry of cidrs) {
+    const parsed = typeof entry === 'string' ? parseIpCidr(entry) : entry;
+    if (!parsed) return false;
+    if (cidrContainsBytes(parsed, version, ipBytes)) return true;
+  }
+  return false;
+}
+
+function packetIpInfo(pkt) {
   if (!pkt || pkt.length < 20) return null;
   const ver = pkt[0] >> 4;
   if (ver === 4) {
-    return `4:${pkt[16]}.${pkt[17]}.${pkt[18]}.${pkt[19]}`;
+    return {
+      version: 4,
+      srcBytes: pkt.subarray(12, 16),
+      dstBytes: pkt.subarray(16, 20),
+      dstKey: `4:${pkt[16]}.${pkt[17]}.${pkt[18]}.${pkt[19]}`,
+    };
   }
   if (ver === 6 && pkt.length >= 40) {
-    return `6:${bytesToHexKey(pkt.subarray(24, 40))}`;
+    const dstBytes = pkt.subarray(24, 40);
+    return {
+      version: 6,
+      srcBytes: pkt.subarray(8, 24),
+      dstBytes,
+      dstKey: `6:${bytesToHexKey(dstBytes)}`,
+    };
   }
   return null;
 }
 
 /**
- * Strict inner L3 header + anti-spoofing check on decrypted datagrams BEFORE TUN injection:
- * enforces `src_ip == peer_assigned_lease_ip`, `dst_ip == local_assigned_lease_ip`, exact
- * IPv4/IPv6 total length (no trailing-byte smuggling), non-zero TTL/hop limit, non-bogon,
- * and `pkt.length <= innerMtu`.
+ * Strict inner L3 header + anti-spoofing + per-family CIDR check on decrypted datagrams BEFORE
+ * TUN injection: enforces `src_ip == peer_assigned_lease_ip`, `dst_ip == local_assigned_lease_ip`,
+ * exact IPv4/IPv6 total length (no trailing-byte smuggling), non-zero TTL/hop limit, non-bogon,
+ * `pkt.length <= innerMtu`, and optional local + credential `allowed_peer_cidrs` allowlists.
  */
-export function validateDecryptedInnerPacket(pkt, peer, localIp, localIpv6, innerMtu) {
+export function validateDecryptedInnerPacket(
+  pkt,
+  peer,
+  localIp,
+  localIpv6,
+  innerMtu,
+  localAllowedCidrs = null,
+  credentialAllowedCidrs = null,
+) {
   if (!(pkt instanceof Uint8Array) || !peer || pkt.length === 0 || pkt.length > innerMtu) {
     return false;
   }
@@ -320,7 +487,12 @@ export function validateDecryptedInnerPacket(pkt, peer, localIp, localIpv6, inne
     if (isForbiddenIpv4(pkt[12], pkt[13]) || isForbiddenIpv4(pkt[16], pkt[17])) return false;
     const src = `${pkt[12]}.${pkt[13]}.${pkt[14]}.${pkt[15]}`;
     const dst = `${pkt[16]}.${pkt[17]}.${pkt[18]}.${pkt[19]}`;
-    return src === peer.ip && dst === localIp && src !== dst;
+    if (!(src === peer.ip && dst === localIp && src !== dst)) return false;
+    const srcBytes = pkt.subarray(12, 16);
+    return (
+      ipAllowedByCidrs(localAllowedCidrs, 4, srcBytes) &&
+      ipAllowedByCidrs(credentialAllowedCidrs, 4, srcBytes)
+    );
   }
   if (ver === 6) {
     if (pkt.length < 40 || !peer.ipv6 || !localIpv6) return false;
@@ -332,7 +504,21 @@ export function validateDecryptedInnerPacket(pkt, peer, localIp, localIpv6, inne
     if (isForbiddenIpv6(srcBytes) || isForbiddenIpv6(dstBytes)) return false;
     const wantSrc = ipv6ToBytes(peer.ipv6);
     const wantDst = ipv6ToBytes(localIpv6);
-    return wantSrc !== null && wantDst !== null && bytesEqual(srcBytes, wantSrc) && bytesEqual(dstBytes, wantDst) && !bytesEqual(srcBytes, dstBytes);
+    if (
+      !(
+        wantSrc !== null &&
+        wantDst !== null &&
+        bytesEqual(srcBytes, wantSrc) &&
+        bytesEqual(dstBytes, wantDst) &&
+        !bytesEqual(srcBytes, dstBytes)
+      )
+    ) {
+      return false;
+    }
+    return (
+      ipAllowedByCidrs(localAllowedCidrs, 6, srcBytes) &&
+      ipAllowedByCidrs(credentialAllowedCidrs, 6, srcBytes)
+    );
   }
   return false;
 }
@@ -343,18 +529,17 @@ function recordDrop(ep, reason) {
   }
 }
 
-function sendWsJson(ep, obj) {
-  if (!wsIsOpen(ep.ws)) return false;
-  try {
-    ep.ws.send(JSON.stringify(obj));
-    return true;
-  } catch {
-    return false;
+function clearPeerRekeyTimer(state) {
+  if (state?.rekeyTimer) {
+    clearTimeout(state.rekeyTimer);
+    state.rekeyTimer = null;
   }
+  if (state) state.rekeyAttempts = 0;
 }
 
 function disposePeerTunnel(state) {
   if (!state) return;
+  clearPeerRekeyTimer(state);
   if (state.session) {
     try { state.session.close(); } catch {}
     try { state.session.free(); } catch {}
@@ -371,7 +556,178 @@ function disposePeerTunnel(state) {
   state.pendingTx.length = 0;
 }
 
+function clearPeerSignals(ep, peerEndpointId) {
+  ep.signalQueue = ep.signalQueue.filter(item => item.toEndpointId !== peerEndpointId);
+  ep.recentSentSignals = ep.recentSentSignals.filter(item => item.toEndpointId !== peerEndpointId);
+}
+
+function ackPeerSignals(ep, peerEndpointId, pqcTypes) {
+  const dropSet = new Set(pqcTypes);
+  ep.recentSentSignals = ep.recentSentSignals.filter(
+    item => !(item.toEndpointId === peerEndpointId && item.pqcType && dropSet.has(item.pqcType)),
+  );
+  ep.signalQueue = ep.signalQueue.filter(
+    item => !(item.toEndpointId === peerEndpointId && item.pqcType && dropSet.has(item.pqcType)),
+  );
+}
+
+function isSignalStillRelevant(ep, item) {
+  if (!ep.peersById.has(item.toEndpointId)) return false;
+  if (!item.pqcType) return true;
+  const st = ep.pqcPeers.get(item.toEndpointId);
+  if (!st) return false;
+  if (item.pqcType === 'pqc_hello') return Boolean(st.initiator && !st.session);
+  if (item.pqcType === 'pqc_server_hello') return Boolean(st.responder && !st.session);
+  if (item.pqcType === 'pqc_client_finished') return Boolean(st.session && st.session.is_established());
+  return true;
+}
+
+function scheduleSignalDrain(ep, delayMs) {
+  if (ep.closed || ep.signalQueue.length === 0) return;
+  const clamped = Math.max(0, Math.trunc(delayMs));
+  const targetAt = Date.now() + clamped;
+  if (ep.signalTimer && ep.signalTimerAt <= targetAt) return;
+  if (ep.signalTimer) clearTimeout(ep.signalTimer);
+  ep.signalTimerAt = targetAt;
+  ep.signalTimer = setTimeout(() => {
+    ep.signalTimer = null;
+    ep.signalTimerAt = Infinity;
+    drainSignalQueue(ep);
+  }, clamped);
+  ep.signalTimer.unref?.();
+}
+
+function drainSignalQueue(ep) {
+  if (ep.closed || ep.signalQueue.length === 0) return;
+  const now = Date.now();
+  if (ep.signalBackoffUntil > now) {
+    scheduleSignalDrain(ep, ep.signalBackoffUntil - now);
+    return;
+  }
+  const paceBurst = ep.signalPaceBurst;
+  let sentThisBurst = 0;
+  while (ep.signalQueue.length > 0) {
+    const item = ep.signalQueue[0];
+    if (!isSignalStillRelevant(ep, item)) {
+      ep.signalQueue.shift();
+      continue;
+    }
+    if (sentThisBurst >= paceBurst) {
+      scheduleSignalDrain(ep, ep.signalPaceDelayMs);
+      return;
+    }
+    let sent = false;
+    if (wsIsOpen(ep.ws) && (ep.ws.bufferedAmount || 0) <= MAX_WS_BUFFERED_BYTES) {
+      try {
+        ep.ws.send(item.serialized);
+        sent = true;
+      } catch {
+        sent = false;
+      }
+    }
+    if (!sent) {
+      item.attempts += 1;
+      if (item.attempts > MAX_SIGNAL_RETRIES) {
+        ep.signalQueue.shift();
+        ep.debug.signalRetriesExhausted += 1;
+        ep.debug.signalErrors.push({
+          errno: 'EAGAIN',
+          message: `${item.pqcType || 'signal'} local send retry budget exhausted`,
+        });
+        continue;
+      }
+      const delay = Math.min(
+        MAX_SIGNAL_RETRY_MS,
+        ep.signalRetryBaseMs * (2 ** Math.min(item.attempts - 1, 5)),
+      );
+      ep.signalBackoffUntil = Date.now() + delay;
+      ep.debug.signalRetriesScheduled += 1;
+      scheduleSignalDrain(ep, delay);
+      return;
+    }
+    ep.signalQueue.shift();
+    ep.debug.signalsSent += 1;
+    sentThisBurst += 1;
+    const sentAt = Date.now();
+    ep.recentSentSignals.push({ ...item, sentAt });
+    while (
+      ep.recentSentSignals.length > MAX_RECENT_SIGNALS ||
+      (ep.recentSentSignals.length > 0 && sentAt - ep.recentSentSignals[0].sentAt > RECENT_SIGNAL_TTL_MS)
+    ) {
+      ep.recentSentSignals.shift();
+    }
+  }
+}
+
+function handleRelaySignalBackpressure(ep) {
+  if (ep.closed) return;
+  const now = Date.now();
+  while (ep.recentSentSignals.length > 0 && now - ep.recentSentSignals[0].sentAt > RECENT_SIGNAL_TTL_MS) {
+    ep.recentSentSignals.shift();
+  }
+  // Under a fixed-window relay rate limiter, accepted burst items precede the rejected tail;
+  // popping the most recent unacknowledged signal retries the rejected tail item(s) first
+  // without replaying already-accepted earlier `pqc_hello` nonces.
+  while (ep.recentSentSignals.length > 0) {
+    const cand = ep.recentSentSignals.pop();
+    if (!isSignalStillRelevant(ep, cand)) continue;
+    cand.attempts += 1;
+    if (cand.attempts > MAX_SIGNAL_RETRIES) {
+      ep.debug.signalRetriesExhausted += 1;
+      return;
+    }
+    const delay = Math.min(
+      MAX_SIGNAL_RETRY_MS,
+      ep.signalRetryBaseMs * (2 ** Math.min(cand.attempts - 1, 5)),
+    );
+    ep.signalQueue.unshift(cand);
+    ep.signalBackoffUntil = now + delay;
+    ep.debug.signalRetriesScheduled += 1;
+    scheduleSignalDrain(ep, delay);
+    return;
+  }
+  if (ep.signalQueue.length > 0) {
+    const delay = Math.min(MAX_SIGNAL_RETRY_MS, ep.signalRetryBaseMs);
+    ep.signalBackoffUntil = now + delay;
+    scheduleSignalDrain(ep, delay);
+  }
+}
+
+function enqueueSignal(ep, toEndpointId, payload, pqcType = null) {
+  if (ep.closed) return false;
+  const serialized = JSON.stringify({
+    kind: 'signal',
+    to_endpoint_id: toEndpointId,
+    payload,
+  });
+  if (textEncoder.encode(serialized).length > OVERLAY_SIGNAL_MAX_BYTES) {
+    ep.debug.signalErrors.push({ errno: 'E2BIG', message: `${pqcType || 'signal'} exceeds 32 KiB raw frame limit` });
+    return false;
+  }
+  if (pqcType) {
+    const existingIdx = ep.signalQueue.findIndex(
+      item => item.toEndpointId === toEndpointId && item.pqcType === pqcType,
+    );
+    if (existingIdx >= 0) {
+      ep.signalQueue.splice(existingIdx, 1);
+    }
+  }
+  if (ep.signalQueue.length >= MAX_SIGNAL_QUEUE_LEN) {
+    ep.debug.signalErrors.push({ errno: 'EAGAIN', message: 'overlay signal queue full' });
+    return false;
+  }
+  ep.signalQueue.push({
+    toEndpointId,
+    pqcType,
+    serialized,
+    attempts: 0,
+  });
+  drainSignalQueue(ep);
+  return true;
+}
+
 function removePeerTunnel(ep, peerEndpointId) {
+  clearPeerSignals(ep, peerEndpointId);
   const prev = ep.pqcPeers.get(peerEndpointId);
   if (prev) {
     ep.pqcPeers.delete(peerEndpointId);
@@ -404,23 +760,7 @@ function sendPqcSignal(ep, toEndpointId, type, rawBytes) {
     type,
     data: ep.pqcMod.wasm_encode_base64url(rawBytes),
   };
-  const serialized = JSON.stringify({
-    kind: 'signal',
-    to_endpoint_id: toEndpointId,
-    payload,
-  });
-  if (serialized.length > OVERLAY_SIGNAL_MAX_BYTES + 1024) {
-    ep.debug.signalErrors.push({ errno: 'E2BIG', message: `${type} exceeds signal cap` });
-    return false;
-  }
-  if (!wsIsOpen(ep.ws)) return false;
-  try {
-    ep.ws.send(serialized);
-    ep.debug.signalsSent += 1;
-    return true;
-  } catch {
-    return false;
-  }
+  return enqueueSignal(ep, toEndpointId, payload, type);
 }
 
 function startPeerPqcState(ep, peer) {
@@ -462,6 +802,9 @@ function startPeerPqcState(ep, peer) {
     responder: null,
     session: null,
     pendingTx: [],
+    rekeyTimer: null,
+    rekeyAttempts: 0,
+    lastCompletedRekeyEpoch: 0,
   };
   ep.pqcPeers.set(peer.endpoint_id, state);
 
@@ -492,7 +835,132 @@ function startPeerPqcState(ep, peer) {
   }
 }
 
+function isRekeyControlEnvelope(framed) {
+  const env = decodePqcEnvelope(framed);
+  if (!env || env.payload.length === 0) return false;
+  const ft = env.payload[0];
+  return ft === PQC_FRAME_REKEY_INIT || ft === PQC_FRAME_REKEY_RESP;
+}
+
+function dispatchReliableControlEnvelope(ep, framed) {
+  if (ep.closed || !wsIsOpen(ep.ws)) return false;
+  if ((ep.ws.bufferedAmount || 0) > MAX_WS_BUFFERED_BYTES) {
+    return false;
+  }
+  try {
+    ep.ws.send(framed);
+    ep.debug.wsTxPackets += 1;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleControlEnvelopeDrain(ep, delayMs) {
+  if (ep.closed || ep.pendingControlEnvelopes.length === 0) return;
+  if (ep.controlTimer) return;
+  ep.controlTimer = setTimeout(() => {
+    ep.controlTimer = null;
+    drainPendingControlEnvelopes(ep);
+  }, Math.max(0, Math.trunc(delayMs)));
+  ep.controlTimer.unref?.();
+}
+
+function drainPendingControlEnvelopes(ep) {
+  if (ep.closed) return;
+  while (ep.pendingControlEnvelopes.length > 0) {
+    const entry = ep.pendingControlEnvelopes[0];
+    if (dispatchReliableControlEnvelope(ep, entry.framed)) {
+      ep.pendingControlEnvelopes.shift();
+      continue;
+    }
+    entry.attempts += 1;
+    ep.debug.rekeyDispatchFailures += 1;
+    if (entry.attempts > MAX_REKEY_RETRANSMITS) {
+      ep.pendingControlEnvelopes.shift();
+      ep.debug.rekeyRetriesExhausted += 1;
+      continue;
+    }
+    const delay = Math.min(
+      MAX_REKEY_RETRY_MS,
+      ep.rekeyRetryBaseMs * (2 ** Math.min(entry.attempts - 1, 4)),
+    );
+    scheduleControlEnvelopeDrain(ep, delay);
+    return;
+  }
+}
+
+function enqueueReliableControlEnvelope(ep, framed) {
+  if (ep.closed || ep.pendingControlEnvelopes.length >= MAX_PENDING_CONTROL_ENVELOPES) {
+    ep.debug.rekeyRetriesExhausted += 1;
+    return false;
+  }
+  ep.pendingControlEnvelopes.push({ framed, attempts: 1 });
+  scheduleControlEnvelopeDrain(ep, ep.rekeyRetryBaseMs);
+  return true;
+}
+
+function scheduleRekeyRetransmit(ep, state) {
+  if (ep.closed || !state?.session || !state.session.is_established() || !state.session.has_pending_rekey()) {
+    clearPeerRekeyTimer(state);
+    return;
+  }
+  if (state.rekeyTimer) return;
+  if (state.rekeyAttempts >= MAX_REKEY_RETRANSMITS) {
+    ep.debug.rekeyRetriesExhausted += 1;
+    return;
+  }
+  const shift = Math.min(Math.max(0, state.rekeyAttempts - 1), 4);
+  const delay = Math.min(MAX_REKEY_RETRY_MS, ep.rekeyRetryBaseMs * (2 ** shift));
+  state.rekeyTimer = setTimeout(() => {
+    state.rekeyTimer = null;
+    if (
+      ep.closed ||
+      !state.session ||
+      !state.session.is_established() ||
+      !state.session.has_pending_rekey() ||
+      ep.pqcPeers.get(state.peerId) !== state
+    ) {
+      return;
+    }
+    if (state.rekeyAttempts >= MAX_REKEY_RETRANSMITS) {
+      ep.debug.rekeyRetriesExhausted += 1;
+      return;
+    }
+    if (typeof state.session.retransmit_rekey !== 'function') return;
+    let frame;
+    try {
+      frame = state.session.retransmit_rekey();
+    } catch {
+      ep.debug.authFailures += 1;
+      return;
+    }
+    if (!frame) return;
+    let framed;
+    try {
+      framed = encodePqcEnvelope(ep.endpoint_id, state.peerId, frame);
+    } catch {
+      ep.debug.rekeyDispatchFailures += 1;
+      return;
+    }
+    state.rekeyAttempts += 1;
+    if (dispatchReliableControlEnvelope(ep, framed)) {
+      ep.debug.pqcRekeysRetransmitted += 1;
+    } else {
+      ep.debug.rekeyDispatchFailures += 1;
+    }
+    scheduleRekeyRetransmit(ep, state);
+  }, delay);
+  state.rekeyTimer.unref?.();
+}
+
 function dispatchEncryptedEnvelope(ep, peerId, framed, { allowWebTransport = true } = {}) {
+  // PCS rekey control frames (`0x11` / `0x12`) MUST ALWAYS traverse the reliable `OverlayRelay`
+  // WebSocket — never the `maxRetransmits: 0` WebRTC DataChannel or lossy WebTransport datagrams!
+  if (isRekeyControlEnvelope(framed)) {
+    return dispatchReliableControlEnvelope(ep, framed);
+  }
+
   // 1. Prefer direct unordered WebRTC DataChannel when open for `peerId`.
   const rtc = ep.rtcPeers.get(peerId);
   if (rtc && rtc.open) {
@@ -532,27 +1000,65 @@ function initiatePeerRekeyInternal(ep, state) {
   if (!state?.session || !state.session.is_established()) {
     throw Object.assign(new Error('peer tunnel not established'), { errno: 'ENOTCONN' });
   }
-  const rkInit = state.session.initiate_rekey();
-  const framed = encodePqcEnvelope(ep.endpoint_id, state.peerId, rkInit);
-  const ok = dispatchEncryptedEnvelope(ep, state.peerId, framed);
-  if (!ok) {
-    state.session.cancel_pending_rekey();
+  if (!wsIsOpen(ep.ws)) {
+    ep.debug.rekeyDispatchFailures += 1;
     return false;
   }
+  const rkInit = state.session.initiate_rekey();
+  const framed = encodePqcEnvelope(ep.endpoint_id, state.peerId, rkInit);
+  const ok = dispatchReliableControlEnvelope(ep, framed);
   ep.debug.pqcRekeysInitiated += 1;
-  return true;
+  state.rekeyAttempts = 1;
+  if (!ok) {
+    ep.debug.rekeyDispatchFailures += 1;
+    if (!wsIsOpen(ep.ws)) {
+      state.session.cancel_pending_rekey();
+      clearPeerRekeyTimer(state);
+      return false;
+    }
+  }
+  scheduleRekeyRetransmit(ep, state);
+  return ok;
+}
+
+function sessionWouldExceedEpoch(session, pktLen) {
+  return typeof session?.would_exceed_epoch === 'function' && session.would_exceed_epoch(pktLen);
+}
+
+function isEpochLimitError(err) {
+  return /epoch|limit|rekey required/i.test(String(err));
 }
 
 function flushPendingTx(ep, state) {
   if (!state?.session || !state.session.is_established() || state.pendingTx.length === 0) return;
-  const queued = state.pendingTx.splice(0, state.pendingTx.length);
-  for (const pkt of queued) {
+  while (state.pendingTx.length > 0) {
     if (ep.closed || !state.session || !state.session.is_established()) break;
-    try {
-      if (state.session.needs_rekey() && !state.session.has_pending_rekey()) {
+    const pkt = state.pendingTx[0];
+    const atHardLimit = sessionWouldExceedEpoch(state.session, pkt.length);
+    if ((state.session.needs_rekey() || atHardLimit) && !state.session.has_pending_rekey()) {
+      try {
         initiatePeerRekeyInternal(ep, state);
+      } catch {
+        ep.debug.rekeyDispatchFailures += 1;
       }
-      const ct = state.session.seal(pkt);
+    }
+    if (atHardLimit) break;
+    let ct;
+    try {
+      ct = state.session.seal(pkt);
+    } catch (err) {
+      if (isEpochLimitError(err)) {
+        if (!state.session.has_pending_rekey()) {
+          try { initiatePeerRekeyInternal(ep, state); } catch {}
+        }
+        break;
+      }
+      state.pendingTx.shift();
+      ep.debug.authFailures += 1;
+      break;
+    }
+    state.pendingTx.shift();
+    try {
       const framed = encodePqcEnvelope(ep.endpoint_id, state.peerId, ct);
       dispatchEncryptedEnvelope(ep, state.peerId, framed);
     } catch {
@@ -612,19 +1118,35 @@ function handleInboundBinaryFrame(ep, rawBytes, transport, boundPeerId = null) {
       }
       return;
     }
+    ackPeerSignals(ep, env.srcId, ['pqc_hello', 'pqc_server_hello', 'pqc_client_finished']);
     if (opened.kind === 'data') {
       plaintext = opened.plaintext;
     } else if (opened.kind === 'rekey_response') {
-      ep.debug.pqcRekeysCompleted += 1;
+      clearPeerRekeyTimer(state);
+      if (opened.new_epoch > state.lastCompletedRekeyEpoch) {
+        state.lastCompletedRekeyEpoch = opened.new_epoch;
+        ep.debug.pqcRekeysCompleted += 1;
+      }
       try {
         const respFramed = encodePqcEnvelope(ep.endpoint_id, env.srcId, opened.response_frame);
-        dispatchEncryptedEnvelope(ep, env.srcId, respFramed);
+        const ok = dispatchReliableControlEnvelope(ep, respFramed);
+        if (!ok) {
+          ep.debug.rekeyDispatchFailures += 1;
+          enqueueReliableControlEnvelope(ep, respFramed);
+        }
       } catch {
+        ep.debug.rekeyDispatchFailures += 1;
         ep.debug.authFailures += 1;
       }
+      flushPendingTx(ep, state);
       return;
     } else if (opened.kind === 'rekey_completed') {
-      ep.debug.pqcRekeysCompleted += 1;
+      clearPeerRekeyTimer(state);
+      if (opened.new_epoch > state.lastCompletedRekeyEpoch) {
+        state.lastCompletedRekeyEpoch = opened.new_epoch;
+        ep.debug.pqcRekeysCompleted += 1;
+      }
+      flushPendingTx(ep, state);
       return;
     } else if (opened.kind === 'rekey_ignored') {
       return;
@@ -663,6 +1185,19 @@ function handleInboundBinaryFrame(ep, rawBytes, transport, boundPeerId = null) {
   // Strict decrypted inner IP anti-spoofing check: `src_ip == peer.ip`, `dst_ip == local.ip`.
   if (!validateDecryptedInnerPacket(plaintext, peer, ep.ip, ep.ipv6, ep.mtu)) {
     ep.debug.spoofedInnerIpDropped += 1;
+    recordDrop(ep, 'rx_policy_denied');
+    return;
+  }
+
+  // Enforce BOTH local firewall config AND authoritative Welcome credential `allowed_peer_cidrs`
+  // against the packet's actual inner source IP family BEFORE TUN injection!
+  const pktInfo = packetIpInfo(plaintext);
+  if (
+    !pktInfo ||
+    !ipAllowedByCidrs(ep.localAllowedPeerCidrs, pktInfo.version, pktInfo.srcBytes) ||
+    !ipAllowedByCidrs(ep.credentialAllowedPeerCidrs, pktInfo.version, pktInfo.srcBytes)
+  ) {
+    ep.debug.cidrPolicyDropped += 1;
     recordDrop(ep, 'rx_policy_denied');
     return;
   }
@@ -728,12 +1263,7 @@ async function ensureRtcPeer(ep, peerEndpointId, role) {
         return;
       }
       if (data.type === 'signal') {
-        ep.debug.signalsSent += 1;
-        sendWsJson(ep, {
-          kind: 'signal',
-          to_endpoint_id: peerEndpointId,
-          payload: data.payload,
-        });
+        enqueueSignal(ep, peerEndpointId, data.payload, null);
         return;
       }
       if (data.type === 'open') {
@@ -812,9 +1342,14 @@ export async function attachOverlay({
   ifname,
   mtu,
   static_ip,
+  allowed_peer_cidrs,
   identity_seed,
   pqcOptions,
 }) {
+  const localAllowedPeerCidrs = parseAllowedPeerCidrsStrict(
+    allowed_peer_cidrs,
+    'local allowed_peer_cidrs',
+  );
   const fetchFn = getFetch();
   const WsCtor = getWebSocketCtor();
   const pqcMod = await loadPqcTunnel(pqcOptions || hostCtx.pqcOptions || {});
@@ -881,6 +1416,13 @@ export async function attachOverlay({
 
   const outerMtu = reply.mtu || TUN_DEFAULT_MTU;
   const innerMtu = computePqcInnerMtu(outerMtu, reply.endpoint_id?.length || 27);
+  if (innerMtu < MIN_INNER_L3_MTU) {
+    identitySeed.fill(0);
+    throw Object.assign(
+      new Error(`overlay outer MTU ${outerMtu} B too small for ${OVERLAY_PQC_MTU_OVERHEAD} B PQC envelope overhead`),
+      { errno: 'EINVAL' },
+    );
+  }
   const wsAbs = wsUrlFor(reply.ws_url);
   const ws = new WsCtor(wsAbs);
   ws.binaryType = 'arraybuffer';
@@ -895,6 +1437,8 @@ export async function attachOverlay({
     ipv6: reply.ipv6 || null,
     outerMtu,
     mtu: innerMtu,
+    localAllowedPeerCidrs,
+    credentialAllowedPeerCidrs: [],
     lease_id: reply.lease_id,
     lease_ttl_secs: reply.lease_ttl_secs || 60,
     tunId: null,
@@ -902,6 +1446,17 @@ export async function attachOverlay({
     wt: null,
     wtWriter: null,
     renewTimer: null,
+    signalQueue: [],
+    recentSentSignals: [],
+    signalTimer: null,
+    signalTimerAt: Infinity,
+    signalBackoffUntil: 0,
+    signalRetryBaseMs: hostCtx.signalRetryBaseMs,
+    signalPaceBurst: hostCtx.signalPaceBurst,
+    signalPaceDelayMs: hostCtx.signalPaceDelayMs,
+    pendingControlEnvelopes: [],
+    controlTimer: null,
+    rekeyRetryBaseMs: hostCtx.rekeyRetryBaseMs,
     closed: false,
     pqcMod,
     identitySeed,
@@ -924,6 +1479,7 @@ export async function attachOverlay({
       ipv6: reply.ipv6 || null,
       outerMtu,
       innerMtu,
+      allowedPeerCidrs: [],
       keyIdHex,
       relaySessionNonce: null,
       activeMode: 'ws',
@@ -933,6 +1489,8 @@ export async function attachOverlay({
       signalsSent: 0,
       signalsReceived: 0,
       signalErrors: [],
+      signalRetriesScheduled: 0,
+      signalRetriesExhausted: 0,
       rtcRxPackets: 0,
       rtcTxPackets: 0,
       wtRxPackets: 0,
@@ -941,11 +1499,15 @@ export async function attachOverlay({
       wsTxPackets: 0,
       pqcHandshakesCompleted: 0,
       pqcRekeysInitiated: 0,
+      pqcRekeysRetransmitted: 0,
       pqcRekeysCompleted: 0,
+      rekeyDispatchFailures: 0,
+      rekeyRetriesExhausted: 0,
       glareIgnored: 0,
       plaintextDropped: 0,
       preEstablishedDropped: 0,
       spoofedInnerIpDropped: 0,
+      cidrPolicyDropped: 0,
       authFailures: 0,
     },
   };
@@ -1041,15 +1603,43 @@ export async function attachOverlay({
               reject(Object.assign(new Error('overlay welcome relay_session_nonce too short'), { errno: 'EINVAL' }));
               return;
             }
-            ep.relaySessionNonce = msg.relay_session_nonce;
-            ep.relaySessionNonceBytes = nonceBytes;
-            ep.debug.relaySessionNonce = msg.relay_session_nonce;
+            let credCidrs;
+            try {
+              credCidrs = parseAllowedPeerCidrsStrict(
+                msg.allowed_peer_cidrs,
+                'welcome allowed_peer_cidrs',
+              );
+            } catch (err) {
+              settled = true;
+              clearTimeout(timeout);
+              reject(err);
+              return;
+            }
             if (Number.isFinite(msg.mtu)) {
+              const nextInner = computePqcInnerMtu(msg.mtu, ep.endpoint_id.length);
+              if (nextInner < MIN_INNER_L3_MTU) {
+                settled = true;
+                clearTimeout(timeout);
+                reject(
+                  Object.assign(
+                    new Error(`overlay welcome outer MTU ${msg.mtu} B too small for PQC envelope overhead`),
+                    { errno: 'EINVAL' },
+                  ),
+                );
+                return;
+              }
               ep.outerMtu = msg.mtu;
-              ep.mtu = computePqcInnerMtu(msg.mtu, ep.endpoint_id.length);
+              ep.mtu = nextInner;
               ep.debug.outerMtu = ep.outerMtu;
               ep.debug.innerMtu = ep.mtu;
             }
+            ep.credentialAllowedPeerCidrs = credCidrs;
+            ep.debug.allowedPeerCidrs = Array.isArray(msg.allowed_peer_cidrs)
+              ? msg.allowed_peer_cidrs.slice()
+              : [];
+            ep.relaySessionNonce = msg.relay_session_nonce;
+            ep.relaySessionNonceBytes = nonceBytes;
+            ep.debug.relaySessionNonce = msg.relay_session_nonce;
             settled = true;
             clearTimeout(timeout);
             for (const peer of msg.peers || []) {
@@ -1081,6 +1671,9 @@ export async function attachOverlay({
           if (msg.reason) recordDrop(ep, msg.reason);
         } else if (msg.kind === 'error') {
           ep.debug.signalErrors.push({ errno: msg.errno || 'EIO', message: msg.message || '' });
+          if (msg.errno === 'EAGAIN') {
+            handleRelaySignalBackpressure(ep);
+          }
         }
       };
     });
@@ -1233,6 +1826,7 @@ async function handleIncomingSignal(ep, fromEndpointId, payload) {
   }
 
   if (payload.type === 'pqc_server_hello' && typeof payload.data === 'string') {
+    ackPeerSignals(ep, fromEndpointId, ['pqc_hello']);
     const state = ep.pqcPeers.get(fromEndpointId);
     if (!state || state.role !== 'initiator' || !state.initiator) {
       ep.debug.authFailures += 1;
@@ -1263,18 +1857,20 @@ async function handleIncomingSignal(ep, fromEndpointId, payload) {
       ep.debug.authFailures += 1;
       return;
     }
+    state.session = session;
     if (!sendPqcSignal(ep, fromEndpointId, 'pqc_client_finished', cf)) {
+      state.session = null;
       try { session.close(); } catch {}
       try { session.free(); } catch {}
       return;
     }
-    state.session = session;
     ep.debug.pqcHandshakesCompleted += 1;
     flushPendingTx(ep, state);
     return;
   }
 
   if (payload.type === 'pqc_client_finished' && typeof payload.data === 'string') {
+    ackPeerSignals(ep, fromEndpointId, ['pqc_server_hello']);
     const state = ep.pqcPeers.get(fromEndpointId);
     if (!state || state.role !== 'responder' || !state.responder) {
       ep.debug.authFailures += 1;
@@ -1344,12 +1940,20 @@ export function sendOverlayTx(tunId, pktBytes) {
     recordDrop(ep, 'exceeds_mtu');
     return true;
   }
-  const dstKey = packetDstKey(pkt);
-  if (!dstKey) {
+  const pktInfo = packetIpInfo(pkt);
+  if (!pktInfo) {
     recordDrop(ep, 'malformed_header');
     return true;
   }
-  const peerId = ep.peerIdByIp.get(dstKey);
+  if (
+    !ipAllowedByCidrs(ep.localAllowedPeerCidrs, pktInfo.version, pktInfo.dstBytes) ||
+    !ipAllowedByCidrs(ep.credentialAllowedPeerCidrs, pktInfo.version, pktInfo.dstBytes)
+  ) {
+    ep.debug.cidrPolicyDropped += 1;
+    recordDrop(ep, 'outside_cidr');
+    return true;
+  }
+  const peerId = ep.peerIdByIp.get(pktInfo.dstKey);
   if (!peerId) {
     recordDrop(ep, 'no_route');
     return true;
@@ -1369,10 +1973,33 @@ export function sendOverlayTx(tunId, pktBytes) {
     return true;
   }
 
-  if (state.session.needs_rekey() && !state.session.has_pending_rekey()) {
+  const atHardLimit = sessionWouldExceedEpoch(state.session, pkt.length);
+  if ((state.session.needs_rekey() || atHardLimit) && !state.session.has_pending_rekey()) {
     initiatePeerRekeyInternal(ep, state);
   }
-  const ct = state.session.seal(pkt);
+  if (atHardLimit || state.pendingTx.length > 0) {
+    if (state.pendingTx.length >= MAX_PENDING_TX_PER_PEER) {
+      return false; // EAGAIN backpressure while automatic PCS rekey completes
+    }
+    state.pendingTx.push(pkt.slice());
+    return true;
+  }
+  let ct;
+  try {
+    ct = state.session.seal(pkt);
+  } catch (err) {
+    if (isEpochLimitError(err)) {
+      if (!state.session.has_pending_rekey()) {
+        initiatePeerRekeyInternal(ep, state);
+      }
+      if (state.pendingTx.length >= MAX_PENDING_TX_PER_PEER) {
+        return false;
+      }
+      state.pendingTx.push(pkt.slice());
+      return true;
+    }
+    throw err;
+  }
   const framed = encodePqcEnvelope(ep.endpoint_id, peerId, ct);
   return dispatchEncryptedEnvelope(ep, peerId, framed);
 }
@@ -1425,6 +2052,17 @@ function teardownEndpoint(ep, sendDetach) {
     clearInterval(ep.renewTimer);
     ep.renewTimer = null;
   }
+  if (ep.signalTimer) {
+    clearTimeout(ep.signalTimer);
+    ep.signalTimer = null;
+  }
+  if (ep.controlTimer) {
+    clearTimeout(ep.controlTimer);
+    ep.controlTimer = null;
+  }
+  ep.signalQueue.length = 0;
+  ep.recentSentSignals.length = 0;
+  ep.pendingControlEnvelopes.length = 0;
   byEndpoint.delete(ep.endpoint_id);
   if (ep.tunId != null) byTunId.delete(ep.tunId);
   for (const peerId of Array.from(ep.pqcPeers.keys())) {
@@ -1485,6 +2123,7 @@ export function getOverlayDebugState() {
         ipv6: ep.debug.ipv6,
         outerMtu: ep.debug.outerMtu,
         innerMtu: ep.debug.innerMtu,
+        allowedPeerCidrs: ep.debug.allowedPeerCidrs.slice(),
         keyIdHex: ep.debug.keyIdHex,
         relaySessionNonce: ep.debug.relaySessionNonce,
         activeMode: ep.debug.activeMode,
@@ -1494,6 +2133,8 @@ export function getOverlayDebugState() {
         signalsSent: ep.debug.signalsSent,
         signalsReceived: ep.debug.signalsReceived,
         signalErrors: ep.debug.signalErrors.slice(),
+        signalRetriesScheduled: ep.debug.signalRetriesScheduled,
+        signalRetriesExhausted: ep.debug.signalRetriesExhausted,
         rtcRxPackets: ep.debug.rtcRxPackets,
         rtcTxPackets: ep.debug.rtcTxPackets,
         wtRxPackets: ep.debug.wtRxPackets,
@@ -1504,11 +2145,15 @@ export function getOverlayDebugState() {
         peerEpochs,
         pqcHandshakesCompleted: ep.debug.pqcHandshakesCompleted,
         pqcRekeysInitiated: ep.debug.pqcRekeysInitiated,
+        pqcRekeysRetransmitted: ep.debug.pqcRekeysRetransmitted,
         pqcRekeysCompleted: ep.debug.pqcRekeysCompleted,
+        rekeyDispatchFailures: ep.debug.rekeyDispatchFailures,
+        rekeyRetriesExhausted: ep.debug.rekeyRetriesExhausted,
         glareIgnored: ep.debug.glareIgnored,
         plaintextDropped: ep.debug.plaintextDropped,
         preEstablishedDropped: ep.debug.preEstablishedDropped,
         spoofedInnerIpDropped: ep.debug.spoofedInnerIpDropped,
+        cidrPolicyDropped: ep.debug.cidrPolicyDropped,
         authFailures: ep.debug.authFailures,
       };
     }),

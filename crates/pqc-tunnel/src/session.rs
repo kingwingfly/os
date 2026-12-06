@@ -9,18 +9,43 @@ use crate::primitives::{
     MAX_FAILED_AUTH_PER_EPOCH, MAX_FRAME_PLAINTEXT_LEN, MAX_RECORDS_PER_EPOCH,
     ML_KEM_1024_CIPHERTEXT_LEN, ML_KEM_1024_PUBLIC_KEY_LEN, SHA384_LEN, TunnelError,
     format_key_id_hex, format_sas_fingerprint, kem_decaps_raw, kem_encaps_raw, kem_generate_dk,
+    sha384,
 };
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, Payload},
 };
 use std::fmt;
+use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// Reserved sequence headroom beyond `MAX_RECORDS_PER_EPOCH` strictly for encrypted PCS
-/// rekey control frames (`0x11` / `0x12`), ensuring peers can still rotate keys right at
-/// the application data record limit without ever reusing a nonce.
-const CONTROL_FRAME_HEADROOM: u64 = 16;
+const _: () = assert!(ML_KEM_1024_PUBLIC_KEY_LEN == ML_KEM_1024_CIPHERTEXT_LEN);
+
+/// Exact plaintext byte length of a `FRAME_REKEY_INIT` (`0x11`) or `FRAME_REKEY_RESP` (`0x12`)
+/// control payload (1568-byte FIPS 203 ML-KEM-1024 encapsulation key or ciphertext).
+pub const REKEY_CONTROL_PAYLOAD_LEN: usize = ML_KEM_1024_PUBLIC_KEY_LEN;
+
+/// Exact wire frame byte length of `FRAME_REKEY_INIT` (`0x11`) and `FRAME_REKEY_RESP` (`0x12`)
+/// (`29`-byte framing/tag overhead + `1568`-byte ML-KEM-1024 payload = `1597` bytes).
+pub const REKEY_CONTROL_FRAME_LEN: usize = FRAME_OVERHEAD + REKEY_CONTROL_PAYLOAD_LEN;
+
+/// Dedicated per-epoch bounded reserve for encrypted PCS rekey control frames (`0x11` / `0x12`),
+/// accounted separately from application data records/bytes so peers can rotate (and safely
+/// retransmit in `Datagram` mode) right at the data ceiling without bypassing epoch limits or
+/// reusing a nonce.
+pub const MAX_CONTROL_RECORDS_PER_EPOCH: u64 = 64;
+
+/// Dedicated per-epoch plaintext byte ceiling for PCS rekey control frames (`64 * 1568` B).
+pub const MAX_CONTROL_BYTES_PER_EPOCH: u64 =
+    MAX_CONTROL_RECORDS_PER_EPOCH * (REKEY_CONTROL_PAYLOAD_LEN as u64);
+
+/// Soft record threshold (75% of `MAX_RECORDS_PER_EPOCH`) where [`TunnelSession::needs_rekey`]
+/// starts returning `true` well ahead of the hard data ceiling.
+pub const REKEY_SOFT_RECORDS_THRESHOLD: u64 = (MAX_RECORDS_PER_EPOCH / 4) * 3;
+
+/// Soft byte threshold (75% of `MAX_BYTES_PER_EPOCH`, 3 GiB) where [`TunnelSession::needs_rekey`]
+/// starts returning `true` well ahead of the hard 4 GiB data ceiling.
+pub const REKEY_SOFT_BYTES_THRESHOLD: u64 = (MAX_BYTES_PER_EPOCH / 4) * 3;
 
 /// Endpoint role within an established tunnel session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +161,8 @@ struct SendEpochState {
     next_seq: u64,
     data_records_sent: u64,
     data_bytes_sent: u64,
+    control_records_sent: u64,
+    control_bytes_sent: u64,
 }
 
 impl SendEpochState {
@@ -145,6 +172,8 @@ impl SendEpochState {
             next_seq: 0,
             data_records_sent: 0,
             data_bytes_sent: 0,
+            control_records_sent: 0,
+            control_bytes_sent: 0,
         }
     }
 }
@@ -155,6 +184,8 @@ struct RecvEpochState {
     replay_window: ReplayWindow,
     data_records_recv: u64,
     data_bytes_recv: u64,
+    control_records_recv: u64,
+    control_bytes_recv: u64,
     failed_auth: u32,
 }
 
@@ -166,6 +197,8 @@ impl RecvEpochState {
             replay_window: ReplayWindow::default(),
             data_records_recv: 0,
             data_bytes_recv: 0,
+            control_records_recv: 0,
+            control_bytes_recv: 0,
             failed_auth: 0,
         }
     }
@@ -174,6 +207,29 @@ impl RecvEpochState {
 struct PendingRekey {
     base_epoch: u32,
     dk_new: ml_kem::DecapsulationKey1024,
+    ek_new: Zeroizing<Vec<u8>>,
+}
+
+/// Cached `Datagram`-mode responder `RekeyResp` ciphertext keyed by `(old_epoch, SHA-384(ek_new))`
+/// alongside the previous send epoch state strictly for re-sealing `ct_new` under a fresh
+/// monotonic sequence number if `RekeyInit(ek_new)` is retransmitted after packet loss.
+///
+/// Immediately dropped and zeroized when any authenticated frame arrives on `new_epoch`, on the
+/// next epoch rotation, on [`TunnelSession::close`], on fail-closed auth exhaustion, or on `Drop`.
+struct CachedRekeyResponse {
+    old_epoch: u32,
+    new_epoch: u32,
+    ek_new_sha384: Zeroizing<[u8; SHA384_LEN]>,
+    ct_new: Zeroizing<Vec<u8>>,
+    prev_send: SendEpochState,
+}
+
+/// Tracks the last completed initiator-side rekey in `Datagram` mode so delayed duplicate
+/// `RekeyResp(ct_new)` frames arriving inside the 2-epoch receive window resolve cleanly to
+/// [`ReceivedFrame::RekeyIgnored`] without spurious errors.
+struct CompletedRekeyRecord {
+    old_epoch: u32,
+    ct_new_sha384: Zeroizing<[u8; SHA384_LEN]>,
 }
 
 pub(crate) struct SessionInit {
@@ -207,6 +263,8 @@ pub struct TunnelSession {
     prev_recv: Option<RecvEpochState>,
     rekey_secret: Zeroizing<[u8; SHA384_LEN]>,
     pending_rekey: Option<PendingRekey>,
+    cached_rekey_resp: Option<CachedRekeyResponse>,
+    last_completed_rekey: Option<CompletedRekeyRecord>,
     pending_client_finished: Option<Zeroizing<[u8; CLIENT_FINISHED_LEN]>>,
     closed: bool,
     failed_auth_closed: bool,
@@ -245,6 +303,8 @@ impl TunnelSession {
             prev_recv: None,
             rekey_secret: init.rekey_secret,
             pending_rekey: None,
+            cached_rekey_resp: None,
+            last_completed_rekey: None,
             pending_client_finished: init.pending_client_finished,
             closed: false,
             failed_auth_closed: false,
@@ -257,6 +317,8 @@ impl TunnelSession {
         self.prev_recv = None;
         self.rekey_secret.zeroize();
         self.pending_rekey = None;
+        self.cached_rekey_resp = None;
+        self.last_completed_rekey = None;
         self.pending_client_finished = None;
     }
 
@@ -336,16 +398,54 @@ impl TunnelSession {
         self.send.data_bytes_sent
     }
 
+    /// Number of authenticated PCS rekey control records sent in the current send epoch.
+    pub fn control_records_sent_in_epoch(&self) -> u64 {
+        self.send.control_records_sent
+    }
+
+    /// Number of authenticated PCS rekey control payload bytes sent in the current send epoch.
+    pub fn control_bytes_sent_in_epoch(&self) -> u64 {
+        self.send.control_bytes_sent
+    }
+
     /// Number of failed AEAD authentication attempts recorded in the current receive epoch.
     pub fn failed_auth_in_epoch(&self) -> u32 {
         self.curr_recv.failed_auth
     }
 
-    /// Returns `true` if the current send epoch has reached its record or byte limit and
-    /// requires a PCS rekey via [`TunnelSession::initiate_rekey`].
+    /// Returns `true` if the current send epoch has reached the proactive soft threshold
+    /// (75% of `MAX_RECORDS_PER_EPOCH` or `MAX_BYTES_PER_EPOCH`) and should initiate a PCS
+    /// rekey via [`TunnelSession::initiate_rekey`] before hitting the hard epoch ceiling.
     pub fn needs_rekey(&self) -> bool {
+        self.send.data_records_sent >= REKEY_SOFT_RECORDS_THRESHOLD
+            || self.send.data_bytes_sent >= REKEY_SOFT_BYTES_THRESHOLD
+    }
+
+    /// Returns `true` if sealing a `FRAME_DATA` payload of `plaintext_len` bytes would exceed
+    /// the current send epoch's hard record (`MAX_RECORDS_PER_EPOCH`) or byte
+    /// (`MAX_BYTES_PER_EPOCH`) ceiling.
+    pub fn would_exceed_epoch(&self, plaintext_len: usize) -> bool {
         self.send.data_records_sent >= MAX_RECORDS_PER_EPOCH
-            || self.send.data_bytes_sent >= MAX_BYTES_PER_EPOCH
+            || self
+                .send
+                .data_bytes_sent
+                .checked_add(plaintext_len as u64)
+                .is_none_or(|total| total > MAX_BYTES_PER_EPOCH)
+    }
+
+    /// Strictly monotonic helper that raises the current send epoch's observed data record/byte
+    /// counters (clamped to `<= MAX_*_PER_EPOCH`) without altering `next_seq` or loosening any
+    /// security limit. Intended for deterministic cross-crate epoch-boundary tests.
+    #[doc(hidden)]
+    pub fn tighten_send_epoch_usage(&mut self, min_records: u64, min_bytes: u64) {
+        self.send.data_records_sent = self
+            .send
+            .data_records_sent
+            .max(min_records.min(MAX_RECORDS_PER_EPOCH));
+        self.send.data_bytes_sent = self
+            .send
+            .data_bytes_sent
+            .max(min_bytes.min(MAX_BYTES_PER_EPOCH));
     }
 
     /// Returns `true` if an outbound PCS rekey (`RekeyInit`) is currently awaiting `RekeyResp`.
@@ -438,15 +538,50 @@ impl TunnelSession {
         }
         let (dk_new, ek_new) = kem_generate_dk()?;
         let frame = self.seal_frame(FRAME_REKEY_INIT, &ek_new)?;
-        self.pending_rekey = Some(PendingRekey { base_epoch, dk_new });
+        self.pending_rekey = Some(PendingRekey {
+            base_epoch,
+            dk_new,
+            ek_new: Zeroizing::new(ek_new.to_vec()),
+        });
         Ok(frame)
+    }
+
+    /// Re-seal the in-flight `FRAME_REKEY_INIT` (`0x11`) carrying the SAME pending `ek_new` under
+    /// a fresh monotonic AES-256-GCM sequence number (`Datagram` mode only) if this endpoint is
+    /// still awaiting `FRAME_REKEY_RESP` (`0x12`).
+    ///
+    /// Returns `Ok(None)` when no rekey is currently pending (or rotation has already completed).
+    /// Counts strictly against the dedicated per-epoch control reserve (`MAX_CONTROL_RECORDS_PER_EPOCH`).
+    pub fn retransmit_rekey(&mut self) -> Result<Option<Vec<u8>>, TunnelError> {
+        self.check_active()?;
+        let Some(ref pending) = self.pending_rekey else {
+            return Ok(None);
+        };
+        if self.mode != FramingMode::Datagram {
+            return Err(TunnelError::InvalidArgument(
+                "retransmit_rekey is only supported in Datagram mode",
+            ));
+        }
+        if pending.base_epoch != self.send.key.epoch {
+            return Ok(None);
+        }
+        let send_dir = self.send_dir();
+        let frame = seal_frame_with_state(
+            &mut self.send,
+            &self.prologue,
+            send_dir,
+            FRAME_REKEY_INIT,
+            pending.ek_new.as_slice(),
+        )?;
+        Ok(Some(frame))
     }
 
     /// Decrypt and authenticate an inbound wire frame (`Data`, `RekeyInit`, or `RekeyResp`).
     ///
-    /// Enforces strict length checks before allocation, replay protection updated strictly
-    /// after AEAD verification succeeds, per-epoch record/byte/failed-auth limits, and
-    /// 2-epoch receive windowing across PCS rekeys.
+    /// Enforces strict length checks before allocation (including exact `1597`-byte control frame
+    /// length for `0x11` / `0x12` BEFORE AEAD), replay protection updated strictly after AEAD
+    /// verification succeeds, separate per-epoch data and control reserves, failed-auth limits,
+    /// and 2-epoch receive windowing across PCS rekeys.
     pub fn open(&mut self, frame: &[u8]) -> Result<ReceivedFrame, TunnelError> {
         self.check_active()?;
         if frame.len() < FRAME_OVERHEAD {
@@ -454,15 +589,21 @@ impl TunnelSession {
                 "frame shorter than 29-byte overhead",
             ));
         }
-        let pt_len = frame.len() - FRAME_OVERHEAD;
-        if pt_len > MAX_FRAME_PLAINTEXT_LEN {
-            return Err(TunnelError::InvalidWireFormat(
-                "frame exceeds maximum plaintext length",
-            ));
-        }
         let frame_type = frame[0];
         if !matches!(frame_type, FRAME_DATA | FRAME_REKEY_INIT | FRAME_REKEY_RESP) {
             return Err(TunnelError::UnexpectedFrameType(frame_type));
+        }
+        let pt_len = frame.len() - FRAME_OVERHEAD;
+        if matches!(frame_type, FRAME_REKEY_INIT | FRAME_REKEY_RESP) {
+            if frame.len() != REKEY_CONTROL_FRAME_LEN {
+                return Err(TunnelError::InvalidWireFormat(
+                    "rekey control frame must be exactly 1597 bytes (29B overhead + 1568B payload)",
+                ));
+            }
+        } else if pt_len > MAX_FRAME_PLAINTEXT_LEN {
+            return Err(TunnelError::InvalidWireFormat(
+                "frame exceeds maximum plaintext length",
+            ));
         }
         let epoch = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]);
         let seq = u64::from_be_bytes([
@@ -508,7 +649,19 @@ impl TunnelSession {
                 } else {
                     Ok(())
                 }
-            } else if seq >= MAX_RECORDS_PER_EPOCH + CONTROL_FRAME_HEADROOM {
+            } else if recv_state.control_records_recv >= MAX_CONTROL_RECORDS_PER_EPOCH {
+                Err(TunnelError::EpochLimitReached(
+                    "max received control records per epoch reached",
+                ))
+            } else if recv_state
+                .control_bytes_recv
+                .checked_add(pt_len as u64)
+                .is_none_or(|total| total > MAX_CONTROL_BYTES_PER_EPOCH)
+            {
+                Err(TunnelError::EpochLimitReached(
+                    "max received control bytes per epoch reached",
+                ))
+            } else if seq >= MAX_RECORDS_PER_EPOCH + MAX_CONTROL_RECORDS_PER_EPOCH {
                 Err(TunnelError::EpochLimitReached(
                     "control frame sequence limit exceeded",
                 ))
@@ -555,6 +708,9 @@ impl TunnelSession {
                         if frame_type == FRAME_DATA {
                             recv_state.data_records_recv += 1;
                             recv_state.data_bytes_recv += pt.len() as u64;
+                        } else {
+                            recv_state.control_records_recv += 1;
+                            recv_state.control_bytes_recv += pt.len() as u64;
                         }
                         Ok(pt)
                     }
@@ -579,6 +735,17 @@ impl TunnelSession {
             Err(e) => return Err(e),
         };
 
+        // Once the peer proves it has rotated onto `new_epoch` with an authenticated frame,
+        // immediately drop and zeroize the cached previous-epoch `RekeyResp` send key (PCS).
+        if is_curr
+            && self
+                .cached_rekey_resp
+                .as_ref()
+                .is_some_and(|cached| cached.new_epoch == epoch)
+        {
+            self.cached_rekey_resp = None;
+        }
+
         // In ordered Stream mode, once a valid frame arrives on the newer receive epoch,
         // the peer has permanently moved past `prev_recv`; drop and zeroize it immediately.
         if mode == FramingMode::Stream && is_curr && self.prev_recv.is_some() {
@@ -594,79 +761,35 @@ impl TunnelSession {
     }
 
     /// Convenience wrapper around [`TunnelSession::open`] requiring a `FRAME_DATA` (`0x10`) frame.
+    ///
+    /// Strictly verifies `frame[0] == FRAME_DATA` BEFORE decrypting or dispatching so control
+    /// frames (`0x11` / `0x12`) are rejected without mutating replay or epoch state.
     pub fn open_data(&mut self, frame: &[u8]) -> Result<Vec<u8>, TunnelError> {
+        self.check_active()?;
+        if frame.len() < FRAME_OVERHEAD {
+            return Err(TunnelError::InvalidWireFormat(
+                "frame shorter than 29-byte overhead",
+            ));
+        }
+        let frame_type = frame[0];
+        if frame_type != FRAME_DATA {
+            return Err(TunnelError::UnexpectedFrameType(frame_type));
+        }
         match self.open(frame)? {
             ReceivedFrame::Data(pt) => Ok(pt),
-            ReceivedFrame::RekeyResponse { .. } => {
-                Err(TunnelError::UnexpectedFrameType(FRAME_REKEY_INIT))
-            }
-            ReceivedFrame::RekeyCompleted { .. } => {
-                Err(TunnelError::UnexpectedFrameType(FRAME_REKEY_RESP))
-            }
-            ReceivedFrame::RekeyIgnored => {
-                Err(TunnelError::UnexpectedFrameType(FRAME_REKEY_INIT))
-            }
+            _ => unreachable!("frame_type == FRAME_DATA verified before open()"),
         }
     }
 
     fn seal_frame(&mut self, frame_type: u8, plaintext: &[u8]) -> Result<Vec<u8>, TunnelError> {
-        if plaintext.len() > MAX_FRAME_PLAINTEXT_LEN {
-            return Err(TunnelError::InvalidArgument(
-                "plaintext exceeds maximum frame length",
-            ));
-        }
-        if frame_type == FRAME_DATA {
-            if self.send.data_records_sent >= MAX_RECORDS_PER_EPOCH {
-                return Err(TunnelError::EpochLimitReached(
-                    "max records per epoch reached; rekey required",
-                ));
-            }
-            if self
-                .send
-                .data_bytes_sent
-                .checked_add(plaintext.len() as u64)
-                .is_none_or(|total| total > MAX_BYTES_PER_EPOCH)
-            {
-                return Err(TunnelError::EpochLimitReached(
-                    "max bytes per epoch reached; rekey required",
-                ));
-            }
-        } else if self.send.next_seq >= MAX_RECORDS_PER_EPOCH + CONTROL_FRAME_HEADROOM {
-            return Err(TunnelError::EpochLimitReached(
-                "control frame sequence headroom exhausted",
-            ));
-        }
-
-        let epoch = self.send.key.epoch;
-        let seq = self.send.next_seq;
-        let nonce = build_frame_nonce(&self.send.key.iv_prefix, seq);
-        let aad = build_frame_aad(&self.prologue, self.send_dir(), frame_type, epoch, seq);
-
-        let cipher = <Aes256Gcm as KeyInit>::new((&self.send.key.key).into());
-        let ciphertext = cipher
-            .encrypt(
-                &Nonce::from(nonce),
-                Payload {
-                    msg: plaintext,
-                    aad: &aad,
-                },
-            )
-            .map_err(|_| TunnelError::AuthenticationFailed)?;
-
-        self.send.next_seq = seq
-            .checked_add(1)
-            .ok_or(TunnelError::EpochLimitReached("sequence counter overflow"))?;
-        if frame_type == FRAME_DATA {
-            self.send.data_records_sent += 1;
-            self.send.data_bytes_sent += plaintext.len() as u64;
-        }
-
-        let mut out = Vec::with_capacity(FRAME_HEADER_LEN + ciphertext.len());
-        out.push(frame_type);
-        out.extend_from_slice(&epoch.to_be_bytes());
-        out.extend_from_slice(&seq.to_be_bytes());
-        out.extend_from_slice(&ciphertext);
-        Ok(out)
+        let send_dir = self.send_dir();
+        seal_frame_with_state(
+            &mut self.send,
+            &self.prologue,
+            send_dir,
+            frame_type,
+            plaintext,
+        )
     }
 
     fn handle_rekey_init(
@@ -674,13 +797,36 @@ impl TunnelSession {
         frame_epoch: u32,
         ek_new: &[u8],
     ) -> Result<ReceivedFrame, TunnelError> {
-        if frame_epoch != self.send.key.epoch {
-            return Err(TunnelError::EpochUnknown(frame_epoch));
-        }
         if ek_new.len() != ML_KEM_1024_PUBLIC_KEY_LEN {
             return Err(TunnelError::InvalidWireFormat(
                 "RekeyInit payload must be 1568-byte ML-KEM-1024 encapsulation key",
             ));
+        }
+        if frame_epoch != self.send.key.epoch {
+            if self.mode == FramingMode::Datagram
+                && let Some(ref mut cached) = self.cached_rekey_resp
+                && cached.old_epoch == frame_epoch
+            {
+                let digest = sha384(ek_new);
+                if bool::from(digest.ct_eq(&cached.ek_new_sha384[..])) {
+                    let send_dir = match self.role {
+                        Role::Initiator => DIR_I2R,
+                        Role::Responder => DIR_R2I,
+                    };
+                    let response_frame = seal_frame_with_state(
+                        &mut cached.prev_send,
+                        &self.prologue,
+                        send_dir,
+                        FRAME_REKEY_RESP,
+                        cached.ct_new.as_slice(),
+                    )?;
+                    return Ok(ReceivedFrame::RekeyResponse {
+                        new_epoch: cached.new_epoch,
+                        response_frame,
+                    });
+                }
+            }
+            return Err(TunnelError::EpochUnknown(frame_epoch));
         }
         // Deterministic glare tie-break if both endpoints initiated rekey simultaneously:
         // Initiator wins; Responder aborts its own pending rekey and honors Initiator's.
@@ -693,10 +839,8 @@ impl TunnelSession {
             }
         }
 
-        let next_epoch = self
-            .send
-            .key
-            .epoch
+        let old_epoch = self.send.key.epoch;
+        let next_epoch = old_epoch
             .checked_add(1)
             .ok_or(TunnelError::RekeyEpochOverflow)?;
         let (ct_new, ss_new) = kem_encaps_raw(ek_new)?;
@@ -704,7 +848,16 @@ impl TunnelSession {
         // Encrypt RekeyResp under the current epoch BEFORE rotating to next_epoch.
         let response_frame = self.seal_frame(FRAME_REKEY_RESP, &ct_new)?;
 
-        self.rotate_to_epoch(next_epoch, &ss_new);
+        let old_send = self.rotate_to_epoch(next_epoch, &ss_new);
+        if self.mode == FramingMode::Datagram {
+            self.cached_rekey_resp = Some(CachedRekeyResponse {
+                old_epoch,
+                new_epoch: next_epoch,
+                ek_new_sha384: Zeroizing::new(sha384(ek_new)),
+                ct_new: Zeroizing::new(ct_new.to_vec()),
+                prev_send: old_send,
+            });
+        }
         Ok(ReceivedFrame::RekeyResponse {
             new_epoch: next_epoch,
             response_frame,
@@ -722,13 +875,20 @@ impl TunnelSession {
             ));
         }
         let Some(pending) = &self.pending_rekey else {
+            if self.mode == FramingMode::Datagram
+                && let Some(ref completed) = self.last_completed_rekey
+                && completed.old_epoch == frame_epoch
+                && bool::from(sha384(ct_new).ct_eq(&completed.ct_new_sha384[..]))
+            {
+                return Ok(ReceivedFrame::RekeyIgnored);
+            }
             return Err(TunnelError::NoRekeyInProgress);
         };
         if frame_epoch != pending.base_epoch {
             return Err(TunnelError::EpochUnknown(frame_epoch));
         }
-        let next_epoch = pending
-            .base_epoch
+        let old_epoch = pending.base_epoch;
+        let next_epoch = old_epoch
             .checked_add(1)
             .ok_or(TunnelError::RekeyEpochOverflow)?;
         let pending = self
@@ -738,13 +898,23 @@ impl TunnelSession {
         let ss_new = kem_decaps_raw(&pending.dk_new, ct_new)?;
         drop(pending); // Immediately zeroize ephemeral ML-KEM-1024 decapsulation key.
 
-        self.rotate_to_epoch(next_epoch, &ss_new);
+        let _old_send = self.rotate_to_epoch(next_epoch, &ss_new);
+        if self.mode == FramingMode::Datagram {
+            self.last_completed_rekey = Some(CompletedRekeyRecord {
+                old_epoch,
+                ct_new_sha384: Zeroizing::new(sha384(ct_new)),
+            });
+        }
         Ok(ReceivedFrame::RekeyCompleted {
             new_epoch: next_epoch,
         })
     }
 
-    fn rotate_to_epoch(&mut self, next_epoch: u32, ss_new: &Zeroizing<[u8; 32]>) {
+    fn rotate_to_epoch(
+        &mut self,
+        next_epoch: u32,
+        ss_new: &Zeroizing<[u8; 32]>,
+    ) -> SendEpochState {
         // rekey_secret_{e+1} = HKDF-SHA-384-Extract(salt = rekey_secret_e, ikm = ss_new)
         let next_rekey_secret = Zeroizing::new(pqc_common::hkdf_sha384_extract(
             &self.rekey_secret[..],
@@ -795,14 +965,17 @@ impl TunnelSession {
             ),
         };
 
-        // Old `rekey_secret` and old `send.key` are zeroized on replacement.
+        // Old `rekey_secret`, prior cached rekey response, and completed record are dropped & zeroized.
         self.rekey_secret = next_rekey_secret;
-        self.send = SendEpochState::new(send_key);
+        self.cached_rekey_resp = None;
+        self.last_completed_rekey = None;
+        let old_send = std::mem::replace(&mut self.send, SendEpochState::new(send_key));
 
         // Maintain a 2-epoch receive window (`curr_recv` + `prev_recv`) for in-flight
         // datagrams; any epoch < `next_epoch - 1` is dropped and immediately zeroized.
         let old_curr = std::mem::replace(&mut self.curr_recv, RecvEpochState::new(recv_key));
         self.prev_recv = Some(old_curr);
+        old_send
     }
 
     #[cfg(test)]
@@ -810,6 +983,102 @@ impl TunnelSession {
         self.send.data_records_sent = records;
         self.send.data_bytes_sent = bytes;
     }
+
+    #[cfg(test)]
+    pub(crate) fn has_cached_rekey_response_for_test(&self) -> bool {
+        self.cached_rekey_resp.is_some()
+    }
+}
+
+fn seal_frame_with_state(
+    send: &mut SendEpochState,
+    prologue: &[u8],
+    send_dir: u8,
+    frame_type: u8,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, TunnelError> {
+    if frame_type == FRAME_DATA {
+        if plaintext.len() > MAX_FRAME_PLAINTEXT_LEN {
+            return Err(TunnelError::InvalidArgument(
+                "plaintext exceeds maximum frame length",
+            ));
+        }
+        if send.data_records_sent >= MAX_RECORDS_PER_EPOCH {
+            return Err(TunnelError::EpochLimitReached(
+                "max records per epoch reached; rekey required",
+            ));
+        }
+        if send
+            .data_bytes_sent
+            .checked_add(plaintext.len() as u64)
+            .is_none_or(|total| total > MAX_BYTES_PER_EPOCH)
+        {
+            return Err(TunnelError::EpochLimitReached(
+                "max bytes per epoch reached; rekey required",
+            ));
+        }
+    } else if matches!(frame_type, FRAME_REKEY_INIT | FRAME_REKEY_RESP) {
+        if plaintext.len() != REKEY_CONTROL_PAYLOAD_LEN {
+            return Err(TunnelError::InvalidArgument(
+                "rekey control payload must be exactly 1568 bytes",
+            ));
+        }
+        if send.control_records_sent >= MAX_CONTROL_RECORDS_PER_EPOCH {
+            return Err(TunnelError::EpochLimitReached(
+                "control frame record reserve exhausted",
+            ));
+        }
+        if send
+            .control_bytes_sent
+            .checked_add(plaintext.len() as u64)
+            .is_none_or(|total| total > MAX_CONTROL_BYTES_PER_EPOCH)
+        {
+            return Err(TunnelError::EpochLimitReached(
+                "control frame byte reserve exhausted",
+            ));
+        }
+        if send.next_seq >= MAX_RECORDS_PER_EPOCH + MAX_CONTROL_RECORDS_PER_EPOCH {
+            return Err(TunnelError::EpochLimitReached(
+                "control frame sequence reserve exhausted",
+            ));
+        }
+    } else {
+        return Err(TunnelError::UnexpectedFrameType(frame_type));
+    }
+
+    let epoch = send.key.epoch;
+    let seq = send.next_seq;
+    let nonce = build_frame_nonce(&send.key.iv_prefix, seq);
+    let aad = build_frame_aad(prologue, send_dir, frame_type, epoch, seq);
+
+    let cipher = <Aes256Gcm as KeyInit>::new((&send.key.key).into());
+    let ciphertext = cipher
+        .encrypt(
+            &Nonce::from(nonce),
+            Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|_| TunnelError::AuthenticationFailed)?;
+
+    send.next_seq = seq
+        .checked_add(1)
+        .ok_or(TunnelError::EpochLimitReached("sequence counter overflow"))?;
+    if frame_type == FRAME_DATA {
+        send.data_records_sent += 1;
+        send.data_bytes_sent += plaintext.len() as u64;
+    } else {
+        send.control_records_sent += 1;
+        send.control_bytes_sent += plaintext.len() as u64;
+    }
+
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + ciphertext.len());
+    out.push(frame_type);
+    out.extend_from_slice(&epoch.to_be_bytes());
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
 }
 
 fn build_frame_nonce(iv_prefix: &[u8; AES_GCM_IV_PREFIX_LEN], seq: u64) -> [u8; AES_GCM_NONCE_LEN] {

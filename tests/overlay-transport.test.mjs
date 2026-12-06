@@ -4,8 +4,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import {
   FRAME_L3_PACKET_LEGACY,
   FRAME_PQC_DATAGRAM,
+  OVERLAY_ENDPOINT_ID_MAX_LEN,
   OVERLAY_MAX_PQC_DATAGRAM_BYTES,
+  OVERLAY_PQC_ENVELOPE_HEADER_BUDGET,
   OVERLAY_PQC_FRAME_OVERHEAD,
+  OVERLAY_PQC_MTU_OVERHEAD,
   OVERLAY_SIGNAL_MAX_BYTES,
   attachOverlay,
   bindTunId,
@@ -17,6 +20,8 @@ import {
   flushOverlayDetaches,
   getOverlayDebugState,
   initiatePeerRekey,
+  ipAllowedByCidrs,
+  parseIpCidr,
   sendOverlayTx,
   validateDecryptedInnerPacket,
 } from '../web/kernel/overlay-transport.js';
@@ -97,7 +102,10 @@ function createMockOverlayRelay({
   const capturedSignals = [];
   let holdSignals = null; // optional predicate (from, to, payload) => boolean
   const heldSignals = [];
+  let rejectSignalWithEagain = null; // optional predicate (from, to, payload) => boolean
+  let dropWsBinary = null; // optional predicate (from, env) => boolean
   let omitWelcomeNonce = false;
+  let throwOnLocalSignalSend = null; // optional predicate (from, msg) => boolean
 
   const allocSpecs = new Map(); // token -> { endpoint_id, ip, ipv6 }
 
@@ -193,6 +201,7 @@ function createMockOverlayRelay({
             mtu: outerMtu,
             lease_id: rec.lease_id,
             ...(omitWelcomeNonce ? {} : { relay_session_nonce: relaySessionNonce }),
+            ...(rec.allowed_peer_cidrs ? { allowed_peer_cidrs: rec.allowed_peer_cidrs } : {}),
             peers,
           };
           queueMicrotask(() => {
@@ -208,11 +217,28 @@ function createMockOverlayRelay({
             }
           });
         } else if (msg.kind === 'signal') {
-          const payloadBytes = Buffer.byteLength(JSON.stringify(msg.payload));
+          if (throwOnLocalSignalSend && throwOnLocalSignalSend(rec.endpoint_id, msg)) {
+            throw new Error('simulated transient local ws send failure');
+          }
+          const rawBytes = Buffer.byteLength(data, 'utf8');
           assert.ok(
-            payloadBytes <= OVERLAY_SIGNAL_MAX_BYTES,
-            `signal payload ${payloadBytes} exceeds 32 KiB`,
+            rawBytes <= OVERLAY_SIGNAL_MAX_BYTES,
+            `raw signal frame ${rawBytes} exceeds exact 32 KiB`,
           );
+          if (rejectSignalWithEagain && rejectSignalWithEagain(rec.endpoint_id, msg.to_endpoint_id, msg.payload)) {
+            queueMicrotask(() => {
+              if (this.readyState === 1) {
+                this.onmessage?.({
+                  data: JSON.stringify({
+                    kind: 'error',
+                    errno: 'EAGAIN',
+                    message: 'overlay signal rate limit exceeded',
+                  }),
+                });
+              }
+            });
+            return;
+          }
           capturedSignals.push({ from: rec.endpoint_id, to: msg.to_endpoint_id, payload: msg.payload });
           if (holdSignals && holdSignals(rec.endpoint_id, msg.to_endpoint_id, msg.payload)) {
             heldSignals.push({ from: rec.endpoint_id, to: msg.to_endpoint_id, payload: msg.payload });
@@ -227,6 +253,9 @@ function createMockOverlayRelay({
       const env = decodePqcEnvelope(bytes);
       assert.ok(env, 'relay must only ever receive valid [0x02] envelopes');
       assert.equal(env.srcId, rec.endpoint_id, 'relay src_id must match authenticated socket');
+      if (dropWsBinary && dropWsBinary(rec.endpoint_id, env)) {
+        return;
+      }
       const dst = endpoints.get(env.dstId);
       if (dst?.ws?.readyState === 1) {
         const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
@@ -295,6 +324,7 @@ function createMockOverlayRelay({
         endpoint_id: spec.endpoint_id,
         ip: spec.ip,
         ipv6: spec.ipv6 || null,
+        allowed_peer_cidrs: spec.allowed_peer_cidrs || null,
         lease_id,
         pkB64: null,
         kidHex: null,
@@ -345,6 +375,9 @@ function createMockOverlayRelay({
     deliverSignal,
     flushHeldSignals,
     setHoldSignals(fn) { holdSignals = fn; },
+    setRejectSignalWithEagain(fn) { rejectSignalWithEagain = fn; },
+    setDropWsBinary(fn) { dropWsBinary = fn; },
+    setThrowOnLocalSignalSend(fn) { throwOnLocalSignalSend = fn; },
     setOmitWelcomeNonce(v) { omitWelcomeNonce = v; },
     fetchFn,
     MockWebSocket,
@@ -375,11 +408,81 @@ test('envelope codec, legacy 0x01 rejection, MTU lowering, and inner IP validati
   assert.throws(() => encodePqcEnvelope('ep_a', 'ep_b', new Uint8Array(OVERLAY_MAX_PQC_DATAGRAM_BYTES)));
   assert.equal(decodePqcEnvelope(new Uint8Array(OVERLAY_MAX_PQC_DATAGRAM_BYTES + 1).fill(0x02)), null);
 
-  // Inner TUN MTU matches `abi::overlay::effective_pqc_inner_mtu`.
-  assert.equal(computePqcInnerMtu(1420, 27), 1292);
-  assert.equal(computePqcInnerMtu(1500, 27), 1372);
-  assert.equal(computePqcInnerMtu(1280, 27), 1280);
-  assert.equal(computePqcInnerMtu(1420, 64), 1280);
+  // Exact worst-case inner TUN MTU matches `abi::overlay::effective_pqc_inner_mtu` (288 B overhead).
+  assert.equal(OVERLAY_PQC_ENVELOPE_HEADER_BUDGET, 259);
+  assert.equal(OVERLAY_PQC_MTU_OVERHEAD, 288);
+  assert.equal(computePqcInnerMtu(1420, 27), 1132);
+  assert.equal(computePqcInnerMtu(1500, 27), 1212);
+  assert.equal(computePqcInnerMtu(1280, 27), 992);
+  assert.equal(computePqcInnerMtu(1420, 64), 1132);
+  assert.equal(computePqcInnerMtu(1568, 128), 1280);
+  assert.equal(computePqcInnerMtu(1788, 128), 1500);
+  assert.equal(computePqcInnerMtu(2048, 128), 1500);
+  assert.equal(computePqcInnerMtu(288, 27), 0);
+  assert.equal(computePqcInnerMtu(200, 27), 0);
+  assert.equal(computePqcInnerMtu(1420, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
+
+  // Worst-case 128B src + 128B dst + innerMtu + 29B AEAD fits strictly <= outerMtu & <= 2048.
+  const maxSrc = 's'.repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
+  const maxDst = 'd'.repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
+  for (const outer of [1280, 1420, 1500, 1568, 1788, 2048]) {
+    const inner = computePqcInnerMtu(outer, maxSrc.length);
+    const sealed = new Uint8Array(inner + OVERLAY_PQC_FRAME_OVERHEAD).fill(0x10);
+    const env = encodePqcEnvelope(maxSrc, maxDst, sealed);
+    assert.ok(env.length <= outer, `envelope ${env.length} > outer ${outer}`);
+    assert.ok(env.length <= OVERLAY_MAX_PQC_DATAGRAM_BYTES);
+  }
+
+  // CIDR parser & per-family check (including disjoint local + credential policies failing closed).
+  assert.equal(parseIpCidr('not-a-cidr'), null);
+  assert.equal(parseIpCidr('10.64.10.1/33'), null);
+  assert.equal(parseIpCidr('fd50::/129'), null);
+  assert.equal(ipAllowedByCidrs(['fd50:6f73::/32'], 4, new Uint8Array([10, 64, 10, 2])), false);
+  assert.equal(ipAllowedByCidrs(['10.64.10.0/24'], 4, new Uint8Array([10, 64, 10, 2])), true);
+  assert.equal(ipAllowedByCidrs(['bad/cidr'], 4, new Uint8Array([10, 64, 10, 2])), false);
+  const dualPeer = { ip: '10.64.10.2', ipv6: 'fd50:6f73:1111:2222::2' };
+  const sampleV4 = buildIpv4Packet('10.64.10.2', '10.64.10.3', 'cidr-v4');
+  const sampleV6 = buildIpv6Packet(
+    new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 2]),
+    new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 3]),
+    'cidr-v6',
+  );
+  assert.equal(
+    validateDecryptedInnerPacket(
+      sampleV4,
+      dualPeer,
+      '10.64.10.3',
+      'fd50:6f73:1111:2222::3',
+      1132,
+      ['10.64.10.0/24'],
+      ['fd50:6f73:1111:2222::/64'],
+    ),
+    false,
+  );
+  assert.equal(
+    validateDecryptedInnerPacket(
+      sampleV6,
+      dualPeer,
+      '10.64.10.3',
+      'fd50:6f73:1111:2222::3',
+      1132,
+      ['10.64.10.0/24'],
+      ['fd50:6f73:1111:2222::/64'],
+    ),
+    false,
+  );
+  assert.equal(
+    validateDecryptedInnerPacket(
+      sampleV6,
+      dualPeer,
+      '10.64.10.3',
+      'fd50:6f73:1111:2222::3',
+      1132,
+      [],
+      ['fd50:6f73:1111:2222::/64'],
+    ),
+    true,
+  );
 
   // Inner IP validation (v4 + v6 + anti-spoofing + bogons + trailing-byte smuggling).
   const peer = { ip: '10.64.10.2', ipv6: 'fd50:6f73:1111:2222::2' };
@@ -454,13 +557,13 @@ test('browser overlay-transport: real pqc-tunnel WASM handshake, glare tie-break
     // 1. Attach Responder (`ep_beta` > `ep_alpha`) first, then Initiator (`ep_alpha`).
     const repB = await attachOverlay({ token: 'tok_beta', instance_id: 'i-b', network: 'default', ifname: 'tun0', mtu: 1420 });
     bindTunId('ep_beta', 2);
-    assert.equal(repB.mtu, 1292, 'inner TUN MTU must be lowered by envelope + 29B AEAD overhead');
+    assert.equal(repB.mtu, 1132, 'inner TUN MTU must subtract exact 288B worst-case envelope + AEAD overhead');
     assert.equal(repB.outer_mtu, 1420);
     assert.equal(repB.key_id_hex.length, 96);
 
     const repA = await attachOverlay({ token: 'tok_alpha', instance_id: 'i-a', network: 'default', ifname: 'tun0', mtu: 1420 });
     bindTunId('ep_alpha', 1);
-    assert.equal(repA.mtu, 1292);
+    assert.equal(repA.mtu, 1132);
 
     await tick(30);
 
@@ -728,6 +831,172 @@ test('browser overlay-transport: real pqc-tunnel WASM handshake, glare tie-break
     await assert.rejects(
       () => attachOverlay({ token: 'tok_bad', instance_id: 'ibad', network: 'default', ifname: 'tun0', mtu: 1420 }),
       /relay_session_nonce/i,
+    );
+  } finally {
+    for (const mc of openedPorts.values()) {
+      try { mc.port1.close(); mc.port2.close(); } catch {}
+    }
+    detachAllOverlays();
+    await flushOverlayDetaches();
+  }
+});
+
+test('H3, H5, and signaling EAGAIN/local-failure retry: Welcome CIDRs, WS-only rekey retry, and handshake recovery', async () => {
+  resetPqcTunnelLoaderForTests();
+  const relay = createMockOverlayRelay({ outerMtu: 1420, advertiseWebTransport: false });
+  relay.registerToken('tok_a', {
+    endpoint_id: 'ep_alpha',
+    ip: '10.64.10.2',
+    ipv6: 'fd50:6f73:1111:2222::2',
+    // Unrestricted credential policy for ep_alpha.
+    allowed_peer_cidrs: [],
+  });
+  relay.registerToken('tok_b', {
+    endpoint_id: 'ep_beta',
+    ip: '10.64.10.3',
+    ipv6: 'fd50:6f73:1111:2222::3',
+    // Authoritative IPv6-only credential policy propagated via Welcome!
+    allowed_peer_cidrs: ['fd50:6f73:1111:2222::/64'],
+  });
+
+  // 1. Fail first local pqc_hello send with thrown error AND fail second with relay EAGAIN!
+  let helloThrowRemaining = 1;
+  let helloEagainRemaining = 1;
+  relay.setThrowOnLocalSignalSend((_from, msg) => {
+    if (msg.payload?.type === 'pqc_hello' && helloThrowRemaining > 0) {
+      helloThrowRemaining -= 1;
+      return true;
+    }
+    return false;
+  });
+  relay.setRejectSignalWithEagain((_from, _to, payload) => {
+    if (payload?.type === 'pqc_hello' && helloEagainRemaining > 0) {
+      helloEagainRemaining -= 1;
+      return true;
+    }
+    return false;
+  });
+
+  // Drop the FIRST RekeyResp (0x12) over WS to prove initiator retransmit + responder cached ct_new converges!
+  let dropFirstRekeyResp = true;
+  relay.setDropWsBinary((_from, env) => {
+    if (env.payload[0] === 0x12 && dropFirstRekeyResp) {
+      dropFirstRekeyResp = false;
+      return true;
+    }
+    return false;
+  });
+
+  const rxA = [];
+  const rxB = [];
+  const dropsB = [];
+  const openedPorts = new Map();
+  const rtcCaptured = [];
+
+  configureOverlayTransport({
+    kernel: {
+      tun_inject_rx(tunId, pkt) {
+        if (tunId === 101) rxA.push(new Uint8Array(pkt));
+        if (tunId === 102) rxB.push(new Uint8Array(pkt));
+        return true;
+      },
+      tun_record_drop(tunId, reason) {
+        if (tunId === 102) dropsB.push(reason);
+      },
+      tun_mark_hungup() {},
+    },
+    wake: () => {},
+    openWebRtcBroker: async role => {
+      const mc = new MessageChannel();
+      openedPorts.set(role, mc);
+      return mc.port2;
+    },
+    fetchFn: relay.fetchFn,
+    WebSocketCtor: relay.MockWebSocket,
+    rekeyRetryBaseMs: 20,
+    signalRetryBaseMs: 20,
+    signalPaceBurst: 4,
+    signalPaceDelayMs: 5,
+  });
+
+  try {
+    await attachOverlay({ token: 'tok_b', instance_id: 'ib', network: 'default', ifname: 'tun0', mtu: 1420 });
+    bindTunId('ep_beta', 102);
+    await attachOverlay({ token: 'tok_a', instance_id: 'ia', network: 'default', ifname: 'tun0', mtu: 1420 });
+    bindTunId('ep_alpha', 101);
+
+    // Wait for exponential-backoff signal retries (local throw + relay EAGAIN) to complete handshake!
+    await tick(250);
+    let dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+    let dbgB = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_beta');
+    assert.equal(dbgA.pqcEstablishedPeers, 1, 'ep_alpha handshake must recover after throw + EAGAIN');
+    assert.equal(dbgB.pqcEstablishedPeers, 1, 'ep_beta handshake must complete after retry');
+    assert.ok(dbgA.signalRetriesScheduled >= 2, `expected >= 2 signal retries, got ${dbgA.signalRetriesScheduled}`);
+    assert.deepEqual(dbgB.allowedPeerCidrs, ['fd50:6f73:1111:2222::/64']);
+
+    // 2. H3: Welcome credential CIDR policy blocks IPv4 on ep_beta (both RX and TX) while allowing IPv6!
+    const v4FromA = buildIpv4Packet('10.64.10.2', '10.64.10.3', 'V4_DENIED_BY_WELCOME');
+    assert.equal(sendOverlayTx(101, v4FromA), true);
+    await tick(25);
+    assert.equal(rxB.length, 0, 'ep_beta MUST drop IPv4 packet violating IPv6-only Welcome CIDR');
+    assert.ok(dropsB.includes('rx_policy_denied'));
+
+    // ep_beta egress IPv4 is dropped BEFORE sealing/sending!
+    const wsBefore = relay.capturedWsBinary.length;
+    const v4FromB = buildIpv4Packet('10.64.10.3', '10.64.10.2', 'V4_EGRESS_DENIED');
+    assert.equal(sendOverlayTx(102, v4FromB), true);
+    assert.equal(relay.capturedWsBinary.length, wsBefore, 'blocked IPv4 egress must not emit ciphertext');
+    assert.ok(dropsB.includes('outside_cidr'));
+
+    // IPv6 succeeds in both directions!
+    const v6A = new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 2]);
+    const v6B = new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 3]);
+    const v6Pkt = buildIpv6Packet(v6A, v6B, 'V6_ALLOWED');
+    assert.equal(sendOverlayTx(101, v6Pkt), true);
+    await tick(25);
+    assert.equal(rxB.length, 1);
+    assert.deepEqual(rxB[0], v6Pkt);
+
+    // 3. H5: Open WebRTC DataChannel, initiate rekey -> RekeyInit/RekeyResp MUST use reliable WS
+    //    (NEVER WebRTC DC!) AND recover automatically when the first RekeyResp is dropped!
+    const offerMc = openedPorts.get('offerer');
+    assert.ok(offerMc);
+    offerMc.port1.onmessage = ({ data }) => {
+      if (data?.type === 'packet') rtcCaptured.push(new Uint8Array(data.bytes));
+    };
+    offerMc.port1.postMessage({ type: 'open' });
+    await tick(10);
+
+    assert.equal(initiatePeerRekey('ep_alpha', 'ep_beta'), true);
+    await tick(180);
+    dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+    dbgB = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_beta');
+    assert.equal(rtcCaptured.length, 0, 'RekeyInit/RekeyResp MUST NEVER travel over lossy WebRTC DataChannel');
+    assert.equal(dbgA.peerEpochs.ep_beta.send, 1, 'initiator must converge to epoch 1 after RekeyResp loss');
+    assert.equal(dbgB.peerEpochs.ep_alpha.send, 1, 'responder must stay at epoch 1 (no double rotate)');
+    assert.ok(dbgA.pqcRekeysRetransmitted >= 1, 'initiator must retransmit unacked RekeyInit');
+    assert.equal(dropFirstRekeyResp, false);
+
+    // 4. Reject malformed `Welcome.allowed_peer_cidrs` and too-small outer MTU fail-closed!
+    relay.registerToken('tok_bad_cidr', {
+      endpoint_id: 'ep_bad_cidr',
+      ip: '10.64.10.44',
+      allowed_peer_cidrs: ['not/a/cidr'],
+    });
+    await assert.rejects(
+      () => attachOverlay({ token: 'tok_bad_cidr', instance_id: 'ibc', network: 'default', ifname: 'tun0', mtu: 1420 }),
+      /invalid CIDR/i,
+    );
+    const tinyRelay = createMockOverlayRelay({ outerMtu: 288 });
+    tinyRelay.registerToken('tok_tiny', { endpoint_id: 'ep_tiny', ip: '10.64.10.55' });
+    configureOverlayTransport({
+      kernel: { tun_inject_rx() {}, tun_record_drop() {}, tun_mark_hungup() {} },
+      fetchFn: tinyRelay.fetchFn,
+      WebSocketCtor: tinyRelay.MockWebSocket,
+    });
+    await assert.rejects(
+      () => attachOverlay({ token: 'tok_tiny', instance_id: 'it', network: 'default', ifname: 'tun0', mtu: 288 }),
+      /too small/i,
     );
   } finally {
     for (const mc of openedPorts.values()) {

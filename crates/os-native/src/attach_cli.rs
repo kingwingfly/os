@@ -26,7 +26,6 @@ use pqc_tunnel::{
     SERVER_HELLO_MIN_LEN, TunnelConfig, TunnelInitiator, TunnelSession, format_key_id_hex,
     parse_key_id_hex,
 };
-use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -35,6 +34,9 @@ use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::mpsc;
 
 const KNOWN_HOSTS_ALG: &str = "ml-dsa-87-sha384";
+/// Hard byte ceiling (`1 MiB`) for `seat_known_hosts`. Files exceeding this size FAIL CLOSED
+/// immediately — never silently truncated or rewritten.
+const MAX_KNOWN_HOSTS_BYTES: usize = 1024 * 1024;
 
 /// Host key verification & client identity options for remote TCP / WebSocket seat connections.
 #[derive(Clone, Debug, Default)]
@@ -96,13 +98,45 @@ fn known_hosts_lock_path(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Create any missing parent directories for `path` with mode `0o700`.
+/// NEVER calls `chmod` on a pre-existing parent directory (or one created concurrently).
 fn ensure_private_parent_dir(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    use std::os::unix::fs::DirBuilderExt;
+
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    let mut cur = parent;
+    loop {
+        match std::fs::metadata(cur) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "known_hosts parent {} is not a directory",
+                        cur.display()
+                    ));
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur.to_path_buf());
+                match cur.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    Some(p) => cur = p,
+                    None => break,
+                }
+            }
+            Err(e) => return Err(format!("stat dir {}: {e}", cur.display())),
+        }
+    }
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    for dir in missing.into_iter().rev() {
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("create dir {}: {e}", dir.display())),
+        }
     }
     Ok(())
 }
@@ -194,11 +228,42 @@ fn read_known_hosts_unlocked(path: &Path) -> Result<Vec<(String, [u8; KEY_ID_LEN
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
         .map_err(|e| format!("open known_hosts {}: {e}", path.display()))?;
-    let mut raw = String::new();
+    let fmeta = file
+        .metadata()
+        .map_err(|e| format!("stat known_hosts {}: {e}", path.display()))?;
+    if !fmeta.file_type().is_file() || fmeta.uid() != euid {
+        return Err(format!(
+            "refusing to read known_hosts {}: expected owned regular file",
+            path.display()
+        ));
+    }
+    let fmode = fmeta.permissions().mode() & 0o777;
+    if (fmode & 0o077) != 0 {
+        return Err(format!(
+            "refusing to read known_hosts {}: insecure mode {fmode:04o} (expected 0600)",
+            path.display()
+        ));
+    }
+    if fmeta.len() > MAX_KNOWN_HOSTS_BYTES as u64 {
+        return Err(format!(
+            "refusing to read known_hosts {}: size {} bytes exceeds 1 MiB ({MAX_KNOWN_HOSTS_BYTES} bytes) limit; remove stale entries or pass --host-key-pin",
+            path.display(),
+            fmeta.len()
+        ));
+    }
+    let mut raw_bytes = Vec::new();
     file.by_ref()
-        .take(1024 * 1024)
-        .read_to_string(&mut raw)
+        .take((MAX_KNOWN_HOSTS_BYTES + 1) as u64)
+        .read_to_end(&mut raw_bytes)
         .map_err(|e| format!("read known_hosts {}: {e}", path.display()))?;
+    if raw_bytes.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err(format!(
+            "refusing to read known_hosts {}: file exceeds 1 MiB ({MAX_KNOWN_HOSTS_BYTES} bytes) limit; remove stale entries or pass --host-key-pin",
+            path.display()
+        ));
+    }
+    let raw = String::from_utf8(raw_bytes)
+        .map_err(|e| format!("invalid UTF-8 in known_hosts {}: {e}", path.display()))?;
 
     let mut entries = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
@@ -325,6 +390,13 @@ pub fn record_known_host_tofu(
         out.push(' ');
         out.push_str(&format_key_id_hex(k));
         out.push('\n');
+    }
+    if out.len() > MAX_KNOWN_HOSTS_BYTES {
+        return Err(format!(
+            "refusing to write known_hosts {}: updated size {} bytes exceeds 1 MiB ({MAX_KNOWN_HOSTS_BYTES} bytes) limit",
+            path.display(),
+            out.len()
+        ));
     }
     crate::dev_backend::atomic_replace(path, out.as_bytes())
         .map_err(|e| format!("persist known_hosts {}: {e:?}", path.display()))?;
@@ -605,10 +677,7 @@ impl SeatClient {
             .await
             .map_err(|_| "pqc-tunnel handshake over ws timed out".to_string())??;
             let peer_kid = session.peer_key_id_hex();
-            let state = Arc::new(Mutex::new(SharedTunnelState {
-                session,
-                pending_control: VecDeque::new(),
-            }));
+            let state = Arc::new(Mutex::new(SharedTunnelState::new(session)));
             let pqc_writer = PqcStreamWriter::new(
                 RawRecordWriter::WebSocket { writer, mask: true },
                 Arc::clone(&state),
@@ -643,10 +712,7 @@ impl SeatClient {
             .await
             .map_err(|_| "pqc-tunnel handshake over tcp timed out".to_string())??;
             let peer_kid = session.peer_key_id_hex();
-            let state = Arc::new(Mutex::new(SharedTunnelState {
-                session,
-                pending_control: VecDeque::new(),
-            }));
+            let state = Arc::new(Mutex::new(SharedTunnelState::new(session)));
             let pqc_writer =
                 PqcStreamWriter::new(RawRecordWriter::Tcp(writer), Arc::clone(&state));
             let (rx, reader_task) = spawn_pqc_stream_reader(
@@ -1149,10 +1215,7 @@ mod pqc_seat_tests {
                         return;
                     };
                     assert!(session.is_established());
-                    let state = Arc::new(Mutex::new(SharedTunnelState {
-                        session,
-                        pending_control: VecDeque::new(),
-                    }));
+                    let state = Arc::new(Mutex::new(SharedTunnelState::new(session)));
                     let raw_w = if is_ws {
                         RawRecordWriter::WebSocket {
                             writer,
@@ -1570,5 +1633,124 @@ mod pqc_seat_tests {
         tap_task.abort();
         srv_task.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h6_known_hosts_over_1mib_fails_closed_without_truncation_or_tofu_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-kh-oversize-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let kh = dir.join("seat_known_hosts");
+
+        let filler_kid = format_key_id_hex(&[0x11u8; KEY_ID_LEN]);
+        let target_kid = [0x22u8; KEY_ID_LEN];
+        let target_line = format!(
+            "target.example:9443 {KNOWN_HOSTS_ALG} {}\n",
+            format_key_id_hex(&target_kid)
+        );
+        // Build a file whose first exact 1 MiB ends cleanly on a valid line boundary, with
+        // `target.example:9443` sitting just past byte 1_048_576!
+        let mut content = String::new();
+        let mut idx = 0usize;
+        while content.len() < MAX_KNOWN_HOSTS_BYTES {
+            let line = format!("h{idx:06}.example:9443 {KNOWN_HOSTS_ALG} {filler_kid}\n");
+            if content.len() + line.len() > MAX_KNOWN_HOSTS_BYTES {
+                let rem = MAX_KNOWN_HOSTS_BYTES - content.len();
+                if rem == 1 {
+                    content.push('\n');
+                } else {
+                    content.push('#');
+                    content.extend(std::iter::repeat_n('x', rem - 2));
+                    content.push('\n');
+                }
+                break;
+            }
+            content.push_str(&line);
+            idx += 1;
+        }
+        assert_eq!(content.len(), MAX_KNOWN_HOSTS_BYTES);
+        content.push_str(&target_line);
+        assert!(content.len() > MAX_KNOWN_HOSTS_BYTES);
+
+        std::fs::write(&kh, content.as_bytes()).unwrap();
+        std::fs::set_permissions(&kh, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Lookup MUST fail closed (NOT return Ok(None) treating `target.example:9443` as TOFU!).
+        let err = lookup_known_host(&kh, "target.example:9443").unwrap_err();
+        assert!(
+            err.contains("exceeds 1 MiB"),
+            "expected explicit 1 MiB limit error, got: {err}"
+        );
+
+        // Recording a replacement pin MUST also fail closed and leave the file byte-for-byte intact!
+        let attacker_kid = [0x99u8; KEY_ID_LEN];
+        let rec_err = record_known_host_tofu(&kh, "target.example:9443", &attacker_kid).unwrap_err();
+        assert!(
+            rec_err.contains("exceeds 1 MiB"),
+            "expected explicit 1 MiB limit error on write, got: {rec_err}"
+        );
+        assert_eq!(
+            std::fs::read(&kh).unwrap(),
+            content.as_bytes(),
+            "oversized known_hosts must NEVER be truncated or overwritten"
+        );
+
+        // Exact 1 MiB boundary still parses cleanly!
+        let exact_bytes = &content.as_bytes()[..MAX_KNOWN_HOSTS_BYTES];
+        std::fs::write(&kh, exact_bytes).unwrap();
+        std::fs::set_permissions(&kh, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(
+            lookup_known_host(&kh, "h000000.example:9443").unwrap(),
+            Some([0x11u8; KEY_ID_LEN])
+        );
+        // Trying to append a new host that would push the file past 1 MiB fails closed too!
+        assert!(record_known_host_tofu(&kh, "overflow.example:9443", &target_kid).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_preserves_existing_parent_dir_mode_and_sets_0700_only_for_new_dirs() {
+        let base = std::env::temp_dir().join(format!(
+            "os-kh-perms-{}",
+            crate::dev_backend::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Pre-existing parent directory (0755) MUST retain 0755 after record_known_host_tofu!
+        let kh_existing = base.join("seat_known_hosts");
+        let kid = [0x33u8; KEY_ID_LEN];
+        record_known_host_tofu(&kh_existing, "host1.example:9443", &kid).unwrap();
+        let existing_mode = std::fs::metadata(&base).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            existing_mode, 0o755,
+            "pre-existing parent directory mode must NOT be chmodded to 0700"
+        );
+        let file_mode = std::fs::metadata(&kh_existing).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+
+        // 2. Newly created nested parent directories MUST be created with mode 0700 while
+        //    still leaving the pre-existing `base` ancestor at 0755!
+        let nested_a = base.join("new-parent");
+        let nested_b = nested_a.join("sub");
+        let kh_new = nested_b.join("seat_known_hosts");
+        record_known_host_tofu(&kh_new, "host2.example:9443", &kid).unwrap();
+        assert_eq!(
+            std::fs::metadata(&base).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::metadata(&nested_a).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&nested_b).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

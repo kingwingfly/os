@@ -52,6 +52,10 @@ pub use primitives::{
 };
 #[cfg(any(test, feature = "fast-test-kdf"))]
 pub use primitives::derive_export_psk_fast_for_test;
-pub use session::{FramingMode, ReceivedFrame, Role, TunnelSession};
+pub use session::{
+    FramingMode, MAX_CONTROL_BYTES_PER_EPOCH, MAX_CONTROL_RECORDS_PER_EPOCH,
+    REKEY_CONTROL_FRAME_LEN, REKEY_CONTROL_PAYLOAD_LEN, REKEY_SOFT_BYTES_THRESHOLD,
+    REKEY_SOFT_RECORDS_THRESHOLD, ReceivedFrame, Role, TunnelSession,
+};
 #[cfg(feature = "wasm")]
 pub use wasm::*;

@@ -2,9 +2,12 @@
 //! (`dist/pqc_tunnel_bg.wasm` + `dist/pqc-tunnel.js`).
 //!
 //! Security invariants:
-//! - Every secret input (`identity_seed`, `psk`, `dk_seed`, `seed`) is accepted as an
-//!   owned `Vec<u8>` so `wasm-bindgen` transfers linear-memory buffer ownership to Rust,
-//!   which immediately wraps it in [`Zeroizing`] and wipes it before deallocation.
+//! - Every secret input (`identity_seed`, `psk`, `password`, `export_salt`, `dk_seed`, `seed`)
+//!   is accepted as an owned `Vec<u8>` or `String` so `wasm-bindgen` transfers linear-memory
+//!   buffer ownership to Rust, which immediately wraps it in [`Zeroizing`] BEFORE any fallible
+//!   validation and wipes it before deallocation.
+//! - Responder handshake acceptance strictly requires a caller-managed [`WasmNonceReplayCache`]
+//!   (`accept_with_cache`); there is no cacheless single-use shortcut.
 //! - Every secret output (`seed`, `dk_seed`, `ss`, `psk`) is returned strictly as a raw
 //!   `Uint8Array` — never as a JS string.
 
@@ -76,9 +79,8 @@ fn build_config(
     peer_public_key: Option<Vec<u8>>,
     peer_key_id: Option<Vec<u8>>,
     include_local_pk: bool,
-    psk: Option<Vec<u8>>,
+    psk: Option<Zeroizing<Vec<u8>>>,
 ) -> Result<TunnelConfig, JsValue> {
-    let psk = psk.map(Zeroizing::new);
     Ok(TunnelConfig {
         prologue: prologue.to_vec(),
         mode: parse_mode(mode)?,
@@ -158,6 +160,7 @@ impl WasmTunnelInitiator {
         psk: Option<Vec<u8>>,
     ) -> Result<WasmTunnelInitiator, JsValue> {
         let identity_seed = Zeroizing::new(identity_seed);
+        let psk = psk.map(Zeroizing::new);
         let identity = IdentityKeypair::from_seed_slice(identity_seed.as_slice())
             .map_err(to_js_err)?;
         let config = build_config(
@@ -206,32 +209,6 @@ pub struct WasmTunnelResponder {
 
 #[wasm_bindgen]
 impl WasmTunnelResponder {
-    /// Accept a `ClientHello` using a fresh single-use replay cache.
-    #[allow(clippy::too_many_arguments)]
-    pub fn accept(
-        identity_seed: Vec<u8>,
-        prologue: &[u8],
-        mode: &str,
-        peer_public_key: Option<Vec<u8>>,
-        peer_key_id: Option<Vec<u8>>,
-        include_local_pk: bool,
-        psk: Option<Vec<u8>>,
-        client_hello: &[u8],
-    ) -> Result<WasmTunnelResponder, JsValue> {
-        let mut cache = NonceReplayCache::new(1);
-        Self::accept_inner(
-            identity_seed,
-            prologue,
-            mode,
-            peer_public_key,
-            peer_key_id,
-            include_local_pk,
-            psk,
-            client_hello,
-            &mut cache,
-        )
-    }
-
     /// Accept a `ClientHello`, checking and updating a shared bounded [`WasmNonceReplayCache`]
     /// BEFORE verifying the Initiator's ML-DSA-87 signature.
     #[allow(clippy::too_many_arguments)]
@@ -246,32 +223,8 @@ impl WasmTunnelResponder {
         client_hello: &[u8],
         nonce_cache: &mut WasmNonceReplayCache,
     ) -> Result<WasmTunnelResponder, JsValue> {
-        Self::accept_inner(
-            identity_seed,
-            prologue,
-            mode,
-            peer_public_key,
-            peer_key_id,
-            include_local_pk,
-            psk,
-            client_hello,
-            &mut nonce_cache.inner,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn accept_inner(
-        identity_seed: Vec<u8>,
-        prologue: &[u8],
-        mode: &str,
-        peer_public_key: Option<Vec<u8>>,
-        peer_key_id: Option<Vec<u8>>,
-        include_local_pk: bool,
-        psk: Option<Vec<u8>>,
-        client_hello: &[u8],
-        nonce_cache: &mut NonceReplayCache,
-    ) -> Result<WasmTunnelResponder, JsValue> {
         let identity_seed = Zeroizing::new(identity_seed);
+        let psk = psk.map(Zeroizing::new);
         let identity = IdentityKeypair::from_seed_slice(identity_seed.as_slice())
             .map_err(to_js_err)?;
         let config = build_config(
@@ -283,7 +236,7 @@ impl WasmTunnelResponder {
             psk,
         )?;
         let (responder, server_hello) =
-            TunnelResponder::accept(&identity, config, client_hello, nonce_cache)
+            TunnelResponder::accept(&identity, config, client_hello, &mut nonce_cache.inner)
                 .map_err(to_js_err)?;
         Ok(Self {
             inner: responder,
@@ -382,6 +335,10 @@ impl WasmTunnelSession {
 
     pub fn needs_rekey(&self) -> bool {
         self.inner.needs_rekey()
+    }
+
+    pub fn would_exceed_epoch(&self, plaintext_len: usize) -> bool {
+        self.inner.would_exceed_epoch(plaintext_len)
     }
 
     pub fn has_pending_rekey(&self) -> bool {
@@ -483,6 +440,15 @@ impl WasmTunnelSession {
         Ok(js_sys::Uint8Array::from(frame.as_slice()))
     }
 
+    /// Re-seal the pending `RekeyInit` (`ek_new`) under a fresh monotonic nonce (`datagram` mode),
+    /// returning `undefined` when no rekey is awaiting `RekeyResp`.
+    pub fn retransmit_rekey(&mut self) -> Result<Option<js_sys::Uint8Array>, JsValue> {
+        self.inner
+            .retransmit_rekey()
+            .map(|opt| opt.map(|frame| js_sys::Uint8Array::from(frame.as_slice())))
+            .map_err(to_js_err)
+    }
+
     /// Cancel an in-flight PCS rekey and immediately zeroize its ephemeral decapsulation key.
     pub fn cancel_pending_rekey(&mut self) {
         self.inner.cancel_pending_rekey();
@@ -530,12 +496,17 @@ pub fn wasm_is_initiator(local_id: &str, remote_id: &str) -> Result<bool, JsValu
 }
 
 /// Derive a 48-byte Argon2id (`m=65536 KiB, t=3, p=1`) export password PSK as `Uint8Array(48)`.
+///
+/// Takes owned `password: String` and `export_salt: Vec<u8>` so `wasm-bindgen` transfers
+/// linear-memory buffers into Rust where both are wrapped in [`Zeroizing`] before validation.
 #[wasm_bindgen]
 pub fn wasm_derive_export_psk(
-    password: &str,
-    export_salt: &[u8],
+    password: String,
+    export_salt: Vec<u8>,
 ) -> Result<js_sys::Uint8Array, JsValue> {
-    let psk = derive_export_psk(password, export_salt).map_err(to_js_err)?;
+    let password = Zeroizing::new(password);
+    let export_salt = Zeroizing::new(export_salt);
+    let psk = derive_export_psk(password.as_str(), export_salt.as_slice()).map_err(to_js_err)?;
     Ok(js_sys::Uint8Array::from(psk.as_slice()))
 }
 

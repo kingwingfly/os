@@ -573,8 +573,23 @@ fn validate_relay_binary_frame<'a>(
     Ok(env)
 }
 
+/// Enforce exact `OVERLAY_SIGNAL_MAX_BYTES` (`32 KiB`) limit on raw incoming WS text frames
+/// (zero extra allowance for routing fields or JSON whitespace).
+fn check_raw_control_frame_len(raw: &str) -> std::result::Result<(), OverlayErr> {
+    if raw.len() > OVERLAY_SIGNAL_MAX_BYTES {
+        return Err(OverlayErr::new(
+            Errno::E2BIG,
+            "control frame exceeds 32 KiB limit",
+        ));
+    }
+    Ok(())
+}
+
 /// Enforce MUTUAL sender egress + receiver ingress peer CIDR allowlists using `OverlayRelay`'s
-/// authoritative assigned lease IPs for BOTH `src_id` and `dst_id`.
+/// authoritative assigned lease IPs for BOTH `src_id` and `dst_id`, strictly requiring at least
+/// ONE **common permitted IP family** (both permit IPv4 OR both permit IPv6).
+///
+/// Never allows cross-family authorization (e.g. sender IPv4 egress + receiver IPv6 ingress).
 fn check_mutual_peer_policy(
     sender: &OverlayEndpointPolicy,
     receiver: &OverlayEndpointPolicy,
@@ -590,27 +605,55 @@ fn check_mutual_peer_policy(
     {
         return Err(DropReason::CrossTenant);
     }
-    let sender_allows_dst = sender.allowed_peer_cidrs.is_empty()
-        || sender.allowed_peer_cidrs.iter().any(|c| {
-            c.contains(IpAddr::V4(receiver.leased_ip))
-                || receiver
-                    .leased_ipv6
-                    .is_some_and(|v6| c.contains(IpAddr::V6(v6)))
-        });
-    if !sender_allows_dst {
+
+    let sender_allows_v4 = sender.allowed_peer_cidrs.is_empty()
+        || sender
+            .allowed_peer_cidrs
+            .iter()
+            .any(|c| c.contains(IpAddr::V4(receiver.leased_ip)));
+    let receiver_allows_v4 = receiver.allowed_peer_cidrs.is_empty()
+        || receiver
+            .allowed_peer_cidrs
+            .iter()
+            .any(|c| c.contains(IpAddr::V4(sender.leased_ip)));
+    let v4_common = sender_allows_v4 && receiver_allows_v4;
+
+    let v6_pair_valid = match (
+        sender.leased_ipv6,
+        sender.tenant_cidr_v6,
+        receiver.leased_ipv6,
+        receiver.tenant_cidr_v6,
+    ) {
+        (Some(sv6), Some(sc6), Some(rv6), Some(rc6)) => {
+            sv6 != rv6 && sc6.contains(rv6) && rc6.contains(sv6)
+        }
+        _ => false,
+    };
+    let sender_allows_v6 = v6_pair_valid
+        && (sender.allowed_peer_cidrs.is_empty()
+            || receiver.leased_ipv6.is_some_and(|rv6| {
+                sender
+                    .allowed_peer_cidrs
+                    .iter()
+                    .any(|c| c.contains(IpAddr::V6(rv6)))
+            }));
+    let receiver_allows_v6 = v6_pair_valid
+        && (receiver.allowed_peer_cidrs.is_empty()
+            || sender.leased_ipv6.is_some_and(|sv6| {
+                receiver
+                    .allowed_peer_cidrs
+                    .iter()
+                    .any(|c| c.contains(IpAddr::V6(sv6)))
+            }));
+    let v6_common = sender_allows_v6 && receiver_allows_v6;
+
+    if v4_common || v6_common {
+        return Ok(());
+    }
+    if !sender_allows_v4 && !sender_allows_v6 {
         return Err(DropReason::OutsideCidr);
     }
-    let receiver_allows_src = receiver.allowed_peer_cidrs.is_empty()
-        || receiver.allowed_peer_cidrs.iter().any(|c| {
-            c.contains(IpAddr::V4(sender.leased_ip))
-                || sender
-                    .leased_ipv6
-                    .is_some_and(|v6| c.contains(IpAddr::V6(v6)))
-        });
-    if !receiver_allows_src {
-        return Err(DropReason::RxPolicyDenied);
-    }
-    Ok(())
+    Err(DropReason::RxPolicyDenied)
 }
 
 /// Fixed-window per-peer `Signal` rate limiter (count and total payload bytes per second).
@@ -1627,12 +1670,12 @@ impl OverlayRelay {
         row: &EndpointRow,
         raw: &str,
     ) {
-        if raw.len() > OVERLAY_SIGNAL_MAX_BYTES + 1024 {
+        if let Err(err) = check_raw_control_frame_len(raw) {
             send_server_frame(
                 ws,
                 &OverlayServerFrame::Error {
-                    errno: Errno::E2BIG,
-                    message: "control frame exceeds maximum size".into(),
+                    errno: err.errno,
+                    message: err.message,
                 },
             );
             return;
@@ -1762,6 +1805,21 @@ impl OverlayRelay {
                     let _ = ws.close(Some(1011), Some("storage error"));
                     return;
                 };
+                let welcome_allowed_peer_cidrs: Vec<String> =
+                    match parse_stored_peer_cidrs_strict(&row.allowed_peer_cidrs_json) {
+                        Ok(cidrs) => cidrs.into_iter().map(|c| c.to_string()).collect(),
+                        Err(err) => {
+                            send_server_frame(
+                                ws,
+                                &OverlayServerFrame::Error {
+                                    errno: err.errno,
+                                    message: err.message,
+                                },
+                            );
+                            let _ = ws.close(Some(1011), Some("corrupt policy"));
+                            return;
+                        }
+                    };
                 send_server_frame(
                     ws,
                     &OverlayServerFrame::Welcome {
@@ -1775,6 +1833,7 @@ impl OverlayRelay {
                         mtu: row.mtu,
                         lease_id: row.lease_id,
                         relay_session_nonce: Some(session_nonce.clone()),
+                        allowed_peer_cidrs: welcome_allowed_peer_cidrs,
                         peers,
                     },
                 );
@@ -1854,15 +1913,16 @@ impl OverlayRelay {
                     );
                     return;
                 }
+                let raw_len = raw.len();
                 let payload_len = serde_json::to_vec(&payload)
                     .map(|v| v.len())
                     .unwrap_or(usize::MAX);
-                if payload_len > OVERLAY_SIGNAL_MAX_BYTES {
+                if raw_len > OVERLAY_SIGNAL_MAX_BYTES || payload_len > OVERLAY_SIGNAL_MAX_BYTES {
                     send_server_frame(
                         ws,
                         &OverlayServerFrame::Error {
                             errno: Errno::E2BIG,
-                            message: "signal payload exceeds 32 KiB".into(),
+                            message: "signal frame exceeds 32 KiB".into(),
                         },
                     );
                     return;
@@ -1875,7 +1935,7 @@ impl OverlayRelay {
                         db,
                         &sig_eid,
                         &sig_cid,
-                        payload_len as u64,
+                        raw_len as u64,
                         cur_ms,
                     ))
                 })
@@ -2458,6 +2518,75 @@ mod billing_tests {
         assert_eq!(
             check_mutual_peer_policy(&a_allow_b, &c_pol),
             Err(DropReason::CrossTenant)
+        );
+
+        // Dual-stack H3 regression: require a COMMON permitted IP family!
+        let v6_cidr = derive_tenant_v6_cidr("u1000");
+        let v6_a = v6_cidr.host_ip(0).unwrap();
+        let v6_b = v6_cidr.host_ip(1).unwrap();
+
+        let make_dual = |id: &str, v4: &str, v6: Option<Ipv6Addr>, cidrs: &str| {
+            let mut r = sample_endpoint_row(id, v4, cidrs);
+            r.ipv6 = v6.map(|a| a.to_string());
+            r.to_policy().unwrap()
+        };
+
+        // Sender allows ONLY IPv4 of receiver; receiver allows ONLY IPv6 of sender -> MUST DENY!
+        let a_v4_only = make_dual("ep_a", "10.64.10.2", Some(v6_a), r#"["10.64.10.3/32"]"#);
+        let b_v6_only = make_dual(
+            "ep_b",
+            "10.64.10.3",
+            Some(v6_b),
+            &format!(r#"["{v6_a}/128"]"#),
+        );
+        assert_eq!(
+            check_mutual_peer_policy(&a_v4_only, &b_v6_only),
+            Err(DropReason::RxPolicyDenied)
+        );
+        // Reverse: sender allows ONLY IPv6, receiver allows ONLY IPv4 -> MUST DENY!
+        let a_v6_only = make_dual(
+            "ep_a",
+            "10.64.10.2",
+            Some(v6_a),
+            &format!(r#"["{v6_b}/128"]"#),
+        );
+        let b_v4_only = make_dual("ep_b", "10.64.10.3", Some(v6_b), r#"["10.64.10.2/32"]"#);
+        assert_eq!(
+            check_mutual_peer_policy(&a_v6_only, &b_v4_only),
+            Err(DropReason::RxPolicyDenied)
+        );
+        // Both allow IPv6 (common family!) -> ALLOWED!
+        assert_eq!(check_mutual_peer_policy(&a_v6_only, &b_v6_only), Ok(()));
+        // Sender unrestricted, receiver allows ONLY IPv6, both dual-stack -> ALLOWED (IPv6 common).
+        let a_unrestricted = make_dual("ep_a", "10.64.10.2", Some(v6_a), "[]");
+        assert_eq!(check_mutual_peer_policy(&a_unrestricted, &b_v6_only), Ok(()));
+        // Sender unrestricted without IPv6 lease, receiver allows ONLY IPv6 -> MUST DENY!
+        let a_no_v6 = make_dual("ep_a", "10.64.10.2", None, "[]");
+        assert_eq!(
+            check_mutual_peer_policy(&a_no_v6, &b_v6_only),
+            Err(DropReason::RxPolicyDenied)
+        );
+    }
+
+    #[test]
+    fn raw_signal_frame_limit_is_exact_32_kib_with_no_extra_allowance() {
+        let exact = " ".repeat(OVERLAY_SIGNAL_MAX_BYTES);
+        assert!(check_raw_control_frame_len(&exact).is_ok());
+
+        let over_by_one = " ".repeat(OVERLAY_SIGNAL_MAX_BYTES + 1);
+        assert_eq!(
+            check_raw_control_frame_len(&over_by_one).unwrap_err().errno,
+            Errno::E2BIG
+        );
+
+        // Even a tiny JSON payload padded with whitespace/routing fields past 32 KiB rejects!
+        let tiny_prefix = r#"{"kind":"signal","to_endpoint_id":"ep_b","payload":{"t":1}}"#;
+        let pad = OVERLAY_SIGNAL_MAX_BYTES + 1 - tiny_prefix.len();
+        let padded = format!("{tiny_prefix}{}", " ".repeat(pad));
+        assert_eq!(padded.len(), OVERLAY_SIGNAL_MAX_BYTES + 1);
+        assert_eq!(
+            check_raw_control_frame_len(&padded).unwrap_err().errno,
+            Errno::E2BIG
         );
     }
 

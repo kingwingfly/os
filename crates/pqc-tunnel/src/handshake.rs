@@ -953,6 +953,14 @@ impl TunnelResponder {
         }
         self.verify_confirm_i(&piggybacked[1..CLIENT_FINISHED_LEN])?;
 
+        // Strictly verify the piggybacked frame is `FRAME_DATA` (`0x10`) BEFORE taking or
+        // dispatching into `pending_session` so an authenticated control frame (`0x11` / `0x12`)
+        // can never mutate epoch or replay state.
+        let inner_type = piggybacked[CLIENT_FINISHED_LEN];
+        if inner_type != FRAME_DATA {
+            return Err(TunnelError::UnexpectedFrameType(inner_type));
+        }
+
         let mut session = self
             .pending_session
             .take()

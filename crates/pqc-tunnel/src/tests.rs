@@ -935,3 +935,258 @@ fn glare_tie_break_base64url_and_sframe_helpers() {
     assert_eq!(parse_key_id_hex(&hex).unwrap(), kid);
     assert!(parse_key_id_hex("too-short").is_err());
 }
+
+#[test]
+fn needs_rekey_soft_threshold_and_would_exceed_epoch() {
+    let (mut sess_i, _sess_r, _) = establish_pair(FramingMode::Stream, None, None, None);
+
+    // Just below 75% soft record threshold -> no rekey yet.
+    sess_i.set_send_counters_for_test(REKEY_SOFT_RECORDS_THRESHOLD - 1, 0);
+    assert!(!sess_i.needs_rekey());
+    assert!(!sess_i.would_exceed_epoch(1024));
+
+    // At 75% soft record threshold -> needs_rekey() is true well before MAX_RECORDS_PER_EPOCH!
+    sess_i.set_send_counters_for_test(REKEY_SOFT_RECORDS_THRESHOLD, 0);
+    assert!(sess_i.needs_rekey());
+    assert!(!sess_i.would_exceed_epoch(1024));
+    assert!(sess_i.seal(b"still-fits-before-hard-cap").is_ok());
+
+    // At hard record cap -> would_exceed_epoch is true even for empty plaintext.
+    sess_i.set_send_counters_for_test(MAX_RECORDS_PER_EPOCH, 0);
+    assert!(sess_i.needs_rekey());
+    assert!(sess_i.would_exceed_epoch(0));
+    assert!(matches!(
+        sess_i.seal(b""),
+        Err(TunnelError::EpochLimitReached(_))
+    ));
+
+    // Byte soft threshold (75% = 3 GiB) and hard byte boundary.
+    let (mut sess_b, _r2, _) = establish_pair(FramingMode::Datagram, None, None, None);
+    sess_b.set_send_counters_for_test(0, REKEY_SOFT_BYTES_THRESHOLD - 1);
+    assert!(!sess_b.needs_rekey());
+    sess_b.set_send_counters_for_test(0, REKEY_SOFT_BYTES_THRESHOLD);
+    assert!(sess_b.needs_rekey());
+    assert!(!sess_b.would_exceed_epoch(4096));
+
+    sess_b.set_send_counters_for_test(1, MAX_BYTES_PER_EPOCH - 10);
+    assert!(!sess_b.would_exceed_epoch(10));
+    assert!(sess_b.would_exceed_epoch(11));
+    assert!(sess_b.would_exceed_epoch(usize::MAX));
+}
+
+#[test]
+fn datagram_rekey_response_loss_recovery_caches_ct_and_erases_on_new_epoch() {
+    let (mut sess_i, mut sess_r, _) = establish_pair(FramingMode::Datagram, None, None, None);
+
+    // No pending rekey -> Ok(None).
+    assert_eq!(sess_i.retransmit_rekey().unwrap(), None);
+
+    // Initiator sends RekeyInit #1 (epoch 0, seq 0).
+    let rk_init_1 = sess_i.initiate_rekey().unwrap();
+    assert_eq!(rk_init_1.len(), REKEY_CONTROL_FRAME_LEN);
+    let init_seq_1 = u64::from_be_bytes(rk_init_1[5..13].try_into().unwrap());
+
+    // Responder accepts and rotates to epoch 1, but its first RekeyResp is LOST!
+    let lost_resp_1 = match sess_r.open(&rk_init_1).unwrap() {
+        ReceivedFrame::RekeyResponse {
+            new_epoch: 1,
+            response_frame,
+        } => response_frame,
+        other => panic!("expected RekeyResponse(1), got {other:?}"),
+    };
+    let resp_seq_1 = u64::from_be_bytes(lost_resp_1[5..13].try_into().unwrap());
+    assert_eq!(sess_r.send_epoch(), 1);
+    assert_eq!(sess_i.send_epoch(), 0);
+    assert!(sess_r.has_cached_rekey_response_for_test());
+
+    // Initiator retransmits RekeyInit carrying the SAME ek_new under a FRESH monotonic seq!
+    let rk_init_2 = sess_i.retransmit_rekey().unwrap().expect("pending rekey");
+    let init_seq_2 = u64::from_be_bytes(rk_init_2[5..13].try_into().unwrap());
+    assert_eq!(init_seq_2, init_seq_1 + 1, "must never reuse AEAD nonce");
+    assert_eq!(sess_i.control_records_sent_in_epoch(), 2);
+
+    // Responder receives retransmitted RekeyInit on old epoch 0 -> re-seals cached ct_new
+    // with a fresh monotonic seq WITHOUT re-rotating!
+    let resp_2 = match sess_r.open(&rk_init_2).unwrap() {
+        ReceivedFrame::RekeyResponse {
+            new_epoch: 1,
+            response_frame,
+        } => response_frame,
+        other => panic!("expected cached RekeyResponse(1), got {other:?}"),
+    };
+    let resp_seq_2 = u64::from_be_bytes(resp_2[5..13].try_into().unwrap());
+    assert_eq!(resp_seq_2, resp_seq_1 + 1, "responder must never reuse AEAD nonce");
+    assert_eq!(sess_r.send_epoch(), 1, "must NOT re-rotate on cached retransmit");
+    assert_eq!(sess_r.recv_epoch(), 1);
+
+    // Initiator completes rotation with retransmitted RekeyResp #2!
+    assert_eq!(
+        sess_i.open(&resp_2).unwrap(),
+        ReceivedFrame::RekeyCompleted { new_epoch: 1 }
+    );
+    assert_eq!(sess_i.send_epoch(), 1);
+    assert_eq!(sess_i.retransmit_rekey().unwrap(), None);
+
+    // If the delayed original RekeyResp #1 eventually arrives, it is cleanly ignored!
+    assert_eq!(sess_i.open(&lost_resp_1).unwrap(), ReceivedFrame::RekeyIgnored);
+
+    // Once Initiator sends any authenticated epoch-1 frame, Responder immediately erases
+    // the cached previous-epoch send key for PCS forward secrecy!
+    let e1_msg = sess_i.seal(b"epoch-1-confirmed").unwrap();
+    assert_eq!(sess_r.open_data(&e1_msg).unwrap(), b"epoch-1-confirmed");
+    assert!(!sess_r.has_cached_rekey_response_for_test());
+
+    // Stream mode rejects retransmit_rekey() when pending.
+    let (mut st_i, _st_r, _) = establish_pair(FramingMode::Stream, None, None, None);
+    let _ = st_i.initiate_rekey().unwrap();
+    assert!(matches!(
+        st_i.retransmit_rekey(),
+        Err(TunnelError::InvalidArgument(_))
+    ));
+}
+
+#[test]
+fn datagram_rekey_rejects_different_ek_new_retransmit_under_old_epoch() {
+    let (mut sess_i, mut sess_r, _) = establish_pair(FramingMode::Datagram, None, None, None);
+    let rk_init_1 = sess_i.initiate_rekey().unwrap();
+    let _ = sess_r.open(&rk_init_1).unwrap();
+    assert_eq!(sess_r.send_epoch(), 1);
+
+    // Initiator cancels and mints a DIFFERENT ek_new on epoch 0 -> Responder MUST reject!
+    sess_i.cancel_pending_rekey();
+    let rk_init_different = sess_i.initiate_rekey().unwrap();
+    assert_eq!(sess_r.open(&rk_init_different), Err(TunnelError::EpochUnknown(0)));
+    assert_eq!(sess_r.send_epoch(), 1);
+}
+
+#[test]
+fn control_frame_exact_length_checked_before_aead_and_reserve_bounded() {
+    let (mut sess_i, mut sess_r, _) = establish_pair(FramingMode::Datagram, None, None, None);
+
+    // Oversized (4 MiB) and undersized control frames (0x11 and 0x12) MUST be rejected BEFORE
+    // AEAD decryption (so failed_auth_in_epoch remains 0).
+    for ft in [FRAME_REKEY_INIT, FRAME_REKEY_RESP] {
+        for bad_len in [
+            FRAME_OVERHEAD,
+            REKEY_CONTROL_FRAME_LEN - 1,
+            REKEY_CONTROL_FRAME_LEN + 1,
+            FRAME_OVERHEAD + MAX_FRAME_PLAINTEXT_LEN,
+        ] {
+            let mut bogus = vec![0u8; bad_len];
+            bogus[0] = ft;
+            assert!(
+                matches!(sess_r.open(&bogus), Err(TunnelError::InvalidWireFormat(_))),
+                "expected InvalidWireFormat for frame_type=0x{ft:02x} len={bad_len}"
+            );
+        }
+    }
+    assert_eq!(
+        sess_r.failed_auth_in_epoch(),
+        0,
+        "invalid control frame lengths must fail BEFORE AEAD decrypt"
+    );
+
+    // Dedicated control reserve caps outbound control frames at MAX_CONTROL_RECORDS_PER_EPOCH (64)
+    // even while data counters remain 0.
+    let first = sess_i.initiate_rekey().unwrap();
+    let mut sent_controls = vec![first];
+    for _ in 1..MAX_CONTROL_RECORDS_PER_EPOCH {
+        sent_controls.push(sess_i.retransmit_rekey().unwrap().unwrap());
+    }
+    assert_eq!(sess_i.control_records_sent_in_epoch(), MAX_CONTROL_RECORDS_PER_EPOCH);
+    assert_eq!(sess_i.control_bytes_sent_in_epoch(), MAX_CONTROL_BYTES_PER_EPOCH);
+    assert_eq!(sess_i.records_sent_in_epoch(), 0);
+    assert_eq!(sess_i.bytes_sent_in_epoch(), 0);
+    assert!(matches!(
+        sess_i.retransmit_rekey(),
+        Err(TunnelError::EpochLimitReached(_))
+    ));
+
+    // Responder accepts up to MAX_CONTROL_RECORDS_PER_EPOCH retransmits on old epoch 0
+    // (64 total: 1 initial + 63 cached), and a fresh session's data limit is independent.
+    let mut last_resp = Vec::new();
+    for frame in &sent_controls {
+        match sess_r.open(frame).unwrap() {
+            ReceivedFrame::RekeyResponse {
+                new_epoch: 1,
+                response_frame,
+            } => last_resp = response_frame,
+            other => panic!("expected RekeyResponse(1), got {other:?}"),
+        }
+    }
+    assert_eq!(
+        sess_i.open(&last_resp).unwrap(),
+        ReceivedFrame::RekeyCompleted { new_epoch: 1 }
+    );
+    assert_eq!(sess_i.control_records_sent_in_epoch(), 0);
+}
+
+#[test]
+fn open_data_and_piggybacked_client_finished_reject_rekey_init_without_mutating_state() {
+    // 1. Established session `open_data()` rejects authenticated RekeyInit BEFORE dispatch.
+    let (mut sess_i, mut sess_r, _) = establish_pair(FramingMode::Stream, None, None, None);
+    let rk_init = sess_i.initiate_rekey().unwrap();
+    assert_eq!(
+        sess_r.open_data(&rk_init),
+        Err(TunnelError::UnexpectedFrameType(FRAME_REKEY_INIT))
+    );
+    assert_eq!(sess_r.send_epoch(), 0, "open_data must NOT rotate send epoch");
+    assert_eq!(sess_r.recv_epoch(), 0, "open_data must NOT rotate recv epoch");
+    assert_eq!(sess_r.failed_auth_in_epoch(), 0);
+    // Stream sequence was NOT consumed either: calling open() with the same rk_init succeeds!
+    assert!(matches!(
+        sess_r.open(&rk_init).unwrap(),
+        ReceivedFrame::RekeyResponse { new_epoch: 1, .. }
+    ));
+
+    // 2. Responder `open_after_client_finished()` rejects `[0x03][confirm_i][0x11 RekeyInit]`
+    //    without mutating or rotating `pending_session`, so a subsequent valid finish works!
+    let id_i = IdentityKeypair::generate().unwrap();
+    let id_r = IdentityKeypair::generate().unwrap();
+    let prologue = sample_prologue();
+    let mut cache = NonceReplayCache::with_default_capacity();
+    let (init, msg1) = TunnelInitiator::start(
+        &id_i,
+        TunnelConfig {
+            prologue: prologue.clone(),
+            mode: FramingMode::Stream,
+            peer_auth: PeerAuth::PinnedPublicKey(id_r.public_key().to_vec()),
+            include_local_pk: false,
+            psk: None,
+        },
+    )
+    .unwrap();
+    let (mut resp, msg2) = TunnelResponder::accept(
+        &id_r,
+        TunnelConfig {
+            prologue,
+            mode: FramingMode::Stream,
+            peer_auth: PeerAuth::PinnedPublicKey(id_i.public_key().to_vec()),
+            include_local_pk: false,
+            psk: None,
+        },
+        &msg1,
+        &mut cache,
+    )
+    .unwrap();
+    let (mut si, cf) = init.finish(&msg2).unwrap();
+    let rk_piggy = si.initiate_rekey().unwrap();
+    let mut combined = Vec::with_capacity(cf.len() + rk_piggy.len());
+    combined.extend_from_slice(&cf);
+    combined.extend_from_slice(&rk_piggy);
+
+    assert_eq!(
+        resp.open_after_client_finished(&combined).unwrap_err(),
+        TunnelError::UnexpectedFrameType(FRAME_REKEY_INIT)
+    );
+    assert!(!resp.is_established());
+
+    // Standalone finish still succeeds with untouched epoch 0 session!
+    let mut sr = resp.finish(&cf).unwrap();
+    assert_eq!(sr.send_epoch(), 0);
+    assert_eq!(sr.recv_epoch(), 0);
+    assert!(matches!(
+        sr.open(&rk_piggy).unwrap(),
+        ReceivedFrame::RekeyResponse { new_epoch: 1, .. }
+    ));
+}

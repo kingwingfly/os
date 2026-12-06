@@ -10,11 +10,11 @@ use crate::http_client::{HttpClient, WsClientConn, WsClientMessage};
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
 use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_FRAME_L3_PACKET,
+    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_FRAME_L3_PACKET, OVERLAY_MAX_PEER_CIDRS,
     OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN, OVERLAY_PROLOGUE_CHANNEL_KIND, OVERLAY_VERSION,
     OverlayAttachReply, OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest,
     OverlayRenewRequest, OverlayServerFrame, PeerInfo, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
-    decode_overlay_pqc_envelope, effective_pqc_inner_mtu, encode_overlay_pqc_envelope,
+    checked_pqc_inner_mtu, decode_overlay_pqc_envelope, encode_overlay_pqc_envelope,
     overlay_channel_id, valid_overlay_network_name,
 };
 use os_net_policy::overlay::{
@@ -22,10 +22,11 @@ use os_net_policy::overlay::{
     derive_tenant_v6_cidr, parse_l3_packet,
 };
 use pqc_tunnel::{
-    CLIENT_FINISHED_LEN, CLIENT_HELLO_MAX_LEN, FramingMode, IdentityKeypair, MSG_CLIENT_FINISHED,
-    NonceReplayCache, PeerAuth, ReceivedFrame, Role, SERVER_HELLO_MAX_LEN, TunnelConfig,
-    TunnelInitiator, TunnelResponder, TunnelSession, build_prologue, decode_base64url,
-    decode_base64url_bounded, encode_base64url, is_initiator, key_id, parse_key_id_hex,
+    CLIENT_FINISHED_LEN, CLIENT_HELLO_MAX_LEN, FRAME_REKEY_INIT, FRAME_REKEY_RESP, FramingMode,
+    IdentityKeypair, MSG_CLIENT_FINISHED, NonceReplayCache, PeerAuth, ReceivedFrame, Role,
+    SERVER_HELLO_MAX_LEN, TunnelConfig, TunnelError, TunnelInitiator, TunnelResponder,
+    TunnelSession, build_prologue, decode_base64url, decode_base64url_bounded, encode_base64url,
+    is_initiator, key_id, parse_key_id_hex,
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -39,14 +40,24 @@ use std::path::{Component, Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use vfs::tundev::{PreparedTunAttach, TunBinding, TunHostSink, TunRegistry};
 
 /// Bounded channel capacity for actor RX events and remote WS TX frames.
 const OVERLAY_CHAN_CAP: usize = 1024;
-/// Maximum buffered outbound L3 packets per peer while the 3-flight PQC handshake completes.
+/// Maximum buffered outbound L3 packets per peer while a PQC handshake or PCS rekey completes.
 const MAX_PENDING_TX_PER_PEER: usize = 16;
+/// Maximum buffered reliable WS control envelopes awaiting channel backpressure relief.
+const MAX_PENDING_WS_CONTROL: usize = 64;
+/// Bounded retransmit cap for an unacknowledged datagram `RekeyInit` (`<= MAX_CONTROL_RECORDS_PER_EPOCH`).
+const MAX_REKEY_RETRANSMITS: u32 = 8;
+/// Initial exponential-backoff interval (ms) for datagram `RekeyInit` retransmission.
+const REKEY_RETRY_BASE_MS: u64 = 250;
+/// Maximum exponential-backoff interval (ms) for datagram `RekeyInit` retransmission.
+const REKEY_RETRY_MAX_MS: u64 = 4_000;
+/// Minimum valid inner L3 MTU (RFC 791 IPv4 minimum).
+const MIN_INNER_L3_MTU: u16 = 68;
 
 /// Underlying datagram path carrying Wave D `[0x02]` encrypted `pqc-tunnel` envelopes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,11 +80,14 @@ pub enum RemoteWsOut {
 pub struct NativePqcOverlayStats {
     pub handshakes_completed: u64,
     pub rekeys_initiated: u64,
+    pub rekeys_retransmitted: u64,
     pub rekeys_completed: u64,
+    pub rekey_dispatch_failures: u64,
     pub glare_ignored: u64,
     pub plaintext_dropped: u64,
     pub pre_established_dropped: u64,
     pub spoofed_inner_ip_dropped: u64,
+    pub cidr_policy_dropped: u64,
     pub auth_failures: u64,
     pub rtc_tx_packets: u64,
     pub rtc_rx_packets: u64,
@@ -99,6 +113,7 @@ pub struct PqcOverlayActions {
     pub envelopes: Vec<(String, Vec<u8>)>,
     pub inbound_l3: Option<VerifiedInboundL3>,
     pub dropped: Option<DropReason>,
+    pub backpressure: bool,
 }
 
 /// Error returned when sealing an outbound L3 packet in [`NativeOverlayPqcManager`].
@@ -121,6 +136,9 @@ struct NativePeerPqcState {
     responder: Option<TunnelResponder>,
     session: Option<TunnelSession>,
     pending_tx: VecDeque<Vec<u8>>,
+    rekey_attempts: u32,
+    next_rekey_retry_at: Option<Instant>,
+    last_completed_rekey_epoch: u32,
 }
 
 /// Pure-PQC (`ML-KEM-1024` + `ML-DSA-87` + `HKDF-SHA-384` + `AES-256-GCM`) `Datagram` tunnel
@@ -133,6 +151,8 @@ pub struct NativeOverlayPqcManager {
     local_ip: Ipv4Addr,
     local_ipv6: Option<Ipv6Addr>,
     inner_mtu: u16,
+    local_allowed_peer_cidrs: Vec<IpCidr>,
+    credential_allowed_peer_cidrs: Vec<IpCidr>,
     identity: IdentityKeypair,
     relay_session_nonce_b64: String,
     relay_session_nonce: Vec<u8>,
@@ -160,13 +180,18 @@ impl NativeOverlayPqcManager {
         if nonce_bytes.len() < 16 {
             return Err(Errno::EINVAL);
         }
+        if !(MIN_INNER_L3_MTU..=TUN_MAX_MTU).contains(&inner_mtu) {
+            return Err(Errno::EINVAL);
+        }
         Ok(Self {
             local_id,
             tenant,
             network,
             local_ip,
             local_ipv6,
-            inner_mtu: inner_mtu.clamp(TUN_MIN_MTU, TUN_MAX_MTU),
+            inner_mtu,
+            local_allowed_peer_cidrs: Vec::new(),
+            credential_allowed_peer_cidrs: Vec::new(),
             identity,
             relay_session_nonce_b64,
             relay_session_nonce: nonce_bytes,
@@ -189,6 +214,15 @@ impl NativeOverlayPqcManager {
 
     pub fn inner_mtu(&self) -> u16 {
         self.inner_mtu
+    }
+
+    /// Install BOTH the local firewall `allowed_peer_cidrs` config and the authoritative
+    /// server-provided credential `allowed_peer_cidrs` policy (from `Welcome`). Both lists are
+    /// enforced independently per actual inner packet IP family (never collapsing disjoint
+    /// non-empty lists into an allow-all wildcard).
+    pub fn set_peer_cidr_policies(&mut self, local: Vec<IpCidr>, credential: Vec<IpCidr>) {
+        self.local_allowed_peer_cidrs = local;
+        self.credential_allowed_peer_cidrs = credential;
     }
 
     pub fn stats(&self) -> NativePqcOverlayStats {
@@ -238,36 +272,43 @@ impl NativeOverlayPqcManager {
 
     /// Dispatch a sealed `[0x02]` encrypted envelope across WebRTC DataChannel ->
     /// WebTransport datagrams (when within `max_datagram_size`) -> `OverlayRelay` WS.
+    ///
+    /// PCS rekey control envelopes (`FRAME_REKEY_INIT` `0x11` and `FRAME_REKEY_RESP` `0x12`)
+    /// are ALWAYS routed strictly over the reliable `OverlayRelay` WebSocket and never sent
+    /// on unordered/lossy WebRTC DataChannel (`maxRetransmits: 0`) or WebTransport datagrams.
     pub fn dispatch_envelope(
         &mut self,
         dst_peer_id: &str,
         envelope: Vec<u8>,
         ws_tx: Option<&mpsc::Sender<RemoteWsOut>>,
     ) -> Option<OverlayDatagramPath> {
-        if let Some(rtc_tx) = self.rtc_senders.get(dst_peer_id) {
-            match rtc_tx.try_send(envelope.clone()) {
-                Ok(()) => {
-                    self.stats.rtc_tx_packets += 1;
-                    return Some(OverlayDatagramPath::WebRtcDataChannel);
+        let is_rekey_ctrl = is_rekey_control_envelope(&envelope);
+        if !is_rekey_ctrl {
+            if let Some(rtc_tx) = self.rtc_senders.get(dst_peer_id) {
+                match rtc_tx.try_send(envelope.clone()) {
+                    Ok(()) => {
+                        self.stats.rtc_tx_packets += 1;
+                        return Some(OverlayDatagramPath::WebRtcDataChannel);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.rtc_senders.remove(dst_peer_id);
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.rtc_senders.remove(dst_peer_id);
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {}
             }
-        }
-        if let Some((ref wt_tx, max_dg)) = self.wt_sender
-            && max_dg.is_none_or(|limit| envelope.len() <= limit)
-        {
-            match wt_tx.try_send(envelope.clone()) {
-                Ok(()) => {
-                    self.stats.wt_tx_packets += 1;
-                    return Some(OverlayDatagramPath::WebTransportDatagram);
+            if let Some((ref wt_tx, max_dg)) = self.wt_sender
+                && max_dg.is_none_or(|limit| envelope.len() <= limit)
+            {
+                match wt_tx.try_send(envelope.clone()) {
+                    Ok(()) => {
+                        self.stats.wt_tx_packets += 1;
+                        return Some(OverlayDatagramPath::WebTransportDatagram);
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        self.wt_sender = None;
+                    }
+                    Err(mpsc::error::TrySendError::Full(_)) => {}
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => {
-                    self.wt_sender = None;
-                }
-                Err(mpsc::error::TrySendError::Full(_)) => {}
             }
         }
         if let Some(tx) = ws_tx
@@ -275,6 +316,9 @@ impl NativeOverlayPqcManager {
         {
             self.stats.ws_tx_packets += 1;
             return Some(OverlayDatagramPath::RelayWebSocket);
+        }
+        if is_rekey_ctrl {
+            self.stats.rekey_dispatch_failures += 1;
         }
         None
     }
@@ -340,6 +384,9 @@ impl NativeOverlayPqcManager {
             responder: None,
             session: None,
             pending_tx: VecDeque::new(),
+            rekey_attempts: 0,
+            next_rekey_retry_at: None,
+            last_completed_rekey_epoch: 0,
         };
 
         if local_is_init {
@@ -540,33 +587,81 @@ impl NativeOverlayPqcManager {
         actions
     }
 
+    fn maybe_start_rekey(
+        local_id: &str,
+        state: &mut NativePeerPqcState,
+        stats: &mut NativePqcOverlayStats,
+        actions: &mut PqcOverlayActions,
+        now: Instant,
+    ) {
+        let Some(ref mut session) = state.session else {
+            return;
+        };
+        if session.has_pending_rekey() {
+            return;
+        }
+        if let Ok(rk) = session.initiate_rekey()
+            && let Ok(env) = encode_overlay_pqc_envelope(local_id, &state.endpoint_id, &rk)
+        {
+            stats.rekeys_initiated += 1;
+            state.rekey_attempts = 1;
+            state.next_rekey_retry_at = Some(now + Duration::from_millis(REKEY_RETRY_BASE_MS));
+            actions.envelopes.push((state.endpoint_id.clone(), env));
+        }
+    }
+
     fn flush_peer_pending(
         local_id: &str,
         state: &mut NativePeerPqcState,
         stats: &mut NativePqcOverlayStats,
         actions: &mut PqcOverlayActions,
     ) {
-        let Some(ref mut session) = state.session else {
-            return;
-        };
-        if !session.is_established() {
-            return;
-        }
-        while let Some(pkt) = state.pending_tx.pop_front() {
-            if session.needs_rekey()
-                && !session.has_pending_rekey()
-                && let Ok(rk) = session.initiate_rekey()
-                && let Ok(env) = encode_overlay_pqc_envelope(local_id, &state.endpoint_id, &rk)
-            {
-                stats.rekeys_initiated += 1;
-                actions.envelopes.push((state.endpoint_id.clone(), env));
-            }
-            let Ok(ct) = session.seal(&pkt) else {
-                stats.auth_failures += 1;
-                break;
+        let now = Instant::now();
+        while let Some(pkt_len) = state.pending_tx.front().map(Vec::len) {
+            let (established, needs_rekey, at_hard_limit, has_pending) = match state.session {
+                Some(ref s) => (
+                    s.is_established(),
+                    s.needs_rekey(),
+                    s.would_exceed_epoch(pkt_len),
+                    s.has_pending_rekey(),
+                ),
+                None => return,
             };
-            if let Ok(env) = encode_overlay_pqc_envelope(local_id, &state.endpoint_id, &ct) {
-                actions.envelopes.push((state.endpoint_id.clone(), env));
+            if !established {
+                return;
+            }
+            if (needs_rekey || at_hard_limit) && !has_pending {
+                Self::maybe_start_rekey(local_id, state, stats, actions, now);
+            }
+            if at_hard_limit {
+                // Keep queued packet until PCS rotation finishes; RekeyInit is already emitted.
+                break;
+            }
+            let seal_res = {
+                let pkt = state.pending_tx.front().expect("checked front");
+                state
+                    .session
+                    .as_mut()
+                    .expect("checked session")
+                    .seal(pkt)
+            };
+            match seal_res {
+                Ok(ct) => {
+                    let _ = state.pending_tx.pop_front();
+                    if let Ok(env) = encode_overlay_pqc_envelope(local_id, &state.endpoint_id, &ct)
+                    {
+                        actions.envelopes.push((state.endpoint_id.clone(), env));
+                    }
+                }
+                Err(TunnelError::EpochLimitReached(_)) => {
+                    Self::maybe_start_rekey(local_id, state, stats, actions, now);
+                    break;
+                }
+                Err(_) => {
+                    let _ = state.pending_tx.pop_front();
+                    stats.auth_failures += 1;
+                    break;
+                }
             }
         }
     }
@@ -582,15 +677,77 @@ impl NativeOverlayPqcManager {
         let env = encode_overlay_pqc_envelope(&self.local_id, peer_id, &rk_init)
             .map_err(|_| Errno::EMSGSIZE)?;
         self.stats.rekeys_initiated += 1;
+        state.rekey_attempts = 1;
+        state.next_rekey_retry_at = Some(Instant::now() + Duration::from_millis(REKEY_RETRY_BASE_MS));
         Ok(env)
+    }
+
+    /// Emit bounded exponential-backoff `RekeyInit` retransmissions (carrying the same pending
+    /// `ek_new` under fresh monotonic AEAD nonces) for peers still awaiting `RekeyResp`.
+    pub fn poll_rekey_retransmits(&mut self, now: Instant) -> PqcOverlayActions {
+        let mut actions = PqcOverlayActions::default();
+        for (peer_id, state) in &mut self.peers {
+            let Some(due) = state.next_rekey_retry_at else {
+                continue;
+            };
+            if now < due {
+                continue;
+            }
+            let Some(ref mut session) = state.session else {
+                state.next_rekey_retry_at = None;
+                state.rekey_attempts = 0;
+                continue;
+            };
+            if !session.is_established() || !session.has_pending_rekey() {
+                state.next_rekey_retry_at = None;
+                state.rekey_attempts = 0;
+                continue;
+            }
+            if state.rekey_attempts >= MAX_REKEY_RETRANSMITS {
+                state.next_rekey_retry_at = None;
+                continue;
+            }
+            match session.retransmit_rekey() {
+                Ok(Some(frame)) => {
+                    if let Ok(env) = encode_overlay_pqc_envelope(&self.local_id, peer_id, &frame) {
+                        actions.envelopes.push((peer_id.clone(), env));
+                        self.stats.rekeys_retransmitted += 1;
+                    }
+                    state.rekey_attempts = state.rekey_attempts.saturating_add(1);
+                    let shift = state.rekey_attempts.saturating_sub(1).min(4);
+                    let delay_ms = (REKEY_RETRY_BASE_MS << shift).min(REKEY_RETRY_MAX_MS);
+                    state.next_rekey_retry_at = Some(now + Duration::from_millis(delay_ms));
+                }
+                Ok(None) => {
+                    state.next_rekey_retry_at = None;
+                    state.rekey_attempts = 0;
+                }
+                Err(_) => {
+                    state.next_rekey_retry_at = None;
+                    self.stats.auth_failures += 1;
+                }
+            }
+        }
+        actions
     }
 
     /// Seal an outbound validated L3 packet into a `[0x02]` encrypted envelope for its destination peer.
     ///
-    /// Buffers up to `MAX_PENDING_TX_PER_PEER` packets while the 3-flight handshake is still
-    /// running and NEVER emits unencrypted plaintext frames.
+    /// - Enforces BOTH local firewall config AND authoritative credential `allowed_peer_cidrs`
+    ///   against the packet's actual inner destination IP family.
+    /// - Buffers up to `MAX_PENDING_TX_PER_PEER` packets while the 3-flight handshake or a hard
+    ///   epoch-cap PCS rekey completes — NEVER emits plaintext and NEVER drops `RekeyInit` behind
+    ///   a failing `seal()`.
     pub fn seal_outbound_l3(&mut self, pkt: &[u8]) -> Result<PqcOverlayActions, OutboundSealError> {
         let meta = parse_l3_packet(pkt, self.inner_mtu).map_err(OutboundSealError::Drop)?;
+        if !ip_allowed_by_policies(
+            &self.local_allowed_peer_cidrs,
+            &self.credential_allowed_peer_cidrs,
+            meta.dst,
+        ) {
+            self.stats.cidr_policy_dropped += 1;
+            return Err(OutboundSealError::Drop(DropReason::OutsideCidr));
+        }
         let Some(dst_peer_id) = self.peer_by_ip.get(&meta.dst).cloned() else {
             return Err(OutboundSealError::NoRoute);
         };
@@ -598,31 +755,72 @@ impl NativeOverlayPqcManager {
             return Err(OutboundSealError::NoRoute);
         };
         let mut actions = PqcOverlayActions::default();
-        let Some(ref mut session) = state.session else {
-            if state.pending_tx.len() >= MAX_PENDING_TX_PER_PEER {
-                return Err(OutboundSealError::Backpressure);
+        let (established, needs_rekey, at_hard_limit, has_pending) = match state.session {
+            None => {
+                if state.pending_tx.len() >= MAX_PENDING_TX_PER_PEER {
+                    return Err(OutboundSealError::Backpressure);
+                }
+                state.pending_tx.push_back(pkt.to_vec());
+                return Ok(actions);
             }
-            state.pending_tx.push_back(pkt.to_vec());
-            return Ok(actions);
+            Some(ref s) => (
+                s.is_established(),
+                s.needs_rekey(),
+                s.would_exceed_epoch(pkt.len()),
+                s.has_pending_rekey(),
+            ),
         };
-        if !session.is_established() {
+        if !established {
             return Err(OutboundSealError::Backpressure);
         }
-        if session.needs_rekey()
-            && !session.has_pending_rekey()
-            && let Ok(rk_init) = session.initiate_rekey()
-            && let Ok(env) = encode_overlay_pqc_envelope(&self.local_id, &dst_peer_id, &rk_init)
-        {
-            self.stats.rekeys_initiated += 1;
-            actions.envelopes.push((dst_peer_id.clone(), env));
+        let now = Instant::now();
+        if (needs_rekey || at_hard_limit) && !has_pending {
+            Self::maybe_start_rekey(&self.local_id, state, &mut self.stats, &mut actions, now);
         }
-        let ct = session
-            .seal(pkt)
-            .map_err(|_| OutboundSealError::Drop(DropReason::ExceedsMtu))?;
-        let env = encode_overlay_pqc_envelope(&self.local_id, &dst_peer_id, &ct)
-            .map_err(OutboundSealError::Drop)?;
-        actions.envelopes.push((dst_peer_id, env));
-        Ok(actions)
+        if at_hard_limit || !state.pending_tx.is_empty() {
+            if state.pending_tx.len() < MAX_PENDING_TX_PER_PEER {
+                state.pending_tx.push_back(pkt.to_vec());
+                return Ok(actions);
+            }
+            if !actions.envelopes.is_empty() {
+                actions.backpressure = true;
+                return Ok(actions);
+            }
+            return Err(OutboundSealError::Backpressure);
+        }
+        match state.session.as_mut().expect("checked session").seal(pkt) {
+            Ok(ct) => match encode_overlay_pqc_envelope(&self.local_id, &dst_peer_id, &ct) {
+                Ok(env) => {
+                    actions.envelopes.push((dst_peer_id, env));
+                    Ok(actions)
+                }
+                Err(reason) => {
+                    if actions.envelopes.is_empty() {
+                        Err(OutboundSealError::Drop(reason))
+                    } else {
+                        actions.dropped = Some(reason);
+                        Ok(actions)
+                    }
+                }
+            },
+            Err(TunnelError::EpochLimitReached(_)) => {
+                Self::maybe_start_rekey(&self.local_id, state, &mut self.stats, &mut actions, now);
+                if state.pending_tx.len() < MAX_PENDING_TX_PER_PEER {
+                    state.pending_tx.push_back(pkt.to_vec());
+                } else {
+                    actions.backpressure = true;
+                }
+                Ok(actions)
+            }
+            Err(_) => {
+                if actions.envelopes.is_empty() {
+                    Err(OutboundSealError::Drop(DropReason::ExceedsMtu))
+                } else {
+                    actions.dropped = Some(DropReason::ExceedsMtu);
+                    Ok(actions)
+                }
+            }
+        }
     }
 
     /// Decrypt, authenticate, and verify an inbound `[0x02]` binary datagram arriving via
@@ -671,17 +869,32 @@ impl NativeOverlayPqcManager {
         let plaintext = if let Some(ref mut session) = state.session {
             match session.open(env.payload) {
                 Ok(ReceivedFrame::Data(pt)) => pt,
-                Ok(ReceivedFrame::RekeyResponse { response_frame, .. }) => {
-                    self.stats.rekeys_completed += 1;
+                Ok(ReceivedFrame::RekeyResponse {
+                    new_epoch,
+                    response_frame,
+                }) => {
+                    state.rekey_attempts = 0;
+                    state.next_rekey_retry_at = None;
+                    if new_epoch > state.last_completed_rekey_epoch {
+                        state.last_completed_rekey_epoch = new_epoch;
+                        self.stats.rekeys_completed += 1;
+                    }
                     if let Ok(resp_env) =
                         encode_overlay_pqc_envelope(&self.local_id, &src_id, &response_frame)
                     {
                         actions.envelopes.push((src_id, resp_env));
                     }
+                    Self::flush_peer_pending(&self.local_id, state, &mut self.stats, &mut actions);
                     return actions;
                 }
-                Ok(ReceivedFrame::RekeyCompleted { .. }) => {
-                    self.stats.rekeys_completed += 1;
+                Ok(ReceivedFrame::RekeyCompleted { new_epoch }) => {
+                    state.rekey_attempts = 0;
+                    state.next_rekey_retry_at = None;
+                    if new_epoch > state.last_completed_rekey_epoch {
+                        state.last_completed_rekey_epoch = new_epoch;
+                        self.stats.rekeys_completed += 1;
+                    }
+                    Self::flush_peer_pending(&self.local_id, state, &mut self.stats, &mut actions);
                     return actions;
                 }
                 Ok(ReceivedFrame::RekeyIgnored) => return actions,
@@ -738,6 +951,15 @@ impl NativeOverlayPqcManager {
         };
         if !ip_matches {
             self.stats.spoofed_inner_ip_dropped += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        }
+        if !ip_allowed_by_policies(
+            &self.local_allowed_peer_cidrs,
+            &self.credential_allowed_peer_cidrs,
+            meta.src,
+        ) {
+            self.stats.cidr_policy_dropped += 1;
             actions.dropped = Some(DropReason::RxPolicyDenied);
             return actions;
         }
@@ -1350,6 +1572,8 @@ struct PendingRemoteUplink {
     identity: IdentityKeypair,
     relay_session_nonce: String,
     initial_peers: Vec<PeerInfo>,
+    local_allowed_cidrs: Vec<IpCidr>,
+    credential_allowed_cidrs: Vec<IpCidr>,
 }
 
 /// Prepared attachment ready to be committed into [`TunRegistry::commit_set_iff`] and then
@@ -1664,6 +1888,7 @@ impl NativeOverlayRuntime {
                 rem.identity,
                 rem.relay_session_nonce,
             )?;
+            pqc_mgr.set_peer_cidr_policies(rem.local_allowed_cidrs, rem.credential_allowed_cidrs);
 
             if let Err(e) = self.switch.register_port(
                 binding.endpoint_id.clone(),
@@ -1692,9 +1917,10 @@ impl NativeOverlayRuntime {
             }
 
             // Seed initial peers from `Welcome` and enqueue `pqc_hello` signals where we initiate.
+            let mut pending_ws_control: VecDeque<Vec<u8>> = VecDeque::new();
             for peer in rem.initial_peers {
                 let actions = pqc_mgr.on_peer_joined(peer);
-                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx, &mut pending_ws_control);
             }
 
             let writer_task = tokio::spawn(async move {
@@ -1728,13 +1954,28 @@ impl NativeOverlayRuntime {
             let rx_ep = binding.endpoint_id.clone();
             let pqc_task = tokio::spawn(async move {
                 let mut hangup_errno = Errno::ENOTCONN;
+                let mut rekey_ticker =
+                    tokio::time::interval(Duration::from_millis(REKEY_RETRY_BASE_MS));
+                rekey_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                rekey_ticker.tick().await;
                 loop {
+                    drain_pending_ws_control(&mut pending_ws_control, &ws_out_tx);
                     tokio::select! {
+                        _ = rekey_ticker.tick() => {
+                            let actions = pqc_mgr.poll_rekey_retransmits(Instant::now());
+                            emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx, &mut pending_ws_control);
+                        }
                         maybe_tx = remote_rx.recv() => {
                             let Some(pkt) = maybe_tx else { break };
                             match pqc_mgr.seal_outbound_l3(&pkt) {
                                 Ok(actions) => {
-                                    emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                    if let Some(reason) = actions.dropped {
+                                        let _ = rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
+                                            tun_id,
+                                            reason,
+                                        });
+                                    }
+                                    emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx, &mut pending_ws_control);
                                 }
                                 Err(OutboundSealError::Drop(reason)) => {
                                     let _ = rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
@@ -1773,21 +2014,21 @@ impl NativeOverlayRuntime {
                                             reason,
                                         });
                                     }
-                                    emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                    emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx, &mut pending_ws_control);
                                 }
                                 WsClientMessage::Text(txt) => {
                                     if let Ok(frame) = serde_json::from_str::<OverlayServerFrame>(&txt) {
                                         match frame {
                                             OverlayServerFrame::PeerJoined(peer) => {
                                                 let actions = pqc_mgr.on_peer_joined(peer);
-                                                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx, &mut pending_ws_control);
                                             }
                                             OverlayServerFrame::PeerLeft { endpoint_id, .. } => {
                                                 pqc_mgr.on_peer_left(&endpoint_id);
                                             }
                                             OverlayServerFrame::Signal { from_endpoint_id, payload } => {
                                                 let actions = pqc_mgr.on_signal(&from_endpoint_id, &payload);
-                                                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx, &mut pending_ws_control);
                                             }
                                             OverlayServerFrame::Error { errno, .. } => {
                                                 if !matches!(errno, Errno::EAGAIN | Errno::EINTR) {
@@ -2067,6 +2308,7 @@ impl NativeOverlayRuntime {
                         if let Ok(OverlayServerFrame::Welcome {
                             mtu: welcome_mtu,
                             relay_session_nonce,
+                            allowed_peer_cidrs: welcome_allowed_cidrs,
                             peers,
                             ..
                         }) = serde_json::from_str(&txt)
@@ -2080,7 +2322,11 @@ impl NativeOverlayRuntime {
                             if decoded.len() < 16 {
                                 return Err(Errno::EINVAL);
                             }
-                            return Ok((welcome_mtu, nonce, peers));
+                            if welcome_allowed_cidrs.len() > OVERLAY_MAX_PEER_CIDRS {
+                                return Err(Errno::EINVAL);
+                            }
+                            let cred_cidrs = parse_allowed_cidrs(&welcome_allowed_cidrs)?;
+                            return Ok((welcome_mtu, nonce, cred_cidrs, peers));
                         }
                         if let Ok(OverlayServerFrame::Error { errno, .. }) =
                             serde_json::from_str(&txt)
@@ -2096,21 +2342,31 @@ impl NativeOverlayRuntime {
             }
         })
         .await;
-        let (welcome_mtu, relay_session_nonce, initial_peers) = match welcome_res {
-            Ok(Ok(v)) => v,
-            Ok(Err(e)) => {
-                spawn_detach_request(detach);
-                return Err(e);
-            }
-            Err(_) => {
-                spawn_detach_request(detach);
-                return Err(Errno::ETIMEDOUT);
-            }
+        let (welcome_mtu, relay_session_nonce, credential_allowed_cidrs, initial_peers) =
+            match welcome_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    spawn_detach_request(detach);
+                    return Err(e);
+                }
+                Err(_) => {
+                    spawn_detach_request(detach);
+                    return Err(Errno::ETIMEDOUT);
+                }
+            };
+
+        let Some(effective_cidrs) = intersect_peer_cidrs(&allowed_cidrs, &credential_allowed_cidrs)
+        else {
+            spawn_detach_request(detach);
+            return Err(Errno::EACCES);
         };
 
         let cidr_v6 = ipv6.map(|_| derive_tenant_v6_cidr(&attached.tenant));
-        let outer_mtu = attached.mtu.min(welcome_mtu).clamp(TUN_MIN_MTU, TUN_MAX_MTU);
-        let eff_mtu = effective_pqc_inner_mtu(outer_mtu, attached.endpoint_id.len());
+        let outer_mtu = attached.mtu.min(welcome_mtu);
+        let Some(eff_mtu) = checked_pqc_inner_mtu(outer_mtu, attached.endpoint_id.len()) else {
+            spawn_detach_request(detach);
+            return Err(Errno::EINVAL);
+        };
         Ok(PendingNativeAttach {
             binding: TunBinding {
                 tenant: attached.tenant,
@@ -2125,7 +2381,7 @@ impl NativeOverlayRuntime {
                 mtu: eff_mtu,
                 max_mtu: eff_mtu,
                 lease_id: attached.lease_id,
-                allowed_peer_cidrs: allowed_cidrs,
+                allowed_peer_cidrs: effective_cidrs,
             },
             remote: Some(PendingRemoteUplink {
                 ws,
@@ -2134,6 +2390,8 @@ impl NativeOverlayRuntime {
                 identity,
                 relay_session_nonce,
                 initial_peers,
+                local_allowed_cidrs: allowed_cidrs,
+                credential_allowed_cidrs,
             }),
             host_tun_file: None,
         })
@@ -2370,18 +2628,53 @@ fn open_linux_host_tun(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+fn is_rekey_control_envelope(envelope: &[u8]) -> bool {
+    decode_overlay_pqc_envelope(envelope)
+        .ok()
+        .and_then(|env| env.payload.first().copied())
+        .is_some_and(|t| matches!(t, FRAME_REKEY_INIT | FRAME_REKEY_RESP))
+}
+
+fn drain_pending_ws_control(
+    pending: &mut VecDeque<Vec<u8>>,
+    ws_out_tx: &mpsc::Sender<RemoteWsOut>,
+) {
+    while let Some(front) = pending.front() {
+        match ws_out_tx.try_send(RemoteWsOut::Binary(front.clone())) {
+            Ok(()) => {
+                let _ = pending.pop_front();
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 fn emit_pqc_ws_actions(
     mgr: &mut NativeOverlayPqcManager,
     actions: PqcOverlayActions,
     ws_out_tx: &mpsc::Sender<RemoteWsOut>,
+    pending_ws_control: &mut VecDeque<Vec<u8>>,
 ) {
+    drain_pending_ws_control(pending_ws_control, ws_out_tx);
     for sig in actions.signals {
         if let Ok(txt) = serde_json::to_string(&sig) {
             let _ = ws_out_tx.try_send(RemoteWsOut::Text(txt));
         }
     }
     for (dst_peer_id, env) in actions.envelopes {
-        let _ = mgr.dispatch_envelope(&dst_peer_id, env, Some(ws_out_tx));
+        let is_ctrl = is_rekey_control_envelope(&env);
+        if is_ctrl {
+            if (!pending_ws_control.is_empty()
+                || mgr
+                    .dispatch_envelope(&dst_peer_id, env.clone(), Some(ws_out_tx))
+                    .is_none())
+                && pending_ws_control.len() < MAX_PENDING_WS_CONTROL
+            {
+                pending_ws_control.push_back(env);
+            }
+        } else {
+            let _ = mgr.dispatch_envelope(&dst_peer_id, env, Some(ws_out_tx));
+        }
     }
 }
 
@@ -2390,6 +2683,41 @@ fn parse_allowed_cidrs(entries: &[String]) -> Result<Vec<IpCidr>, Errno> {
         .iter()
         .map(|s| IpCidr::parse(s).ok_or(Errno::EINVAL))
         .collect()
+}
+
+/// Strictly check `ip` against BOTH local firewall config and authoritative server credential
+/// CIDR allowlists for `ip`'s actual IP family (`V4` vs `V6`).
+fn ip_allowed_by_policies(local: &[IpCidr], credential: &[IpCidr], ip: IpAddr) -> bool {
+    let local_ok = local.is_empty() || local.iter().any(|c| c.contains(ip));
+    let cred_ok = credential.is_empty() || credential.iter().any(|c| c.contains(ip));
+    local_ok && cred_ok
+}
+
+/// Intersect local and credential `allowed_peer_cidrs` lists monotonically.
+/// Returns `None` (fail closed!) when both lists are non-empty and share NO common CIDR overlap
+/// (never collapsing a disjoint intersection into an empty allow-all list).
+fn intersect_peer_cidrs(local: &[IpCidr], credential: &[IpCidr]) -> Option<Vec<IpCidr>> {
+    if local.is_empty() {
+        return Some(credential.to_vec());
+    }
+    if credential.is_empty() {
+        return Some(local.to_vec());
+    }
+    let mut out = Vec::new();
+    for lc in local {
+        for cc in credential {
+            if let Some(inter) = lc.intersect(*cc)
+                && !out.contains(&inter)
+            {
+                out.push(inter);
+            }
+        }
+    }
+    if out.is_empty() || out.len() > OVERLAY_MAX_PEER_CIDRS {
+        None
+    } else {
+        Some(out)
+    }
 }
 
 #[test]
@@ -2481,8 +2809,8 @@ mod pqc_overlay_tests {
         let ip_b = Ipv4Addr::new(10, 64, 10, 3);
         let ip6_a: Ipv6Addr = "fd50:6f73:1111:2222::2".parse().unwrap();
         let ip6_b: Ipv6Addr = "fd50:6f73:1111:2222::3".parse().unwrap();
-        let inner_mtu = effective_pqc_inner_mtu(1420, "ep_alpha".len());
-        assert_eq!(inner_mtu, 1292);
+        let inner_mtu = abi::overlay::effective_pqc_inner_mtu(1420, "ep_alpha".len());
+        assert_eq!(inner_mtu, 1132);
 
         let id_a = IdentityKeypair::generate().unwrap();
         let id_b = IdentityKeypair::generate().unwrap();
@@ -2811,5 +3139,173 @@ mod pqc_overlay_tests {
         assert!(c.on_peer_joined(bad_nonce).signals.is_empty());
         assert!(!c.peers.contains_key("ep_beta"));
         let _ = ip_c;
+    }
+
+    fn connect_pair(
+        a: &mut NativeOverlayPqcManager,
+        b: &mut NativeOverlayPqcManager,
+        ip_a: Ipv4Addr,
+        ip_b: Ipv4Addr,
+        ip6_a: Ipv6Addr,
+        ip6_b: Ipv6Addr,
+        nonce_b64: &str,
+    ) {
+        b.on_peer_joined(peer_info_for("ep_alpha", ip_a, Some(ip6_a), a, nonce_b64));
+        let f1 = a.on_peer_joined(peer_info_for("ep_beta", ip_b, Some(ip6_b), b, nonce_b64));
+        let OverlayClientFrame::Signal { payload: m1, .. } = &f1.signals[0] else {
+            panic!();
+        };
+        let f2 = b.on_signal("ep_alpha", m1);
+        let OverlayClientFrame::Signal { payload: m2, .. } = &f2.signals[0] else {
+            panic!();
+        };
+        let f3 = a.on_signal("ep_beta", m2);
+        let OverlayClientFrame::Signal { payload: m3, .. } = &f3.signals[0] else {
+            panic!();
+        };
+        b.on_signal("ep_alpha", m3);
+    }
+
+    #[test]
+    fn h3_native_overlay_enforces_local_and_credential_cidrs_per_ip_family() {
+        let (mut a, mut b, ip_a, ip_b, ip6_a, ip6_b, nonce_b64) = make_peer_pair();
+        connect_pair(&mut a, &mut b, ip_a, ip_b, ip6_a, ip6_b, &nonce_b64);
+
+        // Intersecting disjoint non-empty local and credential CIDR lists MUST fail closed (`None`)!
+        assert_eq!(
+            intersect_peer_cidrs(
+                &[IpCidr::parse("10.64.10.2/32").unwrap()],
+                &[IpCidr::parse("10.64.10.3/32").unwrap()],
+            ),
+            None
+        );
+        assert_eq!(
+            intersect_peer_cidrs(
+                &[IpCidr::parse("10.64.10.0/24").unwrap()],
+                &[IpCidr::parse("10.64.10.3/32").unwrap()],
+            ),
+            Some(vec![IpCidr::parse("10.64.10.3/32").unwrap()])
+        );
+
+        // Peer B has unrestricted local config (`[]`) and IPv6-only authoritative credential CIDR.
+        b.set_peer_cidr_policies(vec![], vec![IpCidr::parse("fd50:6f73:1111:2222::/64").unwrap()]);
+
+        // Peer A sends IPv4 packet -> Peer B decrypts and DROPS it (violates IPv6-only credential policy).
+        let v4_pkt = build_ipv4_packet(ip_a, ip_b, 17, 64, b"v4-denied-by-cred");
+        let v4_env = a.seal_outbound_l3(&v4_pkt).unwrap().envelopes.pop().unwrap().1;
+        let rx_v4 = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &v4_env);
+        assert!(rx_v4.inbound_l3.is_none());
+        assert_eq!(rx_v4.dropped, Some(DropReason::RxPolicyDenied));
+        assert_eq!(b.stats().cidr_policy_dropped, 1);
+
+        // Peer B trying to send IPv4 egress is ALSO blocked before sealing!
+        let v4_out = build_ipv4_packet(ip_b, ip_a, 17, 64, b"v4-egress-denied");
+        assert_eq!(
+            b.seal_outbound_l3(&v4_out).unwrap_err(),
+            OutboundSealError::Drop(DropReason::OutsideCidr)
+        );
+
+        // IPv6 traffic in BOTH directions succeeds cleanly!
+        let v6_a_to_b = make_ipv6_packet(ip6_a, ip6_b, b"v6-allowed");
+        let v6_env = a.seal_outbound_l3(&v6_a_to_b).unwrap().envelopes.pop().unwrap().1;
+        let rx_v6 = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &v6_env);
+        assert_eq!(rx_v6.inbound_l3.unwrap().packet, v6_a_to_b);
+
+        let v6_b_to_a = make_ipv6_packet(ip6_b, ip6_a, b"v6-reply-allowed");
+        let v6_rep = b.seal_outbound_l3(&v6_b_to_a).unwrap().envelopes.pop().unwrap().1;
+        let rx_rep = a.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &v6_rep);
+        assert_eq!(rx_rep.inbound_l3.unwrap().packet, v6_b_to_a);
+
+        // Disjoint local (IPv4-only) + credential (IPv6-only) denies BOTH IPv4 and IPv6!
+        b.set_peer_cidr_policies(
+            vec![IpCidr::parse("10.64.10.0/24").unwrap()],
+            vec![IpCidr::parse("fd50:6f73:1111:2222::/64").unwrap()],
+        );
+        assert_eq!(
+            b.seal_outbound_l3(&v6_b_to_a).unwrap_err(),
+            OutboundSealError::Drop(DropReason::OutsideCidr)
+        );
+        assert_eq!(
+            b.seal_outbound_l3(&v4_out).unwrap_err(),
+            OutboundSealError::Drop(DropReason::OutsideCidr)
+        );
+    }
+
+    #[test]
+    fn h4_and_h5_native_overlay_rekey_at_epoch_cap_flushes_and_retransmits_over_ws_only() {
+        let (mut a, mut b, ip_a, ip_b, ip6_a, ip6_b, nonce_b64) = make_peer_pair();
+        connect_pair(&mut a, &mut b, ip_a, ip_b, ip6_a, ip6_b, &nonce_b64);
+
+        // Attach direct WebRTC DC + WebTransport on `a` to prove rekey control frames STILL route
+        // strictly over reliable `OverlayRelay` WebSocket (never over lossy WebRTC/WT!).
+        let (rtc_tx, mut rtc_rx) = mpsc::channel(8);
+        let (wt_tx, mut wt_rx) = mpsc::channel(8);
+        let (ws_tx, mut ws_rx) = mpsc::channel(8);
+        a.attach_webrtc_peer("ep_beta".into(), rtc_tx);
+        a.attach_webtransport(wt_tx, Some(4096));
+
+        // Drive `a`'s session right up to the HARD record cap (MAX_RECORDS_PER_EPOCH).
+        a.peers
+            .get_mut("ep_beta")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .tighten_send_epoch_usage(pqc_tunnel::MAX_RECORDS_PER_EPOCH, 1024);
+
+        // Sealing an outbound packet at the hard cap MUST emit `RekeyInit` independently AND
+        // retain the application packet without returning an error or dropping `RekeyInit`!
+        let pending_pkt = build_ipv4_packet(ip_a, ip_b, 17, 64, b"queued-at-epoch-cap");
+        let actions = a.seal_outbound_l3(&pending_pkt).expect("must not stall at cap");
+        assert_eq!(actions.envelopes.len(), 1, "expected standalone RekeyInit envelope");
+        let (dst, rk_init_1) = actions.envelopes.into_iter().next().unwrap();
+        assert_eq!(dst, "ep_beta");
+        assert!(is_rekey_control_envelope(&rk_init_1));
+
+        // Verify dispatch routes `RekeyInit` strictly to `RelayWebSocket` even when WebRTC is open!
+        assert_eq!(
+            a.dispatch_envelope("ep_beta", rk_init_1.clone(), Some(&ws_tx)),
+            Some(OverlayDatagramPath::RelayWebSocket)
+        );
+        assert!(rtc_rx.try_recv().is_err(), "RekeyInit must NEVER use lossy WebRTC DC");
+        assert!(wt_rx.try_recv().is_err(), "RekeyInit must NEVER use lossy WebTransport");
+        assert!(ws_rx.try_recv().is_ok());
+
+        // Responder processes `rk_init_1` and rotates to epoch 1, but its FIRST `RekeyResp` is LOST!
+        let lost_resp = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &rk_init_1);
+        assert_eq!(lost_resp.envelopes.len(), 1);
+        assert!(is_rekey_control_envelope(&lost_resp.envelopes[0].1));
+        assert_eq!(b.peer_epochs("ep_alpha"), Some((1, 1)));
+        assert_eq!(a.peer_epochs("ep_beta"), Some((0, 0)));
+
+        // Initiator backoff timer fires -> retransmits `RekeyInit` with same `ek_new`, fresh nonce!
+        let retry_actions = a.poll_rekey_retransmits(Instant::now() + Duration::from_secs(1));
+        assert_eq!(retry_actions.envelopes.len(), 1);
+        let rk_init_2 = &retry_actions.envelopes[0].1;
+        assert_ne!(rk_init_1, *rk_init_2);
+        assert_eq!(a.stats().rekeys_retransmitted, 1);
+
+        // Responder serves cached `RekeyResp` WITHOUT re-rotating (stays at epoch 1)!
+        let cached_resp_actions =
+            b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, rk_init_2);
+        assert_eq!(cached_resp_actions.envelopes.len(), 1);
+        assert_eq!(b.peer_epochs("ep_alpha"), Some((1, 1)));
+        let rk_resp_2 = &cached_resp_actions.envelopes[0].1;
+
+        // Initiator receives `rk_resp_2` -> rotates to epoch 1 AND auto-flushes `pending_pkt`!
+        let done_actions =
+            a.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, rk_resp_2);
+        assert_eq!(a.peer_epochs("ep_beta"), Some((1, 1)));
+        assert_eq!(
+            done_actions.envelopes.len(),
+            1,
+            "buffered packet must flush automatically after rotation completes"
+        );
+        let delivered = b.open_inbound_datagram(
+            OverlayDatagramPath::RelayWebSocket,
+            None,
+            &done_actions.envelopes[0].1,
+        );
+        assert_eq!(delivered.inbound_l3.unwrap().packet, pending_pkt);
     }
 }

@@ -60,6 +60,11 @@ test('pqc-tunnel WASM: pinned, TOFU, piggybacked ClientFinished, replay cache, P
   assert.ok(!msg1B64.includes('='));
   assert.deepEqual(mod.wasm_decode_base64url(msg1B64), msg1);
 
+  // Cacheless `WasmTunnelResponder.accept()` shortcut MUST be removed so every caller
+  // supplies a shared `WasmNonceReplayCache` via `accept_with_cache(...)`.
+  assert.equal(mod.WasmTunnelResponder.accept, undefined);
+  assert.equal(typeof mod.WasmTunnelResponder.accept_with_cache, 'function');
+
   const resp = mod.WasmTunnelResponder.accept_with_cache(
     idR.seed.slice(),
     prologue,
@@ -164,16 +169,35 @@ test('pqc-tunnel WASM: pinned, TOFU, piggybacked ClientFinished, replay cache, P
   const e0InFlight1 = dSessI.seal(enc.encode('e0-inflight-1'));
   const e0InFlight2 = dSessI.seal(enc.encode('e0-inflight-2'));
 
-  // Rekey 0 -> 1
+  // Rekey 0 -> 1 with simulated RekeyResp drop + retransmit recovery (H5)!
+  assert.equal(dSessI.retransmit_rekey(), undefined);
+  assert.equal(dSessI.would_exceed_epoch(64), false);
   const rk1Init = dSessI.initiate_rekey();
-  const rk1Resp = dSessR.open(rk1Init);
+  const rk1RespLost = dSessR.open(rk1Init);
+  assert.equal(rk1RespLost.kind, 'rekey_response');
+  assert.equal(rk1RespLost.new_epoch, 1);
+  // Retransmit pending RekeyInit -> responder re-seals cached ct_new without re-rotating!
+  const rk1InitRetry = dSessI.retransmit_rekey();
+  assert.ok(rk1InitRetry instanceof Uint8Array);
+  assert.equal(rk1InitRetry.length, 29 + 1568);
+  assert.notDeepEqual(rk1InitRetry, rk1Init);
+  const rk1Resp = dSessR.open(rk1InitRetry);
   assert.equal(rk1Resp.kind, 'rekey_response');
   assert.equal(rk1Resp.new_epoch, 1);
+  assert.equal(dSessR.send_epoch(), 1);
   const rk1Done = dSessI.open(rk1Resp.response_frame);
   assert.equal(rk1Done.kind, 'rekey_completed');
   assert.equal(rk1Done.new_epoch, 1);
   assert.equal(dSessI.send_epoch(), 1);
   assert.equal(dSessR.send_epoch(), 1);
+  assert.equal(dSessI.retransmit_rekey(), undefined);
+  // Late duplicate original RekeyResp resolves cleanly to rekey_ignored.
+  assert.equal(dSessI.open(rk1RespLost.response_frame).kind, 'rekey_ignored');
+
+  // Oversized control frame fails exact 1597-byte check before AEAD.
+  const badCtrl = new Uint8Array(29 + 2048);
+  badCtrl[0] = 0x11;
+  assert.throws(() => dSessR.open(badCtrl), /1597/);
 
   // In-flight epoch 0 datagram still works in epoch 1
   assert.equal(dec.decode(dSessR.open(e0InFlight1).plaintext), 'e0-inflight-1');

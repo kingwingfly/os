@@ -52,17 +52,27 @@ pub const OVERLAY_PQC_FRAME_OVERHEAD: u16 = 29;
 /// Maximum single endpoint ID length carried inside an `[0x02]` relay envelope (bytes).
 pub const OVERLAY_ENDPOINT_ID_MAX_LEN: usize = 128;
 
-/// Conservative `[0x02]` envelope header budget (tag + 2 length bytes + 2 × 48B endpoint IDs).
-pub const OVERLAY_PQC_ENVELOPE_HEADER_BUDGET: u16 = 3 + 2 * 48;
+/// Exact worst-case `[0x02]` envelope header budget in bytes:
+/// `[0x02: 1][src_id_len: 1][src_id: <= 128][dst_id_len: 1][dst_id: <= 128] = 259` B.
+pub const OVERLAY_PQC_ENVELOPE_HEADER_BUDGET: u16 =
+    1 + 1 + (OVERLAY_ENDPOINT_ID_MAX_LEN as u16) + 1 + (OVERLAY_ENDPOINT_ID_MAX_LEN as u16);
 
-/// Default total inner-MTU reduction for Pure-PQC overlay datagrams (`99` envelope + `29` AEAD = `128` B).
+/// Exact worst-case total inner-MTU overhead for Pure-PQC overlay datagrams
+/// (`259` B max `[0x02]` envelope header + `29` B `pqc-tunnel` AEAD overhead = `288` B).
 pub const OVERLAY_PQC_MTU_OVERHEAD: u16 =
     OVERLAY_PQC_ENVELOPE_HEADER_BUDGET + OVERLAY_PQC_FRAME_OVERHEAD;
 
 /// Hard byte ceiling on a single `[0x02]` binary frame accepted by `OverlayRelay` DO
-/// (covers `TUN_MAX_MTU` + piggybacked `ClientFinished` + AEAD overhead + 2 × 128B IDs,
-/// as well as 1568B ML-KEM-1024 PCS `RekeyInit`/`RekeyResp` frames).
+/// (comfortably covers `TUN_MAX_MTU` + piggybacked 49B `ClientFinished` + worst-case 288B
+/// envelope/AEAD overhead = `1837` B, as well as 1568B ML-KEM-1024 PCS `RekeyInit`/`RekeyResp`
+/// + 288B overhead = `1856` B).
 pub const OVERLAY_MAX_PQC_DATAGRAM_BYTES: usize = 2048;
+
+const _: () = assert!(
+    (TUN_MAX_MTU as usize) + (OVERLAY_PQC_MTU_OVERHEAD as usize) + 49
+        <= OVERLAY_MAX_PQC_DATAGRAM_BYTES
+);
+const _: () = assert!(1568 + (OVERLAY_PQC_MTU_OVERHEAD as usize) <= OVERLAY_MAX_PQC_DATAGRAM_BYTES);
 
 /// Canonical FIPS 204 ML-DSA-87 encoded public key length (bytes).
 pub const OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
@@ -967,6 +977,11 @@ pub enum OverlayServerFrame {
         /// `pqc_tunnel::build_prologue("overlay", ...)`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay_session_nonce: Option<String>,
+        /// Authoritative effective credential `allowed_peer_cidrs` policy propagated from the
+        /// server-verified relay ticket (empty = full tenant subnet; non-empty = strict
+        /// per-IP-family egress destination AND ingress source allowlist).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_peer_cidrs: Vec<String>,
         peers: Vec<PeerInfo>,
     },
     PeerJoined(PeerInfo),
@@ -1013,19 +1028,29 @@ pub fn valid_overlay_envelope_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-'))
 }
 
-/// Lower inner TUN MTU by `[0x02]` envelope header + `pqc-tunnel` `FRAME_OVERHEAD` (`29` B),
-/// clamped to `[TUN_MIN_MTU, TUN_MAX_MTU]` (`1280..=1500`) so RFC 8200 minimum holds.
+/// Compute the exact inner TUN MTU ceiling guaranteeing that an encrypted `[0x02]` envelope
+/// fits within `min(outer_mtu, OVERLAY_MAX_PQC_DATAGRAM_BYTES)` even for worst-case
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN` (`128` B) source and destination endpoint IDs
+/// (`1 + 1 + 128 + 1 + 128 + 29 = 288` B overhead).
+///
+/// NEVER reports an inner MTU above `outer_mtu.saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)`
+/// (returns `0` if `local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_mtu <= 288`).
 pub fn effective_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> u16 {
-    let clamped_outer = outer_mtu.clamp(TUN_MIN_MTU, TUN_MAX_MTU);
-    let src_budget = local_id_len.clamp(48, OVERLAY_ENDPOINT_ID_MAX_LEN) as u16;
-    let dst_budget = 48u16;
-    let overhead = 3u16
-        .saturating_add(src_budget)
-        .saturating_add(dst_budget)
-        .saturating_add(OVERLAY_PQC_FRAME_OVERHEAD);
+    if local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
+        return 0;
+    }
+    let clamped_outer = outer_mtu.min(OVERLAY_MAX_PQC_DATAGRAM_BYTES as u16);
     clamped_outer
-        .saturating_sub(overhead)
-        .clamp(TUN_MIN_MTU, clamped_outer)
+        .saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)
+        .min(TUN_MAX_MTU)
+}
+
+/// Checked variant of [`effective_pqc_inner_mtu`] returning `None` when `local_id_len` exceeds
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_mtu` cannot fit at least a 68-byte minimum IPv4
+/// packet (RFC 791) plus the exact 288-byte worst-case `[0x02]` PQC envelope overhead.
+pub fn checked_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> Option<u16> {
+    let inner = effective_pqc_inner_mtu(outer_mtu, local_id_len);
+    (inner >= 68).then_some(inner)
 }
 
 /// Decoded Wave D Pure-PQC overlay binary envelope (`[0x02]`).
@@ -1271,11 +1296,80 @@ mod tests {
             Err(DropReason::ExceedsMtu)
         );
 
-        // MTU lowering subtracts envelope + 29B AEAD overhead while respecting RFC 8200 min 1280.
-        assert_eq!(effective_pqc_inner_mtu(1420, 27), 1292);
-        assert_eq!(effective_pqc_inner_mtu(1500, 27), 1372);
-        assert_eq!(effective_pqc_inner_mtu(1280, 27), 1280);
-        assert_eq!(effective_pqc_inner_mtu(1420, 64), 1280);
+        // Exact worst-case envelope overhead (`1 + 1 + 128 + 1 + 128 + 29 = 288` B) — NEVER
+        // reports an inner MTU above `outer_mtu - OVERLAY_PQC_MTU_OVERHEAD`!
+        assert_eq!(OVERLAY_PQC_ENVELOPE_HEADER_BUDGET, 259);
+        assert_eq!(OVERLAY_PQC_MTU_OVERHEAD, 288);
+        assert_eq!(effective_pqc_inner_mtu(1420, 27), 1132);
+        assert_eq!(effective_pqc_inner_mtu(1500, 27), 1212);
+        assert_eq!(effective_pqc_inner_mtu(1280, 27), 992);
+        assert_eq!(effective_pqc_inner_mtu(1420, 64), 1132);
+        assert_eq!(effective_pqc_inner_mtu(1568, 128), 1280);
+        assert_eq!(effective_pqc_inner_mtu(1788, 128), 1500);
+        assert_eq!(effective_pqc_inner_mtu(2048, 128), 1500);
+        assert_eq!(effective_pqc_inner_mtu(288, 27), 0);
+        assert_eq!(effective_pqc_inner_mtu(200, 27), 0);
+        assert_eq!(effective_pqc_inner_mtu(1420, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
+        assert_eq!(checked_pqc_inner_mtu(288 + 67, 27), None);
+        assert_eq!(checked_pqc_inner_mtu(288 + 68, 27), Some(68));
+
+        // Prove worst-case 128B src + 128B dst + inner_mtu + 29B AEAD fits strictly <= outer_mtu
+        // AND <= OVERLAY_MAX_PQC_DATAGRAM_BYTES!
+        let max_src = "s".repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
+        let max_dst = "d".repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
+        for outer in [1280u16, 1420, 1500, 1568, 1788, 2048] {
+            let inner = effective_pqc_inner_mtu(outer, max_src.len());
+            let sealed_len = usize::from(inner) + usize::from(OVERLAY_PQC_FRAME_OVERHEAD);
+            let env = encode_overlay_pqc_envelope(&max_src, &max_dst, &vec![0x10u8; sealed_len])
+                .expect("worst-case envelope must fit OVERLAY_MAX_PQC_DATAGRAM_BYTES");
+            assert!(
+                env.len() <= usize::from(outer),
+                "envelope {} B exceeded outer MTU {outer} B",
+                env.len()
+            );
+            assert!(env.len() <= OVERLAY_MAX_PQC_DATAGRAM_BYTES);
+        }
+
+        // `Welcome.allowed_peer_cidrs` defaults cleanly when omitted and round-trips when set.
+        let legacy_welcome = serde_json::json!({
+            "kind": "welcome",
+            "version": 1,
+            "tenant": "u1000",
+            "network": "default",
+            "endpoint_id": "ep_a",
+            "ip": "10.64.10.2",
+            "cidr": "10.64.10.0/24",
+            "gateway": "10.64.10.1",
+            "mtu": 1420,
+            "lease_id": 1,
+            "peers": []
+        });
+        let parsed_legacy: OverlayServerFrame = serde_json::from_value(legacy_welcome).unwrap();
+        let OverlayServerFrame::Welcome {
+            allowed_peer_cidrs, ..
+        } = parsed_legacy
+        else {
+            panic!("expected Welcome");
+        };
+        assert!(allowed_peer_cidrs.is_empty());
+
+        let policy_welcome = OverlayServerFrame::Welcome {
+            version: 1,
+            tenant: "u1000".into(),
+            network: "default".into(),
+            endpoint_id: "ep_a".into(),
+            ip: "10.64.10.2".into(),
+            cidr: "10.64.10.0/24".into(),
+            gateway: "10.64.10.1".into(),
+            mtu: 1420,
+            lease_id: 1,
+            relay_session_nonce: Some("abc".into()),
+            allowed_peer_cidrs: vec!["fd50:6f73:1111:2222::/64".into()],
+            peers: vec![],
+        };
+        let encoded_w = serde_json::to_string(&policy_welcome).unwrap();
+        let decoded_w: OverlayServerFrame = serde_json::from_str(&encoded_w).unwrap();
+        assert_eq!(decoded_w, policy_welcome);
         assert_eq!(overlay_channel_id("u1000", "default"), "u1000/default");
     }
 }
