@@ -808,6 +808,34 @@ pub(crate) fn principal_can_write_volume(
     }
 }
 
+pub(crate) fn principal_can_write_tenant_volume(
+    db: &Db,
+    tenant: &str,
+    volume: &str,
+    uid: u32,
+    sa_principal: Option<&str>,
+) -> bool {
+    let Some(sa) = sa_principal else {
+        return user_can_write_tenant_volume(db, uid, tenant, volume);
+    };
+    if !abi::auth_v2::valid_id(volume) {
+        return false;
+    }
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return false;
+    };
+    let Some(org) = get_org_by_slug(db, slug) else {
+        return false;
+    };
+    let Ok(sr) = get_sysroot_by_volume(db, &org.id, volume) else {
+        return false;
+    };
+    if sr.is_none() && volume.starts_with("sr_") {
+        return false;
+    }
+    principal_can_write_volume(db, &org.id, slug, sr.as_ref(), uid, Some(sa))
+}
+
 pub(crate) fn user_can_write_tenant_volume(db: &Db, uid: u32, tenant: &str, volume: &str) -> bool {
     if is_guest_id(uid) || !abi::auth_v2::valid_id(volume) {
         return false;
@@ -1582,14 +1610,15 @@ pub(crate) fn delete_pending_volume_revocation(db: &mut Db, id: &str) {
 }
 
 /// Replay and drain every pending revocation outbox row for `(tenant, volume_id)` to the tenant's
-/// `StorageVolume` DO, deleting each row **strictly** after a confirmed HTTP `200`. Fails closed
+/// `StorageVolume` DO, deleting each row **strictly** after a confirmed HTTP `200`, and returning
+/// every per-volume [`crate::storage_do::SkippedRotationHandoff`] reported by the DO. Fails closed
 /// on any delivery error so callers like `verify-volume` refuse to issue new grants.
-pub(crate) async fn drain_pending_volume_revocations(
+pub(crate) async fn drain_pending_volume_revocations_with_outcome(
     env: &Env,
     state: &State,
     tenant: &str,
     volume_id: Option<&str>,
-) -> Result<()> {
+) -> Result<Vec<crate::storage_do::SkippedRotationHandoff>> {
     let t_owned = tenant.to_owned();
     let v_owned = volume_id.map(str::to_owned);
     let rows = crate::db::transact(state, move |db| {
@@ -1598,17 +1627,33 @@ pub(crate) async fn drain_pending_volume_revocations(
             false,
         )
     })?;
+    let mut skipped = Vec::new();
     for row in rows {
         let cmd: crate::storage_do::RevokeMemberKeysCmd = serde_json::from_str(&row.payload_json)
             .map_err(|e| Error::RustError(format!("corrupt pending revocation {}: {e}", row.id)))?;
-        crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd).await?;
+        let outcome = crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd).await?;
+        skipped.extend(outcome.skipped_handoffs);
         let id_owned = row.id;
         crate::db::transact(state, move |db| {
             delete_pending_volume_revocation(db, &id_owned);
             ((), true)
         })?;
     }
-    Ok(())
+    Ok(skipped)
+}
+
+/// Replay and drain every pending revocation outbox row for `(tenant, volume_id)` to the tenant's
+/// `StorageVolume` DO, deleting each row **strictly** after a confirmed HTTP `200`. Fails closed
+/// on any delivery error so callers like `verify-volume` refuse to issue new grants.
+pub(crate) async fn drain_pending_volume_revocations(
+    env: &Env,
+    state: &State,
+    tenant: &str,
+    volume_id: Option<&str>,
+) -> Result<()> {
+    drain_pending_volume_revocations_with_outcome(env, state, tenant, volume_id)
+        .await
+        .map(|_| ())
 }
 
 /// Best-effort immediate post-commit delivery after an IAM/SA/rotation transaction commits its

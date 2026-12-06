@@ -4,13 +4,13 @@ use crate::{
     resources::{self, IoRequest},
     storage_do::{
         self, Action, BeginReply, Command, Grant, VResult, VolErr, VolResult, pack_key,
-        validate_pack_for_encryption_with_restore,
+        validate_pack_for_encryption_with_lineage,
     },
 };
 use abi::{Errno, remote_volume as w};
 use cowtree::{
-    CasDigest, PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_FLAG_ENC_AES256GCM, PackId,
-    PackIndexEntry, VolumeEncryptionMeta, VolumeId, digest_from_hex,
+    CasDigest, LineageId, PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_FLAG_ENC_AES256GCM,
+    PackId, PackIndexEntry, VolumeEncryptionMeta, VolumeId, digest_from_hex, lineage_id_from_hex,
     pack::{PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer_bytes},
 };
 use futures_util::{StreamExt, TryStreamExt};
@@ -246,9 +246,6 @@ pub(crate) fn filter_revoked_member_keys(
     mut payload: VolumeMembersKeysResponse,
     revoked_kids: &[String],
 ) -> VolumeMembersKeysResponse {
-    if revoked_kids.is_empty() {
-        return payload;
-    }
     let revoked: HashSet<&str> = revoked_kids.iter().map(String::as_str).collect();
     let mut active_members = Vec::with_capacity(payload.members.len());
     let mut newly_revoked_granters = Vec::new();
@@ -522,6 +519,16 @@ async fn upload(
         incarnation: fence("X-OS-Incarnation")?,
         fence: fence("X-OS-Fence")?,
     };
+    let origin_lineage_id = match header(req, "X-OS-Origin-Lineage")?.filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let lin = lineage_id_from_hex(&raw).map_err(|_| Errno::EINVAL)?;
+            if lin.is_zero() {
+                return Err(Errno::EINVAL.into());
+            }
+            Some(lin)
+        }
+        None => None,
+    };
     let begin: BeginReply = meta(
         req,
         env,
@@ -557,8 +564,15 @@ async fn upload(
         if CasDigest(actual) != expected {
             return Err(Errno::EIO.into());
         }
-        let (key_epoch, entries) =
-            verified_entries(&bucket, &key, size as u32, &encryption, allow_historical).await?;
+        let (key_epoch, entries) = verified_entries(
+            &bucket,
+            &key,
+            size as u32,
+            &encryption,
+            origin_lineage_id,
+            allow_historical,
+        )
+        .await?;
         storage(
             req,
             env,
@@ -569,6 +583,7 @@ async fn upload(
                 id: id.clone(),
                 lease,
                 key_epoch,
+                origin_lineage_id,
                 entries,
                 etag: object.ok_or(Errno::EIO)?.etag(),
             },
@@ -713,15 +728,17 @@ async fn verified_entries(
     key: &str,
     size: u32,
     encryption: &VolumeEncryptionMeta,
+    origin_lineage_id: Option<LineageId>,
     allow_historical_restore: bool,
 ) -> VolResult<(cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
     let (payload, key_epoch, entries) = verified_trailer(bucket, key, size).await?;
-    // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, and writer
-    // `key_epoch` BEFORE streaming the payload back from R2 (`Action::Seal` also re-checks under
-    // the authoritative DO SQLite lock).
-    validate_pack_for_encryption_with_restore(
+    // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, declared
+    // `origin_lineage_id` (when supplied), and writer `key_epoch` BEFORE streaming the payload
+    // back from R2 (`Action::Seal` also re-checks under the authoritative DO SQLite lock).
+    validate_pack_for_encryption_with_lineage(
         encryption,
         key_epoch,
+        origin_lineage_id,
         &entries,
         allow_historical_restore,
     )?;

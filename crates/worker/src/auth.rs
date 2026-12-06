@@ -181,6 +181,73 @@ pub fn rotate_identity_payload_sha384(
         recovery_wrapped,
     )
 }
+
+/// Canonical domain prefix for `POST /api/cloud-auth/rotate-identity` `volume_handoffs` digest.
+pub const ROTATE_HANDOFFS_DIGEST_PREFIX: &[u8] = b"os.pqc.rotate-handoffs.v1\0";
+/// Canonical domain prefix binding `base_payload_sha384` and `handoffs_sha384` into the signed
+/// `POST /api/cloud-auth/rotate-identity` proof-of-possession payload digest.
+pub const ROTATE_PAYLOAD_BOUND_V2_PREFIX: &[u8] = b"os.pqc.rotate-payload-bound.v2\0";
+
+/// Borrowed input for one `volume_handoffs` entry in exact JSON array order.
+pub struct RotateHandoffDigestItem<'a> {
+    pub tenant: Option<&'a str>,
+    pub volume_id: &'a str,
+    pub update: &'a abi::remote_volume::KeyEpochUpdate,
+}
+
+fn update_sha384_lp(hasher: &mut Sha384, bytes: &[u8]) -> std::result::Result<(), String> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| "rotate-identity handoff field exceeds u32 length".to_string())?;
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+    Ok(())
+}
+
+/// Compute canonical `handoffs_sha384` over `volume_handoffs` in exact JSON array order:
+/// `SHA-384("os.pqc.rotate-handoffs.v1\0" || u32_be(len) || entries...)`.
+pub fn rotate_identity_handoffs_sha384(
+    handoffs: &[RotateHandoffDigestItem<'_>],
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_HANDOFFS_DIGEST_PREFIX);
+    let count = u32::try_from(handoffs.len())
+        .map_err(|_| "volume_handoffs length exceeds u32".to_string())?;
+    hasher.update(count.to_be_bytes());
+    for h in handoffs {
+        update_sha384_lp(&mut hasher, h.tenant.unwrap_or("").as_bytes())?;
+        update_sha384_lp(&mut hasher, h.volume_id.as_bytes())?;
+        let lineage_hex = cowtree::lineage_id_to_hex(&h.update.origin_lineage_id);
+        update_sha384_lp(&mut hasher, lineage_hex.as_bytes())?;
+        hasher.update(h.update.new_key_epoch.to_be_bytes());
+        update_sha384_lp(&mut hasher, &h.update.sealed_keyring)?;
+        let wraps_len = u32::try_from(h.update.wraps.len())
+            .map_err(|_| "volume_handoffs wraps length exceeds u32".to_string())?;
+        hasher.update(wraps_len.to_be_bytes());
+        for w in &h.update.wraps {
+            update_sha384_lp(&mut hasher, w.recipient_kid_hex.as_bytes())?;
+            update_sha384_lp(&mut hasher, w.granter_kid_hex.as_bytes())?;
+            let wrap_lineage_hex = cowtree::lineage_id_to_hex(&w.origin_lineage_id);
+            update_sha384_lp(&mut hasher, wrap_lineage_hex.as_bytes())?;
+            hasher.update(w.key_epoch.to_be_bytes());
+            update_sha384_lp(&mut hasher, w.wrap_json.as_bytes())?;
+        }
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Bind `base_payload_sha384` (from [`rotate_identity_payload_sha384`]) and `handoffs_sha384`
+/// (from [`rotate_identity_handoffs_sha384`]) into the final `rotate-identity` PoP digest:
+/// `SHA-384("os.pqc.rotate-payload-bound.v2\0" || base_payload_sha384[48] || handoffs_sha384[48])`.
+pub fn bind_rotate_identity_payload_sha384(
+    base_payload_sha384: &[u8; pqc_auth::SHA384_LEN],
+    handoffs_sha384: &[u8; pqc_auth::SHA384_LEN],
+) -> [u8; pqc_auth::SHA384_LEN] {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_PAYLOAD_BOUND_V2_PREFIX);
+    hasher.update(base_payload_sha384);
+    hasher.update(handoffs_sha384);
+    hasher.finalize().into()
+}
 pub fn random_token() -> String {
     #[cfg(target_arch = "wasm32")]
     {
@@ -686,6 +753,140 @@ mod tests {
         assert_ne!(rotated_tok, tok_exp);
         assert!(store.session(&key_exp).is_none());
         assert_eq!(store.session(&token_hash(&rotated_tok)).unwrap().user, 1006);
+    }
+
+    #[test]
+    fn rotate_identity_handoffs_sha384_golden_and_sensitivity() {
+        let to_hex = |b: &[u8; pqc_auth::SHA384_LEN]| -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        };
+        let empty_digest = rotate_identity_handoffs_sha384(&[]).unwrap();
+        let empty_hex = to_hex(&empty_digest);
+        eprintln!("EMPTY_HANDOFFS_SHA384_HEX={empty_hex}");
+        assert_eq!(
+            empty_hex,
+            "51a333404158bec0d9a9dd03b78443bdf43e9602db8225378203c46b09614195a2ecf18c35aa28b628448eb61610c050"
+        );
+        assert_eq!(ROTATE_HANDOFFS_DIGEST_PREFIX.len(), 26);
+
+        let base = [0x42u8; pqc_auth::SHA384_LEN];
+        let bound_empty = bind_rotate_identity_payload_sha384(&base, &empty_digest);
+        assert_ne!(bound_empty, base);
+
+        let lin1 = cowtree::lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let lin2 = cowtree::lineage_id_from_hex("1112131415161718191a1b1c1d1e1f20").unwrap();
+        let w1 = abi::remote_volume::StoredDekWrap {
+            recipient_kid_hex: "a".repeat(96),
+            granter_kid_hex: "b".repeat(96),
+            origin_lineage_id: lin1,
+            key_epoch: 2,
+            wrap_json: r#"{"v":2,"k":"1"}"#.into(),
+        };
+        let w2 = abi::remote_volume::StoredDekWrap {
+            recipient_kid_hex: "c".repeat(96),
+            granter_kid_hex: "b".repeat(96),
+            origin_lineage_id: lin1,
+            key_epoch: 2,
+            wrap_json: r#"{"v":2,"k":"2"}"#.into(),
+        };
+        let upd = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: lin1,
+            new_key_epoch: 2,
+            wraps: vec![w1.clone(), w2.clone()],
+            sealed_keyring: vec![1, 2, 3, 4],
+        };
+        let h_none = rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+            tenant: None,
+            volume_id: "home",
+            update: &upd,
+        }])
+        .unwrap();
+        let h_empty_str = rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+            tenant: Some(""),
+            volume_id: "home",
+            update: &upd,
+        }])
+        .unwrap();
+        assert_eq!(h_none, h_empty_str, "None and Some(\"\") must hash identically");
+        assert_ne!(h_none, empty_digest);
+
+        let h_u10 = rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+            tenant: Some("u10"),
+            volume_id: "home",
+            update: &upd,
+        }])
+        .unwrap();
+        assert_ne!(h_u10, h_none);
+        assert_ne!(
+            bind_rotate_identity_payload_sha384(&base, &h_u10),
+            bound_empty
+        );
+
+        // Mutating volume_id, lineage, epoch, keyring, wrap order, or wrap_json changes digest.
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "work",
+                update: &upd,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_lin = upd.clone();
+        upd_lin.origin_lineage_id = lin2;
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_lin,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_ep = upd.clone();
+        upd_ep.new_key_epoch = 3;
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_ep,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_kr = upd.clone();
+        upd_kr.sealed_keyring.push(5);
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_kr,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_swap = upd.clone();
+        upd_swap.wraps.swap(0, 1);
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_swap,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_json = upd.clone();
+        upd_json.wraps[0].wrap_json.push(' ');
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_json,
+            }])
+            .unwrap(),
+            h_u10
+        );
     }
 }
 

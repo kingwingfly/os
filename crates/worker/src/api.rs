@@ -644,8 +644,22 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             })
         }
         (Method::Get, "/api/cloud-auth/rotation-volumes") => {
+            let prior_ver_raw = url
+                .query_pairs()
+                .find(|(k, _)| k == "key_version")
+                .map(|(_, v)| v.into_owned());
+            let prior_ver = match prior_ver_raw {
+                None => None,
+                Some(raw) => match parse_canonical_key_version(&raw) {
+                    Some(v) => Some(v),
+                    None => return Ok(Reply::error("Invalid key_version parameter", 400)),
+                },
+            };
             let query = transact(state, move |db| {
-                (prepare_rotation_volumes_query(db, key.as_deref()), false)
+                (
+                    prepare_rotation_volumes_query_for_version(db, key.as_deref(), prior_ver),
+                    false,
+                )
             })?;
             let (uid, personal_tenant, kem_kid_hex, tenants) = match query {
                 Err(reply) => return Ok(reply),
@@ -693,6 +707,235 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             })?;
             Ok(reply)
         }
+        (Method::Get, "/api/cloud-auth/prior-keys") => {
+            let session_secret = env.secret("SESSION_SECRET")?.to_string();
+            let reply = transact(state, move |db| {
+                (
+                    cloud_auth_prior_keys_list_db(db, key.as_deref(), &session_secret),
+                    false,
+                )
+            })?;
+            Ok(reply)
+        }
+        (Method::Delete, ep) if ep.starts_with("/api/cloud-auth/prior-keys/") => {
+            if let Err(r) = request_origin(req, &url)? {
+                return Ok(r);
+            }
+            let raw_ver = &ep["/api/cloud-auth/prior-keys/".len()..];
+            let Some(key_version) = parse_canonical_key_version(raw_ver) else {
+                return Ok(Reply::error("Invalid prior key version", 400));
+            };
+            let force = url
+                .query_pairs()
+                .any(|(k, v)| k == "force" && v == "1");
+            let prepared = transact(state, move |db| {
+                (
+                    prepare_prior_key_delete_db(db, key.as_deref(), key_version),
+                    false,
+                )
+            })?;
+            let (uid, kem_kid_hex, tenants) = match prepared {
+                Ok(v) => v,
+                Err(reply) => return Ok(reply),
+            };
+            if !force {
+                let mut pending_volumes = Vec::new();
+                for tenant in &tenants {
+                    if let Err(err) =
+                        crate::tenancy::drain_pending_volume_revocations(env, state, tenant, None)
+                            .await
+                    {
+                        worker::console_error!(
+                            "delete prior-key failed to drain pending revocations for tenant={}: {err}",
+                            tenant
+                        );
+                        return Ok(Reply::error(
+                            "Unable to verify pending volume revocations; retry or pass ?force=1",
+                            503,
+                        ));
+                    }
+                    match crate::storage_do::fetch_pending_rotation_handoffs(
+                        env,
+                        tenant,
+                        &kem_kid_hex,
+                    )
+                    .await
+                    {
+                        Ok(vols) => {
+                            for vid in vols {
+                                pending_volumes.push(json!({
+                                    "tenant": tenant,
+                                    "volume_id": vid,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            worker::console_error!(
+                                "delete prior-key failed to inspect pending handoffs for tenant={}: {err}",
+                                tenant
+                            );
+                            return Ok(Reply::error(
+                                "Unable to verify pending rotation handoffs; retry or pass ?force=1",
+                                503,
+                            ));
+                        }
+                    }
+                }
+                if !pending_volumes.is_empty() {
+                    return Ok(Reply {
+                        status: 409,
+                        body: json!({
+                            "ok": false,
+                            "error": "Prior key still has pending volume rotation handoffs; complete them via POST /api/cloud-auth/rotation-handoffs or pass ?force=1",
+                            "pending_volumes": pending_volumes,
+                        }),
+                        cookie: None,
+                        commit: false,
+                    });
+                }
+            }
+            run(state, move |db| {
+                finalize_prior_key_delete_db(db, uid, key_version, force)
+            })
+        }
+        (Method::Post, "/api/cloud-auth/rotation-handoffs") => {
+            if let Err(r) = request_origin(req, &url)? {
+                return Ok(r);
+            }
+            let Ok(body) = req.json::<Value>().await else {
+                return Ok(Reply::error("Invalid rotation handoffs request", 400));
+            };
+            let prepared = transact(state, move |db| {
+                (prepare_rotation_handoffs_db(db, key.as_deref(), body), false)
+            })?;
+            let plan = match prepared {
+                Ok(p) => p,
+                Err(reply) => return Ok(reply),
+            };
+            if plan.commands.is_empty() {
+                let retained = plan.had_prior_keys;
+                return Ok(Reply::ok(json!({
+                    "ok": true,
+                    "mode": "apply",
+                    "applied": 0usize,
+                    "already_done": 0usize,
+                    "staged": 0usize,
+                    "skipped_handoffs": [],
+                    "prior_key_retained": retained,
+                    "pruned_prior_key_versions": [],
+                })));
+            }
+            let mode_str = match plan.mode {
+                crate::storage_do::RotationHandoffsMode::Stage => "stage",
+                crate::storage_do::RotationHandoffsMode::Apply => "apply",
+            };
+            let mut applied = 0usize;
+            let mut already_done = 0usize;
+            let mut staged = 0usize;
+            let mut skipped_handoffs: Vec<Value> = Vec::new();
+            for cmd in &plan.commands {
+                if plan.mode == crate::storage_do::RotationHandoffsMode::Apply
+                    && let Err(err) = crate::tenancy::drain_pending_volume_revocations(
+                        env,
+                        state,
+                        &cmd.tenant,
+                        None,
+                    )
+                    .await
+                {
+                    worker::console_error!(
+                        "rotation-handoffs failed to drain pending revocations for tenant={}: {err}",
+                        cmd.tenant
+                    );
+                    return Ok(Reply::error(
+                        "Unable to drain pending volume revocations; retry rotation handoffs",
+                        503,
+                    ));
+                }
+                match crate::storage_do::deliver_rotation_handoffs_cmd(env, cmd).await {
+                    Ok(outcome) => {
+                        applied += outcome.applied;
+                        already_done += outcome.already_done;
+                        staged += outcome.staged;
+                        for s in outcome.skipped_handoffs {
+                            skipped_handoffs.push(json!({
+                                "tenant": cmd.tenant,
+                                "volume_id": s.volume_id,
+                                "errno": s.errno,
+                            }));
+                        }
+                    }
+                    Err((status, msg)) => {
+                        return Ok(Reply::error(&msg, status));
+                    }
+                }
+            }
+            let mut pruned_versions: Vec<u32> = Vec::new();
+            if plan.mode == crate::storage_do::RotationHandoffsMode::Apply
+                && skipped_handoffs.is_empty()
+            {
+                for (kv, old_kem_kid) in &plan.prior_keys_to_check {
+                    let mut any_pending = false;
+                    for tenant in &plan.all_user_tenants {
+                        match crate::storage_do::fetch_pending_rotation_handoffs(
+                            env,
+                            tenant,
+                            old_kem_kid,
+                        )
+                        .await
+                        {
+                            Ok(vols) if vols.is_empty() => {}
+                            Ok(_) => {
+                                any_pending = true;
+                                break;
+                            }
+                            Err(err) => {
+                                worker::console_error!(
+                                    "rotation-handoffs pending check failed for tenant={}: {err}",
+                                    tenant
+                                );
+                                any_pending = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !any_pending {
+                        let uid = plan.uid;
+                        let kv_val = *kv;
+                        let tenants_clone = plan.all_user_tenants.clone();
+                        let retained = transact(state, move |db| {
+                            let retained = reconcile_prior_key_retention_db(
+                                db,
+                                uid,
+                                kv_val,
+                                &tenants_clone,
+                                true,
+                                true,
+                                false,
+                            );
+                            (retained, !retained)
+                        })?;
+                        if !retained {
+                            pruned_versions.push(kv_val);
+                        }
+                    }
+                }
+            }
+            let uid = plan.uid;
+            let prior_key_retained = transact(state, move |db| {
+                (!crate::store::list_user_pqc_prior_keys(db, uid).is_empty(), false)
+            })?;
+            Ok(Reply::ok(json!({
+                "ok": true,
+                "mode": mode_str,
+                "applied": applied,
+                "already_done": already_done,
+                "staged": staged,
+                "skipped_handoffs": skipped_handoffs,
+                "prior_key_retained": prior_key_retained,
+                "pruned_prior_key_versions": pruned_versions,
+            })))
+        }
         (Method::Post, "/api/cloud-auth/rotate-identity") => {
             if auth::limited(req, env, "rotate-identity").await? {
                 return Ok(Reply::error(
@@ -709,8 +952,8 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 return Ok(Reply::error("Invalid identity rotation request", 400));
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
-            let (reply, drain_tenants) = transact(state, move |db| {
-                let (reply, tenants) = cloud_auth_rotate_identity_db_with_outbox(
+            let (mut reply, plan_opt) = transact(state, move |db| {
+                let (reply, plan_opt) = cloud_auth_rotate_identity_db_with_outbox(
                     db,
                     key.as_deref(),
                     &origin,
@@ -719,10 +962,78 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     body,
                 );
                 let commit = reply.commit;
-                ((reply, tenants), commit)
+                ((reply, plan_opt), commit)
             })?;
-            for tenant in drain_tenants {
-                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            if let Some(plan) = plan_opt {
+                let mut all_delivered_cleanly = true;
+                let mut skipped_handoffs: Vec<Value> = Vec::new();
+                let mut any_pending_handoffs = false;
+                for tenant in &plan.tenants {
+                    match crate::tenancy::drain_pending_volume_revocations_with_outcome(
+                        env, state, tenant, None,
+                    )
+                    .await
+                    {
+                        Ok(skipped) => {
+                            for s in skipped {
+                                skipped_handoffs.push(json!({
+                                    "tenant": tenant,
+                                    "volume_id": s.volume_id,
+                                    "errno": s.errno,
+                                }));
+                            }
+                        }
+                        Err(err) => {
+                            worker::console_error!(
+                                "deferred pending volume revocation delivery for tenant={}: {err}",
+                                tenant
+                            );
+                            all_delivered_cleanly = false;
+                        }
+                    }
+                    if let Some((_, ref old_kem_kid)) = plan.archived_prior {
+                        match crate::storage_do::fetch_pending_rotation_handoffs(
+                            env,
+                            tenant,
+                            old_kem_kid,
+                        )
+                        .await
+                        {
+                            Ok(vols) if vols.is_empty() => {}
+                            Ok(_) => any_pending_handoffs = true,
+                            Err(err) => {
+                                worker::console_error!(
+                                    "rotate-identity pending-handoffs check failed for tenant={}: {err}",
+                                    tenant
+                                );
+                                any_pending_handoffs = true;
+                            }
+                        }
+                    }
+                }
+                let no_skipped = skipped_handoffs.is_empty();
+                let prior_key_retained = if let Some((old_kv, _)) = plan.archived_prior {
+                    let uid = plan.uid;
+                    let tenants_clone = plan.tenants.clone();
+                    transact(state, move |db| {
+                        let retained = reconcile_prior_key_retention_db(
+                            db,
+                            uid,
+                            old_kv,
+                            &tenants_clone,
+                            all_delivered_cleanly,
+                            no_skipped,
+                            any_pending_handoffs,
+                        );
+                        (retained, !retained)
+                    })?
+                } else {
+                    false
+                };
+                if let Some(obj) = reply.body.as_object_mut() {
+                    obj.insert("prior_key_retained".into(), json!(prior_key_retained));
+                    obj.insert("skipped_handoffs".into(), json!(skipped_handoffs));
+                }
             }
             Ok(reply)
         }
@@ -3009,6 +3320,31 @@ pub(crate) fn cloud_auth_password_db(
     .cookie(auth::cookie(https, &token, auth::TTL))
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RotateVolumeHandoffReq {
+    #[serde(default)]
+    tenant: Option<String>,
+    volume_id: String,
+    update: abi::remote_volume::KeyEpochUpdate,
+}
+
+fn parse_canonical_key_version(raw: &str) -> Option<u32> {
+    let ver = raw.parse::<u32>().ok()?;
+    (ver >= 1 && ver.to_string() == raw).then_some(ver)
+}
+
+fn resolve_handoff_tenant(
+    raw_tenant: Option<&str>,
+    personal_tenant: &str,
+) -> Option<String> {
+    match raw_tenant {
+        None | Some("") => Some(personal_tenant.to_owned()),
+        Some(t) if abi::cluster_state::valid_tenant_name(t) => Some(t.to_owned()),
+        Some(_) => None,
+    }
+}
+
 pub(crate) fn cloud_auth_rotate_identity_db(
     db: &mut Db,
     key: Option<&str>,
@@ -3023,13 +3359,6 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     let who = auth::identity(db, Some(sess_key));
     if is_guest_id(who.id) {
         return Reply::error("Sign in to Cloud first", 401);
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct RotateVolumeHandoffReq {
-        tenant: String,
-        volume_id: String,
-        update: abi::remote_volume::KeyEpochUpdate,
     }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -3069,6 +3398,24 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     {
         return Reply::error("Invalid or expired reauth challenge", 401).keep();
     }
+    if req.volume_handoffs.len() > 256 {
+        return Reply::error("Too many volume_handoffs in identity rotation request", 400).keep();
+    }
+    let personal_tenant = format!("u{}", who.id);
+    let mut resolved_handoff_tenants = Vec::with_capacity(req.volume_handoffs.len());
+    let mut seen_handoff_vols = std::collections::BTreeSet::new();
+    for h in &req.volume_handoffs {
+        let Some(resolved_tenant) = resolve_handoff_tenant(h.tenant.as_deref(), &personal_tenant)
+        else {
+            return Reply::error("Invalid or duplicate volume_handoffs target", 400).keep();
+        };
+        if !abi::auth_v2::valid_id(&h.volume_id)
+            || !seen_handoff_vols.insert((resolved_tenant.clone(), h.volume_id.clone()))
+        {
+            return Reply::error("Invalid or duplicate volume_handoffs target", 400).keep();
+        }
+        resolved_handoff_tenants.push(resolved_tenant);
+    }
     let new_kem_pk = match auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
         &req.ml_kem_1024_pk_b64,
         "ml_kem_1024_pk",
@@ -3089,7 +3436,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     if let Err(e) = pqc_auth::validate_wrapped_key_slot(&req.recovery_wrapped_keys) {
         return Reply::error(&e, 400).keep();
     }
-    let payload_sha384 = match auth::rotate_identity_payload_sha384(
+    let base_payload_sha384 = match auth::rotate_identity_payload_sha384(
         req.new_key_version,
         &new_kem_pk,
         &new_dsa_pk,
@@ -3099,6 +3446,21 @@ pub(crate) fn cloud_auth_rotate_identity_db(
         Ok(h) => h,
         Err(e) => return Reply::error(&e, 400).keep(),
     };
+    let digest_items: Vec<auth::RotateHandoffDigestItem<'_>> = req
+        .volume_handoffs
+        .iter()
+        .map(|h| auth::RotateHandoffDigestItem {
+            tenant: h.tenant.as_deref(),
+            volume_id: &h.volume_id,
+            update: &h.update,
+        })
+        .collect();
+    let handoffs_sha384 = match auth::rotate_identity_handoffs_sha384(&digest_items) {
+        Ok(h) => h,
+        Err(e) => return Reply::error(&e, 400).keep(),
+    };
+    let payload_sha384 =
+        auth::bind_rotate_identity_payload_sha384(&base_payload_sha384, &handoffs_sha384);
     let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(&req.signature_b64) else {
         return Reply::error("Invalid reauth signature", 401).keep();
     };
@@ -3221,22 +3583,17 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     {
         allowed_handoff_vks.push((old_dsa_kid.clone(), old_dsa_pk, old_dsa_b64.clone()));
     }
-    if req.volume_handoffs.len() > 256 {
-        return Reply::error("Too many volume_handoffs in identity rotation request", 400).keep();
-    }
     let mut handoffs_by_tenant: std::collections::BTreeMap<
         String,
         Vec<crate::storage_do::VolumeHandoffCmd>,
     > = std::collections::BTreeMap::new();
-    let mut seen_handoff_vols = std::collections::BTreeSet::new();
-    for h in &req.volume_handoffs {
-        if !abi::cluster_state::valid_tenant_name(&h.tenant)
-            || !abi::auth_v2::valid_id(&h.volume_id)
-            || !seen_handoff_vols.insert((h.tenant.clone(), h.volume_id.clone()))
+    for (h, resolved_tenant) in req
+        .volume_handoffs
+        .iter()
+        .zip(resolved_handoff_tenants.into_iter())
+    {
+        if !crate::tenancy::user_can_write_tenant_volume(db, who.id, &resolved_tenant, &h.volume_id)
         {
-            return Reply::error("Invalid or duplicate volume_handoffs target", 400).keep();
-        }
-        if !crate::tenancy::user_can_write_tenant_volume(db, who.id, &h.tenant, &h.volume_id) {
             return Reply::error("Not permitted to rotate keys for volume_handoffs target", 403)
                 .keep();
         }
@@ -3308,7 +3665,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
             .keep();
         }
         handoffs_by_tenant
-            .entry(h.tenant.clone())
+            .entry(resolved_tenant)
             .or_default()
             .push(crate::storage_do::VolumeHandoffCmd {
                 volume_id: cowtree::VolumeId(h.volume_id.clone()),
@@ -3317,7 +3674,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     }
 
     let mut tenants_set = std::collections::BTreeSet::new();
-    tenants_set.insert(format!("u{}", who.id));
+    tenants_set.insert(personal_tenant);
     tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
     tenants_set.extend(handoffs_by_tenant.keys().cloned());
 
@@ -3336,6 +3693,33 @@ pub(crate) fn cloud_auth_rotate_identity_db(
             );
         }
     }
+    // B2: Archive the outgoing server-at-rest-sealed encrypted key backup slots inside this exact
+    // same transaction BEFORE overwriting `pw_wrapped_at_rest` and `recovery_wrapped_at_rest`
+    // (zero plaintext stored on server!). Only pruned once post-commit delivery confirms zero
+    // `skipped_handoffs` and zero remaining `volume_pending_rotation_handoffs` for `old_kem_kid`.
+    let prior_key_archived = if let Some((ref old_kem_kid, ref old_dsa_kid, ref old_dsa_b64)) =
+        old_key_pair
+        && old_kem_kid != &new_kem_kid
+        && let Some(old_kem_b64) = pqc.ml_kem_1024_pk_b64.as_deref()
+    {
+        crate::store::archive_user_pqc_prior_key(
+            db,
+            &crate::store::UserPqcPriorKey {
+                uid: who.id,
+                key_version: pqc.key_version,
+                ml_kem_1024_pk_b64: old_kem_b64.to_owned(),
+                ml_dsa_87_pk_b64: old_dsa_b64.clone(),
+                pw_wrapped_at_rest: pqc.pw_wrapped_at_rest.clone(),
+                recovery_wrapped_at_rest: pqc.recovery_wrapped_at_rest.clone(),
+                kem_kid_hex: old_kem_kid.clone(),
+                dsa_kid_hex: old_dsa_kid.clone(),
+                rotated_at: now,
+            },
+        );
+        true
+    } else {
+        false
+    };
     pqc.key_version = expected_next_ver;
     pqc.ml_kem_1024_pk_b64 = Some(req.ml_kem_1024_pk_b64.clone());
     pqc.ml_dsa_87_pk_b64 = Some(req.ml_dsa_87_pk_b64.clone());
@@ -3355,11 +3739,6 @@ pub(crate) fn cloud_auth_rotate_identity_db(
             .collect();
         for tenant in &tenants_set {
             let tenant_handoffs = handoffs_by_tenant.remove(tenant).unwrap_or_default();
-            let handoff_granter_dsa_pks_b64 = if tenant_handoffs.is_empty() {
-                Vec::new()
-            } else {
-                granter_pks.clone()
-            };
             let cmd = crate::storage_do::RevokeMemberKeysCmd {
                 tenant: tenant.clone(),
                 volume_id: None,
@@ -3368,7 +3747,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
                 reason: crate::storage_do::RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(new_kem_kid.clone()),
                 handoffs: tenant_handoffs,
-                handoff_granter_dsa_pks_b64,
+                handoff_granter_dsa_pks_b64: granter_pks.clone(),
             };
             crate::tenancy::enqueue_pending_revoke_cmd(db, &cmd);
         }
@@ -3385,15 +3764,26 @@ pub(crate) fn cloud_auth_rotate_identity_db(
         "ml_dsa_87_pk_b64": req.ml_dsa_87_pk_b64,
         "pw_wrapped_keys": req.pw_wrapped_keys,
         "recovery_salt_b64": recovery_salt_b64,
+        "prior_key_retained": prior_key_archived,
+        "skipped_handoffs": [],
     }))
     .cookie(auth::cookie(https, &token, auth::TTL))
 }
 
 type RotationVolumesQuery = (u32, String, String, Vec<String>);
 
+#[cfg(test)]
 fn prepare_rotation_volumes_query(
     db: &Db,
     key: Option<&str>,
+) -> std::result::Result<Option<RotationVolumesQuery>, Reply> {
+    prepare_rotation_volumes_query_for_version(db, key, None)
+}
+
+fn prepare_rotation_volumes_query_for_version(
+    db: &Db,
+    key: Option<&str>,
+    prior_key_version: Option<u32>,
 ) -> std::result::Result<Option<RotationVolumesQuery>, Reply> {
     let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
         return Err(Reply::error("Sign in to Cloud first", 401));
@@ -3403,21 +3793,36 @@ fn prepare_rotation_volumes_query(
         return Err(Reply::error("Sign in to Cloud first", 401));
     }
     let Some(pqc) = db.user_pqc_keys(who.id) else {
-        return Ok(None);
+        return if prior_key_version.is_some() {
+            Err(Reply::error("Prior key version not found", 404))
+        } else {
+            Ok(None)
+        };
     };
     if pqc.keyless {
-        return Ok(None);
+        return if prior_key_version.is_some() {
+            Err(Reply::error("Prior key version not found", 404))
+        } else {
+            Ok(None)
+        };
     }
-    let Some(kem_b64) = pqc.ml_kem_1024_pk_b64.as_deref() else {
-        return Ok(None);
+    let kem_kid_hex = if let Some(ver) = prior_key_version {
+        let Some(prior) = crate::store::get_user_pqc_prior_key(db, who.id, ver) else {
+            return Err(Reply::error("Prior key version not found", 404));
+        };
+        prior.kem_kid_hex
+    } else {
+        let Some(kem_b64) = pqc.ml_kem_1024_pk_b64.as_deref() else {
+            return Ok(None);
+        };
+        let Ok(kem_pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+            kem_b64,
+            "ml_kem_1024_pk",
+        ) else {
+            return Err(storage_integrity_error("corrupt stored ml_kem_1024_pk_b64"));
+        };
+        pqc_auth::volume_key_id_hex(&kem_pk)
     };
-    let Ok(kem_pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
-        kem_b64,
-        "ml_kem_1024_pk",
-    ) else {
-        return Err(storage_integrity_error("corrupt stored ml_kem_1024_pk_b64"));
-    };
-    let kem_kid_hex = pqc_auth::volume_key_id_hex(&kem_pk);
     let personal_tenant = format!("u{}", who.id);
     let mut tenants_set = std::collections::BTreeSet::new();
     tenants_set.insert(personal_tenant.clone());
@@ -3442,13 +3847,7 @@ fn assemble_rotation_volumes_response(
         let is_personal = tenant == personal_tenant;
         for vol in vols {
             if !is_personal
-                && (!vol.sole_owner
-                    || !crate::tenancy::user_can_write_tenant_volume(
-                        db,
-                        uid,
-                        &tenant,
-                        &vol.volume_id,
-                    ))
+                && !crate::tenancy::user_can_write_tenant_volume(db, uid, &tenant, &vol.volume_id)
             {
                 continue;
             }
@@ -3456,12 +3855,35 @@ fn assemble_rotation_volumes_response(
             else {
                 continue;
             };
-            let revoked: HashSet<&str> = vol.revoked_kids.iter().map(String::as_str).collect();
-            let members: Vec<_> = dir
-                .members
-                .into_iter()
-                .filter(|m| !revoked.contains(m.kem_kid_hex.as_str()))
-                .collect();
+            // Reuse canonical member/granter filtering helper so revoked granters are NEVER
+            // labeled `active: true`.
+            let filtered =
+                crate::pack_gateway::filter_revoked_member_keys(dir, &vol.revoked_kids);
+            if !is_personal && !vol.sole_owner {
+                let other_wrap_kids: HashSet<&str> = vol
+                    .other_active_wrap_kids
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let has_other_active_writer = filtered.members.iter().any(|m| {
+                    let is_self = m.principal_kind == "user" && m.uid == uid;
+                    if is_self || !other_wrap_kids.contains(m.kem_kid_hex.as_str()) {
+                        return false;
+                    }
+                    let sa_principal = (m.principal_kind == "service_account")
+                        .then_some(m.user_id.as_str());
+                    crate::tenancy::principal_can_write_tenant_volume(
+                        db,
+                        &tenant,
+                        &vol.volume_id,
+                        m.uid,
+                        sa_principal,
+                    )
+                });
+                if has_other_active_writer {
+                    continue;
+                }
+            }
             out.push(json!({
                 "tenant": tenant,
                 "volume_id": vol.volume_id,
@@ -3471,12 +3893,395 @@ fn assemble_rotation_volumes_response(
                 "meta": vol.meta,
                 "wraps": vol.wraps,
                 "sealed_keyring_b64": vol.sealed_keyring_b64,
-                "members": members,
-                "granters": dir.granters,
+                "members": filtered.members,
+                "granters": filtered.granters,
             }));
         }
     }
     Reply::ok(json!({ "ok": true, "volumes": out }))
+}
+
+struct RotateIdentityOutboxPlan {
+    uid: u32,
+    archived_prior: Option<(u32, String)>,
+    tenants: Vec<String>,
+}
+
+/// Auto-prune an archived `user_pqc_prior_keys` row ONLY when post-commit outbox drain delivered
+/// cleanly across every affected tenant with zero `skipped_handoffs`, zero remaining
+/// `volume_pending_rotation_handoffs`, and zero queued `pending_volume_revocations` rows.
+/// Returns `true` if the prior key row remains retained, `false` if it was pruned (or absent).
+fn reconcile_prior_key_retention_db(
+    db: &mut Db,
+    uid: u32,
+    key_version: u32,
+    tenants: &[String],
+    all_delivered_cleanly: bool,
+    no_skipped_handoffs: bool,
+    any_pending_handoffs: bool,
+) -> bool {
+    let any_outbox_remaining = tenants
+        .iter()
+        .any(|t| !crate::tenancy::list_pending_volume_revocations(db, t, None).is_empty());
+    if all_delivered_cleanly
+        && no_skipped_handoffs
+        && !any_pending_handoffs
+        && !any_outbox_remaining
+    {
+        crate::store::delete_user_pqc_prior_key(db, uid, key_version);
+        false
+    } else {
+        crate::store::get_user_pqc_prior_key(db, uid, key_version).is_some()
+    }
+}
+
+fn cloud_auth_prior_keys_list_db(db: &Db, key: Option<&str>, session_secret: &str) -> Reply {
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Reply::error("Sign in to Cloud first", 401);
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Reply::error("Sign in to Cloud first", 401);
+    }
+    let Some(pqc) = db.user_pqc_keys(who.id) else {
+        return Reply::ok(json!({ "ok": true, "prior_keys": [] }));
+    };
+    if pqc.keyless {
+        return Reply::ok(json!({ "ok": true, "prior_keys": [] }));
+    }
+    let rows = crate::store::list_user_pqc_prior_keys(db, who.id);
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pw_wrapped_keys = match open_wrapped_slot(
+            session_secret,
+            &pqc.user_id,
+            pqc_auth::SLOT_PASSWORD,
+            row.pw_wrapped_at_rest.as_deref(),
+        ) {
+            Ok(slot) => slot,
+            Err(reply) => return reply,
+        };
+        let recovery_wrapped_keys = match open_wrapped_slot(
+            session_secret,
+            &pqc.user_id,
+            pqc_auth::SLOT_RECOVERY,
+            row.recovery_wrapped_at_rest.as_deref(),
+        ) {
+            Ok(slot) => slot,
+            Err(reply) => return reply,
+        };
+        items.push(json!({
+            "key_version": row.key_version,
+            "ml_kem_1024_pk_b64": row.ml_kem_1024_pk_b64,
+            "ml_dsa_87_pk_b64": row.ml_dsa_87_pk_b64,
+            "kem_kid_hex": row.kem_kid_hex,
+            "dsa_kid_hex": row.dsa_kid_hex,
+            "pw_wrapped_keys": pw_wrapped_keys,
+            "recovery_wrapped_keys": recovery_wrapped_keys,
+            "rotated_at": row.rotated_at,
+        }));
+    }
+    Reply::ok(json!({ "ok": true, "prior_keys": items }))
+}
+
+fn prepare_prior_key_delete_db(
+    db: &Db,
+    key: Option<&str>,
+    key_version: u32,
+) -> std::result::Result<(u32, String, Vec<String>), Reply> {
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    }
+    let Some(prior) = crate::store::get_user_pqc_prior_key(db, who.id, key_version) else {
+        return Err(Reply::error("Prior key version not found", 404));
+    };
+    let mut tenants_set = std::collections::BTreeSet::new();
+    tenants_set.insert(format!("u{}", who.id));
+    tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
+    Ok((
+        who.id,
+        prior.kem_kid_hex,
+        tenants_set.into_iter().collect(),
+    ))
+}
+
+fn finalize_prior_key_delete_db(db: &mut Db, uid: u32, key_version: u32, force: bool) -> Reply {
+    if !crate::store::delete_user_pqc_prior_key(db, uid, key_version) {
+        return Reply::error("Prior key version not found", 404);
+    }
+    Reply::ok(json!({
+        "ok": true,
+        "deleted": true,
+        "key_version": key_version,
+        "forced": force,
+    }))
+}
+
+struct PreparedRotationHandoffs {
+    uid: u32,
+    mode: crate::storage_do::RotationHandoffsMode,
+    commands: Vec<crate::storage_do::RotationHandoffsCmd>,
+    all_user_tenants: Vec<String>,
+    prior_keys_to_check: Vec<(u32, String)>,
+    had_prior_keys: bool,
+}
+
+fn prepare_rotation_handoffs_db(
+    db: &Db,
+    key: Option<&str>,
+    body: Value,
+) -> std::result::Result<PreparedRotationHandoffs, Reply> {
+    let Some(sess_key) = key.filter(|k| auth::signed_in(db, Some(k))) else {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    };
+    let who = auth::identity(db, Some(sess_key));
+    if is_guest_id(who.id) {
+        return Err(Reply::error("Sign in to Cloud first", 401));
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RotationHandoffsReq {
+        handoffs: Vec<RotateVolumeHandoffReq>,
+        #[serde(default)]
+        prior_key_version: Option<u32>,
+    }
+    let Ok(req) = serde_json::from_value::<RotationHandoffsReq>(body) else {
+        return Err(Reply::error("Invalid rotation handoffs request", 400));
+    };
+    if req.handoffs.len() > 256 {
+        return Err(Reply::error(
+            "Too many handoffs in batch (maximum 256 per request)",
+            400,
+        ));
+    }
+    let Some(pqc) = db.user_pqc_keys(who.id) else {
+        return Err(Reply::error("Account has no enrolled PQC vault keys", 409));
+    };
+    if pqc.keyless {
+        return Err(Reply::error("Account has no enrolled PQC vault keys", 409));
+    }
+    let (Some(cur_kem_b64), Some(cur_dsa_b64)) = (
+        pqc.ml_kem_1024_pk_b64.as_deref(),
+        pqc.ml_dsa_87_pk_b64.as_deref(),
+    ) else {
+        return Err(Reply::error("Account has no enrolled PQC vault keys", 409));
+    };
+    let Some((current_kem_kid, current_dsa_kid)) =
+        crate::tenancy::parse_pqc_key_pair(cur_kem_b64, cur_dsa_b64)
+    else {
+        return Err(storage_integrity_error("corrupt stored PQC public keys"));
+    };
+    let Ok(current_dsa_pk) = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        cur_dsa_b64,
+        "ml_dsa_87_pk",
+    ) else {
+        return Err(storage_integrity_error("corrupt stored ml_dsa_87_pk_b64"));
+    };
+    let prior_keys = crate::store::list_user_pqc_prior_keys(db, who.id);
+    if let Some(want_ver) = req.prior_key_version
+        && !prior_keys.iter().any(|p| p.key_version == want_ver)
+    {
+        return Err(Reply::error("Prior key version not found", 404));
+    }
+    let personal_tenant = format!("u{}", who.id);
+    if req.handoffs.is_empty() {
+        return Ok(PreparedRotationHandoffs {
+            uid: who.id,
+            mode: crate::storage_do::RotationHandoffsMode::Apply,
+            commands: Vec::new(),
+            all_user_tenants: vec![personal_tenant],
+            prior_keys_to_check: Vec::new(),
+            had_prior_keys: !prior_keys.is_empty(),
+        });
+    }
+    let mut allowed_vks = vec![(current_dsa_kid, current_dsa_pk, cur_dsa_b64.to_owned())];
+    let mut prior_kem_kids = std::collections::HashSet::new();
+    for pk_row in &prior_keys {
+        if pk_row.kem_kid_hex != current_kem_kid {
+            prior_kem_kids.insert(pk_row.kem_kid_hex.clone());
+        }
+        if !allowed_vks.iter().any(|(kid, _, _)| kid == &pk_row.dsa_kid_hex)
+            && let Ok(vk) = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                &pk_row.ml_dsa_87_pk_b64,
+                "prior_ml_dsa_87_pk",
+            )
+            && pqc_auth::volume_key_id_hex(&vk) == pk_row.dsa_kid_hex
+        {
+            allowed_vks.push((
+                pk_row.dsa_kid_hex.clone(),
+                vk,
+                pk_row.ml_dsa_87_pk_b64.clone(),
+            ));
+        }
+    }
+    let mut inferred_mode: Option<crate::storage_do::RotationHandoffsMode> = None;
+    let mut seen_vols = std::collections::BTreeSet::new();
+    let mut by_tenant: std::collections::BTreeMap<String, Vec<crate::storage_do::VolumeHandoffCmd>> =
+        std::collections::BTreeMap::new();
+    for h in &req.handoffs {
+        let Some(resolved_tenant) = resolve_handoff_tenant(h.tenant.as_deref(), &personal_tenant)
+        else {
+            return Err(Reply::error("Invalid or duplicate rotation handoff target", 400));
+        };
+        if !abi::auth_v2::valid_id(&h.volume_id)
+            || !seen_vols.insert((resolved_tenant.clone(), h.volume_id.clone()))
+        {
+            return Err(Reply::error("Invalid or duplicate rotation handoff target", 400));
+        }
+        if !crate::tenancy::user_can_write_tenant_volume(db, who.id, &resolved_tenant, &h.volume_id)
+        {
+            return Err(Reply::error(
+                "Not permitted to rotate keys for handoff target",
+                403,
+            ));
+        }
+        if h.update.validate().is_err()
+            || crate::storage_do::validate_sealed_keyring_bytes(&h.update.sealed_keyring).is_err()
+        {
+            return Err(Reply::error("Invalid rotation handoff KeyEpochUpdate", 400));
+        }
+        let expected_lineage_hex = cowtree::lineage_id_to_hex(&h.update.origin_lineage_id);
+        let mut expected_commit: Option<String> = None;
+        let mut expected_granter: Option<String> = None;
+        let mut targets_current_kem = false;
+        for stored in &h.update.wraps {
+            if prior_kem_kids.contains(&stored.recipient_kid_hex) {
+                return Err(Reply::error(
+                    "rotation handoffs must not wrap replacement epoch to rotated-out prior ML-KEM key",
+                    400,
+                ));
+            }
+            if stored.recipient_kid_hex == current_kem_kid {
+                targets_current_kem = true;
+            }
+            let Ok(wrap) = serde_json::from_str::<pqc_auth::DekWrapV2>(&stored.wrap_json) else {
+                return Err(Reply::error("Invalid DekWrapV2 JSON in rotation handoff", 400));
+            };
+            if wrap.version != pqc_auth::DEK_WRAP_V2_VERSION
+                || wrap.origin_lineage_id_hex != expected_lineage_hex
+                || wrap.key_epoch != stored.key_epoch
+                || wrap.recipient_kid_hex != stored.recipient_kid_hex
+                || wrap.granter_kid_hex != stored.granter_kid_hex
+            {
+                return Err(Reply::error(
+                    "Mismatched DekWrapV2 metadata in rotation handoff",
+                    400,
+                ));
+            }
+            match &expected_granter {
+                None => expected_granter = Some(wrap.granter_kid_hex.clone()),
+                Some(g) if g != &wrap.granter_kid_hex => {
+                    return Err(Reply::error("Mixed granter keys in rotation handoff", 400));
+                }
+                Some(_) => {}
+            }
+            let Some((_, vk, _)) = allowed_vks
+                .iter()
+                .find(|(kid, _, _)| kid == &wrap.granter_kid_hex)
+            else {
+                return Err(Reply::error(
+                    "Unauthorized granter signature key in rotation handoff",
+                    403,
+                ));
+            };
+            if pqc_auth::verify_volume_dek_wrap_v2_signature(&wrap, vk).is_err() {
+                return Err(Reply::error(
+                    "Invalid DekWrapV2 signature in rotation handoff",
+                    400,
+                ));
+            }
+            match &expected_commit {
+                None => expected_commit = Some(wrap.dek_commit_b64.clone()),
+                Some(c) if c != &wrap.dek_commit_b64 => {
+                    return Err(Reply::error(
+                        "Inconsistent dek_commit_b64 in rotation handoff",
+                        400,
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        let item_mode = if targets_current_kem {
+            crate::storage_do::RotationHandoffsMode::Apply
+        } else {
+            crate::storage_do::RotationHandoffsMode::Stage
+        };
+        match inferred_mode {
+            None => inferred_mode = Some(item_mode),
+            Some(prev) if prev != item_mode => {
+                return Err(Reply::error(
+                    "Cannot mix pre-rotation staged handoffs and post-rotation apply handoffs in one batch",
+                    400,
+                ));
+            }
+            Some(_) => {}
+        }
+        by_tenant
+            .entry(resolved_tenant)
+            .or_default()
+            .push(crate::storage_do::VolumeHandoffCmd {
+                volume_id: cowtree::VolumeId(h.volume_id.clone()),
+                update: h.update.clone(),
+            });
+    }
+    let mode = inferred_mode.unwrap_or(crate::storage_do::RotationHandoffsMode::Apply);
+    let (old_recipient_kids, replacement_recipient_kid, prior_keys_to_check) = match mode {
+        crate::storage_do::RotationHandoffsMode::Stage => {
+            if req.prior_key_version.is_some() {
+                return Err(Reply::error(
+                    "prior_key_version is only valid when completing post-rotation handoffs targeting current key",
+                    400,
+                ));
+            }
+            (vec![current_kem_kid], None, Vec::new())
+        }
+        crate::storage_do::RotationHandoffsMode::Apply => {
+            let mut to_check = Vec::new();
+            let mut old_kids = std::collections::BTreeSet::new();
+            for row in &prior_keys {
+                if req.prior_key_version.is_some_and(|v| v != row.key_version) {
+                    continue;
+                }
+                if row.kem_kid_hex != current_kem_kid {
+                    old_kids.insert(row.kem_kid_hex.clone());
+                }
+                to_check.push((row.key_version, row.kem_kid_hex.clone()));
+            }
+            (
+                old_kids.into_iter().collect(),
+                Some(current_kem_kid),
+                to_check,
+            )
+        }
+    };
+    let granter_pks: Vec<String> = allowed_vks.into_iter().map(|(_, _, b64)| b64).collect();
+    let mut all_tenants_set = std::collections::BTreeSet::new();
+    all_tenants_set.insert(personal_tenant);
+    all_tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
+    all_tenants_set.extend(by_tenant.keys().cloned());
+    let commands = by_tenant
+        .into_iter()
+        .map(|(tenant, handoffs)| crate::storage_do::RotationHandoffsCmd {
+            tenant,
+            mode,
+            old_recipient_kids: old_recipient_kids.clone(),
+            replacement_recipient_kid: replacement_recipient_kid.clone(),
+            handoffs,
+            handoff_granter_dsa_pks_b64: granter_pks.clone(),
+        })
+        .collect();
+    Ok(PreparedRotationHandoffs {
+        uid: who.id,
+        mode,
+        commands,
+        all_user_tenants: all_tenants_set.into_iter().collect(),
+        prior_keys_to_check,
+        had_prior_keys: !prior_keys.is_empty(),
+    })
 }
 
 fn cloud_auth_rotate_identity_db_with_outbox(
@@ -3486,34 +4291,56 @@ fn cloud_auth_rotate_identity_db_with_outbox(
     session_secret: &str,
     https: bool,
     body: Value,
-) -> (Reply, Vec<String>) {
+) -> (Reply, Option<RotateIdentityOutboxPlan>) {
     let uid_opt = key
         .filter(|k| auth::signed_in(db, Some(k)))
-        .map(|k| auth::identity(db, Some(k)).id);
+        .map(|k| auth::identity(db, Some(k)).id)
+        .filter(|uid| !is_guest_id(*uid));
+    let prev_key_ver = uid_opt
+        .and_then(|uid| db.user_pqc_keys(uid))
+        .filter(|p| !p.keyless)
+        .map(|p| p.key_version);
     let extra_tenants: Vec<String> = body
         .get("volume_handoffs")
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.get("tenant").and_then(Value::as_str).map(str::to_owned))
+                .filter_map(|v| {
+                    v.get("tenant")
+                        .and_then(Value::as_str)
+                        .filter(|t| !t.is_empty() && abi::cluster_state::valid_tenant_name(t))
+                        .map(str::to_owned)
+                })
                 .collect()
         })
         .unwrap_or_default();
     let reply = cloud_auth_rotate_identity_db(db, key, origin, session_secret, https, body);
-    let tenants = if reply.status == 200
+    let plan = if reply.status == 200
         && let Some(uid) = uid_opt
     {
+        let archived_prior = prev_key_ver
+            .and_then(|kv| crate::store::get_user_pqc_prior_key(db, uid, kv))
+            .map(|row| (row.key_version, row.kem_kid_hex));
         let mut set = std::collections::BTreeSet::new();
         set.insert(format!("u{uid}"));
         set.extend(crate::tenancy::user_org_tenants(db, uid));
         set.extend(extra_tenants);
-        set.into_iter()
-            .filter(|t| !crate::tenancy::list_pending_volume_revocations(db, t, None).is_empty())
-            .collect()
+        let tenants: Vec<String> = if archived_prior.is_some() {
+            set.into_iter().collect()
+        } else {
+            set.into_iter()
+                .filter(|t| !crate::tenancy::list_pending_volume_revocations(db, t, None).is_empty())
+                .collect()
+        };
+        Some(RotateIdentityOutboxPlan {
+            uid,
+            archived_prior,
+            tenants,
+        })
     } else {
-        Vec::new()
+        None
     };
-    (reply, tenants)
+    (reply, plan)
 }
 
 pub(crate) fn cloud_auth_sudo_db(
@@ -4519,7 +5346,7 @@ mod cloud_auth_pqc_tests {
             &bundle2,
         )
         .unwrap();
-        let rot_hash = auth::rotate_identity_payload_sha384(
+        let rot_base_hash = auth::rotate_identity_payload_sha384(
             2,
             &new_kem_pk,
             &new_dsa_pk,
@@ -4527,41 +5354,10 @@ mod cloud_auth_pqc_tests {
             &rot_rec_slot,
         )
         .unwrap();
-        let rot_ch = cloud_auth_challenge_db(
-            &mut db,
-            Some(&sess_key2),
-            ORIGIN,
-            &fake_secret,
-            json!({ "purpose": "reauth", "action": "rotate_identity" }),
-        );
-        assert_eq!(rot_ch.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
-        let rot_ch_id = rot_ch.body["challenge_id"].as_str().unwrap();
-        let rot_nonce = URL_SAFE_NO_PAD
-            .decode(rot_ch.body["nonce_b64"].as_str().unwrap())
-            .unwrap();
-        let rot_sig = pqc_auth::sign_reauth_challenge(
-            &pw2.auth_sign_seed,
-            ORIGIN,
-            &oidc_uid_str,
-            "rotate_identity",
-            rot_ch_id,
-            &rot_nonce,
-            &rot_hash,
-        )
-        .unwrap();
-        let rot_rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
-            &enroll.recovery_key_display,
-            &oidc_uid_str,
-            &enroll.recovery_salt_b64,
-            ORIGIN,
-            rot_ch_id,
-            &rot_nonce,
-            &rot_hash,
-        )
-        .unwrap();
         // B2: invalid `volume_handoffs` (unauthorized tenant -> 403, missing new_kem_kid -> 400)
         // MUST fail closed BEFORE mutating `user_pqc_keys`!
         let old_pqc_before = crate::tenancy::user_pqc_key_any_lock(&db, 10).unwrap();
+        let old_pqc_row_before = db.user_pqc_keys(10).unwrap();
         let new_kem_kid = pqc_auth::volume_key_id_hex(&new_kem_pk);
         let new_dsa_kid = pqc_auth::volume_key_id_hex(&new_dsa_pk);
         let handoff_lin = cowtree::generate_lineage_id().unwrap();
@@ -4601,7 +5397,21 @@ mod cloud_auth_pqc_tests {
             key_epoch: 2,
             wrap_json: serde_json::to_string(&wrap_to_new).unwrap(),
         };
-        let sign_rot = |db: &mut Db| {
+        let good_update = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: handoff_lin,
+            new_key_epoch: 2,
+            wraps: vec![good_wrap_new.clone()],
+            sealed_keyring: vec![],
+        };
+        let bad_update_old = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: handoff_lin,
+            new_key_epoch: 2,
+            wraps: vec![bad_wrap_old.clone()],
+            sealed_keyring: vec![],
+        };
+        let sign_rot = |db: &mut Db, items: &[auth::RotateHandoffDigestItem<'_>]| {
+            let h_sha = auth::rotate_identity_handoffs_sha384(items).unwrap();
+            let bound = auth::bind_rotate_identity_payload_sha384(&rot_base_hash, &h_sha);
             let ch = cloud_auth_challenge_db(
                 db,
                 Some(&sess_key2),
@@ -4609,6 +5419,7 @@ mod cloud_auth_pqc_tests {
                 &fake_secret,
                 json!({ "purpose": "reauth", "action": "rotate_identity" }),
             );
+            assert_eq!(ch.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
             let cid = ch.body["challenge_id"].as_str().unwrap().to_owned();
             let nonce = URL_SAFE_NO_PAD
                 .decode(ch.body["nonce_b64"].as_str().unwrap())
@@ -4620,7 +5431,7 @@ mod cloud_auth_pqc_tests {
                 "rotate_identity",
                 &cid,
                 &nonce,
-                &rot_hash,
+                &bound,
             )
             .unwrap();
             let rsig = pqc_auth::sign_rotate_identity_recovery_proof(
@@ -4630,13 +5441,20 @@ mod cloud_auth_pqc_tests {
                 ORIGIN,
                 &cid,
                 &nonce,
-                &rot_hash,
+                &bound,
             )
             .unwrap();
             (cid, URL_SAFE_NO_PAD.encode(&sig), URL_SAFE_NO_PAD.encode(&rsig))
         };
         // Reject cross-tenant handoff (403) without rotating keys.
-        let (c_bad_t, s_bad_t, rs_bad_t) = sign_rot(&mut db);
+        let (c_bad_t, s_bad_t, rs_bad_t) = sign_rot(
+            &mut db,
+            &[auth::RotateHandoffDigestItem {
+                tenant: Some("u9999"),
+                volume_id: "home",
+                update: &good_update,
+            }],
+        );
         let bad_tenant_res = cloud_auth_rotate_identity_db(
             &mut db,
             Some(&sess_key2),
@@ -4655,12 +5473,7 @@ mod cloud_auth_pqc_tests {
                 "volume_handoffs": [{
                     "tenant": "u9999",
                     "volume_id": "home",
-                    "update": {
-                        "origin_lineage_id": handoff_lin,
-                        "new_key_epoch": 2u32,
-                        "wraps": [good_wrap_new],
-                        "sealed_keyring": []
-                    }
+                    "update": good_update,
                 }]
             }),
         );
@@ -4668,7 +5481,14 @@ mod cloud_auth_pqc_tests {
         assert_eq!(db.user_pqc_keys(10).unwrap().key_version, 1);
 
         // Reject handoff wrapping to rotated-out old_kem_kid (400) without rotating keys.
-        let (c_bad_w, s_bad_w, rs_bad_w) = sign_rot(&mut db);
+        let (c_bad_w, s_bad_w, rs_bad_w) = sign_rot(
+            &mut db,
+            &[auth::RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &bad_update_old,
+            }],
+        );
         let bad_wrap_res = cloud_auth_rotate_identity_db(
             &mut db,
             Some(&sess_key2),
@@ -4687,18 +5507,21 @@ mod cloud_auth_pqc_tests {
                 "volume_handoffs": [{
                     "tenant": "u10",
                     "volume_id": "home",
-                    "update": {
-                        "origin_lineage_id": handoff_lin,
-                        "new_key_epoch": 2u32,
-                        "wraps": [bad_wrap_old],
-                        "sealed_keyring": []
-                    }
+                    "update": bad_update_old,
                 }]
             }),
         );
         assert_eq!(bad_wrap_res.status, 400);
         assert_eq!(db.user_pqc_keys(10).unwrap().key_version, 1);
 
+        let (rot_ch_id, rot_sig_b64, rot_rec_sig_b64) = sign_rot(
+            &mut db,
+            &[auth::RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &good_update,
+            }],
+        );
         let rot_ok = cloud_auth_rotate_identity_db(
             &mut db,
             Some(&sess_key2),
@@ -4707,8 +5530,8 @@ mod cloud_auth_pqc_tests {
             true,
             json!({
                 "challenge_id": rot_ch_id,
-                "signature_b64": URL_SAFE_NO_PAD.encode(&rot_sig),
-                "recovery_sig_b64": URL_SAFE_NO_PAD.encode(&rot_rec_sig),
+                "signature_b64": rot_sig_b64,
+                "recovery_sig_b64": rot_rec_sig_b64,
                 "new_key_version": 2u32,
                 "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&new_kem_pk),
                 "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&new_dsa_pk),
@@ -4717,18 +5540,24 @@ mod cloud_auth_pqc_tests {
                 "volume_handoffs": [{
                     "tenant": "u10",
                     "volume_id": "home",
-                    "update": {
-                        "origin_lineage_id": handoff_lin,
-                        "new_key_epoch": 2u32,
-                        "wraps": [good_wrap_new],
-                        "sealed_keyring": []
-                    }
+                    "update": good_update,
                 }]
             }),
         );
         assert_eq!(rot_ok.status, 200);
         assert_eq!(rot_ok.body["key_version"], json!(2u32));
         assert_eq!(rot_ok.body["recovery_salt_b64"], json!(enroll.recovery_salt_b64));
+        assert_eq!(rot_ok.body["prior_key_retained"], json!(true));
+        assert_eq!(rot_ok.body["skipped_handoffs"], json!([]));
+        // Prior encrypted backup slot was archived atomically BEFORE overwriting user_pqc_keys.
+        let archived_v1 = crate::store::get_user_pqc_prior_key(&db, 10, 1)
+            .expect("v1 prior key must be archived in same transaction");
+        assert_eq!(archived_v1.kem_kid_hex, old_pqc_before.kem_kid_hex);
+        assert_eq!(archived_v1.pw_wrapped_at_rest, old_pqc_row_before.pw_wrapped_at_rest);
+        assert_eq!(
+            archived_v1.recovery_wrapped_at_rest,
+            old_pqc_row_before.recovery_wrapped_at_rest
+        );
         // Durable `pending_volume_revocations` outbox row was enqueued atomically with `identity_rotation` + handoff!
         let outbox = crate::tenancy::list_pending_volume_revocations(&db, "u10", None);
         assert_eq!(outbox.len(), 1);
@@ -5004,7 +5833,7 @@ mod cloud_auth_pqc_tests {
         let wrong_rk_display = pqc_auth::format_recovery_key(&wrong_rk);
         let (_, rot_rec_slot) =
             pqc_auth::rewrap_recovery_slot(&wrong_rk, &user_id, &[0x71; 32], 2, &bundle2).unwrap();
-        let rot_hash = auth::rotate_identity_payload_sha384(
+        let rot_base_hash = auth::rotate_identity_payload_sha384(
             2,
             &new_kem_pk,
             &new_dsa_pk,
@@ -5012,6 +5841,9 @@ mod cloud_auth_pqc_tests {
             &rot_rec_slot,
         )
         .unwrap();
+        let empty_handoffs_hash = auth::rotate_identity_handoffs_sha384(&[]).unwrap();
+        let rot_hash =
+            auth::bind_rotate_identity_payload_sha384(&rot_base_hash, &empty_handoffs_hash);
 
         // 1. Missing `recovery_sig_b64` -> 400 AND burns challenge (commit=true) AND leaves slots untouched!
         let ch1 = cloud_auth_challenge_db(
@@ -5851,11 +6683,16 @@ mod cloud_auth_pqc_tests {
             2,
         )
         .unwrap();
-        let payload_sha384: [u8; pqc_auth::SHA384_LEN] = URL_SAFE_NO_PAD
+        let base_payload_sha384: [u8; pqc_auth::SHA384_LEN] = URL_SAFE_NO_PAD
             .decode(&rotated.payload_sha384_b64)
             .unwrap()
             .try_into()
             .unwrap();
+        let empty_handoffs_sha384 = auth::rotate_identity_handoffs_sha384(&[]).unwrap();
+        let payload_sha384 = auth::bind_rotate_identity_payload_sha384(
+            &base_payload_sha384,
+            &empty_handoffs_sha384,
+        );
         let alice_pw =
             pqc_auth::derive_password_keys("alice-pass-h2", &alice_uid, &alice_enroll.kdf_params)
                 .unwrap();
@@ -6615,9 +7452,24 @@ mod cloud_auth_pqc_tests {
         )
         .unwrap();
         let bob_kid = pqc_auth::volume_key_id_hex(&bob_pk);
+        let bob_dsa_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(
+            &kp_bob.public_jwk.pub_b64,
+            "bob_dsa",
+        )
+        .unwrap();
+        let bob_dsa_kid = pqc_auth::volume_key_id_hex(&bob_dsa_pk);
+        let carol_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
+            &kp_carol.kem_public_key_b64,
+            "carol_kem",
+        )
+        .unwrap();
+        let carol_kid = pqc_auth::volume_key_id_hex(&carol_pk);
         let lin = cowtree::generate_lineage_id().unwrap();
         let meta = cowtree::VolumeEncryptionMeta::encrypted(lin, 1).unwrap();
-        let mk_info = |vid: &str, sole_owner: bool, revoked_kids: Vec<String>| {
+        let mk_info = |vid: &str,
+                       sole_owner: bool,
+                       revoked_kids: Vec<String>,
+                       other_active_wrap_kids: Vec<String>| {
             crate::storage_do::RotationVolumeDoInfo {
                 volume_id: vid.into(),
                 head_epoch: 0,
@@ -6627,6 +7479,7 @@ mod cloud_auth_pqc_tests {
                 wraps: vec![],
                 sealed_keyring_b64: Some("Q09XSw".into()),
                 revoked_kids,
+                other_active_wrap_kids,
             }
         };
         let reply = assemble_rotation_volumes_response(
@@ -6634,12 +7487,15 @@ mod cloud_auth_pqc_tests {
             10,
             "u10",
             vec![
-                ("u10".into(), vec![mk_info("home", true, vec![])]),
+                ("u10".into(), vec![mk_info("home", true, vec![], vec![])]),
                 (
                     "org-default".into(),
                     vec![
-                        mk_info("org-solo", true, vec![bob_kid.clone()]),
-                        mk_info("org-shared", false, vec![]),
+                        mk_info("org-solo", true, vec![bob_kid.clone()], vec![]),
+                        // Shared with active editor Bob -> omitted (Bob can recover).
+                        mk_info("org-shared", false, vec![], vec![bob_kid.clone()]),
+                        // Shared ONLY with read-only viewer Carol -> INCLUDED (Alice is sole writer!).
+                        mk_info("org-viewer-only", false, vec![], vec![carol_kid.clone()]),
                     ],
                 ),
             ],
@@ -6647,7 +7503,11 @@ mod cloud_auth_pqc_tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body["ok"], json!(true));
         let vols = reply.body["volumes"].as_array().unwrap();
-        assert_eq!(vols.len(), 2, "multi-member org-shared must be omitted");
+        assert_eq!(
+            vols.len(),
+            3,
+            "home, org-solo, and sole-writer org-viewer-only must be returned; multi-writer org-shared omitted"
+        );
         assert_eq!(vols[0]["tenant"], json!("u10"));
         assert_eq!(vols[0]["volume_id"], json!("home"));
         assert_eq!(vols[0]["sealed_keyring_b64"], json!("Q09XSw"));
@@ -6660,6 +7520,471 @@ mod cloud_auth_pqc_tests {
                 .any(|m| m["kem_kid_hex"].as_str() == Some(bob_kid.as_str())),
             "revoked member Bob must be filtered out of rotation-volumes members"
         );
-        assert!(!vols[1]["granters"].as_array().unwrap().is_empty());
+        let org_granters = vols[1]["granters"].as_array().unwrap();
+        let bob_granter = org_granters
+            .iter()
+            .find(|g| g["dsa_kid_hex"].as_str() == Some(bob_dsa_kid.as_str()))
+            .expect("revoked member Bob must remain as inactive granter for wrap verification");
+        assert_eq!(
+            bob_granter["active"],
+            json!(false),
+            "revoked granter Bob must NEVER be labeled active: true"
+        );
+        assert_eq!(vols[2]["tenant"], json!("org-default"));
+        assert_eq!(vols[2]["volume_id"], json!("org-viewer-only"));
+
+        // Viewer Carol cannot write org volumes, so org-viewer-only is excluded for Carol.
+        let carol_reply = assemble_rotation_volumes_response(
+            &db,
+            12,
+            "u12",
+            vec![(
+                "org-default".into(),
+                vec![mk_info("org-viewer-only", true, vec![], vec![])],
+            )],
+        );
+        assert!(carol_reply.body["volumes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn b2_prior_keys_archive_reconcile_endpoints_and_handoff_pop_binding() {
+        let mut db = Db::test_authority();
+        let fake_secret = auth::derive_fake_salt_secret(None, SESSION_SECRET);
+        let uid = 25u32;
+        let other_uid = 26u32;
+        crate::test_sql::user(&mut db, uid, "rotalice");
+        crate::test_sql::user(&mut db, other_uid, "rotbob");
+        let enroll = pqc_auth::generate_enrollment("u-rotalice-00000000000000000001", "pw-1").unwrap();
+        let pw_sealed = pqc_auth::seal_at_rest(
+            SESSION_SECRET.as_bytes(),
+            &enroll.user_id,
+            pqc_auth::SLOT_PASSWORD,
+            &serde_json::to_vec(&enroll.pw_wrapped_keys).unwrap(),
+        )
+        .unwrap();
+        let rec_sealed = pqc_auth::seal_at_rest(
+            SESSION_SECRET.as_bytes(),
+            &enroll.user_id,
+            pqc_auth::SLOT_RECOVERY,
+            &serde_json::to_vec(&enroll.recovery_wrapped_keys).unwrap(),
+        )
+        .unwrap();
+        let now = auth::now();
+        db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+            uid,
+            user_id: enroll.user_id.clone(),
+            key_version: 1,
+            kdf_json: Some(serde_json::to_string(&enroll.kdf_params).unwrap()),
+            recovery_salt_b64: Some(enroll.recovery_salt_b64.clone()),
+            auth_pk_b64: Some(enroll.auth_pk_b64.clone()),
+            recovery_pk_b64: Some(enroll.recovery_pk_b64.clone()),
+            ml_kem_1024_pk_b64: Some(enroll.ml_kem_1024_pk_b64.clone()),
+            ml_dsa_87_pk_b64: Some(enroll.ml_dsa_87_pk_b64.clone()),
+            pw_wrapped_at_rest: Some(pw_sealed.clone()),
+            recovery_wrapped_at_rest: Some(rec_sealed.clone()),
+            keyless: false,
+            updated_at: now,
+        });
+        db.init_keyless_pqc_user(other_uid, "u-rotbob-0000000000000000000002", now);
+
+        let (_, tok) = auth::issue(&mut db, None, uid);
+        let sess_key = auth::token_hash(&tok);
+        let (_, other_tok) = auth::issue(&mut db, None, other_uid);
+        let other_sess = auth::token_hash(&other_tok);
+
+        // Unauthenticated prior-keys rejected with 401; fresh user gets empty list.
+        assert_eq!(cloud_auth_prior_keys_list_db(&db, None, SESSION_SECRET).status, 401);
+        let init_list = cloud_auth_prior_keys_list_db(&db, Some(&sess_key), SESSION_SECRET);
+        assert_eq!(init_list.status, 200);
+        assert_eq!(init_list.body["prior_keys"], json!([]));
+
+        // Recover v1 secret bundle to sign retry handoffs later with archived v1 ML-DSA-87 key.
+        let pw1 = pqc_auth::derive_password_keys("pw-1", &enroll.user_id, &enroll.kdf_params).unwrap();
+        let v1_bundle = pqc_auth::unwrap_and_verify_user_bundle(
+            &pw1.key_wrap_key,
+            &enroll.user_id,
+            pqc_auth::SLOT_PASSWORD,
+            1,
+            &enroll.pw_wrapped_keys,
+            &enroll.ml_kem_1024_pk_b64,
+            &enroll.ml_dsa_87_pk_b64,
+        )
+        .unwrap();
+        let v1_kem_pk = v1_bundle.ml_kem_1024_public_key();
+        let v1_kem_kid = pqc_auth::volume_key_id_hex(&v1_kem_pk);
+
+        let v2_bundle = pqc_auth::UserSecretBundle::generate().unwrap();
+        let v2_kem_pk = v2_bundle.ml_kem_1024_public_key();
+        let v2_dsa_pk = v2_bundle.ml_dsa_87_public_key();
+        let v2_kem_kid = pqc_auth::volume_key_id_hex(&v2_kem_pk);
+        let v2_dsa_kid = pqc_auth::volume_key_id_hex(&v2_dsa_pk);
+        let v2_pw_slot = pqc_auth::wrap_user_bundle(
+            &pw1.key_wrap_key,
+            &enroll.user_id,
+            pqc_auth::SLOT_PASSWORD,
+            2,
+            &v2_bundle,
+        )
+        .unwrap();
+        let rec_key = pqc_auth::parse_recovery_key(&enroll.recovery_key_display).unwrap();
+        let rec_salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&enroll.recovery_salt_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (_, v2_rec_slot) =
+            pqc_auth::rewrap_recovery_slot(&rec_key, &enroll.user_id, &rec_salt, 2, &v2_bundle)
+                .unwrap();
+        let base_hash = auth::rotate_identity_payload_sha384(
+            2,
+            &v2_kem_pk,
+            &v2_dsa_pk,
+            &v2_pw_slot,
+            &v2_rec_slot,
+        )
+        .unwrap();
+
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let w_v2 = pqc_auth::wrap_volume_dek_v2(
+            lin.as_bytes(),
+            2,
+            dek.as_bytes(),
+            &v2_kem_pk,
+            &v1_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let v1_dsa_kid = pqc_auth::volume_key_id_hex(&v1_bundle.ml_dsa_87_public_key());
+        let upd = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 2,
+            wraps: vec![abi::remote_volume::StoredDekWrap {
+                recipient_kid_hex: v2_kem_kid.clone(),
+                granter_kid_hex: v1_dsa_kid.clone(),
+                origin_lineage_id: lin,
+                key_epoch: 2,
+                wrap_json: serde_json::to_string(&w_v2).unwrap(),
+            }],
+            sealed_keyring: vec![],
+        };
+
+        let sign_bound = |db: &mut Db, items: &[auth::RotateHandoffDigestItem<'_>]| {
+            let h_sha = auth::rotate_identity_handoffs_sha384(items).unwrap();
+            let bound = auth::bind_rotate_identity_payload_sha384(&base_hash, &h_sha);
+            let ch = cloud_auth_challenge_db(
+                db,
+                Some(&sess_key),
+                ORIGIN,
+                &fake_secret,
+                json!({ "purpose": "reauth", "action": "rotate_identity" }),
+            );
+            let cid = ch.body["challenge_id"].as_str().unwrap().to_owned();
+            let nonce = URL_SAFE_NO_PAD
+                .decode(ch.body["nonce_b64"].as_str().unwrap())
+                .unwrap();
+            let sig = pqc_auth::sign_reauth_challenge(
+                &pw1.auth_sign_seed,
+                ORIGIN,
+                &enroll.user_id,
+                "rotate_identity",
+                &cid,
+                &nonce,
+                &bound,
+            )
+            .unwrap();
+            let rsig = pqc_auth::sign_rotate_identity_recovery_proof(
+                &enroll.recovery_key_display,
+                &enroll.user_id,
+                &enroll.recovery_salt_b64,
+                ORIGIN,
+                &cid,
+                &nonce,
+                &bound,
+            )
+            .unwrap();
+            (cid, URL_SAFE_NO_PAD.encode(&sig), URL_SAFE_NO_PAD.encode(&rsig))
+        };
+
+        // 1. Duplicate (resolved_tenant, volume_id) — omitted tenant colliding with "u25" -> 400!
+        let (c_dup, s_dup, rs_dup) = sign_bound(&mut db, &[]);
+        let dup_res = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": c_dup,
+                "signature_b64": s_dup,
+                "recovery_sig_b64": rs_dup,
+                "new_key_version": 2u32,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&v2_kem_pk),
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&v2_dsa_pk),
+                "pw_wrapped_keys": v2_pw_slot,
+                "recovery_wrapped_keys": v2_rec_slot,
+                "volume_handoffs": [
+                    { "volume_id": "home", "update": upd },
+                    { "tenant": "u25", "volume_id": "home", "update": upd },
+                ],
+            }),
+        );
+        assert_eq!(dup_res.status, 400);
+        assert!(crate::store::list_user_pqc_prior_keys(&db, uid).is_empty());
+
+        // 2. Tampering/dropping volume_handoffs after signing -> 401!
+        let (c_tamper, s_tamper, rs_tamper) = sign_bound(
+            &mut db,
+            &[auth::RotateHandoffDigestItem {
+                tenant: None,
+                volume_id: "home",
+                update: &upd,
+            }],
+        );
+        let tamper_res = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": c_tamper,
+                "signature_b64": s_tamper,
+                "recovery_sig_b64": rs_tamper,
+                "new_key_version": 2u32,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&v2_kem_pk),
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&v2_dsa_pk),
+                "pw_wrapped_keys": v2_pw_slot,
+                "recovery_wrapped_keys": v2_rec_slot,
+                "volume_handoffs": [],
+            }),
+        );
+        assert_eq!(tamper_res.status, 401);
+        assert_eq!(db.user_pqc_keys(uid).unwrap().key_version, 1);
+
+        // 3. Valid rotation with omitted tenant (resolved to "u25") succeeds & archives v1!
+        let (c_ok, s_ok, rs_ok) = sign_bound(
+            &mut db,
+            &[auth::RotateHandoffDigestItem {
+                tenant: None,
+                volume_id: "home",
+                update: &upd,
+            }],
+        );
+        let (rot_res, plan_opt) = cloud_auth_rotate_identity_db_with_outbox(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": c_ok,
+                "signature_b64": s_ok,
+                "recovery_sig_b64": rs_ok,
+                "new_key_version": 2u32,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&v2_kem_pk),
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&v2_dsa_pk),
+                "pw_wrapped_keys": v2_pw_slot,
+                "recovery_wrapped_keys": v2_rec_slot,
+                "volume_handoffs": [{ "volume_id": "home", "update": upd }],
+            }),
+        );
+        assert_eq!(rot_res.status, 200);
+        let plan = plan_opt.expect("outbox plan expected");
+        assert_eq!(plan.archived_prior, Some((1, v1_kem_kid.clone())));
+        let sess_v2 = cookie_key_from_reply(&rot_res);
+
+        // 4. GET /prior-keys unseals ONLY own session back to WrappedKeySlot (zero plaintext seeds!).
+        let other_list = cloud_auth_prior_keys_list_db(&db, Some(&other_sess), SESSION_SECRET);
+        assert_eq!(other_list.body["prior_keys"], json!([]));
+        let own_list = cloud_auth_prior_keys_list_db(&db, Some(&sess_v2), SESSION_SECRET);
+        assert_eq!(own_list.status, 200);
+        let pks = own_list.body["prior_keys"].as_array().unwrap();
+        assert_eq!(pks.len(), 1);
+        assert_eq!(pks[0]["key_version"], json!(1));
+        assert_eq!(pks[0]["kem_kid_hex"], json!(v1_kem_kid));
+        assert_eq!(pks[0]["pw_wrapped_keys"], json!(enroll.pw_wrapped_keys));
+        assert_eq!(pks[0]["recovery_wrapped_keys"], json!(enroll.recovery_wrapped_keys));
+
+        // Optional ?key_version=1 on rotation-volumes resolves archived v1 kem_kid strictly for owner.
+        let Ok(Some(q_v1)) = prepare_rotation_volumes_query_for_version(&db, Some(&sess_v2), Some(1))
+        else {
+            panic!("expected prior key rotation query");
+        };
+        assert_eq!(q_v1.2, v1_kem_kid);
+        assert_eq!(
+            prepare_rotation_volumes_query_for_version(&db, Some(&other_sess), Some(1))
+                .err()
+                .unwrap()
+                .status,
+            404
+        );
+
+        // 5. POST /rotation-handoffs: validates bounds (>256 -> 400), cross-tenant (403),
+        //    wrapping to archived v1 key (400), archived v1 DSA retry signature (Apply),
+        //    and pre-staging for v3 (Stage)!
+        let too_many: Vec<Value> = (0..257)
+            .map(|i| json!({ "volume_id": format!("v{i}"), "update": upd }))
+            .collect();
+        assert_eq!(
+            prepare_rotation_handoffs_db(&db, Some(&sess_v2), json!({ "handoffs": too_many }))
+                .err()
+                .unwrap()
+                .status,
+            400
+        );
+        assert_eq!(
+            prepare_rotation_handoffs_db(
+                &db,
+                Some(&sess_v2),
+                json!({ "handoffs": [{ "tenant": "u9999", "volume_id": "home", "update": upd }] })
+            )
+            .err()
+            .unwrap()
+            .status,
+            403
+        );
+        let Ok(prep_apply_v1_sig) = prepare_rotation_handoffs_db(
+            &db,
+            Some(&sess_v2),
+            json!({ "handoffs": [{ "volume_id": "home", "update": upd }] }),
+        ) else {
+            panic!("retry handoff signed by archived v1 ML-DSA-87 key must be accepted");
+        };
+        assert_eq!(prep_apply_v1_sig.mode, crate::storage_do::RotationHandoffsMode::Apply);
+        assert_eq!(prep_apply_v1_sig.commands.len(), 1);
+        assert_eq!(prep_apply_v1_sig.commands[0].old_recipient_kids, vec![v1_kem_kid.clone()]);
+        assert_eq!(
+            prep_apply_v1_sig.commands[0].replacement_recipient_kid.as_deref(),
+            Some(v2_kem_kid.as_str())
+        );
+
+        let v3_bundle = pqc_auth::UserSecretBundle::generate().unwrap();
+        let v3_kem_pk = v3_bundle.ml_kem_1024_public_key();
+        let v3_kem_kid = pqc_auth::volume_key_id_hex(&v3_kem_pk);
+        let w_v3 = pqc_auth::wrap_volume_dek_v2(
+            lin.as_bytes(),
+            3,
+            dek.as_bytes(),
+            &v3_kem_pk,
+            &v2_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let upd_v3 = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 3,
+            wraps: vec![abi::remote_volume::StoredDekWrap {
+                recipient_kid_hex: v3_kem_kid,
+                granter_kid_hex: v2_dsa_kid.clone(),
+                origin_lineage_id: lin,
+                key_epoch: 3,
+                wrap_json: serde_json::to_string(&w_v3).unwrap(),
+            }],
+            sealed_keyring: vec![],
+        };
+        let Ok(prep_stage) = prepare_rotation_handoffs_db(
+            &db,
+            Some(&sess_v2),
+            json!({ "handoffs": [{ "volume_id": "home", "update": upd_v3 }] }),
+        ) else {
+            panic!("pre-stage batch targeting staged v3 key must be accepted");
+        };
+        assert_eq!(prep_stage.mode, crate::storage_do::RotationHandoffsMode::Stage);
+        assert_eq!(prep_stage.commands[0].old_recipient_kids, vec![v2_kem_kid.clone()]);
+        assert_eq!(prep_stage.commands[0].replacement_recipient_kid, None);
+
+        // Mixing Stage + Apply in a single batch rejected with 400.
+        assert_eq!(
+            prepare_rotation_handoffs_db(
+                &db,
+                Some(&sess_v2),
+                json!({ "handoffs": [
+                    { "volume_id": "home", "update": upd },
+                    { "volume_id": "work", "update": upd_v3 },
+                ] })
+            )
+            .err()
+            .unwrap()
+            .status,
+            400
+        );
+
+        // Wrapping back to rotated-out v1 ML-KEM key rejected with 400.
+        let w_back_v1 = pqc_auth::wrap_volume_dek_v2(
+            lin.as_bytes(),
+            3,
+            dek.as_bytes(),
+            &v1_kem_pk,
+            &v2_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let upd_back_v1 = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 3,
+            wraps: vec![abi::remote_volume::StoredDekWrap {
+                recipient_kid_hex: v1_kem_kid.clone(),
+                granter_kid_hex: v2_dsa_kid,
+                origin_lineage_id: lin,
+                key_epoch: 3,
+                wrap_json: serde_json::to_string(&w_back_v1).unwrap(),
+            }],
+            sealed_keyring: vec![],
+        };
+        assert_eq!(
+            prepare_rotation_handoffs_db(
+                &db,
+                Some(&sess_v2),
+                json!({ "handoffs": [{ "volume_id": "home", "update": upd_back_v1 }] })
+            )
+            .err()
+            .unwrap()
+            .status,
+            400
+        );
+
+        // 6. reconcile_prior_key_retention_db retains v1 until ALL conditions clear!
+        assert!(reconcile_prior_key_retention_db(&mut db, uid, 1, &plan.tenants, true, true, false), "outbox still has pending row");
+        for t in &plan.tenants {
+            for row in crate::tenancy::list_pending_volume_revocations(&db, t, None) {
+                crate::tenancy::delete_pending_volume_revocation(&mut db, &row.id);
+            }
+        }
+        assert!(reconcile_prior_key_retention_db(&mut db, uid, 1, &plan.tenants, false, true, false));
+        assert!(reconcile_prior_key_retention_db(&mut db, uid, 1, &plan.tenants, true, false, false));
+        assert!(reconcile_prior_key_retention_db(&mut db, uid, 1, &plan.tenants, true, true, true));
+        assert!(crate::store::get_user_pqc_prior_key(&db, uid, 1).is_some());
+        assert!(!reconcile_prior_key_retention_db(&mut db, uid, 1, &plan.tenants, true, true, false));
+        assert!(crate::store::get_user_pqc_prior_key(&db, uid, 1).is_none());
+
+        // 7. parse_canonical_key_version & DELETE /prior-keys/:key_version helpers.
+        assert_eq!(parse_canonical_key_version("0"), None);
+        assert_eq!(parse_canonical_key_version("01"), None);
+        assert_eq!(parse_canonical_key_version("abc"), None);
+        assert_eq!(parse_canonical_key_version("2"), Some(2));
+        crate::store::archive_user_pqc_prior_key(
+            &mut db,
+            &crate::store::UserPqcPriorKey {
+                uid,
+                key_version: 1,
+                ml_kem_1024_pk_b64: enroll.ml_kem_1024_pk_b64.clone(),
+                ml_dsa_87_pk_b64: enroll.ml_dsa_87_pk_b64.clone(),
+                pw_wrapped_at_rest: Some(pw_sealed),
+                recovery_wrapped_at_rest: Some(rec_sealed),
+                kem_kid_hex: v1_kem_kid,
+                dsa_kid_hex: v1_dsa_kid,
+                rotated_at: now,
+            },
+        );
+        assert_eq!(
+            prepare_prior_key_delete_db(&db, Some(&other_sess), 1)
+                .err()
+                .unwrap()
+                .status,
+            404
+        );
+        assert!(prepare_prior_key_delete_db(&db, Some(&sess_v2), 1).is_ok());
+        let del_ok = finalize_prior_key_delete_db(&mut db, uid, 1, true);
+        assert_eq!(del_ok.status, 200);
+        assert_eq!(del_ok.body["forced"], json!(true));
+        assert_eq!(finalize_prior_key_delete_db(&mut db, uid, 1, false).status, 404);
     }
 }

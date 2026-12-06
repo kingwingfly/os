@@ -15,6 +15,124 @@ pub(crate) const USERS_GID: u32 = 100;
 /// Age after which orphaned `/srv/present/<room>` directories (whose channel is gone) are reaped.
 const SRV_PRESENT_STALE_SECS: u64 = 24 * 60 * 60;
 
+/// Archived outgoing encrypted PQC key backup row retained in `user_pqc_prior_keys` until all
+/// required volume rotation handoffs for `kem_kid_hex` settle (B2). Contains strictly
+/// server-at-rest-AEAD-sealed client `WrappedKeySlot` JSON blobs — zero plaintext seeds.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct UserPqcPriorKey {
+    pub uid: u32,
+    pub key_version: u32,
+    pub ml_kem_1024_pk_b64: String,
+    pub ml_dsa_87_pk_b64: String,
+    pub pw_wrapped_at_rest: Option<String>,
+    pub recovery_wrapped_at_rest: Option<String>,
+    pub kem_kid_hex: String,
+    pub dsa_kid_hex: String,
+    #[serde(deserialize_with = "db::exact_u64")]
+    pub rotated_at: u64,
+}
+
+const USER_PQC_PRIOR_KEYS_TABLE: &str = "CREATE TABLE IF NOT EXISTS user_pqc_prior_keys(\
+    uid INTEGER NOT NULL, \
+    key_version INTEGER NOT NULL, \
+    ml_kem_1024_pk_b64 TEXT NOT NULL, \
+    ml_dsa_87_pk_b64 TEXT NOT NULL, \
+    pw_wrapped_at_rest TEXT, \
+    recovery_wrapped_at_rest TEXT, \
+    kem_kid_hex TEXT NOT NULL, \
+    dsa_kid_hex TEXT NOT NULL, \
+    rotated_at INTEGER NOT NULL, \
+    PRIMARY KEY(uid, key_version))";
+
+const USER_PQC_PRIOR_KEYS_COLS: &str = "uid, key_version, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, \
+    pw_wrapped_at_rest, recovery_wrapped_at_rest, kem_kid_hex, dsa_kid_hex, \
+    CAST(rotated_at AS TEXT) rotated_at";
+
+fn has_user_pqc_prior_keys_table(db: &db::Db) -> bool {
+    !db.rows::<serde_json::Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_pqc_prior_keys' LIMIT 1",
+        vec![],
+    )
+    .is_empty()
+}
+
+/// Idempotently ensure `user_pqc_prior_keys` exists in the primary `OsAuthority` SQLite database.
+pub(crate) fn ensure_user_pqc_prior_keys_table(db: &mut db::Db) {
+    db.run(USER_PQC_PRIOR_KEYS_TABLE, vec![]);
+}
+
+/// Archive an outgoing encrypted key backup slot inside the same transaction as identity rotation,
+/// BEFORE overwriting `user_pqc_keys.pw_wrapped_at_rest` / `recovery_wrapped_at_rest`.
+pub(crate) fn archive_user_pqc_prior_key(db: &mut db::Db, row: &UserPqcPriorKey) {
+    ensure_user_pqc_prior_keys_table(db);
+    db.run(
+        "INSERT OR REPLACE INTO user_pqc_prior_keys(\
+            uid, key_version, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, \
+            pw_wrapped_at_rest, recovery_wrapped_at_rest, kem_kid_hex, dsa_kid_hex, rotated_at\
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        vec![
+            db::int(row.uid),
+            db::int(row.key_version),
+            db::text(&row.ml_kem_1024_pk_b64),
+            db::text(&row.ml_dsa_87_pk_b64),
+            row.pw_wrapped_at_rest.as_deref().into(),
+            row.recovery_wrapped_at_rest.as_deref().into(),
+            db::text(&row.kem_kid_hex),
+            db::text(&row.dsa_kid_hex),
+            db::int(row.rotated_at),
+        ],
+    );
+}
+
+/// Return all archived prior encrypted key backup slots for `uid`, newest `key_version` first.
+pub(crate) fn list_user_pqc_prior_keys(db: &db::Db, uid: u32) -> Vec<UserPqcPriorKey> {
+    if !has_user_pqc_prior_keys_table(db) {
+        return Vec::new();
+    }
+    db.rows::<UserPqcPriorKey>(
+        &format!(
+            "SELECT {USER_PQC_PRIOR_KEYS_COLS} FROM user_pqc_prior_keys \
+             WHERE uid = ? ORDER BY key_version DESC"
+        ),
+        vec![db::int(uid)],
+    )
+}
+
+/// Look up one archived prior encrypted key backup slot strictly owned by `uid`.
+pub(crate) fn get_user_pqc_prior_key(
+    db: &db::Db,
+    uid: u32,
+    key_version: u32,
+) -> Option<UserPqcPriorKey> {
+    if !has_user_pqc_prior_keys_table(db) {
+        return None;
+    }
+    db.rows::<UserPqcPriorKey>(
+        &format!(
+            "SELECT {USER_PQC_PRIOR_KEYS_COLS} FROM user_pqc_prior_keys \
+             WHERE uid = ? AND key_version = ?"
+        ),
+        vec![db::int(uid), db::int(key_version)],
+    )
+    .pop()
+}
+
+/// Delete one archived prior encrypted key backup slot for `(uid, key_version)`.
+/// Returns `true` when a row existed and was removed.
+pub(crate) fn delete_user_pqc_prior_key(db: &mut db::Db, uid: u32, key_version: u32) -> bool {
+    if !has_user_pqc_prior_keys_table(db) {
+        return false;
+    }
+    let existed = get_user_pqc_prior_key(db, uid, key_version).is_some();
+    if existed {
+        db.run(
+            "DELETE FROM user_pqc_prior_keys WHERE uid = ? AND key_version = ?",
+            vec![db::int(uid), db::int(key_version)],
+        );
+    }
+    existed
+}
+
 fn ensure_srv_and_groups(db: &mut db::Db) {
     if db.group("users").is_none() {
         db.set_group("users", USERS_GID);
@@ -1497,6 +1615,7 @@ impl OsAuthority {
         transact(&self.state, |db| {
             dev::ensure(db);
             ensure_srv_and_groups(db);
+            ensure_user_pqc_prior_keys_table(db);
             crate::sys::ensure(db);
             ((), true)
         })?;
