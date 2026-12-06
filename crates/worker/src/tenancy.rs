@@ -104,6 +104,8 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS org_group_members(group_id TEXT NOT NULL, uid INTEGER NOT NULL, source_kind TEXT NOT NULL DEFAULT 'manual', provider_id TEXT NOT NULL DEFAULT '', PRIMARY KEY(group_id, uid, source_kind, provider_id))",
     "CREATE TABLE IF NOT EXISTS cloud_config(k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     VOLUME_GRANTER_KEY_HISTORY_TABLE,
+    crate::db::PENDING_VOLUME_REVOCATIONS_TABLE,
+    crate::db::PENDING_VOLUME_REVOCATIONS_INDEX,
 ];
 
 pub fn schema(sql: &SqlStorage) -> Result<()> {
@@ -398,7 +400,7 @@ pub fn authorize_tenant(
                 volume_write &= write;
                 if let Some(sr) = &sr {
                     volume_generation = Some(sysroot_generation(db, &sr.id)?);
-                    is_sysroot = true;
+                    is_sysroot = matches!(sr.backing, SysrootBacking::Cowfs | SysrootBacking::Oci);
                 }
                 if !volume_read && !volume_write {
                     return None;
@@ -613,7 +615,7 @@ pub(crate) fn sa_pqc_keys(
     let Some(org_slug) = sa.org_id.strip_prefix("org:") else {
         return Vec::new();
     };
-    let principal = format!("sa:{org_slug}:{}", sa.slug);
+    let principal = format!("serviceAccount:{org_slug}:{}", sa.slug);
     let now = auth::now();
     let rows = db.rows::<SaKeyDirRow>(
         "SELECT kid, public_jwk, kem_public_key_b64, expires_at, revoked \
@@ -738,16 +740,94 @@ pub(crate) fn record_resolved_keys_history(db: &mut Db, tenant: &str, keys: &[Re
 }
 
 pub(crate) fn user_org_tenants(db: &Db, uid: u32) -> Vec<String> {
-    if !has_table(db, "org_members") || !has_table(db, "orgs") {
+    use std::collections::BTreeSet;
+    if !has_table(db, "orgs") {
         return Vec::new();
     }
-    db.rows::<ConfigVal>(
-        "SELECT o.slug AS v FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE m.uid = ? ORDER BY o.slug",
-        vec![int(uid)],
-    )
-    .into_iter()
-    .map(|r| org_tenant_name(&r.v))
-    .collect()
+    let mut slugs = BTreeSet::new();
+    if has_table(db, "org_members") {
+        for r in db.rows::<ConfigVal>(
+            "SELECT o.slug AS v FROM orgs o JOIN org_members m ON m.org_id = o.id WHERE m.uid = ?",
+            vec![int(uid)],
+        ) {
+            slugs.insert(r.v);
+        }
+    }
+    if has_table(db, "org_groups") && has_table(db, "org_group_members") {
+        for r in db.rows::<ConfigVal>(
+            "SELECT o.slug AS v FROM orgs o \
+             JOIN org_groups g ON g.org_id = o.id \
+             JOIN org_group_members gm ON gm.group_id = g.id \
+             WHERE gm.uid = ?",
+            vec![int(uid)],
+        ) {
+            slugs.insert(r.v);
+        }
+    }
+    if has_table(db, "iam_bindings") {
+        let user_principal = format!("user:{}", db.username(uid));
+        for r in db.rows::<ConfigVal>(
+            "SELECT o.slug AS v FROM orgs o \
+             JOIN iam_bindings b ON b.org_id = o.id \
+             WHERE b.principal = ? OR b.principal = 'allUsers'",
+            vec![text(&user_principal)],
+        ) {
+            slugs.insert(r.v);
+        }
+    }
+    slugs.into_iter().map(|s| org_tenant_name(&s)).collect()
+}
+
+pub(crate) fn principal_can_write_volume(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    sr: Option<&SysrootRecord>,
+    uid: u32,
+    sa_principal: Option<&str>,
+) -> bool {
+    let res = sr.map_or(org_id, |s| s.id.as_str());
+    let kind = if sr.is_some() { "sysroot" } else { "volume" };
+    let check = |permission| {
+        crate::iam::check_tenant_permission(
+            db,
+            org_id,
+            org_slug,
+            res,
+            Some(kind),
+            sr.map(|s| s.backing.as_str()),
+            uid,
+            sa_principal,
+            permission,
+        )
+    };
+    if sr.is_some() {
+        check("sysroot.roots.mount_rw").allowed && check("volume.write").effect != IamEffect::Deny
+    } else {
+        check("volume.write").allowed
+    }
+}
+
+pub(crate) fn user_can_write_tenant_volume(db: &Db, uid: u32, tenant: &str, volume: &str) -> bool {
+    if is_guest_id(uid) || !abi::auth_v2::valid_id(volume) {
+        return false;
+    }
+    if tenant == format!("u{uid}") {
+        return true;
+    }
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return false;
+    };
+    let Some(org) = get_org_by_slug(db, slug) else {
+        return false;
+    };
+    let Ok(sr) = get_sysroot_by_volume(db, &org.id, volume) else {
+        return false;
+    };
+    if sr.is_none() && volume.starts_with("sr_") {
+        return false;
+    }
+    principal_can_write_volume(db, &org.id, slug, sr.as_ref(), uid, None)
 }
 
 pub(crate) fn principal_has_volume_access(
@@ -831,12 +911,48 @@ pub(crate) fn list_volume_member_keys(
         if sr.is_none() && volume.starts_with("sr_") {
             return None;
         }
+        let mut candidate_uids = std::collections::BTreeSet::new();
         for row in db.rows::<UidRow>(
             "SELECT uid FROM org_members WHERE org_id = ? ORDER BY uid",
             vec![text(&org.id)],
         ) {
-            if principal_has_volume_access(db, &org.id, slug, sr.as_ref(), row.uid, None)
-                && let Some(k) = user_active_pqc_key(db, row.uid)
+            candidate_uids.insert(row.uid);
+        }
+        if has_table(db, "org_groups") && has_table(db, "org_group_members") {
+            for row in db.rows::<UidRow>(
+                "SELECT DISTINCT gm.uid FROM org_group_members gm \
+                 JOIN org_groups g ON g.id = gm.group_id WHERE g.org_id = ?",
+                vec![text(&org.id)],
+            ) {
+                candidate_uids.insert(row.uid);
+            }
+        }
+        if has_table(db, "iam_bindings") {
+            let mut has_all_users = false;
+            for row in db.rows::<ConfigVal>(
+                "SELECT DISTINCT principal AS v FROM iam_bindings WHERE org_id = ?",
+                vec![text(&org.id)],
+            ) {
+                if row.v == "allUsers" {
+                    has_all_users = true;
+                } else if let Some(uname) = row.v.strip_prefix("user:")
+                    && let Some(u) = db.user(uname)
+                {
+                    candidate_uids.insert(u.id);
+                }
+            }
+            if has_all_users && has_table(db, "user_pqc_keys") {
+                for row in db.rows::<UidRow>(
+                    "SELECT uid FROM user_pqc_keys WHERE keyless = 0 AND ml_kem_1024_pk_b64 IS NOT NULL",
+                    vec![],
+                ) {
+                    candidate_uids.insert(row.uid);
+                }
+            }
+        }
+        for uid in candidate_uids {
+            if principal_has_volume_access(db, &org.id, slug, sr.as_ref(), uid, None)
+                && let Some(k) = user_active_pqc_key(db, uid)
             {
                 push_active(k);
             }
@@ -847,7 +963,7 @@ pub(crate) fn list_volume_member_keys(
                 vec![text(&org.id)],
             );
             for sa in sas {
-                let principal = format!("sa:{slug}:{}", sa.slug);
+                let principal = format!("serviceAccount:{slug}:{}", sa.slug);
                 if principal_has_volume_access(
                     db,
                     &org.id,
@@ -862,25 +978,28 @@ pub(crate) fn list_volume_member_keys(
                 }
             }
             #[derive(Deserialize)]
-            struct RevokedSaKeyRow {
+            struct InactiveSaKeyRow {
                 slug: String,
                 posix_uid: u32,
                 public_jwk: String,
             }
-            let revoked_sa_keys = db.rows::<RevokedSaKeyRow>(
+            let now = auth::now();
+            // Include revoked keys, disabled SA keys, AND naturally expired SA signing keys
+            // (`active: false`) so remaining recipients can still verify historical `DekWrapV2`s.
+            let inactive_sa_keys = db.rows::<InactiveSaKeyRow>(
                 "SELECT s.slug, s.posix_uid, k.public_jwk \
                  FROM service_account_keys k JOIN service_accounts s ON s.id = k.sa_id \
-                 WHERE k.org_id = ? AND (k.revoked != 0 OR s.disabled != 0) \
+                 WHERE k.org_id = ? AND (k.revoked != 0 OR s.disabled != 0 OR (k.expires_at IS NOT NULL AND k.expires_at <= ?)) \
                  ORDER BY k.created_at DESC",
-                vec![text(&org.id)],
+                vec![text(&org.id), int(now)],
             );
-            for r in revoked_sa_keys {
+            for r in inactive_sa_keys {
                 if let Some((dsa_b64, dsa_kid_hex)) = extract_sa_jwk_dsa_pk_b64(&r.public_jwk)
                     && seen_dsa.insert(dsa_kid_hex.clone())
                 {
                     granters.push(VolumeGranterKey {
                         uid: Some(r.posix_uid),
-                        user_id: format!("sa:{slug}:{}", r.slug),
+                        user_id: format!("serviceAccount:{slug}:{}", r.slug),
                         principal_kind: "service_account".to_owned(),
                         ml_dsa_87_pk_b64: dsa_b64,
                         dsa_kid_hex,
@@ -932,7 +1051,9 @@ pub(crate) fn list_volume_member_keys(
     })
 }
 
-/// Resolve an IAM principal string (`user:<name>` or `sa:<org>:<slug>`) to its `(uid, sa_principal, keys)`.
+/// Resolve a canonical IAM principal (`user:<name>` or `serviceAccount:<org>:<slug>`) to its
+/// `(uid, sa_principal, keys)`. Non-canonical `sa:<org>:<slug>` strings are strictly ignored.
+#[cfg(test)]
 pub(crate) fn principal_pqc_keys(
     db: &Db,
     org_id: &str,
@@ -944,7 +1065,7 @@ pub(crate) fn principal_pqc_keys(
         let keys: Vec<_> = user_pqc_key_any_lock(db, u.id).into_iter().collect();
         return Some((u.id, None, keys));
     }
-    if let Some(rest) = principal.strip_prefix("sa:") {
+    if let Some(rest) = principal.strip_prefix("serviceAccount:") {
         let (p_org, p_slug) = rest.split_once(':')?;
         if p_org != org_slug || !has_table(db, "service_accounts") {
             return None;
@@ -961,52 +1082,522 @@ pub(crate) fn principal_pqc_keys(
     None
 }
 
-/// Determine `(Option<volume_id>, revoked_kem_kids)` targets for a principal whose org role, group,
-/// or IAM binding was removed/restricted on `resource_id`.
-pub(crate) fn collect_lost_volume_revocations(
-    db: &mut Db,
+/// One exact per-volume (or non-excluded org-wide) revocation produced when effective IAM access
+/// transitions strictly from `allowed -> denied`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct LostVolumeRevocation {
+    pub volume_id: Option<String>,
+    pub exclude_volume_ids: Vec<String>,
+    pub revoked_recipient_kids: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct CandidatePrincipal {
+    uid: u32,
+    sa_principal: Option<String>,
+    keys: Vec<ResolvedPqcKey>,
+}
+
+#[derive(Clone, Debug)]
+struct SnapshotEntry {
+    cand: CandidatePrincipal,
+    before_generic: bool,
+    before_srs: Vec<(String, bool)>,
+}
+
+/// Pre-mutation snapshot of effective per-volume IAM access for all affected principals in an org.
+#[derive(Clone, Debug)]
+pub(crate) struct OrgVolumeAccessSnapshot {
+    org_id: String,
+    org_slug: String,
+    all_sysroot_volume_ids: Vec<String>,
+    scoped_sysroots: Vec<SysrootRecord>,
+    check_generic: bool,
+    entries: Vec<SnapshotEntry>,
+}
+
+fn expand_iam_principals_to_candidates(
+    db: &Db,
     org_id: &str,
     org_slug: &str,
-    resource_id: Option<&str>,
-    uid: u32,
-    sa_principal: Option<&str>,
-    keys: &[ResolvedPqcKey],
-) -> Vec<(Option<String>, Vec<String>)> {
-    if keys.is_empty() {
-        return Vec::new();
-    }
-    let kids: Vec<String> = keys.iter().map(|k| k.kem_kid_hex.clone()).collect();
-    let tenant = org_tenant_name(org_slug);
-    if let Some(res) = resource_id
-        && let Some(sr) = lookup_sysroot(db, res, false)
-        && sr.org_id == org_id
-        && let Some(vol_id) = sr.volume_id.clone()
-    {
-        if !principal_has_volume_access(db, org_id, org_slug, Some(&sr), uid, sa_principal) {
-            record_resolved_keys_history(db, &tenant, keys);
-            return vec![(Some(vol_id), kids)];
+    specs: &[String],
+) -> Vec<CandidatePrincipal> {
+    use std::collections::BTreeSet;
+    let mut uids = BTreeSet::new();
+    let mut sa_slugs = BTreeSet::new();
+    for raw in specs {
+        let spec = raw.trim();
+        if let Some(uname) = spec.strip_prefix("user:") {
+            if let Some(u) = db.user(uname) {
+                uids.insert(u.id);
+            }
+        } else if let Some(rest) = spec.strip_prefix("serviceAccount:") {
+            if let Some((p_org, p_slug)) = rest.split_once(':')
+                && p_org == org_slug
+            {
+                sa_slugs.insert(p_slug.to_owned());
+            }
+        } else if let Some(rest) = spec.strip_prefix("group:") {
+            if let Some((p_org, g_slug)) = rest.split_once(':')
+                && p_org == org_slug
+                && has_table(db, "org_groups")
+                && has_table(db, "org_group_members")
+            {
+                for row in db.rows::<UidRow>(
+                    "SELECT DISTINCT gm.uid FROM org_group_members gm \
+                     JOIN org_groups g ON g.id = gm.group_id \
+                     WHERE g.org_id = ? AND g.slug = ?",
+                    vec![text(org_id), text(g_slug)],
+                ) {
+                    uids.insert(row.uid);
+                }
+            }
+        } else if spec == "allOrgMembers" {
+            if has_table(db, "org_members") {
+                for row in db.rows::<UidRow>(
+                    "SELECT DISTINCT uid FROM org_members WHERE org_id = ?",
+                    vec![text(org_id)],
+                ) {
+                    uids.insert(row.uid);
+                }
+            }
+        } else if spec == "allUsers" || spec == "*" {
+            if has_table(db, "user_pqc_keys") {
+                for row in db.rows::<UidRow>(
+                    "SELECT DISTINCT uid FROM user_pqc_keys WHERE keyless = 0 AND ml_kem_1024_pk_b64 IS NOT NULL",
+                    vec![],
+                ) {
+                    uids.insert(row.uid);
+                }
+            }
+            if has_table(db, "service_accounts") {
+                for row in db.rows::<ConfigVal>(
+                    "SELECT slug AS v FROM service_accounts WHERE org_id = ?",
+                    vec![text(org_id)],
+                ) {
+                    sa_slugs.insert(row.v);
+                }
+            }
         }
-        return Vec::new();
-    }
-    if !principal_has_volume_access(db, org_id, org_slug, None, uid, sa_principal) {
-        record_resolved_keys_history(db, &tenant, keys);
-        return vec![(None, kids)];
     }
     let mut out = Vec::new();
-    let sr_ids = db.rows::<ConfigVal>(
-        "SELECT id AS v FROM sysroots WHERE org_id = ? AND volume_id IS NOT NULL AND state = 'ready'",
-        vec![text(org_id)],
-    );
-    for row in sr_ids {
-        if let Some(sr) = lookup_sysroot(db, &row.v, false)
-            && let Some(vol_id) = sr.volume_id.clone()
-            && !principal_has_volume_access(db, org_id, org_slug, Some(&sr), uid, sa_principal)
-        {
-            record_resolved_keys_history(db, &tenant, keys);
-            out.push((Some(vol_id), kids.clone()));
+    for uid in uids {
+        if let Some(k) = user_pqc_key_any_lock(db, uid) {
+            out.push(CandidatePrincipal {
+                uid,
+                sa_principal: None,
+                keys: vec![k],
+            });
+        }
+    }
+    if has_table(db, "service_accounts") && has_table(db, "service_account_keys") {
+        for slug in sa_slugs {
+            if let Some(sa) = db
+                .rows::<SaDirRow>(
+                    "SELECT id, org_id, slug, posix_uid, disabled FROM service_accounts WHERE org_id = ? AND slug = ?",
+                    vec![text(org_id), text(&slug)],
+                )
+                .pop()
+            {
+                let keys = sa_pqc_keys(db, &sa.id, true, false);
+                if !keys.is_empty() {
+                    out.push(CandidatePrincipal {
+                        uid: sa.posix_uid,
+                        sa_principal: Some(format!("serviceAccount:{org_slug}:{}", sa.slug)),
+                        keys,
+                    });
+                }
+            }
         }
     }
     out
+}
+
+fn build_org_volume_access_snapshot(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: Option<&str>,
+    candidates: Vec<CandidatePrincipal>,
+) -> OrgVolumeAccessSnapshot {
+    use std::collections::BTreeSet;
+    let mut all_sysroots = Vec::new();
+    let mut all_sr_vol_set = BTreeSet::new();
+    if has_table(db, "sysroots") {
+        for row in db.rows::<ConfigVal>(
+            "SELECT id AS v FROM sysroots WHERE org_id = ? AND volume_id IS NOT NULL ORDER BY id",
+            vec![text(org_id)],
+        ) {
+            if let Some(sr) = lookup_sysroot(db, &row.v, true)
+                && let Some(ref vid) = sr.volume_id
+            {
+                all_sr_vol_set.insert(vid.clone());
+                all_sysroots.push(sr);
+            }
+        }
+    }
+    let (check_generic, scoped_sysroots) = match resource_id {
+        Some(res) if res.starts_with("sr:") => (
+            false,
+            all_sysroots.into_iter().filter(|s| s.id == res).collect(),
+        ),
+        Some(res) if res.starts_with("ns:") => (
+            false,
+            all_sysroots
+                .into_iter()
+                .filter(|s| s.namespace_id == res)
+                .collect(),
+        ),
+        _ => (true, all_sysroots),
+    };
+    let mut entries = Vec::with_capacity(candidates.len());
+    for cand in candidates {
+        let before_generic = check_generic
+            && principal_has_volume_access(
+                db,
+                org_id,
+                org_slug,
+                None,
+                cand.uid,
+                cand.sa_principal.as_deref(),
+            );
+        let mut before_srs = Vec::with_capacity(scoped_sysroots.len());
+        for sr in &scoped_sysroots {
+            if let Some(ref vid) = sr.volume_id {
+                let allowed = principal_has_volume_access(
+                    db,
+                    org_id,
+                    org_slug,
+                    Some(sr),
+                    cand.uid,
+                    cand.sa_principal.as_deref(),
+                );
+                before_srs.push((vid.clone(), allowed));
+            }
+        }
+        entries.push(SnapshotEntry {
+            cand,
+            before_generic,
+            before_srs,
+        });
+    }
+    OrgVolumeAccessSnapshot {
+        org_id: org_id.to_owned(),
+        org_slug: org_slug.to_owned(),
+        all_sysroot_volume_ids: all_sr_vol_set.into_iter().collect(),
+        scoped_sysroots,
+        check_generic,
+        entries,
+    }
+}
+
+/// Snapshot effective per-volume IAM access BEFORE an IAM mutation affecting `principal_specs`
+/// (`user:*`, canonical `serviceAccount:<org>:<slug>`, `group:<org>:<slug>`, `allOrgMembers`,
+/// `allUsers`, `*`).
+pub(crate) fn snapshot_org_volume_access(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    resource_id: Option<&str>,
+    principal_specs: &[String],
+) -> OrgVolumeAccessSnapshot {
+    let candidates = expand_iam_principals_to_candidates(db, org_id, org_slug, principal_specs);
+    build_org_volume_access_snapshot(db, org_id, org_slug, resource_id, candidates)
+}
+
+/// Snapshot effective per-volume IAM access BEFORE a single human user's org/group membership change.
+pub(crate) fn snapshot_org_user_volume_access(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    uid: u32,
+) -> OrgVolumeAccessSnapshot {
+    let candidates = user_pqc_key_any_lock(db, uid)
+        .map(|k| {
+            vec![CandidatePrincipal {
+                uid,
+                sa_principal: None,
+                keys: vec![k],
+            }]
+        })
+        .unwrap_or_default();
+    build_org_volume_access_snapshot(db, org_id, org_slug, None, candidates)
+}
+
+/// Diff effective per-volume access AFTER an IAM mutation against `snapshot`, emitting revocations
+/// strictly where access transitioned `allowed -> denied` (never revoking on sysroots with a
+/// retained direct grant), recording historical `ML-DSA-87` granter keys, and persisting durable
+/// `pending_volume_revocations` outbox rows inside the caller's active SQLite transaction.
+pub(crate) fn diff_and_enqueue_volume_revocations(
+    db: &mut Db,
+    snapshot: OrgVolumeAccessSnapshot,
+) -> Vec<LostVolumeRevocation> {
+    use std::collections::BTreeSet;
+    let tenant = org_tenant_name(&snapshot.org_slug);
+    let mut grouped: BTreeMap<(Option<String>, Vec<String>), BTreeSet<String>> = BTreeMap::new();
+    for SnapshotEntry {
+        cand,
+        before_generic,
+        before_srs,
+    } in snapshot.entries
+    {
+        if cand.keys.is_empty() {
+            continue;
+        }
+        let generic_lost = snapshot.check_generic
+            && before_generic
+            && !principal_has_volume_access(
+                db,
+                &snapshot.org_id,
+                &snapshot.org_slug,
+                None,
+                cand.uid,
+                cand.sa_principal.as_deref(),
+            );
+        let mut lost_srs = BTreeSet::new();
+        for (sr, (vid, before_allowed)) in snapshot.scoped_sysroots.iter().zip(before_srs.iter()) {
+            if *before_allowed
+                && !principal_has_volume_access(
+                    db,
+                    &snapshot.org_id,
+                    &snapshot.org_slug,
+                    Some(sr),
+                    cand.uid,
+                    cand.sa_principal.as_deref(),
+                )
+            {
+                lost_srs.insert(vid.clone());
+            }
+        }
+        if !generic_lost && lost_srs.is_empty() {
+            continue;
+        }
+        record_resolved_keys_history(db, &tenant, &cand.keys);
+        if generic_lost {
+            // Exclude every catalog sysroot that did NOT transition `allowed -> denied` (including
+            // any sysroot where this principal retains a direct grant!).
+            let exclude: Vec<String> = snapshot
+                .all_sysroot_volume_ids
+                .iter()
+                .filter(|vid| !lost_srs.contains(*vid))
+                .cloned()
+                .collect();
+            let slot = grouped.entry((None, exclude)).or_default();
+            for k in &cand.keys {
+                slot.insert(k.kem_kid_hex.clone());
+            }
+        } else {
+            for vid in lost_srs {
+                let slot = grouped.entry((Some(vid), Vec::new())).or_default();
+                for k in &cand.keys {
+                    slot.insert(k.kem_kid_hex.clone());
+                }
+            }
+        }
+    }
+    let out: Vec<LostVolumeRevocation> = grouped
+        .into_iter()
+        .map(|((volume_id, exclude_volume_ids), kids)| LostVolumeRevocation {
+            volume_id,
+            exclude_volume_ids,
+            revoked_recipient_kids: kids.into_iter().collect(),
+        })
+        .collect();
+    enqueue_member_removed_revocations(db, &tenant, &out);
+    out
+}
+
+/// Durable transactional outbox row persisted in `OsAuthority` SQLite (`pending_volume_revocations`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct PendingVolumeRevocationRow {
+    pub id: String,
+    pub payload_json: String,
+}
+
+fn ensure_pending_revocations_table(db: &mut Db) {
+    db.run(crate::db::PENDING_VOLUME_REVOCATIONS_TABLE, vec![]);
+    db.run(crate::db::PENDING_VOLUME_REVOCATIONS_INDEX, vec![]);
+}
+
+/// Persist one or more chunked idempotent `RevokeMemberKeysCmd` outbox rows inside the caller's
+/// active SQLite transaction.
+pub(crate) fn enqueue_pending_revoke_cmd(
+    db: &mut Db,
+    cmd: &crate::storage_do::RevokeMemberKeysCmd,
+) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut dedup = Vec::with_capacity(cmd.revoked_recipient_kids.len());
+    let mut seen = HashSet::with_capacity(cmd.revoked_recipient_kids.len());
+    for kid in &cmd.revoked_recipient_kids {
+        if w::is_valid_key_id_hex(kid) && seen.insert(kid.as_str()) {
+            dedup.push(kid.clone());
+        }
+    }
+    if dedup.is_empty() {
+        return Vec::new();
+    }
+    ensure_pending_revocations_table(db);
+    let now = auth::now();
+    let mut ids = Vec::new();
+    for (idx, chunk) in dedup.chunks(w::MAX_REVOKED_RECIPIENT_KIDS).enumerate() {
+        let chunk_cmd = crate::storage_do::RevokeMemberKeysCmd {
+            tenant: cmd.tenant.clone(),
+            volume_id: cmd.volume_id.clone(),
+            exclude_volume_ids: cmd.exclude_volume_ids.clone(),
+            revoked_recipient_kids: chunk.to_vec(),
+            reason: cmd.reason,
+            replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
+            handoffs: if idx == 0 {
+                cmd.handoffs.clone()
+            } else {
+                Vec::new()
+            },
+            handoff_granter_dsa_pks_b64: if idx == 0 {
+                cmd.handoff_granter_dsa_pks_b64.clone()
+            } else {
+                Vec::new()
+            },
+        };
+        let Ok(payload_json) = serde_json::to_string(&chunk_cmd) else {
+            continue;
+        };
+        let id = format!("rev-{}", auth::random_token());
+        db.run(
+            "INSERT INTO pending_volume_revocations(id, tenant, volume_id, payload_json, created_at) \
+             VALUES(?, ?, ?, ?, ?)",
+            vec![
+                text(&id),
+                text(&chunk_cmd.tenant),
+                chunk_cmd.volume_id.as_ref().map(|v| v.0.as_str()).into(),
+                text(&payload_json),
+                int(now),
+            ],
+        );
+        ids.push(id);
+    }
+    ids
+}
+
+pub(crate) fn enqueue_member_removed_revocations(
+    db: &mut Db,
+    tenant: &str,
+    targets: &[LostVolumeRevocation],
+) -> Vec<String> {
+    let mut ids = Vec::new();
+    for t in targets {
+        let cmd = crate::storage_do::RevokeMemberKeysCmd {
+            tenant: tenant.to_owned(),
+            volume_id: t.volume_id.as_ref().map(|v| VolumeId(v.clone())),
+            exclude_volume_ids: t
+                .exclude_volume_ids
+                .iter()
+                .map(|v| VolumeId(v.clone()))
+                .collect(),
+            revoked_recipient_kids: t.revoked_recipient_kids.clone(),
+            reason: crate::storage_do::RevocationReason::MemberRemoved,
+            replacement_recipient_kid: None,
+            handoffs: Vec::new(),
+            handoff_granter_dsa_pks_b64: Vec::new(),
+        };
+        ids.extend(enqueue_pending_revoke_cmd(db, &cmd));
+    }
+    ids
+}
+
+pub(crate) fn enqueue_tenant_member_removed_kids(
+    db: &mut Db,
+    tenant: &str,
+    kids: &[String],
+) -> Vec<String> {
+    if kids.is_empty() {
+        return Vec::new();
+    }
+    enqueue_member_removed_revocations(
+        db,
+        tenant,
+        &[LostVolumeRevocation {
+            volume_id: None,
+            exclude_volume_ids: Vec::new(),
+            revoked_recipient_kids: kids.to_vec(),
+        }],
+    )
+}
+
+pub(crate) fn list_pending_volume_revocations(
+    db: &Db,
+    tenant: &str,
+    volume_id: Option<&str>,
+) -> Vec<PendingVolumeRevocationRow> {
+    if !has_table(db, "pending_volume_revocations") {
+        return Vec::new();
+    }
+    if let Some(vid) = volume_id {
+        db.rows::<PendingVolumeRevocationRow>(
+            "SELECT id, payload_json FROM pending_volume_revocations \
+             WHERE tenant = ?1 AND (volume_id IS NULL OR volume_id = ?2) \
+             ORDER BY created_at ASC, id ASC",
+            vec![text(tenant), text(vid)],
+        )
+    } else {
+        db.rows::<PendingVolumeRevocationRow>(
+            "SELECT id, payload_json FROM pending_volume_revocations \
+             WHERE tenant = ?1 \
+             ORDER BY created_at ASC, id ASC",
+            vec![text(tenant)],
+        )
+    }
+}
+
+pub(crate) fn delete_pending_volume_revocation(db: &mut Db, id: &str) {
+    if !has_table(db, "pending_volume_revocations") {
+        return;
+    }
+    db.run(
+        "DELETE FROM pending_volume_revocations WHERE id = ?",
+        vec![text(id)],
+    );
+}
+
+/// Replay and drain every pending revocation outbox row for `(tenant, volume_id)` to the tenant's
+/// `StorageVolume` DO, deleting each row **strictly** after a confirmed HTTP `200`. Fails closed
+/// on any delivery error so callers like `verify-volume` refuse to issue new grants.
+pub(crate) async fn drain_pending_volume_revocations(
+    env: &Env,
+    state: &State,
+    tenant: &str,
+    volume_id: Option<&str>,
+) -> Result<()> {
+    let t_owned = tenant.to_owned();
+    let v_owned = volume_id.map(str::to_owned);
+    let rows = crate::db::transact(state, move |db| {
+        (
+            list_pending_volume_revocations(db, &t_owned, v_owned.as_deref()),
+            false,
+        )
+    })?;
+    for row in rows {
+        let cmd: crate::storage_do::RevokeMemberKeysCmd = serde_json::from_str(&row.payload_json)
+            .map_err(|e| Error::RustError(format!("corrupt pending revocation {}: {e}", row.id)))?;
+        crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd).await?;
+        let id_owned = row.id;
+        crate::db::transact(state, move |db| {
+            delete_pending_volume_revocation(db, &id_owned);
+            ((), true)
+        })?;
+    }
+    Ok(())
+}
+
+/// Best-effort immediate post-commit delivery after an IAM/SA/rotation transaction commits its
+/// durable outbox row(s). On any failure, logs the error and preserves the row(s) in
+/// `pending_volume_revocations` so `verify-volume` drains them before issuing any new grant.
+pub(crate) async fn try_deliver_pending_revocations(env: &Env, state: &State, tenant: &str) {
+    if let Err(err) = drain_pending_volume_revocations(env, state, tenant, None).await {
+        console_error!(
+            "deferred pending volume revocation delivery for tenant={}: {err}",
+            tenant
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2263,7 +2854,7 @@ pub async fn handle(
             let Ok(body) = req.json::<UpsertMemberReq>().await else {
                 return Ok(Reply::error("Invalid member request", 400));
             };
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match resolve_api_caller(
                     db,
                     proc_token.as_deref(),
@@ -2272,14 +2863,14 @@ pub async fn handle(
                     guest.as_deref(),
                 ) {
                     Ok(Some(c)) => c,
-                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                    Err(r) => return r,
+                    Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if !caller.allows_org(db, &org.id) || caller.forced_ro() {
-                    return Reply::error("Permission denied", 403);
+                    return ((Reply::error("Permission denied", 403), None), false);
                 }
                 if !crate::iam::require_iam(
                     db,
@@ -2292,13 +2883,19 @@ pub async fn handle(
                 )
                 .is_ok()
                 {
-                    return Reply::error("Requires Owner or Admin role", 403);
+                    return ((Reply::error("Requires Owner or Admin role", 403), None), false);
                 }
                 let Some(target) = db.user(&body.username) else {
-                    return Reply::error("Cloud account not found", 404);
+                    return ((Reply::error("Cloud account not found", 404), None), false);
                 };
                 if is_guest_id(target.id) {
-                    return Reply::error("Cannot add guest account to an organization", 400);
+                    return (
+                        (
+                            Reply::error("Cannot add guest account to an organization", 400),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 let existing_role = member_role(db, &org.id, target.id);
                 if (body.role == OrgRole::Owner || existing_role == Some(OrgRole::Owner))
@@ -2313,14 +2910,27 @@ pub async fn handle(
                     )
                     .is_ok()
                 {
-                    return Reply::error("Only an Owner may grant or modify the Owner role", 403);
+                    return (
+                        (
+                            Reply::error("Only an Owner may grant or modify the Owner role", 403),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 if existing_role == Some(OrgRole::Owner)
                     && body.role != OrgRole::Owner
                     && owner_count(db, &org.id) <= 1
                 {
-                    return Reply::error("Cannot demote the last Owner of an organization", 409);
+                    return (
+                        (
+                            Reply::error("Cannot demote the last Owner of an organization", 409),
+                            None,
+                        ),
+                        false,
+                    );
                 }
+                let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
                 let now = auth::now();
                 db.run(
                     "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, ?, ?) \
@@ -2334,6 +2944,8 @@ pub async fn handle(
                 );
                 let epoch = crate::iam::bump_policy_epoch(db, &org.id);
                 let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+                let lost = diff_and_enqueue_volume_revocations(db, before_snap);
+                let drain = (!lost.is_empty()).then(|| org_tenant_name(&org.slug));
                 let actor = caller
                     .sa_principal
                     .clone()
@@ -2348,17 +2960,27 @@ pub async fn handle(
                     "allow",
                     &format!("target={} role={}", body.username, body.role.as_str()),
                 );
-                Reply::ok(json!({
-                    "member": OrgMemberRecord {
-                        org_id: org.id,
-                        uid: target.id,
-                        username: body.username,
-                        role: body.role,
-                        joined_at: now,
-                    },
-                    "policy_epoch": epoch,
-                }))
-            })
+                (
+                    (
+                        Reply::ok(json!({
+                            "member": OrgMemberRecord {
+                                org_id: org.id,
+                                uid: target.id,
+                                username: body.username,
+                                role: body.role,
+                                joined_at: now,
+                            },
+                            "policy_epoch": epoch,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         // DELETE /api/cloud/orgs/:org/members/:username
@@ -2434,12 +3056,7 @@ pub async fn handle(
                     );
                 }
                 let tenant = org_tenant_name(&org.slug);
-                let target_keys: Vec<_> = user_pqc_key_any_lock(db, target.id).into_iter().collect();
-                record_resolved_keys_history(db, &tenant, &target_keys);
-                let revoked_kids: Vec<String> = target_keys
-                    .into_iter()
-                    .map(|k| k.kem_kid_hex)
-                    .collect();
+                let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
                 db.run(
                     "DELETE FROM org_members WHERE org_id = ? AND uid = ?",
                     vec![text(&org.id), int(target.id)],
@@ -2450,6 +3067,7 @@ pub async fn handle(
                 );
                 let epoch = crate::iam::bump_policy_epoch(db, &org.id);
                 let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
+                let lost = diff_and_enqueue_volume_revocations(db, before_snap);
                 let actor = caller
                     .sa_principal
                     .clone()
@@ -2464,7 +3082,7 @@ pub async fn handle(
                     "allow",
                     &format!("target={target_name}"),
                 );
-                let plan = (!revoked_kids.is_empty()).then_some((tenant, revoked_kids));
+                let plan = (!lost.is_empty()).then_some(tenant);
                 (
                     (
                         Reply::ok(json!({ "removed": target_name, "policy_epoch": epoch })),
@@ -2473,8 +3091,8 @@ pub async fn handle(
                     true,
                 )
             })?;
-            if let Some((tenant, kids)) = revoke_plan {
-                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            if let Some(tenant) = revoke_plan {
+                try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }
@@ -2679,25 +3297,11 @@ pub async fn handle(
                     guest.as_deref(),
                 ) {
                     Ok(Some(c)) => c,
-                    Ok(None) => {
-                        return (
-                            (
-                                Reply::error("Sign in to Cloud first", 401),
-                                (String::new(), Vec::new()),
-                            ),
-                            false,
-                        );
-                    }
-                    Err(r) => return ((r, (String::new(), Vec::new())), false),
+                    Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return (
-                        (
-                            Reply::error("Organization not found", 404),
-                            (String::new(), Vec::new()),
-                        ),
-                        false,
-                    );
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if !caller.allows_org(db, &org.id)
                     || caller.forced_ro()
@@ -2712,41 +3316,21 @@ pub async fn handle(
                     )
                     .is_ok()
                 {
-                    return (
-                        (
-                            Reply::error("Requires Owner or Admin role", 403),
-                            (String::new(), Vec::new()),
-                        ),
-                        false,
-                    );
+                    return ((Reply::error("Requires Owner or Admin role", 403), None), false);
                 }
                 let Some(target) = db.user(&target_name) else {
-                    return (
-                        (
-                            Reply::error("Cloud account not found", 404),
-                            (String::new(), Vec::new()),
-                        ),
-                        false,
-                    );
+                    return ((Reply::error("Cloud account not found", 404), None), false);
                 };
                 let group_id = format!("grp:{}:{group_slug}", org.slug);
+                let before_snap = snapshot_org_user_volume_access(db, &org.id, &org.slug, target.id);
                 db.run(
                     "DELETE FROM org_group_members WHERE group_id = ? AND uid = ? AND source_kind = 'manual'",
                     vec![text(&group_id), int(target.id)],
                 );
                 let epoch = crate::iam::bump_policy_epoch(db, &org.id);
                 let _ = crate::iam::revoke_stale_org_credentials(db, &org.id, epoch, Some(target.id));
-                let target_keys: Vec<_> = user_pqc_key_any_lock(db, target.id).into_iter().collect();
-                let lost = collect_lost_volume_revocations(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    None,
-                    target.id,
-                    None,
-                    &target_keys,
-                );
-                let tenant = org_tenant_name(&org.slug);
+                let lost = diff_and_enqueue_volume_revocations(db, before_snap);
+                let tenant = (!lost.is_empty()).then(|| org_tenant_name(&org.slug));
                 let actor = caller
                     .sa_principal
                     .clone()
@@ -2764,20 +3348,13 @@ pub async fn handle(
                 (
                     (
                         Reply::ok(json!({ "removed": target_name, "policy_epoch": epoch })),
-                        (tenant, lost),
+                        tenant,
                     ),
                     true,
                 )
             })?;
-            let (tenant, lost) = revoke_plan;
-            for (vol_id, kids) in lost {
-                crate::storage_do::notify_revoke_member_keys(
-                    env,
-                    &tenant,
-                    vol_id.as_deref(),
-                    &kids,
-                )
-                .await?;
+            if let Some(tenant) = revoke_plan {
+                try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }
@@ -4228,7 +4805,44 @@ mod security_tests {
         );
         db.run(
             "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
-             VALUES('b-sa', ?, ?, 'sa:default:ci', 'roles/sysroot.writer', 1001, ?)",
+             VALUES('b-sa', ?, ?, 'serviceAccount:default:ci', 'roles/sysroot.writer', 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_ORG_ID), int(now)],
+        );
+        // Non-canonical `sa:<org>:<slug>` spelling MUST be ignored by directory & principal lookup!
+        let kp_sa_legacy = pqc_auth::generate_sa_keypair().unwrap();
+        db.run(
+            "INSERT INTO service_accounts(id, org_id, slug, display_name, posix_uid, disabled, created_by, created_at) \
+             VALUES('sa-legacy', ?, 'legacy', 'Legacy', 200003, 0, 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-sa-legacy', ?, ?, 'sa:default:legacy', 'roles/sysroot.writer', 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO service_account_keys(kid, sa_id, org_id, algorithm, public_jwk, kem_public_key_b64, created_by, created_at, expires_at, revoked) \
+             VALUES(?, 'sa-legacy', ?, 'ML-DSA-87', ?, ?, 1001, ?, NULL, 0)",
+            vec![
+                text(&kp_sa_legacy.kid),
+                text(DEFAULT_ORG_ID),
+                text(&serde_json::to_string(&kp_sa_legacy.public_jwk).unwrap()),
+                text(&kp_sa_legacy.kem_public_key_b64),
+                int(now),
+            ],
+        );
+        // Human user granted access SOLELY via explicit IAM binding (explicitly NOT in org_members!) MUST appear in members!
+        crate::test_sql::user(&mut db, 1005, "erin");
+        db.run(
+            "DELETE FROM org_members WHERE org_id = ? AND uid = 1005",
+            vec![text(DEFAULT_ORG_ID)],
+        );
+        assert!(member_role(&db, DEFAULT_ORG_ID, 1005).is_none());
+        let kp_erin = pqc_auth::generate_sa_keypair().unwrap();
+        set_pqc(&mut db, 1005, "u-erin", &kp_erin);
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-erin', ?, ?, 'user:erin', 'roles/sysroot.reader', 1001, ?)",
             vec![text(DEFAULT_ORG_ID), text(DEFAULT_ORG_ID), int(now)],
         );
         // Unauthorized SA (no IAM binding) MUST be excluded from members.
@@ -4301,18 +4915,38 @@ mod security_tests {
 
         let dir = list_volume_member_keys(&db, "org-default", "shared-vol").unwrap();
         let member_ids: Vec<&str> = dir.members.iter().map(|m| m.user_id.as_str()).collect();
-        assert_eq!(member_ids, vec!["u-alice", "u-bob", "sa:default:ci"]);
-        assert_eq!(dir.members[2].principal_kind, "service_account");
-        assert_eq!(dir.members[2].sa_kid.as_deref(), Some(kp_sa_ok.kid.as_str()));
+        assert_eq!(
+            member_ids,
+            vec!["u-alice", "u-bob", "u-erin", "serviceAccount:default:ci"]
+        );
+        assert_eq!(dir.members[3].principal_kind, "service_account");
+        assert_eq!(dir.members[3].sa_kid.as_deref(), Some(kp_sa_ok.kid.as_str()));
         assert!(dir.members.iter().all(|m| w::is_valid_key_id_hex(&m.kem_kid_hex)));
         assert!(dir.members.iter().all(|m| w::is_valid_key_id_hex(&m.dsa_kid_hex)));
 
-        // Granters include active keys PLUS Alice's rotated key AND the revoked SA signing key (active = false).
+        // Granters include active keys PLUS Alice's rotated key, the revoked SA signing key,
+        // AND the naturally expired SA signing key (`active = false`, Medium 5)!
         let (_, rev_sa_dsa_kid) =
             parse_pqc_key_pair(&kp_sa_rev.kem_public_key_b64, &kp_sa_rev.public_jwk.pub_b64)
                 .unwrap();
+        let (_, exp_sa_dsa_kid) =
+            parse_pqc_key_pair(&kp_sa_exp.kem_public_key_b64, &kp_sa_exp.public_jwk.pub_b64)
+                .unwrap();
         assert!(dir.granters.iter().any(|g| g.dsa_kid_hex == old_alice_dsa_kid && !g.active));
         assert!(dir.granters.iter().any(|g| g.dsa_kid_hex == rev_sa_dsa_kid && !g.active));
+        assert!(dir.granters.iter().any(|g| {
+            g.dsa_kid_hex == exp_sa_dsa_kid
+                && !g.active
+                && g.user_id == "serviceAccount:default:ci"
+        }));
+        // Expired SA key MUST NOT appear in active encryption target `members`.
+        let (exp_sa_kem_kid, _) =
+            parse_pqc_key_pair(&kp_sa_exp.kem_public_key_b64, &kp_sa_exp.public_jwk.pub_b64)
+                .unwrap();
+        assert!(!dir.members.iter().any(|m| m.kem_kid_hex == exp_sa_kem_kid));
+
+        // Non-canonical `sa:` principal is strictly ignored.
+        assert!(principal_pqc_keys(&db, DEFAULT_ORG_ID, DEFAULT_ORG_SLUG, "sa:default:ci").is_none());
 
         // Filtering against StorageVolume DO `volume_revoked_kids` strips Bob from `members`
         // and demotes Bob's signing key to `active: false` in `granters`.
@@ -4320,7 +4954,10 @@ mod security_tests {
         let bob_dsa = dir.members[1].dsa_kid_hex.clone();
         let filtered = crate::pack_gateway::filter_revoked_member_keys(dir, &[bob_kem]);
         let filtered_ids: Vec<&str> = filtered.members.iter().map(|m| m.user_id.as_str()).collect();
-        assert_eq!(filtered_ids, vec!["u-alice", "sa:default:ci"]);
+        assert_eq!(
+            filtered_ids,
+            vec!["u-alice", "u-erin", "serviceAccount:default:ci"]
+        );
         assert!(filtered.granters.iter().any(|g| g.dsa_kid_hex == bob_dsa && !g.active));
 
         // Personal tenant `u1001` returns only Alice; keyless `u1003` returns empty members.
@@ -4329,24 +4966,308 @@ mod security_tests {
         assert_eq!(personal.members[0].user_id, "u-alice");
         assert!(list_volume_member_keys(&db, "u1003", "home").unwrap().members.is_empty());
 
-        // Removing SA IAM binding triggers lost-volume revocation and records historical signing key.
-        db.run("DELETE FROM iam_bindings WHERE id = 'b-sa'", vec![]);
-        let (sa_uid, sa_p, sa_keys) =
-            principal_pqc_keys(&db, DEFAULT_ORG_ID, DEFAULT_ORG_SLUG, "sa:default:ci").unwrap();
-        let lost = collect_lost_volume_revocations(
-            &mut db,
+        // Account-specific canonical SA deny overrides broader `allUsers` grant (H2).
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-all', ?, ?, 'allUsers', 'roles/sysroot.reader', 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_ORG_ID), int(now)],
+        );
+        let deny_rules = serde_json::json!([{
+            "denied_principals": ["serviceAccount:default:ci"],
+            "exception_principals": [],
+            "denied_permissions": ["volume.read", "volume.write"],
+            "condition": null
+        }])
+        .to_string();
+        let snap_deny = snapshot_org_volume_access(
+            &db,
             DEFAULT_ORG_ID,
             DEFAULT_ORG_SLUG,
             Some(DEFAULT_ORG_ID),
-            sa_uid,
-            sa_p.as_deref(),
-            &sa_keys,
+            &["serviceAccount:default:ci".into()],
         );
+        db.run(
+            "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+             VALUES('deny-ci', ?, ?, 'Deny CI', ?, 1001, ?)",
+            vec![
+                text(DEFAULT_ORG_ID),
+                text(DEFAULT_ORG_ID),
+                text(&deny_rules),
+                int(now),
+            ],
+        );
+        let lost_deny = diff_and_enqueue_volume_revocations(&mut db, snap_deny);
+        let (_, _, sa_keys) = principal_pqc_keys(
+            &db,
+            DEFAULT_ORG_ID,
+            DEFAULT_ORG_SLUG,
+            "serviceAccount:default:ci",
+        )
+        .unwrap();
+        assert_eq!(lost_deny.len(), 1);
+        assert_eq!(lost_deny[0].volume_id, None);
+        assert_eq!(lost_deny[0].revoked_recipient_kids, vec![sa_keys[0].kem_kid_hex.clone()]);
+        let after_deny = list_volume_member_keys(&db, "org-default", "shared-vol").unwrap();
+        assert!(!after_deny.members.iter().any(|m| m.user_id == "serviceAccount:default:ci"));
+        // Outbox row was persisted atomically and deletes only on explicit acknowledgement.
+        let pending = list_pending_volume_revocations(&db, "org-default", Some("shared-vol"));
+        assert_eq!(pending.len(), 1);
+        delete_pending_volume_revocation(&mut db, &pending[0].id);
+        assert!(list_pending_volume_revocations(&db, "org-default", None).is_empty());
+
+        // Remove deny & allUsers, then test binding deletion for canonical SA.
+        db.run("DELETE FROM iam_deny_policies WHERE id = 'deny-ci'", vec![]);
+        db.run("DELETE FROM iam_bindings WHERE id = 'b-all'", vec![]);
+        let snap_del = snapshot_org_volume_access(
+            &db,
+            DEFAULT_ORG_ID,
+            DEFAULT_ORG_SLUG,
+            Some(DEFAULT_ORG_ID),
+            &["serviceAccount:default:ci".into()],
+        );
+        db.run("DELETE FROM iam_bindings WHERE id = 'b-sa'", vec![]);
+        let lost = diff_and_enqueue_volume_revocations(&mut db, snap_del);
         assert_eq!(lost.len(), 1);
-        assert_eq!(lost[0].0, None);
-        assert_eq!(lost[0].1, vec![sa_keys[0].kem_kid_hex.clone()]);
+        assert_eq!(lost[0].volume_id, None);
+        assert_eq!(lost[0].revoked_recipient_kids, vec![sa_keys[0].kem_kid_hex.clone()]);
         let after = list_volume_member_keys(&db, "org-default", "shared-vol").unwrap();
-        assert!(!after.members.iter().any(|m| m.user_id == "sa:default:ci"));
+        assert!(!after.members.iter().any(|m| m.user_id == "serviceAccount:default:ci"));
         assert!(after.granters.iter().any(|g| g.dsa_kid_hex == sa_keys[0].dsa_kid_hex && !g.active));
+    }
+
+    #[test]
+    fn h3_and_h4_per_volume_revocation_handles_groups_wildcards_custom_roles_and_retained_grants() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 1001, "owner");
+        crate::test_sql::user(&mut db, 1002, "alice");
+        crate::test_sql::user(&mut db, 1003, "bob");
+        crate::test_sql::user(&mut db, 1004, "carol");
+        // Strip auto-seeded default-org memberships for alice & carol so their access comes
+        // strictly from the group / custom-role / wildcard IAM bindings tested below.
+        db.run(
+            "DELETE FROM org_members WHERE org_id = ? AND uid IN (1002, 1004)",
+            vec![text(DEFAULT_ORG_ID)],
+        );
+
+        let kp_owner = pqc_auth::generate_sa_keypair().unwrap();
+        let kp_alice = pqc_auth::generate_sa_keypair().unwrap();
+        let kp_bob = pqc_auth::generate_sa_keypair().unwrap();
+        let kp_carol = pqc_auth::generate_sa_keypair().unwrap();
+        let set_pqc = |db: &mut Db, uid: u32, user_id: &str, kp: &pqc_auth::SaGeneratedKeypair| {
+            db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+                uid,
+                user_id: user_id.into(),
+                key_version: 1,
+                kdf_json: None,
+                recovery_salt_b64: None,
+                auth_pk_b64: None,
+                recovery_pk_b64: None,
+                ml_kem_1024_pk_b64: Some(kp.kem_public_key_b64.clone()),
+                ml_dsa_87_pk_b64: Some(kp.public_jwk.pub_b64.clone()),
+                pw_wrapped_at_rest: None,
+                recovery_wrapped_at_rest: None,
+                keyless: false,
+                updated_at: now,
+            });
+        };
+        set_pqc(&mut db, 1001, "u-owner", &kp_owner);
+        set_pqc(&mut db, 1002, "u-alice", &kp_alice);
+        set_pqc(&mut db, 1003, "u-bob", &kp_bob);
+        set_pqc(&mut db, 1004, "u-carol", &kp_carol);
+        let alice_kem = user_pqc_key_any_lock(&db, 1002).unwrap().kem_kid_hex;
+        let bob_kem = user_pqc_key_any_lock(&db, 1003).unwrap().kem_kid_hex;
+        let carol_kem = user_pqc_key_any_lock(&db, 1004).unwrap().kem_kid_hex;
+
+        // Register two cowfs catalog sysroots: sr-keep and sr-drop.
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, created_by, created_at, state) \
+             VALUES('sr:default:default:keep', ?, ?, 'keep', 'Keep', 'cowfs', 'org-default', 'sr_default_default_keep', 1001, ?, 'ready')",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_NS_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, created_by, created_at, state) \
+             VALUES('sr:default:default:drop', ?, ?, 'drop', 'Drop', 'cowfs', 'org-default', 'sr_default_default_drop', 1001, ?, 'ready')",
+            vec![text(DEFAULT_ORG_ID), text(DEFAULT_NS_ID), int(now)],
+        );
+
+        // B3 catalog flag: registered cowfs sysroot sets `is_sysroot = true`; arbitrary `public-` volume sets `is_sysroot = false`!
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES(?, 1001, 'owner', ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        let mut s_sr = RemoteScope::full();
+        let tg_sr = authorize_tenant(
+            &db,
+            1001,
+            false,
+            None,
+            &mut s_sr,
+            None,
+            Some("org-default"),
+            true,
+            TenantService::Volume {
+                volume_id: Some("sr_default_default_keep"),
+            },
+        )
+        .unwrap();
+        assert!(tg_sr.is_sysroot);
+        let mut s_pub = RemoteScope::full();
+        let tg_pub = authorize_tenant(
+            &db,
+            1001,
+            false,
+            None,
+            &mut s_pub,
+            None,
+            Some("org-default"),
+            true,
+            TenantService::Volume {
+                volume_id: Some("public-not-a-sysroot"),
+            },
+        )
+        .unwrap();
+        assert!(!tg_pub.is_sysroot);
+
+        // 1. Org-member removal with a retained direct sysroot grant on `sr:default:default:keep`:
+        //    Bob loses generic org volumes & `sr-drop`, while `sr-keep` MUST be in `exclude_volume_ids`!
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES(?, 1003, 'member', ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-bob-keep', ?, 'sr:default:default:keep', 'user:bob', 'roles/sysroot.reader', 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        let snap_bob = snapshot_org_user_volume_access(&db, DEFAULT_ORG_ID, DEFAULT_ORG_SLUG, 1003);
+        db.run(
+            "DELETE FROM org_members WHERE org_id = ? AND uid = 1003",
+            vec![text(DEFAULT_ORG_ID)],
+        );
+        let lost_bob = diff_and_enqueue_volume_revocations(&mut db, snap_bob);
+        assert_eq!(
+            lost_bob,
+            vec![LostVolumeRevocation {
+                volume_id: None,
+                exclude_volume_ids: vec!["sr_default_default_keep".into()],
+                revoked_recipient_kids: vec![bob_kem.clone()],
+            }]
+        );
+        // Verify durable outbox captured the exact exclude list.
+        let outbox = list_pending_volume_revocations(&db, "org-default", None);
+        assert_eq!(outbox.len(), 1);
+        let parsed_cmd: crate::storage_do::RevokeMemberKeysCmd =
+            serde_json::from_str(&outbox[0].payload_json).unwrap();
+        assert_eq!(
+            parsed_cmd.exclude_volume_ids,
+            vec![VolumeId("sr_default_default_keep".into())]
+        );
+        delete_pending_volume_revocation(&mut db, &outbox[0].id);
+
+        // 2. Group binding deletion expands `group:default:eng` to its members (Alice).
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at) VALUES('grp:default:eng', ?, 'eng', 'Eng', ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO org_group_members(group_id, uid, source_kind, provider_id) VALUES('grp:default:eng', 1002, 'manual', '')",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-grp', ?, 'sr:default:default:drop', 'group:default:eng', 'roles/sysroot.reader', 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        let snap_grp = snapshot_org_volume_access(
+            &db,
+            DEFAULT_ORG_ID,
+            DEFAULT_ORG_SLUG,
+            Some("sr:default:default:drop"),
+            &["group:default:eng".into()],
+        );
+        db.run("DELETE FROM iam_bindings WHERE id = 'b-grp'", vec![]);
+        let lost_grp = diff_and_enqueue_volume_revocations(&mut db, snap_grp);
+        assert_eq!(
+            lost_grp,
+            vec![LostVolumeRevocation {
+                volume_id: Some("sr_default_default_drop".into()),
+                exclude_volume_ids: vec![],
+                revoked_recipient_kids: vec![alice_kem.clone()],
+            }]
+        );
+        // Outbox volume filter returns this row for `sr_default_default_drop`, NOT `sr_default_default_keep`.
+        assert_eq!(
+            list_pending_volume_revocations(&db, "org-default", Some("sr_default_default_drop")).len(),
+            1
+        );
+        assert!(
+            list_pending_volume_revocations(&db, "org-default", Some("sr_default_default_keep")).is_empty()
+        );
+        for row in list_pending_volume_revocations(&db, "org-default", None) {
+            delete_pending_volume_revocation(&mut db, &row.id);
+        }
+
+        // 3. Custom role deletion revokes bound `allUsers` / group / user principals where access drops!
+        let custom_role_id = os_cloud_iam::iam::custom_role_id_for(DEFAULT_ORG_SLUG, "reader");
+        db.run(
+            "INSERT INTO iam_custom_roles(id, org_id, slug, title, description, permissions_json, created_by, created_at) \
+             VALUES(?, ?, 'reader', 'Reader', '', '[\"sysroot.roots.mount_ro\"]', 1001, ?)",
+            vec![text(&custom_role_id), text(DEFAULT_ORG_ID), int(now)],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-custom', ?, 'sr:default:default:drop', 'user:carol', ?, 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), text(&custom_role_id), int(now)],
+        );
+        let snap_role = snapshot_org_volume_access(
+            &db,
+            DEFAULT_ORG_ID,
+            DEFAULT_ORG_SLUG,
+            None,
+            &["user:carol".into()],
+        );
+        db.run(
+            "DELETE FROM iam_bindings WHERE org_id = ? AND role = ?",
+            vec![text(DEFAULT_ORG_ID), text(&custom_role_id)],
+        );
+        db.run(
+            "DELETE FROM iam_custom_roles WHERE id = ?",
+            vec![text(&custom_role_id)],
+        );
+        let lost_role = diff_and_enqueue_volume_revocations(&mut db, snap_role);
+        assert_eq!(
+            lost_role,
+            vec![LostVolumeRevocation {
+                volume_id: Some("sr_default_default_drop".into()),
+                exclude_volume_ids: vec![],
+                revoked_recipient_kids: vec![carol_kem.clone()],
+            }]
+        );
+        for row in list_pending_volume_revocations(&db, "org-default", None) {
+            delete_pending_volume_revocation(&mut db, &row.id);
+        }
+
+        // 4. Wildcard `allUsers` binding deletion revokes every user who lost access (Alice, Bob, Carol),
+        //    leaving Owner (org owner) untouched and Bob untouched on `sr_default_default_keep`!
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('b-wild', ?, 'sr:default:default:drop', 'allUsers', 'roles/sysroot.reader', 1001, ?)",
+            vec![text(DEFAULT_ORG_ID), int(now)],
+        );
+        let snap_wild = snapshot_org_volume_access(
+            &db,
+            DEFAULT_ORG_ID,
+            DEFAULT_ORG_SLUG,
+            Some("sr:default:default:drop"),
+            &["allUsers".into()],
+        );
+        db.run("DELETE FROM iam_bindings WHERE id = 'b-wild'", vec![]);
+        let lost_wild = diff_and_enqueue_volume_revocations(&mut db, snap_wild);
+        assert_eq!(lost_wild.len(), 1);
+        assert_eq!(lost_wild[0].volume_id.as_deref(), Some("sr_default_default_drop"));
+        let mut expected_kids = vec![alice_kem, bob_kem, carol_kem];
+        expected_kids.sort();
+        assert_eq!(lost_wild[0].revoked_recipient_kids, expected_kids);
     }
 }

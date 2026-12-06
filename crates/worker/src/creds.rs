@@ -723,7 +723,7 @@ pub(crate) fn relay_allowed(db: &Db, c: &Credential, instance: Option<&str>) -> 
 /// verify the returned grant against the live Machine instance before use.
 pub async fn internal(
     req: &mut Request,
-    _env: &Env,
+    env: &Env,
     state: &State,
     endpoint: &str,
 ) -> Result<Option<Reply>> {
@@ -884,10 +884,16 @@ pub async fn internal(
                 .headers()
                 .get("X-OS-Volume")?
                 .filter(|s| !s.is_empty());
+            let no_drain = req
+                .headers()
+                .get("X-OS-Storage-Revalidate")?
+                .as_deref()
+                == Some("1");
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
-            crate::api::run(state, move |db| {
-                let grant =
+            let asked_volume_for_drain = asked_volume.clone();
+            let outcome = transact(state, move |db| {
+                let resolved =
                     resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
                         let mut scope = cred.scope()?;
                         if !scope.volumes
@@ -938,12 +944,16 @@ pub async fn internal(
                             });
                         let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
                             crate::tenancy::resolve_caller_pqc_keys(db, &cred);
-                        let allow_public_unencrypted = tg.is_sysroot
-                            || (tg.admin
-                                && asked_volume
-                                    .as_deref()
-                                    .is_some_and(crate::storage_do::is_public_unencrypted_volume_id));
-                        Some(crate::storage_do::Grant {
+                        // Strictly allow `PublicUnencrypted` ONLY for registered immutable catalog
+                        // sysroots (`cowfs`/`oci` catalog entries) — never arbitrary name prefixes.
+                        let allow_public_unencrypted = tg.is_sysroot;
+                        let has_pending = !crate::tenancy::list_pending_volume_revocations(
+                            db,
+                            &tg.tenant,
+                            asked_volume.as_deref(),
+                        )
+                        .is_empty();
+                        let grant = crate::storage_do::Grant {
                             tenant_admin,
                             can_read: tg.volume_read,
                             can_write: tg.volume_write,
@@ -960,13 +970,39 @@ pub async fn internal(
                             ml_dsa_87_pk_b64,
                             caller_keys,
                             allow_public_unencrypted,
-                        })
+                        };
+                        Some((grant, has_pending))
                     });
-                match grant {
-                    Some(g) => Reply::ok(json!(g)),
-                    None => crate::api::errno_reply(&Errno::EACCES.into()),
+                (resolved, false)
+            })?;
+            match outcome {
+                None => crate::api::errno_reply(&Errno::EACCES.into()),
+                Some((grant, false)) => Reply::ok(json!(grant)),
+                Some((_, true)) if no_drain => Reply {
+                    status: 503,
+                    body: json!({ "drain_required": true }),
+                    cookie: None,
+                    commit: false,
+                },
+                Some((grant, true)) => {
+                    if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
+                        env,
+                        state,
+                        &grant.tenant,
+                        asked_volume_for_drain.as_deref(),
+                    )
+                    .await
+                    {
+                        worker::console_error!(
+                            "verify-volume failed to drain pending revocations for tenant={}: {err}",
+                            grant.tenant
+                        );
+                        crate::api::errno_reply(&Errno::EIO.into())
+                    } else {
+                        Reply::ok(json!(grant))
+                    }
                 }
-            })?
+            }
         }
         "/internal/service-auth/volume-members-keys" => {
             let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
@@ -978,13 +1014,14 @@ pub async fn internal(
                 .filter(|s| !s.is_empty());
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
-            crate::api::run(state, move |db| {
-                let Some(vol_id) = asked_volume.as_deref() else {
-                    return crate::api::errno_reply(&Errno::EINVAL.into());
-                };
-                if !abi::auth_v2::valid_id(vol_id) {
-                    return crate::api::errno_reply(&Errno::EINVAL.into());
-                }
+            let Some(vol_id) = asked_volume.as_deref() else {
+                return Ok(Some(crate::api::errno_reply(&Errno::EINVAL.into())));
+            };
+            if !abi::auth_v2::valid_id(vol_id) {
+                return Ok(Some(crate::api::errno_reply(&Errno::EINVAL.into())));
+            }
+            let vol_owned = vol_id.to_owned();
+            let outcome = transact(state, move |db| {
                 let result =
                     resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
                         let mut scope = cred.scope()?;
@@ -1008,19 +1045,46 @@ pub async fn internal(
                             asked_tenant.as_deref(),
                             allow_other,
                             crate::tenancy::TenantService::Volume {
-                                volume_id: Some(vol_id),
+                                volume_id: Some(&vol_owned),
                             },
                         )?;
                         if !tg.volume_read && !tg.volume_write {
                             return None;
                         }
-                        crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol_id)
+                        let has_pending = !crate::tenancy::list_pending_volume_revocations(
+                            db,
+                            &tg.tenant,
+                            Some(&vol_owned),
+                        )
+                        .is_empty();
+                        let dir =
+                            crate::tenancy::list_volume_member_keys(db, &tg.tenant, &vol_owned)?;
+                        Some((dir, has_pending))
                     });
-                match result {
-                    Some(dir) => Reply::ok(json!(dir)),
-                    None => crate::api::errno_reply(&Errno::EACCES.into()),
+                (result, false)
+            })?;
+            match outcome {
+                None => crate::api::errno_reply(&Errno::EACCES.into()),
+                Some((dir, false)) => Reply::ok(json!(dir)),
+                Some((dir, true)) => {
+                    if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
+                        env,
+                        state,
+                        &dir.tenant,
+                        Some(vol_id),
+                    )
+                    .await
+                    {
+                        worker::console_error!(
+                            "volume-members-keys failed to drain pending revocations for tenant={}: {err}",
+                            dir.tenant
+                        );
+                        crate::api::errno_reply(&Errno::EIO.into())
+                    } else {
+                        Reply::ok(json!(dir))
+                    }
                 }
-            })?
+            }
         }
         "/internal/service-auth/verify-cluster" => {
             let token = req.headers().get("X-Process-Token")?.unwrap_or_default();

@@ -1226,7 +1226,7 @@ pub async fn handle_org_route(
                 },
                 None => None,
             };
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1235,10 +1235,10 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_iam(
                     db,
@@ -1249,7 +1249,7 @@ pub async fn handle_org_route(
                     "iam.roles.manage",
                     true,
                 ) {
-                    return r;
+                    return ((r, None), false);
                 }
                 if permissions.iter().any(|p| p == "org.owners.manage")
                     && let Err(r) = require_iam(
@@ -1262,11 +1262,23 @@ pub async fn handle_org_route(
                         true,
                     )
                 {
-                    return r;
+                    return ((r, None), false);
                 }
                 let Some(mut existing) = get_custom_role_by_slug(db, &org.id, &role_slug) else {
-                    return Reply::error("Custom role not found", 404);
+                    return ((Reply::error("Custom role not found", 404), None), false);
                 };
+                let bound_principals: Vec<String> = list_explicit_bindings(db, &org.id)
+                    .into_iter()
+                    .filter(|b| b.role == existing.id)
+                    .map(|b| b.principal)
+                    .collect();
+                let before_snap = crate::tenancy::snapshot_org_volume_access(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    None,
+                    &bound_principals,
+                );
                 if let Some(t) = title_opt {
                     existing.title = t;
                 }
@@ -1287,17 +1299,30 @@ pub async fn handle_org_route(
                 );
                 let epoch = bump_policy_epoch(db, &org.id);
                 let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                Reply::ok(json!({
-                    "role": existing,
-                    "policy_epoch": epoch,
-                    "revoked_credentials": revoked,
-                }))
-            })
+                let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+                let drain = (!lost.is_empty())
+                    .then(|| os_cloud_iam::tenancy::org_tenant_name(&org.slug));
+                (
+                    (
+                        Reply::ok(json!({
+                            "role": existing,
+                            "policy_epoch": epoch,
+                            "revoked_credentials": revoked,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         (Method::Delete, ["iam", "roles", role_slug]) => {
             let role_slug = (*role_slug).to_owned();
-            api::run(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1306,10 +1331,10 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_iam(
                     db,
@@ -1320,11 +1345,23 @@ pub async fn handle_org_route(
                     "iam.roles.manage",
                     true,
                 ) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let Some(existing) = get_custom_role_by_slug(db, &org.id, &role_slug) else {
-                    return Reply::error("Custom role not found", 404);
+                    return ((Reply::error("Custom role not found", 404), None), false);
                 };
+                let bound_principals: Vec<String> = list_explicit_bindings(db, &org.id)
+                    .into_iter()
+                    .filter(|b| b.role == existing.id)
+                    .map(|b| b.principal)
+                    .collect();
+                let before_snap = crate::tenancy::snapshot_org_volume_access(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    None,
+                    &bound_principals,
+                );
                 db.run(
                     "DELETE FROM iam_bindings WHERE org_id = ? AND role = ?",
                     vec![text(&org.id), text(&existing.id)],
@@ -1335,12 +1372,25 @@ pub async fn handle_org_route(
                 );
                 let epoch = bump_policy_epoch(db, &org.id);
                 let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                Reply::ok(json!({
-                    "deleted": existing.id,
-                    "policy_epoch": epoch,
-                    "revoked_credentials": revoked,
-                }))
-            })
+                let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+                let drain = (!lost.is_empty())
+                    .then(|| os_cloud_iam::tenancy::org_tenant_name(&org.slug));
+                (
+                    (
+                        Reply::ok(json!({
+                            "deleted": existing.id,
+                            "policy_epoch": epoch,
+                            "revoked_credentials": revoked,
+                        })),
+                        drain,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
+            }
+            Ok(reply)
         }
 
         // -------------------------------------------------------------------
@@ -1985,7 +2035,7 @@ pub async fn handle_org_route(
 
         (Method::Delete, ["iam", "bindings", binding_id]) => {
             let binding_id = (*binding_id).to_owned();
-            let (reply, revoke_plan) = crate::db::transact(state, move |db| {
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -1994,28 +2044,16 @@ pub async fn handle_org_route(
                     guest.as_deref(),
                 ) {
                     Ok(c) => c,
-                    Err(r) => return ((r, (String::new(), Vec::new())), false),
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return (
-                        (
-                            Reply::error("Organization not found", 404),
-                            (String::new(), Vec::new()),
-                        ),
-                        false,
-                    );
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 let Some(existing) = list_explicit_bindings(db, &org.id)
                     .into_iter()
                     .find(|b| b.id == binding_id)
                 else {
-                    return (
-                        (
-                            Reply::error("IAM binding not found", 404),
-                            (String::new(), Vec::new()),
-                        ),
-                        false,
-                    );
+                    return ((Reply::error("IAM binding not found", 404), None), false);
                 };
                 if let Err(r) = require_iam(
                     db,
@@ -2026,7 +2064,7 @@ pub async fn handle_org_route(
                     "iam.policies.set",
                     true,
                 ) {
-                    return ((r, (String::new(), Vec::new())), false);
+                    return ((r, None), false);
                 }
                 if (existing.role == ROLE_OWNER
                     || org_has_role_grant_for_permission(
@@ -2045,33 +2083,24 @@ pub async fn handle_org_route(
                         true,
                     )
                 {
-                    return ((r, (String::new(), Vec::new())), false);
+                    return ((r, None), false);
                 }
+                let before_snap = crate::tenancy::snapshot_org_volume_access(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    Some(&existing.resource_id),
+                    std::slice::from_ref(&existing.principal),
+                );
                 db.run(
                     "DELETE FROM iam_bindings WHERE id = ? AND org_id = ?",
                     vec![text(&binding_id), text(&org.id)],
                 );
                 let epoch = bump_policy_epoch(db, &org.id);
                 let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
-                let lost = if let Some((uid, sa_p, keys)) = crate::tenancy::principal_pqc_keys(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    &existing.principal,
-                ) {
-                    crate::tenancy::collect_lost_volume_revocations(
-                        db,
-                        &org.id,
-                        &org.slug,
-                        Some(&existing.resource_id),
-                        uid,
-                        sa_p.as_deref(),
-                        &keys,
-                    )
-                } else {
-                    Vec::new()
-                };
+                let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+                let drain = (!lost.is_empty())
+                    .then(|| os_cloud_iam::tenancy::org_tenant_name(&org.slug));
                 let actor = caller
                     .sa_principal
                     .clone()
@@ -2093,20 +2122,13 @@ pub async fn handle_org_route(
                             "policy_epoch": epoch,
                             "revoked_credentials": revoked,
                         })),
-                        (tenant, lost),
+                        drain,
                     ),
                     true,
                 )
             })?;
-            let (tenant, lost) = revoke_plan;
-            for (vol_id, kids) in lost {
-                crate::storage_do::notify_revoke_member_keys(
-                    env,
-                    &tenant,
-                    vol_id.as_deref(),
-                    &kids,
-                )
-                .await?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }
@@ -2178,8 +2200,8 @@ pub async fn handle_org_route(
                 Ok(v) => v,
                 Err(r) => return Ok(Some(r)),
             };
-            let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let err_ret = |r: Reply| ((r, (String::new(), Vec::new())), false);
+            let (reply, drain_tenant) = crate::db::transact(state, move |db| {
+                let err_ret = |r: Reply| ((r, None), false);
                 let caller = match require_caller(
                     db,
                     proc_token.as_deref(),
@@ -2268,6 +2290,17 @@ pub async fn handle_org_route(
                     });
                 }
 
+                let denied_specs: Vec<String> = clean_rules
+                    .iter()
+                    .flat_map(|r| r.denied_principals.iter().cloned())
+                    .collect();
+                let before_snap = crate::tenancy::snapshot_org_volume_access(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    Some(&body.resource_id),
+                    &denied_specs,
+                );
                 let now = auth::now();
                 let tok = auth::random_token();
                 let id = format!("deny-{}", &tok[..16]);
@@ -2288,27 +2321,9 @@ pub async fn handle_org_route(
                 let epoch = bump_policy_epoch(db, &org.id);
                 // Hybrid immediate revocation: invalidate stale org-pinned ServiceAuth v2 tokens!
                 let revoked = revoke_stale_org_credentials(db, &org.id, epoch, None);
-                let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
-                let mut lost = Vec::new();
-                let mut checked_principals = BTreeSet::new();
-                for rule in &clean_rules {
-                    for p in &rule.denied_principals {
-                        if checked_principals.insert(p.clone())
-                            && let Some((uid, sa_p, keys)) =
-                                crate::tenancy::principal_pqc_keys(db, &org.id, &org.slug, p)
-                        {
-                            lost.extend(crate::tenancy::collect_lost_volume_revocations(
-                                db,
-                                &org.id,
-                                &org.slug,
-                                Some(&body.resource_id),
-                                uid,
-                                sa_p.as_deref(),
-                                &keys,
-                            ));
-                        }
-                    }
-                }
+                let lost = crate::tenancy::diff_and_enqueue_volume_revocations(db, before_snap);
+                let drain = (!lost.is_empty())
+                    .then(|| os_cloud_iam::tenancy::org_tenant_name(&org.slug));
                 let actor = caller
                     .sa_principal
                     .clone()
@@ -2338,17 +2353,10 @@ pub async fn handle_org_route(
                     "revoked_credentials": revoked,
                 }));
                 reply.status = 201;
-                ((reply, (tenant, lost)), true)
+                ((reply, drain), true)
             })?;
-            let (tenant, lost) = revoke_plan;
-            for (vol_id, kids) in lost {
-                crate::storage_do::notify_revoke_member_keys(
-                    env,
-                    &tenant,
-                    vol_id.as_deref(),
-                    &kids,
-                )
-                .await?;
+            if let Some(tenant) = drain_tenant {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }

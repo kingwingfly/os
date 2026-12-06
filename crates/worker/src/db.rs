@@ -34,6 +34,11 @@ const ROLLBACK: &str = "rollback";
 /// The version of the tables below, which local state made by an older one does not have.
 pub const SCHEMA_VERSION: &str = "11";
 
+/// Durable transactional outbox for IAM / SA / identity-rotation volume key revocations
+/// delivered from `OsAuthority` to per-tenant `StorageVolume` Durable Objects.
+pub(crate) const PENDING_VOLUME_REVOCATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS pending_volume_revocations(id TEXT PRIMARY KEY, tenant TEXT NOT NULL, volume_id TEXT, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)";
+pub(crate) const PENDING_VOLUME_REVOCATIONS_INDEX: &str = "CREATE INDEX IF NOT EXISTS pending_volume_revocations_tenant ON pending_volume_revocations(tenant, created_at)";
+
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS execution_owners(lineage TEXT PRIMARY KEY, uid INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS device_tasks(id TEXT PRIMARY KEY, lineage TEXT NOT NULL, request TEXT NOT NULL, device TEXT NOT NULL, digest TEXT NOT NULL, sid TEXT NOT NULL, fd INTEGER NOT NULL, owner INTEGER NOT NULL, detached INTEGER NOT NULL DEFAULT 0, grants TEXT NOT NULL, UNIQUE(lineage, request))",
@@ -111,6 +116,8 @@ const SCHEMA: &[&str] = &[
     // process table is each browser's own Durable Object's (machine.rs).
     "CREATE TABLE IF NOT EXISTS credentials(token TEXT PRIMARY KEY, ns TEXT NOT NULL, pid INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL, groups TEXT NOT NULL, umask INTEGER NOT NULL, started INTEGER NOT NULL, owner TEXT NOT NULL, expires INTEGER NOT NULL, placement TEXT NOT NULL, generation TEXT, cloud_access INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS credentials_ns ON credentials(ns, pid)",
+    PENDING_VOLUME_REVOCATIONS_TABLE,
+    PENDING_VOLUME_REVOCATIONS_INDEX,
 ];
 
 thread_local! {

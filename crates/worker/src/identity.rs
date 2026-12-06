@@ -2695,8 +2695,10 @@ pub async fn handle_org_route(
                         let keys = crate::tenancy::sa_pqc_keys(db, &sa.id, true, false);
                         crate::tenancy::record_resolved_keys_history(db, &tenant, &keys);
                         let kids: Vec<String> = keys.into_iter().map(|k| k.kem_kid_hex).collect();
-                        if !kids.is_empty() {
-                            plan = Some((tenant, kids));
+                        if !crate::tenancy::enqueue_tenant_member_removed_kids(db, &tenant, &kids)
+                            .is_empty()
+                        {
+                            plan = Some(tenant);
                         }
                     }
                 }
@@ -2719,8 +2721,8 @@ pub async fn handle_org_route(
                     true,
                 )
             })?;
-            if let Some((tenant, kids)) = revoke_plan {
-                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            if let Some(tenant) = revoke_plan {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }
@@ -2753,7 +2755,11 @@ pub async fn handle_org_route(
                 let epoch = bump_policy_epoch(db, &org.id);
                 let actor = caller_actor_principal(&caller);
                 record_audit(db, &org.id, caller.uid, &actor, "sa.delete", &sa.id, "allow", &format!("revoked={revoked}"));
-                let plan = (!kids.is_empty()).then_some((tenant, kids));
+                let plan = (!crate::tenancy::enqueue_tenant_member_removed_kids(
+                    db, &tenant, &kids,
+                )
+                .is_empty())
+                .then_some(tenant);
                 (
                     (
                         Reply::ok(json!({ "deleted": sa.id, "revoked_credentials": revoked, "policy_epoch": epoch })),
@@ -2762,8 +2768,8 @@ pub async fn handle_org_route(
                     true,
                 )
             })?;
-            if let Some((tenant, kids)) = revoke_plan {
-                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            if let Some(tenant) = revoke_plan {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }
@@ -2912,7 +2918,7 @@ pub async fn handle_org_route(
                     return ((Reply::error("Service account not found", 404), None), false);
                 };
                 let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
-                let plan = crate::tenancy::sa_pqc_key_by_kid(db, &sa.id, &kid).map(|k| {
+                let plan = crate::tenancy::sa_pqc_key_by_kid(db, &sa.id, &kid).and_then(|k| {
                     crate::tenancy::record_granter_key_history(
                         db,
                         &tenant,
@@ -2922,7 +2928,13 @@ pub async fn handle_org_route(
                         &k.ml_dsa_87_pk_b64,
                         &k.dsa_kid_hex,
                     );
-                    (tenant, vec![k.kem_kid_hex])
+                    (!crate::tenancy::enqueue_tenant_member_removed_kids(
+                        db,
+                        &tenant,
+                        &[k.kem_kid_hex],
+                    )
+                    .is_empty())
+                    .then_some(tenant)
                 });
                 db.run(
                     "UPDATE service_account_keys SET revoked = 1 WHERE kid = ? AND sa_id = ?",
@@ -2940,8 +2952,8 @@ pub async fn handle_org_route(
                     true,
                 )
             })?;
-            if let Some((tenant, kids)) = revoke_plan {
-                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            if let Some(tenant) = revoke_plan {
+                crate::tenancy::try_deliver_pending_revocations(env, state, &tenant).await;
             }
             Ok(reply)
         }

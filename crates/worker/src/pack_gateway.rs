@@ -4,12 +4,13 @@ use crate::{
     resources::{self, IoRequest},
     storage_do::{
         self, Action, BeginReply, Command, Grant, VResult, VolErr, VolResult, pack_key,
-        validate_pack_for_encryption,
+        validate_pack_for_encryption_with_restore,
     },
 };
 use abi::{Errno, remote_volume as w};
 use cowtree::{
-    CasDigest, PackId, PackIndexEntry, VolumeEncryptionMeta, VolumeId, digest_from_hex,
+    CasDigest, PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_FLAG_ENC_AES256GCM, PackId,
+    PackIndexEntry, VolumeEncryptionMeta, VolumeId, digest_from_hex,
     pack::{PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer_bytes},
 };
 use futures_util::{StreamExt, TryStreamExt};
@@ -54,6 +55,11 @@ fn internal(
         .with_body(body.map(Into::into));
     Request::new_with_init(url, &init).map_err(io)
 }
+pub(crate) enum RevalidateErr {
+    DrainRequired,
+    Errno(Errno),
+}
+
 pub(crate) async fn verify(req: &Request, env: &Env) -> VResult<Grant> {
     verify_with_volume(req, env, None).await
 }
@@ -62,33 +68,75 @@ pub(crate) async fn verify_with_volume(
     env: &Env,
     volume_override: Option<&str>,
 ) -> VResult<Grant> {
-    let sub = internal(
+    verify_volume_inner(req, env, volume_override, false)
+        .await
+        .map_err(|e| match e {
+            RevalidateErr::DrainRequired => Errno::EIO,
+            RevalidateErr::Errno(err) => err,
+        })
+}
+pub(crate) async fn verify_for_storage_revalidate(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+) -> std::result::Result<Grant, RevalidateErr> {
+    verify_volume_inner(req, env, volume_override, true).await
+}
+async fn verify_volume_inner(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    no_drain: bool,
+) -> std::result::Result<Grant, RevalidateErr> {
+    let mut sub = internal(
         req,
         "https://authority/internal/service-auth/verify-volume",
         None,
         volume_override,
-    )?;
+    )
+    .map_err(RevalidateErr::Errno)?;
+    if no_drain {
+        sub.headers_mut()
+            .map_err(|e| RevalidateErr::Errno(io(e)))?
+            .set("X-OS-Storage-Revalidate", "1")
+            .map_err(|e| RevalidateErr::Errno(io(e)))?;
+    }
     let mut resp = env
         .durable_object("AUTHORITY")
-        .map_err(io)?
+        .map_err(|e| RevalidateErr::Errno(io(e)))?
         .get_by_name("filesystem")
-        .map_err(io)?
+        .map_err(|e| RevalidateErr::Errno(io(e)))?
         .fetch_with_request(sub)
         .await
-        .map_err(io)?;
+        .map_err(|e| RevalidateErr::Errno(io(e)))?;
+    if resp.status_code() == 503 {
+        let drain_required = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("drain_required").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        return Err(if drain_required {
+            RevalidateErr::DrainRequired
+        } else {
+            RevalidateErr::Errno(Errno::EIO)
+        });
+    }
     if resp.status_code() == 403 {
-        return Err(Errno::EACCES);
+        return Err(RevalidateErr::Errno(Errno::EACCES));
     }
     if resp.status_code() != 200 {
-        return Err(Errno::EIO);
+        return Err(RevalidateErr::Errno(Errno::EIO));
     }
-    let grant: Grant = resp.json().await.map_err(io)?;
+    let grant: Grant = resp.json().await.map_err(|e| RevalidateErr::Errno(io(e)))?;
     resources::checked_io(
         env,
         IoRequest {
             batch_id: None,
             ns: grant.ns.clone(),
-            token: header(req, "X-Process-Token")?.ok_or(Errno::EACCES)?,
+            token: header(req, "X-Process-Token")
+                .map_err(RevalidateErr::Errno)?
+                .ok_or(RevalidateErr::Errno(Errno::EACCES))?,
             token_is_hash: false,
             pid: None,
             write: false,
@@ -99,11 +147,11 @@ pub(crate) async fn verify_with_volume(
     )
     .await
     .map_err(|e| {
-        if e.errno == Errno::EPERM {
+        RevalidateErr::Errno(if e.errno == Errno::EPERM {
             Errno::EACCES
         } else {
             e.errno
-        }
+        })
     })?;
     Ok(grant)
 }
@@ -488,6 +536,7 @@ async fn upload(
     .await?;
     let id = begin.id;
     let encryption = begin.encryption;
+    let allow_historical = begin.allow_historical_restore_epochs;
     let result: VolResult<Response> = async {
         let bucket = env.bucket("FILES").map_err(io)?;
         let key = pack_key(&g.tenant, p);
@@ -509,7 +558,7 @@ async fn upload(
             return Err(Errno::EIO.into());
         }
         let (key_epoch, entries) =
-            verified_entries(&bucket, &key, size as u32, &encryption).await?;
+            verified_entries(&bucket, &key, size as u32, &encryption, allow_historical).await?;
         storage(
             req,
             env,
@@ -581,19 +630,103 @@ async fn verified_trailer(
         decode_pack_trailer_bytes(&range_bytes(bucket, key, payload, len).await?, sha, payload)?;
     Ok((payload, trailer.key_epoch, trailer.entries))
 }
+const PACK_ENC_HDR_BYTES: usize =
+    PACK_ENC_SALT_BYTES as usize + PACK_ENC_ORDINAL_BYTES as usize;
+
+/// Incremental payload verifier enforcing per-entry SHA-384 integrity plus (for encrypted
+/// `PACK_FLAG_ENC_AES256GCM` entries) one uniform 32-byte `pack_salt` across the entire pack and
+/// an embedded big-endian `block_ordinal` equal to each entry's exact 0-based index (`EINVAL`).
+pub(crate) struct PackPayloadVerifier<'a> {
+    entries: &'a [PackIndexEntry],
+    index: usize,
+    seen: usize,
+    block: Sha384,
+    hdr: [u8; PACK_ENC_HDR_BYTES],
+    expected_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]>,
+}
+
+impl<'a> PackPayloadVerifier<'a> {
+    pub(crate) fn new(entries: &'a [PackIndexEntry]) -> Self {
+        Self {
+            entries,
+            index: 0,
+            seen: 0,
+            block: Sha384::new(),
+            hdr: [0u8; PACK_ENC_HDR_BYTES],
+            expected_salt: None,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut input: &[u8]) -> VolResult<()> {
+        while !input.is_empty() {
+            let e = self.entries.get(self.index).ok_or(Errno::EIO)?;
+            let n = input.len().min(e.len as usize - self.seen);
+            if self.seen < PACK_ENC_HDR_BYTES {
+                let copy = n.min(PACK_ENC_HDR_BYTES - self.seen);
+                self.hdr[self.seen..self.seen + copy].copy_from_slice(&input[..copy]);
+            }
+            self.block.update(&input[..n]);
+            self.seen += n;
+            input = &input[n..];
+            if self.seen == e.len as usize {
+                let actual: [u8; 48] = std::mem::take(&mut self.block).finalize().into();
+                if CasDigest(actual) != e.digest {
+                    return Err(Errno::EIO.into());
+                }
+                if (e.flags & PACK_FLAG_ENC_AES256GCM) != 0 {
+                    if (e.len as usize) < PACK_ENC_HDR_BYTES {
+                        return Err(Errno::EINVAL.into());
+                    }
+                    let mut salt = [0u8; PACK_ENC_SALT_BYTES as usize];
+                    salt.copy_from_slice(&self.hdr[..PACK_ENC_SALT_BYTES as usize]);
+                    match self.expected_salt {
+                        None => self.expected_salt = Some(salt),
+                        Some(prev) if prev != salt => return Err(Errno::EINVAL.into()),
+                        Some(_) => {}
+                    }
+                    let mut ord_bytes = [0u8; PACK_ENC_ORDINAL_BYTES as usize];
+                    ord_bytes.copy_from_slice(
+                        &self.hdr[PACK_ENC_SALT_BYTES as usize..PACK_ENC_HDR_BYTES],
+                    );
+                    let ordinal = u64::from_be_bytes(ord_bytes);
+                    if ordinal != self.index as u64 {
+                        return Err(Errno::EINVAL.into());
+                    }
+                }
+                self.index += 1;
+                self.seen = 0;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> VolResult<()> {
+        if self.index != self.entries.len() || self.seen != 0 {
+            return Err(Errno::EIO.into());
+        }
+        Ok(())
+    }
+}
+
 async fn verified_entries(
     bucket: &Bucket,
     key: &str,
     size: u32,
     encryption: &VolumeEncryptionMeta,
+    allow_historical_restore: bool,
 ) -> VolResult<(cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
     let (payload, key_epoch, entries) = verified_trailer(bucket, key, size).await?;
     // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, and writer
     // `key_epoch` BEFORE streaming the payload back from R2 (`Action::Seal` also re-checks under
     // the authoritative DO SQLite lock).
-    validate_pack_for_encryption(encryption, key_epoch, &entries)?;
-    // The index authenticates locations. Independently authenticate the actual block content
-    // before admitting those locations. Read the payload in a single streaming R2 request.
+    validate_pack_for_encryption_with_restore(
+        encryption,
+        key_epoch,
+        &entries,
+        allow_historical_restore,
+    )?;
+    // The index authenticates locations. Independently authenticate the actual block content,
+    // shared per-pack salt, and exact 0-based entry ordinals before admitting those locations.
     let mut offset = 0;
     for e in &entries {
         if e.offset != offset || e.len == 0 {
@@ -607,29 +740,12 @@ async fn verified_entries(
     if payload > 0 {
         let obj = range(bucket, key, 0, payload).await?;
         let mut stream = obj.body().ok_or(Errno::EIO)?.stream().map_err(io)?;
-        let (mut index, mut seen, mut block) = (0, 0usize, Sha384::new());
+        let mut verifier = PackPayloadVerifier::new(&entries);
         while let Some(bytes) = stream.next().await {
             let bytes = bytes.map_err(io)?;
-            let mut input = bytes.as_slice();
-            while !input.is_empty() {
-                let e = entries.get(index).ok_or(Errno::EIO)?;
-                let n = input.len().min(e.len as usize - seen);
-                block.update(&input[..n]);
-                seen += n;
-                input = &input[n..];
-                if seen == e.len as usize {
-                    let actual: [u8; 48] = std::mem::take(&mut block).finalize().into();
-                    if CasDigest(actual) != e.digest {
-                        return Err(Errno::EIO.into());
-                    }
-                    index += 1;
-                    seen = 0;
-                }
-            }
+            verifier.update(&bytes)?;
         }
-        if index != entries.len() || seen != 0 {
-            return Err(Errno::EIO.into());
-        }
+        verifier.finish()?;
     }
     Ok((key_epoch, entries))
 }
@@ -701,4 +817,100 @@ async fn download(
         Response::from_stream(paced_stream(req, env, g, false, input, len).await?).map_err(io)?
     };
     Ok(body.with_status(status).with_headers(headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_enc_entry(
+        offset: u32,
+        salt: [u8; 32],
+        ordinal: u64,
+        body: &[u8],
+    ) -> (PackIndexEntry, Vec<u8>) {
+        let mut stored = Vec::with_capacity(40 + body.len());
+        stored.extend_from_slice(&salt);
+        stored.extend_from_slice(&ordinal.to_be_bytes());
+        stored.extend_from_slice(body);
+        let digest = CasDigest(Sha384::digest(&stored).into());
+        let entry = PackIndexEntry {
+            digest,
+            offset,
+            len: stored.len() as u32,
+            raw_len: 0,
+            flags: PACK_FLAG_ENC_AES256GCM,
+        };
+        (entry, stored)
+    }
+
+    fn verify_chunked(entries: &[PackIndexEntry], payload: &[u8], chunk_sz: usize) -> VolResult<()> {
+        let mut v = PackPayloadVerifier::new(entries);
+        for chunk in payload.chunks(chunk_sz) {
+            v.update(chunk)?;
+        }
+        v.finish()
+    }
+
+    #[test]
+    fn encrypted_pack_verifier_checks_shared_salt_and_exact_ordinals() {
+        let salt_a = [0x11u8; 32];
+        let salt_b = [0x22u8; 32];
+        let body = [0xABu8; 24];
+
+        let (e0, b0) = make_enc_entry(0, salt_a, 0, &body);
+        let (e1, b1) = make_enc_entry(e0.len, salt_a, 1, &body);
+        let mut ok_payload = Vec::new();
+        ok_payload.extend_from_slice(&b0);
+        ok_payload.extend_from_slice(&b1);
+        for chunk_sz in [1, 7, 13, 40, ok_payload.len()] {
+            assert_eq!(verify_chunked(&[e0.clone(), e1.clone()], &ok_payload, chunk_sz), Ok(()));
+        }
+
+        // Mismatched pack_salt on entry 1 (with valid SHA-384 digest) -> EINVAL!
+        let (bad_salt_e1, bad_salt_b1) = make_enc_entry(e0.len, salt_b, 1, &body);
+        let mut bad_salt_payload = b0.clone();
+        bad_salt_payload.extend_from_slice(&bad_salt_b1);
+        assert_eq!(
+            verify_chunked(&[e0.clone(), bad_salt_e1], &bad_salt_payload, 9),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+
+        // Wrong ordinal on entry 0 (1 instead of 0) -> EINVAL!
+        let (bad_ord0, bad_ord0_b) = make_enc_entry(0, salt_a, 1, &body);
+        assert_eq!(
+            verify_chunked(&[bad_ord0], &bad_ord0_b, 5),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+
+        // Wrong ordinal on entry 1 (0 or 2 instead of 1) -> EINVAL!
+        for bad_ord in [0u64, 2u64] {
+            let (bad_e1, bad_b1) = make_enc_entry(e0.len, salt_a, bad_ord, &body);
+            let mut p = b0.clone();
+            p.extend_from_slice(&bad_b1);
+            assert_eq!(
+                verify_chunked(&[e0.clone(), bad_e1], &p, 11),
+                Err(VolErr::new(Errno::EINVAL))
+            );
+        }
+
+        // Corrupt byte (SHA-384 mismatch) -> EIO!
+        let mut corrupt = ok_payload.clone();
+        corrupt[45] ^= 0xFF;
+        assert_eq!(
+            verify_chunked(&[e0, e1], &corrupt, 16),
+            Err(VolErr::new(Errno::EIO))
+        );
+
+        // Plaintext entry unaffected.
+        let pt = b"hello-plaintext-sysroot-block";
+        let pt_entry = PackIndexEntry {
+            digest: CasDigest(Sha384::digest(pt).into()),
+            offset: 0,
+            len: pt.len() as u32,
+            raw_len: pt.len() as u32,
+            flags: 0,
+        };
+        assert_eq!(verify_chunked(&[pt_entry], pt, 4), Ok(()));
+    }
 }
