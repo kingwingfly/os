@@ -161,16 +161,27 @@ fn audio_e2ee_sframe(ctx: &SuiteContext<'_>) -> Result<()> {
       if (ev.candidate) pcSend.addIceCandidate(ev.candidate).catch(() => {{}});
     }};
 
-    let recvTransformInstalled = false;
+    const installedReceivers = new WeakSet();
     const ensureRecvTransform = receiver => {{
-      if (recvTransformInstalled || !receiver) return;
-      receiver.transform = new RTCRtpScriptTransform(decClient.worker, {{
-        role: 'decrypt',
-        streamId,
-      }});
-      recvTransformInstalled = true;
+      if (!receiver) {{
+        throw new Error('Missing RTCRtpReceiver for SFrame transform');
+      }}
+      if (!installedReceivers.has(receiver)) {{
+        receiver.transform = new RTCRtpScriptTransform(decClient.worker, {{
+          role: 'decrypt',
+          streamId,
+        }});
+        if (!receiver.transform) {{
+          throw new Error('RTCRtpReceiver did not retain SFrame transform');
+        }}
+        installedReceivers.add(receiver);
+      }}
     }};
     pcRecv.ontrack = ev => {{
+      if (!ev.track || ev.track.kind !== 'audio' || !ev.receiver) {{
+        try {{ ev.track?.stop?.(); }} catch {{}}
+        return;
+      }}
       ensureRecvTransform(ev.receiver);
       audioEl.srcObject = new MediaStream([ev.track]);
       audioEl.play().catch(() => {{}});

@@ -45,9 +45,13 @@ const RECORDED_MIME = 'audio/webm;codecs=opus';
 const RECORD_RETRIES = 3;
 const LISTEN_RETRY_MS = [1000, 2000, 5000, 10000, 20000];
 const SFRAME_KEY_RETRY_MS = [300, 700, 1500, 3000, 5000];
+const SFRAME_REKEY_RETRY_MS = [500, 1000, 2000, 5000];
+const SFRAME_REKEY_ACK_TIMEOUT_MS = 10_000;
 const SFRAME_OLD_KEY_GRACE_MS = 2000;
 const SFRAME_WORKER_RPC_TIMEOUT_MS = 10_000;
 const MAX_TRACKED_LISTENERS = 512;
+const MAX_PENDING_KEY_REQUESTS = 8;
+const FALLBACK_GUEST_UID = 65534;
 const SFRAME_WORKER_V = typeof __OS_SFRAME_WORKER_V__ === 'string' && __OS_SFRAME_WORKER_V__
   ? `?v=${__OS_SFRAME_WORKER_V__}` : '';
 
@@ -102,6 +106,12 @@ function parsePinnedSFrameMeta(meta, expectedDevice = null) {
   if (typeof meta.key_epoch !== 'number' || !Number.isSafeInteger(meta.key_epoch) || meta.key_epoch < 0) {
     throw new Error('Invalid SFrame key_epoch metadata.');
   }
+  const requiredKeyEpoch = meta.required_key_epoch === undefined
+    ? meta.key_epoch
+    : meta.required_key_epoch;
+  if (typeof requiredKeyEpoch !== 'number' || !Number.isSafeInteger(requiredKeyEpoch) || requiredKeyEpoch < 0) {
+    throw new Error('Invalid SFrame required_key_epoch metadata.');
+  }
   const pkB64 = typeof meta.ml_dsa_87_pk_b64 === 'string' ? meta.ml_dsa_87_pk_b64 : '';
   const pkBytes = decodeBase64UrlStrict(pkB64, 'ml_dsa_87_pk_b64');
   if (pkBytes.byteLength !== ML_DSA_87_PK_LEN) {
@@ -112,6 +122,7 @@ function parsePinnedSFrameMeta(meta, expectedDevice = null) {
     pkB64,
     pkBytes,
     keyEpoch: meta.key_epoch,
+    requiredKeyEpoch,
     sframeSuite: SFRAME_CIPHER_SUITE_HEX,
   };
 }
@@ -223,6 +234,10 @@ function createSFrameWorkerHandle({ role, streamId, workerUrl, workerFactory }) 
         },
         [copy.buffer],
       );
+      return res.stats ?? null;
+    },
+    async setPausedForRekey(paused) {
+      const res = await request({ type: 'set_paused', role, streamId, paused: Boolean(paused) });
       return res.stats ?? null;
     },
     async evictBeforeEpoch(minEpoch) {
@@ -435,8 +450,10 @@ export function createHostMediaBroker({
   sendSessionEvent,
   onSessionEnded,
   onChanged,
+  onSFrameError,
   sframeWorkerUrl,
   sframeWorkerFactory,
+  sframeRekeyAckTimeoutMs = SFRAME_REKEY_ACK_TIMEOUT_MS,
   listenerKeyProvider,
   publisherKeyProvider,
   pqcTunnelLoader = loadPqcTunnel,
@@ -563,7 +580,284 @@ export function createHostMediaBroker({
     };
   }
 
-  async function createPublisherState({ device, streamId, allowGuests = true, requireEnrolledKey = false }) {
+  function emitSFrameError({ streamId = null, device = null, surfaceId = null, reason = 'sframe_error', error }) {
+    const detail = {
+      streamId,
+      device,
+      reason,
+      error: String(error?.message ?? error),
+    };
+    if (surfaceId != null) {
+      try {
+        sendMediaEvent(surfaceId, {
+          event: 'error',
+          stream_id: device ?? streamId ?? null,
+          detail: detail.error,
+        });
+      } catch {}
+    }
+    if (typeof CustomEvent === 'function') {
+      try {
+        window?.dispatchEvent?.(new CustomEvent('os:sframe-error', { detail }));
+      } catch {}
+    }
+    try {
+      onSFrameError?.(detail);
+    } catch {}
+  }
+
+  function createReceiverTransformGuard(st, onFailure) {
+    const installedReceivers = new WeakSet();
+    const ensureReceiverTransform = receiver => {
+      if (!receiver || (typeof receiver !== 'object' && typeof receiver !== 'function')) {
+        throw new Error('Missing RTCRtpReceiver for SFrame transform installation.');
+      }
+      if (!st.sframe) {
+        throw new Error('SFrame decrypt Worker is unavailable for RTCRtpReceiver.');
+      }
+      if (!installedReceivers.has(receiver)) {
+        st.sframe.installTransform(receiver);
+        if (!receiver.transform) {
+          throw new Error('RTCRtpReceiver did not retain installed SFrame RTCRtpScriptTransform.');
+        }
+        installedReceivers.add(receiver);
+      }
+      return true;
+    };
+    const handleTrack = ev => {
+      const track = ev?.track ?? null;
+      const receiver = ev?.receiver ?? null;
+      if (!track || track.kind !== 'audio') {
+        try { track?.stop?.(); } catch {}
+        return false;
+      }
+      try {
+        if (
+          !receiver
+          || !ensureReceiverTransform(receiver)
+          || !installedReceivers.has(receiver)
+          || !receiver.transform
+        ) {
+          throw new Error('Refusing audio track playback without confirmed per-receiver SFrame transform.');
+        }
+      } catch (err) {
+        try { track.stop?.(); } catch {}
+        onFailure(err);
+        return false;
+      }
+      if (listeningStreams.get(st.mapKey) !== st || !st.audio) {
+        try { track.stop?.(); } catch {}
+        return false;
+      }
+      st.audio.srcObject = new MediaStream([track]);
+      return true;
+    };
+    return { installedReceivers, ensureReceiverTransform, handleTrack };
+  }
+
+  function shouldPausePublisher(pub) {
+    const wsOpen = ws?.readyState === WebSocket.OPEN;
+    return !pub.active
+      || !wsOpen
+      || pub.awaitingSync
+      || pub.epoch < pub.requiredKeyEpoch
+      || pub.confirmedEpoch < pub.requiredKeyEpoch
+      || pub.rekeyError !== null;
+  }
+
+  function syncPublisherPause(pub, { force = false } = {}) {
+    const wantPaused = shouldPausePublisher(pub);
+    if (!force && wantPaused === pub.pausedForRekey) {
+      return pub.pauseSync;
+    }
+    pub.pausedForRekey = wantPaused;
+    if (!pub.sframe) return Promise.resolve(null);
+    const run = pub.sframe.setPausedForRekey(wantPaused).catch(err => {
+      if (!pub.active) return null;
+      pub.pausedForRekey = true;
+      pub.rekeyError = String(err?.message ?? err);
+      emitSFrameError({
+        streamId: pub.streamId,
+        device: pub.device,
+        surfaceId: pub.surfaceId,
+        reason: 'pause_sync_failed',
+        error: err,
+      });
+      return null;
+    });
+    pub.pauseSync = run;
+    return run;
+  }
+
+  function failPendingRekeyAcks(pub, err) {
+    for (const waiter of pub.pendingRekeyAcks.values()) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+    pub.pendingRekeyAcks.clear();
+  }
+
+  function waitForRekeyAck(pub, targetEpoch) {
+    return new Promise((resolve, reject) => {
+      const id = ++pub.nextRekeyWaitId;
+      const timer = setTimeout(() => {
+        pub.pendingRekeyAcks.delete(id);
+        reject(new Error(`Timed out waiting for server confirmation of SFrame rekey to epoch ${targetEpoch}.`));
+      }, sframeRekeyAckTimeoutMs);
+      pub.pendingRekeyAcks.set(id, { targetEpoch, resolve, reject, timer });
+    });
+  }
+
+  function resolveRekeyAck(pub, msg) {
+    const ok = msg.ok === true;
+    const keyEpoch = typeof msg.key_epoch === 'number' && Number.isSafeInteger(msg.key_epoch) && msg.key_epoch >= 0
+      ? msg.key_epoch
+      : null;
+    const reqEpoch = typeof msg.required_key_epoch === 'number' && Number.isSafeInteger(msg.required_key_epoch) && msg.required_key_epoch >= 0
+      ? msg.required_key_epoch
+      : null;
+    if (reqEpoch !== null) {
+      pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, reqEpoch);
+    }
+    if (ok && keyEpoch !== null) {
+      pub.confirmedEpoch = Math.max(pub.confirmedEpoch, keyEpoch);
+      for (const [id, waiter] of [...pub.pendingRekeyAcks.entries()]) {
+        if (keyEpoch >= waiter.targetEpoch) {
+          clearTimeout(waiter.timer);
+          pub.pendingRekeyAcks.delete(id);
+          waiter.resolve({ keyEpoch, requiredKeyEpoch: pub.requiredKeyEpoch });
+        }
+      }
+      if (pub.epoch >= pub.requiredKeyEpoch && pub.confirmedEpoch >= pub.requiredKeyEpoch) {
+        pub.rekeyError = null;
+        if (pub.rekeyRetryTimer != null) {
+          clearTimeout(pub.rekeyRetryTimer);
+          pub.rekeyRetryTimer = null;
+        }
+      }
+      void syncPublisherPause(pub);
+      return;
+    }
+    const err = new Error(String(msg.error || `Server rejected SFrame rekey (required_key_epoch=${pub.requiredKeyEpoch}).`));
+    if (reqEpoch !== null) err.requiredKeyEpoch = reqEpoch;
+    pub.rekeyError = err.message;
+    failPendingRekeyAcks(pub, err);
+    void syncPublisherPause(pub, { force: true });
+    if (pub.epoch < pub.requiredKeyEpoch || pub.confirmedEpoch < pub.requiredKeyEpoch) {
+      void reconcilePublisherEpoch(pub, 'rekey_rejected');
+    }
+  }
+
+  function pauseAllPublishersForDisconnect(reason = 'ws_disconnected') {
+    for (const pub of publishedStreams.values()) {
+      pub.awaitingSync = true;
+      if (pub.rekeyRetryTimer != null) {
+        clearTimeout(pub.rekeyRetryTimer);
+        pub.rekeyRetryTimer = null;
+      }
+      failPendingRekeyAcks(
+        pub,
+        new Error(`SFrame control socket disconnected (${reason}) before server rekey confirmation.`),
+      );
+      void syncPublisherPause(pub);
+    }
+  }
+
+  function flushPendingRevokes(socket) {
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    for (const pub of publishedStreams.values()) {
+      if (!pub.active || pub.pendingRevokes.length === 0) continue;
+      for (const payload of pub.pendingRevokes.splice(0)) {
+        socket.send(JSON.stringify(payload));
+      }
+    }
+  }
+
+  async function reconcilePublisherEpoch(pub, reason = 'acl_changed', attempt = 0) {
+    if (!pub?.active) return;
+    if (pub.reconciling) {
+      pub.reconcileAgain = true;
+      pub.reconcileReason = reason;
+      return;
+    }
+    pub.reconciling = true;
+    let curReason = reason;
+    let curAttempt = attempt;
+    try {
+      while (pub.active) {
+        if (ws?.readyState !== WebSocket.OPEN || pub.awaitingSync) {
+          void syncPublisherPause(pub);
+          return;
+        }
+        if (
+          pub.epoch >= pub.requiredKeyEpoch
+          && pub.confirmedEpoch >= pub.requiredKeyEpoch
+          && pub.rekeyError === null
+        ) {
+          void syncPublisherPause(pub);
+          return;
+        }
+        pub.reconcileAgain = false;
+        const targetBefore = pub.requiredKeyEpoch;
+        try {
+          await pub.rekey(curReason, { minEpoch: pub.requiredKeyEpoch });
+          curAttempt = 0;
+        } catch (err) {
+          if (!pub.active) return;
+          void syncPublisherPause(pub, { force: true });
+          const serverRaised = typeof err?.requiredKeyEpoch === 'number'
+            && err.requiredKeyEpoch > targetBefore;
+          if (ws?.readyState === WebSocket.OPEN && !pub.awaitingSync) {
+            if (serverRaised && curAttempt < 4) {
+              curAttempt += 1;
+              continue;
+            }
+            if (curAttempt < SFRAME_REKEY_RETRY_MS.length && pub.rekeyRetryTimer == null) {
+              const delay = SFRAME_REKEY_RETRY_MS[curAttempt];
+              const nextAttempt = curAttempt + 1;
+              pub.rekeyRetryTimer = setTimeout(() => {
+                pub.rekeyRetryTimer = null;
+                void reconcilePublisherEpoch(pub, curReason, nextAttempt);
+              }, delay);
+            }
+          }
+          return;
+        }
+        if (pub.reconcileAgain) {
+          curReason = pub.reconcileReason || curReason;
+          continue;
+        }
+        if (
+          pub.epoch >= pub.requiredKeyEpoch
+          && pub.confirmedEpoch >= pub.requiredKeyEpoch
+          && pub.rekeyError === null
+        ) {
+          return;
+        }
+      }
+    } finally {
+      pub.reconciling = false;
+    }
+  }
+
+  function isReqRevoked(pub, { listenerId, reqUser, subjectUid, subjectSession, subjectRoute }) {
+    if (listenerId && pub.revokedListeners.has(listenerId)) return true;
+    if (reqUser && reqUser !== 'guest' && pub.revokedUsers.has(reqUser)) return true;
+    if (subjectUid !== null && subjectUid !== FALLBACK_GUEST_UID && pub.revokedUids.has(subjectUid)) {
+      return true;
+    }
+    if (subjectSession && pub.revokedSessions.has(subjectSession)) return true;
+    if (subjectRoute && pub.revokedRoutes.has(subjectRoute)) return true;
+    return false;
+  }
+
+  async function createPublisherState({
+    device,
+    streamId,
+    surfaceId = null,
+    allowGuests = true,
+    requireEnrolledKey = false,
+  }) {
     assertRtpScriptTransformSupported();
     const pqc = await pqcTunnelLoader();
     const identity = await resolvePublisherIdentity(pqc);
@@ -588,6 +882,8 @@ export function createHostMediaBroker({
       active: true,
       device,
       streamId,
+      surfaceId,
+      publishedOnServer: false,
       pqc,
       sframe,
       dsaPk: identity.pk,
@@ -598,24 +894,58 @@ export function createHostMediaBroker({
       baseKey,
       kid,
       epoch: 0,
+      confirmedEpoch: 0,
+      requiredKeyEpoch: 0,
+      awaitingSync: false,
+      pausedForRekey: false,
+      pauseSync: Promise.resolve(null),
+      rekeyError: null,
+      reconciling: false,
+      reconcileAgain: false,
+      reconcileReason: null,
+      rekeyRetryTimer: null,
+      nextRekeyWaitId: 0,
+      pendingRekeyAcks: new Map(),
+      pendingRevokes: [],
       allowGuests,
       requireEnrolledKey,
       activeListeners: new Map(),
       revokedListeners: new Set(),
+      revokedUsers: new Set(),
+      revokedUids: new Set(),
+      revokedSessions: new Set(),
+      revokedRoutes: new Set(),
       rekeying: Promise.resolve(),
       meta() {
         return {
           stream_id: pub.streamId,
           ml_dsa_87_pk_b64: pub.dsaPkB64,
           key_epoch: pub.epoch,
+          required_key_epoch: pub.requiredKeyEpoch,
           sframe_suite: SFRAME_CIPHER_SUITE_HEX,
         };
       },
-      rekey(reason = 'manual') {
+      rekey(reason = 'manual', { minEpoch = null, revokePayloads = null } = {}) {
         const run = pub.rekeying.catch(() => {}).then(async () => {
           if (!pub.active) return null;
+          if (Array.isArray(revokePayloads) && revokePayloads.length > 0) {
+            if (ws?.readyState === WebSocket.OPEN) {
+              for (const payload of revokePayloads) {
+                ws.send(JSON.stringify(payload));
+              }
+            } else {
+              pub.pendingRevokes.push(...revokePayloads);
+            }
+          }
+          const nextEpoch = Math.max(
+            pub.epoch + 1,
+            pub.requiredKeyEpoch,
+            typeof minEpoch === 'number' && Number.isSafeInteger(minEpoch) ? minEpoch : 0,
+          );
+          pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, nextEpoch);
+          // Fail closed while rotating until the new key is installed AND confirmed by server.
+          await syncPublisherPause(pub, { force: true });
           const next = generateSFrameEpochKey({ avoidKid: pub.kid });
-          const nextEpoch = pub.epoch + 1;
           try {
             await pub.sframe.setKey({
               baseKey: next.baseKey,
@@ -625,6 +955,15 @@ export function createHostMediaBroker({
             });
           } catch (err) {
             next.baseKey.fill(0);
+            pub.rekeyError = String(err?.message ?? err);
+            await syncPublisherPause(pub, { force: true });
+            emitSFrameError({
+              streamId: pub.streamId,
+              device: pub.device,
+              surfaceId: pub.surfaceId,
+              reason: `rekey_set_key:${String(reason || 'rekey')}`,
+              error: err,
+            });
             throw err;
           }
           const oldKey = pub.baseKey;
@@ -632,32 +971,206 @@ export function createHostMediaBroker({
           pub.kid = next.kid;
           pub.epoch = nextEpoch;
           oldKey.fill(0);
-          sendWs({
-            type: 'sframe_rekey',
-            stream_id: pub.streamId,
-            key_epoch: nextEpoch,
-            reason: String(reason || 'rekey').slice(0, 64),
-          });
-          return { epoch: nextEpoch, kid: next.kid.toString() };
+          if (ws?.readyState !== WebSocket.OPEN) {
+            const err = new Error('Cannot confirm SFrame rekey while /api/events socket is disconnected.');
+            pub.rekeyError = err.message;
+            pub.awaitingSync = true;
+            await syncPublisherPause(pub, { force: true });
+            emitSFrameError({
+              streamId: pub.streamId,
+              device: pub.device,
+              surfaceId: pub.surfaceId,
+              reason: `rekey_disconnected:${String(reason || 'rekey')}`,
+              error: err,
+            });
+            throw err;
+          }
+          const ackPromise = waitForRekeyAck(pub, nextEpoch);
+          try {
+            ws.send(JSON.stringify({
+              type: 'sframe_rekey',
+              stream_id: pub.streamId,
+              key_epoch: nextEpoch,
+              reason: String(reason || 'rekey').slice(0, 64),
+            }));
+          } catch (err) {
+            failPendingRekeyAcks(pub, err);
+            pub.rekeyError = String(err?.message ?? err);
+            await syncPublisherPause(pub, { force: true });
+            emitSFrameError({
+              streamId: pub.streamId,
+              device: pub.device,
+              surfaceId: pub.surfaceId,
+              reason: `rekey_send_failed:${String(reason || 'rekey')}`,
+              error: err,
+            });
+            throw err;
+          }
+          try {
+            const ack = await ackPromise;
+            pub.confirmedEpoch = Math.max(pub.confirmedEpoch, ack.keyEpoch);
+            pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, ack.requiredKeyEpoch);
+            if (pub.epoch >= pub.requiredKeyEpoch && pub.confirmedEpoch >= pub.requiredKeyEpoch) {
+              pub.rekeyError = null;
+              if (pub.rekeyRetryTimer != null) {
+                clearTimeout(pub.rekeyRetryTimer);
+                pub.rekeyRetryTimer = null;
+              }
+            }
+            await syncPublisherPause(pub);
+            return {
+              epoch: nextEpoch,
+              kid: next.kid.toString(),
+              confirmed: true,
+              requiredKeyEpoch: pub.requiredKeyEpoch,
+            };
+          } catch (err) {
+            pub.rekeyError = String(err?.message ?? err);
+            if (typeof err?.requiredKeyEpoch === 'number' && Number.isSafeInteger(err.requiredKeyEpoch)) {
+              pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, err.requiredKeyEpoch);
+            }
+            await syncPublisherPause(pub, { force: true });
+            emitSFrameError({
+              streamId: pub.streamId,
+              device: pub.device,
+              surfaceId: pub.surfaceId,
+              reason: `rekey_confirm_failed:${String(reason || 'rekey')}`,
+              error: err,
+            });
+            throw err;
+          }
         });
         pub.rekeying = run;
         return run;
       },
-      async revokeListener(listenerIdOrUser, reason = 'listener_revoked') {
-        if (typeof listenerIdOrUser === 'string' && listenerIdOrUser) {
-          pub.revokedListeners.add(listenerIdOrUser);
-          for (const [lid, info] of [...pub.activeListeners.entries()]) {
-            if (lid === listenerIdOrUser || info.user === listenerIdOrUser) {
-              pub.activeListeners.delete(lid);
+      async revokeListener(target, reason = 'listener_revoked') {
+        const cleanReason = String(reason || 'listener_revoked').slice(0, 64);
+        const revokePayloads = [];
+        const addPayload = ({ subjectUid = null, subjectSession = null, subjectRoute = null, listenerId = null }) => {
+          const payload = {
+            type: 'sframe_revoke',
+            stream_id: pub.streamId,
+            reason: cleanReason,
+          };
+          let hasField = false;
+          if (typeof subjectUid === 'number' && Number.isSafeInteger(subjectUid) && subjectUid >= 0 && subjectUid !== FALLBACK_GUEST_UID) {
+            payload.subject_uid = subjectUid;
+            pub.revokedUids.add(subjectUid);
+            hasField = true;
+          }
+          if (typeof subjectSession === 'string' && subjectSession) {
+            payload.subject_session = subjectSession;
+            pub.revokedSessions.add(subjectSession);
+            hasField = true;
+          }
+          if (typeof subjectRoute === 'string' && subjectRoute) {
+            payload.subject_route = subjectRoute;
+            pub.revokedRoutes.add(subjectRoute);
+            hasField = true;
+          }
+          if (typeof listenerId === 'string' && listenerId) {
+            payload.listener_id = listenerId;
+            pub.revokedListeners.add(listenerId);
+            hasField = true;
+          }
+          if (hasField) {
+            revokePayloads.push(payload);
+          }
+        };
+
+        const matched = [];
+        if (typeof target === 'string' && target) {
+          for (const info of pub.activeListeners.values()) {
+            if (
+              info.listenerId === target
+              || (info.user && info.user !== 'guest' && info.user === target)
+              || info.subjectSession === target
+              || info.subjectRoute === target
+            ) {
+              matched.push(info);
             }
           }
+          if (matched.length === 0) {
+            pub.revokedListeners.add(target);
+            if (target !== 'guest') pub.revokedUsers.add(target);
+            addPayload({ listenerId: target });
+          } else {
+            if (matched.some(m => m.listenerId === target)) pub.revokedListeners.add(target);
+            if (target !== 'guest' && matched.some(m => m.user === target)) pub.revokedUsers.add(target);
+          }
+        } else if (typeof target === 'number' && Number.isSafeInteger(target) && target >= 0) {
+          for (const info of pub.activeListeners.values()) {
+            if (info.subjectUid === target) matched.push(info);
+          }
+          if (matched.length === 0) {
+            addPayload({ subjectUid: target });
+          }
+        } else if (target && typeof target === 'object') {
+          const tLid = typeof target.listenerId === 'string' ? target.listenerId : (typeof target.listener_id === 'string' ? target.listener_id : null);
+          const tUser = typeof target.user === 'string' ? target.user : null;
+          const tUidRaw = target.subjectUid ?? target.subject_uid;
+          const tUid = typeof tUidRaw === 'number' && Number.isSafeInteger(tUidRaw) && tUidRaw >= 0 ? tUidRaw : null;
+          const tSess = typeof target.subjectSession === 'string' ? target.subjectSession : (typeof target.subject_session === 'string' ? target.subject_session : null);
+          const tRoute = typeof target.subjectRoute === 'string' ? target.subjectRoute : (typeof target.subject_route === 'string' ? target.subject_route : null);
+          for (const info of pub.activeListeners.values()) {
+            if (
+              (tLid && info.listenerId === tLid)
+              || (tUser && tUser !== 'guest' && info.user === tUser)
+              || (tUid !== null && tUid !== FALLBACK_GUEST_UID && info.subjectUid === tUid)
+              || (tSess && info.subjectSession === tSess)
+              || (tRoute && info.subjectRoute === tRoute)
+            ) {
+              matched.push(info);
+            }
+          }
+          if (tUser && tUser !== 'guest') pub.revokedUsers.add(tUser);
+          if (matched.length === 0) {
+            addPayload({ subjectUid: tUid, subjectSession: tSess, subjectRoute: tRoute, listenerId: tLid });
+          } else {
+            if (tUid !== null && tUid !== FALLBACK_GUEST_UID) pub.revokedUids.add(tUid);
+            if (tSess) pub.revokedSessions.add(tSess);
+            if (tRoute) pub.revokedRoutes.add(tRoute);
+            if (tLid) pub.revokedListeners.add(tLid);
+          }
         }
-        return pub.rekey(reason);
+
+        const seenPayloadKeys = new Set();
+        for (const info of matched) {
+          if (info.user && info.user !== 'guest') pub.revokedUsers.add(info.user);
+          const dedupKey = `${info.subjectUid ?? ''}|${info.subjectSession ?? ''}|${info.subjectRoute ?? ''}|${info.listenerId ?? ''}`;
+          if (seenPayloadKeys.has(dedupKey)) continue;
+          seenPayloadKeys.add(dedupKey);
+          addPayload({
+            subjectUid: info.subjectUid,
+            subjectSession: info.subjectSession,
+            subjectRoute: info.subjectRoute,
+            listenerId: info.listenerId,
+          });
+        }
+        // Purge all activeListener entries belonging to any newly revoked authoritative subject.
+        for (const [lid, info] of [...pub.activeListeners.entries()]) {
+          if (isReqRevoked(pub, {
+            listenerId: lid,
+            reqUser: info.user,
+            subjectUid: info.subjectUid,
+            subjectSession: info.subjectSession,
+            subjectRoute: info.subjectRoute,
+          })) {
+            pub.activeListeners.delete(lid);
+          }
+        }
+        return pub.rekey(cleanReason, { revokePayloads });
       },
       destroy() {
         if (!pub.active) return;
         pub.active = false;
         publishedStreams.delete(pub.streamId);
+        if (pub.rekeyRetryTimer != null) {
+          clearTimeout(pub.rekeyRetryTimer);
+          pub.rekeyRetryTimer = null;
+        }
+        failPendingRekeyAcks(pub, new Error('Published SFrame stream ended.'));
+        pub.pendingRevokes.length = 0;
         try { pub.baseKey?.fill(0); } catch {}
         if (pub.dsaSeedOwned && pub.dsaSeed) {
           try { pub.dsaSeed.fill(0); } catch {}
@@ -674,11 +1187,23 @@ export function createHostMediaBroker({
   async function handleIncomingKeyReq(msg) {
     const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
     if (!pub || !pub.active) return;
+    // Fail closed: never distribute a key grant while unreconciled, disconnected, or paused for rekey.
+    if (shouldPausePublisher(pub)) return;
     const listenerId = typeof msg.listener_id === 'string' ? msg.listener_id : '';
-    const routeId = typeof msg.route_id === 'string' ? msg.route_id : '';
-    if (!listenerId || !routeId) return;
-    const reqUser = typeof msg.requester_user === 'string' ? msg.requester_user : null;
-    if (pub.revokedListeners.has(listenerId) || (reqUser && pub.revokedListeners.has(reqUser))) {
+    const subjectRoute = typeof msg.subject_route === 'string' && msg.subject_route
+      ? msg.subject_route
+      : (typeof msg.route_id === 'string' ? msg.route_id : '');
+    if (!listenerId || !subjectRoute) return;
+    const reqUser = typeof msg.requester_user === 'string' && msg.requester_user ? msg.requester_user : null;
+    const rawUid = msg.subject_uid ?? msg.requester_uid;
+    const subjectUid = typeof rawUid === 'number' && Number.isSafeInteger(rawUid) && rawUid >= 0
+      ? rawUid
+      : null;
+    const subjectSession = typeof msg.subject_session === 'string' && msg.subject_session
+      ? msg.subject_session
+      : null;
+    const subjectInfo = { listenerId, reqUser, subjectUid, subjectSession, subjectRoute };
+    if (isReqRevoked(pub, subjectInfo)) {
       return;
     }
     if (msg.is_guest === true && !pub.allowGuests) {
@@ -712,8 +1237,9 @@ export function createHostMediaBroker({
         reqNonce,
         baseKey: baseKeySnap,
       });
-      if (!pub.active) return;
-      if (pub.revokedListeners.has(listenerId) || (reqUser && pub.revokedListeners.has(reqUser))) {
+      if (!pub.active || shouldPausePublisher(pub)) return;
+      if (pub.epoch !== epochSnap || epochSnap < pub.requiredKeyEpoch) return;
+      if (isReqRevoked(pub, subjectInfo)) {
         return;
       }
       if (pub.activeListeners.size >= MAX_TRACKED_LISTENERS && !pub.activeListeners.has(listenerId)) {
@@ -722,14 +1248,17 @@ export function createHostMediaBroker({
       }
       pub.activeListeners.set(listenerId, {
         listenerId,
-        routeId,
-        uid: msg.requester_uid ?? null,
+        routeId: subjectRoute,
+        subjectUid,
+        subjectSession,
+        subjectRoute,
+        uid: subjectUid,
         user: reqUser,
         isGuest: Boolean(msg.is_guest),
         keyBinding: msg.key_binding ?? 'unknown',
         grantedEpoch: epochSnap,
       });
-      sendWs({ ...grant, route_id: routeId });
+      sendWs({ ...grant, route_id: subjectRoute });
     } catch {
       // Fail closed on malformed/invalid listener encapsulation key.
     } finally {
@@ -737,88 +1266,146 @@ export function createHostMediaBroker({
     }
   }
 
-  function scheduleListenerKeyReq(st, attempt = 0, { freshNonce = true } = {}) {
+  function scheduleListenerKeyReq(st, attempt = 0, { minEpoch = null, supersedeOlder = false } = {}) {
     if (!st || listeningStreams.get(st.mapKey) !== st) return;
     if (!st.sframeStreamId || !st.kemEk || !st.pinnedPublisherPk) return;
     if (st.keyRetryTimer != null) {
       clearTimeout(st.keyRetryTimer);
       st.keyRetryTimer = null;
     }
-    if (freshNonce || !st.pendingReqNonce) {
-      st.pendingReqNonce = crypto.getRandomValues(new Uint8Array(32));
+    if (typeof minEpoch === 'number' && Number.isSafeInteger(minEpoch) && minEpoch > st.minAcceptedEpoch) {
+      st.minAcceptedEpoch = minEpoch;
+      for (const [k, entry] of [...st.pendingRequests.entries()]) {
+        if (entry.minEpoch < st.minAcceptedEpoch) {
+          st.pendingRequests.delete(k);
+        }
+      }
     }
+    if (supersedeOlder) {
+      st.pendingRequests.clear();
+    }
+    // Always mint a fresh random `req_nonce` per request/retry (never reuse across retries!).
+    const nonce = crypto.getRandomValues(new Uint8Array(32));
+    const nonceB64 = encodeBase64Url(nonce);
+    while (st.pendingRequests.size >= MAX_PENDING_KEY_REQUESTS) {
+      const oldestKey = st.pendingRequests.keys().next().value;
+      if (oldestKey === undefined) break;
+      st.pendingRequests.delete(oldestKey);
+    }
+    const requestSeq = ++st.nextRequestSeq;
+    st.pendingRequests.set(nonceB64, {
+      nonce,
+      minEpoch: st.minAcceptedEpoch,
+      requestSeq,
+    });
     const reqMsg = {
       type: 'sframe_key_req',
       stream_id: st.sframeStreamId,
       listener_id: st.listenerId,
       ml_kem_1024_pk_b64: encodeBase64Url(st.kemEk),
-      req_nonce_b64: encodeBase64Url(st.pendingReqNonce),
+      req_nonce_b64: nonceB64,
     };
     ensureSocket(true);
     sendWs(reqMsg);
     if (attempt < SFRAME_KEY_RETRY_MS.length) {
       st.keyRetryTimer = setTimeout(() => {
-        if (listeningStreams.get(st.mapKey) === st && st.pendingReqNonce) {
-          scheduleListenerKeyReq(st, attempt + 1, { freshNonce: false });
+        if (listeningStreams.get(st.mapKey) === st && st.pendingRequests.size > 0) {
+          scheduleListenerKeyReq(st, attempt + 1);
         }
       }, SFRAME_KEY_RETRY_MS[attempt]);
     }
   }
 
-  async function handleIncomingKeyGrant(msg) {
+  function handleIncomingKeyGrant(msg) {
     const st = findListenerBySFrame(msg.stream_id, msg.listener_id);
-    if (!st || listeningStreams.get(st.mapKey) !== st) return;
-    const expectedNonce = st.pendingReqNonce;
-    if (!expectedNonce || !st.pinnedPublisherPk || !st.pqc || !st.sframe) return;
-    if (typeof msg.key_epoch !== 'number' || !Number.isSafeInteger(msg.key_epoch)) return;
-    if (st.currentEpoch !== null && msg.key_epoch < st.currentEpoch) {
-      // Refuse downgrade to a previous/revoked epoch.
-      return;
+    if (!st || listeningStreams.get(st.mapKey) !== st) return Promise.resolve();
+    const nonceB64 = typeof msg.req_nonce_b64 === 'string' ? msg.req_nonce_b64 : '';
+    if (!nonceB64 || !st.pendingRequests.has(nonceB64)) return Promise.resolve();
+    if (!st.pinnedPublisherPk || !st.pqc || !st.sframe) return Promise.resolve();
+    if (typeof msg.key_epoch !== 'number' || !Number.isSafeInteger(msg.key_epoch) || msg.key_epoch < 0) {
+      return Promise.resolve();
     }
-    let unwrapped = null;
-    try {
-      // Verifies publisher ML-DSA-87 signature against pinned pk BEFORE ML-KEM-1024 decaps!
-      unwrapped = await openSFrameKeyGrant({
-        pqc: st.pqc,
-        grant: msg,
-        pinnedPublisherPk: st.pinnedPublisherPk,
-        expectedStreamId: st.sframeStreamId,
-        expectedListenerId: st.listenerId,
-        expectedReqNonce: expectedNonce,
-        listenerDkSeed: st.kemDkSeed,
-        decapsulate: st.kemDecapsulate,
-        listenerEk: st.kemEk,
-      });
+    // Serialize grant verification and installation FIFO per stream.
+    const run = st.grantQueue.then(async () => {
       if (listeningStreams.get(st.mapKey) !== st) return;
-      if (st.currentEpoch !== null && unwrapped.epoch < st.currentEpoch) return;
-      // Consume single-use request nonce ONLY AFTER signature & AEAD unwrap succeed!
-      st.pendingReqNonce = null;
-      if (st.keyRetryTimer != null) {
-        clearTimeout(st.keyRetryTimer);
-        st.keyRetryTimer = null;
+      const pending = st.pendingRequests.get(nonceB64);
+      if (!pending || !st.pinnedPublisherPk || !st.pqc || !st.sframe) return;
+      if (
+        msg.key_epoch < pending.minEpoch
+        || msg.key_epoch < st.minAcceptedEpoch
+        || (st.currentEpoch !== null && msg.key_epoch < st.currentEpoch)
+      ) {
+        // Reject superseded epoch / downgrade grant.
+        return;
       }
-      const isRekey = st.currentEpoch !== null && unwrapped.epoch > st.currentEpoch;
-      await st.sframe.setKey({
-        baseKey: unwrapped.baseKey,
-        kid: unwrapped.kid,
-        epoch: unwrapped.epoch,
-        retainPrevious: isRekey ? 1 : 0,
-      });
-      st.currentEpoch = unwrapped.epoch;
-      if (isRekey) {
-        if (st.evictTimer != null) clearTimeout(st.evictTimer);
-        const keepEpoch = unwrapped.epoch;
-        st.evictTimer = setTimeout(() => {
-          if (listeningStreams.get(st.mapKey) === st) {
-            void st.sframe?.evictBeforeEpoch(keepEpoch).catch(() => {});
+      let unwrapped = null;
+      try {
+        // Verifies publisher ML-DSA-87 signature against pinned pk BEFORE ML-KEM-1024 decaps!
+        unwrapped = await openSFrameKeyGrant({
+          pqc: st.pqc,
+          grant: msg,
+          pinnedPublisherPk: st.pinnedPublisherPk,
+          expectedStreamId: st.sframeStreamId,
+          expectedListenerId: st.listenerId,
+          expectedReqNonce: pending.nonce,
+          listenerDkSeed: st.kemDkSeed,
+          decapsulate: st.kemDecapsulate,
+          listenerEk: st.kemEk,
+        });
+        if (listeningStreams.get(st.mapKey) !== st) return;
+        // Re-verify this exact nonce is still active and not superseded after async unwrap!
+        if (st.pendingRequests.get(nonceB64) !== pending) return;
+        if (
+          unwrapped.epoch < pending.minEpoch
+          || unwrapped.epoch < st.minAcceptedEpoch
+          || (st.currentEpoch !== null && unwrapped.epoch < st.currentEpoch)
+        ) {
+          return;
+        }
+        // Delete strictly the exact matched nonce (and prune only superseded older nonces/epochs).
+        st.pendingRequests.delete(nonceB64);
+        st.minAcceptedEpoch = Math.max(st.minAcceptedEpoch, unwrapped.epoch);
+        for (const [k, entry] of [...st.pendingRequests.entries()]) {
+          if (
+            entry.minEpoch < unwrapped.epoch
+            || (entry.minEpoch === unwrapped.epoch && entry.requestSeq < pending.requestSeq)
+          ) {
+            st.pendingRequests.delete(k);
           }
-        }, SFRAME_OLD_KEY_GRACE_MS);
+        }
+        const hasNewerEpochReq = [...st.pendingRequests.values()].some(e => e.minEpoch > unwrapped.epoch);
+        if (!hasNewerEpochReq && st.keyRetryTimer != null) {
+          clearTimeout(st.keyRetryTimer);
+          st.keyRetryTimer = null;
+        }
+        const isRekey = st.currentEpoch !== null && unwrapped.epoch > st.currentEpoch;
+        await st.sframe.setKey({
+          baseKey: unwrapped.baseKey,
+          kid: unwrapped.kid,
+          epoch: unwrapped.epoch,
+          retainPrevious: isRekey ? 1 : 0,
+        });
+        if (listeningStreams.get(st.mapKey) !== st) return;
+        st.currentEpoch = st.currentEpoch === null
+          ? unwrapped.epoch
+          : Math.max(st.currentEpoch, unwrapped.epoch);
+        if (isRekey) {
+          if (st.evictTimer != null) clearTimeout(st.evictTimer);
+          const keepEpoch = unwrapped.epoch;
+          st.evictTimer = setTimeout(() => {
+            if (listeningStreams.get(st.mapKey) === st) {
+              void st.sframe?.evictBeforeEpoch(keepEpoch).catch(() => {});
+            }
+          }, SFRAME_OLD_KEY_GRACE_MS);
+        }
+      } catch {
+        // Drop forged/invalid/duplicate grant cleanly without deleting unrelated pending nonces.
+      } finally {
+        unwrapped?.baseKey?.fill(0);
       }
-    } catch {
-      // Drop forged/invalid grant silently without consuming `pendingReqNonce`.
-    } finally {
-      unwrapped?.baseKey?.fill(0);
-    }
+    });
+    st.grantQueue = run.catch(() => {});
+    return run;
   }
 
   async function publishLiveSound(name, microphone, { acl = null, allowGuests = true, requireEnrolledKey = false } = {}) {
@@ -871,9 +1458,27 @@ export function createHostMediaBroker({
       const ans = await call('ioctl', { fd, request: SND_PUBLISH, arg: offer });
       device = ans.device ?? device;
       pub.device = device;
+      pub.publishedOnServer = true;
+      if (typeof ans.sframe?.key_epoch === 'number' && Number.isSafeInteger(ans.sframe.key_epoch)) {
+        pub.confirmedEpoch = ans.sframe.key_epoch;
+      }
+      if (typeof ans.sframe?.required_key_epoch === 'number' && Number.isSafeInteger(ans.sframe.required_key_epoch)) {
+        pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, ans.sframe.required_key_epoch);
+      }
       version = ans.version ?? null;
       publishedStreams.set(pub.streamId, pub);
       ensureSocket(true);
+      if (ws?.readyState !== WebSocket.OPEN) {
+        pub.awaitingSync = true;
+        await syncPublisherPause(pub, { force: true });
+      } else {
+        pub.awaitingSync = false;
+        await syncPublisherPause(pub);
+        sendWs({ type: 'sframe_sync_req' });
+        if (pub.epoch < pub.requiredKeyEpoch || pub.confirmedEpoch < pub.requiredKeyEpoch) {
+          void reconcilePublisherEpoch(pub, 'initial_sync');
+        }
+      }
       const cleanAnswerSdp = stripAudioRedFromSdp(ans.sdp);
       await pc.setRemoteDescription({ type: 'answer', sdp: cleanAnswerSdp });
       await waitConnected(pc);
@@ -924,6 +1529,7 @@ export function createHostMediaBroker({
     const old = ws;
     ws = null;
     wsRetry = 0;
+    pauseAllPublishersForDisconnect('socket_stopped');
     try { old?.close(); } catch {}
   }
 
@@ -937,11 +1543,18 @@ export function createHostMediaBroker({
     if (!force && !wantsSocket()) return;
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
+    if (ws && publishedStreams.size > 0) {
+      pauseAllPublishersForDisconnect('socket_reopening');
+    }
     try { ws?.close(); } catch {}
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     const socket = ws = new WebSocket(`${proto}://${location.host}/api/events`);
+    if (socket.readyState !== WebSocket.OPEN && publishedStreams.size > 0) {
+      pauseAllPublishersForDisconnect('socket_connecting');
+    }
     let ping = null;
     socket.onopen = () => {
+      if (ws !== socket) return;
       const reconnected = wsRetry > 0;
       if (reconnected) onChanged?.();
       wsRetry = 0;
@@ -952,13 +1565,24 @@ export function createHostMediaBroker({
       if (devices.length > 0) {
         socket.send(JSON.stringify({ follow: devices }));
       }
+      flushPendingRevokes(socket);
       for (const msg of outbox.splice(0)) {
         socket.send(JSON.stringify(msg));
       }
+      if (publishedStreams.size > 0) {
+        if (reconnected) {
+          for (const pub of publishedStreams.values()) {
+            pub.awaitingSync = true;
+            void syncPublisherPause(pub);
+          }
+        }
+        // Request authoritative `sframe_sync` carrying every published stream's `required_key_epoch`.
+        socket.send(JSON.stringify({ type: 'sframe_sync_req' }));
+      }
       if (reconnected) {
         for (const st of listeningStreams.values()) {
-          if (st.pendingReqNonce) {
-            scheduleListenerKeyReq(st, 0, { freshNonce: false });
+          if (st.pendingRequests.size > 0 || st.currentEpoch === null) {
+            scheduleListenerKeyReq(st, 0);
           }
         }
         const raw = JSON.stringify({ reconnected: true });
@@ -994,10 +1618,79 @@ export function createHostMediaBroker({
         void handleIncomingKeyGrant(msg);
         return;
       }
+      if (msg.type === 'sframe_sync') {
+        const streams = Array.isArray(msg.streams) ? msg.streams : [];
+        for (const pub of publishedStreams.values()) {
+          if (!pub.active) continue;
+          const entry = streams.find(s => s && (s.stream_id === pub.streamId || s.device === pub.device));
+          if (entry) {
+            pub.publishedOnServer = true;
+            if (typeof entry.required_key_epoch === 'number' && Number.isSafeInteger(entry.required_key_epoch) && entry.required_key_epoch >= 0) {
+              pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, entry.required_key_epoch);
+            }
+            if (typeof entry.key_epoch === 'number' && Number.isSafeInteger(entry.key_epoch) && entry.key_epoch >= 0) {
+              pub.confirmedEpoch = Math.max(pub.confirmedEpoch, entry.key_epoch);
+            }
+            pub.awaitingSync = false;
+            const needsRekey = pub.epoch < pub.requiredKeyEpoch
+              || pub.confirmedEpoch < pub.requiredKeyEpoch
+              || pub.rekeyError !== null;
+            void syncPublisherPause(pub);
+            if (needsRekey) {
+              void reconcilePublisherEpoch(pub, 'sync_reconcile');
+            }
+          } else if (pub.publishedOnServer) {
+            // Fail closed if the server no longer confirms a published stream on reconnect.
+            pub.awaitingSync = true;
+            void syncPublisherPause(pub, { force: true });
+            emitSFrameError({
+              streamId: pub.streamId,
+              device: pub.device,
+              surfaceId: pub.surfaceId,
+              reason: 'sync_stream_missing',
+              error: new Error(`Server sframe_sync omitted published stream ${pub.streamId}; keeping audio paused.`),
+            });
+          }
+        }
+        return;
+      }
+      if (msg.type === 'sframe_rekey_ack') {
+        const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+        if (pub?.active) {
+          resolveRekeyAck(pub, msg);
+        }
+        return;
+      }
+      if (msg.type === 'sframe_revoke_ack') {
+        const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+        if (pub?.active) {
+          if (typeof msg.required_key_epoch === 'number' && Number.isSafeInteger(msg.required_key_epoch) && msg.required_key_epoch >= 0) {
+            pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, msg.required_key_epoch);
+          }
+          if (msg.ok === false) {
+            emitSFrameError({
+              streamId: pub.streamId,
+              device: pub.device,
+              surfaceId: pub.surfaceId,
+              reason: 'revoke_rejected',
+              error: new Error(String(msg.error || 'Server rejected sframe_revoke.')),
+            });
+          }
+          void syncPublisherPause(pub);
+        }
+        return;
+      }
       if (msg.type === 'sframe_acl_changed') {
         const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
         if (pub?.active) {
-          void pub.rekey('acl_changed').catch(() => {});
+          const reqEpoch = typeof msg.required_key_epoch === 'number'
+            && Number.isSafeInteger(msg.required_key_epoch)
+            && msg.required_key_epoch >= 0
+            ? msg.required_key_epoch
+            : Math.max(pub.epoch, pub.requiredKeyEpoch) + 1;
+          pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, reqEpoch);
+          void syncPublisherPause(pub, { force: true });
+          void reconcilePublisherEpoch(pub, 'acl_changed');
         }
         return;
       }
@@ -1009,14 +1702,22 @@ export function createHostMediaBroker({
           && Number.isSafeInteger(msg.key_epoch)
           && (st.currentEpoch === null || msg.key_epoch > st.currentEpoch)
         ) {
-          scheduleListenerKeyReq(st, 0, { freshNonce: true });
+          scheduleListenerKeyReq(st, 0, { minEpoch: msg.key_epoch, supersedeOlder: true });
         }
         return;
       }
       if (msg.type === 'sframe_revoked' || msg.type === 'sframe_key_denied') {
-        const st = findListenerBySFrame(msg.stream_id, msg.listener_id ?? null)
-          ?? findListenerBySFrame(msg.device);
-        if (st) {
+        const targets = [];
+        for (const st of listeningStreams.values()) {
+          const matchStream = (msg.stream_id && (st.sframeStreamId === msg.stream_id || st.device === msg.stream_id))
+            || (msg.device && st.device === msg.device);
+          if (!matchStream) continue;
+          if (msg.type === 'sframe_key_denied' && msg.listener_id && st.listenerId !== msg.listener_id) {
+            continue;
+          }
+          targets.push(st);
+        }
+        for (const st of targets) {
           const surfaceId = st.surfaceId;
           const mapKey = st.mapKey;
           void st.sframe?.clearKeys();
@@ -1062,7 +1763,7 @@ export function createHostMediaBroker({
               && Number.isSafeInteger(followedSFrame.key_epoch)
               && (st.currentEpoch === null || followedSFrame.key_epoch > st.currentEpoch)
             ) {
-              scheduleListenerKeyReq(st, 0, { freshNonce: true });
+              scheduleListenerKeyReq(st, 0, { minEpoch: followedSFrame.key_epoch, supersedeOlder: true });
             }
           } else if (st.standalone && st.version && version && st.version !== version) {
             void listenStandalone(name, 0).catch(() => stopStream(name));
@@ -1078,8 +1779,11 @@ export function createHostMediaBroker({
     };
     socket.onclose = () => {
       clearInterval(ping);
-      if (ws === socket && wantsSocket()) {
-        wsReconnectTimer = setTimeout(() => openSocket(false), Math.min(30_000, 1000 * 2 ** wsRetry++));
+      if (ws === socket) {
+        pauseAllPublishersForDisconnect('ws_closed');
+        if (wantsSocket()) {
+          wsReconnectTimer = setTimeout(() => openSocket(false), Math.min(30_000, 1000 * 2 ** wsRetry++));
+        }
       }
     };
   }
@@ -1153,7 +1857,7 @@ export function createHostMediaBroker({
     if (st.retryTimer != null) clearTimeout(st.retryTimer);
     if (st.keyRetryTimer != null) clearTimeout(st.keyRetryTimer);
     if (st.evictTimer != null) clearTimeout(st.evictTimer);
-    st.pendingReqNonce = null;
+    st.pendingRequests?.clear();
     if (st.kemSeedOwned && st.kemDkSeed) {
       try { st.kemDkSeed.fill(0); } catch {}
     }
@@ -1216,7 +1920,10 @@ export function createHostMediaBroker({
       kemDkSeed: null,
       kemDecapsulate: null,
       kemSeedOwned: false,
-      pendingReqNonce: null,
+      pendingRequests: new Map(),
+      nextRequestSeq: 0,
+      minAcceptedEpoch: 0,
+      grantQueue: Promise.resolve(),
       currentEpoch: null,
     };
     listeningStreams.set(device, st);
@@ -1235,6 +1942,7 @@ export function createHostMediaBroker({
       st.sframeStreamId = pinned.streamId;
       st.pinnedPublisherPk = pinned.pkBytes;
       st.pinnedPublisherPkB64 = pinned.pkB64;
+      st.minAcceptedEpoch = Math.max(pinned.keyEpoch, pinned.requiredKeyEpoch);
 
       const pqc = await pqcTunnelLoader();
       const kem = await resolveListenerKem(pqc);
@@ -1256,15 +1964,18 @@ export function createHostMediaBroker({
         workerFactory: sframeWorkerFactory,
       });
 
-      let transformInstalled = false;
-      const ensureReceiverTransform = receiver => {
-        if (transformInstalled || !receiver) return;
-        st.sframe.installTransform(receiver);
-        transformInstalled = true;
-      };
+      const { ensureReceiverTransform, handleTrack } = createReceiverTransformGuard(st, err => {
+        emitSFrameError({
+          streamId: st.sframeStreamId,
+          device,
+          surfaceId: null,
+          reason: 'receiver_transform_failed',
+          error: err,
+        });
+        stopStream(device);
+      });
       pc.ontrack = ev => {
-        ensureReceiverTransform(ev.receiver);
-        audio.srcObject = new MediaStream([ev.track]);
+        handleTrack(ev);
       };
 
       const cleanOfferSdp = stripAudioRedFromSdp(String(offered.sdp));
@@ -1285,7 +1996,7 @@ export function createHostMediaBroker({
       // Subscribe & start authenticated ML-KEM-1024/ML-DSA-87 SFrame key grant immediately.
       standaloneFollowed.add(device);
       syncFollows();
-      scheduleListenerKeyReq(st, 0, { freshNonce: true });
+      scheduleListenerKeyReq(st, 0, { minEpoch: st.minAcceptedEpoch });
 
       await waitConnected(pc);
       if (listeningStreams.get(device) !== st) {
@@ -1324,7 +2035,7 @@ export function createHostMediaBroker({
             clearTimeout(st.evictTimer);
             st.evictTimer = null;
           }
-          st.pendingReqNonce = null;
+          st.pendingRequests?.clear();
           if (st.kemSeedOwned && st.kemDkSeed) {
             try { st.kemDkSeed.fill(0); } catch {}
           }
@@ -1556,7 +2267,10 @@ export function createHostMediaBroker({
           kemDkSeed: kem.dkSeed,
           kemDecapsulate: kem.decapsulate,
           kemSeedOwned: kem.owned,
-          pendingReqNonce: null,
+          pendingRequests: new Map(),
+          nextRequestSeq: 0,
+          minAcceptedEpoch: Math.max(pinned.keyEpoch, pinned.requiredKeyEpoch),
+          grantQueue: Promise.resolve(),
           currentEpoch: null,
         };
         listeningStreams.set(streamId, st);
@@ -1564,15 +2278,23 @@ export function createHostMediaBroker({
         if (player && (!player.dataset.state || !isVoice)) player.dataset.state = 'connecting';
         updatePlayerUi();
         try {
-          let transformInstalled = false;
-          const ensureReceiverTransform = receiver => {
-            if (transformInstalled || !receiver) return;
-            st.sframe.installTransform(receiver);
-            transformInstalled = true;
-          };
+          const { ensureReceiverTransform, handleTrack } = createReceiverTransformGuard(st, err => {
+            emitSFrameError({
+              streamId: st.sframeStreamId,
+              device: streamId,
+              surfaceId,
+              reason: 'receiver_transform_failed',
+              error: err,
+            });
+            stopStream(streamId);
+            sendMediaEvent(surfaceId, {
+              event: 'stream_state',
+              stream_id: streamId,
+              state: 'failed',
+            });
+          });
           pc.ontrack = ev => {
-            ensureReceiverTransform(ev.receiver);
-            audio.srcObject = new MediaStream([ev.track]);
+            handleTrack(ev);
           };
           const cleanOfferSdp = stripAudioRedFromSdp(String(op.offer_sdp));
           await pc.setRemoteDescription({ type: 'offer', sdp: cleanOfferSdp });
@@ -1585,7 +2307,7 @@ export function createHostMediaBroker({
           const rawAnswer = await pc.createAnswer();
           const cleanAnswerSdp = stripAudioRedFromSdp(rawAnswer.sdp);
           await pc.setLocalDescription({ type: 'answer', sdp: cleanAnswerSdp });
-          scheduleListenerKeyReq(st, 0, { freshNonce: true });
+          scheduleListenerKeyReq(st, 0, { minEpoch: st.minAcceptedEpoch });
           sendMediaEvent(surfaceId, {
             event: 'sdp_answer',
             request_id: requestId,
@@ -1635,7 +2357,7 @@ export function createHostMediaBroker({
         let pub = null;
         try {
           const sframeStreamId = streamId.startsWith('/dev/snd/') ? `${streamId}#${randomHex(8)}` : streamId;
-          pub = await createPublisherState({ device: streamId, streamId: sframeStreamId });
+          pub = await createPublisherState({ device: streamId, streamId: sframeStreamId, surfaceId });
           const transceiver = pc.addTransceiver(mic.getAudioTracks()[0], { direction: 'sendonly' });
           disableAudioRedOnTransceiver(transceiver, 'sender');
           pub.sframe.installTransform(transceiver.sender);
@@ -1644,6 +2366,12 @@ export function createHostMediaBroker({
           await pc.setLocalDescription({ type: 'offer', sdp: cleanOfferSdp });
           publishedStreams.set(pub.streamId, pub);
           ensureSocket(true);
+          if (ws?.readyState !== WebSocket.OPEN) {
+            pub.awaitingSync = true;
+            await syncPublisherPause(pub, { force: true });
+          } else {
+            await syncPublisherPause(pub);
+          }
           captureStreams.set(streamId, { pc, mic, surfaceId, pub });
           mic.getAudioTracks()[0].addEventListener('ended', () => {
             if (captureStreams.has(streamId)) {
@@ -1671,6 +2399,15 @@ export function createHostMediaBroker({
         const streamId = String(op.stream_id);
         const cap = captureStreams.get(streamId);
         if (!cap) return;
+        if (cap.pub) {
+          cap.pub.publishedOnServer = true;
+          if (ws?.readyState === WebSocket.OPEN) {
+            sendWs({ type: 'sframe_sync_req' });
+          } else {
+            cap.pub.awaitingSync = true;
+            await syncPublisherPause(cap.pub, { force: true });
+          }
+        }
         const cleanAnswerSdp = stripAudioRedFromSdp(String(op.answer_sdp));
         await cap.pc.setRemoteDescription({ type: 'answer', sdp: cleanAnswerSdp });
         await waitConnected(cap.pc);

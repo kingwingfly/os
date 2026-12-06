@@ -411,20 +411,66 @@ export function computeSFrameNonce(salt, ctr) {
   return nonce;
 }
 
+function resolveSingleKeyDirection(options) {
+  if (!options || typeof options !== 'object') {
+    throw new TypeError(
+      "deriveSFrameKeyMaterial requires an options object with an explicit single direction ('encrypt' or 'decrypt') per RFC 9605 §4.4.1.",
+    );
+  }
+  const hasDirection = options.direction !== undefined;
+  const hasUsages = options.usages !== undefined;
+  if (!hasDirection && !hasUsages) {
+    throw new TypeError(
+      "deriveSFrameKeyMaterial requires an explicit single direction ('encrypt' or 'decrypt') per RFC 9605 §4.4.1.",
+    );
+  }
+  let dir = null;
+  if (hasDirection) {
+    if (options.direction !== 'encrypt' && options.direction !== 'decrypt') {
+      throw new TypeError(
+        `Invalid SFrame key direction ${String(options.direction)}; expected 'encrypt' or 'decrypt'.`,
+      );
+    }
+    dir = options.direction;
+  }
+  if (hasUsages) {
+    if (
+      !Array.isArray(options.usages)
+      || options.usages.length !== 1
+      || (options.usages[0] !== 'encrypt' && options.usages[0] !== 'decrypt')
+    ) {
+      throw new TypeError(
+        "SFrame key usages must specify exactly one direction: ['encrypt'] or ['decrypt'] (dual-use keys are forbidden per RFC 9605 §4.4.1).",
+      );
+    }
+    if (dir !== null && dir !== options.usages[0]) {
+      throw new TypeError(
+        `Conflicting SFrame key direction '${dir}' and usages ['${options.usages[0]}'].`,
+      );
+    }
+    dir = options.usages[0];
+  }
+  return dir;
+}
+
 /**
  * Derive RFC 9605 `sframe_key` (AES-256-GCM CryptoKey, 32B) and `sframe_salt` (12B)
  * from `baseKey` using HKDF-SHA-512 with empty salt (`""`).
+ *
+ * Per RFC 9605 §4.4.1, callers MUST supply an explicit single direction (`direction: 'encrypt'`
+ * or `direction: 'decrypt'`, or single-element `usages`). Omitted or dual-use keys throw
+ * `TypeError`.
  *
  * Production callers MUST use 32-byte `baseKey` (enforced by `createSFrameProcessor`
  * and key-grant helpers). Low-level derivation accepts `>= 16` bytes so the official
  * RFC 9605 §6 `AES_256_GCM_SHA512_128` 16-byte `base_key` test vector is verifiable.
  */
-export async function deriveSFrameKeyMaterial(kid, baseKey, options = {}) {
+export async function deriveSFrameKeyMaterial(kid, baseKey, options) {
+  const direction = resolveSingleKeyDirection(options);
   const {
     cipherSuite = SFRAME_CIPHER_SUITE,
     cryptoApi,
     extractable = false,
-    usages = ['encrypt', 'decrypt'],
     strictBaseKeyLen = false,
     zeroizeBaseKey = false,
   } = options;
@@ -434,16 +480,16 @@ export async function deriveSFrameKeyMaterial(kid, baseKey, options = {}) {
     throw new Error(`Unsupported SFrame cipher suite 0x${Number(cipherSuite).toString(16)}; only 0x0005 (AES_256_GCM_SHA512_128) is supported.`);
   }
   const baseBytes = asUint8Array(baseKey, 'baseKey');
-  if (strictBaseKeyLen && baseBytes.byteLength !== SFRAME_BASE_KEY_LEN) {
-    throw new RangeError(`SFrame 0x0005 base_key must be exactly ${SFRAME_BASE_KEY_LEN} bytes.`);
-  }
-  if (baseBytes.byteLength < 16) {
-    throw new RangeError('SFrame base_key must be at least 16 bytes.');
-  }
-
-  const keyLabel = buildSFrameKeyLabel(kidVal, cipherSuite);
-  const saltLabel = buildSFrameSaltLabel(kidVal, cipherSuite);
   try {
+    if (strictBaseKeyLen && baseBytes.byteLength !== SFRAME_BASE_KEY_LEN) {
+      throw new RangeError(`SFrame 0x0005 base_key must be exactly ${SFRAME_BASE_KEY_LEN} bytes.`);
+    }
+    if (baseBytes.byteLength < 16) {
+      throw new RangeError('SFrame base_key must be at least 16 bytes.');
+    }
+
+    const keyLabel = buildSFrameKeyLabel(kidVal, cipherSuite);
+    const saltLabel = buildSFrameSaltLabel(kidVal, cipherSuite);
     const ikmKey = await api.subtle.importKey('raw', baseBytes, 'HKDF', false, ['deriveBits', 'deriveKey']);
     const [key, saltBuf] = await Promise.all([
       api.subtle.deriveKey(
@@ -451,7 +497,7 @@ export async function deriveSFrameKeyMaterial(kid, baseKey, options = {}) {
         ikmKey,
         { name: 'AES-GCM', length: SFRAME_KEY_LEN * 8 },
         Boolean(extractable),
-        usages,
+        [direction],
       ),
       api.subtle.deriveBits(
         { name: 'HKDF', hash: 'SHA-512', salt: EMPTY_BYTES, info: saltLabel },
@@ -462,9 +508,9 @@ export async function deriveSFrameKeyMaterial(kid, baseKey, options = {}) {
     const salt = new Uint8Array(saltBuf);
     if (extractable) {
       const rawKey = new Uint8Array(await api.subtle.exportKey('raw', key));
-      return { kid: kidVal, cipherSuite, key, salt, rawKey };
+      return { kid: kidVal, cipherSuite, direction, key, salt, rawKey };
     }
-    return { kid: kidVal, cipherSuite, key, salt };
+    return { kid: kidVal, cipherSuite, direction, key, salt };
   } finally {
     if (zeroizeBaseKey) {
       baseBytes.fill(0);
@@ -594,106 +640,181 @@ export function createSFrameProcessor({
   }
   let encryptEntry = null; // { epoch, material, nextCtr }
   const decryptKeys = new Map(); // kid (bigint) -> { epoch, material, replay, installedSeq }
+  const seenEncryptKids = new Set();
+  const seenDecryptKids = new Set();
   let installSeq = 0;
+  let keyGeneration = 0;
   let activeEpoch = null;
   let activeKid = null;
+  let pausedForRekey = false;
+  let keyOpQueue = Promise.resolve();
 
   const counters = {
     encryptedFrames: 0,
     decryptedFrames: 0,
     decryptFailures: 0,
     droppedBeforeKey: 0,
+    droppedPausedForRekey: 0,
     rekeyCount: 0,
     headerFailures: 0,
     replayRejects: 0,
   };
 
+  function zeroMaterial(material) {
+    if (material?.salt) material.salt.fill(0);
+    if (material?.rawKey) material.rawKey.fill(0);
+  }
+
   function zeroEntry(entry) {
-    if (entry?.material?.salt) entry.material.salt.fill(0);
-    if (entry?.material?.rawKey) entry.material.rawKey.fill(0);
+    zeroMaterial(entry?.material);
   }
 
-  async function setEncryptKey({ baseKey, kid, epoch = 0, initialCtr = 0n, zeroizeInput = false }) {
+  function enqueueKeyOp(fn) {
+    const run = keyOpQueue.then(fn, fn);
+    keyOpQueue = run.catch(() => {});
+    return run;
+  }
+
+  function setPausedForRekey(paused) {
     if (role !== 'encrypt') {
-      throw new Error('Cannot install encrypt key on a decrypt processor.');
+      throw new Error('Cannot set pausedForRekey on a decrypt processor.');
     }
-    if (!Number.isSafeInteger(epoch) || epoch < 0) {
-      throw new RangeError('epoch must be a non-negative safe integer.');
-    }
-    const kidVal = parseCanonicalDecimalU64(kid, 'kid');
-    const startCtr = parseCanonicalDecimalU64(initialCtr, 'initialCtr');
-    if (encryptEntry && encryptEntry.material.kid === kidVal) {
-      throw new Error('Refusing SFrame rekey with identical KID (would risk nonce reuse).');
-    }
-    if (encryptEntry && epoch < encryptEntry.epoch) {
-      throw new Error(`Refusing SFrame encrypt epoch downgrade (${epoch} < ${encryptEntry.epoch}).`);
-    }
-    const material = await deriveSFrameKeyMaterial(kidVal, baseKey, {
-      cipherSuite: SFRAME_CIPHER_SUITE,
-      cryptoApi,
-      extractable: false,
-      usages: ['encrypt'],
-      strictBaseKeyLen: true,
-      zeroizeBaseKey: zeroizeInput,
-    });
-    const hadPrevious = encryptEntry !== null;
-    if (hadPrevious) {
-      zeroEntry(encryptEntry);
-      counters.rekeyCount += 1;
-    }
-    encryptEntry = { epoch, material, nextCtr: startCtr };
-    activeEpoch = epoch;
-    activeKid = kidVal;
+    pausedForRekey = Boolean(paused);
     return getStats();
   }
 
-  async function setDecryptKey({ baseKey, kid, epoch = 0, retainPrevious = 1, zeroizeInput = false }) {
-    if (role !== 'decrypt') {
-      throw new Error('Cannot install decrypt key on an encrypt processor.');
-    }
-    if (!Number.isSafeInteger(epoch) || epoch < 0) {
-      throw new RangeError('epoch must be a non-negative safe integer.');
-    }
-    if (!Number.isInteger(retainPrevious) || retainPrevious < 0) {
-      throw new RangeError('retainPrevious must be a non-negative integer.');
-    }
-    const kidVal = parseCanonicalDecimalU64(kid, 'kid');
-    if (activeEpoch !== null && epoch < activeEpoch) {
-      throw new Error(`Refusing SFrame decrypt epoch downgrade (${epoch} < ${activeEpoch}).`);
-    }
-    if (decryptKeys.has(kidVal)) {
-      throw new Error(`Refusing duplicate SFrame decrypt KID ${kidVal.toString()} installation.`);
-    }
-    const material = await deriveSFrameKeyMaterial(kidVal, baseKey, {
-      cipherSuite: SFRAME_CIPHER_SUITE,
-      cryptoApi,
-      extractable: false,
-      usages: ['decrypt'],
-      strictBaseKeyLen: true,
-      zeroizeBaseKey: zeroizeInput,
-    });
-    const hadPrevious = activeEpoch !== null;
-    decryptKeys.set(kidVal, {
-      epoch,
-      material,
-      replay: new SFrameReplayWindow(replayWindowSize),
-      installedSeq: ++installSeq,
-    });
-    const maxKeep = Math.min(SFRAME_MAX_RETAINED_KEYS, 1 + retainPrevious);
-    if (decryptKeys.size > maxKeep) {
-      const sorted = [...decryptKeys.entries()].sort((a, b) => a[1].installedSeq - b[1].installedSeq);
-      while (sorted.length > maxKeep) {
-        const [evictKid, evictEntry] = sorted.shift();
-        zeroEntry(evictEntry);
-        decryptKeys.delete(evictKid);
+  function setEncryptKey({ baseKey, kid, epoch = 0, initialCtr = 0n, zeroizeInput = false }) {
+    return enqueueKeyOp(async () => {
+      let baseBytes = null;
+      try {
+        baseBytes = asUint8Array(baseKey, 'baseKey');
+        if (role !== 'encrypt') {
+          throw new Error('Cannot install encrypt key on a decrypt processor.');
+        }
+        if (!Number.isSafeInteger(epoch) || epoch < 0) {
+          throw new RangeError('epoch must be a non-negative safe integer.');
+        }
+        const kidVal = parseCanonicalDecimalU64(kid, 'kid');
+        const startCtr = parseCanonicalDecimalU64(initialCtr, 'initialCtr');
+        const gen = keyGeneration;
+        if ((encryptEntry && encryptEntry.material.kid === kidVal) || seenEncryptKids.has(kidVal)) {
+          throw new Error('Refusing SFrame rekey with identical KID (would risk nonce reuse).');
+        }
+        if (encryptEntry && epoch < encryptEntry.epoch) {
+          throw new Error(`Refusing SFrame encrypt epoch downgrade (${epoch} < ${encryptEntry.epoch}).`);
+        }
+        const material = await deriveSFrameKeyMaterial(kidVal, baseBytes, {
+          cipherSuite: SFRAME_CIPHER_SUITE,
+          cryptoApi,
+          extractable: false,
+          direction: 'encrypt',
+          strictBaseKeyLen: true,
+          zeroizeBaseKey: zeroizeInput,
+        });
+        // Re-check monotonicity, duplicate KID, and clearKeys generation AFTER async derivation.
+        if (keyGeneration !== gen) {
+          zeroMaterial(material);
+          throw new Error('SFrame encrypt key installation aborted by clearKeys.');
+        }
+        if ((encryptEntry && encryptEntry.material.kid === kidVal) || seenEncryptKids.has(kidVal)) {
+          zeroMaterial(material);
+          throw new Error('Refusing SFrame rekey with identical KID (would risk nonce reuse).');
+        }
+        if (encryptEntry && epoch < encryptEntry.epoch) {
+          zeroMaterial(material);
+          throw new Error(`Refusing SFrame encrypt epoch downgrade (${epoch} < ${encryptEntry.epoch}).`);
+        }
+        const hadPrevious = encryptEntry !== null;
+        if (hadPrevious) {
+          zeroEntry(encryptEntry);
+          counters.rekeyCount += 1;
+        }
+        encryptEntry = { epoch, material, nextCtr: startCtr };
+        seenEncryptKids.add(kidVal);
+        activeEpoch = epoch;
+        activeKid = kidVal;
+        return getStats();
+      } finally {
+        if (zeroizeInput && baseBytes) {
+          baseBytes.fill(0);
+        }
       }
-    }
-    if (hadPrevious && (epoch > activeEpoch || kidVal !== activeKid)) {
-      counters.rekeyCount += 1;
-    }
-    activeEpoch = epoch;
-    activeKid = kidVal;
-    return getStats();
+    });
+  }
+
+  function setDecryptKey({ baseKey, kid, epoch = 0, retainPrevious = 1, zeroizeInput = false }) {
+    return enqueueKeyOp(async () => {
+      let baseBytes = null;
+      try {
+        baseBytes = asUint8Array(baseKey, 'baseKey');
+        if (role !== 'decrypt') {
+          throw new Error('Cannot install decrypt key on an encrypt processor.');
+        }
+        if (!Number.isSafeInteger(epoch) || epoch < 0) {
+          throw new RangeError('epoch must be a non-negative safe integer.');
+        }
+        if (!Number.isInteger(retainPrevious) || retainPrevious < 0) {
+          throw new RangeError('retainPrevious must be a non-negative integer.');
+        }
+        const kidVal = parseCanonicalDecimalU64(kid, 'kid');
+        const gen = keyGeneration;
+        if (activeEpoch !== null && epoch < activeEpoch) {
+          throw new Error(`Refusing SFrame decrypt epoch downgrade (${epoch} < ${activeEpoch}).`);
+        }
+        if (decryptKeys.has(kidVal) || seenDecryptKids.has(kidVal)) {
+          throw new Error(`Refusing duplicate SFrame decrypt KID ${kidVal.toString()} installation.`);
+        }
+        const material = await deriveSFrameKeyMaterial(kidVal, baseBytes, {
+          cipherSuite: SFRAME_CIPHER_SUITE,
+          cryptoApi,
+          extractable: false,
+          direction: 'decrypt',
+          strictBaseKeyLen: true,
+          zeroizeBaseKey: zeroizeInput,
+        });
+        // Re-check epoch monotonicity, duplicate KID, and clearKeys generation AFTER async
+        // derivation so overlapping installs can never reset a replay bitmap or downgrade epoch.
+        if (keyGeneration !== gen) {
+          zeroMaterial(material);
+          throw new Error('SFrame decrypt key installation aborted by clearKeys.');
+        }
+        if (activeEpoch !== null && epoch < activeEpoch) {
+          zeroMaterial(material);
+          throw new Error(`Refusing SFrame decrypt epoch downgrade (${epoch} < ${activeEpoch}).`);
+        }
+        if (decryptKeys.has(kidVal) || seenDecryptKids.has(kidVal)) {
+          zeroMaterial(material);
+          throw new Error(`Refusing duplicate SFrame decrypt KID ${kidVal.toString()} installation.`);
+        }
+        const hadPrevious = activeEpoch !== null;
+        decryptKeys.set(kidVal, {
+          epoch,
+          material,
+          replay: new SFrameReplayWindow(replayWindowSize),
+          installedSeq: ++installSeq,
+        });
+        seenDecryptKids.add(kidVal);
+        const maxKeep = Math.min(SFRAME_MAX_RETAINED_KEYS, 1 + retainPrevious);
+        if (decryptKeys.size > maxKeep) {
+          const sorted = [...decryptKeys.entries()].sort((a, b) => a[1].installedSeq - b[1].installedSeq);
+          while (sorted.length > maxKeep) {
+            const [evictKid, evictEntry] = sorted.shift();
+            zeroEntry(evictEntry);
+            decryptKeys.delete(evictKid);
+          }
+        }
+        if (hadPrevious && (epoch > activeEpoch || kidVal !== activeKid)) {
+          counters.rekeyCount += 1;
+        }
+        activeEpoch = epoch;
+        activeKid = kidVal;
+        return getStats();
+      } finally {
+        if (zeroizeInput && baseBytes) {
+          baseBytes.fill(0);
+        }
+      }
+    });
   }
 
   function evictKeysBeforeEpoch(minEpoch) {
@@ -712,6 +833,7 @@ export function createSFrameProcessor({
   }
 
   function clearKeys() {
+    keyGeneration += 1;
     if (encryptEntry) {
       zeroEntry(encryptEntry);
       encryptEntry = null;
@@ -720,6 +842,8 @@ export function createSFrameProcessor({
       zeroEntry(entry);
     }
     decryptKeys.clear();
+    seenEncryptKids.clear();
+    seenDecryptKids.clear();
     activeEpoch = null;
     activeKid = null;
   }
@@ -730,6 +854,11 @@ export function createSFrameProcessor({
       return;
     }
     if (role === 'encrypt') {
+      if (pausedForRekey) {
+        // Fail closed while control socket is disconnected, epoch < requiredKeyEpoch, or rekey failed.
+        counters.droppedPausedForRekey += 1;
+        return;
+      }
       const entry = encryptEntry;
       if (!entry) {
         // Fail closed: drop plaintext frame until an SFrame key is installed.
@@ -747,6 +876,11 @@ export function createSFrameProcessor({
       try {
         const pt = new Uint8Array(encodedFrame.data);
         const sealed = await encryptSFrameFrame(entry.material, ctr, pt, { cryptoApi });
+        // Re-check fail-closed pause / key rotation mid-await so a stale-epoch frame never leaks.
+        if (pausedForRekey || encryptEntry !== entry) {
+          counters.droppedPausedForRekey += 1;
+          return;
+        }
         encodedFrame.data = exactArrayBuffer(sealed);
         counters.encryptedFrames += 1;
         controller.enqueue(encodedFrame);
@@ -813,10 +947,12 @@ export function createSFrameProcessor({
       retainedKeyCount: role === 'encrypt' ? (encryptEntry ? 1 : 0) : decryptKeys.size,
       activeEpoch,
       activeKid: activeKid !== null ? activeKid.toString() : null,
+      pausedForRekey: role === 'encrypt' ? pausedForRekey : false,
       encryptedFrames: counters.encryptedFrames,
       decryptedFrames: counters.decryptedFrames,
       decryptFailures: counters.decryptFailures,
       droppedBeforeKey: counters.droppedBeforeKey,
+      droppedPausedForRekey: counters.droppedPausedForRekey,
       rekeyCount: counters.rekeyCount,
       headerFailures: counters.headerFailures,
       replayRejects: counters.replayRejects,
@@ -828,6 +964,7 @@ export function createSFrameProcessor({
     streamId,
     setEncryptKey,
     setDecryptKey,
+    setPausedForRekey,
     evictKeysBeforeEpoch,
     clearKeys,
     transformFrame,
@@ -942,6 +1079,21 @@ export function installSFrameWorkerHandlers(scope, { cryptoApi } = {}) {
               retainPrevious: msg.retainPrevious ?? 1,
               zeroizeInput: true,
             });
+        reply({ type: 'ack', ok: true, stats });
+        return;
+      }
+      if (msg.type === 'set_paused') {
+        const role = msg.role ?? 'encrypt';
+        const streamId = typeof msg.streamId === 'string' && msg.streamId ? msg.streamId : 'default';
+        if (role !== 'encrypt') {
+          throw new Error(`Invalid role in set_paused: ${String(role)}.`);
+        }
+        const proc = getOrCreateProcessor(
+          role,
+          streamId,
+          msg.replayWindowSize ?? SFRAME_DEFAULT_REPLAY_WINDOW,
+        );
+        const stats = proc.setPausedForRekey(Boolean(msg.paused));
         reply({ type: 'ack', ok: true, stats });
         return;
       }

@@ -76,29 +76,40 @@ test('RFC 9605 §6 official test vector: cipher suite 0x0005 (AES_256_GCM_SHA512
   assert.equal(parsed.extendedKid, true);
   assert.equal(parsed.extendedCtr, true);
 
-  const mat = await deriveSFrameKeyMaterial(kid, baseKey, { extractable: true });
+  const encMat = await deriveSFrameKeyMaterial(kid, baseKey, { direction: 'encrypt', extractable: true });
+  const decMat = await deriveSFrameKeyMaterial(kid, baseKey, { direction: 'decrypt', extractable: true });
+  assert.equal(encMat.direction, 'encrypt');
+  assert.equal(decMat.direction, 'decrypt');
+  assert.deepEqual([...encMat.key.usages], ['encrypt']);
+  assert.deepEqual([...decMat.key.usages], ['decrypt']);
   assert.equal(
-    bytesToHex(mat.rawKey),
+    bytesToHex(encMat.rawKey),
     'd3e27b0d4a5ae9e55df01a70e6d4d28d969b246e2936f4b7a5d9b494da6b9633',
   );
-  assert.equal(bytesToHex(mat.salt), '84991c167b8cd23c93708ec7');
-  assert.equal(bytesToHex(computeSFrameNonce(mat.salt, ctr)), '84991c167b8cd23c9370cba0');
+  assert.equal(bytesToHex(encMat.salt), '84991c167b8cd23c93708ec7');
+  assert.equal(bytesToHex(decMat.rawKey), bytesToHex(encMat.rawKey));
+  assert.equal(bytesToHex(decMat.salt), bytesToHex(encMat.salt));
+  assert.equal(bytesToHex(computeSFrameNonce(encMat.salt, ctr)), '84991c167b8cd23c9370cba0');
 
-  const ct = await encryptSFrameFrame(mat, ctr, pt, { metadata });
+  const ct = await encryptSFrameFrame(encMat, ctr, pt, { metadata });
   assert.equal(
     bytesToHex(ct),
     '990123456794f509d36e9beacb0e261d99c7d1e972f1fed787d4049f17ca21353c1cc24d56ceabced279',
   );
 
-  const opened = await decryptSFrameFrame(mat, ct, { metadata });
+  const opened = await decryptSFrameFrame(decMat, ct, { metadata });
   assert.equal(opened.kid, kid);
   assert.equal(opened.ctr, ctr);
   assert.equal(opened.headerLength, 5);
   assert.deepEqual(opened.plaintext, pt);
 
+  // Single-direction keys must not operate in the opposite direction (RFC 9605 §4.4.1 / L2).
+  await assert.rejects(() => decryptSFrameFrame(encMat, ct, { metadata }));
+  await assert.rejects(() => encryptSFrameFrame(decMat, ctr, pt, { metadata }));
+
   // Wrong metadata (AAD mismatch) must fail decryption.
-  await assert.rejects(() => decryptSFrameFrame(mat, ct, { metadata: enc.encode('wrong') }));
-  await assert.rejects(() => decryptSFrameFrame(mat, ct));
+  await assert.rejects(() => decryptSFrameFrame(decMat, ct, { metadata: enc.encode('wrong') }));
+  await assert.rejects(() => decryptSFrameFrame(decMat, ct));
 });
 
 test('RFC 9605 §4.3 header encoding/decoding across boundaries and strict canonical rejection', () => {
@@ -176,10 +187,11 @@ test('RFC 9605 §4.3 header encoding/decoding across boundaries and strict canon
 test('HKDF-SHA-512 domain separation, baseKey zeroization, and strict 32B production length', async () => {
   const keyA = crypto.getRandomValues(new Uint8Array(32));
   const keyB = crypto.getRandomValues(new Uint8Array(32));
-  const m1 = await deriveSFrameKeyMaterial(1n, keyA, { extractable: true, strictBaseKeyLen: true });
-  const m2 = await deriveSFrameKeyMaterial(2n, keyA, { extractable: true, strictBaseKeyLen: true });
-  const m3 = await deriveSFrameKeyMaterial(1n, keyB, { extractable: true, strictBaseKeyLen: true });
+  const m1 = await deriveSFrameKeyMaterial(1n, keyA, { direction: 'encrypt', extractable: true, strictBaseKeyLen: true });
+  const m2 = await deriveSFrameKeyMaterial(2n, keyA, { direction: 'encrypt', extractable: true, strictBaseKeyLen: true });
+  const m3 = await deriveSFrameKeyMaterial(1n, keyB, { direction: 'encrypt', extractable: true, strictBaseKeyLen: true });
   const m4 = await deriveSFrameKeyMaterial(1n, keyA, {
+    direction: 'encrypt',
     cipherSuite: 0x0004,
     allowNonDefaultSuite: true,
     extractable: true,
@@ -191,17 +203,41 @@ test('HKDF-SHA-512 domain separation, baseKey zeroization, and strict 32B produc
   assert.notEqual(bytesToHex(m1.rawKey), bytesToHex(m4.rawKey));
 
   // Unsupported cipher suite rejected by default.
-  await assert.rejects(() => deriveSFrameKeyMaterial(1n, keyA, { cipherSuite: 0x0004 }), /0x0005/);
+  await assert.rejects(() => deriveSFrameKeyMaterial(1n, keyA, { direction: 'encrypt', cipherSuite: 0x0004 }), /0x0005/);
   // Short baseKey rejected when strictBaseKeyLen is true.
   await assert.rejects(
-    () => deriveSFrameKeyMaterial(1n, new Uint8Array(16), { strictBaseKeyLen: true }),
+    () => deriveSFrameKeyMaterial(1n, new Uint8Array(16), { direction: 'decrypt', strictBaseKeyLen: true }),
     /32 bytes/,
   );
 
   // zeroizeBaseKey wipes caller buffer.
   const wipeMe = keyA.slice();
-  await deriveSFrameKeyMaterial(1n, wipeMe, { strictBaseKeyLen: true, zeroizeBaseKey: true });
+  await deriveSFrameKeyMaterial(1n, wipeMe, { direction: 'encrypt', strictBaseKeyLen: true, zeroizeBaseKey: true });
   assert.deepEqual(wipeMe, new Uint8Array(32));
+
+  // L2: RFC 9605 §4.4.1 requires explicit single direction ('encrypt' or 'decrypt'); reject omitted or dual-use with TypeError.
+  for (const badOpts of [
+    undefined,
+    null,
+    {},
+    { extractable: true },
+    { direction: 'both' },
+    { direction: '' },
+    { usages: [] },
+    { usages: ['encrypt', 'decrypt'] },
+    { usages: ['encrypt', 'encrypt'] },
+    { usages: ['wrapKey'] },
+    { direction: 'encrypt', usages: ['decrypt'] },
+  ]) {
+    await assert.rejects(
+      () => deriveSFrameKeyMaterial(1n, keyA, badOpts),
+      err => err instanceof TypeError,
+      `expected TypeError for options=${JSON.stringify(badOpts)}`,
+    );
+  }
+  const singleUsageOk = await deriveSFrameKeyMaterial(1n, keyA, { usages: ['decrypt'], strictBaseKeyLen: true });
+  assert.equal(singleUsageOk.direction, 'decrypt');
+  assert.deepEqual([...singleUsageOk.key.usages], ['decrypt']);
 
   // Nonce XOR preserves top 4 bytes of salt and XORs low 8 bytes with uint64_be(ctr).
   const salt = hexToBytes('aabbccdd1122334455667788');
@@ -527,8 +563,8 @@ test('Authenticated ML-KEM-1024 + ML-DSA-87 SFrame key grant flow (real pqc-tunn
   assert.equal(opened.epoch, 0);
 
   // Verify the unwrapped baseKey decrypts an RFC 9605 0x0005 frame encrypted by publisher.
-  const pubMat = await deriveSFrameKeyMaterial(kid, baseKey, { strictBaseKeyLen: true });
-  const lstMat = await deriveSFrameKeyMaterial(opened.kid, opened.baseKey, { strictBaseKeyLen: true });
+  const pubMat = await deriveSFrameKeyMaterial(kid, baseKey, { direction: 'encrypt', strictBaseKeyLen: true });
+  const lstMat = await deriveSFrameKeyMaterial(opened.kid, opened.baseKey, { direction: 'decrypt', strictBaseKeyLen: true });
   const wire = await encryptSFrameFrame(pubMat, 42n, enc.encode('cnsa-2.0-live-audio'));
   const plain = await decryptSFrameFrame(lstMat, wire);
   assert.equal(dec.decode(plain.plaintext), 'cnsa-2.0-live-audio');
@@ -1021,20 +1057,71 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
         ...req,
         device: '/dev/snd/alice',
         route_id: lstWs.routeId,
+        subject_uid: 1002,
+        subject_session: 'a'.repeat(48),
+        subject_route: lstWs.routeId,
         requester_uid: 1002,
         requester_user: 'bob',
         is_guest: false,
         key_binding: 'session_ephemeral',
       });
     };
+    let serverEpoch = 0;
+    let serverRequiredEpoch = 0;
+    const serverRevokes = [];
     lstWs.onClientSend = msg => {
       if (msg.type === 'sframe_key_req') void relayReq(msg);
     };
     pubWs.onClientSend = msg => {
-      if (msg.type === 'sframe_key_grant' && msg.route_id === lstWs.routeId) {
-        lstWs.deliver(msg);
+      if (msg.type === 'sframe_sync_req') {
+        pubWs.deliver({
+          type: 'sframe_sync',
+          streams: [{
+            device: '/dev/snd/alice',
+            stream_id: micOffer.sframe.stream_id,
+            key_epoch: serverEpoch,
+            required_key_epoch: serverRequiredEpoch,
+            sframe_suite: '0x0005',
+          }],
+        });
+      } else if (msg.type === 'sframe_revoke') {
+        serverRevokes.push(msg);
+        serverRequiredEpoch = Math.max(serverRequiredEpoch, serverEpoch) + 1;
+        pubWs.deliver({
+          type: 'sframe_revoke_ack',
+          ok: true,
+          device: '/dev/snd/alice',
+          stream_id: micOffer.sframe.stream_id,
+          key_epoch: serverEpoch,
+          required_key_epoch: serverRequiredEpoch,
+        });
+      } else if (msg.type === 'sframe_key_grant' && msg.route_id === lstWs.routeId) {
+        if (msg.key_epoch >= serverRequiredEpoch) {
+          lstWs.deliver(msg);
+        }
       } else if (msg.type === 'sframe_rekey') {
-        lstWs.deliver({ ...msg, device: '/dev/snd/alice' });
+        if (msg.key_epoch > serverEpoch && msg.key_epoch >= serverRequiredEpoch) {
+          serverEpoch = msg.key_epoch;
+          pubWs.deliver({
+            type: 'sframe_rekey_ack',
+            ok: true,
+            device: '/dev/snd/alice',
+            stream_id: micOffer.sframe.stream_id,
+            key_epoch: serverEpoch,
+            required_key_epoch: serverRequiredEpoch,
+          });
+          lstWs.deliver({ ...msg, device: '/dev/snd/alice', required_key_epoch: serverRequiredEpoch });
+        } else {
+          pubWs.deliver({
+            type: 'sframe_rekey_ack',
+            ok: false,
+            device: '/dev/snd/alice',
+            stream_id: micOffer.sframe.stream_id,
+            key_epoch: serverEpoch,
+            required_key_epoch: serverRequiredEpoch,
+            error: 'stale epoch',
+          });
+        }
       }
     };
     // Deliver the initial queued sframe_key_req already sent by lstWs.
@@ -1058,7 +1145,14 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
     });
 
     // Simulate `/dev/snd` ACL change notification -> publisher auto-rotates to epoch 1 -> listener rekeys with fresh nonce!
-    pubWs.deliver({ type: 'sframe_acl_changed', device: '/dev/snd/alice', stream_id: micOffer.sframe.stream_id });
+    serverRequiredEpoch = 1;
+    pubWs.deliver({
+      type: 'sframe_acl_changed',
+      device: '/dev/snd/alice',
+      stream_id: micOffer.sframe.stream_id,
+      key_epoch: 0,
+      required_key_epoch: 1,
+    });
     const rekeyedLst = await waitCond(async () => {
       const st = await lstBroker.getSFrameStats('/dev/snd/alice');
       return st?.activeEpoch === 1 ? st : null;
@@ -1066,15 +1160,107 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
     assert.equal(rekeyedLst.rekeyCount, 1);
     assert.ok(seenNonces.size >= 2, 'rekey must send a fresh req_nonce_b64');
 
-    // Revoke `bob` -> publisher rotates to epoch 2 and ignores bob's subsequent sframe_key_req!
+    // Revoke `bob` -> publisher sends subject-bound sframe_revoke, rotates to epoch 2, and ignores bob's subsequent sframe_key_req!
     const grantsBefore = pubWs.sent.filter(m => m.type === 'sframe_key_grant').length;
     const revInfo = await pubBroker.revokeLiveSoundListener('/dev/snd/alice', lastListenerId);
     assert.equal(revInfo.epoch, 2);
+    assert.equal(revInfo.confirmed, true);
+    assert.equal(serverRevokes.length, 1);
+    assert.equal(serverRevokes[0].subject_uid, 1002);
+    assert.equal(serverRevokes[0].subject_session, 'a'.repeat(48));
+    assert.equal(serverRevokes[0].subject_route, lstWs.routeId);
     await new Promise(r => setTimeout(r, 80));
     const grantsAfter = pubWs.sent.filter(m => m.type === 'sframe_key_grant').length;
     assert.equal(grantsAfter, grantsBefore, 'revoked listener must NOT receive epoch 2 grant');
     assert.equal((await lstBroker.getSFrameStats('/dev/snd/alice')).activeEpoch, 1);
     assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).rekeyCount, 2);
+
+    // H8: Revoked bob tries a BRAND NEW listener_id on (a) same route, (b) same session, (c) same UID -> ALL rejected!
+    const bobNewKem = pqc.ml_kem_1024_generate_keypair();
+    const bobBaseReq = {
+      type: 'sframe_key_req',
+      device: '/dev/snd/alice',
+      stream_id: micOffer.sframe.stream_id,
+      ml_kem_1024_pk_b64: encodeBase64Url(bobNewKem.ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+      is_guest: false,
+      key_binding: 'session_ephemeral',
+    };
+    for (const bypassAttempt of [
+      { ...bobBaseReq, listener_id: 'bob-alias-same-route', route_id: lstWs.routeId, subject_route: lstWs.routeId, subject_session: 'b'.repeat(48), subject_uid: 1099, requester_user: 'other' },
+      { ...bobBaseReq, listener_id: 'bob-alias-same-sess', route_id: '9'.repeat(32), subject_route: '9'.repeat(32), subject_session: 'a'.repeat(48), subject_uid: 1099, requester_user: 'other' },
+      { ...bobBaseReq, listener_id: 'bob-alias-same-uid', route_id: '8'.repeat(32), subject_route: '8'.repeat(32), subject_session: 'c'.repeat(48), subject_uid: 1002, requester_user: 'bob-renamed' },
+    ]) {
+      pubWs.deliver(bypassAttempt);
+    }
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(
+      pubWs.sent.filter(m => m.type === 'sframe_key_grant').length,
+      grantsBefore,
+      'revoked subject must NEVER obtain a grant by switching listener_id',
+    );
+
+    // H8: Cookieless fallback GUEST (65534) revocation binds to route without blocking unrelated guests.
+    const guestRouteA = 'a1'.repeat(16);
+    const guestRouteB = 'b2'.repeat(16);
+    const guestKem = pqc.ml_kem_1024_generate_keypair();
+    pubWs.deliver({
+      type: 'sframe_key_req',
+      device: '/dev/snd/alice',
+      stream_id: micOffer.sframe.stream_id,
+      listener_id: 'guest-a-1',
+      route_id: guestRouteA,
+      subject_uid: 65534,
+      subject_session: null,
+      subject_route: guestRouteA,
+      requester_uid: 65534,
+      requester_user: 'guest',
+      is_guest: true,
+      key_binding: 'guest_ephemeral',
+      ml_kem_1024_pk_b64: encodeBase64Url(guestKem.ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    await waitCond(async () => pubWs.sent.some(m => m.type === 'sframe_key_grant' && m.route_id === guestRouteA));
+    const afterGuestRev = await pubBroker.revokeLiveSoundListener('/dev/snd/alice', 'guest-a-1');
+    assert.equal(afterGuestRev.epoch, 3);
+    const grantsAfterGuestRev = pubWs.sent.filter(m => m.type === 'sframe_key_grant').length;
+    // Same guest socket renames listener_id -> BLOCKED.
+    pubWs.deliver({
+      type: 'sframe_key_req',
+      device: '/dev/snd/alice',
+      stream_id: micOffer.sframe.stream_id,
+      listener_id: 'guest-a-renamed',
+      route_id: guestRouteA,
+      subject_uid: 65534,
+      subject_session: null,
+      subject_route: guestRouteA,
+      requester_uid: 65534,
+      requester_user: 'guest',
+      is_guest: true,
+      key_binding: 'guest_ephemeral',
+      ml_kem_1024_pk_b64: encodeBase64Url(guestKem.ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(pubWs.sent.filter(m => m.type === 'sframe_key_grant').length, grantsAfterGuestRev);
+    // Unrelated cookieless guest on guestRouteB -> ALLOWED!
+    pubWs.deliver({
+      type: 'sframe_key_req',
+      device: '/dev/snd/alice',
+      stream_id: micOffer.sframe.stream_id,
+      listener_id: 'guest-b-1',
+      route_id: guestRouteB,
+      subject_uid: 65534,
+      subject_session: null,
+      subject_route: guestRouteB,
+      requester_uid: 65534,
+      requester_user: 'guest',
+      is_guest: true,
+      key_binding: 'guest_ephemeral',
+      ml_kem_1024_pk_b64: encodeBase64Url(guestKem.ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    await waitCond(async () => pubWs.sent.some(m => m.type === 'sframe_key_grant' && m.route_id === guestRouteB && m.key_epoch === 3));
 
     pubBroker.resetAll();
     lstBroker.resetAll();
@@ -1082,5 +1268,568 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
     assert.equal(lstWorkers[0].terminated, true);
   } finally {
     restoreGlobals();
+  }
+});
+
+test('H7: SFrame processor serializes overlapping key installs FIFO and never resets replay bitmap or downgrades epoch', async () => {
+  // Build a WebCrypto proxy with controllable per-call delay on `deriveKey`.
+  const pendingDerives = [];
+  const delayedCrypto = {
+    getRandomValues: buf => globalThis.crypto.getRandomValues(buf),
+    subtle: {
+      importKey: (...args) => globalThis.crypto.subtle.importKey(...args),
+      deriveBits: (...args) => globalThis.crypto.subtle.deriveBits(...args),
+      encrypt: (...args) => globalThis.crypto.subtle.encrypt(...args),
+      decrypt: (...args) => globalThis.crypto.subtle.decrypt(...args),
+      deriveKey: (...args) => new Promise((resolve, reject) => {
+        pendingDerives.push(() => globalThis.crypto.subtle.deriveKey(...args).then(resolve, reject));
+      }),
+    },
+  };
+
+  const sender = createSFrameProcessor({ role: 'encrypt', streamId: '/dev/snd/h7#1' });
+  const recv = createSFrameProcessor({ role: 'decrypt', streamId: '/dev/snd/h7#1', cryptoApi: delayedCrypto });
+  const k0 = generateSFrameEpochKey();
+  await sender.setEncryptKey({ baseKey: k0.baseKey, kid: k0.kid, epoch: 0 });
+
+  // Fire TWO overlapping setDecryptKey calls with identical (epoch=0, kid=k0.kid).
+  const p1 = recv.setDecryptKey({ baseKey: k0.baseKey.slice(), kid: k0.kid, epoch: 0, zeroizeInput: true });
+  const p2 = recv.setDecryptKey({ baseKey: k0.baseKey.slice(), kid: k0.kid, epoch: 0, zeroizeInput: true });
+
+  // Wait for first deriveKey to enter; FIFO queue ensures second has NOT started deriving yet!
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(pendingDerives.length, 1, 'FIFO queue must serialize deriveKey calls');
+  pendingDerives.shift()();
+  await p1;
+
+  // Immediately decrypt frame 0 so replay bitmap records ctr=0n.
+  const sealed = [];
+  await sender.transformFrame(makeFrame(enc.encode('frame-zero')), { enqueue: f => sealed.push(new Uint8Array(f.data)) });
+  const out0 = [];
+  await recv.transformFrame(makeFrame(sealed[0]), { enqueue: f => out0.push(new Uint8Array(f.data)) });
+  assert.equal(out0.length, 1);
+
+  // Second overlapping install MUST reject as duplicate KID and preserve replay bitmap!
+  await assert.rejects(() => p2, /duplicate/i);
+  const replay = [];
+  await recv.transformFrame(makeFrame(sealed[0]), { enqueue: f => replay.push(new Uint8Array(f.data)) });
+  assert.equal(replay.length, 0, 'replay bitmap MUST NOT be reset by overlapping grant');
+  assert.equal(recv.getStats().replayRejects, 1);
+
+  // Overlapping epoch 2 followed by older epoch 1: epoch 2 installs first, epoch 1 rejects downgrade!
+  const k1 = generateSFrameEpochKey({ avoidKid: k0.kid });
+  const k2 = generateSFrameEpochKey({ avoidKid: k1.kid });
+  const pe2 = recv.setDecryptKey({ baseKey: k2.baseKey.slice(), kid: k2.kid, epoch: 2 });
+  const pe1 = recv.setDecryptKey({ baseKey: k1.baseKey.slice(), kid: k1.kid, epoch: 1 });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(pendingDerives.length, 1);
+  pendingDerives.shift()();
+  await pe2;
+  await assert.rejects(() => pe1, /downgrade/i);
+  assert.equal(recv.getStats().activeEpoch, 2);
+
+  // clearKeys() racing mid-deriveKey aborts commit on post-await generation check.
+  const k3 = generateSFrameEpochKey({ avoidKid: k2.kid });
+  const pe3 = recv.setDecryptKey({ baseKey: k3.baseKey.slice(), kid: k3.kid, epoch: 3 });
+  await new Promise(r => setTimeout(r, 15));
+  assert.equal(pendingDerives.length, 1);
+  recv.clearKeys();
+  pendingDerives.shift()();
+  await assert.rejects(() => pe3, /clearKeys/i);
+  assert.equal(recv.getStats().hasKey, false);
+
+  // B2 processor-level: pausedForRekey drops outbound frames before and across async subtle.encrypt.
+  let releaseEncrypt = null;
+  const pauseCrypto = {
+    getRandomValues: buf => globalThis.crypto.getRandomValues(buf),
+    subtle: {
+      importKey: (...a) => globalThis.crypto.subtle.importKey(...a),
+      deriveKey: (...a) => globalThis.crypto.subtle.deriveKey(...a),
+      deriveBits: (...a) => globalThis.crypto.subtle.deriveBits(...a),
+      encrypt: (...a) => new Promise((resolve, reject) => {
+        releaseEncrypt = () => globalThis.crypto.subtle.encrypt(...a).then(resolve, reject);
+      }),
+    },
+  };
+  const pausedSender = createSFrameProcessor({ role: 'encrypt', streamId: '/dev/snd/b2#1', cryptoApi: pauseCrypto });
+  await pausedSender.setEncryptKey({ baseKey: k0.baseKey, kid: k0.kid, epoch: 0 });
+  const emitted = [];
+  const inflight = pausedSender.transformFrame(makeFrame(enc.encode('mid-await')), { enqueue: f => emitted.push(f) });
+  await new Promise(r => setTimeout(r, 10));
+  pausedSender.setPausedForRekey(true);
+  releaseEncrypt();
+  await inflight;
+  await pausedSender.transformFrame(makeFrame(enc.encode('while-paused')), { enqueue: f => emitted.push(f) });
+  assert.equal(emitted.length, 0);
+  assert.equal(pausedSender.getStats().pausedForRekey, true);
+  assert.equal(pausedSender.getStats().droppedPausedForRekey, 2);
+  assert.equal(pausedSender.getStats().encryptedFrames, 0);
+  pausedSender.setPausedForRekey(false);
+  const resumed = pausedSender.transformFrame(makeFrame(enc.encode('after-resume')), { enqueue: f => emitted.push(f) });
+  await new Promise(r => setTimeout(r, 10));
+  releaseEncrypt();
+  await resumed;
+  assert.equal(emitted.length, 1);
+  assert.equal(pausedSender.getStats().encryptedFrames, 1);
+});
+
+test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, per-receiver WeakSet, unique retry nonces', async () => {
+  resetPqcTunnelLoaderForTests();
+  const pqc = await loadPqcTunnel();
+  const { createHostMediaBroker } = await import('../web/gui/media-broker.js');
+
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    WebSocket: globalThis.WebSocket,
+    RTCPeerConnection: globalThis.RTCPeerConnection,
+    RTCRtpScriptTransform: globalThis.RTCRtpScriptTransform,
+    RTCRtpSender: globalThis.RTCRtpSender,
+    RTCRtpReceiver: globalThis.RTCRtpReceiver,
+    MediaStream: globalThis.MediaStream,
+    navigator: globalThis.navigator,
+    fetch: globalThis.fetch,
+    CustomEvent: globalThis.CustomEvent,
+  };
+  const restore = () => {
+    for (const [k, v] of Object.entries(savedGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+    }
+  };
+
+  const sockets = [];
+  const pcs = [];
+  const audioEls = [];
+  let failNextSetKey = false;
+
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.sent = [];
+      this.routeId = String(sockets.length + 1).padStart(32, '0');
+      sockets.push(this);
+      queueMicrotask(() => {
+        if (this.readyState === FakeWebSocket.OPEN) this.onopen?.();
+      });
+    }
+    send(data) {
+      if (data === 'ping') return;
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      this.onClientSend?.(parsed);
+    }
+    deliver(obj) {
+      this.onmessage?.({ data: JSON.stringify(obj) });
+    }
+    close() {
+      if (this.readyState === FakeWebSocket.CLOSED) return;
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+
+  class FakeWorker {
+    constructor() {
+      this.scope = {
+        postMessage: msg => queueMicrotask(() => this.onmessage?.({ data: msg })),
+      };
+      this.handlers = installSFrameWorkerHandlers(this.scope);
+    }
+    postMessage(msg) {
+      if (failNextSetKey && msg.type === 'set_key' && msg.role === 'encrypt') {
+        failNextSetKey = false;
+        queueMicrotask(() => this.onmessage?.({ data: { type: 'ack', ok: false, reqId: msg.reqId, error: 'injected set_key failure' } }));
+        return;
+      }
+      queueMicrotask(() => this.scope.onmessage?.({ data: msg }));
+    }
+    terminate() { this.terminated = true; }
+  }
+
+  const createdTransforms = [];
+  class FakeRTCRtpScriptTransform {
+    constructor(worker, options) {
+      this.worker = worker;
+      this.options = options;
+      this.inStream = new TransformStream();
+      this.outStream = new TransformStream();
+      createdTransforms.push(this);
+      worker.scope.onrtctransform({
+        transformer: {
+          options,
+          readable: this.inStream.readable,
+          writable: this.outStream.writable,
+        },
+      });
+    }
+  }
+
+  const fakeSdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n';
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.connectionState = 'connected';
+      this._transceivers = [];
+      this.localDescription = null;
+      this.remoteDescription = null;
+      pcs.push(this);
+    }
+    addTransceiver(track) {
+      const tx = {
+        mid: '0',
+        sender: { track, transform: null },
+        receiver: { track: null, transform: null },
+        setCodecPreferences() {},
+      };
+      this._transceivers.push(tx);
+      return tx;
+    }
+    getTransceivers() { return this._transceivers; }
+    async createOffer() { return { type: 'offer', sdp: fakeSdp }; }
+    async createAnswer() { return { type: 'answer', sdp: fakeSdp }; }
+    async setLocalDescription(desc) { this.localDescription = desc; }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+      if (desc.type === 'offer') {
+        const track = { id: 't1', kind: 'audio', stopped: false, stop() { this.stopped = true; } };
+        const rx = { id: 'rx1', track, transform: null };
+        this._transceivers.push({ mid: '0', sender: { track: null }, receiver: rx, setCodecPreferences() {} });
+        this.ontrack?.({ track, receiver: rx });
+      }
+    }
+    addEventListener() {}
+    close() { this.connectionState = 'closed'; }
+  }
+
+  const waitCond = async fn => {
+    for (let i = 0; i < 80; i++) {
+      const v = await fn();
+      if (v) return v;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error('Timed out waiting for condition');
+  };
+
+  try {
+    const dispatched = [];
+    Object.defineProperty(globalThis, 'CustomEvent', {
+      value: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'window', {
+      value: { dispatchEvent: ev => dispatched.push(ev) },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'document', {
+      value: {
+        getElementById: () => null,
+        createElement: () => {
+          const el = { play: async () => {}, remove() {}, srcObject: null };
+          audioEls.push(el);
+          return el;
+        },
+        body: { append() {} },
+      },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'location', {
+      value: { protocol: 'https:', host: 'os.test', pathname: '/' },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'WebSocket', { value: FakeWebSocket, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCPeerConnection', { value: FakeRTCPeerConnection, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCRtpScriptTransform', { value: FakeRTCRtpScriptTransform, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'MediaStream', { value: class { constructor(tracks) { this.tracks = tracks; } }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCRtpSender', { value: { getCapabilities: () => ({ codecs: [{ mimeType: 'audio/opus' }] }) }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCRtpReceiver', { value: { getCapabilities: () => ({ codecs: [{ mimeType: 'audio/opus' }] }) }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => ({
+            getAudioTracks: () => [{ kind: 'audio', addEventListener() {}, stop() {} }],
+            getTracks: () => [{ stop() {} }],
+          }),
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    // --- Part 1 (B2): Publisher pauses on disconnect, stays paused until sframe_sync + confirmed rekey, surfaces rekey errors ---
+    const pubErrors = [];
+    const pubMediaEvs = [];
+    const pubBroker = createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => pubMediaEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: detail => pubErrors.push(detail),
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeRekeyAckTimeoutMs: 200,
+      pqcTunnelLoader: async () => pqc,
+    });
+    pubBroker.setCloudSignedIn(true);
+    const pubWs1 = sockets[0];
+    await pubBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/alice' },
+    });
+    const offerEv = pubMediaEvs.find(e => e.event === 'mic_offer');
+    const pubTransform = createdTransforms[0];
+    const pubWriter = pubTransform.inStream.writable.getWriter();
+    const pubReader = pubTransform.outStream.readable.getReader();
+
+    // Active before disconnect -> frame encrypts.
+    await pubWriter.write(makeFrame(enc.encode('before-disconnect')));
+    const firstOut = await pubReader.read();
+    assert.equal(firstOut.done, false);
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, false);
+
+    // Drop `/api/events` socket -> publisher immediately pauses fail-closed and drops outbound frames!
+    pubWs1.close();
+    await waitCond(async () => (await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey === true);
+    await pubWriter.write(makeFrame(enc.encode('must-drop-while-offline')));
+    await new Promise(r => setTimeout(r, 25));
+    const offlineStats = await pubBroker.getSFrameStats('/dev/snd/alice');
+    assert.equal(offlineStats.droppedPausedForRekey, 1);
+    assert.equal(offlineStats.encryptedFrames, 1);
+
+    // Reconnect socket -> MUST stay paused until server delivers `sframe_sync`!
+    pubBroker.reconnectIfCloudSignedIn();
+    const pubWs2 = sockets[sockets.length - 1];
+    assert.notEqual(pubWs2, pubWs1);
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true);
+
+    // Server delivers `sframe_sync` with missed revocation (`required_key_epoch: 3`).
+    // Hold `sframe_rekey_ack` briefly to prove sender STAYS paused until server confirms!
+    let sawRekey3 = null;
+    pubWs2.onClientSend = msg => {
+      if (msg.type === 'sframe_rekey') sawRekey3 = msg;
+    };
+    pubWs2.deliver({
+      type: 'sframe_sync',
+      streams: [{
+        device: '/dev/snd/alice',
+        stream_id: offerEv.sframe.stream_id,
+        key_epoch: 0,
+        required_key_epoch: 3,
+        sframe_suite: '0x0005',
+      }],
+    });
+    await waitCond(() => sawRekey3 && sawRekey3.key_epoch === 3);
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true, 'must stay paused before server sframe_rekey_ack');
+    await pubWriter.write(makeFrame(enc.encode('must-drop-before-ack')));
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).droppedPausedForRekey, 2);
+
+    // Server confirms epoch 3 -> publisher unpauses and resumes encrypting!
+    pubWs2.deliver({
+      type: 'sframe_rekey_ack',
+      ok: true,
+      device: '/dev/snd/alice',
+      stream_id: offerEv.sframe.stream_id,
+      key_epoch: 3,
+      required_key_epoch: 3,
+    });
+    await waitCond(async () => (await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey === false);
+    await pubWriter.write(makeFrame(enc.encode('after-confirmed-rekey')));
+    const postOut = await pubReader.read();
+    assert.equal(postOut.done, false);
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).activeEpoch, 3);
+
+    // Inject worker set_key failure on next ACL change -> error MUST be surfaced and sender MUST stay paused!
+    failNextSetKey = true;
+    const errCountBefore = pubErrors.length;
+    pubWs2.deliver({
+      type: 'sframe_acl_changed',
+      device: '/dev/snd/alice',
+      stream_id: offerEv.sframe.stream_id,
+      key_epoch: 3,
+      required_key_epoch: 4,
+    });
+    await waitCond(() => pubErrors.length > errCountBefore);
+    assert.match(pubErrors[pubErrors.length - 1].error, /injected set_key failure/);
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true);
+    await pubWriter.write(makeFrame(enc.encode('must-drop-after-rekey-error')));
+    await new Promise(r => setTimeout(r, 20));
+    assert.ok((await pubBroker.getSFrameStats('/dev/snd/alice')).droppedPausedForRekey >= 3);
+    pubBroker.setCloudSignedIn(false);
+    pubBroker.resetAll();
+
+    // --- Part 2 (B3): Per-RTCRtpReceiver WeakSet on BOTH surface listener AND standalone listener ---
+    const b3Errors = [];
+    const b3MediaEvs = [];
+    const surfBroker = createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => b3MediaEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: detail => b3Errors.push(detail),
+      sframeWorkerFactory: () => new FakeWorker(),
+      pqcTunnelLoader: async () => pqc,
+    });
+    const pubKp = pqc.ml_dsa_87_generate_keypair();
+    const pinnedMeta = {
+      stream_id: '/dev/snd/b3#sess1',
+      ml_dsa_87_pk_b64: encodeBase64Url(pubKp.pk),
+      key_epoch: 0,
+      required_key_epoch: 0,
+      sframe_suite: '0x0005',
+    };
+    await surfBroker.handleMediaControl({
+      surface_id: 7,
+      request_id: 1,
+      control: { action: 'listen_sdp', stream_id: '/dev/snd/b3', offer_sdp: fakeSdp, sframe: pinnedMeta },
+    });
+    const surfPc = pcs[pcs.length - 1];
+    const surfAudio = audioEls[audioEls.length - 1];
+    const rx1 = surfPc.getTransceivers()[0].receiver;
+    assert.ok(rx1.transform instanceof FakeRTCRtpScriptTransform, 'first receiver must have transform');
+
+    // Second `ontrack` with a NEW RTCRtpReceiver gets its OWN transform BEFORE playback!
+    const track2 = { id: 't2', kind: 'audio', stopped: false, stop() { this.stopped = true; } };
+    const rx2 = { id: 'rx2', track: track2, transform: null };
+    surfPc.ontrack({ track: track2, receiver: rx2 });
+    assert.ok(rx2.transform instanceof FakeRTCRtpScriptTransform, 'second receiver MUST receive its own SFrame transform');
+    assert.notEqual(rx2.transform, rx1.transform, 'each RTCRtpReceiver must get a distinct transform instance');
+    assert.equal(surfAudio.srcObject.tracks[0], track2);
+
+    // Unauthenticated audio sent through rx2's transform is dropped fail-closed!
+    const rx2Writer = rx2.transform.inStream.writable.getWriter();
+    await rx2Writer.write(makeFrame(enc.encode('unauthenticated-sfu-injected-audio')));
+    await new Promise(r => setTimeout(r, 20));
+    const rx2Stats = await surfBroker.getSFrameStats('/dev/snd/b3');
+    assert.equal(rx2Stats.decryptedFrames, 0);
+    assert.equal(rx2Stats.droppedBeforeKey, 1);
+
+    // Third `ontrack` with missing receiver refuses playback, stops the track, and surfaces error!
+    const track3 = { id: 't3', kind: 'audio', stopped: false, stop() { this.stopped = true; } };
+    surfPc.ontrack({ track: track3, receiver: null });
+    assert.equal(track3.stopped, true, 'track without receiver must be stopped');
+    assert.equal(surfAudio.srcObject, null, 'stream must fail closed without attaching unauthenticated track');
+    assert.ok(b3Errors.some(e => e.reason === 'receiver_transform_failed'));
+    surfBroker.resetAll();
+
+    // Standalone listener (`listenStandalone`) also enforces per-receiver WeakSet + throws guard!
+    Object.defineProperty(globalThis, 'fetch', {
+      value: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        const callObj = body.calls[0];
+        if (callObj.open) {
+          return { ok: true, status: 200, json: async () => ({ results: [{ ok: { fd: 5 } }] }) };
+        }
+        if (callObj.ioctl?.request === 0x5102) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ results: [{ ok: { session: 's1', sdp: fakeSdp, version: 'v1', sframe: pinnedMeta } }] }),
+          };
+        }
+        return { ok: true, status: 200, json: async () => ({ results: [{ ok: {} }] }) };
+      },
+      configurable: true,
+      writable: true,
+    });
+    const standaloneErrors = [];
+    const standaloneBroker = createHostMediaBroker({
+      sendMediaEvent: () => {},
+      sendSessionEvent: () => {},
+      onSFrameError: detail => standaloneErrors.push(detail),
+      sframeWorkerFactory: () => new FakeWorker(),
+      pqcTunnelLoader: async () => pqc,
+    });
+    await standaloneBroker.listenStandalone('/dev/snd/b3');
+    const stPc = pcs[pcs.length - 1];
+    const stAudio = audioEls[audioEls.length - 1];
+    const stRx1 = stPc.getTransceivers()[0].receiver;
+    const stTrack2 = { id: 'st-t2', kind: 'audio', stopped: false, stop() { this.stopped = true; } };
+    const stRx2 = { id: 'st-rx2', track: stTrack2, transform: null };
+    stPc.ontrack({ track: stTrack2, receiver: stRx2 });
+    assert.ok(stRx2.transform instanceof FakeRTCRtpScriptTransform);
+    assert.notEqual(stRx2.transform, stRx1.transform);
+    assert.equal(stAudio.srcObject.tracks[0], stTrack2);
+
+    // Receiver whose `transform` setter throws MUST fail closed and never attach track!
+    const stTrackBad = { id: 'st-t3', kind: 'audio', stopped: false, stop() { this.stopped = true; } };
+    const stRxBad = {};
+    Object.defineProperty(stRxBad, 'transform', {
+      get: () => null,
+      set: () => { throw new Error('InvalidModificationError'); },
+    });
+    stPc.ontrack({ track: stTrackBad, receiver: stRxBad });
+    assert.equal(stTrackBad.stopped, true);
+    assert.equal(stAudio.srcObject, null);
+    assert.ok(standaloneErrors.some(e => e.reason === 'receiver_transform_failed'));
+    standaloneBroker.resetAll();
+
+    // --- Part 3 (H7): Unique `req_nonce` across timeout retries + superseded nonce/epoch rejection ---
+    const h7Broker = createHostMediaBroker({
+      sendMediaEvent: () => {},
+      sendSessionEvent: () => {},
+      sframeWorkerFactory: () => new FakeWorker(),
+      pqcTunnelLoader: async () => pqc,
+    });
+    await h7Broker.handleMediaControl({
+      surface_id: 9,
+      request_id: 1,
+      control: { action: 'listen_sdp', stream_id: '/dev/snd/b3', offer_sdp: fakeSdp, sframe: pinnedMeta },
+    });
+    const h7Ws = sockets[sockets.length - 1];
+    // Wait for first timeout retry (~300ms) so two epoch-0 requests are sent.
+    await waitCond(() => h7Ws.sent.filter(m => m.type === 'sframe_key_req').length >= 2);
+    const reqs0 = h7Ws.sent.filter(m => m.type === 'sframe_key_req');
+    assert.notEqual(reqs0[0].req_nonce_b64, reqs0[1].req_nonce_b64, 'retry MUST mint a fresh random req_nonce');
+
+    // Now simulate `sframe_rekey` to epoch 1 -> supersedes epoch-0 pending nonces!
+    h7Ws.deliver({ type: 'sframe_rekey', device: '/dev/snd/b3', stream_id: pinnedMeta.stream_id, key_epoch: 1 });
+    await waitCond(() => h7Ws.sent.filter(m => m.type === 'sframe_key_req').length >= 3);
+    const reqEp1 = h7Ws.sent.filter(m => m.type === 'sframe_key_req')[2];
+    assert.notEqual(reqEp1.req_nonce_b64, reqs0[0].req_nonce_b64);
+    assert.notEqual(reqEp1.req_nonce_b64, reqs0[1].req_nonce_b64);
+
+    // Late valid epoch-0 grant matching superseded nonce `reqs0[0]` MUST be rejected and MUST NOT consume `reqEp1`!
+    const ep0Key = generateSFrameEpochKey();
+    const ep1Key = generateSFrameEpochKey({ avoidKid: ep0Key.kid });
+    const staleGrant = await createSFrameKeyGrant({
+      pqc,
+      publisherSeed: pubKp.seed,
+      streamId: pinnedMeta.stream_id,
+      listenerId: reqs0[0].listener_id,
+      epoch: 0,
+      kid: ep0Key.kid,
+      listenerEk: decodeBase64UrlStrict(reqs0[0].ml_kem_1024_pk_b64),
+      reqNonce: decodeBase64UrlStrict(reqs0[0].req_nonce_b64),
+      baseKey: ep0Key.baseKey,
+    });
+    h7Ws.deliver(staleGrant);
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal((await h7Broker.getSFrameStats('/dev/snd/b3')).hasKey, false, 'superseded epoch-0 grant must be rejected');
+
+    // Valid epoch-1 grant matching `reqEp1` installs cleanly, and replaying it fails single-use check.
+    const goodGrant1 = await createSFrameKeyGrant({
+      pqc,
+      publisherSeed: pubKp.seed,
+      streamId: pinnedMeta.stream_id,
+      listenerId: reqEp1.listener_id,
+      epoch: 1,
+      kid: ep1Key.kid,
+      listenerEk: decodeBase64UrlStrict(reqEp1.ml_kem_1024_pk_b64),
+      reqNonce: decodeBase64UrlStrict(reqEp1.req_nonce_b64),
+      baseKey: ep1Key.baseKey,
+    });
+    h7Ws.deliver(goodGrant1);
+    h7Ws.deliver(goodGrant1); // overlapping duplicate delivery
+    await waitCond(async () => (await h7Broker.getSFrameStats('/dev/snd/b3')).activeEpoch === 1);
+    assert.equal((await h7Broker.getSFrameStats('/dev/snd/b3')).retainedKeyCount, 1);
+    h7Broker.resetAll();
+  } finally {
+    restore();
   }
 });

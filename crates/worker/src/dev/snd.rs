@@ -14,7 +14,7 @@ use crate::auth;
 use crate::db::{Db, Device, Told};
 use abi::{Errno, Error};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use os_core::permissions::{Identity, Store, is_guest_id};
+use os_core::permissions::{GUEST, Identity, Store, is_guest_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha384};
@@ -35,6 +35,10 @@ pub const GRANT_WRAPPED_KEY_LEN: usize = 48; // 32B base_key + 16B AES-256-GCM t
 pub const GRANT_NONCE_MIN_LEN: usize = 16;
 pub const GRANT_NONCE_MAX_LEN: usize = 64;
 pub const ROUTE_ID_HEX_LEN: usize = 32;
+/// Opaque domain-separated SHA-384 tag length (in lowercase hex chars) for `subject_session` (192 bits).
+pub const SUBJECT_SESSION_HEX_LEN: usize = 48;
+/// Maximum persisted revoked listener subject entries per live sound stream.
+pub const SFRAME_MAX_REVOKED_SUBJECTS: usize = 512;
 
 /// Public RFC 9605 SFrame metadata pinned on a live `/dev/snd/*` device row.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +46,39 @@ pub struct SFrameMeta {
     pub stream_id: String,
     pub ml_dsa_87_pk_b64: String,
     pub key_epoch: u64,
+    #[serde(default)]
+    pub required_key_epoch: u64,
     pub sframe_suite: String,
+}
+
+/// Server-authenticated listener subject stamped onto relayed `sframe_key_req` envelopes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SFrameSubject {
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    pub route: String,
+}
+
+/// Persisted subject-bound revocation rule stored on an active live sound stream.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedSubject {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_route: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener_id: Option<String>,
+}
+
+/// Validated `sframe_revoke` event sent by a publisher over `/api/events`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SFrameRevoke {
+    pub stream_id: String,
+    pub subject: RevokedSubject,
+    pub reason: Option<String>,
 }
 
 /// Validated `sframe_key_req` event sent by a listener over `/api/events`.
@@ -155,8 +191,79 @@ fn valid_route_id(value: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+fn valid_subject_session(value: &str) -> bool {
+    value.len() == SUBJECT_SESSION_HEX_LEN
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Derive an opaque 48-hex (192-bit) domain-separated tag from a stored session or guest cookie key
+/// so publisher browsers can bind revocations without ever seeing session hashes.
+pub fn subject_session_tag(session_or_sid: &str) -> String {
+    let mut hasher = Sha384::new();
+    hasher.update(b"os.sframe-subject-session.v1\0");
+    hasher.update(session_or_sid.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(SUBJECT_SESSION_HEX_LEN);
+    for b in &digest[..SUBJECT_SESSION_HEX_LEN / 2] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 fn sha384_hex(bytes: &[u8]) -> String {
     let digest = Sha384::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Return `[ "/", ..., parent, device_name ]` in root-to-leaf order for a canonical absolute path.
+pub fn canonical_ancestors_and_self(device_name: &str) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut cur = device_name.to_string();
+    loop {
+        chain.push(cur.clone());
+        if cur == "/" || cur.is_empty() {
+            break;
+        }
+        let next = os_core::parent(&cur).to_string();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    chain.reverse();
+    chain
+}
+
+/// Deterministic SHA-384 fingerprint of `(path, ino, owner, group, mode, acl)` along `device_name`
+/// and all of its ancestor directories (`/`, `/dev`, `/dev/snd`, ...).
+pub fn acl_fingerprint(db: &Db, device_name: &str) -> String {
+    let mut hasher = Sha384::new();
+    hasher.update(b"os.sframe-acl-fp.v1\0");
+    for path in canonical_ancestors_and_self(device_name) {
+        hasher.update((path.len() as u32).to_be_bytes());
+        hasher.update(path.as_bytes());
+        if let Some(node) = db.node(&path) {
+            hasher.update([1u8]);
+            hasher.update(node.ino.to_be_bytes());
+            hasher.update(node.owner.to_be_bytes());
+            hasher.update(node.group.to_be_bytes());
+            hasher.update(node.mode.to_be_bytes());
+            let acl_bytes = serde_json::to_vec(&node.acl).unwrap_or_default();
+            hasher.update((acl_bytes.len() as u32).to_be_bytes());
+            hasher.update(&acl_bytes);
+        } else {
+            hasher.update([0u8]);
+        }
+    }
+    let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {
         use std::fmt::Write as _;
@@ -177,12 +284,13 @@ pub fn parse_sframe_meta(arg: &Value, device_name: &str) -> Result<SFrameMeta> {
             "live sound publish requires RFC 9605 SFrame 0x0005 metadata",
         )
     })?;
-    parse_sframe_object(obj, device_name)
+    parse_sframe_object(obj, device_name, false)
 }
 
 fn parse_sframe_object(
     obj: &serde_json::Map<String, Value>,
     device_name: &str,
+    trust_required_epoch: bool,
 ) -> Result<SFrameMeta> {
     let suite = obj
         .get("sframe_suite")
@@ -223,10 +331,18 @@ fn parse_sframe_object(
                 "sframe.key_epoch must be a non-negative integer",
             )
         })?;
+    let required_key_epoch = if trust_required_epoch {
+        obj.get("required_key_epoch")
+            .and_then(Value::as_u64)
+            .unwrap_or(key_epoch)
+    } else {
+        key_epoch
+    };
     Ok(SFrameMeta {
         stream_id,
         ml_dsa_87_pk_b64: ml_dsa_87_pk_b64.to_string(),
         key_epoch,
+        required_key_epoch,
         sframe_suite: SFRAME_SUITE_AES_256_GCM_SHA512_128.to_string(),
     })
 }
@@ -235,7 +351,16 @@ fn parse_sframe_object(
 pub fn sframe_meta(device: &Device) -> Option<SFrameMeta> {
     let media: Value = serde_json::from_str(device.media.as_deref()?).ok()?;
     let obj = media.get("sframe")?.as_object()?;
-    parse_sframe_object(obj, &device.name).ok()
+    parse_sframe_object(obj, &device.name, true).ok()
+}
+
+/// Extract the publishing identity UID persisted by `SND_PUBLISH` on a live `/dev/snd/*` `Device`.
+pub fn media_publisher_uid(device: &Device) -> Option<u32> {
+    let media: Value = serde_json::from_str(device.media.as_deref()?).ok()?;
+    media
+        .get("publisher_uid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
 }
 
 /// Extract the publishing descriptor's `(sid, ns)` from a live `/dev/snd/*` `Device`.
@@ -251,13 +376,17 @@ pub fn media_publisher(device: &Device) -> Option<(String, Option<String>)> {
 }
 
 /// Whether an `/api/events` WebSocket attachment belongs to the active publisher of `device`.
+/// Checks the persisted `publisher_uid` (who actually executed `SND_PUBLISH` on a writable
+/// descriptor) rather than `device.owner`, falling back to `device.owner` only for legacy rows
+/// that predate `publisher_uid`.
 pub fn is_publisher_socket(
     device: &Device,
     uid: Option<u32>,
     sid: Option<&str>,
     ns: Option<&str>,
 ) -> bool {
-    if uid != Some(device.owner) {
+    let expected_uid = media_publisher_uid(device).unwrap_or(device.owner);
+    if uid != Some(expected_uid) {
         return false;
     }
     let Some((media_sid, media_ns)) = media_publisher(device) else {
@@ -269,6 +398,39 @@ pub fn is_publisher_socket(
     media_sid.starts_with("proc ")
         && media_ns.is_some()
         && media_ns.as_deref() == ns
+}
+
+/// Collect authoritative `sframe_sync` records for all live `/dev/snd/*` streams owned or
+/// published by the given `/api/events` socket attachment.
+pub fn sync_streams_for_socket(
+    db: &Db,
+    uid: Option<u32>,
+    sid: Option<&str>,
+    ns: Option<&str>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for device in db.devices_in(super::SOUND) {
+        if device.media.is_none() {
+            continue;
+        }
+        let pub_uid = media_publisher_uid(&device);
+        let relevant = is_publisher_socket(&device, uid, sid, ns)
+            || uid.is_some_and(|u| !is_guest_id(u) && (Some(u) == pub_uid || u == device.owner));
+        if !relevant {
+            continue;
+        }
+        let Some(meta) = sframe_meta(&device) else {
+            continue;
+        };
+        out.push(json!({
+            "device": device.name,
+            "stream_id": meta.stream_id,
+            "key_epoch": meta.key_epoch,
+            "required_key_epoch": meta.required_key_epoch,
+            "sframe_suite": meta.sframe_suite,
+        }));
+    }
+    out
 }
 
 /// Look up a live `/dev/snd/*` device by exact `device.name` or exact `sframe.stream_id`.
@@ -289,7 +451,24 @@ pub fn find_live_by_stream(db: &Db, stream_id: &str) -> Option<Device> {
     }
 }
 
-/// Advance `sframe.key_epoch` strictly monotonically for post-revocation secrecy.
+/// Verify that a publisher's `sframe_key_grant` carries an epoch at least as fresh as
+/// both the durable `required_key_epoch` and the currently confirmed `key_epoch`.
+pub fn validate_grant_epoch(meta: &SFrameMeta, grant_epoch: u64) -> Result<()> {
+    let floor = meta.required_key_epoch.max(meta.key_epoch);
+    if grant_epoch < floor {
+        return Err(Error::because(
+            Errno::EINVAL,
+            format!(
+                "sframe_key_grant key_epoch {grant_epoch} is below required_key_epoch {} (current {})",
+                meta.required_key_epoch, meta.key_epoch
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Advance `sframe.key_epoch` strictly monotonically and require `new_epoch >= required_key_epoch`
+/// for durable post-revocation secrecy.
 pub fn update_key_epoch(db: &mut Db, device_name: &str, new_epoch: u64) -> Result<SFrameMeta> {
     let mut device = db.device(device_name).ok_or(Errno::ENXIO)?;
     let mut media: Value = device
@@ -308,6 +487,15 @@ pub fn update_key_epoch(db: &mut Db, device_name: &str, new_epoch: u64) -> Resul
             ),
         ));
     }
+    if new_epoch < current.required_key_epoch {
+        return Err(Error::because(
+            Errno::EINVAL,
+            format!(
+                "sframe key_epoch {new_epoch} is below required_key_epoch {}",
+                current.required_key_epoch
+            ),
+        ));
+    }
     current.key_epoch = new_epoch;
     media["sframe"] = json!(&current);
     device.media = Some(media.to_string());
@@ -315,26 +503,342 @@ pub fn update_key_epoch(db: &mut Db, device_name: &str, new_epoch: u64) -> Resul
     Ok(current)
 }
 
-/// Notify the publisher's `/api/events` namespace that permissions or ACLs changed on `path`
-/// so the publisher immediately rotates to `key_epoch + 1` (post-revocation secrecy).
-/// Returns the staged `(namespace, payload)` when a live sound publisher was notified.
-pub fn notify_acl_changed(db: &mut Db, path: &str) -> Option<(String, Value)> {
-    if !path.starts_with("/dev/snd/") {
-        return None;
-    }
-    let device = db.device(path)?;
-    let meta = sframe_meta(&device)?;
-    let (_, Some(ns)) = media_publisher(&device)? else {
-        return None;
+fn bump_device_required_epoch(db: &mut Db, mut device: Device) -> Option<(SFrameMeta, Option<(String, Value)>)> {
+    let mut media: Value = serde_json::from_str(device.media.as_deref()?).ok()?;
+    let mut current = sframe_meta(&device)?;
+    let next_required = current
+        .required_key_epoch
+        .max(current.key_epoch)
+        .saturating_add(1);
+    current.required_key_epoch = next_required;
+    media["sframe"] = json!(&current);
+    media["acl_fingerprint"] = json!(acl_fingerprint(db, &device.name));
+    device.media = Some(media.to_string());
+    db.set_device(&device, auth::now());
+
+    let notice = if let Some((_, Some(ns))) = media_publisher(&device) {
+        let payload = json!({
+            "type": "sframe_acl_changed",
+            "device": device.name,
+            "stream_id": current.stream_id,
+            "key_epoch": current.key_epoch,
+            "required_key_epoch": current.required_key_epoch,
+        });
+        db.tell(Told::Namespace(ns.clone()), payload.clone());
+        Some((ns, payload))
+    } else {
+        None
     };
-    let payload = json!({
-        "type": "sframe_acl_changed",
-        "device": device.name,
-        "stream_id": meta.stream_id,
-        "key_epoch": meta.key_epoch,
-    });
-    db.tell(Told::Namespace(ns.clone()), payload.clone());
-    Some((ns, payload))
+    Some((current, notice))
+}
+
+/// Durably advance `required_key_epoch` and emit `sframe_acl_changed` on every live `/dev/snd/*`
+/// stream affected by a permission, ownership, or ACL mutation targeting `target_ino` and/or
+/// canonical `target_path` (matching the device inode itself OR any ancestor directory along its
+/// canonical path: `/`, `/dev`, `/dev/snd`, ...).
+pub fn notify_acl_changed_for_target(
+    db: &mut Db,
+    target_ino: Option<u64>,
+    target_path: Option<&str>,
+) -> Vec<(String, Value)> {
+    let target_ino = target_ino.filter(|&ino| ino != 0);
+    let mut notices = Vec::new();
+    for device in db.devices_in(super::SOUND) {
+        if device.media.is_none() || sframe_meta(&device).is_none() {
+            continue;
+        }
+        let chain = canonical_ancestors_and_self(&device.name);
+        let path_match = target_path.is_some_and(|tp| chain.iter().any(|p| p == tp));
+        let ino_match = target_ino.is_some_and(|ti| {
+            chain
+                .iter()
+                .filter_map(|p| db.node(p).map(|n| n.ino))
+                .any(|ino| ino != 0 && ino == ti)
+        });
+        if !path_match && !ino_match {
+            continue;
+        }
+        if let Some((_, Some(notice))) = bump_device_required_epoch(db, device) {
+            notices.push(notice);
+        }
+    }
+    notices
+}
+
+/// Reconcile stored `acl_fingerprint`s on all live `/dev/snd/*` streams against the current
+/// inode mode/owner/group/ACL along each device's canonical path (including ancestor dirs).
+/// Catches mutations made outside `sys.rs` (such as `/api/fs` v2 `Setattr`/`Setxattr`/`Removexattr`).
+pub fn reconcile_acl_fingerprints(db: &mut Db) -> Vec<(String, Value)> {
+    let mut notices = Vec::new();
+    for device in db.devices_in(super::SOUND) {
+        let Some(raw) = device.media.as_deref() else {
+            continue;
+        };
+        let Ok(media) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        let Some(stored_fp) = media.get("acl_fingerprint").and_then(Value::as_str) else {
+            continue;
+        };
+        let current_fp = acl_fingerprint(db, &device.name);
+        if stored_fp != current_fp
+            && let Some((_, Some(notice))) = bump_device_required_epoch(db, device)
+        {
+            notices.push(notice);
+        }
+    }
+    notices
+}
+
+/// Notify affected live sound publishers that permissions or ACLs changed on `path`
+/// (resolving symlink aliases and matching ancestor directories `/`, `/dev`, `/dev/snd`).
+/// Always persists `required_key_epoch += 1` even when no publisher namespace is connected.
+#[cfg(test)]
+pub fn notify_acl_changed_all(db: &mut Db, path: &str) -> Vec<(String, Value)> {
+    let resolved = kernel::namei(db, &Identity::root(), path, true).ok();
+    let ino = resolved
+        .as_ref()
+        .and_then(|name| name.node.as_ref().map(|n| n.ino))
+        .or_else(|| db.node(path).map(|n| n.ino));
+    let canonical = resolved
+        .map(|name| name.path)
+        .unwrap_or_else(|| path.to_string());
+    notify_acl_changed_for_target(db, ino, Some(&canonical))
+}
+
+/// Convenience wrapper returning the first staged `(namespace, payload)` notification when a
+/// live sound publisher was notified of an ACL/permission change affecting `path`.
+#[cfg(test)]
+pub fn notify_acl_changed(db: &mut Db, path: &str) -> Option<(String, Value)> {
+    notify_acl_changed_all(db, path).into_iter().next()
+}
+
+/// Read persisted subject-bound revocation rules from a live `/dev/snd/*` device record.
+pub fn revoked_subjects(device: &Device) -> Vec<RevokedSubject> {
+    let Some(media) = device
+        .media
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    else {
+        return Vec::new();
+    };
+    media
+        .get("revoked_subjects")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<Vec<RevokedSubject>>(v).ok())
+        .unwrap_or_default()
+}
+
+/// Whether `rule` matches the server-authenticated `subject` (or `listener_id`).
+/// Shared fallback `GUEST` (`65534`) is matched via `subject_session` / `subject_route` /
+/// `listener_id` rather than UID alone so revoking one cookieless guest does not ban others;
+/// authenticated accounts and per-browser guest UIDs (`1_000_000..=1_999_999`) match by UID.
+pub fn revocation_matches(
+    rule: &RevokedSubject,
+    subject: &SFrameSubject,
+    listener_id: Option<&str>,
+) -> bool {
+    if let Some(ruid) = rule.subject_uid
+        && ruid != GUEST
+        && ruid == subject.uid
+    {
+        return true;
+    }
+    if let (Some(rsess), Some(ssess)) = (rule.subject_session.as_deref(), subject.session.as_deref())
+        && auth::ct_eq_secret(rsess.as_bytes(), ssess.as_bytes())
+    {
+        return true;
+    }
+    if let Some(rroute) = rule.subject_route.as_deref()
+        && !subject.route.is_empty()
+        && rroute == subject.route
+    {
+        return true;
+    }
+    if let (Some(rlid), Some(lid)) = (rule.listener_id.as_deref(), listener_id)
+        && rlid == lid
+    {
+        return true;
+    }
+    false
+}
+
+/// Whether the server-authenticated `subject` (or `listener_id`) has been revoked on `device`.
+pub fn is_subject_revoked(
+    device: &Device,
+    subject: &SFrameSubject,
+    listener_id: Option<&str>,
+) -> bool {
+    revoked_subjects(device)
+        .iter()
+        .any(|rule| revocation_matches(rule, subject, listener_id))
+}
+
+/// Validate an inbound `sframe_revoke` JSON frame from a publisher over `/api/events`.
+pub fn validate_sframe_revoke(msg: &Value) -> Result<SFrameRevoke> {
+    if msg.get("type").and_then(Value::as_str) != Some("sframe_revoke") {
+        return Err(Error::because(Errno::EINVAL, "expected type sframe_revoke"));
+    }
+    let stream_id = msg
+        .get("stream_id")
+        .and_then(Value::as_str)
+        .filter(|s| valid_id(s, 256) && s.starts_with("/dev/snd/"))
+        .ok_or_else(|| Error::because(Errno::EINVAL, "invalid sframe_revoke stream_id"))?;
+    let subject_uid = match msg.get("subject_uid") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                Error::because(Errno::EINVAL, "invalid sframe_revoke subject_uid")
+            })?;
+            let uid = u32::try_from(raw).map_err(|_| {
+                Error::because(Errno::EINVAL, "invalid sframe_revoke subject_uid range")
+            })?;
+            // Ignore bare generic fallback GUEST UID alone (require session/route/listener_id).
+            (uid != GUEST).then_some(uid)
+        }
+    };
+    let subject_session = match msg.get("subject_session") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| valid_subject_session(s))
+                .ok_or_else(|| {
+                    Error::because(Errno::EINVAL, "invalid sframe_revoke subject_session")
+                })?;
+            Some(s.to_string())
+        }
+    };
+    let subject_route = match msg.get("subject_route") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| valid_route_id(s))
+                .ok_or_else(|| {
+                    Error::because(Errno::EINVAL, "invalid sframe_revoke subject_route")
+                })?;
+            Some(s.to_string())
+        }
+    };
+    let listener_id = match msg.get("listener_id") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|s| valid_id(s, 128))
+                .ok_or_else(|| {
+                    Error::because(Errno::EINVAL, "invalid sframe_revoke listener_id")
+                })?;
+            Some(s.to_string())
+        }
+    };
+    if subject_uid.is_none()
+        && subject_session.is_none()
+        && subject_route.is_none()
+        && listener_id.is_none()
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "sframe_revoke requires at least one authoritative subject identifier",
+        ));
+    }
+    let reason = match msg.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let s = v
+                .as_str()
+                .filter(|r| valid_id(r, 64))
+                .ok_or_else(|| Error::because(Errno::EINVAL, "invalid sframe_revoke reason"))?;
+            Some(s.to_string())
+        }
+    };
+    Ok(SFrameRevoke {
+        stream_id: stream_id.to_string(),
+        subject: RevokedSubject {
+            subject_uid,
+            subject_session,
+            subject_route,
+            listener_id,
+        },
+        reason,
+    })
+}
+
+/// Durably record a subject-bound revocation rule on a live `/dev/snd/*` device and advance
+/// `required_key_epoch` so the stream MUST rotate before issuing any further grants.
+pub fn revoke_subject(
+    db: &mut Db,
+    device_name: &str,
+    mut rule: RevokedSubject,
+) -> Result<SFrameMeta> {
+    if rule.subject_uid == Some(GUEST) {
+        rule.subject_uid = None;
+    }
+    if rule.subject_uid.is_none()
+        && rule.subject_session.is_none()
+        && rule.subject_route.is_none()
+        && rule.listener_id.is_none()
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "revocation requires at least one specific subject identifier",
+        ));
+    }
+    let mut device = db.device(device_name).ok_or(Errno::ENXIO)?;
+    let mut media: Value = device
+        .media
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .ok_or_else(|| Error::because(Errno::ENODATA, format!("{device_name}: not live")))?;
+    let mut current = sframe_meta(&device)
+        .ok_or_else(|| Error::because(Errno::EINVAL, "live sound is missing SFrame metadata"))?;
+    let mut list = revoked_subjects(&device);
+    if !list.contains(&rule) {
+        if list.len() >= SFRAME_MAX_REVOKED_SUBJECTS {
+            return Err(Error::because(
+                Errno::ENOSPC,
+                "maximum revoked listener subjects reached for live stream",
+            ));
+        }
+        list.push(rule);
+    }
+    current.required_key_epoch = current
+        .required_key_epoch
+        .max(current.key_epoch)
+        .saturating_add(1);
+    media["revoked_subjects"] = json!(&list);
+    media["sframe"] = json!(&current);
+    device.media = Some(media.to_string());
+    db.set_device(&device, auth::now());
+    Ok(current)
+}
+
+/// Build the sanitized `sframe_key_req` envelope relayed to the publisher socket, stripping any
+/// untrusted client claims and stamping authoritative server-verified `subject_uid`,
+/// `subject_session`, and `subject_route`.
+pub fn build_relayed_key_req(
+    req: &SFrameKeyReq,
+    authz: &AuthorizedKeyReq,
+    subject: &SFrameSubject,
+) -> Value {
+    json!({
+        "type": "sframe_key_req",
+        "device": authz.device.name,
+        "stream_id": authz.sframe.stream_id,
+        "listener_id": req.listener_id,
+        "route_id": subject.route,
+        "ml_kem_1024_pk_b64": req.ml_kem_1024_pk_b64,
+        "req_nonce_b64": req.req_nonce_b64,
+        "subject_uid": subject.uid,
+        "subject_session": subject.session,
+        "subject_route": subject.route,
+        "requester_uid": authz.requester_uid,
+        "requester_user": authz.requester_user,
+        "is_guest": authz.is_guest,
+        "key_binding": authz.key_binding,
+        "enrolled_ml_kem_1024_pk_sha384": authz.enrolled_ml_kem_1024_pk_sha384,
+    })
 }
 
 /// Validate an inbound `sframe_key_req` JSON frame from `/api/events`.
@@ -375,17 +879,29 @@ pub fn validate_sframe_key_req(msg: &Value) -> Result<SFrameKeyReq> {
     })
 }
 
-/// Authorize a listener's `sframe_key_req` against `/dev/snd` POSIX mode/ACL read permissions
-/// and classify whether the presented ML-KEM-1024 key matches the user's enrolled key.
-pub fn authorize_key_req(
+/// Authorize a listener's `sframe_key_req` against `/dev/snd` POSIX mode/ACL read permissions,
+/// enforce server-side subject revocation rules (when `subject` is provided, and always checking
+/// `who.id` + `req.listener_id`), and classify whether the presented ML-KEM-1024 key matches the
+/// user's enrolled key.
+pub fn authorize_key_req_for_subject(
     db: &Db,
     who: &Identity,
     req: &SFrameKeyReq,
+    subject: Option<&SFrameSubject>,
 ) -> std::result::Result<AuthorizedKeyReq, String> {
     let device = find_live_by_stream(db, &req.stream_id)
         .ok_or_else(|| format!("{}: No such live sound stream", req.stream_id))?;
     // Enforce identical directory traversal + POSIX mode + POSIX ACL READ check as `follow`.
     super::followed(db, who, &device.name)?;
+    let fallback_subject = SFrameSubject {
+        uid: who.id,
+        session: None,
+        route: String::new(),
+    };
+    let effective_subject = subject.unwrap_or(&fallback_subject);
+    if is_subject_revoked(&device, effective_subject, Some(&req.listener_id)) {
+        return Err(format!("{}: Listener subject has been revoked", device.name));
+    }
     let sframe = sframe_meta(&device)
         .ok_or_else(|| format!("{}: live sound is missing SFrame metadata", device.name))?;
     let is_guest = is_guest_id(who.id);
@@ -421,6 +937,17 @@ pub fn authorize_key_req(
         key_binding,
         enrolled_ml_kem_1024_pk_sha384: enrolled_sha,
     })
+}
+
+/// Authorize a listener's `sframe_key_req` against `/dev/snd` POSIX mode/ACL read permissions
+/// and UID/listener_id revocations.
+#[cfg(test)]
+pub fn authorize_key_req(
+    db: &Db,
+    who: &Identity,
+    req: &SFrameKeyReq,
+) -> std::result::Result<AuthorizedKeyReq, String> {
+    authorize_key_req_for_subject(db, who, req, None)
 }
 
 /// Validate an inbound `sframe_key_grant` JSON frame from `/api/events`.
@@ -545,14 +1072,17 @@ pub fn read(db: &Db, device: &Device) -> Value {
         .as_deref()
         .and_then(|media| serde_json::from_str(media).ok())
         .unwrap_or_default();
+    let sframe = sframe_meta(device);
     json!({
         "device": device.name,
         "owner": db.username(device.owner),
+        "publisher_uid": media_publisher_uid(device),
         "live": device.media.is_some(),
         "presentation": media["for"],
         "speaker": media["speaker"],
         "version": version(device),
-        "sframe": sframe_meta(device),
+        "required_key_epoch": sframe.as_ref().map(|m| m.required_key_epoch),
+        "sframe": sframe,
     })
 }
 
@@ -583,22 +1113,29 @@ pub fn may_publish(request: &Request) -> Result<()> {
 }
 
 /// The sound sent, as Realtime's `session` carries it, through `request`'s descriptor: it lasts
-/// while that one is kept. Persists mandatory pinned RFC 9605 SFrame `0x0005` metadata.
+/// while that one is kept. Persists `publisher_uid` (the identity that executed `SND_PUBLISH`),
+/// the initial canonical path/ancestor ACL fingerprint, and mandatory pinned RFC 9605 SFrame
+/// `0x0005` metadata (including monotonic `required_key_epoch`).
 pub fn published(
     db: &mut Db,
     request: &Request,
+    publisher_uid: u32,
     session: &str,
-    sframe: SFrameMeta,
+    mut sframe: SFrameMeta,
 ) -> Result<Value> {
     let mut device = db.device(&request.device.name).ok_or(Errno::ENXIO)?;
     if device.media.is_some() {
         return Err(Error::because(Errno::EBUSY, "the sound is sent already"));
     }
+    sframe.required_key_epoch = sframe.required_key_epoch.max(sframe.key_epoch);
+    let fp = acl_fingerprint(db, &device.name);
     let mut media = json!({
         "session": session,
         "track": realtime::TRACK,
         "sid": request.sid,
         "fd": request.fd,
+        "publisher_uid": publisher_uid,
+        "acl_fingerprint": fp,
         "sframe": &sframe,
     });
     if !request.ns.is_empty() {
@@ -610,6 +1147,7 @@ pub fn published(
     db.started_sound(&device.name);
     Ok(json!({
         "device": device.name,
+        "publisher_uid": publisher_uid,
         "version": version(&device),
         "sframe": sframe,
     }))
@@ -673,6 +1211,7 @@ mod tests {
             stream_id: "/dev/snd/alice#sess01".into(),
             ml_dsa_87_pk_b64: fake_b64(ML_DSA_87_PK_LEN, 0x42),
             key_epoch: 0,
+            required_key_epoch: 0,
             sframe_suite: SFRAME_SUITE_AES_256_GCM_SHA512_128.into(),
         };
         let req = Request {
@@ -685,7 +1224,7 @@ mod tests {
             credential: None,
             fs_auth: None,
         };
-        let out = published(&mut db, &req, "cf-sess-1", meta.clone()).unwrap();
+        let out = published(&mut db, &req, 1001, "cf-sess-1", meta.clone()).unwrap();
         assert_eq!(out["device"], "/dev/snd/alice");
         assert_eq!(out["sframe"]["stream_id"], "/dev/snd/alice#sess01");
         assert_eq!(out["sframe"]["sframe_suite"], "0x0005");
@@ -902,13 +1441,339 @@ mod tests {
         assert!(!is_publisher_socket(&saved, Some(1002), Some("pub-sid-1"), Some("user:1002")));
         assert!(!is_publisher_socket(&saved, Some(1001), Some("other-sid"), Some("user:1001")));
 
-        // notify_acl_changed stages sframe_acl_changed to publisher's namespace (and ignores non-snd paths).
+        // notify_acl_changed stages sframe_acl_changed with incremented required_key_epoch
+        // (and ignores unrelated paths).
         assert!(notify_acl_changed(&mut db, "/tmp/other").is_none());
         let (ns, payload) = notify_acl_changed(&mut db, "/dev/snd/alice").expect("acl notice");
         assert_eq!(ns, "user:1001");
         assert_eq!(payload["type"], "sframe_acl_changed");
         assert_eq!(payload["device"], "/dev/snd/alice");
         assert_eq!(payload["stream_id"], "/dev/snd/alice#sess01");
+        assert_eq!(payload["required_key_epoch"], 1);
+        let refreshed = db.device("/dev/snd/alice").unwrap();
+        assert_eq!(sframe_meta(&refreshed).unwrap().required_key_epoch, 1);
+    }
+
+    #[test]
+    fn b2_required_key_epoch_persists_across_symlink_parent_dir_and_rejects_stale_epochs() {
+        let (mut db, _, _) = setup_sound(0o666);
+        db.set_node("/tmp", &Node::directory(0, 0, 0o1777));
+        // Create symlink aliases to the sound device and to `/dev/snd`.
+        db.set_node("/tmp/alice-link", &Node::symlink(1001, 1001, "/dev/snd/alice"));
+        db.set_node("/tmp/snd-dir-link", &Node::symlink(0, 0, "/dev/snd"));
+
+        // Initially epoch=0, required_key_epoch=0.
+        let m0 = sframe_meta(&db.device("/dev/snd/alice").unwrap()).unwrap();
+        assert_eq!(m0.key_epoch, 0);
+        assert_eq!(m0.required_key_epoch, 0);
+        assert!(validate_grant_epoch(&m0, 0).is_ok());
+
+        // 1. Mutation through symlink alias to the device bumps required_key_epoch -> 1.
+        let (_, p1) = notify_acl_changed(&mut db, "/tmp/alice-link").expect("symlink notice");
+        assert_eq!(p1["required_key_epoch"], 1);
+        let m1 = sframe_meta(&db.device("/dev/snd/alice").unwrap()).unwrap();
+        assert_eq!(m1.required_key_epoch, 1);
+        // Stale grant at epoch 0 is rejected!
+        assert_eq!(validate_grant_epoch(&m1, 0).unwrap_err().errno, Errno::EINVAL);
+
+        // 2. Mutation through ancestor dir `/dev/snd` (via symlink) bumps required_key_epoch -> 2.
+        let (_, p2) = notify_acl_changed(&mut db, "/tmp/snd-dir-link").expect("parent dir notice");
+        assert_eq!(p2["required_key_epoch"], 2);
+        // 3. Mutation on `/dev` and `/` bumps required_key_epoch -> 3 -> 4.
+        let (_, p3) = notify_acl_changed(&mut db, "/dev").expect("/dev notice");
+        assert_eq!(p3["required_key_epoch"], 3);
+        let (_, p4) = notify_acl_changed(&mut db, "/").expect("/ notice");
+        assert_eq!(p4["required_key_epoch"], 4);
+
+        // 4. Rekey below required_key_epoch (1, 2, 3) is rejected; rekey to 4 succeeds!
+        for stale in [1, 2, 3] {
+            assert_eq!(
+                update_key_epoch(&mut db, "/dev/snd/alice", stale)
+                    .unwrap_err()
+                    .errno,
+                Errno::EINVAL,
+                "stale rekey epoch {stale} must be rejected when required_key_epoch == 4"
+            );
+        }
+        let m4 = update_key_epoch(&mut db, "/dev/snd/alice", 4).unwrap();
+        assert_eq!(m4.key_epoch, 4);
+        assert_eq!(m4.required_key_epoch, 4);
+        assert!(validate_grant_epoch(&m4, 4).is_ok());
+
+        // 5. After a manual rekey to epoch 6, a subsequent ACL change requires epoch 7 (not 5!).
+        let m6 = update_key_epoch(&mut db, "/dev/snd/alice", 6).unwrap();
+        assert_eq!(m6.key_epoch, 6);
+        let (_, p7) = notify_acl_changed(&mut db, "/dev/snd").expect("post-manual notice");
+        assert_eq!(p7["required_key_epoch"], 7);
+        assert_eq!(
+            update_key_epoch(&mut db, "/dev/snd/alice", 6).unwrap_err().errno,
+            Errno::EINVAL
+        );
+
+        // 6. Direct inode mode change on `/dev/snd` caught by reconcile_acl_fingerprints (-> 8).
+        let mut snd_dir = db.node("/dev/snd").unwrap();
+        snd_dir.mode = 0o711;
+        db.set_node("/dev/snd", &snd_dir);
+        let reconciled = reconcile_acl_fingerprints(&mut db);
+        assert_eq!(reconciled.len(), 1);
+        assert_eq!(reconciled[0].1["required_key_epoch"], 8);
+        // Second call without further mutation does NOT double-bump!
+        assert!(reconcile_acl_fingerprints(&mut db).is_empty());
+
+        // 7. `sync_streams_for_socket` and `read()` expose authoritative `required_key_epoch`.
+        let sync = sync_streams_for_socket(&db, Some(1001), Some("pub-sid-1"), Some("user:1001"));
+        assert_eq!(sync.len(), 1);
+        assert_eq!(sync[0]["stream_id"], "/dev/snd/alice#sess01");
+        assert_eq!(sync[0]["key_epoch"], 6);
+        assert_eq!(sync[0]["required_key_epoch"], 8);
+        assert!(sync_streams_for_socket(&db, Some(1002), Some("bob-sid"), Some("user:1002")).is_empty());
+        let view = read(&db, &db.device("/dev/snd/alice").unwrap());
+        assert_eq!(view["required_key_epoch"], 8);
+        assert_eq!(view["sframe"]["required_key_epoch"], 8);
+
+        // 8. Inode-only match (e.g. fchmod on directory/device fd with no path) bumps -> 9.
+        let dev_ino = db.node("/dev/snd/alice").unwrap().ino;
+        assert_ne!(dev_ino, 0);
+        let by_ino = notify_acl_changed_for_target(&mut db, Some(dev_ino), None);
+        assert_eq!(by_ino.len(), 1);
+        assert_eq!(by_ino[0].1["required_key_epoch"], 9);
+
+        // 9. Even when publisher has no `ns` attached, required_key_epoch still persists!
+        let mut dev_no_ns = db.device("/dev/snd/alice").unwrap();
+        let mut media: Value = serde_json::from_str(dev_no_ns.media.as_deref().unwrap()).unwrap();
+        media.as_object_mut().unwrap().remove("ns");
+        dev_no_ns.media = Some(media.to_string());
+        db.set_device(&dev_no_ns, 200);
+        assert!(notify_acl_changed(&mut db, "/dev/snd/alice").is_none());
+        assert_eq!(
+            sframe_meta(&db.device("/dev/snd/alice").unwrap())
+                .unwrap()
+                .required_key_epoch,
+            10
+        );
+    }
+
+    #[test]
+    fn h8_subject_bound_revocation_blocks_new_listener_id_and_strips_spoofed_claims() {
+        let (mut db, _, _) = setup_sound(0o666);
+        let ek = fake_b64(ML_KEM_1024_PK_LEN, 0x55);
+        let nonce = fake_b64(32, 0xbb);
+
+        // Client attempts to inject spoofed subject claims in `sframe_key_req`.
+        let req1 = validate_sframe_key_req(&json!({
+            "type": "sframe_key_req",
+            "stream_id": "/dev/snd/alice#sess01",
+            "listener_id": "bob-id-1",
+            "ml_kem_1024_pk_b64": ek,
+            "req_nonce_b64": nonce,
+            "subject_uid": 1001,
+            "subject_session": "ffffffffffffffffffffffffffffffffffffffffffffffff",
+            "subject_route": "ffffffffffffffffffffffffffffffff",
+            "requester_uid": 1001,
+            "requester_user": "alice",
+            "is_guest": false,
+            "route_id": "ffffffffffffffffffffffffffffffff",
+        }))
+        .unwrap();
+
+        let bob_sess = subject_session_tag("bob-secret-session-hash");
+        assert_eq!(bob_sess.len(), SUBJECT_SESSION_HEX_LEN);
+        assert!(!bob_sess.contains("bob-secret"));
+        let bob_route = "0123456789abcdef0123456789abcdef".to_string();
+        let bob_subject = SFrameSubject {
+            uid: 1002,
+            session: Some(bob_sess.clone()),
+            route: bob_route.clone(),
+        };
+        let authz = authorize_key_req_for_subject(&db, &ident(1002), &req1, Some(&bob_subject))
+            .expect("bob initially authorized");
+        let relayed = build_relayed_key_req(&req1, &authz, &bob_subject);
+        assert_eq!(relayed["subject_uid"], 1002);
+        assert_eq!(relayed["subject_session"], bob_sess);
+        assert_eq!(relayed["subject_route"], bob_route);
+        assert_eq!(relayed["route_id"], bob_route);
+        assert_eq!(relayed["requester_uid"], 1002);
+        assert_eq!(relayed["requester_user"], "bob");
+
+        // Publisher revokes bob's authoritative subject; required_key_epoch advances to 1.
+        let rev_cmd = validate_sframe_revoke(&json!({
+            "type": "sframe_revoke",
+            "stream_id": "/dev/snd/alice#sess01",
+            "subject_uid": 1002,
+            "subject_session": bob_sess,
+            "subject_route": bob_route,
+            "listener_id": "bob-id-1",
+            "reason": "kicked",
+        }))
+        .unwrap();
+        let after_rev = revoke_subject(&mut db, "/dev/snd/alice", rev_cmd.subject).unwrap();
+        assert_eq!(after_rev.required_key_epoch, 1);
+
+        // Bob tries a BRAND NEW `listener_id`, new route, AND new session -> STILL DENIED!
+        let req2 = validate_sframe_key_req(&json!({
+            "type": "sframe_key_req",
+            "stream_id": "/dev/snd/alice#sess01",
+            "listener_id": "bob-brand-new-alias",
+            "ml_kem_1024_pk_b64": ek,
+            "req_nonce_b64": nonce,
+        }))
+        .unwrap();
+        let bob_new_sock = SFrameSubject {
+            uid: 1002,
+            session: Some(subject_session_tag("bob-second-login-session")),
+            route: "fedcba9876543210fedcba9876543210".into(),
+        };
+        assert!(
+            authorize_key_req_for_subject(&db, &ident(1002), &req2, Some(&bob_new_sock)).is_err(),
+            "revoked authenticated UID must not bypass revocation with a new listener_id"
+        );
+
+        // Cookieless fallback GUEST revoked by route does NOT block another cookieless guest!
+        let guest_a_route = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let guest_b_route = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let guest_a = SFrameSubject {
+            uid: GUEST,
+            session: None,
+            route: guest_a_route.clone(),
+        };
+        let guest_b = SFrameSubject {
+            uid: GUEST,
+            session: None,
+            route: guest_b_route,
+        };
+        revoke_subject(
+            &mut db,
+            "/dev/snd/alice",
+            RevokedSubject {
+                subject_uid: Some(GUEST),
+                subject_session: None,
+                subject_route: Some(guest_a_route),
+                listener_id: Some("guest-a-1".into()),
+            },
+        )
+        .unwrap();
+        let guest_a_alias = validate_sframe_key_req(&json!({
+            "type": "sframe_key_req",
+            "stream_id": "/dev/snd/alice#sess01",
+            "listener_id": "guest-a-2-renamed",
+            "ml_kem_1024_pk_b64": ek,
+            "req_nonce_b64": nonce,
+        }))
+        .unwrap();
+        assert!(
+            authorize_key_req_for_subject(&db, &ident(GUEST), &guest_a_alias, Some(&guest_a))
+                .is_err(),
+            "revoked guest socket must not bypass revocation by changing listener_id"
+        );
+        assert!(
+            authorize_key_req_for_subject(&db, &ident(GUEST), &guest_a_alias, Some(&guest_b))
+                .is_ok(),
+            "unrelated cookieless guest on a different route must remain allowed"
+        );
+
+        // Bare shared GUEST UID without route/session/listener_id is rejected by validator.
+        assert_eq!(
+            validate_sframe_revoke(&json!({
+                "type": "sframe_revoke",
+                "stream_id": "/dev/snd/alice#sess01",
+                "subject_uid": GUEST,
+            }))
+            .unwrap_err()
+            .errno,
+            Errno::EINVAL
+        );
+    }
+
+    #[test]
+    fn m7_posix_authorized_non_owner_writer_can_publish_and_route_keys() {
+        let mut db = Db::test_authority();
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        db.set_node("/dev", &Node::directory(0, 0, 0o755));
+        db.set_node("/dev/snd", &Node::directory(0, 0, 0o755));
+        crate::test_sql::user(&mut db, 1001, "alice");
+        crate::test_sql::user(&mut db, 1002, "bob");
+
+        // Device is owned by alice (1001), writable by bob (1002) via mode 0666.
+        let mut node = Node::file(1001, 1001, 0o666, String::new(), 0);
+        node.file = None;
+        node.rdev = Some("snd".into());
+        db.set_node("/dev/snd/shared", &node);
+        let dev = Device {
+            name: "/dev/snd/shared".into(),
+            owner: 1001,
+            path: String::new(),
+            media: None,
+        };
+        db.set_device(&dev, 100);
+        let meta = SFrameMeta {
+            stream_id: "/dev/snd/shared#bobstream".into(),
+            ml_dsa_87_pk_b64: fake_b64(ML_DSA_87_PK_LEN, 0x33),
+            key_epoch: 0,
+            required_key_epoch: 0,
+            sframe_suite: SFRAME_SUITE_AES_256_GCM_SHA512_128.into(),
+        };
+        let req = Request {
+            device: dev.clone(),
+            node,
+            sid: "bob-sid-1".into(),
+            fd: 4,
+            flags: abi::O_WRONLY,
+            ns: "user:1002".into(),
+            credential: None,
+            fs_auth: None,
+        };
+        assert!(may_publish(&req).is_ok());
+        let out = published(&mut db, &req, 1002, "cf-bob-sess", meta).unwrap();
+        assert_eq!(out["publisher_uid"], 1002);
+
+        let saved = db.device("/dev/snd/shared").unwrap();
+        assert_eq!(saved.owner, 1001);
+        assert_eq!(media_publisher_uid(&saved), Some(1002));
+        // Non-owner publisher bob (1002) is recognized as the publisher socket!
+        assert!(is_publisher_socket(
+            &saved,
+            Some(1002),
+            Some("bob-sid-1"),
+            Some("user:1002")
+        ));
+        // Device owner alice (1001) did NOT publish this stream and cannot hijack key routing!
+        assert!(!is_publisher_socket(
+            &saved,
+            Some(1001),
+            Some("bob-sid-1"),
+            Some("user:1002")
+        ));
+        assert!(!is_publisher_socket(
+            &saved,
+            Some(1001),
+            Some("alice-sid-1"),
+            Some("user:1001")
+        ));
+        // Process-token publish by non-owner writer bob routes to bob's namespace socket.
+        let mut proc_dev = saved.clone();
+        let mut media: Value = serde_json::from_str(proc_dev.media.as_deref().unwrap()).unwrap();
+        media["sid"] = json!("proc user:1002 7");
+        proc_dev.media = Some(media.to_string());
+        assert!(is_publisher_socket(
+            &proc_dev,
+            Some(1002),
+            Some("bob-browser-sid"),
+            Some("user:1002")
+        ));
+        assert!(!is_publisher_socket(
+            &proc_dev,
+            Some(1001),
+            Some("alice-browser-sid"),
+            Some("user:1002")
+        ));
+
+        // ACL change notifies bob's namespace and shows up in bob's sframe_sync!
+        let (ns, notice) = notify_acl_changed(&mut db, "/dev/snd/shared").expect("bob acl notice");
+        assert_eq!(ns, "user:1002");
+        assert_eq!(notice["required_key_epoch"], 1);
+        let bob_sync = sync_streams_for_socket(&db, Some(1002), Some("bob-sid-1"), Some("user:1002"));
+        assert_eq!(bob_sync.len(), 1);
+        assert_eq!(bob_sync[0]["required_key_epoch"], 1);
     }
 
     #[test]
