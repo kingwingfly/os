@@ -1,6 +1,9 @@
 //! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, and `inspect`.
 
-use os_native::attach_cli::{run_attach_cli, run_exec_cli, send_control_request};
+use os_native::attach_cli::{
+    SeatConnectOptions, run_attach_cli_with_options, run_exec_cli_with_options,
+    send_control_request,
+};
 use os_native::cluster_http::{HttpClusterClient, NativeServiceAuthClient, NodeEnrollment};
 use os_native::kubelet::{
     NativeKubeletRunOptions, enroll_native_node, enrollment_path, run_native_kubelet_loop,
@@ -21,8 +24,8 @@ fn usage() -> &'static str {
     "os-native — Standalone headless native OS host (Contract v2 / HostAdapter v2)\n\n\
      USAGE:\n\
        os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [OPTIONS]\n\
-       os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--seat <N>] [--spawn]\n\
-       os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--cwd <DIR>] -- <CMD> [ARGS...]\n\
+       os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--seat <N>] [--spawn]\n\
+       os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--cwd <DIR>] -- <CMD> [ARGS...]\n\
        os-native token create --state <DIR> [--uid <N>] [--label <STR>] [--seats <0,1>] [--no-exec] [--ttl <SECS>] [--json]\n\
        os-native token list --state <DIR> [--json]\n\
        os-native token revoke --state <DIR> <ID_OR_PREFIX> [--json]\n\
@@ -294,15 +297,13 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         .map_err(|e| format!("boot join error: {e}"))??;
     let host = Arc::new(host);
 
-    let seat_cfg = SeatServerConfig {
-        state_dir: state_dir.clone(),
-        unix_seat_path: if no_unix_seat {
-            None
-        } else {
-            Some(unix_seat.unwrap_or_else(|| state_dir.join("seat.sock")))
-        },
-        tcp_listen: listen,
+    let mut seat_cfg = SeatServerConfig::default_for(state_dir.clone());
+    seat_cfg.unix_seat_path = if no_unix_seat {
+        None
+    } else {
+        Some(unix_seat.unwrap_or_else(|| state_dir.join("seat.sock")))
     };
+    seat_cfg.tcp_listen = listen;
     let server = match SeatServerHandle::start(Arc::clone(&host), seat_cfg).await {
         Ok(s) => s,
         Err(e) => {
@@ -326,13 +327,14 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         let _ = std::fs::write(rf, serde_json::to_vec_pretty(&info).unwrap_or_default());
     }
     eprintln!(
-        "os-native: ready instance={} release={} root={:?} boot_healthy={} ctl={} tcp={:?}",
+        "os-native: ready instance={} release={} root={:?} boot_healthy={} ctl={} tcp={:?} host_key_id={}",
         info.instance_id,
         info.release_id,
         info.root_volume,
         info.boot_healthy,
         server.ctl_sock_path.display(),
-        server.tcp_addr
+        server.tcp_addr,
+        server.host_key_id_hex()
     );
 
     // Wait for SIGINT or SIGTERM and perform a clean OS shutdown + CowFs flush.
@@ -358,6 +360,8 @@ async fn cmd_attach(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut host_key_pin: Option<String> = None;
+    let mut known_hosts_path: Option<PathBuf> = None;
     let mut seat: Option<u32> = None;
     let mut spawn = false;
 
@@ -368,6 +372,12 @@ async fn cmd_attach(args: &[String]) -> Result<i32, String> {
             "--token" => token = Some(next_arg(args, &mut i, "--token")?),
             "--token-file" => {
                 token_file = Some(PathBuf::from(next_arg(args, &mut i, "--token-file")?));
+            }
+            "--host-key-pin" => {
+                host_key_pin = Some(next_arg(args, &mut i, "--host-key-pin")?);
+            }
+            "--known-hosts" => {
+                known_hosts_path = Some(PathBuf::from(next_arg(args, &mut i, "--known-hosts")?));
             }
             "--seat" => {
                 let s = next_arg(args, &mut i, "--seat")?;
@@ -384,13 +394,20 @@ async fn cmd_attach(args: &[String]) -> Result<i32, String> {
 
     let target = target.ok_or("missing required --target <unix://...|tcp://...|ws://...>")?;
     let token = read_token_arg(token, token_file)?;
-    run_attach_cli(&target, &token, seat, spawn).await
+    let opts = SeatConnectOptions {
+        host_key_pin,
+        known_hosts_path,
+        client_identity: None,
+    };
+    run_attach_cli_with_options(&target, &token, seat, spawn, opts).await
 }
 
 async fn cmd_exec(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut host_key_pin: Option<String> = None;
+    let mut known_hosts_path: Option<PathBuf> = None;
     let mut cwd: Option<String> = None;
     let mut timeout_ms: Option<u64> = None;
     let mut argv: Vec<String> = Vec::new();
@@ -406,6 +423,12 @@ async fn cmd_exec(args: &[String]) -> Result<i32, String> {
             "--token" => token = Some(next_arg(args, &mut i, "--token")?),
             "--token-file" => {
                 token_file = Some(PathBuf::from(next_arg(args, &mut i, "--token-file")?));
+            }
+            "--host-key-pin" => {
+                host_key_pin = Some(next_arg(args, &mut i, "--host-key-pin")?);
+            }
+            "--known-hosts" => {
+                known_hosts_path = Some(PathBuf::from(next_arg(args, &mut i, "--known-hosts")?));
             }
             "--cwd" => cwd = Some(next_arg(args, &mut i, "--cwd")?),
             "--timeout-ms" => {
@@ -429,7 +452,12 @@ async fn cmd_exec(args: &[String]) -> Result<i32, String> {
     if argv.is_empty() {
         return Err("missing command after --".into());
     }
-    run_exec_cli(&target, &token, argv, cwd, timeout_ms).await
+    let opts = SeatConnectOptions {
+        host_key_pin,
+        known_hosts_path,
+        client_identity: None,
+    };
+    run_exec_cli_with_options(&target, &token, argv, cwd, timeout_ms, opts).await
 }
 
 async fn cmd_token(args: &[String]) -> Result<i32, String> {

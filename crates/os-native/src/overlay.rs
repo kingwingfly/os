@@ -10,18 +10,26 @@ use crate::http_client::{HttpClient, WsClientConn, WsClientMessage};
 use crate::kernel_rpc::WakeBus;
 use abi::Errno;
 use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_VERSION, OverlayAttachReply,
-    OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest, OverlayRenewRequest,
-    OverlayServerFrame, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, decode_overlay_l3_frame,
-    encode_overlay_l3_frame, valid_overlay_network_name,
+    DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, OVERLAY_FRAME_L3_PACKET,
+    OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN, OVERLAY_PROLOGUE_CHANNEL_KIND, OVERLAY_VERSION,
+    OverlayAttachReply, OverlayAttachRequest, OverlayClientFrame, OverlayDetachRequest,
+    OverlayRenewRequest, OverlayServerFrame, PeerInfo, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
+    decode_overlay_pqc_envelope, effective_pqc_inner_mtu, encode_overlay_pqc_envelope,
+    overlay_channel_id, valid_overlay_network_name,
 };
 use os_net_policy::overlay::{
     OVERLAY_V4_SUPERNET, OverlayEndpointPolicy, OverlayFirewall, derive_tenant_v4_cidr,
     derive_tenant_v6_cidr, parse_l3_packet,
 };
+use pqc_tunnel::{
+    CLIENT_FINISHED_LEN, CLIENT_HELLO_MAX_LEN, FramingMode, IdentityKeypair, MSG_CLIENT_FINISHED,
+    NonceReplayCache, PeerAuth, ReceivedFrame, Role, SERVER_HELLO_MAX_LEN, TunnelConfig,
+    TunnelInitiator, TunnelResponder, TunnelSession, build_prologue, decode_base64url,
+    decode_base64url_bounded, encode_base64url, is_initiator, key_id, parse_key_id_hex,
+};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::CString;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -37,6 +45,731 @@ use vfs::tundev::{PreparedTunAttach, TunBinding, TunHostSink, TunRegistry};
 
 /// Bounded channel capacity for actor RX events and remote WS TX frames.
 const OVERLAY_CHAN_CAP: usize = 1024;
+/// Maximum buffered outbound L3 packets per peer while the 3-flight PQC handshake completes.
+const MAX_PENDING_TX_PER_PEER: usize = 16;
+
+/// Underlying datagram path carrying Wave D `[0x02]` encrypted `pqc-tunnel` envelopes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayDatagramPath {
+    WebRtcDataChannel,
+    WebTransportDatagram,
+    RelayWebSocket,
+}
+
+/// Outbound frame sent to the remote `OverlayRelay` WebSocket writer task.
+#[derive(Clone, Debug)]
+pub enum RemoteWsOut {
+    Text(String),
+    Binary(Vec<u8>),
+    Pong(Vec<u8>),
+}
+
+/// Diagnostic & security counters tracked by [`NativeOverlayPqcManager`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NativePqcOverlayStats {
+    pub handshakes_completed: u64,
+    pub rekeys_initiated: u64,
+    pub rekeys_completed: u64,
+    pub glare_ignored: u64,
+    pub plaintext_dropped: u64,
+    pub pre_established_dropped: u64,
+    pub spoofed_inner_ip_dropped: u64,
+    pub auth_failures: u64,
+    pub rtc_tx_packets: u64,
+    pub rtc_rx_packets: u64,
+    pub wt_tx_packets: u64,
+    pub wt_rx_packets: u64,
+    pub ws_tx_packets: u64,
+    pub ws_rx_packets: u64,
+}
+
+/// Decrypted and authenticated inbound L3 packet produced by [`NativeOverlayPqcManager`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedInboundL3 {
+    pub from_endpoint_id: String,
+    pub peer_ip: Ipv4Addr,
+    pub peer_ipv6: Option<Ipv6Addr>,
+    pub packet: Vec<u8>,
+}
+
+/// Side-effect actions emitted by [`NativeOverlayPqcManager`] state transitions.
+#[derive(Debug, Default)]
+pub struct PqcOverlayActions {
+    pub signals: Vec<OverlayClientFrame>,
+    pub envelopes: Vec<(String, Vec<u8>)>,
+    pub inbound_l3: Option<VerifiedInboundL3>,
+    pub dropped: Option<DropReason>,
+}
+
+/// Error returned when sealing an outbound L3 packet in [`NativeOverlayPqcManager`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboundSealError {
+    Drop(DropReason),
+    NoRoute,
+    Backpressure,
+}
+
+struct NativePeerPqcState {
+    endpoint_id: String,
+    ip: Ipv4Addr,
+    ipv6: Option<Ipv6Addr>,
+    peer_auth: PeerAuth,
+    include_local_pk: bool,
+    role: Role,
+    prologue: Vec<u8>,
+    initiator: Option<TunnelInitiator>,
+    responder: Option<TunnelResponder>,
+    session: Option<TunnelSession>,
+    pending_tx: VecDeque<Vec<u8>>,
+}
+
+/// Pure-PQC (`ML-KEM-1024` + `ML-DSA-87` + `HKDF-SHA-384` + `AES-256-GCM`) `Datagram` tunnel
+/// state machine for `os-native` overlay endpoints across WebRTC DataChannel, WebTransport
+/// datagrams, and `OverlayRelay` WebSocket uplinks.
+pub struct NativeOverlayPqcManager {
+    local_id: String,
+    tenant: String,
+    network: String,
+    local_ip: Ipv4Addr,
+    local_ipv6: Option<Ipv6Addr>,
+    inner_mtu: u16,
+    identity: IdentityKeypair,
+    relay_session_nonce_b64: String,
+    relay_session_nonce: Vec<u8>,
+    nonce_cache: NonceReplayCache,
+    peers: HashMap<String, NativePeerPqcState>,
+    peer_by_ip: HashMap<IpAddr, String>,
+    rtc_senders: HashMap<String, mpsc::Sender<Vec<u8>>>,
+    wt_sender: Option<(mpsc::Sender<Vec<u8>>, Option<usize>)>,
+    stats: NativePqcOverlayStats,
+}
+
+impl NativeOverlayPqcManager {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        local_id: String,
+        tenant: String,
+        network: String,
+        local_ip: Ipv4Addr,
+        local_ipv6: Option<Ipv6Addr>,
+        inner_mtu: u16,
+        identity: IdentityKeypair,
+        relay_session_nonce_b64: String,
+    ) -> Result<Self, Errno> {
+        let nonce_bytes = decode_base64url(&relay_session_nonce_b64).map_err(|_| Errno::EINVAL)?;
+        if nonce_bytes.len() < 16 {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            local_id,
+            tenant,
+            network,
+            local_ip,
+            local_ipv6,
+            inner_mtu: inner_mtu.clamp(TUN_MIN_MTU, TUN_MAX_MTU),
+            identity,
+            relay_session_nonce_b64,
+            relay_session_nonce: nonce_bytes,
+            nonce_cache: NonceReplayCache::with_default_capacity(),
+            peers: HashMap::new(),
+            peer_by_ip: HashMap::new(),
+            rtc_senders: HashMap::new(),
+            wt_sender: None,
+            stats: NativePqcOverlayStats::default(),
+        })
+    }
+
+    pub fn local_pk_b64(&self) -> String {
+        encode_base64url(self.identity.public_key())
+    }
+
+    pub fn local_key_id_hex(&self) -> String {
+        self.identity.key_id_hex()
+    }
+
+    pub fn inner_mtu(&self) -> u16 {
+        self.inner_mtu
+    }
+
+    pub fn stats(&self) -> NativePqcOverlayStats {
+        self.stats.clone()
+    }
+
+    pub fn is_peer_established(&self, peer_id: &str) -> bool {
+        self.peers
+            .get(peer_id)
+            .and_then(|p| p.session.as_ref())
+            .is_some_and(TunnelSession::is_established)
+    }
+
+    pub fn peer_epochs(&self, peer_id: &str) -> Option<(u32, u32)> {
+        let s = self.peers.get(peer_id)?.session.as_ref()?;
+        Some((s.send_epoch(), s.recv_epoch()))
+    }
+
+    pub fn peer_sas_fingerprint(&self, peer_id: &str) -> Option<String> {
+        let s = self.peers.get(peer_id)?.session.as_ref()?;
+        Some(s.sas_fingerprint())
+    }
+
+    /// Attach a direct per-peer unordered WebRTC DataChannel datagram sink.
+    pub fn attach_webrtc_peer(&mut self, peer_id: String, tx: mpsc::Sender<Vec<u8>>) {
+        self.rtc_senders.insert(peer_id, tx);
+    }
+
+    /// Remove a direct per-peer WebRTC DataChannel datagram sink (falling back to WT/WS).
+    pub fn detach_webrtc_peer(&mut self, peer_id: &str) {
+        self.rtc_senders.remove(peer_id);
+    }
+
+    /// Attach a WebTransport datagram sink with optional QUIC `max_datagram_size` cap.
+    pub fn attach_webtransport(
+        &mut self,
+        tx: mpsc::Sender<Vec<u8>>,
+        max_datagram_size: Option<usize>,
+    ) {
+        self.wt_sender = Some((tx, max_datagram_size));
+    }
+
+    /// Detach the WebTransport datagram sink (falling back to `OverlayRelay` WS).
+    pub fn detach_webtransport(&mut self) {
+        self.wt_sender = None;
+    }
+
+    /// Dispatch a sealed `[0x02]` encrypted envelope across WebRTC DataChannel ->
+    /// WebTransport datagrams (when within `max_datagram_size`) -> `OverlayRelay` WS.
+    pub fn dispatch_envelope(
+        &mut self,
+        dst_peer_id: &str,
+        envelope: Vec<u8>,
+        ws_tx: Option<&mpsc::Sender<RemoteWsOut>>,
+    ) -> Option<OverlayDatagramPath> {
+        if let Some(rtc_tx) = self.rtc_senders.get(dst_peer_id) {
+            match rtc_tx.try_send(envelope.clone()) {
+                Ok(()) => {
+                    self.stats.rtc_tx_packets += 1;
+                    return Some(OverlayDatagramPath::WebRtcDataChannel);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.rtc_senders.remove(dst_peer_id);
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
+        }
+        if let Some((ref wt_tx, max_dg)) = self.wt_sender
+            && max_dg.is_none_or(|limit| envelope.len() <= limit)
+        {
+            match wt_tx.try_send(envelope.clone()) {
+                Ok(()) => {
+                    self.stats.wt_tx_packets += 1;
+                    return Some(OverlayDatagramPath::WebTransportDatagram);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.wt_sender = None;
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {}
+            }
+        }
+        if let Some(tx) = ws_tx
+            && tx.try_send(RemoteWsOut::Binary(envelope)).is_ok()
+        {
+            self.stats.ws_tx_packets += 1;
+            return Some(OverlayDatagramPath::RelayWebSocket);
+        }
+        None
+    }
+
+    /// Register or refresh a peer from `Welcome.peers` / `PeerJoined` directory record.
+    /// Initiates a 3-flight `pqc-tunnel` `Datagram` handshake when `is_initiator(local, remote)`.
+    pub fn on_peer_joined(&mut self, peer: PeerInfo) -> PqcOverlayActions {
+        let mut actions = PqcOverlayActions::default();
+        if peer.endpoint_id.is_empty() || peer.endpoint_id == self.local_id {
+            return actions;
+        }
+        if let Some(ref peer_nonce) = peer.relay_session_nonce
+            && peer_nonce != &self.relay_session_nonce_b64
+        {
+            self.stats.auth_failures += 1;
+            return actions;
+        }
+        let Ok(ip) = peer.ip.parse::<Ipv4Addr>() else {
+            return actions;
+        };
+        let ipv6 = match peer.ipv6.as_deref() {
+            Some(raw) => match raw.parse::<Ipv6Addr>() {
+                Ok(v6) => Some(v6),
+                Err(_) => return actions,
+            },
+            None => None,
+        };
+        let Some((peer_auth, include_local_pk)) = parse_directory_peer_auth(&peer) else {
+            self.stats.auth_failures += 1;
+            return actions;
+        };
+        let Ok(local_is_init) = is_initiator(&self.local_id, &peer.endpoint_id) else {
+            return actions;
+        };
+        let (initiator_id, responder_id) = if local_is_init {
+            (self.local_id.as_str(), peer.endpoint_id.as_str())
+        } else {
+            (peer.endpoint_id.as_str(), self.local_id.as_str())
+        };
+        let channel_id = overlay_channel_id(&self.tenant, &self.network);
+        let prologue = build_prologue(
+            OVERLAY_PROLOGUE_CHANNEL_KIND,
+            &channel_id,
+            &self.relay_session_nonce,
+            initiator_id,
+            responder_id,
+        );
+
+        self.remove_peer_inner(&peer.endpoint_id);
+        let mut state = NativePeerPqcState {
+            endpoint_id: peer.endpoint_id.clone(),
+            ip,
+            ipv6,
+            peer_auth: peer_auth.clone(),
+            include_local_pk,
+            role: if local_is_init {
+                Role::Initiator
+            } else {
+                Role::Responder
+            },
+            prologue: prologue.clone(),
+            initiator: None,
+            responder: None,
+            session: None,
+            pending_tx: VecDeque::new(),
+        };
+
+        if local_is_init {
+            let cfg = TunnelConfig {
+                prologue,
+                mode: FramingMode::Datagram,
+                peer_auth,
+                include_local_pk,
+                psk: None,
+            };
+            match TunnelInitiator::start(&self.identity, cfg) {
+                Ok((init, msg1)) => {
+                    state.initiator = Some(init);
+                    actions.signals.push(OverlayClientFrame::Signal {
+                        to_endpoint_id: peer.endpoint_id.clone(),
+                        payload: serde_json::json!({
+                            "type": "pqc_hello",
+                            "data": encode_base64url(&msg1),
+                        }),
+                    });
+                }
+                Err(_) => {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                }
+            }
+        }
+
+        self.peer_by_ip
+            .insert(IpAddr::V4(ip), peer.endpoint_id.clone());
+        if let Some(v6) = ipv6 {
+            self.peer_by_ip
+                .insert(IpAddr::V6(v6), peer.endpoint_id.clone());
+        }
+        self.peers.insert(peer.endpoint_id, state);
+        actions
+    }
+
+    pub fn on_peer_left(&mut self, peer_id: &str) {
+        self.remove_peer_inner(peer_id);
+        self.rtc_senders.remove(peer_id);
+    }
+
+    fn remove_peer_inner(&mut self, peer_id: &str) {
+        if let Some(mut old) = self.peers.remove(peer_id) {
+            if let Some(ref mut sess) = old.session {
+                sess.close();
+            }
+            if self
+                .peer_by_ip
+                .get(&IpAddr::V4(old.ip))
+                .is_some_and(|id| id == peer_id)
+            {
+                self.peer_by_ip.remove(&IpAddr::V4(old.ip));
+            }
+            if let Some(v6) = old.ipv6
+                && self
+                    .peer_by_ip
+                    .get(&IpAddr::V6(v6))
+                    .is_some_and(|id| id == peer_id)
+            {
+                self.peer_by_ip.remove(&IpAddr::V6(v6));
+            }
+        }
+    }
+
+    /// Process an intra-tenant `OverlayServerFrame::Signal` payload
+    /// (`pqc_hello`, `pqc_server_hello`, `pqc_client_finished`).
+    pub fn on_signal(
+        &mut self,
+        from_endpoint_id: &str,
+        payload: &serde_json::Value,
+    ) -> PqcOverlayActions {
+        let mut actions = PqcOverlayActions::default();
+        let Some(kind) = payload.get("type").and_then(serde_json::Value::as_str) else {
+            return actions;
+        };
+        let Some(data_b64) = payload.get("data").and_then(serde_json::Value::as_str) else {
+            return actions;
+        };
+
+        match kind {
+            "pqc_hello" => {
+                // Deterministic glare tie-break: ONLY the lexicographically lower ID initiates!
+                match is_initiator(from_endpoint_id, &self.local_id) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        self.stats.glare_ignored += 1;
+                        return actions;
+                    }
+                    Err(_) => return actions,
+                }
+                let Ok(msg1) = decode_base64url_bounded(data_b64, CLIENT_HELLO_MAX_LEN) else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                let Some(state) = self.peers.get_mut(from_endpoint_id) else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                let cfg = TunnelConfig {
+                    prologue: state.prologue.clone(),
+                    mode: FramingMode::Datagram,
+                    peer_auth: state.peer_auth.clone(),
+                    include_local_pk: state.include_local_pk,
+                    psk: None,
+                };
+                match TunnelResponder::accept(&self.identity, cfg, &msg1, &mut self.nonce_cache) {
+                    Ok((resp, msg2)) => {
+                        debug_assert!(!resp.is_established());
+                        if let Some(ref mut prev) = state.session {
+                            prev.close();
+                        }
+                        state.session = None;
+                        state.responder = Some(resp);
+                        actions.signals.push(OverlayClientFrame::Signal {
+                            to_endpoint_id: from_endpoint_id.to_string(),
+                            payload: serde_json::json!({
+                                "type": "pqc_server_hello",
+                                "data": encode_base64url(&msg2),
+                            }),
+                        });
+                    }
+                    Err(_) => {
+                        self.stats.auth_failures += 1;
+                    }
+                }
+            }
+            "pqc_server_hello" => {
+                let Ok(msg2) = decode_base64url_bounded(data_b64, SERVER_HELLO_MAX_LEN) else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                let Some(state) = self.peers.get_mut(from_endpoint_id) else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                if state.role != Role::Initiator {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                }
+                let Some(init) = state.initiator.take() else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                match init.finish(&msg2) {
+                    Ok((mut session, client_finished)) => {
+                        // Consume standalone ClientFinished since we send it in `pqc_client_finished`.
+                        let _ = session.take_client_finished();
+                        actions.signals.push(OverlayClientFrame::Signal {
+                            to_endpoint_id: from_endpoint_id.to_string(),
+                            payload: serde_json::json!({
+                                "type": "pqc_client_finished",
+                                "data": encode_base64url(&client_finished),
+                            }),
+                        });
+                        state.session = Some(session);
+                        self.stats.handshakes_completed += 1;
+                        Self::flush_peer_pending(&self.local_id, state, &mut self.stats, &mut actions);
+                    }
+                    Err(_) => {
+                        self.stats.auth_failures += 1;
+                    }
+                }
+            }
+            "pqc_client_finished" => {
+                let Ok(cf) = decode_base64url_bounded(data_b64, CLIENT_FINISHED_LEN) else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                let Some(state) = self.peers.get_mut(from_endpoint_id) else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                if state.role != Role::Responder {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                }
+                let Some(ref mut resp) = state.responder else {
+                    self.stats.auth_failures += 1;
+                    return actions;
+                };
+                match resp.finish(&cf) {
+                    Ok(session) => {
+                        debug_assert!(session.is_established());
+                        state.responder = None;
+                        state.session = Some(session);
+                        self.stats.handshakes_completed += 1;
+                        Self::flush_peer_pending(&self.local_id, state, &mut self.stats, &mut actions);
+                    }
+                    Err(_) => {
+                        self.stats.auth_failures += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        actions
+    }
+
+    fn flush_peer_pending(
+        local_id: &str,
+        state: &mut NativePeerPqcState,
+        stats: &mut NativePqcOverlayStats,
+        actions: &mut PqcOverlayActions,
+    ) {
+        let Some(ref mut session) = state.session else {
+            return;
+        };
+        if !session.is_established() {
+            return;
+        }
+        while let Some(pkt) = state.pending_tx.pop_front() {
+            if session.needs_rekey()
+                && !session.has_pending_rekey()
+                && let Ok(rk) = session.initiate_rekey()
+                && let Ok(env) = encode_overlay_pqc_envelope(local_id, &state.endpoint_id, &rk)
+            {
+                stats.rekeys_initiated += 1;
+                actions.envelopes.push((state.endpoint_id.clone(), env));
+            }
+            let Ok(ct) = session.seal(&pkt) else {
+                stats.auth_failures += 1;
+                break;
+            };
+            if let Ok(env) = encode_overlay_pqc_envelope(local_id, &state.endpoint_id, &ct) {
+                actions.envelopes.push((state.endpoint_id.clone(), env));
+            }
+        }
+    }
+
+    /// Initiate a fresh ephemeral ML-KEM-1024 PCS rekey for `peer_id` returning the `[0x02]` wire envelope.
+    pub fn initiate_rekey(&mut self, peer_id: &str) -> Result<Vec<u8>, Errno> {
+        let state = self.peers.get_mut(peer_id).ok_or(Errno::ENOENT)?;
+        let session = state.session.as_mut().ok_or(Errno::ENOTCONN)?;
+        if !session.is_established() {
+            return Err(Errno::ENOTCONN);
+        }
+        let rk_init = session.initiate_rekey().map_err(|_| Errno::EAGAIN)?;
+        let env = encode_overlay_pqc_envelope(&self.local_id, peer_id, &rk_init)
+            .map_err(|_| Errno::EMSGSIZE)?;
+        self.stats.rekeys_initiated += 1;
+        Ok(env)
+    }
+
+    /// Seal an outbound validated L3 packet into a `[0x02]` encrypted envelope for its destination peer.
+    ///
+    /// Buffers up to `MAX_PENDING_TX_PER_PEER` packets while the 3-flight handshake is still
+    /// running and NEVER emits unencrypted plaintext frames.
+    pub fn seal_outbound_l3(&mut self, pkt: &[u8]) -> Result<PqcOverlayActions, OutboundSealError> {
+        let meta = parse_l3_packet(pkt, self.inner_mtu).map_err(OutboundSealError::Drop)?;
+        let Some(dst_peer_id) = self.peer_by_ip.get(&meta.dst).cloned() else {
+            return Err(OutboundSealError::NoRoute);
+        };
+        let Some(state) = self.peers.get_mut(&dst_peer_id) else {
+            return Err(OutboundSealError::NoRoute);
+        };
+        let mut actions = PqcOverlayActions::default();
+        let Some(ref mut session) = state.session else {
+            if state.pending_tx.len() >= MAX_PENDING_TX_PER_PEER {
+                return Err(OutboundSealError::Backpressure);
+            }
+            state.pending_tx.push_back(pkt.to_vec());
+            return Ok(actions);
+        };
+        if !session.is_established() {
+            return Err(OutboundSealError::Backpressure);
+        }
+        if session.needs_rekey()
+            && !session.has_pending_rekey()
+            && let Ok(rk_init) = session.initiate_rekey()
+            && let Ok(env) = encode_overlay_pqc_envelope(&self.local_id, &dst_peer_id, &rk_init)
+        {
+            self.stats.rekeys_initiated += 1;
+            actions.envelopes.push((dst_peer_id.clone(), env));
+        }
+        let ct = session
+            .seal(pkt)
+            .map_err(|_| OutboundSealError::Drop(DropReason::ExceedsMtu))?;
+        let env = encode_overlay_pqc_envelope(&self.local_id, &dst_peer_id, &ct)
+            .map_err(OutboundSealError::Drop)?;
+        actions.envelopes.push((dst_peer_id, env));
+        Ok(actions)
+    }
+
+    /// Decrypt, authenticate, and verify an inbound `[0x02]` binary datagram arriving via
+    /// WebRTC DataChannel, WebTransport datagrams, or `OverlayRelay` WebSocket.
+    ///
+    /// - Rejects legacy plaintext `[0x01]` frames (zero backwards compatibility).
+    /// - Refuses bare data frames prior to mandatory `ClientFinished` verification.
+    /// - Verifies decrypted inner `src_ip == peer_assigned_lease_ip` AND `dst_ip == local_assigned_lease_ip`.
+    pub fn open_inbound_datagram(
+        &mut self,
+        path: OverlayDatagramPath,
+        bound_peer_id: Option<&str>,
+        raw: &[u8],
+    ) -> PqcOverlayActions {
+        let mut actions = PqcOverlayActions::default();
+        if raw.first() == Some(&OVERLAY_FRAME_L3_PACKET) {
+            self.stats.plaintext_dropped += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        }
+        let env = match decode_overlay_pqc_envelope(raw) {
+            Ok(e) => e,
+            Err(r) => {
+                actions.dropped = Some(r);
+                return actions;
+            }
+        };
+        if env.dst_id != self.local_id {
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        }
+        if let Some(expected_src) = bound_peer_id
+            && env.src_id != expected_src
+        {
+            self.stats.auth_failures += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        }
+        let src_id = env.src_id.to_string();
+        let Some(state) = self.peers.get_mut(&src_id) else {
+            self.stats.pre_established_dropped += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        };
+
+        let plaintext = if let Some(ref mut session) = state.session {
+            match session.open(env.payload) {
+                Ok(ReceivedFrame::Data(pt)) => pt,
+                Ok(ReceivedFrame::RekeyResponse { response_frame, .. }) => {
+                    self.stats.rekeys_completed += 1;
+                    if let Ok(resp_env) =
+                        encode_overlay_pqc_envelope(&self.local_id, &src_id, &response_frame)
+                    {
+                        actions.envelopes.push((src_id, resp_env));
+                    }
+                    return actions;
+                }
+                Ok(ReceivedFrame::RekeyCompleted { .. }) => {
+                    self.stats.rekeys_completed += 1;
+                    return actions;
+                }
+                Ok(ReceivedFrame::RekeyIgnored) => return actions,
+                Err(_) => {
+                    self.stats.auth_failures += 1;
+                    if !session.is_established() {
+                        state.session = None;
+                    }
+                    actions.dropped = Some(DropReason::RxPolicyDenied);
+                    return actions;
+                }
+            }
+        } else if let Some(ref mut resp) = state.responder {
+            if env.payload.first() != Some(&MSG_CLIENT_FINISHED) {
+                self.stats.pre_established_dropped += 1;
+                actions.dropped = Some(DropReason::RxPolicyDenied);
+                return actions;
+            }
+            match resp.open_after_client_finished(env.payload) {
+                Ok((session, pt)) => {
+                    debug_assert!(session.is_established());
+                    state.responder = None;
+                    state.session = Some(session);
+                    self.stats.handshakes_completed += 1;
+                    Self::flush_peer_pending(&self.local_id, state, &mut self.stats, &mut actions);
+                    pt
+                }
+                Err(_) => {
+                    self.stats.pre_established_dropped += 1;
+                    self.stats.auth_failures += 1;
+                    actions.dropped = Some(DropReason::RxPolicyDenied);
+                    return actions;
+                }
+            }
+        } else {
+            self.stats.pre_established_dropped += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        };
+
+        let peer_ip = state.ip;
+        let peer_ipv6 = state.ipv6;
+        let Ok(meta) = parse_l3_packet(&plaintext, self.inner_mtu) else {
+            self.stats.spoofed_inner_ip_dropped += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        };
+        let ip_matches = match (meta.src, meta.dst) {
+            (IpAddr::V4(s), IpAddr::V4(d)) => s == peer_ip && d == self.local_ip && s != d,
+            (IpAddr::V6(s), IpAddr::V6(d)) => {
+                peer_ipv6 == Some(s) && self.local_ipv6 == Some(d) && s != d
+            }
+            _ => false,
+        };
+        if !ip_matches {
+            self.stats.spoofed_inner_ip_dropped += 1;
+            actions.dropped = Some(DropReason::RxPolicyDenied);
+            return actions;
+        }
+
+        match path {
+            OverlayDatagramPath::WebRtcDataChannel => self.stats.rtc_rx_packets += 1,
+            OverlayDatagramPath::WebTransportDatagram => self.stats.wt_rx_packets += 1,
+            OverlayDatagramPath::RelayWebSocket => self.stats.ws_rx_packets += 1,
+        }
+        actions.inbound_l3 = Some(VerifiedInboundL3 {
+            from_endpoint_id: src_id,
+            peer_ip,
+            peer_ipv6,
+            packet: plaintext,
+        });
+        actions
+    }
+}
+
+fn parse_directory_peer_auth(peer: &PeerInfo) -> Option<(PeerAuth, bool)> {
+    let kid_hex = peer.key_id_hex.as_deref()?;
+    let expected_kid = parse_key_id_hex(kid_hex).ok()?;
+    if let Some(pk_b64) = peer.ml_dsa_87_pk_b64.as_deref().filter(|s| !s.is_empty()) {
+        let pk = decode_base64url_bounded(pk_b64, OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN).ok()?;
+        if pk.len() != OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN || key_id(&pk) != expected_kid {
+            return None;
+        }
+        Some((PeerAuth::PinnedPublicKey(pk), false))
+    } else {
+        Some((PeerAuth::PinnedKeyId(expected_kid), true))
+    }
+}
 
 /// Host-side TUN data-plane driver selection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -498,7 +1231,9 @@ impl NativeOverlaySwitch {
             return Ok(ForwardOutcome::DeliveredLocal);
         }
         if let Some(rtx) = remote_opt {
-            return match rtx.try_send(encode_overlay_l3_frame(pkt)) {
+            // Pass raw validated L3 packet to the in-process PQC encryption coordinator,
+            // which encrypts via `pqc_tunnel` (`Datagram` mode) and wraps in `[0x02]`.
+            return match rtx.try_send(pkt.to_vec()) {
                 Ok(()) => Ok(ForwardOutcome::ForwardedRemote),
                 Err(mpsc::error::TrySendError::Full(_)) => Ok(ForwardOutcome::Backpressure),
                 Err(mpsc::error::TrySendError::Closed(_)) => Ok(ForwardOutcome::NoRoute),
@@ -514,7 +1249,57 @@ impl NativeOverlaySwitch {
         Ok(ForwardOutcome::NoRoute)
     }
 
-    /// Inject a packet arriving from the remote Worker `OverlayRelay` or host TUN into `endpoint_id`.
+    /// Inject a packet arriving from a PQC-authenticated remote peer into `endpoint_id`,
+    /// enforcing `OverlayFirewall::check_rx` AND verifying inner `src_ip == peer_assigned_lease_ip`
+    /// and `dst_ip == local_assigned_lease_ip` before queuing for TUN read.
+    pub fn inject_from_remote_peer(
+        &self,
+        tenant: &str,
+        endpoint_id: &str,
+        peer_ip: Ipv4Addr,
+        peer_ipv6: Option<Ipv6Addr>,
+        pkt: &[u8],
+    ) -> bool {
+        let dest = {
+            let g = self.inner.lock().unwrap();
+            let Some(key) = g.by_endpoint.get(endpoint_id).and_then(|v| v.first()) else {
+                return false;
+            };
+            let Some(port) = g.ports.get(key) else {
+                return false;
+            };
+            if port.tenant != tenant {
+                return false;
+            }
+            let Ok(meta) = OverlayFirewall::check_rx(&port.policy(), pkt) else {
+                return false;
+            };
+            let bound_ok = match (meta.src, meta.dst) {
+                (IpAddr::V4(s), IpAddr::V4(d)) => s == peer_ip && d == port.ip,
+                (IpAddr::V6(s), IpAddr::V6(d)) => peer_ipv6 == Some(s) && port.ipv6 == Some(d),
+                _ => false,
+            };
+            if !bound_ok {
+                return false;
+            }
+            (port.tun_id, port.actor_tx.clone(), Arc::clone(&port.wake))
+        };
+        if dest
+            .1
+            .try_send(OverlayActorEvent::RxPacket {
+                tun_id: dest.0,
+                pkt: pkt.to_vec(),
+            })
+            .is_ok()
+        {
+            dest.2.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Inject a packet arriving from the host Linux TUN interface into `endpoint_id`.
     pub fn inject_from_remote(&self, tenant: &str, endpoint_id: &str, pkt: &[u8]) -> bool {
         let dest = {
             let g = self.inner.lock().unwrap();
@@ -562,6 +1347,9 @@ struct PendingRemoteUplink {
     ws: WsClientConn,
     lease_ttl_secs: u64,
     detach: RemoteDetachInfo,
+    identity: IdentityKeypair,
+    relay_session_nonce: String,
+    initial_peers: Vec<PeerInfo>,
 }
 
 /// Prepared attachment ready to be committed into [`TunRegistry::commit_set_iff`] and then
@@ -863,7 +1651,19 @@ impl NativeOverlayRuntime {
         if let Some(rem) = remote {
             let (mut ws_reader, mut ws_writer) = rem.ws.into_split();
             let (remote_tx, mut remote_rx) = mpsc::channel::<Vec<u8>>(OVERLAY_CHAN_CAP);
-            let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(64);
+            let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<RemoteWsOut>(OVERLAY_CHAN_CAP);
+            let (ws_in_tx, mut ws_in_rx) = mpsc::channel::<WsClientMessage>(OVERLAY_CHAN_CAP);
+
+            let mut pqc_mgr = NativeOverlayPqcManager::new(
+                binding.endpoint_id.clone(),
+                binding.tenant.clone(),
+                binding.network.clone(),
+                binding.ip,
+                binding.ipv6,
+                binding.mtu,
+                rem.identity,
+                rem.relay_session_nonce,
+            )?;
 
             if let Err(e) = self.switch.register_port(
                 binding.endpoint_id.clone(),
@@ -891,23 +1691,34 @@ impl NativeOverlayRuntime {
                 return Err(e);
             }
 
+            // Seed initial peers from `Welcome` and enqueue `pqc_hello` signals where we initiate.
+            for peer in rem.initial_peers {
+                let actions = pqc_mgr.on_peer_joined(peer);
+                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+            }
+
             let writer_task = tokio::spawn(async move {
-                loop {
-                    tokio::select! {
-                        Some(frame) = remote_rx.recv() => {
-                            if ws_writer.send_binary(&frame).await.is_err() {
-                                break;
-                            }
-                        }
-                        Some(p) = pong_rx.recv() => {
-                            if ws_writer.send_pong(&p).await.is_err() {
-                                break;
-                            }
-                        }
-                        else => break,
+                while let Some(msg) = ws_out_rx.recv().await {
+                    let res = match msg {
+                        RemoteWsOut::Text(t) => ws_writer.send_text(&t).await,
+                        RemoteWsOut::Binary(b) => ws_writer.send_binary(&b).await,
+                        RemoteWsOut::Pong(p) => ws_writer.send_pong(&p).await,
+                    };
+                    if res.is_err() {
+                        break;
                     }
                 }
                 ws_writer.close().await;
+            });
+
+            // Dedicated cancel-safe reader task feeding `pqc_task`.
+            let reader_task = tokio::spawn(async move {
+                while let Ok(Some(msg)) = ws_reader.recv_message().await {
+                    let is_close = matches!(msg, WsClientMessage::Close);
+                    if ws_in_tx.send(msg).await.is_err() || is_close {
+                        break;
+                    }
+                }
             });
 
             let rx_switch = Arc::clone(&self.switch);
@@ -915,38 +1726,90 @@ impl NativeOverlayRuntime {
             let rx_wake = Arc::clone(&self.wake);
             let rx_tenant = binding.tenant.clone();
             let rx_ep = binding.endpoint_id.clone();
-            let reader_task = tokio::spawn(async move {
+            let pqc_task = tokio::spawn(async move {
                 let mut hangup_errno = Errno::ENOTCONN;
                 loop {
-                    match ws_reader.recv_message().await {
-                        Ok(Some(WsClientMessage::Binary(frame))) => {
-                            if let Ok(pkt) = decode_overlay_l3_frame(&frame) {
-                                rx_switch.inject_from_remote(&rx_tenant, &rx_ep, pkt);
+                    tokio::select! {
+                        maybe_tx = remote_rx.recv() => {
+                            let Some(pkt) = maybe_tx else { break };
+                            match pqc_mgr.seal_outbound_l3(&pkt) {
+                                Ok(actions) => {
+                                    emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                }
+                                Err(OutboundSealError::Drop(reason)) => {
+                                    let _ = rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
+                                        tun_id,
+                                        reason,
+                                    });
+                                }
+                                Err(OutboundSealError::NoRoute | OutboundSealError::Backpressure) => {}
                             }
                         }
-                        Ok(Some(WsClientMessage::Text(txt))) => {
-                            if let Ok(frame) = serde_json::from_str::<OverlayServerFrame>(&txt) {
-                                match frame {
-                                    OverlayServerFrame::Error { errno, .. } => {
-                                        if !matches!(errno, Errno::EAGAIN | Errno::EINTR) {
-                                            hangup_errno = errno;
+                        maybe_in = ws_in_rx.recv() => {
+                            let Some(msg) = maybe_in else { break };
+                            match msg {
+                                WsClientMessage::Binary(frame) => {
+                                    let actions = pqc_mgr.open_inbound_datagram(
+                                        OverlayDatagramPath::RelayWebSocket,
+                                        None,
+                                        &frame,
+                                    );
+                                    if let Some(ref verified) = actions.inbound_l3 {
+                                        if !rx_switch.inject_from_remote_peer(
+                                            &rx_tenant,
+                                            &rx_ep,
+                                            verified.peer_ip,
+                                            verified.peer_ipv6,
+                                            &verified.packet,
+                                        ) {
+                                            let _ = rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
+                                                tun_id,
+                                                reason: DropReason::RxPolicyDenied,
+                                            });
+                                        }
+                                    } else if let Some(reason) = actions.dropped {
+                                        let _ = rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
+                                            tun_id,
+                                            reason,
+                                        });
+                                    }
+                                    emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                }
+                                WsClientMessage::Text(txt) => {
+                                    if let Ok(frame) = serde_json::from_str::<OverlayServerFrame>(&txt) {
+                                        match frame {
+                                            OverlayServerFrame::PeerJoined(peer) => {
+                                                let actions = pqc_mgr.on_peer_joined(peer);
+                                                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                            }
+                                            OverlayServerFrame::PeerLeft { endpoint_id, .. } => {
+                                                pqc_mgr.on_peer_left(&endpoint_id);
+                                            }
+                                            OverlayServerFrame::Signal { from_endpoint_id, payload } => {
+                                                let actions = pqc_mgr.on_signal(&from_endpoint_id, &payload);
+                                                emit_pqc_ws_actions(&mut pqc_mgr, actions, &ws_out_tx);
+                                            }
+                                            OverlayServerFrame::Error { errno, .. } => {
+                                                if !matches!(errno, Errno::EAGAIN | Errno::EINTR) {
+                                                    hangup_errno = errno;
+                                                }
+                                            }
+                                            OverlayServerFrame::DropNotice { reason, .. } => {
+                                                let _ = rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
+                                                    tun_id,
+                                                    reason,
+                                                });
+                                            }
+                                            _ => {}
                                         }
                                     }
-                                    OverlayServerFrame::DropNotice { reason, .. } => {
-                                        let _ =
-                                            rx_actor_tx.try_send(OverlayActorEvent::DropNotice {
-                                                tun_id,
-                                                reason,
-                                            });
-                                    }
-                                    _ => {}
                                 }
+                                WsClientMessage::Ping(p) => {
+                                    let _ = ws_out_tx.try_send(RemoteWsOut::Pong(p));
+                                }
+                                WsClientMessage::Close => break,
                             }
                         }
-                        Ok(Some(WsClientMessage::Ping(p))) => {
-                            let _ = pong_tx.try_send(p);
-                        }
-                        Ok(Some(WsClientMessage::Close)) | Ok(None) | Err(_) => break,
                     }
                 }
                 let _ = rx_actor_tx
@@ -1020,7 +1883,7 @@ impl NativeOverlayRuntime {
                 }
             });
 
-            let mut tasks = vec![writer_task, reader_task, renew_task];
+            let mut tasks = vec![writer_task, reader_task, pqc_task, renew_task];
             tasks.extend(host_tun_tasks);
             self.active.borrow_mut().insert(
                 tun_id,
@@ -1176,8 +2039,16 @@ impl NativeOverlayRuntime {
                 return Err(Errno::EIO);
             }
         };
+        let identity = match IdentityKeypair::generate() {
+            Ok(id) => id,
+            Err(_) => {
+                spawn_detach_request(detach);
+                return Err(Errno::EIO);
+            }
+        };
         let hello = match serde_json::to_string(&OverlayClientFrame::Hello {
             versions: vec![OVERLAY_VERSION],
+            ml_dsa_87_pk_b64: Some(encode_base64url(identity.public_key())),
         }) {
             Ok(h) => h,
             Err(_) => {
@@ -1193,8 +2064,23 @@ impl NativeOverlayRuntime {
             loop {
                 match ws.recv_message().await {
                     Ok(Some(WsClientMessage::Text(txt))) => {
-                        if let Ok(OverlayServerFrame::Welcome { .. }) = serde_json::from_str(&txt) {
-                            return Ok(());
+                        if let Ok(OverlayServerFrame::Welcome {
+                            mtu: welcome_mtu,
+                            relay_session_nonce,
+                            peers,
+                            ..
+                        }) = serde_json::from_str(&txt)
+                        {
+                            let Some(nonce) = relay_session_nonce else {
+                                return Err(Errno::EIO);
+                            };
+                            let Ok(decoded) = decode_base64url(&nonce) else {
+                                return Err(Errno::EINVAL);
+                            };
+                            if decoded.len() < 16 {
+                                return Err(Errno::EINVAL);
+                            }
+                            return Ok((welcome_mtu, nonce, peers));
                         }
                         if let Ok(OverlayServerFrame::Error { errno, .. }) =
                             serde_json::from_str(&txt)
@@ -1210,8 +2096,8 @@ impl NativeOverlayRuntime {
             }
         })
         .await;
-        match welcome_res {
-            Ok(Ok(())) => {}
+        let (welcome_mtu, relay_session_nonce, initial_peers) = match welcome_res {
+            Ok(Ok(v)) => v,
             Ok(Err(e)) => {
                 spawn_detach_request(detach);
                 return Err(e);
@@ -1220,10 +2106,11 @@ impl NativeOverlayRuntime {
                 spawn_detach_request(detach);
                 return Err(Errno::ETIMEDOUT);
             }
-        }
+        };
 
         let cidr_v6 = ipv6.map(|_| derive_tenant_v6_cidr(&attached.tenant));
-        let eff_mtu = attached.mtu.clamp(TUN_MIN_MTU, TUN_MAX_MTU);
+        let outer_mtu = attached.mtu.min(welcome_mtu).clamp(TUN_MIN_MTU, TUN_MAX_MTU);
+        let eff_mtu = effective_pqc_inner_mtu(outer_mtu, attached.endpoint_id.len());
         Ok(PendingNativeAttach {
             binding: TunBinding {
                 tenant: attached.tenant,
@@ -1244,6 +2131,9 @@ impl NativeOverlayRuntime {
                 ws,
                 lease_ttl_secs: attached.lease_ttl_secs,
                 detach,
+                identity,
+                relay_session_nonce,
+                initial_peers,
             }),
             host_tun_file: None,
         })
@@ -1480,6 +2370,21 @@ fn open_linux_host_tun(
     Ok(unsafe { std::fs::File::from_raw_fd(fd) })
 }
 
+fn emit_pqc_ws_actions(
+    mgr: &mut NativeOverlayPqcManager,
+    actions: PqcOverlayActions,
+    ws_out_tx: &mpsc::Sender<RemoteWsOut>,
+) {
+    for sig in actions.signals {
+        if let Ok(txt) = serde_json::to_string(&sig) {
+            let _ = ws_out_tx.try_send(RemoteWsOut::Text(txt));
+        }
+    }
+    for (dst_peer_id, env) in actions.envelopes {
+        let _ = mgr.dispatch_envelope(&dst_peer_id, env, Some(ws_out_tx));
+    }
+}
+
 fn parse_allowed_cidrs(entries: &[String]) -> Result<Vec<IpCidr>, Errno> {
     entries
         .iter()
@@ -1542,5 +2447,369 @@ fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
             Err(Errno::EACCES),
             "expected ws_url={bad:?} to be rejected"
         );
+    }
+}
+
+#[cfg(test)]
+mod pqc_overlay_tests {
+    use super::*;
+    use os_net_policy::overlay::build_ipv4_packet;
+
+    fn make_ipv6_packet(src: Ipv6Addr, dst: Ipv6Addr, payload: &[u8]) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + payload.len()];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(payload.len() as u16).to_be_bytes());
+        pkt[6] = 17;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..].copy_from_slice(payload);
+        pkt
+    }
+
+    fn make_peer_pair() -> (
+        NativeOverlayPqcManager,
+        NativeOverlayPqcManager,
+        Ipv4Addr,
+        Ipv4Addr,
+        Ipv6Addr,
+        Ipv6Addr,
+        String,
+    ) {
+        let nonce_b64 = encode_base64url(&[0x5Au8; 32]);
+        let ip_a = Ipv4Addr::new(10, 64, 10, 2);
+        let ip_b = Ipv4Addr::new(10, 64, 10, 3);
+        let ip6_a: Ipv6Addr = "fd50:6f73:1111:2222::2".parse().unwrap();
+        let ip6_b: Ipv6Addr = "fd50:6f73:1111:2222::3".parse().unwrap();
+        let inner_mtu = effective_pqc_inner_mtu(1420, "ep_alpha".len());
+        assert_eq!(inner_mtu, 1292);
+
+        let id_a = IdentityKeypair::generate().unwrap();
+        let id_b = IdentityKeypair::generate().unwrap();
+        let mgr_a = NativeOverlayPqcManager::new(
+            "ep_alpha".into(),
+            "u1000".into(),
+            "default".into(),
+            ip_a,
+            Some(ip6_a),
+            inner_mtu,
+            id_a,
+            nonce_b64.clone(),
+        )
+        .unwrap();
+        let mgr_b = NativeOverlayPqcManager::new(
+            "ep_beta".into(),
+            "u1000".into(),
+            "default".into(),
+            ip_b,
+            Some(ip6_b),
+            inner_mtu,
+            id_b,
+            nonce_b64.clone(),
+        )
+        .unwrap();
+        (mgr_a, mgr_b, ip_a, ip_b, ip6_a, ip6_b, nonce_b64)
+    }
+
+    fn peer_info_for(
+        id: &str,
+        ip: Ipv4Addr,
+        ipv6: Option<Ipv6Addr>,
+        mgr: &NativeOverlayPqcManager,
+        nonce_b64: &str,
+    ) -> PeerInfo {
+        PeerInfo {
+            endpoint_id: id.into(),
+            ip: ip.to_string(),
+            ipv6: ipv6.map(|v| v.to_string()),
+            host_kind: "native".into(),
+            mtu: 1420,
+            ml_dsa_87_pk_b64: Some(mgr.local_pk_b64()),
+            key_id_hex: Some(mgr.local_key_id_hex()),
+            relay_session_nonce: Some(nonce_b64.into()),
+        }
+    }
+
+    #[test]
+    fn pqc_datagram_handshake_glare_pre_finished_drop_and_spoofed_inner_ip() {
+        let (mut a, mut b, ip_a, ip_b, ip6_a, ip6_b, nonce_b64) = make_peer_pair();
+        let info_a = peer_info_for("ep_alpha", ip_a, Some(ip6_a), &a, &nonce_b64);
+        let info_b = peer_info_for("ep_beta", ip_b, Some(ip6_b), &b, &nonce_b64);
+
+        // Responder (`ep_beta` > `ep_alpha`) does NOT emit `pqc_hello`.
+        let b_join = b.on_peer_joined(info_a);
+        assert!(b_join.signals.is_empty());
+        assert!(!b.is_peer_established("ep_alpha"));
+
+        // Glare: if `ep_beta` illicitly sends `pqc_hello` to `ep_alpha`, `ep_alpha` ignores it.
+        let a_join = a.on_peer_joined(info_b);
+        assert_eq!(a_join.signals.len(), 1);
+        let glare = a.on_signal(
+            "ep_beta",
+            &serde_json::json!({ "type": "pqc_hello", "data": encode_base64url(&[0u8; 64]) }),
+        );
+        assert!(glare.signals.is_empty());
+        assert_eq!(a.stats().glare_ignored, 1);
+
+        // Outbound L3 packet queued (NEVER sent as plaintext!) while handshake is pending.
+        let early_pkt = build_ipv4_packet(ip_a, ip_b, 17, 64, b"queued-during-handshake");
+        let queued = a.seal_outbound_l3(&early_pkt).unwrap();
+        assert!(queued.envelopes.is_empty());
+
+        // Flight 1: `ep_alpha` -> `ep_beta` (`pqc_hello`).
+        let OverlayClientFrame::Signal { payload: msg1, .. } = &a_join.signals[0] else {
+            panic!("expected pqc_hello signal");
+        };
+        assert_eq!(msg1["type"], "pqc_hello");
+        let b_shello = b.on_signal("ep_alpha", msg1);
+        assert_eq!(b_shello.signals.len(), 1);
+        assert!(
+            !b.is_peer_established("ep_alpha"),
+            "responder MUST NOT be established before ClientFinished"
+        );
+
+        // Replayed `pqc_hello` rejected by NonceReplayCache!
+        let replay_out = b.on_signal("ep_alpha", msg1);
+        assert!(replay_out.signals.is_empty());
+        assert_eq!(b.stats().auth_failures, 1);
+
+        // Flight 2: `ep_beta` -> `ep_alpha` (`pqc_server_hello`).
+        let OverlayClientFrame::Signal { payload: msg2, .. } = &b_shello.signals[0] else {
+            panic!("expected pqc_server_hello signal");
+        };
+        assert_eq!(msg2["type"], "pqc_server_hello");
+        let a_fin = a.on_signal("ep_beta", msg2);
+        assert_eq!(a_fin.signals.len(), 1);
+        assert!(a.is_peer_established("ep_beta"));
+        // Queued early packet flushed as an encrypted `[0x02]` envelope!
+        assert_eq!(a_fin.envelopes.len(), 1);
+        let (dst, early_env) = &a_fin.envelopes[0];
+        assert_eq!(dst, "ep_beta");
+        assert_eq!(early_env[0], abi::overlay::OVERLAY_FRAME_PQC_DATAGRAM);
+        assert!(
+            !early_env
+                .windows(b"queued-during-handshake".len())
+                .any(|w| w == b"queued-during-handshake"),
+            "plaintext must never appear in encrypted overlay envelope"
+        );
+
+        // Delivering that bare `FRAME_DATA` envelope to `ep_beta` BEFORE `ClientFinished` MUST DROP!
+        let pre_fin =
+            b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, early_env);
+        assert!(pre_fin.inbound_l3.is_none());
+        assert_eq!(pre_fin.dropped, Some(DropReason::RxPolicyDenied));
+        assert_eq!(b.stats().pre_established_dropped, 1);
+
+        // Legacy plaintext `[0x01]` packet MUST DROP!
+        let mut legacy = vec![OVERLAY_FRAME_L3_PACKET];
+        legacy.extend_from_slice(&early_pkt);
+        let leg_res = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &legacy);
+        assert!(leg_res.inbound_l3.is_none());
+        assert_eq!(b.stats().plaintext_dropped, 1);
+
+        // Flight 3: `ep_alpha` -> `ep_beta` (`pqc_client_finished`).
+        let OverlayClientFrame::Signal { payload: msg3, .. } = &a_fin.signals[0] else {
+            panic!("expected pqc_client_finished signal");
+        };
+        assert_eq!(msg3["type"], "pqc_client_finished");
+        let _ = b.on_signal("ep_alpha", msg3);
+        assert!(b.is_peer_established("ep_alpha"));
+        assert_eq!(
+            a.peer_sas_fingerprint("ep_beta"),
+            b.peer_sas_fingerprint("ep_alpha")
+        );
+
+        // Valid encrypted IPv4 & IPv6 packets across RelayWS, WebTransport, and WebRTC paths!
+        let pkt_ws = build_ipv4_packet(ip_a, ip_b, 17, 64, b"over-relay-ws");
+        let env_ws = a.seal_outbound_l3(&pkt_ws).unwrap().envelopes.pop().unwrap().1;
+        let rx_ws = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &env_ws);
+        assert_eq!(rx_ws.inbound_l3.unwrap().packet, pkt_ws);
+
+        let pkt_wt = build_ipv4_packet(ip_b, ip_a, 17, 64, b"over-webtransport");
+        let env_wt = b.seal_outbound_l3(&pkt_wt).unwrap().envelopes.pop().unwrap().1;
+        let rx_wt =
+            a.open_inbound_datagram(OverlayDatagramPath::WebTransportDatagram, None, &env_wt);
+        assert_eq!(rx_wt.inbound_l3.unwrap().packet, pkt_wt);
+
+        let pkt_rtc_v6 = make_ipv6_packet(ip6_a, ip6_b, b"over-webrtc-v6");
+        let env_rtc = a
+            .seal_outbound_l3(&pkt_rtc_v6)
+            .unwrap()
+            .envelopes
+            .pop()
+            .unwrap()
+            .1;
+        // Wrong bound peer on direct WebRTC DataChannel MUST reject!
+        let bad_bound = b.open_inbound_datagram(
+            OverlayDatagramPath::WebRtcDataChannel,
+            Some("ep_other"),
+            &env_rtc,
+        );
+        assert!(bad_bound.inbound_l3.is_none());
+        let rx_rtc = b.open_inbound_datagram(
+            OverlayDatagramPath::WebRtcDataChannel,
+            Some("ep_alpha"),
+            &env_rtc,
+        );
+        assert_eq!(rx_rtc.inbound_l3.unwrap().packet, pkt_rtc_v6);
+
+        // Spoofed inner source IP (signed by compromised `ep_alpha` claiming to be `10.64.10.99`) MUST DROP!
+        let spoof_src =
+            build_ipv4_packet(Ipv4Addr::new(10, 64, 10, 99), ip_b, 17, 64, b"spoofed");
+        let spoof_ct = a
+            .peers
+            .get_mut("ep_beta")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .seal(&spoof_src)
+            .unwrap();
+        let spoof_env = encode_overlay_pqc_envelope("ep_alpha", "ep_beta", &spoof_ct).unwrap();
+        let drop_src =
+            b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &spoof_env);
+        assert!(drop_src.inbound_l3.is_none());
+        assert_eq!(drop_src.dropped, Some(DropReason::RxPolicyDenied));
+        assert_eq!(b.stats().spoofed_inner_ip_dropped, 1);
+
+        // Spoofed inner destination IP (`10.64.10.55` != `ip_b`) MUST ALSO DROP!
+        let spoof_dst =
+            build_ipv4_packet(ip_a, Ipv4Addr::new(10, 64, 10, 55), 17, 64, b"wrong-dst");
+        let spoof_dst_ct = a
+            .peers
+            .get_mut("ep_beta")
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .seal(&spoof_dst)
+            .unwrap();
+        let spoof_dst_env =
+            encode_overlay_pqc_envelope("ep_alpha", "ep_beta", &spoof_dst_ct).unwrap();
+        let drop_dst =
+            b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &spoof_dst_env);
+        assert!(drop_dst.inbound_l3.is_none());
+        assert_eq!(b.stats().spoofed_inner_ip_dropped, 2);
+
+        // Defense-in-depth switch `inject_from_remote_peer` also drops mismatched peer IP!
+        let sw = NativeOverlaySwitch::new();
+        let wake = WakeBus::new();
+        let (tx_b, mut rx_b) = mpsc::channel(8);
+        sw.register_port(
+            "ep_beta".into(),
+            "u1000".into(),
+            "default".into(),
+            ip_b,
+            Ipv4Cidr::parse("10.64.10.0/24").unwrap(),
+            Some(ip6_b),
+            Some(Ipv6Cidr::parse("fd50:6f73:1111:2222::/64").unwrap()),
+            1292,
+            Vec::new(),
+            7,
+            tx_b,
+            wake,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!sw.inject_from_remote_peer("u1000", "ep_beta", ip_a, Some(ip6_a), &spoof_src));
+        assert!(rx_b.try_recv().is_err());
+        assert!(sw.inject_from_remote_peer("u1000", "ep_beta", ip_a, Some(ip6_a), &pkt_ws));
+        assert!(rx_b.try_recv().is_ok());
+    }
+
+    #[test]
+    fn pqc_datagram_pcs_rekey_two_epoch_window_and_path_dispatch() {
+        let (mut a, mut b, ip_a, ip_b, ip6_a, ip6_b, nonce_b64) = make_peer_pair();
+        b.on_peer_joined(peer_info_for("ep_alpha", ip_a, Some(ip6_a), &a, &nonce_b64));
+        let f1 = a.on_peer_joined(peer_info_for("ep_beta", ip_b, Some(ip6_b), &b, &nonce_b64));
+        let OverlayClientFrame::Signal { payload: m1, .. } = &f1.signals[0] else {
+            panic!();
+        };
+        let f2 = b.on_signal("ep_alpha", m1);
+        let OverlayClientFrame::Signal { payload: m2, .. } = &f2.signals[0] else {
+            panic!();
+        };
+        let f3 = a.on_signal("ep_beta", m2);
+        let OverlayClientFrame::Signal { payload: m3, .. } = &f3.signals[0] else {
+            panic!();
+        };
+        b.on_signal("ep_alpha", m3);
+
+        // Capture two in-flight epoch-0 datagrams before rekeying.
+        let p0_a = build_ipv4_packet(ip_a, ip_b, 17, 64, b"e0-pkt-1");
+        let p0_b = build_ipv4_packet(ip_a, ip_b, 17, 64, b"e0-pkt-2");
+        let env0_a = a.seal_outbound_l3(&p0_a).unwrap().envelopes.pop().unwrap().1;
+        let env0_b = a.seal_outbound_l3(&p0_b).unwrap().envelopes.pop().unwrap().1;
+
+        // Rekey 0 -> 1.
+        let rk1_init = a.initiate_rekey("ep_beta").unwrap();
+        let rk1_resp_actions =
+            b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &rk1_init);
+        assert_eq!(rk1_resp_actions.envelopes.len(), 1);
+        let rk1_resp = &rk1_resp_actions.envelopes[0].1;
+        a.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, rk1_resp);
+        assert_eq!(a.peer_epochs("ep_beta"), Some((1, 1)));
+        assert_eq!(b.peer_epochs("ep_alpha"), Some((1, 1)));
+
+        // In-flight epoch-0 packet still accepted during epoch 1 (2-epoch receive window).
+        let ok_old = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &env0_a);
+        assert_eq!(ok_old.inbound_l3.unwrap().packet, p0_a);
+
+        // Rekey 1 -> 2.
+        let rk2_init = b.initiate_rekey("ep_alpha").unwrap();
+        let rk2_resp = a
+            .open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &rk2_init)
+            .envelopes
+            .pop()
+            .unwrap()
+            .1;
+        b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &rk2_resp);
+        assert_eq!(a.peer_epochs("ep_beta"), Some((2, 2)));
+        assert_eq!(b.peer_epochs("ep_alpha"), Some((2, 2)));
+
+        // Epoch 0 is now evicted and rejected!
+        let evicted = b.open_inbound_datagram(OverlayDatagramPath::RelayWebSocket, None, &env0_b);
+        assert!(evicted.inbound_l3.is_none());
+
+        // Dispatch precedence: WebRTC DC -> WebTransport (respecting max_datagram_size) -> WS.
+        let (rtc_tx, mut rtc_rx) = mpsc::channel(4);
+        let (wt_tx, mut wt_rx) = mpsc::channel(4);
+        let (ws_tx, mut ws_rx) = mpsc::channel(4);
+        a.attach_webrtc_peer("ep_beta".into(), rtc_tx);
+        a.attach_webtransport(wt_tx, Some(200));
+
+        assert_eq!(
+            a.dispatch_envelope("ep_beta", vec![0x02; 80], Some(&ws_tx)),
+            Some(OverlayDatagramPath::WebRtcDataChannel)
+        );
+        assert!(rtc_rx.try_recv().is_ok());
+
+        a.detach_webrtc_peer("ep_beta");
+        assert_eq!(
+            a.dispatch_envelope("ep_beta", vec![0x02; 80], Some(&ws_tx)),
+            Some(OverlayDatagramPath::WebTransportDatagram)
+        );
+        assert!(wt_rx.try_recv().is_ok());
+
+        // Oversized PCS rekey frame (> 200B QUIC max_datagram_size) falls back cleanly to WS!
+        assert_eq!(
+            a.dispatch_envelope("ep_beta", vec![0x02; 1620], Some(&ws_tx)),
+            Some(OverlayDatagramPath::RelayWebSocket)
+        );
+        assert!(matches!(ws_rx.try_recv(), Ok(RemoteWsOut::Binary(v)) if v.len() == 1620));
+
+        // Directory mismatch checks: wrong `key_id_hex` or mismatched `relay_session_nonce` fail closed.
+        let (mut c, d, ip_c, ip_d, _, _, nonce_c) = make_peer_pair();
+        let mut bad_kid = peer_info_for("ep_beta", ip_d, None, &d, &nonce_c);
+        bad_kid.key_id_hex = Some("ff".repeat(48));
+        assert!(c.on_peer_joined(bad_kid).signals.is_empty());
+        assert!(!c.peers.contains_key("ep_beta"));
+
+        let mut bad_nonce = peer_info_for("ep_beta", ip_d, None, &d, &nonce_c);
+        bad_nonce.relay_session_nonce = Some(encode_base64url(&[0x11u8; 32]));
+        assert!(c.on_peer_joined(bad_nonce).signals.is_empty());
+        assert!(!c.peers.contains_key("ep_beta"));
+        let _ = ip_c;
     }
 }

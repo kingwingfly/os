@@ -36,11 +36,45 @@ pub const OVERLAY_DEFAULT_LEASE_TTL_SECS: u64 = 60;
 pub const OVERLAY_MAX_NETWORKS: usize = 8;
 pub const OVERLAY_MAX_PEER_CIDRS: usize = 16;
 
-/// Binary WebSocket / WebTransport / DataChannel frame tag for raw L3 IPv4/IPv6 packets.
+/// Legacy plaintext L3 frame tag (`0x01`) — REJECTED by Wave D Pure-PQC overlay relay & peers.
 pub const OVERLAY_FRAME_L3_PACKET: u8 = 0x01;
 
-/// Maximum serialized byte size of a WebRTC `Signal` frame (16 KiB).
-pub const OVERLAY_SIGNAL_MAX_BYTES: usize = 16 * 1024;
+/// Wave D encrypted Pure-PQC relay envelope tag (`0x02`):
+/// `[0x02][src_id_len: u8][src_id][dst_id_len: u8][dst_id][pqc_tunnel_datagram]`.
+pub const OVERLAY_FRAME_PQC_DATAGRAM: u8 = 0x02;
+
+/// Canonical `pqc-tunnel` prologue `channel_kind` for Tenant L3 Overlay tunnels.
+pub const OVERLAY_PROLOGUE_CHANNEL_KIND: &str = "overlay";
+
+/// `pqc-tunnel` per-frame encryption overhead in bytes (`13`-byte header + `16`-byte AES-256-GCM tag).
+pub const OVERLAY_PQC_FRAME_OVERHEAD: u16 = 29;
+
+/// Maximum single endpoint ID length carried inside an `[0x02]` relay envelope (bytes).
+pub const OVERLAY_ENDPOINT_ID_MAX_LEN: usize = 128;
+
+/// Conservative `[0x02]` envelope header budget (tag + 2 length bytes + 2 × 48B endpoint IDs).
+pub const OVERLAY_PQC_ENVELOPE_HEADER_BUDGET: u16 = 3 + 2 * 48;
+
+/// Default total inner-MTU reduction for Pure-PQC overlay datagrams (`99` envelope + `29` AEAD = `128` B).
+pub const OVERLAY_PQC_MTU_OVERHEAD: u16 =
+    OVERLAY_PQC_ENVELOPE_HEADER_BUDGET + OVERLAY_PQC_FRAME_OVERHEAD;
+
+/// Hard byte ceiling on a single `[0x02]` binary frame accepted by `OverlayRelay` DO
+/// (covers `TUN_MAX_MTU` + piggybacked `ClientFinished` + AEAD overhead + 2 × 128B IDs,
+/// as well as 1568B ML-KEM-1024 PCS `RekeyInit`/`RekeyResp` frames).
+pub const OVERLAY_MAX_PQC_DATAGRAM_BYTES: usize = 2048;
+
+/// Canonical FIPS 204 ML-DSA-87 encoded public key length (bytes).
+pub const OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
+
+/// Canonical SHA-384 identity key ID length (bytes; 96 lowercase hex chars).
+pub const OVERLAY_KEY_ID_LEN: usize = 48;
+
+/// Fresh per-session `relay_session_nonce` length (bytes; 43-char unpadded base64url).
+pub const OVERLAY_SESSION_NONCE_LEN: usize = 32;
+
+/// Maximum serialized byte size of a `Signal` frame (32 KiB, accommodating PQC handshake flights).
+pub const OVERLAY_SIGNAL_MAX_BYTES: usize = 32 * 1024;
 
 /// Single-use WebSocket upgrade ticket TTL (seconds).
 pub const OVERLAY_TICKET_TTL_SECS: u64 = 30;
@@ -870,6 +904,15 @@ pub struct PeerInfo {
     pub ipv6: Option<String>,
     pub host_kind: String,
     pub mtu: u16,
+    /// Peer's 2592-byte ML-DSA-87 public key encoded as canonical unpadded base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_87_pk_b64: Option<String>,
+    /// 96-hex-character `SHA-384(ml_dsa_87_pk)` identity key identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_hex: Option<String>,
+    /// Fresh per-session 32-byte relay session nonce (unpadded base64url).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_session_nonce: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,6 +935,9 @@ pub struct OverlayStats {
 pub enum OverlayClientFrame {
     Hello {
         versions: Vec<u32>,
+        /// Client's 2592-byte ML-DSA-87 public key (canonical unpadded base64url).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ml_dsa_87_pk_b64: Option<String>,
     },
     Signal {
         to_endpoint_id: String,
@@ -917,6 +963,10 @@ pub enum OverlayServerFrame {
         gateway: String,
         mtu: u16,
         lease_id: u64,
+        /// Fresh per-session 32-byte relay session nonce (unpadded base64url) bound into
+        /// `pqc_tunnel::build_prologue("overlay", ...)`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_session_nonce: Option<String>,
         peers: Vec<PeerInfo>,
     },
     PeerJoined(PeerInfo),
@@ -946,7 +996,126 @@ pub enum OverlayServerFrame {
     },
 }
 
-/// Encode a raw L3 IPv4/IPv6 packet into an overlay binary datagram (`[0x01][pkt]`).
+/// Canonical `channel_id` bound into `pqc_tunnel::build_prologue("overlay", ...)` across both
+/// browser and native peers (`"{tenant}/{network}"`).
+pub fn overlay_channel_id(tenant: &str, network: &str) -> String {
+    format!("{tenant}/{network}")
+}
+
+/// Validate an endpoint ID carried inside an `[0x02]` relay envelope.
+pub fn valid_overlay_envelope_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= OVERLAY_ENDPOINT_ID_MAX_LEN
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-'))
+}
+
+/// Lower inner TUN MTU by `[0x02]` envelope header + `pqc-tunnel` `FRAME_OVERHEAD` (`29` B),
+/// clamped to `[TUN_MIN_MTU, TUN_MAX_MTU]` (`1280..=1500`) so RFC 8200 minimum holds.
+pub fn effective_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> u16 {
+    let clamped_outer = outer_mtu.clamp(TUN_MIN_MTU, TUN_MAX_MTU);
+    let src_budget = local_id_len.clamp(48, OVERLAY_ENDPOINT_ID_MAX_LEN) as u16;
+    let dst_budget = 48u16;
+    let overhead = 3u16
+        .saturating_add(src_budget)
+        .saturating_add(dst_budget)
+        .saturating_add(OVERLAY_PQC_FRAME_OVERHEAD);
+    clamped_outer
+        .saturating_sub(overhead)
+        .clamp(TUN_MIN_MTU, clamped_outer)
+}
+
+/// Decoded Wave D Pure-PQC overlay binary envelope (`[0x02]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayPqcEnvelope<'a> {
+    pub src_id: &'a str,
+    pub dst_id: &'a str,
+    pub payload: &'a [u8],
+}
+
+/// Encode an encrypted `pqc-tunnel` datagram into the canonical `[0x02]` overlay envelope:
+/// `[0x02][src_id_len: u8][src_id][dst_id_len: u8][dst_id][pqc_tunnel_datagram]`.
+pub fn encode_overlay_pqc_envelope(
+    src_id: &str,
+    dst_id: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, DropReason> {
+    if !valid_overlay_envelope_id(src_id) || !valid_overlay_envelope_id(dst_id) {
+        return Err(DropReason::MalformedHeader);
+    }
+    if src_id == dst_id {
+        return Err(DropReason::SelfLoop);
+    }
+    if payload.is_empty() {
+        return Err(DropReason::MalformedHeader);
+    }
+    let total = 3usize
+        .checked_add(src_id.len())
+        .and_then(|n| n.checked_add(dst_id.len()))
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(DropReason::ExceedsMtu)?;
+    if total > OVERLAY_MAX_PQC_DATAGRAM_BYTES {
+        return Err(DropReason::ExceedsMtu);
+    }
+    let mut out = Vec::with_capacity(total);
+    out.push(OVERLAY_FRAME_PQC_DATAGRAM);
+    out.push(src_id.len() as u8);
+    out.extend_from_slice(src_id.as_bytes());
+    out.push(dst_id.len() as u8);
+    out.extend_from_slice(dst_id.as_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decode and strictly validate a Wave D `[0x02]` encrypted overlay envelope.
+///
+/// Explicitly rejects legacy plaintext `[0x01]` frames (zero backwards compatibility).
+pub fn decode_overlay_pqc_envelope(frame: &[u8]) -> Result<OverlayPqcEnvelope<'_>, DropReason> {
+    if frame.len() > OVERLAY_MAX_PQC_DATAGRAM_BYTES {
+        return Err(DropReason::ExceedsMtu);
+    }
+    if frame.len() < 4 || frame[0] != OVERLAY_FRAME_PQC_DATAGRAM {
+        return Err(DropReason::MalformedHeader);
+    }
+    let src_len = frame[1] as usize;
+    if src_len == 0 || src_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
+        return Err(DropReason::MalformedHeader);
+    }
+    let dst_len_pos = 2 + src_len;
+    if dst_len_pos >= frame.len() {
+        return Err(DropReason::MalformedHeader);
+    }
+    let src_id =
+        std::str::from_utf8(&frame[2..dst_len_pos]).map_err(|_| DropReason::MalformedHeader)?;
+    if !valid_overlay_envelope_id(src_id) {
+        return Err(DropReason::MalformedHeader);
+    }
+    let dst_len = frame[dst_len_pos] as usize;
+    if dst_len == 0 || dst_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
+        return Err(DropReason::MalformedHeader);
+    }
+    let payload_pos = dst_len_pos + 1 + dst_len;
+    if payload_pos >= frame.len() {
+        return Err(DropReason::MalformedHeader);
+    }
+    let dst_id = std::str::from_utf8(&frame[dst_len_pos + 1..payload_pos])
+        .map_err(|_| DropReason::MalformedHeader)?;
+    if !valid_overlay_envelope_id(dst_id) {
+        return Err(DropReason::MalformedHeader);
+    }
+    Ok(OverlayPqcEnvelope {
+        src_id,
+        dst_id,
+        payload: &frame[payload_pos..],
+    })
+}
+
+/// Encode a legacy raw L3 IPv4/IPv6 packet (`[0x01][pkt]`).
+/// Retained only for negative rejection tests; Wave D relays and peers reject `0x01`.
+#[deprecated(note = "legacy plaintext 0x01 framing is rejected; use encode_overlay_pqc_envelope")]
 pub fn encode_overlay_l3_frame(pkt: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + pkt.len());
     out.push(OVERLAY_FRAME_L3_PACKET);
@@ -954,12 +1123,10 @@ pub fn encode_overlay_l3_frame(pkt: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode an overlay binary datagram (`[0x01][pkt]`) returning the raw L3 packet slice.
-pub fn decode_overlay_l3_frame(frame: &[u8]) -> Result<&[u8], DropReason> {
-    if frame.len() < 2 || frame[0] != OVERLAY_FRAME_L3_PACKET {
-        return Err(DropReason::MalformedHeader);
-    }
-    Ok(&frame[1..])
+/// Legacy plaintext `[0x01]` decoder — always rejects (`MalformedHeader`) under Wave D.
+#[deprecated(note = "legacy plaintext 0x01 framing is rejected; use decode_overlay_pqc_envelope")]
+pub fn decode_overlay_l3_frame(_frame: &[u8]) -> Result<&[u8], DropReason> {
+    Err(DropReason::MalformedHeader)
 }
 
 
@@ -1046,5 +1213,69 @@ mod tests {
         let parsed2 = parse_tun_set_iff_payload(&serde_json::to_vec(&j).unwrap()).unwrap();
         assert_eq!(parsed2.name, "tun%d");
         assert_eq!(parsed2.mtu, Some(1400));
+    }
+
+    #[test]
+    fn ov02_pqc_envelope_roundtrip_legacy_rejection_and_mtu_lowering() {
+        assert_eq!(OVERLAY_SIGNAL_MAX_BYTES, 32 * 1024);
+        assert_eq!(OVERLAY_PQC_FRAME_OVERHEAD, 29);
+
+        let payload = vec![0x10u8; 64];
+        let encoded = encode_overlay_pqc_envelope("ep_alpha", "ep_beta", &payload).unwrap();
+        assert_eq!(encoded[0], OVERLAY_FRAME_PQC_DATAGRAM);
+        assert_eq!(encoded[1], 8);
+        assert_eq!(&encoded[2..10], b"ep_alpha");
+        assert_eq!(encoded[10], 7);
+        assert_eq!(&encoded[11..18], b"ep_beta");
+        assert_eq!(&encoded[18..], payload.as_slice());
+
+        let decoded = decode_overlay_pqc_envelope(&encoded).unwrap();
+        assert_eq!(decoded.src_id, "ep_alpha");
+        assert_eq!(decoded.dst_id, "ep_beta");
+        assert_eq!(decoded.payload, payload.as_slice());
+
+        // Legacy plaintext [0x01] frame MUST fail closed!
+        let mut legacy = vec![OVERLAY_FRAME_L3_PACKET];
+        legacy.extend_from_slice(&[0x45; 20]);
+        assert_eq!(
+            decode_overlay_pqc_envelope(&legacy),
+            Err(DropReason::MalformedHeader)
+        );
+        #[allow(deprecated)]
+        {
+            assert_eq!(
+                decode_overlay_l3_frame(&legacy),
+                Err(DropReason::MalformedHeader)
+            );
+        }
+
+        // Self-loop, empty IDs, control characters, truncated frames, oversized frames rejected.
+        assert_eq!(
+            encode_overlay_pqc_envelope("ep_a", "ep_a", &payload),
+            Err(DropReason::SelfLoop)
+        );
+        assert_eq!(
+            encode_overlay_pqc_envelope("", "ep_b", &payload),
+            Err(DropReason::MalformedHeader)
+        );
+        assert_eq!(
+            encode_overlay_pqc_envelope("ep_a\n", "ep_b", &payload),
+            Err(DropReason::MalformedHeader)
+        );
+        assert_eq!(
+            decode_overlay_pqc_envelope(&[0x02, 4, b'e', b'p', b'_', b'a', 4, b'e', b'p', b'_', b'b']),
+            Err(DropReason::MalformedHeader)
+        );
+        assert_eq!(
+            decode_overlay_pqc_envelope(&vec![0x02; OVERLAY_MAX_PQC_DATAGRAM_BYTES + 1]),
+            Err(DropReason::ExceedsMtu)
+        );
+
+        // MTU lowering subtracts envelope + 29B AEAD overhead while respecting RFC 8200 min 1280.
+        assert_eq!(effective_pqc_inner_mtu(1420, 27), 1292);
+        assert_eq!(effective_pqc_inner_mtu(1500, 27), 1372);
+        assert_eq!(effective_pqc_inner_mtu(1280, 27), 1280);
+        assert_eq!(effective_pqc_inner_mtu(1420, 64), 1280);
+        assert_eq!(overlay_channel_id("u1000", "default"), "u1000/default");
     }
 }
