@@ -13,7 +13,7 @@
 use crate::devfs::{DefaultDeviceBackend, DeviceBackend};
 use crate::{Access, BoxFuture, Cred, OpenRef, Result, WriteAt, Written};
 use abi::Errno;
-use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, TUN_MAX_INTERFACES, TUN_MAX_MTU, TUN_MIN_MTU, TUN_QUEUE_MAX_BYTES, TUN_RDEV, TunGetIffResp, TunInfo, TunSetIffResp, TunSetMtuReq, TunState, TunStats, parse_tun_set_iff_payload, tun_ioctl, valid_overlay_network_name, valid_tun_ifname};
+use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, Ipv6Cidr, TUN_MAX_INTERFACES, TUN_MAX_MTU, TUN_MIN_MTU, TUN_PQC_MIN_INNER_MTU, TUN_QUEUE_MAX_BYTES, TUN_RDEV, TunGetIffResp, TunInfo, TunSetIffResp, TunSetMtuReq, TunState, TunStats, parse_tun_set_iff_payload, tun_ioctl, valid_overlay_network_name, valid_tun_ifname};
 use os_net_policy::overlay::{OverlayEndpointPolicy, OverlayFirewall};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -340,7 +340,7 @@ impl TunRegistry {
         }
         if !valid_tun_ifname(&name)
             || !valid_overlay_network_name(&binding.network)
-            || !(TUN_MIN_MTU..=TUN_MAX_MTU).contains(&binding.mtu)
+            || !(TUN_PQC_MIN_INNER_MTU..=TUN_MAX_MTU).contains(&binding.mtu)
             || !(binding.mtu..=TUN_MAX_MTU).contains(&binding.max_mtu)
         {
             return Err(Errno::EINVAL);
@@ -466,7 +466,12 @@ impl TunRegistry {
                 let Some(TunSlot::Bound(iface)) = tbl.slots.get_mut(&open.id) else {
                     return Err(Errno::EBADF);
                 };
-                if req.mtu < TUN_MIN_MTU || req.mtu > iface.max_mtu {
+                let min_mtu = if iface.max_mtu < TUN_MIN_MTU {
+                    TUN_PQC_MIN_INNER_MTU
+                } else {
+                    TUN_MIN_MTU
+                };
+                if req.mtu < min_mtu || req.mtu > iface.max_mtu {
                     return Err(Errno::EINVAL);
                 }
                 iface.policy.mtu = req.mtu;
@@ -1372,5 +1377,87 @@ mod tests {
 
         run(dev.release(&open_a)).unwrap();
         run(dev.release(&open_b)).unwrap();
+    }
+
+    #[test]
+    fn ov_pqc_lowered_inner_mtu_accepted_and_bounded() {
+        let sink = Rc::new(TestSink::default());
+        let caller = Rc::new(Cell::new(Some(10)));
+        let tun_reg = Rc::new(TunRegistry::with_policy(
+            Rc::clone(&sink) as Rc<dyn TunHostSink>,
+            Rc::clone(&caller),
+            TunPolicy {
+                allow_root_open: true,
+            },
+        ));
+        let dev = Rc::new(DevTmpFs::new(
+            FsId("devtmpfs-pqc-mtu".into()),
+            1,
+            Box::new(|| (1_700_000_000, 0)),
+            TunDeviceBackend::new(DefaultDeviceBackend, Rc::clone(&tun_reg)),
+        ));
+        dev.register_tun_device().unwrap();
+        let root = Cred::root();
+        let net_dir = run(dev.lookup(&root, &dev.root(), "net")).unwrap();
+        let tun_ent = run(dev.lookup(&root, &net_dir.handle, "tun")).unwrap();
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true);
+
+        let open_bad = run(dev.open(&root, &tun_ent.handle, &rw)).unwrap();
+        let mut too_small = make_binding("u0", 0, "ep-small", TUN_PQC_MIN_INNER_MTU - 1);
+        too_small.max_mtu = TUN_PQC_MIN_INNER_MTU - 1;
+        assert_eq!(
+            tun_reg.commit_set_iff(&open_bad, "tun0".into(), too_small),
+            Err(Errno::EINVAL)
+        );
+        run(dev.release(&open_bad)).unwrap();
+
+        // Outer 1420 B minus 288 B exact worst-case PQC envelope overhead = 1132 B inner MTU.
+        let pqc_inner = abi::overlay::checked_pqc_inner_mtu(TUN_DEFAULT_MTU, 27).unwrap();
+        assert_eq!(pqc_inner, 1132);
+        let open_pqc = run(dev.open(&root, &tun_ent.handle, &rw)).unwrap();
+        let mut pqc_binding = make_binding("u0", 0, "ep-pqc", pqc_inner);
+        pqc_binding.max_mtu = pqc_inner;
+        let ip_a = pqc_binding.ip;
+        let ip_b = pqc_binding.cidr_v4.host_ip(1).unwrap();
+        let (_, resp) = tun_reg
+            .commit_set_iff(&open_pqc, "tun0".into(), pqc_binding)
+            .expect("PQC-lowered inner MTU 1132 must commit cleanly");
+        assert_eq!(resp.mtu, 1132);
+
+        // Exact 1132 B packet passes; 1133 B fails with EMSGSIZE.
+        let ok_pkt = build_ipv4_packet(ip_a, ip_b, 17, 64, &vec![0x22; 1132 - 20]);
+        assert_eq!(ok_pkt.len(), 1132);
+        assert_eq!(tun_reg.write_packet(&open_pqc, &ok_pkt), Ok(1132));
+        let big_pkt = build_ipv4_packet(ip_a, ip_b, 17, 64, &vec![0x33; 1133 - 20]);
+        assert_eq!(
+            tun_reg.write_packet(&open_pqc, &big_pkt),
+            Err(Errno::EMSGSIZE)
+        );
+
+        // TUN_IOC_SET_MTU enforces TUN_PQC_MIN_INNER_MTU..=1132 on PQC-lowered interfaces.
+        let set_mtu = |open: &OpenRef, mtu: u16| {
+            let body = serde_json::to_vec(&TunSetMtuReq { mtu }).unwrap();
+            tun_reg.ioctl_sync(open, tun_ioctl::TUN_IOC_SET_MTU, &body)
+        };
+        assert_eq!(set_mtu(&open_pqc, 1133), Err(Errno::EINVAL));
+        assert_eq!(set_mtu(&open_pqc, TUN_PQC_MIN_INNER_MTU - 1), Err(Errno::EINVAL));
+        assert!(set_mtu(&open_pqc, 992).is_ok());
+        assert!(set_mtu(&open_pqc, 1132).is_ok());
+
+        // Standard (non-PQC-lowered) interfaces keep the 1280 B TUN_MIN_MTU floor on SET_MTU.
+        let open_std = run(dev.open(&root, &tun_ent.handle, &rw)).unwrap();
+        tun_reg
+            .commit_set_iff(
+                &open_std,
+                "tun1".into(),
+                make_binding("u0", 1, "ep-std", TUN_DEFAULT_MTU),
+            )
+            .unwrap();
+        assert_eq!(set_mtu(&open_std, TUN_MIN_MTU - 1), Err(Errno::EINVAL));
+        assert!(set_mtu(&open_std, TUN_MIN_MTU).is_ok());
+
+        run(dev.release(&open_pqc)).unwrap();
+        run(dev.release(&open_std)).unwrap();
     }
 }

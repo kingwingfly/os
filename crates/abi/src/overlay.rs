@@ -18,8 +18,12 @@ pub const OVERLAY_VERSION: u32 = NETWORK_VERSION;
 pub const TUN_DEV_PATH: &str = "/dev/net/tun";
 pub const TUN_RDEV: &str = "net:tun";
 
-/// Negotiable L3 TUN MTU bounds (RFC 8200 minimum 1280, WireGuard/overlay default 1420, Ethernet 1500).
+/// Negotiable outer L3 TUN MTU bounds (RFC 8200 minimum 1280, WireGuard/overlay default 1420, Ethernet 1500).
 pub const TUN_MIN_MTU: u16 = 1280;
+/// Minimum valid inner TUN MTU after subtracting exact worst-case Pure-PQC `[0x02]` overlay
+/// encapsulation overhead (`OVERLAY_PQC_MTU_OVERHEAD = 288` B): RFC 791 IPv4 minimum (`68` B).
+/// Standard outer MTUs `1280..=1500` map to inner MTUs `992..=1212` (default `1420 -> 1132`).
+pub const TUN_PQC_MIN_INNER_MTU: u16 = 68;
 pub const TUN_DEFAULT_MTU: u16 = 1420;
 pub const TUN_MAX_MTU: u16 = 1500;
 
@@ -1046,11 +1050,12 @@ pub fn effective_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> u16 {
 }
 
 /// Checked variant of [`effective_pqc_inner_mtu`] returning `None` when `local_id_len` exceeds
-/// `OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_mtu` cannot fit at least a 68-byte minimum IPv4
-/// packet (RFC 791) plus the exact 288-byte worst-case `[0x02]` PQC envelope overhead.
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_mtu` cannot fit at least [`TUN_PQC_MIN_INNER_MTU`]
+/// (`68`-byte RFC 791 minimum IPv4 packet) plus the exact 288-byte worst-case `[0x02]` PQC
+/// envelope overhead.
 pub fn checked_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> Option<u16> {
     let inner = effective_pqc_inner_mtu(outer_mtu, local_id_len);
-    (inner >= 68).then_some(inner)
+    (inner >= TUN_PQC_MIN_INNER_MTU).then_some(inner)
 }
 
 /// Decoded Wave D Pure-PQC overlay binary envelope (`[0x02]`).

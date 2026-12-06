@@ -9,7 +9,7 @@ use crate::{Kernel, ServiceMintKind, mint_for_service};
 use abi::Errno;
 use abi::overlay::{
     DropReason, IpCidr, Ipv4Cidr, OverlayAttachReply, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
-    TUN_RDEV, effective_pqc_inner_mtu, tun_ioctl,
+    TUN_PQC_MIN_INNER_MTU, TUN_RDEV, checked_pqc_inner_mtu, tun_ioctl,
 };
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use serde_json::{Value, json};
@@ -278,6 +278,7 @@ impl Kernel {
                 "ifname": prepared.name,
                 "mtu": req_mtu,
                 "static_ip": prepared.static_ip,
+                "allowed_peer_cidrs": overlay_scope.allowed_peer_cidrs,
             });
             let js_arg = json_to_js(&attach_arg).map_err(|_| abi::Error::from(Errno::EINVAL))?;
             let call_res = attach_fn.call1(&host, &js_arg).map_err(|e| {
@@ -312,9 +313,15 @@ impl Kernel {
                 .ok()
                 .or_else(|| cidr_v4.gateway_addr())
                 .ok_or(Errno::EIO)?;
-            let pqc_max_mtu =
-                effective_pqc_inner_mtu(overlay_scope.max_mtu, reply.endpoint_id.len());
-            let eff_mtu = reply.mtu.min(pqc_max_mtu).clamp(TUN_MIN_MTU, TUN_MAX_MTU);
+            let Some(pqc_max_mtu) =
+                checked_pqc_inner_mtu(overlay_scope.max_mtu, reply.endpoint_id.len())
+            else {
+                return Err(Errno::EINVAL.into());
+            };
+            let eff_mtu = reply.mtu.min(pqc_max_mtu);
+            if !(TUN_PQC_MIN_INNER_MTU..=TUN_MAX_MTU).contains(&eff_mtu) {
+                return Err(Errno::EINVAL.into());
+            }
             let max_mtu = eff_mtu;
 
             let ipv6 = reply.ipv6.as_deref().and_then(|s| s.parse().ok());
