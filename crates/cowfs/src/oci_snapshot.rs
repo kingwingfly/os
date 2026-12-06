@@ -253,7 +253,7 @@ fn encryption_annotations(enc: ParsedSnapshotEncryption) -> BTreeMap<String, Str
 
 fn validate_pack_trailer_for_mode(trailer: &PackTrailer, is_encrypted: bool) -> Result<()> {
     if is_encrypted {
-        if trailer.key_epoch < KEY_EPOCH_INITIAL {
+        if trailer.key_epoch < KEY_EPOCH_INITIAL || trailer.origin_lineage_id.is_zero() {
             return Err(Errno::EACCES);
         }
         for e in &trailer.entries {
@@ -266,7 +266,7 @@ fn validate_pack_trailer_for_mode(trailer: &PackTrailer, is_encrypted: bool) -> 
             }
         }
     } else {
-        if trailer.key_epoch != KEY_EPOCH_UNENCRYPTED {
+        if trailer.key_epoch != KEY_EPOCH_UNENCRYPTED || !trailer.origin_lineage_id.is_zero() {
             return Err(Errno::EACCES);
         }
         for e in &trailer.entries {
@@ -1708,8 +1708,8 @@ async fn pull_cowfs_snapshot_with_resolved<T: OciTransport, H: HeadStore, P: Pac
         let mut put_blocks: Vec<(Digest, BlockLoc)> = Vec::new();
 
         for (pack_id, &(oci_digest, expected_size)) in &resolved.packs {
-            match dest_pack_store.stat_pack(pack_id).await? {
-                None => {
+            match dest_pack_store.stat_pack(pack_id).await {
+                Ok(None) => {
                     let blob_digest = oci_digest.to_prefixed();
                     let raw_pack = client.get_blob(repo, &blob_digest).await?;
                     // Verify exact size AND BOTH digests (OCI SHA-256 + CowFS SHA-384 CasDigest).
@@ -1755,7 +1755,7 @@ async fn pull_cowfs_snapshot_with_resolved<T: OciTransport, H: HeadStore, P: Pac
                     put_blocks.extend(locs);
                     packs_pulled = packs_pulled.saturating_add(1);
                 }
-                Some(existing_len) => {
+                Ok(Some(existing_len)) => {
                     // Pack already exists on destination: verify its length AND both digests
                     // (CasDigest + OciSha256), reuse already-indexed authorized blocks by digest
                     // without calling `stage_objects` without a pack pin (Wave E restore reuse),
@@ -1835,6 +1835,27 @@ async fn pull_cowfs_snapshot_with_resolved<T: OciTransport, H: HeadStore, P: Pac
                         put_blocks.extend(missing_locs);
                     }
                 }
+                Err(Errno::EACCES) => {
+                    // Scoped shared pack where even `stat_pack` returns `EACCES`: allow reuse
+                    // strictly when every referenced block attributed to this pack is already
+                    // indexed & visible via `lookup_block` (each range, SHA-384 digest, framing,
+                    // uniform `pack_salt`, and AEAD tag is verified below by fsck).
+                    let mut saw_any = false;
+                    for (digest, b_loc) in &resolved.blocks {
+                        if b_loc.pack_id != *pack_id || !referenced_blocks.contains(digest) {
+                            continue;
+                        }
+                        saw_any = true;
+                        match dest_head_store.lookup_block(digest).await? {
+                            Some(existing) if existing_loc_matches_mode(&existing) => {}
+                            _ => return Err(Errno::EACCES),
+                        }
+                    }
+                    if !saw_any {
+                        return Err(Errno::EACCES);
+                    }
+                }
+                Err(e) => return Err(e),
             }
         }
 
@@ -4150,6 +4171,319 @@ mod tests {
                 orphan_state.borrow().put_pack_calls >= 2,
                 "orphan packs with missing block rows must acquire a staging pin via write_pack"
             );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn wave_e_shared_pack_restore_reuse_and_fsck_succeed_when_trailer_returns_eacces() {
+        use std::cell::Cell;
+
+        struct SharedScopedPackStore {
+            inner: Rc<MemoryPackStore>,
+            shared_pack: PackId,
+            allowed_ranges: Vec<(u32, u32)>,
+            deny_stat: Cell<bool>,
+            trailer_eacces_hits: Cell<usize>,
+            full_read_eacces_hits: Cell<usize>,
+            range_reads: Cell<usize>,
+            write_calls: Cell<usize>,
+            tamper_offset: Cell<Option<usize>>,
+        }
+
+        impl PackStore for SharedScopedPackStore {
+            fn write_pack<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+                bytes: &'a [u8],
+            ) -> BoxFuture<'a, PackMeta> {
+                self.write_calls.set(self.write_calls.get() + 1);
+                self.inner.write_pack(pack_id, bytes)
+            }
+            fn read_pack_range<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+                offset: u32,
+                len: u32,
+            ) -> BoxFuture<'a, Vec<u8>> {
+                Box::pin(async move {
+                    if *pack_id == self.shared_pack {
+                        let req_end = offset.checked_add(len).ok_or(Errno::EIO)?;
+                        let authorized = self
+                            .allowed_ranges
+                            .iter()
+                            .any(|&(s, l)| offset >= s && req_end <= s.saturating_add(l));
+                        if !authorized {
+                            self.full_read_eacces_hits
+                                .set(self.full_read_eacces_hits.get() + 1);
+                            return Err(Errno::EACCES);
+                        }
+                        self.range_reads.set(self.range_reads.get() + 1);
+                    }
+                    let mut out = self.inner.read_pack_range(pack_id, offset, len).await?;
+                    if *pack_id == self.shared_pack
+                        && let Some(pos) = self.tamper_offset.get()
+                        && pos >= offset as usize
+                        && pos < (offset as usize) + out.len()
+                    {
+                        out[pos - offset as usize] ^= 0xff;
+                    }
+                    Ok(out)
+                })
+            }
+            fn verify_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    if *pack_id == self.shared_pack {
+                        self.trailer_eacces_hits
+                            .set(self.trailer_eacces_hits.get() + 1);
+                        return Err(Errno::EACCES);
+                    }
+                    self.inner.verify_pack_trailer(pack_id).await
+                })
+            }
+            fn read_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, PackTrailer> {
+                Box::pin(async move {
+                    if *pack_id == self.shared_pack {
+                        self.trailer_eacces_hits
+                            .set(self.trailer_eacces_hits.get() + 1);
+                        return Err(Errno::EACCES);
+                    }
+                    self.inner.read_pack_trailer(pack_id).await
+                })
+            }
+            fn stat_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, Option<u64>> {
+                Box::pin(async move {
+                    if *pack_id == self.shared_pack && self.deny_stat.get() {
+                        return Err(Errno::EACCES);
+                    }
+                    self.inner.stat_pack(pack_id).await
+                })
+            }
+            fn list_packs(&self) -> BoxFuture<'_, Vec<PackId>> {
+                self.inner.list_packs()
+            }
+            fn delete_pack<'a>(&'a self, pack_id: &'a PackId) -> BoxFuture<'a, ()> {
+                self.inner.delete_pack(pack_id)
+            }
+        }
+
+        vfs::now_or_never(async {
+            let now = (clock())();
+            let lin = LineageId([0x71; 16]);
+            let dek = cowtree::VolumeDek::generate().unwrap();
+            let mut kr = cowtree::LineageKeyring::new();
+            kr.insert(lin, 1, dek).unwrap();
+            let crypto =
+                VolumeCryptoContext::encrypted_rw(lin, 1, std::sync::Arc::new(kr)).unwrap();
+
+            // Write 3 files in ONE tx-group so all 3 encrypted blocks live inside ONE shared COWP
+            // v2 pack, then delete `foreign.bin` so the pushed snapshot references ONLY `a.bin`
+            // and `b.bin` while the immutable shared pack still retains the foreign entry.
+            let src_hs = Rc::new(MemoryHeadStore::new());
+            let src_ps = Rc::new(MemoryPackStore::new());
+            let src_vol = VolumeId("shared-src".into());
+            CowFs::format_volume_with_crypto(
+                &*src_hs,
+                &*src_ps,
+                src_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&crypto),
+            )
+            .await
+            .unwrap();
+            let cfs = CowFs::open(
+                src_hs.clone(),
+                src_ps.clone(),
+                src_vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(crypto.clone()),
+            )
+            .await
+            .unwrap();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true);
+            for (name, fill) in [("a.bin", 0x11u8), ("foreign.bin", 0x22u8), ("b.bin", 0x33u8)] {
+                let (_, fh) = cfs
+                    .create(&Cred::root(), &cfs.root(), name, 0o600, &wopts)
+                    .await
+                    .unwrap();
+                cfs.write_at(&fh, &vec![fill; 8 * 1024], WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                cfs.release(&fh).await.unwrap();
+            }
+            cfs.commit_tx_group().await.unwrap();
+            let src_packs = src_ps.list_packs().await.unwrap();
+            assert_eq!(src_packs.len(), 1, "all 3 blocks must share one COWP v2 pack");
+            let shared_pid = src_packs[0].clone();
+            let shared_len = src_ps.stat_pack(&shared_pid).await.unwrap().unwrap() as u32;
+            let shared_raw = src_ps.read_pack_range(&shared_pid, 0, shared_len).await.unwrap();
+            let shared_trailer = decode_pack_trailer(&shared_raw).unwrap();
+            assert_eq!(shared_trailer.entries.len(), 3);
+            assert_eq!(shared_trailer.origin_lineage_id, lin);
+
+            // Remove `foreign.bin` so the snapshot pushed to OCI references only the 2 owned blocks.
+            cfs.unlink(&Cred::root(), &cfs.root(), "foreign.bin")
+                .await
+                .unwrap();
+            cfs.commit_tx_group().await.unwrap();
+            cfs.close_clean().await.unwrap();
+
+            let reg = Rc::new(InMemRegistry::default());
+            let client = reg.client();
+            push_cowfs_snapshot(
+                &*src_hs,
+                &*src_ps,
+                &src_vol,
+                None,
+                &client,
+                "org/shared-reuse",
+                "v1",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            // Determine the exact 2 referenced blocks belonging to `a.bin` and `b.bin`.
+            let owned_entries: Vec<&cowtree::PackIndexEntry> = {
+                let head = src_hs.read_head(&src_vol).await.unwrap();
+                let mut stack = vec![head.root];
+                let mut ref_digs = HashSet::new();
+                while let Some(d) = stack.pop() {
+                    let raw = src_hs.get_node(&d).await.unwrap();
+                    let env = inspect_outer_envelope_verified(&d, &raw).unwrap();
+                    stack.extend(env.outer_edges.into_iter().map(|(c, _)| c));
+                    ref_digs.extend(env.outer_blocks);
+                }
+                assert_eq!(ref_digs.len(), 2);
+                shared_trailer
+                    .entries
+                    .iter()
+                    .filter(|e| ref_digs.contains(&e.digest))
+                    .collect()
+            };
+            assert_eq!(owned_entries.len(), 2);
+
+            // Pre-populate destination with the shared pack, indexing ONLY the 2 authorized entries.
+            let dst_hs = Rc::new(MemoryHeadStore::new());
+            let dst_inner_ps = Rc::new(MemoryPackStore::new());
+            let meta = dst_inner_ps.write_pack(&shared_pid, &shared_raw).await.unwrap();
+            let owned_locs: Vec<(Digest, BlockLoc)> = owned_entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.digest,
+                        BlockLoc {
+                            pack_id: shared_pid.clone(),
+                            offset: e.offset,
+                            len: e.len,
+                            raw_len: e.raw_len,
+                            flags: e.flags,
+                        },
+                    )
+                })
+                .collect();
+            dst_hs
+                .stage_objects(&[], &[meta], &owned_locs, now)
+                .await
+                .unwrap();
+
+            let scoped_ps = SharedScopedPackStore {
+                inner: dst_inner_ps.clone(),
+                shared_pack: shared_pid.clone(),
+                allowed_ranges: owned_entries.iter().map(|e| (e.offset, e.len)).collect(),
+                deny_stat: Cell::new(false),
+                trailer_eacces_hits: Cell::new(0),
+                full_read_eacces_hits: Cell::new(0),
+                range_reads: Cell::new(0),
+                write_calls: Cell::new(0),
+                tamper_offset: Cell::new(None),
+            };
+
+            let dst_vol = VolumeId("shared-dst".into());
+            let resp = pull_cowfs_snapshot_with_options(
+                &client,
+                "org/shared-reuse",
+                "v1",
+                &*dst_hs,
+                &scoped_ps,
+                &dst_vol,
+                Some("snap1"),
+                now,
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(crypto.clone()),
+                    initial_epoch: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.packs_pulled, 0, "authorized shared pack must be reused");
+            assert_eq!(scoped_ps.write_calls.get(), 0, "must not re-upload shared pack");
+            assert!(scoped_ps.full_read_eacces_hits.get() >= 1);
+            assert!(scoped_ps.trailer_eacces_hits.get() >= 1);
+            assert_eq!(scoped_ps.range_reads.get(), 2, "both owned blocks must be verified");
+
+            // Standalone ZK fsck on the restored volume also succeeds under trailer EACCES.
+            let zk = crate::fsck::verify_volume_zk(&*dst_hs, &scoped_ps, &dst_vol)
+                .await
+                .unwrap();
+            assert!(zk.ok, "zk fsck failed on shared pack volume: {:?}", zk.errors);
+
+            // `stat_pack -> Err(Errno::EACCES)` also reuses authorized blocks + verifies via fsck.
+            scoped_ps.deny_stat.set(true);
+            let resp2 = pull_cowfs_snapshot_with_options(
+                &client,
+                "org/shared-reuse",
+                "v1",
+                &*dst_hs,
+                &scoped_ps,
+                &dst_vol,
+                Some("snap2"),
+                Timespec { sec: now.sec + 1, nsec: 0 },
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(crypto.clone()),
+                    initial_epoch: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp2.packs_pulled, 0);
+            scoped_ps.deny_stat.set(false);
+
+            // Corrupting a byte inside an owned entry causes fsck to reject the restore with EIO.
+            scoped_ps
+                .tamper_offset
+                .set(Some(owned_entries[0].offset as usize + 40));
+            let err = pull_cowfs_snapshot_with_options(
+                &client,
+                "org/shared-reuse",
+                "v1",
+                &*dst_hs,
+                &scoped_ps,
+                &dst_vol,
+                Some("snap-bad"),
+                Timespec { sec: now.sec + 2, nsec: 0 },
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(crypto),
+                    initial_epoch: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Errno::EIO);
         })
         .unwrap();
     }

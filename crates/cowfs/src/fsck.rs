@@ -27,14 +27,14 @@ use cowtree::{
     KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KIND_DIR_INDEX, KIND_DIR_ITEM, KIND_EXTENT_DATA,
     KIND_INODE_ITEM, KIND_INODE_REF, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META, KIND_XATTR_ITEM,
     KeyEpoch, Node, PACK_ENC_FRAMING_BYTES, PACK_ENC_HEADER_BYTES, PACK_ENC_SALT_BYTES,
-    PACK_FLAG_ENC_AES256GCM, PackId, PackStore, PackTrailer, RAW_BLOCK_INO,
+    PACK_FLAG_ENC_AES256GCM, PACK_MAX_BYTES, PackId, PackStore, PackTrailer, RAW_BLOCK_INO,
     ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta, RootObject, TreeKey, VolumeCryptoContext,
     VolumeEncryptionMeta, VolumeEncryptionMode, digest_to_hex, inspect_outer_envelope_verified,
     is_encrypted_envelope, verify_block_digest,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha384};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use vfs::Result;
 
@@ -419,7 +419,23 @@ struct VerifiedPackMeta {
     entries: HashMap<Digest, PackEntryRecord>,
 }
 
-type VerifiedPackIndex = Option<VerifiedPackMeta>;
+enum VerifiedPackState {
+    /// Full `COWP` v2 trailer was readable and verified.
+    Full(VerifiedPackMeta),
+    /// Shared scoped pack where `stat_pack` / `read_pack_trailer` returned `Errno::EACCES`
+    /// because the pack holds foreign entries outside this volume's scope. Every referenced entry
+    /// owned by this volume is verified directly via `read_pack_range(offset, len)`.
+    ScopedShared {
+        pack_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]>,
+        seen_ordinals: HashSet<u64>,
+        seen_ranges: HashMap<Digest, (u32, u32)>,
+        byte_ranges: BTreeMap<u32, u32>,
+    },
+    /// Trailer read returned a non-`EACCES` error or failed validation (fail closed).
+    Failed,
+}
+
+type VerifiedPackIndex = VerifiedPackState;
 
 fn validate_strictly_ascending_edges(edges: &[(Digest, u8)]) -> bool {
     let mut prev: Option<Digest> = None;
@@ -542,6 +558,12 @@ fn validate_pack_trailer_mode(
                 pack_id.0, trailer.key_epoch
             ));
         }
+        if trailer.origin_lineage_id.is_zero() {
+            return Err(format!(
+                "pack {} has zero origin_lineage_id in encrypted volume",
+                pack_id.0
+            ));
+        }
         let mut entries = HashMap::with_capacity(trailer.entries.len());
         for (ordinal, e) in trailer.entries.iter().enumerate() {
             if e.flags != PACK_FLAG_ENC_AES256GCM {
@@ -588,6 +610,12 @@ fn validate_pack_trailer_mode(
             return Err(format!(
                 "pack {} has encrypted key_epoch {} in plaintext volume",
                 pack_id.0, trailer.key_epoch
+            ));
+        }
+        if !trailer.origin_lineage_id.is_zero() {
+            return Err(format!(
+                "pack {} has non-zero origin_lineage_id {} in plaintext volume",
+                pack_id.0, trailer.origin_lineage_id
             ));
         }
         let mut entries = HashMap::with_capacity(trailer.entries.len());
@@ -674,46 +702,52 @@ async fn ensure_pack_verified<P: PackStore>(
     verified_packs: &mut HashMap<PackId, VerifiedPackIndex>,
     report: &mut FsckReport,
 ) -> bool {
-    if verified_packs.contains_key(pack_id) {
-        return verified_packs.get(pack_id).and_then(|v| v.as_ref()).is_some();
+    if let Some(existing) = verified_packs.get(pack_id) {
+        return !matches!(existing, VerifiedPackState::Failed);
     }
     if verified_packs.len() == 8192 {
         verified_packs.clear();
     }
     report.packs_verified += 1;
-    let meta = match pack_store.read_pack_trailer(pack_id).await {
+    let state = match pack_store.read_pack_trailer(pack_id).await {
         Ok(trailer) => match validate_pack_trailer_mode(pack_id, &trailer, expect_encrypted) {
             Ok(mut m) => {
                 if expect_encrypted {
                     match verify_encrypted_pack_framing(pack_store, pack_id, &trailer).await {
                         Ok(salt) => {
                             m.pack_salt = salt;
-                            Some(m)
+                            VerifiedPackState::Full(m)
                         }
                         Err(msg) => {
                             report.errors.push(format!("{label}: {msg}"));
-                            None
+                            VerifiedPackState::Failed
                         }
                     }
                 } else {
-                    Some(m)
+                    VerifiedPackState::Full(m)
                 }
             }
             Err(msg) => {
                 report.errors.push(format!("{label}: {msg}"));
-                None
+                VerifiedPackState::Failed
             }
+        },
+        Err(Errno::EACCES) => VerifiedPackState::ScopedShared {
+            pack_salt: None,
+            seen_ordinals: HashSet::new(),
+            seen_ranges: HashMap::new(),
+            byte_ranges: BTreeMap::new(),
         },
         Err(e) => {
             report.errors.push(format!(
                 "{label}: pack {} trailer verification failed: {e:?}",
                 pack_id.0
             ));
-            None
+            VerifiedPackState::Failed
         }
     };
-    let ok = meta.is_some();
-    verified_packs.insert(pack_id.clone(), meta);
+    let ok = !matches!(state, VerifiedPackState::Failed);
+    verified_packs.insert(pack_id.clone(), state);
     ok
 }
 
@@ -1839,27 +1873,40 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
     {
         return None;
     }
-    let Some(Some(pack_meta)) = verified_packs.get(&loc.pack_id) else {
-        return None;
+    let full_expect = match verified_packs.get(&loc.pack_id) {
+        Some(VerifiedPackState::Full(pack_meta)) => {
+            let expected_ordinal = match pack_meta.entries.get(block_digest) {
+                Some(rec)
+                    if rec.offset == loc.offset
+                        && rec.len == loc.len
+                        && rec.raw_len == loc.raw_len
+                        && rec.flags == loc.flags =>
+                {
+                    rec.ordinal
+                }
+                _ => {
+                    report.errors.push(format!(
+                        "subvol {subvol_name}: block index entry disagrees with COWP v2 trailer in pack {}",
+                        loc.pack_id.0
+                    ));
+                    return None;
+                }
+            };
+            Some((pack_meta.key_epoch, pack_meta.pack_salt, expected_ordinal))
+        }
+        Some(VerifiedPackState::ScopedShared { .. }) => None,
+        Some(VerifiedPackState::Failed) | None => return None,
     };
-    let trailer_key_epoch = pack_meta.key_epoch;
-    let expected_pack_salt = pack_meta.pack_salt;
-    let expected_ordinal = match pack_meta.entries.get(block_digest) {
-        Some(rec)
-            if rec.offset == loc.offset
-                && rec.len == loc.len
-                && rec.raw_len == loc.raw_len
-                && rec.flags == loc.flags =>
-        {
-            rec.ordinal
-        }
-        _ => {
-            report.errors.push(format!(
-                "subvol {subvol_name}: block index entry disagrees with COWP v2 trailer in pack {}",
-                loc.pack_id.0
-            ));
-            return None;
-        }
+    let Some(range_end) = loc
+        .offset
+        .checked_add(loc.len)
+        .filter(|end| (*end as usize) <= PACK_MAX_BYTES)
+    else {
+        report.errors.push(format!(
+            "subvol {subvol_name}: block byte range exceeds PACK_MAX_BYTES in pack {}",
+            loc.pack_id.0
+        ));
+        return None;
     };
     match pack_store
         .read_pack_range(&loc.pack_id, loc.offset, loc.len)
@@ -1890,40 +1937,110 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
                     ));
                     return None;
                 }
-                if let Some(exp_salt) = expected_pack_salt
-                    && bytes[..salt_len] != exp_salt
-                {
-                    report.errors.push(format!(
-                        "subvol {subvol_name}: block pack_salt disagrees with pack {} shared salt",
-                        loc.pack_id.0
-                    ));
-                    return None;
-                }
+                let mut salt = [0u8; PACK_ENC_SALT_BYTES as usize];
+                salt.copy_from_slice(&bytes[..salt_len]);
                 let stored_ord =
                     u64::from_be_bytes(bytes[salt_len..hdr_len].try_into().unwrap());
-                if stored_ord != expected_ordinal {
-                    report.errors.push(format!(
-                        "subvol {subvol_name}: block_ordinal {stored_ord} disagrees with positional index {expected_ordinal} in pack {}",
-                        loc.pack_id.0
-                    ));
-                    return None;
-                }
+                let known_epoch = if let Some((trailer_key_epoch, expected_pack_salt, expected_ordinal)) =
+                    full_expect
+                {
+                    if let Some(exp_salt) = expected_pack_salt
+                        && salt != exp_salt
+                    {
+                        report.errors.push(format!(
+                            "subvol {subvol_name}: block pack_salt disagrees with pack {} shared salt",
+                            loc.pack_id.0
+                        ));
+                        return None;
+                    }
+                    if stored_ord != expected_ordinal {
+                        report.errors.push(format!(
+                            "subvol {subvol_name}: block_ordinal {stored_ord} disagrees with positional index {expected_ordinal} in pack {}",
+                            loc.pack_id.0
+                        ));
+                        return None;
+                    }
+                    Some(trailer_key_epoch)
+                } else {
+                    if let Some(VerifiedPackState::ScopedShared {
+                        pack_salt,
+                        seen_ordinals,
+                        seen_ranges,
+                        byte_ranges,
+                    }) = verified_packs.get_mut(&loc.pack_id)
+                    {
+                        match *pack_salt {
+                            Some(prev) if prev != salt => {
+                                report.errors.push(format!(
+                                    "subvol {subvol_name}: shared pack {} entry has mismatched pack_salt",
+                                    loc.pack_id.0
+                                ));
+                                return None;
+                            }
+                            None => *pack_salt = Some(salt),
+                            _ => {}
+                        }
+                        if let Some(&prev_range) = seen_ranges.get(block_digest) {
+                            if prev_range != (loc.offset, loc.len) {
+                                report.errors.push(format!(
+                                    "subvol {subvol_name}: shared pack {} entry range disagrees with prior verified location",
+                                    loc.pack_id.0
+                                ));
+                                return None;
+                            }
+                        } else {
+                            if !seen_ordinals.insert(stored_ord) {
+                                report.errors.push(format!(
+                                    "subvol {subvol_name}: shared pack {} contains duplicate encrypted block_ordinal {stored_ord}",
+                                    loc.pack_id.0
+                                ));
+                                return None;
+                            }
+                            let overlaps_prev = byte_ranges
+                                .range(..=loc.offset)
+                                .next_back()
+                                .is_some_and(|(_, &prev_end)| prev_end > loc.offset);
+                            let overlaps_next = byte_ranges
+                                .range(loc.offset..)
+                                .next()
+                                .is_some_and(|(&next_start, _)| range_end > next_start);
+                            if overlaps_prev || overlaps_next {
+                                report.errors.push(format!(
+                                    "subvol {subvol_name}: shared pack {} contains overlapping entry byte ranges",
+                                    loc.pack_id.0
+                                ));
+                                return None;
+                            }
+                            byte_ranges.insert(loc.offset, range_end);
+                            seen_ranges.insert(*block_digest, (loc.offset, loc.len));
+                        }
+                    }
+                    None
+                };
                 if let Some(ctx) = crypto.filter(|c| c.is_encrypted()) {
-                    // Wave E Medium 1: authenticate strictly under the pack's EXACT declared
-                    // `trailer.key_epoch` (never silently fall back to arbitrary historical epochs).
-                    match ctx.open_block(block_digest, &loc, &bytes, Some(trailer_key_epoch)) {
+                    // When the full trailer was readable, authenticate strictly under the pack's
+                    // exact declared `trailer.key_epoch` (Wave E Medium 1). For scoped shared
+                    // packs where `read_pack_trailer` returned `EACCES`, authenticate the AEAD
+                    // tag against the volume's authorized keyring (which binds lineage, epoch,
+                    // pack_salt, block_ordinal, flags, and raw_len in HKDF/AAD).
+                    match ctx.open_block(block_digest, &loc, &bytes, known_epoch) {
                         Ok(pt) => Some(pt.len() as u32),
                         Err(e) => {
+                            let detail = match known_epoch {
+                                Some(ep) => format!(" for declared trailer key_epoch {ep}"),
+                                None => " in scoped shared pack".to_string(),
+                            };
                             report.errors.push(format!(
-                                "subvol {subvol_name}: encrypted block AES-256-GCM authentication failed in pack {} for declared trailer key_epoch {trailer_key_epoch}: {e:?}",
+                                "subvol {subvol_name}: encrypted block AES-256-GCM authentication failed in pack {}{detail}: {e:?}",
                                 loc.pack_id.0
                             ));
                             None
                         }
                     }
                 } else {
-                    // Zero-knowledge mode: ciphertext SHA-384, shared pack_salt, positional
-                    // block_ordinal, and COWP v2 encrypted flags verified.
+                    // Zero-knowledge mode: ciphertext SHA-384, uniform pack_salt, block_ordinal
+                    // (exact positional when full trailer readable; distinct across entries in
+                    // scoped shared packs), and COWP v2 encrypted flags verified.
                     Some(loc.len.saturating_sub(PACK_ENC_FRAMING_BYTES))
                 }
             } else {
@@ -2060,6 +2177,12 @@ mod tests {
         trailer.extend_from_slice(b"COWP");
         trailer.extend_from_slice(&2u16.to_be_bytes());
         trailer.extend_from_slice(&key_epoch.to_be_bytes());
+        let origin_lineage_id = if key_epoch >= KEY_EPOCH_INITIAL {
+            cowtree::LineageId([0x11; 16])
+        } else {
+            cowtree::LineageId::ZERO
+        };
+        trailer.extend_from_slice(origin_lineage_id.as_slice());
         trailer.extend_from_slice(&(entries.len() as u32).to_be_bytes());
         let mut raw_locs = Vec::new();
         for &(data, raw_len, flags) in entries {
@@ -2884,6 +3007,433 @@ mod tests {
                 auth_ep.errors.iter().any(|e| e.contains("key_epoch 2")),
                 "unexpected wrong-epoch errors: {:?}",
                 auth_ep.errors
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn fsck_scoped_shared_pack_fallback_verifies_entries_and_fails_closed_on_faults() {
+        use std::cell::RefCell;
+
+        struct ScopedTrailerPackStore {
+            packs: RefCell<HashMap<PackId, Vec<u8>>>,
+            trailer_err: RefCell<HashMap<PackId, Errno>>,
+            allowed_ranges: RefCell<HashMap<PackId, Vec<(u32, u32)>>>,
+        }
+
+        impl PackStore for ScopedTrailerPackStore {
+            fn write_pack<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+                bytes: &'a [u8],
+            ) -> vfs::BoxFuture<'a, cowtree::PackMeta> {
+                Box::pin(async move {
+                    self.packs
+                        .borrow_mut()
+                        .insert(pack_id.clone(), bytes.to_vec());
+                    Ok(cowtree::PackMeta {
+                        pack_id: pack_id.clone(),
+                        size: bytes.len() as u32,
+                        entry_count: 1,
+                        created_at: Timespec { sec: 1, nsec: 0 },
+                    })
+                })
+            }
+            fn read_pack_range<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+                offset: u32,
+                len: u32,
+            ) -> vfs::BoxFuture<'a, Vec<u8>> {
+                Box::pin(async move {
+                    if let Some(ranges) = self.allowed_ranges.borrow().get(pack_id) {
+                        let req_end = offset.checked_add(len).ok_or(Errno::EIO)?;
+                        let ok = ranges
+                            .iter()
+                            .any(|&(s, l)| offset >= s && req_end <= s.saturating_add(l));
+                        if !ok {
+                            return Err(Errno::EACCES);
+                        }
+                    }
+                    let guard = self.packs.borrow();
+                    let data = guard.get(pack_id).ok_or(Errno::ENOENT)?;
+                    let start = offset as usize;
+                    let end = start.checked_add(len as usize).ok_or(Errno::EIO)?;
+                    Ok(data.get(start..end).ok_or(Errno::EIO)?.to_vec())
+                })
+            }
+            fn verify_pack_trailer<'a>(&'a self, pack_id: &'a PackId) -> vfs::BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    if let Some(&err) = self.trailer_err.borrow().get(pack_id) {
+                        return Err(err);
+                    }
+                    Ok(())
+                })
+            }
+            fn read_pack_trailer<'a>(
+                &'a self,
+                pack_id: &'a PackId,
+            ) -> vfs::BoxFuture<'a, PackTrailer> {
+                Box::pin(async move {
+                    if let Some(&err) = self.trailer_err.borrow().get(pack_id) {
+                        return Err(err);
+                    }
+                    let guard = self.packs.borrow();
+                    let data = guard.get(pack_id).ok_or(Errno::ENOENT)?;
+                    cowtree::pack::decode_pack_trailer(data)
+                })
+            }
+            fn stat_pack<'a>(&'a self, pack_id: &'a PackId) -> vfs::BoxFuture<'a, Option<u64>> {
+                Box::pin(async move {
+                    Ok(self.packs.borrow().get(pack_id).map(|b| b.len() as u64))
+                })
+            }
+            fn list_packs(&self) -> vfs::BoxFuture<'_, Vec<PackId>> {
+                Box::pin(async move { Ok(self.packs.borrow().keys().cloned().collect()) })
+            }
+            fn delete_pack<'a>(&'a self, pack_id: &'a PackId) -> vfs::BoxFuture<'a, ()> {
+                Box::pin(async move {
+                    self.packs.borrow_mut().remove(pack_id);
+                    Ok(())
+                })
+            }
+        }
+
+        vfs::now_or_never(async {
+            let now = Timespec { sec: 100, nsec: 0 };
+            let lineage = cowtree::LineageId([0x4c; 16]);
+            let dek = cowtree::VolumeDek::generate().unwrap();
+            let mut kr = cowtree::LineageKeyring::new();
+            kr.insert(lineage, 1, dek.clone()).unwrap();
+            let crypto =
+                VolumeCryptoContext::encrypted_rw(lineage, 1, std::sync::Arc::new(kr)).unwrap();
+            let pctx = cowtree::PackEncryptionCtx::new(lineage, 1, dek.clone()).unwrap();
+
+            let hs = MemoryHeadStore::new();
+            let ps = ScopedTrailerPackStore {
+                packs: RefCell::new(HashMap::new()),
+                trailer_err: RefCell::new(HashMap::new()),
+                allowed_ranges: RefCell::new(HashMap::new()),
+            };
+
+            let stage_two_block_root = |d1: Digest,
+                                        d2: Digest,
+                                        pid: PackId,
+                                        raw_pack: Vec<u8>,
+                                        locs: Vec<(Digest, cowtree::BlockLoc)>| {
+                let hs = &hs;
+                let ps = &ps;
+                let crypto = &crypto;
+                async move {
+                    let meta = ps.write_pack(&pid, &raw_pack).await.unwrap();
+                    hs.stage_objects(&[], &[meta], &locs, now).await.unwrap();
+                    let dir = InodeItem {
+                        file_type: FileType::Dir,
+                        mode: 0o755,
+                        nlink: 2,
+                        uid: 0,
+                        gid: 0,
+                        size: 0,
+                        generation: 1,
+                        rdev: None,
+                        symlink_target: None,
+                        atime: now,
+                        mtime: now,
+                        ctime: now,
+                        next_dir_index: 3,
+                        acl_present: false,
+                        default_acl_present: false,
+                    };
+                    let mk_file = || InodeItem {
+                        file_type: FileType::File,
+                        mode: 0o600,
+                        nlink: 1,
+                        uid: 0,
+                        gid: 0,
+                        size: 4096,
+                        generation: 1,
+                        rdev: None,
+                        symlink_target: None,
+                        atime: now,
+                        mtime: now,
+                        ctime: now,
+                        next_dir_index: 1,
+                        acl_present: false,
+                        default_acl_present: false,
+                    };
+                    let mut entries = vec![
+                        cowtree::LeafEntry {
+                            key: TreeKey::inode_item(ROOT_INO),
+                            value: dir.encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::dir_item(ROOT_INO, "a"),
+                            value: DirItemValue {
+                                child_ino: 2,
+                                child_gen: 1,
+                                file_type: FileType::File,
+                                dir_index: 1,
+                            }
+                            .encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::dir_index(ROOT_INO, 1),
+                            value: DirIndexValue {
+                                child_ino: 2,
+                                child_gen: 1,
+                                file_type: FileType::File,
+                                name: "a".into(),
+                            }
+                            .encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::dir_item(ROOT_INO, "b"),
+                            value: DirItemValue {
+                                child_ino: 3,
+                                child_gen: 1,
+                                file_type: FileType::File,
+                                dir_index: 2,
+                            }
+                            .encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::dir_index(ROOT_INO, 2),
+                            value: DirIndexValue {
+                                child_ino: 3,
+                                child_gen: 1,
+                                file_type: FileType::File,
+                                name: "b".into(),
+                            }
+                            .encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::inode_item(2),
+                            value: mk_file().encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::inode_ref(2, ROOT_INO, "a"),
+                            value: vec![],
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::extent_data(2, 0),
+                            value: ExtentDataValue::Extent {
+                                digest: d1,
+                                len: 4096,
+                                block_offset: 0,
+                            }
+                            .encode()
+                            .unwrap(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::inode_item(3),
+                            value: mk_file().encode(),
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::inode_ref(3, ROOT_INO, "b"),
+                            value: vec![],
+                        },
+                        cowtree::LeafEntry {
+                            key: TreeKey::extent_data(3, 0),
+                            value: ExtentDataValue::Extent {
+                                digest: d2,
+                                len: 4096,
+                                block_offset: 0,
+                            }
+                            .encode()
+                            .unwrap(),
+                        },
+                    ];
+                    entries.sort_by(|a, b| a.key.cmp(&b.key));
+                    let leaf = Node::Leaf { entries };
+                    let (ld, lb) = crypto.encode_node(&leaf).unwrap();
+                    let mut subvols = std::collections::BTreeMap::new();
+                    subvols.insert("@".to_string(), ld);
+                    let mut levels = std::collections::BTreeMap::new();
+                    levels.insert("@".to_string(), 0u8);
+                    let root = RootObject {
+                        format_version: COWFS_FORMAT_VERSION,
+                        features: 0,
+                        volume_uuid: "shared-fsck".into(),
+                        subvols,
+                        next_ino: 4,
+                        generation: 1,
+                        parent_root: None,
+                        allocated_bytes: 8192,
+                        inode_count: 3,
+                    };
+                    let (rd, rb) = crypto.encode_root_with_levels(&root, &levels).unwrap();
+                    hs.stage_objects(&[(ld, lb), (rd, rb)], &[], &[], now)
+                        .await
+                        .unwrap();
+                    rd
+                }
+            };
+
+            // 1. Valid shared encrypted pack (entries 0 & 2 owned; entry 1 foreign), trailer
+            //    returns EACCES -> both ZK and authenticated fsck succeed via per-entry range reads.
+            let built = cowtree::encode_encrypted_pack(
+                &pctx,
+                &[&vec![0x11; 4096], &vec![0x22; 4096], &vec![0x33; 4096]],
+            )
+            .unwrap();
+            let loc0 = built.locations[0].clone();
+            let loc2 = built.locations[2].clone();
+            ps.trailer_err
+                .borrow_mut()
+                .insert(built.pack_id.clone(), Errno::EACCES);
+            ps.allowed_ranges.borrow_mut().insert(
+                built.pack_id.clone(),
+                vec![(loc0.1.offset, loc0.1.len), (loc2.1.offset, loc2.1.len)],
+            );
+            let r_ok = stage_two_block_root(
+                loc0.0,
+                loc2.0,
+                built.pack_id.clone(),
+                built.bytes.clone(),
+                vec![loc0.clone(), loc2.clone()],
+            )
+            .await;
+            let zk_ok = verify_root_reachable_zk(&hs, &ps, "shared-ok", 1, r_ok)
+                .await
+                .unwrap();
+            assert!(zk_ok.ok, "zk fsck should pass on valid shared pack: {:?}", zk_ok.errors);
+            let auth_ok =
+                verify_root_reachable_with_crypto(&hs, &ps, "shared-ok", 1, r_ok, Some(&crypto))
+                    .await
+                    .unwrap();
+            assert!(
+                auth_ok.ok,
+                "authenticated fsck should pass on valid shared pack: {:?}",
+                auth_ok.errors
+            );
+
+            // 2. Non-EACCES trailer error (EIO) still fails closed.
+            ps.trailer_err
+                .borrow_mut()
+                .insert(built.pack_id.clone(), Errno::EIO);
+            assert!(
+                !verify_root_reachable_zk(&hs, &ps, "shared-eio", 1, r_ok)
+                    .await
+                    .unwrap()
+                    .ok
+            );
+
+            // 3. EACCES on a referenced entry's own byte range fails closed.
+            ps.trailer_err
+                .borrow_mut()
+                .insert(built.pack_id.clone(), Errno::EACCES);
+            ps.allowed_ranges
+                .borrow_mut()
+                .insert(built.pack_id.clone(), vec![(loc0.1.offset, loc0.1.len)]);
+            assert!(
+                !verify_root_reachable_with_crypto(&hs, &ps, "shared-denied-entry", 1, r_ok, Some(&crypto))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+
+            // 4. Mismatched `pack_salt` across 2 entries in a shared pack fails closed in BOTH modes.
+            let salt_a = [0xAAu8; PACK_ENC_SALT_BYTES as usize];
+            let salt_b = [0xBBu8; PACK_ENC_SALT_BYTES as usize];
+            let e_a = cowtree::seal_encrypted_pack_block(&pctx, &salt_a, 0, 0, &vec![0x44; 4096])
+                .unwrap();
+            let e_b = cowtree::seal_encrypted_pack_block(&pctx, &salt_b, 1, 0, &vec![0x55; 4096])
+                .unwrap();
+            let (pid_ms, bytes_ms, locs_ms) = build_raw_cowp_pack(
+                1,
+                &[
+                    (&e_a.1, 0, PACK_FLAG_ENC_AES256GCM),
+                    (&e_b.1, 0, PACK_FLAG_ENC_AES256GCM),
+                ],
+            );
+            ps.trailer_err
+                .borrow_mut()
+                .insert(pid_ms.clone(), Errno::EACCES);
+            let r_ms = stage_two_block_root(
+                locs_ms[0].0,
+                locs_ms[1].0,
+                pid_ms,
+                bytes_ms,
+                locs_ms,
+            )
+            .await;
+            let zk_ms = verify_root_reachable_zk(&hs, &ps, "shared-salt", 1, r_ms)
+                .await
+                .unwrap();
+            assert!(!zk_ms.ok && zk_ms.errors.iter().any(|e| e.contains("pack_salt")));
+            assert!(
+                !verify_root_reachable_with_crypto(&hs, &ps, "shared-salt", 1, r_ms, Some(&crypto))
+                    .await
+                    .unwrap()
+                    .ok
+            );
+
+            // 5. Duplicate `block_ordinal` across 2 distinct entries in a shared pack fails closed.
+            let e_dup_a =
+                cowtree::seal_encrypted_pack_block(&pctx, &salt_a, 0, 0, &vec![0x65; 4096])
+                    .unwrap();
+            let e_dup = cowtree::seal_encrypted_pack_block(&pctx, &salt_a, 0, 0, &vec![0x66; 4096])
+                .unwrap();
+            let (pid_do, bytes_do, locs_do) = build_raw_cowp_pack(
+                1,
+                &[
+                    (&e_dup_a.1, 0, PACK_FLAG_ENC_AES256GCM),
+                    (&e_dup.1, 0, PACK_FLAG_ENC_AES256GCM),
+                ],
+            );
+            ps.trailer_err
+                .borrow_mut()
+                .insert(pid_do.clone(), Errno::EACCES);
+            let r_do = stage_two_block_root(
+                locs_do[0].0,
+                locs_do[1].0,
+                pid_do,
+                bytes_do,
+                locs_do,
+            )
+            .await;
+            let zk_do = verify_root_reachable_zk(&hs, &ps, "shared-dup-ord", 1, r_do)
+                .await
+                .unwrap();
+            assert!(!zk_do.ok && zk_do.errors.iter().any(|e| e.contains("block_ordinal")));
+
+            // 6. Corrupted AES-256-GCM tag (with recomputed SHA-384) fails closed when keyed.
+            let mut bad_ct = e_a.1.clone();
+            *bad_ct.last_mut().unwrap() ^= 0x80;
+            let e_good2 =
+                cowtree::seal_encrypted_pack_block(&pctx, &salt_a, 2, 0, &vec![0x77; 4096])
+                    .unwrap();
+            let (pid_tag, bytes_tag, locs_tag) = build_raw_cowp_pack(
+                1,
+                &[
+                    (&bad_ct, 0, PACK_FLAG_ENC_AES256GCM),
+                    (&e_good2.1, 0, PACK_FLAG_ENC_AES256GCM),
+                ],
+            );
+            ps.trailer_err
+                .borrow_mut()
+                .insert(pid_tag.clone(), Errno::EACCES);
+            let r_tag = stage_two_block_root(
+                locs_tag[0].0,
+                locs_tag[1].0,
+                pid_tag,
+                bytes_tag,
+                locs_tag,
+            )
+            .await;
+            let auth_tag =
+                verify_root_reachable_with_crypto(&hs, &ps, "shared-bad-tag", 1, r_tag, Some(&crypto))
+                    .await
+                    .unwrap();
+            assert!(
+                !auth_tag.ok
+                    && auth_tag
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("AES-256-GCM authentication failed")),
+                "expected AEAD failure in scoped shared pack: {:?}",
+                auth_tag.errors
             );
         })
         .unwrap();

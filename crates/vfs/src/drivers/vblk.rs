@@ -26,9 +26,10 @@ use std::rc::Rc;
 /// Prefix carried in `Metadata::rdev` for `/dev/vdN` volume devices registered in `DevTmpFs`.
 pub const VBLK_RDEV_PREFIX: &str = "vblk:";
 
-/// Maximum JSON ioctl payload accepted by `/dev/vdN` (`1 MiB`, contract §2.16 bounded payloads;
-/// sized to carry multi-recipient PQC `KeyEpochUpdate` manifests on `COWFS_IOC_OCI_PULL`).
-pub const VBLK_IOCTL_PAYLOAD_MAX: usize = 1024 * 1024;
+/// Maximum JSON ioctl payload accepted by `/dev/vdN` (`10 MiB`, contract §2.16 bounded payloads;
+/// sized to carry full ABI-permitted 512-recipient PQC `KeyEpochUpdate` manifests plus a sealed
+/// keyring on `COWFS_IOC_OCI_PULL`).
+pub const VBLK_IOCTL_PAYLOAD_MAX: usize = 10 * 1024 * 1024;
 
 /// Format the `rdev` tag for a `/dev/vdN` node (`"vblk:vd0"`).
 pub fn vblk_rdev(name: &str) -> String {
@@ -1366,18 +1367,32 @@ mod tests {
     }
 
     #[test]
-    fn h8_vblk_ioctl_payload_limit_accepts_large_initial_epoch_and_caps_at_1mib() {
-        assert_eq!(VBLK_IOCTL_PAYLOAD_MAX, 1024 * 1024);
+    fn h8_vblk_ioctl_payload_limit_accepts_512_wrap_initial_epoch_and_caps_at_10mib() {
+        assert_eq!(VBLK_IOCTL_PAYLOAD_MAX, 10 * 1024 * 1024);
         let lin = abi::LineageId([0x42; 16]);
-        let wraps: Vec<abi::StoredDekWrap> = (0u16..16)
+        // Realistic ML-KEM-1024 ciphertext (2092 B b64) + ML-DSA-87 signature (6172 B b64) wraps
+        // for all 512 ABI-permitted recipients (~4.5 MiB total JSON payload).
+        let kem_ct_b64 = "k".repeat(2092);
+        let sig_b64 = "s".repeat(6172);
+        let wrap_json = format!(
+            r#"{{"v":2,"alg":"ML-KEM-1024+AES-256-GCM+ML-DSA-87","ct":"{kem_ct_b64}","sig":"{sig_b64}"}}"#
+        );
+        let wraps: Vec<abi::StoredDekWrap> = (0..abi::remote_volume::MAX_DEK_WRAPS_PER_UPDATE)
             .map(|i| abi::StoredDekWrap {
                 recipient_kid_hex: format!("{i:096x}"),
                 granter_kid_hex: "b".repeat(96),
                 origin_lineage_id: lin,
                 key_epoch: 1,
-                wrap_json: format!(r#"{{"v":2,"blob":"{}"}}"#, "x".repeat(8 * 1024)),
+                wrap_json: wrap_json.clone(),
             })
             .collect();
+        let update = abi::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 1,
+            wraps,
+            sealed_keyring: vec![0xab; 4096],
+        };
+        assert!(update.validate().is_ok());
         let req = CowfsOciPullReq {
             reference: "org/app:v1".into(),
             snapshot_name: None,
@@ -1385,16 +1400,14 @@ mod tests {
             trust_json: None,
             allow_unsigned_dev: true,
             allow_public_unencrypted: false,
-            initial_epoch: Some(abi::KeyEpochUpdate {
-                origin_lineage_id: lin,
-                new_key_epoch: 1,
-                wraps,
-                sealed_keyring: vec![0xab; 1024],
-            }),
+            initial_epoch: Some(update),
         };
         let payload = serde_json::to_vec(&req).unwrap();
-        assert!(payload.len() > 64 * 1024, "expected payload > 64 KiB, got {}", payload.len());
-        assert!(payload.len() < VBLK_IOCTL_PAYLOAD_MAX);
+        assert!(
+            payload.len() > 4 * 1024 * 1024 && payload.len() < VBLK_IOCTL_PAYLOAD_MAX,
+            "expected 512-wrap payload in (4 MiB, 10 MiB), got {}",
+            payload.len()
+        );
 
         let dev = DummyVolDev;
         crate::now_or_never(async {
@@ -1413,7 +1426,7 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, Errno::ENOTCONN);
 
-            // Payload strictly above 1 MiB fails closed with E2BIG.
+            // Payload strictly above 10 MiB fails closed with E2BIG.
             let oversized = vec![b' '; VBLK_IOCTL_PAYLOAD_MAX + 1];
             let err = VblkRegistry::dispatch_volume_ioctl(
                 &dev,

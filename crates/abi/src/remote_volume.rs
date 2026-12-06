@@ -1022,6 +1022,10 @@ pub struct PackTrailer {
     pub version: u16,
     /// Key epoch for encrypted packs (`0` = plaintext in Wave A; `> 0` = AES-256-GCM in Wave E).
     pub key_epoch: u32,
+    /// Authoritative 16-byte origin lineage ID bound inside the `COWP` v2 wire trailer
+    /// (`LineageId::ZERO` for unencrypted packs; strictly non-zero for AES-256-GCM packs).
+    #[serde(default)]
+    pub origin_lineage_id: LineageId,
     pub entries: Vec<PackIndexEntry>,
     pub trailer_sha384: Digest,
 }

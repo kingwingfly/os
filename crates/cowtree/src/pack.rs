@@ -4,7 +4,7 @@
 //! - `[0..payload_end]`: concatenated block payloads (each `<= 1 MiB` plaintext, or
 //!   `<= 1 MiB + 256` when encrypted under Wave E `PACK_FLAG_ENC_AES256GCM`)
 //! - `[payload_end..trailer_end]`: trailer index:
-//!   `magic[4] ("COWP") || version[2] (2 BE) || key_epoch[4] (u32 BE; 0 = plaintext) || count[4] (BE) || entries[count * 62]`
+//!   `magic[4] ("COWP") || version[2] (2 BE) || key_epoch[4] (u32 BE; 0 = plaintext) || origin_lineage_id[16] (all zero when plaintext; non-zero when encrypted) || count[4] (BE) || entries[count * 62]`
 //!   where each entry is `digest[48] || offset[4] || len[4] || raw_len[4] || flags[2]`.
 //! - `[trailer_end..pack_end]` (56-byte footer):
 //!   `trailer_len[4] (BE) || trailer_sha384[48] || footer_magic[4] ("COWP")`.
@@ -23,7 +23,7 @@ use abi::Errno;
 use std::collections::HashMap;
 use vfs::Result;
 
-pub const PACK_TRAILER_HEADER_BYTES: usize = 14;
+pub const PACK_TRAILER_HEADER_BYTES: usize = 30;
 pub const PACK_INDEX_ENTRY_BYTES: usize = 62;
 pub const PACK_FOOTER_BYTES: usize = 56;
 
@@ -92,6 +92,8 @@ pub struct BuiltPack {
     pub pack_id: PackId,
     /// `0` for `PublicUnencrypted` packs; `>= 1` for Wave E AES-256-GCM encrypted packs.
     pub key_epoch: KeyEpoch,
+    /// `LineageId::ZERO` for `PublicUnencrypted` packs; non-zero origin lineage for encrypted packs.
+    pub origin_lineage_id: LineageId,
     pub bytes: Vec<u8>,
     pub entries: Vec<PackIndexEntry>,
     pub locations: Vec<(Digest, BlockLoc)>,
@@ -120,7 +122,7 @@ impl PackBuilder {
     /// Construct a `PackBuilder` configured for optional Wave E IND-CPA pack encryption.
     pub fn with_encryption(enc: Option<&PackEncryptionCtx>) -> Result<Self> {
         if let Some(ctx) = enc
-            && ctx.key_epoch < KEY_EPOCH_INITIAL
+            && (ctx.key_epoch < KEY_EPOCH_INITIAL || ctx.origin_lineage_id.is_zero())
         {
             return Err(Errno::EINVAL);
         }
@@ -288,11 +290,13 @@ impl PackBuilder {
         if self.streaming {
             self.seen.clear();
         }
-        let key_epoch = self
+        let (key_epoch, origin_lineage_id) = self
             .encryption
             .as_ref()
-            .map_or(KEY_EPOCH_UNENCRYPTED, |c| c.key_epoch);
-        let built = encode_pack_parts(payload, entries, key_epoch)?;
+            .map_or((KEY_EPOCH_UNENCRYPTED, LineageId::ZERO), |c| {
+                (c.key_epoch, c.origin_lineage_id)
+            });
+        let built = encode_pack_parts(payload, entries, key_epoch, origin_lineage_id)?;
         self.finished.push(built);
         Ok(())
     }
@@ -375,6 +379,10 @@ impl<'a> PackReader<'a> {
         self.trailer.key_epoch
     }
 
+    pub fn origin_lineage_id(&self) -> LineageId {
+        self.trailer.origin_lineage_id
+    }
+
     pub fn len(&self) -> usize {
         self.trailer.entries.len()
     }
@@ -397,6 +405,11 @@ impl<'a> PackReader<'a> {
             .checked_add(entry.len as usize)
             .ok_or(Errno::EIO)?;
         let stored = self.bytes.get(start..end).ok_or(Errno::EIO)?;
+        if let Some(ctx) = enc
+            && ctx.origin_lineage_id != self.trailer.origin_lineage_id
+        {
+            return Err(Errno::EIO);
+        }
         Self::open_block(stored, entry, self.trailer.key_epoch, Some(index as u64), enc)
     }
 
@@ -489,13 +502,13 @@ pub fn encode_pack(blocks: &[(Digest, Vec<u8>)]) -> Result<BuiltPack> {
         payload.extend_from_slice(bytes);
         entries.push(entry);
     }
-    encode_pack_parts(payload, entries, KEY_EPOCH_UNENCRYPTED)
+    encode_pack_parts(payload, entries, KEY_EPOCH_UNENCRYPTED, LineageId::ZERO)
 }
 
 /// Encode a slice of plaintext blocks into a single `<= 8 MiB` IND-CPA encrypted `COWP` v2 pack
 /// under a fresh random 256-bit `pack_salt` (`flags = PACK_FLAG_ENC_AES256GCM`, `raw_len = 0`).
 pub fn encode_encrypted_pack(ctx: &PackEncryptionCtx, blocks: &[&[u8]]) -> Result<BuiltPack> {
-    if ctx.key_epoch < KEY_EPOCH_INITIAL {
+    if ctx.key_epoch < KEY_EPOCH_INITIAL || ctx.origin_lineage_id.is_zero() {
         return Err(Errno::EINVAL);
     }
     let pack_salt = generate_pack_salt()?;
@@ -518,17 +531,41 @@ pub fn encode_encrypted_pack(ctx: &PackEncryptionCtx, blocks: &[&[u8]]) -> Resul
         payload.extend_from_slice(&stored);
         entries.push(entry);
     }
-    encode_pack_parts(payload, entries, ctx.key_epoch)
+    encode_pack_parts(payload, entries, ctx.key_epoch, ctx.origin_lineage_id)
+}
+
+fn validate_trailer_lineage(
+    key_epoch: KeyEpoch,
+    origin_lineage_id: LineageId,
+    invalid_err: Errno,
+) -> Result<()> {
+    if key_epoch >= KEY_EPOCH_INITIAL {
+        if origin_lineage_id.is_zero() {
+            return Err(invalid_err);
+        }
+    } else if !origin_lineage_id.is_zero() {
+        return Err(invalid_err);
+    }
+    Ok(())
 }
 
 fn encode_pack_parts(
     mut payload: Vec<u8>,
     entries: Vec<PackIndexEntry>,
     key_epoch: KeyEpoch,
+    origin_lineage_id: LineageId,
 ) -> Result<BuiltPack> {
+    validate_trailer_lineage(key_epoch, origin_lineage_id, Errno::EINVAL)?;
     let payload_limit = u32::try_from(payload.len()).map_err(|_| Errno::EFBIG)?;
     for entry in &entries {
         validate_v2_pack_entry(entry, key_epoch, Errno::EFBIG, Errno::EINVAL)?;
+        if entry.flags & PACK_FLAG_ENC_AES256GCM != 0 {
+            if origin_lineage_id.is_zero() {
+                return Err(Errno::EINVAL);
+            }
+        } else if !origin_lineage_id.is_zero() {
+            return Err(Errno::EINVAL);
+        }
         let end = entry.offset.checked_add(entry.len).ok_or(Errno::EFBIG)?;
         if end > payload_limit {
             return Err(Errno::EINVAL);
@@ -543,6 +580,7 @@ fn encode_pack_parts(
     trailer.extend_from_slice(&PACK_MAGIC);
     trailer.extend_from_slice(&PACK_VERSION.to_be_bytes());
     trailer.extend_from_slice(&key_epoch.to_be_bytes());
+    trailer.extend_from_slice(origin_lineage_id.as_slice());
     let count = u32::try_from(entries.len()).map_err(|_| Errno::EFBIG)?;
     trailer.extend_from_slice(&count.to_be_bytes());
     for entry in &entries {
@@ -583,6 +621,7 @@ fn encode_pack_parts(
     Ok(BuiltPack {
         pack_id,
         key_epoch,
+        origin_lineage_id,
         bytes: payload,
         entries,
         locations,
@@ -635,11 +674,14 @@ pub fn decode_pack_trailer_bytes(
         trailer_bytes[8],
         trailer_bytes[9],
     ]);
+    let origin_lineage_id =
+        LineageId::from_slice(&trailer_bytes[10..26]).map_err(|_| Errno::EIO)?;
+    validate_trailer_lineage(key_epoch, origin_lineage_id, Errno::EIO)?;
     let count = u32::from_be_bytes([
-        trailer_bytes[10],
-        trailer_bytes[11],
-        trailer_bytes[12],
-        trailer_bytes[13],
+        trailer_bytes[26],
+        trailer_bytes[27],
+        trailer_bytes[28],
+        trailer_bytes[29],
     ]) as usize;
     let expected_len = PACK_TRAILER_HEADER_BYTES
         .checked_add(
@@ -673,6 +715,13 @@ pub fn decode_pack_trailer_bytes(
             flags,
         };
         validate_v2_pack_entry(&entry, key_epoch, Errno::EIO, Errno::EIO)?;
+        if entry.flags & PACK_FLAG_ENC_AES256GCM != 0 {
+            if origin_lineage_id.is_zero() {
+                return Err(Errno::EIO);
+            }
+        } else if !origin_lineage_id.is_zero() {
+            return Err(Errno::EIO);
+        }
         let end = offset.checked_add(len).ok_or(Errno::EIO)?;
         if end > payload_limit {
             return Err(Errno::EIO);
@@ -683,6 +732,7 @@ pub fn decode_pack_trailer_bytes(
         magic,
         version,
         key_epoch,
+        origin_lineage_id,
         entries,
         trailer_sha384: expected_sha384,
     })
@@ -714,7 +764,7 @@ mod tests {
 
     #[test]
     fn pack_builder_splits_at_8mib_and_verifies_cowp_v2_trailer() {
-        assert_eq!(PACK_TRAILER_HEADER_BYTES, 14);
+        assert_eq!(PACK_TRAILER_HEADER_BYTES, 30);
         assert_eq!(PACK_INDEX_ENTRY_BYTES, 62);
         assert_eq!(PACK_FOOTER_BYTES, 56);
 
@@ -737,6 +787,8 @@ mod tests {
             assert_eq!(trailer.magic, PACK_MAGIC);
             assert_eq!(trailer.version, PACK_VERSION);
             assert_eq!(trailer.key_epoch, 0);
+            assert_eq!(trailer.origin_lineage_id, LineageId::ZERO);
+            assert_eq!(p.origin_lineage_id, LineageId::ZERO);
             for e in &trailer.entries {
                 assert_eq!(e.flags, 0);
                 assert_eq!(e.raw_len, e.len);
@@ -751,10 +803,12 @@ mod tests {
 
     #[test]
     fn cowp_v2_trailer_accepts_wave_e_encrypted_entries_and_rejects_bad_flags() {
+        let lineage = LineageId([0x9a; 16]);
         let mut trailer = Vec::with_capacity(PACK_TRAILER_HEADER_BYTES + PACK_INDEX_ENTRY_BYTES);
         trailer.extend_from_slice(&PACK_MAGIC);
         trailer.extend_from_slice(&PACK_VERSION.to_be_bytes());
         trailer.extend_from_slice(&7u32.to_be_bytes()); // key_epoch = 7
+        trailer.extend_from_slice(lineage.as_slice()); // origin_lineage_id (non-zero for encrypted)
         trailer.extend_from_slice(&1u32.to_be_bytes()); // count = 1
         let dig = CasDigest([0x42; 48]);
         let enc_len = EXTENT_MAX_BYTES + PACK_ENC_FRAMING_BYTES;
@@ -767,9 +821,61 @@ mod tests {
         let decoded =
             decode_pack_trailer_bytes(&trailer, sha384(&trailer), enc_len).unwrap();
         assert_eq!(decoded.key_epoch, 7);
+        assert_eq!(decoded.origin_lineage_id, lineage);
         assert_eq!(decoded.entries[0].flags, PACK_FLAG_ENC_AES256GCM);
         assert_eq!(decoded.entries[0].len, enc_len);
         assert_eq!(decoded.entries[0].raw_len, 0);
+
+        // JSON serde round-trip preserves `origin_lineage_id` and defaults cleanly when omitted.
+        let json = serde_json::to_string(&decoded).unwrap();
+        let roundtrip: PackTrailer = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, decoded);
+        let mut val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        val.as_object_mut().unwrap().remove("origin_lineage_id");
+        let defaulted: PackTrailer = serde_json::from_value(val).unwrap();
+        assert_eq!(defaulted.origin_lineage_id, LineageId::ZERO);
+
+        // Encrypted pack with zero `origin_lineage_id` rejected with EIO.
+        let mut zero_lineage = trailer.clone();
+        zero_lineage[10..26].copy_from_slice(&[0u8; 16]);
+        assert_eq!(
+            decode_pack_trailer_bytes(&zero_lineage, sha384(&zero_lineage), enc_len),
+            Err(Errno::EIO)
+        );
+
+        // Unencrypted pack with non-zero `origin_lineage_id` rejected with EIO.
+        let mut plain_nonzero_lineage =
+            Vec::with_capacity(PACK_TRAILER_HEADER_BYTES + PACK_INDEX_ENTRY_BYTES);
+        plain_nonzero_lineage.extend_from_slice(&PACK_MAGIC);
+        plain_nonzero_lineage.extend_from_slice(&PACK_VERSION.to_be_bytes());
+        plain_nonzero_lineage.extend_from_slice(&0u32.to_be_bytes()); // key_epoch = 0
+        plain_nonzero_lineage.extend_from_slice(lineage.as_slice()); // forbidden on plaintext
+        plain_nonzero_lineage.extend_from_slice(&1u32.to_be_bytes());
+        plain_nonzero_lineage.extend_from_slice(dig.as_slice());
+        plain_nonzero_lineage.extend_from_slice(&0u32.to_be_bytes());
+        plain_nonzero_lineage.extend_from_slice(&64u32.to_be_bytes());
+        plain_nonzero_lineage.extend_from_slice(&64u32.to_be_bytes());
+        plain_nonzero_lineage.extend_from_slice(&0u16.to_be_bytes());
+        assert_eq!(
+            decode_pack_trailer_bytes(
+                &plain_nonzero_lineage,
+                sha384(&plain_nonzero_lineage),
+                64
+            ),
+            Err(Errno::EIO)
+        );
+
+        // Legacy 14-byte trailer header (missing `origin_lineage_id`) rejected with EIO.
+        let mut legacy = Vec::with_capacity(14 + PACK_INDEX_ENTRY_BYTES);
+        legacy.extend_from_slice(&PACK_MAGIC);
+        legacy.extend_from_slice(&PACK_VERSION.to_be_bytes());
+        legacy.extend_from_slice(&7u32.to_be_bytes());
+        legacy.extend_from_slice(&1u32.to_be_bytes());
+        legacy.extend_from_slice(&trailer[PACK_TRAILER_HEADER_BYTES..]);
+        assert_eq!(
+            decode_pack_trailer_bytes(&legacy, sha384(&legacy), enc_len),
+            Err(Errno::EIO)
+        );
 
         // Non-zero raw_len on encrypted entry rejected.
         let mut nonzero_raw = trailer.clone();
@@ -853,9 +959,11 @@ mod tests {
 
         for pack in &packs {
             assert_eq!(pack.key_epoch, 3);
+            assert_eq!(pack.origin_lineage_id, lineage);
             assert_eq!(pack.pack_id.0, digest_to_hex(&sha384(&pack.bytes)));
             let reader = PackReader::from_bytes(&pack.bytes).unwrap();
             assert_eq!(reader.key_epoch(), 3);
+            assert_eq!(reader.origin_lineage_id(), lineage);
             assert!(!reader.is_empty());
 
             let first_salt: [u8; 32] = pack.bytes[0..32].try_into().unwrap();
@@ -900,14 +1008,36 @@ mod tests {
             Err(Errno::EIO)
         );
 
-        // encode_encrypted_pack round-trip + by-digest lookup.
+        // encode_encrypted_pack round-trip + by-digest lookup + lineage mismatch / zero rejection.
         let single = encode_encrypted_pack(&ctx, &[b"alpha", b"beta", b"alpha"]).unwrap();
+        assert_eq!(single.origin_lineage_id, lineage);
         assert_ne!(single.entries[0].digest, single.entries[2].digest);
         let sr = PackReader::from_bytes(&single.bytes).unwrap();
+        assert_eq!(sr.origin_lineage_id(), lineage);
         assert_eq!(
             sr.read_block_by_digest(&single.entries[1].digest, Some(&ctx))
                 .unwrap(),
             b"beta"
+        );
+        let other_ctx = PackEncryptionCtx::new(
+            LineageId([0x88; 16]),
+            3,
+            crate::crypto::VolumeDek::generate().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sr.read_entry(0, Some(&other_ctx)), Err(Errno::EIO));
+        let bad_zero_ctx = PackEncryptionCtx {
+            origin_lineage_id: LineageId::ZERO,
+            key_epoch: 3,
+            dek: crate::crypto::VolumeDek::generate().unwrap(),
+        };
+        assert_eq!(
+            PackBuilder::with_encryption(Some(&bad_zero_ctx)).err(),
+            Some(Errno::EINVAL)
+        );
+        assert_eq!(
+            encode_encrypted_pack(&bad_zero_ctx, &[b"alpha"]).err(),
+            Some(Errno::EINVAL)
         );
     }
 }
