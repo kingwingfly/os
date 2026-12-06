@@ -1,15 +1,19 @@
-
 import { strict as assert } from 'node:assert';
 import { timingSafeEqual } from 'node:crypto';
 import test from 'node:test';
-import { MountRelay, mountRoute } from './mount-relay.js';
+import { MAX_RELAY_FRAME_BYTES, MountRelay, mountRoute } from './mount-relay.js';
 
 // workerd extends SubtleCrypto with this primitive.
 crypto.subtle.timingSafeEqual ??= timingSafeEqual;
 
+function randomSaltB64Url() {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+}
+
 function storage() {
   const records = new Map();
   return {
+    records,
     get: async key => structuredClone(records.get(key)),
     put: async (key, value) => records.set(key, structuredClone(value)),
     setAlarm: async () => {},
@@ -22,9 +26,11 @@ function request(path, args, uid = 7) {
   });
 }
 
-test('publish recovers a lost configure response and only prunes authoritative inactivity', async () => {
-  const peer = new MountRelay({ storage: storage() }, {});
-  const account = new MountRelay({ storage: storage() }, {});
+test('publish recovers a lost configure response, stores only public export_salt, and rejects passwords', async () => {
+  const peerStore = storage();
+  const accountStore = storage();
+  const peer = new MountRelay({ storage: peerStore }, {});
+  const account = new MountRelay({ storage: accountStore }, {});
   let interrupted = true;
   let status;
   account.relay = () => ({
@@ -36,12 +42,49 @@ test('publish recovers a lost configure response and only prunes authoritative i
     },
   });
   const id = crypto.randomUUID();
-  const args = { op_id: id, name: 'share', seconds: 60, write: true, execute: false, password: 'secret' };
+  const exportSalt = randomSaltB64Url();
+
+  // Relay MUST reject any password field on publish.
+  const badPw = await account.fetch(request('publish', {
+    op_id: id, name: 'share', seconds: 60, write: true, execute: false, password: 'secret',
+  }));
+  assert.equal(badPw.status, 403);
+  assert.equal((await badPw.json()).errno, 'EINVAL');
+
+  // Password-protected publish without valid 32-byte canonical base64url salt is rejected.
+  for (const badSalt of [undefined, '', 'short', 'A'.repeat(42) + 'B', exportSalt + '=']) {
+    const r = await account.fetch(request('publish', {
+      op_id: id, name: 'share', seconds: 60, write: true, execute: false,
+      password_protected: true, export_salt: badSalt,
+    }));
+    assert.equal(r.status, 403);
+    assert.equal((await r.json()).errno, 'EINVAL');
+  }
+  // Unprotected publish MUST reject stray export_salt.
+  const straySalt = await account.fetch(request('publish', {
+    op_id: id, name: 'share', seconds: 60, write: true, execute: false,
+    password_protected: false, export_salt: exportSalt,
+  }));
+  assert.equal(straySalt.status, 403);
+  assert.equal((await straySalt.json()).errno, 'EINVAL');
+
+  const args = {
+    op_id: id, name: 'share', seconds: 60, write: true, execute: false,
+    password_protected: true, export_salt: exportSalt,
+  };
   assert.equal((await account.fetch(request('publish', args))).ok, false);
-  assert.equal((await peer.state.storage.get('export')).id, id);
+  const stored = await peer.state.storage.get('export');
+  assert.equal(stored.id, id);
+  assert.equal(stored.password_protected, true);
+  assert.equal(stored.export_salt, exportSalt);
+  assert.equal(Object.hasOwn(stored, 'password'), false);
+  assert.equal(Object.hasOwn(stored, 'verifier'), false);
+
   status = Response.json({ active: false }, { status: 503 });
   const published = await (await account.fetch(request('publish', args))).json();
   assert.equal(published.id, id);
+  assert.equal(published.password_protected, true);
+  assert.equal(published.export_salt, exportSalt);
   const replay = await (await account.fetch(request('publish', args))).json();
   assert.equal(replay.id, id);
   assert.equal(replay.expires, published.expires);
@@ -50,23 +93,76 @@ test('publish recovers a lost configure response and only prunes authoritative i
   status = Response.json({});
   assert.equal((await list()).length, 1);
   const other = { ...await peer.state.storage.get('export'), owner: { id: 8 } };
-  assert.equal((await peer.fetch(new Request('https://mount/internal/configure', {method:'POST',body:JSON.stringify(other)}))).ok, false);
+  assert.equal((await peer.fetch(new Request('https://mount/internal/configure', { method: 'POST', body: JSON.stringify(other) }))).ok, false);
+  // /internal/configure also refuses password or verifier properties.
+  const withVerifier = { ...await peer.state.storage.get('export'), verifier: { salt: 'x', hash: 'y' } };
+  assert.equal((await peer.fetch(new Request('https://mount/internal/configure', { method: 'POST', body: JSON.stringify(withVerifier) }))).ok, false);
+
   let listenerEvent = null;
   peer.listener = { send(msg) { listenerEvent = JSON.parse(msg); } };
-  const connect = async password => peer.fetch(request('connect/' + id, { password, write: false, execute: false }, 8));
-  for (const password of ['', 'wrong']) assert.equal((await (await connect(password)).json()).errno, 'EACCES');
-  const connected = await (await connect('secret')).json();
+
+  // Relay MUST reject any password field on connect (even empty string).
+  for (const pw of ['', 'wrong', 'secret']) {
+    const resp = await peer.fetch(request('connect/' + id, { password: pw, write: false, execute: false }, 8));
+    assert.equal(resp.status, 403);
+    assert.equal((await resp.json()).errno, 'EINVAL');
+  }
+
+  // Connect without password returns public export_salt + fresh 32-byte relay_session_nonce to both peers.
+  const connected = await (await peer.fetch(request('connect/' + id, { write: false, execute: false }, 8))).json();
   assert.ok(connected.ticket);
+  assert.equal(connected.password_protected, true);
+  assert.equal(connected.export_salt, exportSalt);
+  assert.equal(Buffer.from(connected.relay_session_nonce, 'base64url').length, 32);
+  assert.equal(listenerEvent?.relay_session_nonce, connected.relay_session_nonce);
+  assert.equal(listenerEvent?.exporter_id, connected.exporter_id);
+  assert.equal(listenerEvent?.mounter_id, connected.mounter_id);
+  assert.equal(listenerEvent?.password_protected, true);
+  assert.equal(listenerEvent?.export_salt, exportSalt);
   assert.ok(listenerEvent?.admission);
   assert.equal(peer.sessions.get(connected.session).admission.length, 96);
+
+  // Second connect yields a distinct fresh 32-byte relay_session_nonce.
+  const connected2 = await (await peer.fetch(request('connect/' + id, { write: false, execute: false }, 8))).json();
+  assert.notEqual(connected2.relay_session_nonce, connected.relay_session_nonce);
+  peer.closeSession(connected2.session, 'done');
+
   // SHA-384 admission ticket verification: wrong ticket rejected, exact admission accepted once.
   assert.equal((await peer.fetch(request(`admit/${id}/${connected.session}`, { ticket: 'wrong' }, 7))).status, 403);
   const admitted = await peer.fetch(request(`admit/${id}/${connected.session}`, { ticket: listenerEvent.admission }, 7));
-  assert.equal(admitted.status, 200);
-  assert.equal((await admitted.json()).session, connected.session);
+  // Note: listenerEvent was overwritten by connected2 above; re-test with a fresh session.
+  assert.equal(admitted.status, 403);
+  const connected3 = await (await peer.fetch(request('connect/' + id, { write: false, execute: false }, 8))).json();
+  const admitted3 = await peer.fetch(request(`admit/${id}/${connected3.session}`, { ticket: listenerEvent.admission }, 7));
+  assert.equal(admitted3.status, 200);
+  const claim = await admitted3.json();
+  assert.equal(claim.session, connected3.session);
+  assert.equal(claim.password_auth, true);
+  // Claim keeps the exact 8 fields expected by export_bridge::RelayClaim (deny_unknown_fields).
+  assert.deepEqual(Object.keys(claim).sort(), [
+    'expires_at', 'export_id', 'password_auth', 'peer_identity', 'publisher_account', 'rule', 'session', 'transport',
+  ]);
+  // Admission ticket is single-use.
+  assert.equal((await peer.fetch(request(`admit/${id}/${connected3.session}`, { ticket: listenerEvent.admission }, 7))).status, 403);
+
   peer.closeSession(connected.session, 'done');
+  peer.closeSession(connected3.session, 'done');
   status = Response.json({ active: false });
   assert.deepEqual(await list(), []);
+});
+
+test('legacy stored password-verified export fails closed with ESTALE', async () => {
+  const peer = new MountRelay({ storage: storage() }, {});
+  const id = crypto.randomUUID();
+  await peer.state.storage.put('export', {
+    version: 3, id, owner: { id: 7, read_only: false }, name: 'legacy',
+    write: false, execute: false, expires: Date.now() + 60_000, password: true,
+    verifier: { salt: 'dead', hash: 'beef' },
+  });
+  peer.listener = { send() {}, close() {} };
+  const resp = await peer.fetch(request('connect/' + id, { write: false, execute: false }, 8));
+  assert.equal(resp.status, 403);
+  assert.equal((await resp.json()).errno, 'ESTALE');
 });
 
 test('mount edge requires a verified identity and honors forced read-only', async () => {
@@ -76,11 +172,10 @@ test('mount edge requires a verified identity and honors forced read-only', asyn
     seen = req.headers.get('X-Process-Token');
     return Response.json({ uid: 7, ns: 'session.s', principal_id: 'a'.repeat(64), read_only: true });
   } }) } };
-  const r = new Request(owner + '/api/mounts/publish', {method:'POST',headers:{ Origin: owner, 'X-Process-Token':'token', 'X-OS-Instance':'inst' }});
-  assert.equal((await mountRoute(r,env)).status,403);
-  assert.equal(seen,'token');
+  const r = new Request(owner + '/api/mounts/publish', { method: 'POST', headers: { Origin: owner, 'X-Process-Token': 'token', 'X-OS-Instance': 'inst' } });
+  assert.equal((await mountRoute(r, env)).status, 403);
+  assert.equal(seen, 'token');
 });
-
 
 test('global mounts require a human session and distinguish principals with the same uid', async () => {
   const origin = 'https://mount';
@@ -151,7 +246,7 @@ test('mount relay clamps deadlines to credential expiry and closes sessions on l
   const pubReq = new Request('https://mount/api/mounts/publish', {
     method: 'POST',
     headers: { 'X-OS-Mount-Identity': JSON.stringify(owner) },
-    body: JSON.stringify({ op_id: exportId, name: 'share', seconds: 3600, write: false, execute: false, password: '' }),
+    body: JSON.stringify({ op_id: exportId, name: 'share', seconds: 3600, write: false, execute: false, password_protected: false }),
   });
   const pub = await (await accountDo.fetch(pubReq)).json();
   // Export expiry must be clamped to owner's credential expiry (+10s), NOT 3600s!
@@ -161,7 +256,7 @@ test('mount relay clamps deadlines to credential expiry and closes sessions on l
   const connReq = new Request('https://mount/api/mounts/connect/' + exportId, {
     method: 'POST',
     headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
-    body: JSON.stringify({ password: '', write: false, execute: false }),
+    body: JSON.stringify({ write: false, execute: false }),
   });
   const conn = await (await exportDo.fetch(connReq)).json();
   // Session expiry must be clamped to peer's earlier credential expiry (+5s)!
@@ -233,7 +328,111 @@ async function flushMicrotasks(turns = 10) {
   for (let i = 0; i < turns; i++) await Promise.resolve();
 }
 
-test('socket message handling serializes frames and coalesces revalidation without leapfrogging revocation', async () => {
+function makeBinaryFrame(tag, size = 64) {
+  const buf = new Uint8Array(size);
+  buf[0] = tag;
+  return buf.buffer;
+}
+
+test('socket rejects plaintext JSON request/reply, allows signal + 384 KiB binary frames, and rejects 384 KiB + 1', async () => {
+  await withMockWorkerdSockets(async pairs => {
+    const owner = { id: 7, principal_id: 'a'.repeat(64), read_only: false };
+    const target = { id: 8, principal_id: 'b'.repeat(64), read_only: false };
+    const exportDo = new MountRelay({ storage: storage() }, {});
+    const exportId = crypto.randomUUID();
+    const grant = { version: 3, id: exportId, owner, name: 'share', write: true, execute: false, expires: Date.now() + 300_000, password_protected: false };
+    await exportDo.state.storage.put('export', grant);
+    exportDo.listen(grant);
+    const listenerServer = pairs[0].server;
+
+    const openPair = async () => {
+      const conn = await (await exportDo.fetch(new Request('https://mount/api/mounts/connect/' + exportId, {
+        method: 'POST',
+        headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+        body: JSON.stringify({ write: false, execute: false }),
+      }))).json();
+      const base = pairs.length;
+      exportDo.socket(grant, conn.session, 'owner', null);
+      exportDo.socket(grant, conn.session, 'target', null);
+      const ownerServer = pairs[base].server;
+      const targetServer = pairs[base + 1].server;
+      const ownerReady = JSON.parse(ownerServer.sent[0]);
+      const targetReady = JSON.parse(targetServer.sent[0]);
+      assert.equal(ownerReady.relay_session_nonce, conn.relay_session_nonce);
+      assert.equal(targetReady.relay_session_nonce, conn.relay_session_nonce);
+      assert.equal(ownerReady.exporter_id, conn.exporter_id);
+      assert.equal(targetReady.mounter_id, conn.mounter_id);
+      ownerServer.sent.length = 0;
+      targetServer.sent.length = 0;
+      return { session: conn.session, ownerServer, targetServer };
+    };
+
+    // 1. Plaintext JSON `request` from target MUST be rejected (EACCES) and NEVER forwarded.
+    {
+      const { session, ownerServer, targetServer } = await openPair();
+      targetServer.emit('message', { data: JSON.stringify({ type: 'request', request_id: 1, request: { op: 'stat' } }) });
+      await flushMicrotasks();
+      assert.equal(exportDo.sessions.has(session), false);
+      assert.equal(ownerServer.sent.filter(m => typeof m === 'string' && JSON.parse(m).type === 'request').length, 0);
+      assert.ok(targetServer.sent.some(m => typeof m === 'string' && JSON.parse(m).errno === 'EACCES'));
+    }
+
+    // 2. Plaintext JSON `reply` from owner MUST be rejected (EACCES) and NEVER forwarded.
+    {
+      const { session, ownerServer, targetServer } = await openPair();
+      ownerServer.emit('message', { data: JSON.stringify({ type: 'reply', request_id: 1, result: { Ok: {} } }) });
+      await flushMicrotasks();
+      assert.equal(exportDo.sessions.has(session), false);
+      assert.equal(targetServer.sent.filter(m => typeof m === 'string' && JSON.parse(m).type === 'reply').length, 0);
+      assert.ok(ownerServer.sent.some(m => typeof m === 'string' && JSON.parse(m).errno === 'EACCES'));
+    }
+
+    // 3. WebRTC `signal`, ~10 KiB pqc-tunnel handshake, and exact MAX_RELAY_FRAME_BYTES (384 KiB) binary frames succeed.
+    {
+      const { session, ownerServer, targetServer } = await openPair();
+      const sig = JSON.stringify({ type: 'signal', data: { candidate: { candidate: 'candidate:1' } } });
+      targetServer.emit('message', { data: sig });
+      const hello10k = makeBinaryFrame(0x01, 10 * 1024);
+      targetServer.emit('message', { data: hello10k });
+      const exactMax = makeBinaryFrame(0x10, MAX_RELAY_FRAME_BYTES);
+      ownerServer.emit('message', { data: exactMax });
+      await flushMicrotasks();
+      assert.equal(exportDo.sessions.has(session), true);
+      assert.equal(ownerServer.sent[0], sig);
+      assert.equal(ownerServer.sent[1].byteLength, 10 * 1024);
+      assert.equal(targetServer.sent[0].byteLength, MAX_RELAY_FRAME_BYTES);
+
+      // 384 KiB + 1 byte MUST be rejected with E2BIG and close the session.
+      const oversized = makeBinaryFrame(0x10, MAX_RELAY_FRAME_BYTES + 1);
+      targetServer.emit('message', { data: oversized });
+      await flushMicrotasks();
+      assert.equal(exportDo.sessions.has(session), false);
+      assert.ok(ownerServer.sent.some(m => typeof m === 'string' && JSON.parse(m).errno === 'E2BIG'));
+    }
+
+    // 4. Listener `reject` forwards EAGAIN (exporter failed-PSK rate limit) and EACCES cleanly.
+    {
+      const conn = await (await exportDo.fetch(new Request('https://mount/api/mounts/connect/' + exportId, {
+        method: 'POST',
+        headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+        body: JSON.stringify({ write: false, execute: false }),
+      }))).json();
+      listenerServer.emit('message', { data: JSON.stringify({ type: 'reject', session: conn.session, errno: 'EAGAIN' }) });
+      await flushMicrotasks();
+      assert.equal(exportDo.sessions.has(conn.session), false);
+      const base = pairs.length;
+      const wsResp = await exportDo.fetch(new Request(`https://mount/api/mounts/channel/${exportId}/${conn.session}?ticket=${conn.ticket}`, {
+        method: 'GET',
+        headers: { Upgrade: 'websocket' },
+      }));
+      assert.equal(wsResp.wsStatus, 101);
+      const closedMsg = JSON.parse(pairs[base].server.sent[0]);
+      assert.deepEqual(closedMsg, { type: 'closed', errno: 'EAGAIN' });
+    }
+  });
+});
+
+test('socket message handling serializes binary frames and coalesces revalidation without leapfrogging revocation', async () => {
   await withMockWorkerdSockets(async pairs => {
     let checkCalls = 0;
     let deferred = null;
@@ -261,14 +460,14 @@ test('socket message handling serializes frames and coalesces revalidation witho
     const target = { id: 8, principal_id: 'b'.repeat(64), ns: 'session.p', cred_hash: peerHash, instance_id: 'i2', expires_at: nowSec + 300, read_only: false };
     const exportDo = new MountRelay({ storage: storage() }, env);
     const exportId = crypto.randomUUID();
-    const grant = { version: 3, id: exportId, owner, name: 'share', write: true, execute: false, expires: Date.now() + 300_000, password: false };
+    const grant = { version: 3, id: exportId, owner, name: 'share', write: true, execute: false, expires: Date.now() + 300_000, password_protected: false };
     await exportDo.state.storage.put('export', grant);
     exportDo.listener = { send() {}, close() {} };
 
     const connReq = new Request('https://mount/api/mounts/connect/' + exportId, {
       method: 'POST',
       headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
-      body: JSON.stringify({ password: '', write: false, execute: false }),
+      body: JSON.stringify({ write: false, execute: false }),
     });
     const conn = await (await exportDo.fetch(connReq)).json();
     const session = conn.session;
@@ -278,34 +477,31 @@ test('socket message handling serializes frames and coalesces revalidation witho
     exportDo.socket(grant, session, 'target', null);
     const ownerServer = pairs[0].server;
     const targetServer = pairs[1].server;
-    // Clear initial ready/peer handshake messages.
     ownerServer.sent.length = 0;
     targetServer.sent.length = 0;
 
-    // 1. Trigger revalidation RTT: backdate lastCheck and send two target frames + one owner frame while check is pending.
+    // 1. Trigger revalidation RTT: backdate lastCheck and send two target binary frames + one owner binary frame while check is pending.
     const state = exportDo.sessions.get(session);
     state.lastCheck = 0;
     checkCalls = 0;
     deferred = makeDeferred();
 
-    const frame1 = JSON.stringify({ type: 'request', seq: 1 });
-    const frame2 = JSON.stringify({ type: 'request', seq: 2 });
-    const reply1 = JSON.stringify({ type: 'reply', seq: 10 });
+    const frame1 = makeBinaryFrame(0x10, 48);
+    new Uint8Array(frame1)[1] = 1;
+    const frame2 = makeBinaryFrame(0x10, 48);
+    new Uint8Array(frame2)[1] = 2;
+    const reply1 = makeBinaryFrame(0x10, 48);
+    new Uint8Array(reply1)[1] = 10;
     targetServer.emit('message', { data: frame1 });
     targetServer.emit('message', { data: frame2 });
     ownerServer.emit('message', { data: reply1 });
     await flushMicrotasks();
 
-    // While /internal/relay-check is still in flight:
-    // - ZERO frames may be forwarded (Frame 2 must NOT leapfrog Frame 1!)
-    // - Only ONE coalesced /internal/relay-check call was made
-    // - state.lastCheck has NOT been prematurely updated
     assert.equal(ownerServer.sent.length, 0);
     assert.equal(targetServer.sent.length, 0);
     assert.equal(checkCalls, 1);
     assert.equal(state.lastCheck, 0);
 
-    // Complete check as valid: frames MUST arrive in exact FIFO order and lastCheck updates.
     deferred.resolve([]);
     await flushMicrotasks();
     assert.deepEqual(ownerServer.sent, [frame1, frame2]);
@@ -313,15 +509,15 @@ test('socket message handling serializes frames and coalesces revalidation witho
     assert.ok(state.lastCheck > 0);
     assert.equal(checkCalls, 1);
 
-    // 2. Now simulate revocation during RTT: Frame 2 MUST NOT bypass revocation while Frame 1 awaits check!
+    // 2. Simulate revocation during RTT: Frame 2 MUST NOT bypass revocation while Frame 1 awaits check!
     ownerServer.sent.length = 0;
     targetServer.sent.length = 0;
     state.lastCheck = 0;
     checkCalls = 0;
     deferred = makeDeferred();
 
-    const revokedFrame1 = JSON.stringify({ type: 'request', seq: 3 });
-    const revokedFrame2 = JSON.stringify({ type: 'request', seq: 4 });
+    const revokedFrame1 = makeBinaryFrame(0x10, 48);
+    const revokedFrame2 = makeBinaryFrame(0x10, 48);
     targetServer.emit('message', { data: revokedFrame1 });
     targetServer.emit('message', { data: revokedFrame2 });
     await flushMicrotasks();
@@ -330,15 +526,14 @@ test('socket message handling serializes frames and coalesces revalidation witho
 
     deferred.resolve([peerHash]);
     await flushMicrotasks();
-    // Neither frame was forwarded; only the closed(EACCES) control frame was sent.
     assert.equal(exportDo.sessions.has(session), false);
-    const forwardedRequests = ownerServer.sent.filter(m => JSON.parse(m).type === 'request');
-    assert.deepEqual(forwardedRequests, []);
-    assert.ok(ownerServer.sent.some(m => JSON.parse(m).type === 'closed' && JSON.parse(m).errno === 'EACCES'));
+    const forwardedBinary = ownerServer.sent.filter(m => m instanceof ArrayBuffer);
+    assert.deepEqual(forwardedBinary, []);
+    assert.ok(ownerServer.sent.some(m => typeof m === 'string' && JSON.parse(m).type === 'closed' && JSON.parse(m).errno === 'EACCES'));
   });
 });
 
-test('alarm revalidation coalesces with incoming socket frames and blocks revoked delivery', async () => {
+test('alarm revalidation coalesces with incoming binary socket frames and blocks revoked delivery', async () => {
   await withMockWorkerdSockets(async pairs => {
     let checkCalls = 0;
     let resolveCheck;
@@ -361,14 +556,14 @@ test('alarm revalidation coalesces with incoming socket frames and blocks revoke
     const target = { id: 8, principal_id: 'd'.repeat(64), ns: 'session.p', cred_hash: peerHash, instance_id: 'i2', expires_at: nowSec + 300, read_only: false };
     const exportDo = new MountRelay({ storage: storage() }, env);
     const exportId = crypto.randomUUID();
-    const grant = { version: 3, id: exportId, owner, name: 'share', write: true, execute: false, expires: Date.now() + 300_000, password: false };
+    const grant = { version: 3, id: exportId, owner, name: 'share', write: true, execute: false, expires: Date.now() + 300_000, password_protected: false };
     await exportDo.state.storage.put('export', grant);
     exportDo.listener = { send() {}, close() {} };
 
     const connReq = new Request('https://mount/api/mounts/connect/' + exportId, {
       method: 'POST',
       headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
-      body: JSON.stringify({ password: '', write: false, execute: false }),
+      body: JSON.stringify({ write: false, execute: false }),
     });
     const conn = await (await exportDo.fetch(connReq)).json();
     exportDo.socket(grant, conn.session, 'owner', null);
@@ -378,15 +573,13 @@ test('alarm revalidation coalesces with incoming socket frames and blocks revoke
     ownerServer.sent.length = 0;
     targetServer.sent.length = 0;
 
-    // Kick off alarm() forced revalidation while holding the authority RPC.
     checkCalls = 0;
     checkPromise = new Promise(r => { resolveCheck = r; });
     const alarmDone = exportDo.alarm();
     await flushMicrotasks();
     assert.equal(checkCalls, 1);
 
-    // A target frame arrives during alarm() RTT — must coalesce onto state.revalidating, NOT skip!
-    targetServer.emit('message', { data: JSON.stringify({ type: 'request', seq: 99 }) });
+    targetServer.emit('message', { data: makeBinaryFrame(0x10, 48) });
     await flushMicrotasks();
     assert.equal(checkCalls, 1);
     assert.equal(ownerServer.sent.length, 0);
@@ -395,6 +588,6 @@ test('alarm revalidation coalesces with incoming socket frames and blocks revoke
     await alarmDone;
     await flushMicrotasks();
     assert.equal(exportDo.sessions.has(conn.session), false);
-    assert.equal(ownerServer.sent.filter(m => JSON.parse(m).type === 'request').length, 0);
+    assert.equal(ownerServer.sent.filter(m => m instanceof ArrayBuffer).length, 0);
   });
 });

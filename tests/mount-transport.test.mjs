@@ -1,0 +1,1594 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { timingSafeEqual } from 'node:crypto';
+import { loadPqcTunnel } from '../web/pqc-tunnel-client.js';
+import {
+  CLIENT_FINISHED_BYTES,
+  MAX_OSFS_PLAINTEXT_BYTES,
+  MAX_PIGGYBACK_PLAINTEXT_BYTES,
+  MAX_RELAY_FRAME_BYTES,
+  MAX_TUNNEL_FRAME_BYTES,
+  MAX_TUNNEL_PLAINTEXT_BYTES,
+  PQC_FRAME_OVERHEAD,
+  WIRE_FRAME_HEADER_BYTES,
+  attachPortTransport,
+  connectExportTransport,
+  exportRelayAdapter,
+  exportRelayRpc,
+  mountConnector,
+  mountListener,
+  mountTransport,
+} from '../web/mount-transport.js';
+import { MountRelay } from '../crates/worker/mount-relay.js';
+
+crypto.subtle.timingSafeEqual ??= timingSafeEqual;
+
+const ORIGIN = 'https://mount.test';
+const enc = new TextEncoder();
+const dec = new TextDecoder('utf-8', { fatal: true });
+const SAS_RE = /^[0-9A-F]{4}(-[0-9A-F]{4}){5}$/;
+const KID_RE = /^[0-9a-f]{96}$/;
+
+function createStorage() {
+  const records = new Map();
+  return {
+    records,
+    async get(key) { return structuredClone(records.get(key)); },
+    async put(key, value) { records.set(key, structuredClone(value)); },
+    async setAlarm() {},
+  };
+}
+
+function makeLinkedWsPair(wireLog, label) {
+  const mkEndpoint = () => {
+    const listeners = new Map();
+    const pendingEvents = [];
+    let onMessageFn = null;
+    let onCloseFn = null;
+    let onErrorFn = null;
+    const flushPending = () => {
+      if (!pendingEvents.length) return;
+      const keep = [];
+      for (const item of pendingEvents.splice(0)) {
+        const hasListener = (item.type === 'message' && typeof onMessageFn === 'function')
+          || (item.type === 'close' && typeof onCloseFn === 'function')
+          || (item.type === 'error' && typeof onErrorFn === 'function')
+          || (listeners.get(item.type)?.length ?? 0) > 0;
+        if (hasListener) ep._dispatch(item.type, item.event);
+        else keep.push(item);
+      }
+      pendingEvents.push(...keep);
+    };
+    const ep = {
+      readyState: 1,
+      bufferedAmount: 0,
+      binaryType: 'arraybuffer',
+      peer: null,
+      get onmessage() { return onMessageFn; },
+      set onmessage(fn) { onMessageFn = fn; if (typeof fn === 'function') queueMicrotask(flushPending); },
+      get onclose() { return onCloseFn; },
+      set onclose(fn) { onCloseFn = fn; if (typeof fn === 'function') queueMicrotask(flushPending); },
+      get onerror() { return onErrorFn; },
+      set onerror(fn) { onErrorFn = fn; if (typeof fn === 'function') queueMicrotask(flushPending); },
+      closed: false,
+      accepted: false,
+      accept() { this.accepted = true; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+        queueMicrotask(flushPending);
+      },
+      _dispatch(type, event) {
+        const handler = type === 'message' ? onMessageFn : type === 'close' ? onCloseFn : onErrorFn;
+        if (typeof handler === 'function') handler(event);
+        for (const fn of listeners.get(type) ?? []) fn(event);
+      },
+      _emit(type, event) {
+        const hasListener = (type === 'message' && typeof onMessageFn === 'function')
+          || (type === 'close' && typeof onCloseFn === 'function')
+          || (type === 'error' && typeof onErrorFn === 'function')
+          || (listeners.get(type)?.length ?? 0) > 0;
+        if (!hasListener) { pendingEvents.push({ type, event }); return; }
+        ep._dispatch(type, event);
+      },
+      send(data) {
+        if (ep.closed || ep.readyState !== 1) throw new Error('socket closed');
+        const cloned = data instanceof ArrayBuffer
+          ? data.slice(0)
+          : ArrayBuffer.isView(data)
+            ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+            : String(data);
+        wireLog?.push({ carrier: 'ws', label, data: cloned instanceof ArrayBuffer ? new Uint8Array(cloned.slice(0)) : cloned });
+        const target = ep.peer;
+        queueMicrotask(() => {
+          if (!target || target.closed) return;
+          target._emit('message', { data: cloned });
+        });
+      },
+      close(code = 1000, reason = '') {
+        if (ep.closed) return;
+        ep.closed = true;
+        ep.readyState = 3;
+        const target = ep.peer;
+        queueMicrotask(() => {
+          if (target && !target.closed) {
+            target.closed = true;
+            target.readyState = 3;
+            target._emit('close', { code, reason });
+          }
+        });
+      },
+    };
+    return ep;
+  };
+  const client = mkEndpoint();
+  const server = mkEndpoint();
+  client.peer = server;
+  server.peer = client;
+  return { client, server };
+}
+
+function createRelayHarness() {
+  const doMap = new Map();
+  const storages = new Map();
+  const httpLog = [];
+  const wireLog = [];
+
+  const getDo = name => {
+    if (!doMap.has(name)) {
+      const store = createStorage();
+      storages.set(name, store);
+      const relay = new MountRelay({ storage: store }, {
+        MOUNTS: { idFromName: n => n, get: n => getDo(n) },
+      });
+      doMap.set(name, relay);
+    }
+    return doMap.get(name);
+  };
+
+  let workerdDepth = 0;
+  let origPair, origResponse;
+  const withWorkerd = async fn => {
+    if (workerdDepth++ === 0) {
+      origPair = globalThis.WebSocketPair;
+      origResponse = globalThis.Response;
+      globalThis.WebSocketPair = class {
+        constructor() {
+          const pair = makeLinkedWsPair(wireLog, 'relay');
+          return { 0: pair.client, 1: pair.server };
+        }
+      };
+      globalThis.Response = class extends origResponse {
+        constructor(body, init) {
+          if (init?.status === 101 && init?.webSocket) {
+            super(null, { status: 200 });
+            this.wsStatus = 101;
+            this.webSocket = init.webSocket;
+            return;
+          }
+          super(body, init);
+        }
+      };
+    }
+    try { return await fn(); }
+    finally {
+      if (--workerdDepth === 0) {
+        globalThis.WebSocketPair = origPair;
+        globalThis.Response = origResponse;
+      }
+    }
+  };
+
+  const fetchFn = async (urlStr, init = {}) => {
+    const url = new URL(urlStr, ORIGIN);
+    const bodyText = typeof init.body === 'string' ? init.body : '';
+    httpLog.push({ method: init.method ?? 'GET', path: url.pathname, bodyText });
+    const parts = url.pathname.slice('/api/mounts/'.length).split('/');
+    const [action, exportId] = parts;
+    const headers = new Headers(init.headers ?? {});
+    const identity = JSON.parse(headers.get('X-Test-Identity') ?? 'null');
+    headers.delete('X-Test-Identity');
+    headers.set('Origin', ORIGIN);
+    if (identity) headers.set('X-OS-Mount-Identity', JSON.stringify(identity));
+    const isAccount = (action === 'publish' || action === 'list') && !exportId;
+    const targetName = isAccount ? `account:${identity.id}:${identity.principal_id}` : `export:${exportId}`;
+    return withWorkerd(() => getDo(targetName).fetch(new Request(url.href, {
+      method: init.method ?? 'POST',
+      headers,
+      body: init.body,
+    })));
+  };
+
+  class MockWebSocket {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(wsUrl) {
+      this.url = wsUrl;
+      this.readyState = 0;
+      this.bufferedAmount = 0;
+      this.binaryType = 'arraybuffer';
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      this._inner = null;
+      this._closedEarly = false;
+      this._queuedSends = [];
+      const httpUrl = wsUrl.replace(/^wss:/, 'https:').replace(/^ws:/, 'http:');
+      const parsed = new URL(httpUrl);
+      const [, exportId] = parsed.pathname.slice('/api/mounts/'.length).split('/');
+      void withWorkerd(() => getDo(`export:${exportId}`).fetch(new Request(httpUrl, {
+        method: 'GET',
+        headers: { Origin: ORIGIN, Upgrade: 'websocket' },
+      }))).then(resp => {
+        if (resp.wsStatus !== 101 || !resp.webSocket) {
+          this.readyState = 3;
+          this.onerror?.({});
+          this.onclose?.({ code: 1006 });
+          return;
+        }
+        const inner = resp.webSocket;
+        this._inner = inner;
+        if (this._closedEarly) { inner.close(); return; }
+        this.readyState = 1;
+        inner.onmessage = ev => this.onmessage?.(ev);
+        inner.onclose = ev => { this.readyState = 3; this.onclose?.(ev); };
+        inner.onerror = ev => this.onerror?.(ev);
+        for (const msg of this._queuedSends.splice(0)) inner.send(msg);
+      }).catch(() => {
+        this.readyState = 3;
+        this.onerror?.({});
+        this.onclose?.({ code: 1006 });
+      });
+    }
+    send(data) {
+      if (this.readyState === 3) throw new Error('closed');
+      if (!this._inner) { this._queuedSends.push(data); return; }
+      this._inner.send(data);
+    }
+    close(code, reason) {
+      this.readyState = 3;
+      this._closedEarly = true;
+      this._inner?.close(code, reason);
+    }
+  }
+
+  return { fetchFn, MockWebSocket, httpLog, wireLog, storages, getDo };
+}
+
+function createMockRtcClass(dcLog, maxMessageSize = 16384) {
+  const peersByOffer = new Map();
+  let seq = 0;
+
+  function makeChannel(label) {
+    const dc = {
+      label,
+      ordered: true,
+      binaryType: 'arraybuffer',
+      readyState: 'connecting',
+      bufferedAmount: 0,
+      everOpened: false,
+      onopen: null,
+      onmessage: null,
+      onerror: null,
+      onclose: null,
+      _peer: null,
+      send(data) {
+        if (dc.readyState !== 'open') throw new Error('datachannel not open');
+        const copy = data instanceof ArrayBuffer
+          ? data.slice(0)
+          : ArrayBuffer.isView(data)
+            ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+            : String(data);
+        dcLog?.push({ carrier: 'p2p', data: copy instanceof ArrayBuffer ? new Uint8Array(copy.slice(0)) : copy });
+        const other = dc._peer;
+        queueMicrotask(() => {
+          if (!other || other.readyState !== 'open') return;
+          other.onmessage?.({ data: copy });
+        });
+      },
+      close() {
+        if (dc.readyState === 'closed') return;
+        dc.readyState = 'closed';
+        const other = dc._peer;
+        queueMicrotask(() => {
+          if (other && other.readyState !== 'closed') {
+            other.readyState = 'closed';
+            other.onclose?.({});
+          }
+        });
+      },
+    };
+    return dc;
+  }
+
+  return class MockRTCPeerConnection {
+    constructor() {
+      this._id = `pc-${++seq}`;
+      this.sctp = { maxMessageSize };
+      this.localDescription = null;
+      this.remoteDescription = null;
+      this.onicecandidate = null;
+      this.ondatachannel = null;
+      this._dc = null;
+      this._closed = false;
+    }
+    createDataChannel(label) {
+      this._dc = makeChannel(label);
+      return this._dc;
+    }
+    async createOffer() {
+      return { type: 'offer', sdp: `mock-offer:${this._id}`, toJSON() { return { type: this.type, sdp: this.sdp }; } };
+    }
+    async createAnswer() {
+      return { type: 'answer', sdp: `mock-answer:${this._id}`, toJSON() { return { type: this.type, sdp: this.sdp }; } };
+    }
+    async setLocalDescription(desc) {
+      this.localDescription = { type: desc.type, sdp: desc.sdp, toJSON() { return { type: desc.type, sdp: desc.sdp }; } };
+      if (desc.type === 'offer') peersByOffer.set(desc.sdp, this);
+    }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc;
+      if (desc.type === 'offer') {
+        const offerer = peersByOffer.get(desc.sdp);
+        if (offerer && !offerer._closed && offerer._dc) {
+          const answerDc = makeChannel(offerer._dc.label);
+          answerDc._peer = offerer._dc;
+          offerer._dc._peer = answerDc;
+          this._dc = answerDc;
+          queueMicrotask(() => {
+            if (this._closed || offerer._closed) return;
+            this.ondatachannel?.({ channel: answerDc });
+            offerer._dc.readyState = 'open';
+            answerDc.readyState = 'open';
+            offerer._dc.onopen?.({});
+            answerDc.onopen?.({});
+          });
+        }
+      }
+    }
+    async addIceCandidate() {}
+    close() {
+      this._closed = true;
+      this._dc?.close();
+    }
+  };
+}
+
+function attachMockOsfsServer(port, handler) {
+  let partial = new Uint8Array(0);
+  const ops = [];
+  port.onmessage = ({ data }) => {
+    if (data.type !== 'frame') return;
+    const chunk = new Uint8Array(data.bytes);
+    const buf = new Uint8Array(partial.length + chunk.length);
+    buf.set(partial);
+    buf.set(chunk, partial.length);
+    let at = 0;
+    while (buf.length - at >= 4) {
+      const len = new DataView(buf.buffer).getUint32(at);
+      if (buf.length - at - 4 < len) break;
+      const msg = JSON.parse(dec.decode(buf.subarray(at + 4, at + 4 + len)));
+      at += 4 + len;
+      ops.push(msg.request);
+      const result = handler(msg.request, msg.request_id);
+      const replyBytes = enc.encode(JSON.stringify({ type: 'reply', request_id: msg.request_id, result }));
+      const out = new Uint8Array(4 + replyBytes.length);
+      new DataView(out.buffer).setUint32(0, replyBytes.length);
+      out.set(replyBytes, 4);
+      port.postMessage({ type: 'frame', bytes: out.buffer }, [out.buffer]);
+    }
+    partial = buf.slice(at);
+  };
+  port.start();
+  return { ops };
+}
+
+function containsNeedleInWire(entries, needle) {
+  const needleBytes = enc.encode(needle);
+  for (const entry of entries) {
+    if (typeof entry.data === 'string') {
+      if (entry.data.includes(needle)) return true;
+      continue;
+    }
+    if (entry.data instanceof Uint8Array && Buffer.from(entry.data).includes(needleBytes)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function makeDirectWsFactory() {
+  const waiting = new Map();
+  const captured = [];
+  class DirectWS {
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      this.binaryType = 'arraybuffer';
+      this.onmessage = null;
+      this.onclose = null;
+      this.onerror = null;
+      this._peer = null;
+      this._closed = false;
+      const key = new URL(url.replace(/^wss?:/, 'https:')).pathname;
+      const other = waiting.get(key);
+      if (other) {
+        waiting.delete(key);
+        this._peer = other;
+        other._peer = this;
+        const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+        const readyMeta = {
+          type: 'ready',
+          expires: Date.now() + 60_000,
+          relay_session_nonce: nonce,
+          exporter_id: 'exporter:1:owner',
+          mounter_id: 'mounter:2:peer',
+          password_protected: false,
+        };
+        queueMicrotask(() => {
+          other.onmessage?.({ data: JSON.stringify({ ...readyMeta, role: 'owner' }) });
+          this.onmessage?.({ data: JSON.stringify({ ...readyMeta, role: 'target' }) });
+          other.onmessage?.({ data: JSON.stringify({ type: 'peer' }) });
+          this.onmessage?.({ data: JSON.stringify({ type: 'peer' }) });
+        });
+      } else {
+        waiting.set(key, this);
+      }
+    }
+    send(data) {
+      if (this._closed) throw new Error('closed');
+      const copy = data instanceof ArrayBuffer ? data.slice(0) : String(data);
+      captured.push({ url: this.url, data: copy instanceof ArrayBuffer ? new Uint8Array(copy.slice(0)) : copy });
+      const p = this._peer;
+      queueMicrotask(() => {
+        if (!p || p._closed) return;
+        p.onmessage?.({ data: copy });
+      });
+    }
+    close() {
+      if (this._closed) return;
+      this._closed = true;
+      this.readyState = 3;
+      const p = this._peer;
+      queueMicrotask(() => {
+        if (p && !p._closed) {
+          p._closed = true;
+          p.readyState = 3;
+          p.onclose?.({ code: 1000 });
+        }
+      });
+    }
+  }
+  return { DirectWS, captured };
+}
+
+function wrapWire(bytes) {
+  const out = new Uint8Array(4 + bytes.length);
+  new DataView(out.buffer).setUint32(0, bytes.length);
+  out.set(bytes, 4);
+  return out.buffer;
+}
+
+const ownerIdentity = { id: 101, principal_id: 'a'.repeat(64), read_only: false };
+const mounterIdentity = { id: 202, principal_id: 'b'.repeat(64), read_only: false };
+const strangerIdentity = { id: 303, principal_id: 'c'.repeat(64), read_only: false };
+const credHeader = who => () => ({ 'X-Test-Identity': JSON.stringify(who) });
+
+test('frame budget constants match wasm_frame_overhead() and fit strictly inside 384 KiB', async () => {
+  const pqc = await loadPqcTunnel();
+  assert.equal(pqc.wasm_frame_overhead(), 29);
+  assert.equal(PQC_FRAME_OVERHEAD, pqc.wasm_frame_overhead());
+  assert.equal(MAX_RELAY_FRAME_BYTES, 384 * 1024);
+  assert.equal(WIRE_FRAME_HEADER_BYTES + PQC_FRAME_OVERHEAD + MAX_TUNNEL_PLAINTEXT_BYTES, MAX_RELAY_FRAME_BYTES);
+  assert.equal(MAX_TUNNEL_FRAME_BYTES, MAX_RELAY_FRAME_BYTES - 4);
+  assert.equal(MAX_OSFS_PLAINTEXT_BYTES, MAX_TUNNEL_PLAINTEXT_BYTES - 4);
+  assert.equal(MAX_PIGGYBACK_PLAINTEXT_BYTES, MAX_TUNNEL_PLAINTEXT_BYTES - CLIENT_FINISHED_BYTES);
+});
+
+test('Relay pqc-tunnel E2EE: 3-flight handshake, encrypted RPCs, zero plaintext on wire, and matching SAS + CustomEvent', async t => {
+  const relay = createRelayHarness();
+  const exportId = crypto.randomUUID();
+  const ownerSasEvents = [];
+  const mounterSasEvents = [];
+  const domSasEvents = [];
+  const bus = new EventTarget();
+  bus.addEventListener('os:mount-sas', ev => domSasEvents.push(ev.detail));
+  const origDispatch = globalThis.dispatchEvent;
+  globalThis.dispatchEvent = ev => bus.dispatchEvent(ev);
+  t.after(() => {
+    if (origDispatch === undefined) delete globalThis.dispatchEvent;
+    else globalThis.dispatchEvent = origDispatch;
+  });
+
+  const listener = mountListener({
+    p2p: false,
+    origin: ORIGIN,
+    WebSocket: relay.MockWebSocket,
+    onSasFingerprint: d => ownerSasEvents.push(d),
+  });
+  let serverOps = null;
+  let ownerPort = null;
+  const adapter = exportRelayAdapter(
+    async () => ({ port: listener.port, session: 'sess-owner', credential: credHeader(ownerIdentity) }),
+    async ({ export_id, session, ticket, port }) => {
+      const claim = await exportRelayRpc({ op: 'admit', id: export_id, session, ticket }, credHeader(ownerIdentity)(), { fetchFn: relay.fetchFn });
+      assert.equal(claim.password_auth, false);
+      ownerPort = port;
+      serverOps = attachMockOsfsServer(port, req => {
+        if (req.op === 'stat') return { Ok: { mode: 0o100644, size: 18 } };
+        if (req.op === 'read') return { Ok: { data: 'TOP_SECRET_PAYLOAD_9911' } };
+        if (req.op === 'write') return { Ok: { written: req.data.length } };
+        if (req.op === 'readdir') return { Ok: { entries: ['alpha.txt', 'beta.txt'] } };
+        return { Err: 'ENOSYS' };
+      });
+    },
+    { fetchFn: relay.fetchFn },
+  );
+  t.after(async () => {
+    try { await adapter({ op: 'revoke', id: exportId }); } catch {}
+    listener.close();
+    ownerPort?.close();
+  });
+
+  const pub = await adapter({
+    op: 'publish', publisher_pid: 1, owner_uid: 101,
+    id: exportId, name: 'docs', expires_at: Date.now() + 120_000,
+    transports: ['relay'], write: true, execute: false, password: '',
+  });
+  assert.equal(pub.id, exportId);
+
+  const connector = mountConnector({
+    p2p: false,
+    origin: ORIGIN,
+    WebSocket: relay.MockWebSocket,
+  });
+  const client = await connectExportTransport(
+    connector.port,
+    {
+      id: exportId,
+      writable: true,
+      execute: false,
+      transport: 'relay',
+      fetchFn: relay.fetchFn,
+      onSasFingerprint: d => mounterSasEvents.push(d),
+    },
+    credHeader(mounterIdentity),
+  );
+  t.after(() => client.close());
+
+  assert.equal(client.mode, 'relay');
+  assert.match(client.sasFingerprint, SAS_RE);
+  assert.match(client.peerKeyIdHex, KID_RE);
+
+  assert.deepEqual(await client.request({ op: 'stat', path: '/alpha.txt' }), { mode: 0o100644, size: 18 });
+  assert.deepEqual(await client.request({ op: 'read', path: '/alpha.txt' }), { data: 'TOP_SECRET_PAYLOAD_9911' });
+  assert.deepEqual(await client.request({ op: 'write', data: 'SUPER_CONFIDENTIAL_WRITE_7733' }), { written: 29 });
+  assert.deepEqual(await client.request({ op: 'readdir', path: '/' }), { entries: ['alpha.txt', 'beta.txt'] });
+  assert.equal(serverOps.ops.length, 4);
+
+  // Confirm matching SAS across both peers and `os:mount-sas` CustomEvent dispatch.
+  assert.equal(ownerSasEvents.length, 1);
+  assert.equal(mounterSasEvents.length, 1);
+  assert.equal(ownerSasEvents[0].shareId, exportId);
+  assert.equal(mounterSasEvents[0].shareId, exportId);
+  assert.equal(ownerSasEvents[0].sasFingerprint, mounterSasEvents[0].sasFingerprint);
+  assert.equal(ownerSasEvents[0].sasFingerprint, client.sasFingerprint);
+  assert.notEqual(ownerSasEvents[0].peerKeyIdHex, mounterSasEvents[0].peerKeyIdHex);
+  const matchingDom = domSasEvents.filter(e => e.shareId === exportId);
+  assert.equal(matchingDom.length, 2);
+  assert.equal(matchingDom[0].sasFingerprint, matchingDom[1].sasFingerprint);
+
+  // Confirm zero plaintext leaked across MountRelay WebSocket wire log.
+  for (const secret of ['TOP_SECRET_PAYLOAD_9911', 'SUPER_CONFIDENTIAL_WRITE_7733', 'alpha.txt', 'readdir']) {
+    assert.equal(containsNeedleInWire(relay.wireLog, secret), false, `wire leaked ${secret}`);
+  }
+  // Confirm handshake flight bytes (0x01 ClientHello, 0x02 ServerHello, 0x03 ClientFinished) + 0x10 Data traversed wire.
+  const binaryTypes = new Set(
+    relay.wireLog
+      .filter(e => e.data instanceof Uint8Array && e.data.byteLength >= 5)
+      .map(e => e.data[4]),
+  );
+  assert.ok(binaryTypes.has(0x01), 'expected ClientHello (0x01)');
+  assert.ok(binaryTypes.has(0x02), 'expected ServerHello (0x02)');
+  assert.ok(binaryTypes.has(0x03), 'expected ClientFinished (0x03)');
+  assert.ok(binaryTypes.has(0x10), 'expected FRAME_DATA (0x10)');
+});
+
+test('WebRTC DataChannel pqc-tunnel E2EE: chunked handshake + data over P2P, matching SAS, cross-carrier injection rejected', async t => {
+  const relay = createRelayHarness();
+  const dcLog = [];
+  const MockRTC = createMockRtcClass(dcLog, 4096); // Force multi-chunk SCTP fragmentation of ~9 KiB hellos!
+  const exportId = crypto.randomUUID();
+  const ownerSas = [];
+  const mounterSas = [];
+
+  const listener = mountListener({
+    p2p: true,
+    origin: ORIGIN,
+    WebSocket: relay.MockWebSocket,
+    RTCPeerConnection: MockRTC,
+    onSasFingerprint: d => ownerSas.push(d),
+  });
+  let ownerPort = null;
+  const adapter = exportRelayAdapter(
+    async () => ({ port: listener.port, session: 'sess-p2p', credential: credHeader(ownerIdentity) }),
+    async ({ export_id, session, ticket, port }) => {
+      await exportRelayRpc({ op: 'admit', id: export_id, session, ticket }, credHeader(ownerIdentity)(), { fetchFn: relay.fetchFn });
+      ownerPort = port;
+      attachMockOsfsServer(port, req => ({ Ok: { echo: req.payload } }));
+    },
+    { fetchFn: relay.fetchFn },
+  );
+  t.after(async () => {
+    try { await adapter({ op: 'revoke', id: exportId }); } catch {}
+    listener.close();
+    ownerPort?.close();
+  });
+
+  await adapter({
+    op: 'publish', publisher_pid: 2, owner_uid: 101,
+    id: exportId, name: 'p2p-docs', expires_at: Date.now() + 120_000,
+    transports: ['p2p', 'relay'], write: true, execute: false,
+  });
+
+  const connector = mountConnector({
+    p2p: true,
+    origin: ORIGIN,
+    WebSocket: relay.MockWebSocket,
+    RTCPeerConnection: MockRTC,
+    onSasFingerprint: d => mounterSas.push(d),
+  });
+  const client = await connectExportTransport(
+    connector.port,
+    { id: exportId, writable: true, execute: false, transport: 'p2p', fetchFn: relay.fetchFn },
+    credHeader(mounterIdentity),
+  );
+  t.after(() => client.close());
+
+  assert.equal(client.mode, 'p2p');
+  const bigPayload = 'P2P_SECRET_CHUNK_'.repeat(1200);
+  const reply = await client.request({ op: 'write', payload: bigPayload });
+  assert.equal(reply.echo, bigPayload);
+
+  assert.equal(ownerSas.length, 1);
+  assert.equal(mounterSas.length, 1);
+  assert.equal(ownerSas[0].sasFingerprint, mounterSas[0].sasFingerprint);
+  assert.match(ownerSas[0].sasFingerprint, SAS_RE);
+
+  // Zero binary frames traversed the relay WebSocket (only JSON signaling!).
+  const wsBinary = relay.wireLog.filter(e => e.data instanceof Uint8Array);
+  assert.equal(wsBinary.length, 0, 'P2P session must keep tunnel frames on DataChannel');
+  assert.ok(dcLog.length > 4, 'expected fragmented SCTP DataChannel chunks');
+  assert.equal(containsNeedleInWire(dcLog, 'P2P_SECRET_CHUNK_'), false, 'DataChannel leaked plaintext');
+  assert.equal(containsNeedleInWire(relay.wireLog, 'P2P_SECRET_CHUNK_'), false, 'WebSocket leaked plaintext');
+
+  // Injecting a binary frame over the relay WebSocket while pinned to `p2p` fails closed!
+  const exportDo = relay.getDo(`export:${exportId}`);
+  const activeSession = [...exportDo.sessions.values()][0];
+  activeSession.sockets.get('target').send(new Uint8Array([0, 0, 0, 1, 0x10]).buffer);
+  await assert.rejects(client.request({ op: 'read' }), err => err.errno === 'EIO' || err.errno === 'ENOTCONN');
+});
+
+test('Argon2id export password PSK: relay never sees password, valid succeeds, wrong fails cryptographically + 5/min rate limit', async t => {
+  const relay = createRelayHarness();
+  const exportId = crypto.randomUUID();
+  const realPassword = 'ultra-secret-export-passphrase-2026!';
+  const wrongPassword = 'definitely-wrong-passphrase-9999!';
+  let admitCount = 0;
+  const openOwnerPorts = [];
+  const ownerSas = [];
+  const mounterSas = [];
+
+  const listener = mountListener({
+    p2p: false,
+    origin: ORIGIN,
+    WebSocket: relay.MockWebSocket,
+    onSasFingerprint: d => ownerSas.push(d),
+  });
+  const adapter = exportRelayAdapter(
+    async () => ({ port: listener.port, session: 'sess-pw', credential: credHeader(ownerIdentity) }),
+    async ({ export_id, session, ticket, port }) => {
+      admitCount++;
+      const claim = await exportRelayRpc({ op: 'admit', id: export_id, session, ticket }, credHeader(ownerIdentity)(), { fetchFn: relay.fetchFn });
+      assert.equal(claim.password_auth, true);
+      openOwnerPorts.push(port);
+      attachMockOsfsServer(port, req => ({ Ok: { op: req.op, secret: 'PW_PROTECTED_FILE' } }));
+    },
+    { fetchFn: relay.fetchFn },
+  );
+  t.after(async () => {
+    try { await adapter({ op: 'revoke', id: exportId }); } catch {}
+    listener.close();
+    for (const p of openOwnerPorts) p.close();
+  });
+
+  await adapter({
+    op: 'publish', publisher_pid: 3, owner_uid: 101,
+    id: exportId, name: 'vault-share', expires_at: Date.now() + 120_000,
+    transports: ['relay'], write: true, execute: false, password: realPassword,
+  });
+
+  // Verify stored relay metadata contains ONLY public `password_protected: true` + 32-byte `export_salt`.
+  const storedExport = await relay.getDo(`export:${exportId}`).state.storage.get('export');
+  assert.equal(storedExport.password_protected, true);
+  assert.equal(Buffer.from(storedExport.export_salt, 'base64url').length, 32);
+  assert.equal(Object.hasOwn(storedExport, 'password'), false);
+  assert.equal(Object.hasOwn(storedExport, 'verifier'), false);
+
+  // 1. Empty password rejected with EACCES and zero /admit calls.
+  const cEmpty = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+  await assert.rejects(
+    connectExportTransport(cEmpty.port, { id: exportId, password: '', transport: 'relay', fetchFn: relay.fetchFn }, credHeader(mounterIdentity)),
+    err => err.errno === 'EACCES',
+  );
+  assert.equal(admitCount, 0);
+
+  // 2. Valid password succeeds via E2E Argon2id PSK and matching SAS.
+  // First RPC also verifies `deferAccept` buffers decrypted requests until exporter verifies ClientFinished + redeems /admit.
+  const cOk = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket, onSasFingerprint: d => mounterSas.push(d) });
+  const client = await connectExportTransport(
+    cOk.port,
+    { id: exportId, password: realPassword, writable: true, transport: 'relay', fetchFn: relay.fetchFn },
+    credHeader(mounterIdentity),
+  );
+  t.after(() => client.close());
+  assert.deepEqual(await client.request({ op: 'read' }), { op: 'read', secret: 'PW_PROTECTED_FILE' });
+  assert.equal(admitCount, 1);
+  assert.equal(ownerSas[0].sasFingerprint, mounterSas[0].sasFingerprint);
+
+  // 3. 5 wrong password attempts by stranger fail cryptographically (confirm_r mismatch -> EACCES), NEVER calling /admit!
+  for (let i = 0; i < 5; i++) {
+    const cBad = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    await assert.rejects(
+      connectExportTransport(
+        cBad.port,
+        { id: exportId, password: wrongPassword, transport: 'relay', fetchFn: relay.fetchFn },
+        credHeader(strangerIdentity),
+      ),
+      err => err.errno === 'EACCES',
+    );
+  }
+  assert.equal(admitCount, 1, 'wrong-password peers must NEVER be admitted to exportd');
+
+  // 4. 6th attempt by stranger is immediately rate-limited with EAGAIN by the exporter!
+  const cLimited = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+  await assert.rejects(
+    connectExportTransport(
+      cLimited.port,
+      { id: exportId, password: wrongPassword, transport: 'relay', fetchFn: relay.fetchFn },
+      credHeader(strangerIdentity),
+    ),
+    err => err.errno === 'EAGAIN',
+  );
+  assert.equal(admitCount, 1);
+
+  // 5. Legitimate peer (mounterIdentity) with the correct password STILL succeeds (successful attempts are refunded).
+  const cOk2 = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+  const client2 = await connectExportTransport(
+    cOk2.port,
+    { id: exportId, password: realPassword, transport: 'relay', fetchFn: relay.fetchFn },
+    credHeader(mounterIdentity),
+  );
+  t.after(() => client2.close());
+  assert.deepEqual(await client2.request({ op: 'stat' }), { op: 'stat', secret: 'PW_PROTECTED_FILE' });
+  assert.equal(admitCount, 2);
+
+  // 6. Verify neither realPassword nor wrongPassword EVER appeared in any HTTP request, WS frame, or DO storage!
+  for (const req of relay.httpLog) {
+    assert.equal(req.bodyText.includes(realPassword), false, `HTTP ${req.path} leaked real password`);
+    assert.equal(req.bodyText.includes(wrongPassword), false, `HTTP ${req.path} leaked wrong password`);
+    if (req.bodyText) {
+      const parsed = JSON.parse(req.bodyText);
+      assert.equal(Object.hasOwn(parsed, 'password'), false, `HTTP ${req.path} included password key`);
+    }
+  }
+  assert.equal(containsNeedleInWire(relay.wireLog, realPassword), false);
+  assert.equal(containsNeedleInWire(relay.wireLog, wrongPassword), false);
+  for (const [name, store] of relay.storages) {
+    const dump = JSON.stringify([...store.records.entries()]);
+    assert.equal(dump.includes(realPassword), false, `storage ${name} leaked password`);
+    assert.equal(dump.includes(wrongPassword), false, `storage ${name} leaked wrong password`);
+  }
+
+  // 7. Defense-in-depth: exportRelayRpc directly refuses non-empty password.
+  await assert.rejects(
+    exportRelayRpc({ op: 'publish', id: exportId, password: 'leak', expires_at: Date.now() + 60_000 }, {}, { fetchFn: relay.fetchFn }),
+    err => err.errno === 'EINVAL',
+  );
+});
+
+test('supplying password for unprotected share and relay PSK-stripping downgrade both fail closed', async t => {
+  const relay = createRelayHarness();
+  const exportId = crypto.randomUUID();
+  const listener = mountListener({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+  const adapter = exportRelayAdapter(
+    async () => ({ port: listener.port, session: 'sess-open', credential: credHeader(ownerIdentity) }),
+    async ({ export_id, session, ticket }) => {
+      await exportRelayRpc({ op: 'admit', id: export_id, session, ticket }, credHeader(ownerIdentity)(), { fetchFn: relay.fetchFn });
+    },
+    { fetchFn: relay.fetchFn },
+  );
+  t.after(async () => {
+    try { await adapter({ op: 'revoke', id: exportId }); } catch {}
+    listener.close();
+  });
+  await adapter({
+    op: 'publish', publisher_pid: 4, owner_uid: 101,
+    id: exportId, name: 'open', expires_at: Date.now() + 60_000,
+    transports: ['relay'], write: false, execute: false, password: '',
+  });
+  const c = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+  await assert.rejects(
+    connectExportTransport(c.port, { id: exportId, password: 'unexpected', transport: 'relay', fetchFn: relay.fetchFn }, credHeader(mounterIdentity)),
+    err => err.errno === 'EACCES',
+  );
+
+  // Tampered relay `ready` flipping `password_protected: true -> false` fails closed with EACCES!
+  const nonce = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+  class DowngradeWS {
+    static OPEN = 1;
+    constructor() {
+      this.readyState = 1;
+      this.bufferedAmount = 0;
+      queueMicrotask(() => {
+        this.onmessage?.({
+          data: JSON.stringify({
+            type: 'ready',
+            role: 'target',
+            expires: Date.now() + 60_000,
+            relay_session_nonce: nonce,
+            exporter_id: 'exporter:1:a',
+            mounter_id: 'mounter:2:b',
+            password_protected: false,
+          }),
+        });
+      });
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const mt = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DowngradeWS });
+  const client = attachPortTransport(mt.port);
+  await assert.rejects(
+    client.connect({
+      transport: 'relay',
+      expires: Date.now() + 60_000,
+      url: `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=t`,
+      relaySessionNonce: nonce,
+      exporterId: 'exporter:1:a',
+      mounterId: 'mounter:2:b',
+      passwordProtected: true,
+      psk: new Uint8Array(48).fill(7),
+    }),
+    err => err.errno === 'EACCES',
+  );
+});
+
+test('pre-ClientFinished gate rejects bare FRAME_DATA, forged ClientFinished, and pre-ClientHello ops', async () => {
+  const pqc = await loadPqcTunnel();
+  const exportId = crypto.randomUUID();
+
+  async function runRogueAttempt(mode) {
+    const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
+    const nonceB64 = pqc.wasm_encode_base64url(nonceBytes);
+    const exporterId = 'exporter:1:owner';
+    const mounterId = 'mounter:2:rogue';
+    const prologue = pqc.wasm_build_prologue('shared-mount', exportId, nonceBytes, mounterId, exporterId);
+    const rogueId = pqc.wasm_generate_identity_keypair();
+    const ownerId = pqc.wasm_generate_identity_keypair();
+
+    let serverWs = null;
+    let resolveWsReady;
+    const wsReadyPromise = new Promise(r => { resolveWsReady = r; });
+    const ownerReceivedFrames = [];
+    let closedErrno = null;
+    let resolveClosed;
+    const closedDone = new Promise(r => { resolveClosed = r; });
+    let resolveServerHello;
+    const serverHelloPromise = new Promise(r => { resolveServerHello = r; });
+
+    class HarnessWS {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        this.bufferedAmount = 0;
+        serverWs = this;
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'ready', role: 'owner', expires: Date.now() + 60_000,
+              relay_session_nonce: nonceB64, exporter_id: exporterId, mounter_id: mounterId,
+              password_protected: false,
+            }),
+          });
+          resolveWsReady();
+        });
+      }
+      send(data) {
+        if (data instanceof ArrayBuffer) {
+          const u8 = new Uint8Array(data);
+          const len = new DataView(u8.buffer).getUint32(0);
+          resolveServerHello(u8.slice(4, 4 + len));
+        }
+      }
+      close() { this.readyState = 3; }
+    }
+
+    const owner = mountTransport({
+      p2p: false,
+      origin: ORIGIN,
+      WebSocket: HarnessWS,
+      identitySeed: ownerId.seed,
+      nonceCache: new pqc.WasmNonceReplayCache(16),
+    });
+    owner.port.onmessage = ({ data }) => {
+      if (data.type === 'frame') ownerReceivedFrames.push(data.bytes);
+      if (data.type === 'closed') { closedErrno = data.errno; resolveClosed(); }
+    };
+    owner.port.start();
+    owner.port.postMessage({
+      type: 'connect',
+      role: 'owner',
+      transport: 'relay',
+      expires: Date.now() + 60_000,
+      url: `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=t`,
+    });
+
+    await wsReadyPromise;
+
+    if (mode === 'pre-client-hello-data') {
+      serverWs.onmessage({ data: wrapWire(new Uint8Array([0x10, 0, 0, 0, 0])) });
+      await closedDone;
+      assert.equal(closedErrno, 'EACCES');
+      assert.equal(ownerReceivedFrames.length, 0);
+      assert.equal(owner.established, false);
+      return;
+    }
+
+    const init = new pqc.WasmTunnelInitiator(rogueId.seed.slice(), prologue, 'stream', ownerId.public_key, null, true, null);
+    const ch = init.client_hello();
+    serverWs.onmessage({ data: wrapWire(ch) });
+    const sh = await serverHelloPromise;
+    assert.equal(sh[0], 0x02);
+    assert.equal(owner.established, false, 'responder MUST NOT be established before ClientFinished');
+
+    const rogueSession = init.finish(sh);
+    init.free();
+    const statPayload = enc.encode(JSON.stringify({ type: 'request', request_id: 1, request: { op: 'stat', path: '/secret' } }));
+    const piggybacked = rogueSession.seal_with_client_finished(statPayload);
+    rogueSession.close();
+    rogueSession.free();
+
+    if (mode === 'bare-data-without-cf') {
+      // Strip the 49-byte ClientFinished and send the validly encrypted FRAME_DATA alone!
+      const bareDataFrame = piggybacked.slice(CLIENT_FINISHED_BYTES);
+      assert.equal(bareDataFrame[0], 0x10);
+      serverWs.onmessage({ data: wrapWire(bareDataFrame) });
+    } else if (mode === 'forged-standalone-cf') {
+      const badCf = piggybacked.slice(0, CLIENT_FINISHED_BYTES);
+      badCf[10] ^= 0x01;
+      serverWs.onmessage({ data: wrapWire(badCf) });
+    } else if (mode === 'forged-piggybacked-cf') {
+      const badPiggy = piggybacked.slice();
+      badPiggy[20] ^= 0x80;
+      serverWs.onmessage({ data: wrapWire(badPiggy) });
+    }
+
+    await closedDone;
+    assert.equal(closedErrno, 'EACCES');
+    assert.equal(ownerReceivedFrames.length, 0, `${mode}: ZERO mount ops may execute before valid ClientFinished`);
+    assert.equal(owner.established, false);
+  }
+
+  await runRogueAttempt('pre-client-hello-data');
+  await runRogueAttempt('bare-data-without-cf');
+  await runRogueAttempt('forged-standalone-cf');
+  await runRogueAttempt('forged-piggybacked-cf');
+});
+
+test('piggybacked ClientFinished || first_frame succeeds (and splits cleanly above MAX_PIGGYBACK_PLAINTEXT_BYTES)', async t => {
+  const { DirectWS, captured } = makeDirectWsFactory();
+  const exportId = crypto.randomUUID();
+  const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=t`;
+
+  const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+  const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS, piggybackClientFinished: true });
+  t.after(() => { owner.close(); target.close(); });
+
+  const server = attachMockOsfsServer(owner.port, req => ({ Ok: { got: req.tag } }));
+  owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+
+  const client = attachPortTransport(target.port);
+  await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+
+  // Responder is NOT established yet until the piggybacked first frame arrives!
+  assert.equal(owner.established, false);
+  const res1 = await client.request({ op: 'stat', tag: 'first-piggybacked' });
+  assert.deepEqual(res1, { got: 'first-piggybacked' });
+  assert.equal(owner.established, true);
+  assert.equal(owner.sasFingerprint, client.sasFingerprint);
+
+  // Confirm Flight 3 on wire was combined (length > 49 bytes starting with 0x03).
+  const cfFrames = captured.filter(e => e.data instanceof Uint8Array && e.data[4] === 0x03);
+  assert.equal(cfFrames.length, 1);
+  assert.ok(cfFrames[0].data.byteLength > 4 + CLIENT_FINISHED_BYTES, 'expected piggybacked ClientFinished || FRAME_DATA');
+
+  // Subsequent frame flows cleanly on seq = 1.
+  const res2 = await client.request({ op: 'read', tag: 'second-normal' });
+  assert.deepEqual(res2, { got: 'second-normal' });
+  assert.equal(server.ops.length, 2);
+
+  // Also test boundary where first piggybacked raw payload is MAX_PIGGYBACK_PLAINTEXT_BYTES + 1
+  // (must auto-split into standalone 49B ClientFinished + data frame <= 384 KiB!).
+  const { DirectWS: DirectWS2, captured: cap2 } = makeDirectWsFactory();
+  const url2 = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=t2`;
+  const owner2 = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS2 });
+  const target2 = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS2, piggybackClientFinished: true });
+  t.after(() => { owner2.close(); target2.close(); });
+  let gotBytes;
+  const gotDone = new Promise(r => { gotBytes = r; });
+  owner2.port.onmessage = ({ data }) => { if (data.type === 'frame') gotBytes(new Uint8Array(data.bytes)); };
+  owner2.port.start();
+  owner2.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url: url2 });
+  const targetReady = new Promise(r => { target2.port.onmessage = ({ data }) => { if (data.type === 'ready') r(); }; });
+  target2.port.start();
+  target2.port.postMessage({ type: 'connect', role: 'target', transport: 'relay', expires: Date.now() + 60_000, url: url2 });
+  await targetReady;
+
+  const big = new Uint8Array(MAX_PIGGYBACK_PLAINTEXT_BYTES + 1).fill(0x5a);
+  target2.port.postMessage({ type: 'frame', bytes: big.slice().buffer });
+  const recv = await gotDone;
+  assert.equal(recv.byteLength, big.byteLength);
+  assert.equal(recv[0], 0x5a);
+  assert.equal(recv[recv.byteLength - 1], 0x5a);
+  for (const frame of cap2) {
+    if (frame.data instanceof Uint8Array) {
+      assert.ok(frame.data.byteLength <= MAX_RELAY_FRAME_BYTES);
+    }
+  }
+});
+
+test('shared WasmNonceReplayCache rejects replayed ClientHello nonces on exporter', async () => {
+  const pqc = await loadPqcTunnel();
+  const sharedCache = new pqc.WasmNonceReplayCache(64);
+  const ownerId = pqc.wasm_generate_identity_keypair();
+  const clientId = pqc.wasm_generate_identity_keypair();
+  const exportId = crypto.randomUUID();
+  const nonceBytes = crypto.getRandomValues(new Uint8Array(32));
+  const nonceB64 = pqc.wasm_encode_base64url(nonceBytes);
+  const prologue = pqc.wasm_build_prologue('shared-mount', exportId, nonceBytes, 'mounter:2:b', 'exporter:1:a');
+
+  const init = new pqc.WasmTunnelInitiator(clientId.seed.slice(), prologue, 'stream', ownerId.public_key, null, true, null);
+  const clientHello = init.client_hello();
+  init.free();
+
+  const runWithHello = async () => {
+    let ws;
+    let resolveWsReady;
+    const wsReadyPromise = new Promise(r => { resolveWsReady = r; });
+    let outcome;
+    const done = new Promise(r => { outcome = r; });
+    class OneWS {
+      static OPEN = 1;
+      constructor() {
+        this.readyState = 1;
+        this.bufferedAmount = 0;
+        ws = this;
+        queueMicrotask(() => {
+          this.onmessage?.({
+            data: JSON.stringify({
+              type: 'ready', role: 'owner', expires: Date.now() + 60_000,
+              relay_session_nonce: nonceB64, exporter_id: 'exporter:1:a', mounter_id: 'mounter:2:b',
+              password_protected: false,
+            }),
+          });
+          resolveWsReady();
+        });
+      }
+      send(data) {
+        if (data instanceof ArrayBuffer) outcome({ ok: true, len: data.byteLength });
+      }
+      close() { this.readyState = 3; }
+    }
+    const mt = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: OneWS,
+      identitySeed: ownerId.seed, nonceCache: sharedCache,
+    });
+    mt.port.onmessage = ({ data }) => { if (data.type === 'closed') outcome({ ok: false, errno: data.errno }); };
+    mt.port.start();
+    mt.port.postMessage({
+      type: 'connect', role: 'owner', transport: 'relay',
+      expires: Date.now() + 60_000, url: `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=t`,
+    });
+    await wsReadyPromise;
+    ws.onmessage({ data: wrapWire(clientHello) });
+    const res = await done;
+    mt.close();
+    return res;
+  };
+
+  const first = await runWithHello();
+  assert.equal(first.ok, true);
+  assert.equal(sharedCache.len(), 1);
+
+  const replayed = await runWithHello();
+  assert.deepEqual(replayed, { ok: false, errno: 'EACCES' });
+  sharedCache.free();
+});
+
+test('plaintext fallback frames and tampered ciphertext are rejected fail-closed on negotiated sessions', async t => {
+  const exportId = crypto.randomUUID();
+
+  // 1. Plaintext JSON `send` command on mountTransport port rejected with EACCES.
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=1`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    t.after(() => { owner.close(); target.close(); });
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    const closed = new Promise(r => {
+      const p = client.takePort();
+      p.onmessage = ({ data }) => { if (data.type === 'closed') r(data.errno); };
+      p.start();
+      p.postMessage({ type: 'send', message: { type: 'request', request_id: 1, request: { op: 'stat' } } });
+    });
+    assert.equal(await closed, 'EACCES');
+  }
+
+  // 2. Plaintext JSON `request` / `reply` injected onto WebSocket rejected with EACCES.
+  {
+    const wsInstances = [];
+    const { DirectWS } = makeDirectWsFactory();
+    class SpyWS extends DirectWS {
+      constructor(u) { super(u); wsInstances.push(this); }
+    }
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=2`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: SpyWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: SpyWS });
+    t.after(() => { owner.close(); target.close(); });
+    let ownerErrno;
+    const ownerClosed = new Promise(r => { ownerErrno = r; });
+    owner.port.onmessage = ({ data }) => { if (data.type === 'closed') ownerErrno(data.errno); };
+    owner.port.start();
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    wsInstances[0].onmessage({ data: JSON.stringify({ type: 'request', request_id: 1, request: { op: 'stat' } }) });
+    assert.equal(await ownerClosed, 'EACCES');
+  }
+
+  // 3. Unencrypted binary JSON frame `[len][{"type":"request"}]` injected onto established stream rejected with EACCES.
+  {
+    const wsInstances = [];
+    const { DirectWS } = makeDirectWsFactory();
+    class SpyWS extends DirectWS {
+      constructor(u) { super(u); wsInstances.push(this); }
+    }
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=3`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: SpyWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: SpyWS });
+    t.after(() => { owner.close(); target.close(); });
+    let ownerErrno;
+    const ownerClosed = new Promise(r => { ownerErrno = r; });
+    const leakedFrames = [];
+    owner.port.onmessage = ({ data }) => {
+      if (data.type === 'frame') leakedFrames.push(data.bytes);
+      if (data.type === 'closed') ownerErrno(data.errno);
+    };
+    owner.port.start();
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    await new Promise(r => setTimeout(r, 10));
+    wsInstances[0].onmessage({ data: wrapWire(enc.encode(JSON.stringify({ type: 'request', request_id: 9 }))) });
+    assert.equal(await ownerClosed, 'EACCES');
+    assert.equal(leakedFrames.length, 0);
+  }
+
+  // 4. 1-bit flip in encrypted FRAME_DATA fails AEAD authentication and closes session with EACCES.
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    class FlipFirstDataWS extends DirectWS {
+      send(data) {
+        if (data instanceof ArrayBuffer) {
+          const u8 = new Uint8Array(data.slice(0));
+          if (u8.byteLength > 20 && u8[4] === 0x10) {
+            u8[u8.byteLength - 1] ^= 0x01; // flip last bit of GCM tag
+            super.send(u8.buffer);
+            return;
+          }
+        }
+        super.send(data);
+      }
+    }
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=4`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: FlipFirstDataWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: FlipFirstDataWS });
+    t.after(() => { owner.close(); target.close(); });
+    let ownerErrno;
+    const ownerClosed = new Promise(r => { ownerErrno = r; });
+    owner.port.onmessage = ({ data }) => { if (data.type === 'closed') ownerErrno(data.errno); };
+    owner.port.start();
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    const [errno] = await Promise.all([
+      ownerClosed,
+      assert.rejects(client.request({ op: 'stat', path: '/x' })),
+    ]);
+    assert.equal(errno, 'EACCES');
+  }
+
+  // 5. Negotiated `attachPortTransport` rejects `{ type: 'message' }` plaintext JSON with EACCES.
+  {
+    const { port1, port2 } = new MessageChannel();
+    t.after(() => { port1.close(); port2.close(); });
+    const client = attachPortTransport(port2);
+    port1.onmessage = ({ data }) => {
+      if (data.type === 'connect') port1.postMessage({ type: 'ready', mode: 'relay', sasFingerprint: 'AAAA-BBBB-CCCC-DDDD-EEEE-FFFF', peerKeyIdHex: '0'.repeat(96) });
+    };
+    port1.start();
+    await client.connect({ url: '/api/mounts/channel/x/y', expires: Date.now() + 60_000, transport: 'relay' });
+    const pending = client.request({ op: 'stat' });
+    port1.postMessage({ type: 'message', message: { type: 'reply', request_id: 1, result: { Ok: {} } } });
+    await assert.rejects(pending, err => err.errno === 'EACCES');
+  }
+
+  // 6. Plaintext JSON string injected onto WebRTC DataChannel rejected fail-closed with EACCES.
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    const pcs = [];
+    const BaseRTC = createMockRtcClass([], 65536);
+    class SpyRTC extends BaseRTC {
+      constructor() { super(); pcs.push(this); }
+    }
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=6`;
+    const owner = mountTransport({ p2p: true, origin: ORIGIN, WebSocket: DirectWS, RTCPeerConnection: SpyRTC });
+    const target = mountTransport({ p2p: true, origin: ORIGIN, WebSocket: DirectWS, RTCPeerConnection: SpyRTC });
+    t.after(() => { owner.close(); target.close(); });
+    let ownerErrno;
+    const ownerClosed = new Promise(r => { ownerErrno = r; });
+    owner.port.onmessage = ({ data }) => { if (data.type === 'closed') ownerErrno(data.errno); };
+    owner.port.start();
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'p2p', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'p2p', expires: Date.now() + 60_000, url });
+    pcs[0]._dc.onmessage({ data: JSON.stringify({ type: 'request', request_id: 1, request: { op: 'stat' } }) });
+    assert.equal(await ownerClosed, 'EACCES');
+  }
+});
+
+test('384 KiB frame budget boundary: exact MAX_TUNNEL_PLAINTEXT_BYTES succeeds over relay + p2p; +1 byte rejects with E2BIG', async t => {
+  // 1. Relay exact boundary: 393,183 plaintext -> 393,212 sealed -> 393,216 wire (exact 384 KiB!)
+  {
+    const relay = createRelayHarness();
+    const exportId = crypto.randomUUID();
+    const listener = mountListener({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    let receivedBuf = null;
+    let resolveRecv;
+    const recvDone = new Promise(r => { resolveRecv = r; });
+    const adapter = exportRelayAdapter(
+      async () => ({ port: listener.port, session: 's-b', credential: credHeader(ownerIdentity) }),
+      async ({ export_id, session, ticket, port }) => {
+        await exportRelayRpc({ op: 'admit', id: export_id, session, ticket }, credHeader(ownerIdentity)(), { fetchFn: relay.fetchFn });
+        port.onmessage = ({ data }) => {
+          if (data.type === 'frame') { receivedBuf = new Uint8Array(data.bytes); resolveRecv(); }
+        };
+        port.start();
+      },
+      { fetchFn: relay.fetchFn },
+    );
+    t.after(async () => {
+      try { await adapter({ op: 'revoke', id: exportId }); } catch {}
+      listener.close();
+    });
+    await adapter({
+      op: 'publish', publisher_pid: 5, owner_uid: 101,
+      id: exportId, name: 'budget', expires_at: Date.now() + 60_000,
+      transports: ['relay'], write: true, execute: false,
+    });
+    const connector = mountConnector({ p2p: false, origin: ORIGIN, WebSocket: relay.MockWebSocket });
+    const client = await connectExportTransport(
+      connector.port,
+      { id: exportId, writable: true, transport: 'relay', fetchFn: relay.fetchFn },
+      credHeader(mounterIdentity),
+    );
+    // Also verifies `takePort()` handoff preserves full pqc-tunnel E2EE!
+    const rawPort = client.takePort();
+    let closedErrno;
+    const closedDone = new Promise(r => { closedErrno = r; });
+    rawPort.onmessage = ({ data }) => { if (data.type === 'closed') closedErrno(data.errno); };
+    rawPort.start();
+    t.after(() => rawPort.close());
+
+    const exact = new Uint8Array(MAX_TUNNEL_PLAINTEXT_BYTES);
+    for (let i = 0; i < exact.length; i++) exact[i] = (i * 31) & 0xff;
+    rawPort.postMessage({ type: 'frame', bytes: exact.slice().buffer });
+    await recvDone;
+    assert.equal(receivedBuf.byteLength, MAX_TUNNEL_PLAINTEXT_BYTES);
+    assert.deepEqual(receivedBuf, exact);
+    const maxWireSeen = Math.max(...relay.wireLog.filter(e => e.data instanceof Uint8Array).map(e => e.data.byteLength));
+    assert.equal(maxWireSeen, MAX_RELAY_FRAME_BYTES, 'wire frame must equal exact 384 KiB');
+
+    // +1 byte (393,184 bytes) MUST fail with E2BIG on sender before touching the relay!
+    const over = new Uint8Array(MAX_TUNNEL_PLAINTEXT_BYTES + 1);
+    const logCountBefore = relay.wireLog.length;
+    rawPort.postMessage({ type: 'frame', bytes: over.buffer });
+    assert.equal(await closedDone, 'E2BIG');
+    const newBigFrames = relay.wireLog.slice(logCountBefore).filter(e => e.data instanceof Uint8Array && e.data.byteLength > MAX_RELAY_FRAME_BYTES);
+    assert.equal(newBigFrames.length, 0);
+  }
+
+  // 2. attachPortTransport.request() exact MAX_OSFS_PLAINTEXT_BYTES (393,179) vs +1 (393,180 -> E2BIG).
+  {
+    const { DirectWS, captured } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=b`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    t.after(() => { owner.close(); target.close(); });
+    attachMockOsfsServer(owner.port, req => ({ Ok: { len: req.data.length } }));
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+
+    const overheadJson = enc.encode(JSON.stringify({ type: 'request', request_id: 1, request: { op: 'write', data: '' } })).byteLength;
+    const exactStr = 'x'.repeat(MAX_OSFS_PLAINTEXT_BYTES - overheadJson);
+    const okReply = await client.request({ op: 'write', data: exactStr });
+    assert.equal(okReply.len, exactStr.length);
+    const maxWire = Math.max(...captured.filter(e => e.data instanceof Uint8Array).map(e => e.data.byteLength));
+    assert.equal(maxWire, MAX_RELAY_FRAME_BYTES);
+
+    const overheadJson2 = enc.encode(JSON.stringify({ type: 'request', request_id: 2, request: { op: 'write', data: '' } })).byteLength;
+    const overStr = 'x'.repeat(MAX_OSFS_PLAINTEXT_BYTES - overheadJson2 + 1);
+    await assert.rejects(client.request({ op: 'write', data: overStr }), err => err.errno === 'E2BIG');
+  }
+
+  // 3. WebRTC P2P exact 384 KiB boundary (393,183 plaintext -> 393,216 wire fragmented into 6x 65536 SCTP chunks).
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    const dcLog = [];
+    const MockRTC = createMockRtcClass(dcLog, 65536);
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=p2p-max`;
+    const owner = mountTransport({ p2p: true, origin: ORIGIN, WebSocket: DirectWS, RTCPeerConnection: MockRTC });
+    const target = mountTransport({ p2p: true, origin: ORIGIN, WebSocket: DirectWS, RTCPeerConnection: MockRTC });
+    t.after(() => { owner.close(); target.close(); });
+    let got = null, resolveGot;
+    const gotDone = new Promise(r => { resolveGot = r; });
+    owner.port.onmessage = ({ data }) => { if (data.type === 'frame') { got = new Uint8Array(data.bytes); resolveGot(); } };
+    owner.port.start();
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'p2p', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'p2p', expires: Date.now() + 60_000, url });
+    const rawPort = client.takePort();
+    t.after(() => rawPort.close());
+    const exact = new Uint8Array(MAX_TUNNEL_PLAINTEXT_BYTES);
+    for (let i = 0; i < exact.length; i++) exact[i] = (i * 17) & 0xff;
+    dcLog.length = 0;
+    rawPort.postMessage({ type: 'frame', bytes: exact.slice().buffer });
+    await gotDone;
+    assert.deepEqual(got, exact);
+    const totalDcBytes = dcLog.reduce((acc, e) => acc + e.data.byteLength, 0);
+    assert.equal(totalDcBytes, MAX_RELAY_FRAME_BYTES);
+    assert.equal(dcLog.length, 6);
+  }
+});
+
+test('PCS rekeying: explicit bidirectional epoch 0 -> 1 -> 2 AND automatic needs_rekey() queue+flush', async t => {
+  // 1. Explicit bidirectional PCS rekey across epochs 0 -> 1 -> 2 with wire epoch verification.
+  {
+    const { DirectWS, captured } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=rk1`;
+    const ownerRekeys = [];
+    const targetRekeys = [];
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS, onRekey: d => ownerRekeys.push(d) });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS, onRekey: d => targetRekeys.push(d) });
+    t.after(() => { owner.close(); target.close(); });
+    attachMockOsfsServer(owner.port, req => ({ Ok: { seq: req.seq } }));
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+
+    assert.deepEqual(await client.request({ op: 'stat', seq: 0 }), { seq: 0 });
+    assert.equal(target.sendEpoch, 0);
+    assert.equal(owner.sendEpoch, 0);
+
+    // Mounter initiates rekey 0 -> 1
+    const rk1 = await client.rekey();
+    assert.equal(rk1.epoch, 1);
+    assert.equal(target.sendEpoch, 1);
+    assert.equal(owner.sendEpoch, 1);
+    assert.deepEqual(await client.request({ op: 'stat', seq: 1 }), { seq: 1 });
+
+    // Exporter initiates rekey 1 -> 2
+    const ownerRk2Done = new Promise(resolve => {
+      const check = () => (owner.sendEpoch === 2 && target.sendEpoch === 2 ? resolve() : setTimeout(check, 5));
+      check();
+    });
+    assert.equal(owner.rekey(), true);
+    await ownerRk2Done;
+    assert.deepEqual(await client.request({ op: 'stat', seq: 2 }), { seq: 2 });
+    assert.equal(ownerRekeys.map(r => r.epoch).join(','), '1,2');
+    assert.equal(targetRekeys.map(r => r.epoch).join(','), '1,2');
+
+    // Confirm real encrypted 0x11 (RekeyInit), 0x12 (RekeyResp), and epoch 0, 1, 2 data frames on wire!
+    const dataEpochs = new Set();
+    let sawRekeyInit = false, sawRekeyResp = false;
+    for (const entry of captured) {
+      if (!(entry.data instanceof Uint8Array) || entry.data.byteLength < 17) continue;
+      const ft = entry.data[4];
+      const ep = new DataView(entry.data.buffer, entry.data.byteOffset, entry.data.byteLength).getUint32(5);
+      if (ft === 0x10) dataEpochs.add(ep);
+      if (ft === 0x11) sawRekeyInit = true;
+      if (ft === 0x12) sawRekeyResp = true;
+    }
+    assert.equal(sawRekeyInit, true);
+    assert.equal(sawRekeyResp, true);
+    assert.deepEqual([...dataEpochs].sort(), [0, 1, 2]);
+  }
+
+  // 2. Automatic `needs_rekey()` path using real WASM crypto wrapped with a low record threshold (2 frames).
+  {
+    const realPqc = await loadPqcTunnel();
+    function wrapSession(inner) {
+      let epochFrames = 0;
+      let lastEpoch = inner.send_epoch();
+      return {
+        is_established: () => inner.is_established(),
+        is_initiator: () => inner.is_initiator(),
+        send_epoch: () => inner.send_epoch(),
+        recv_epoch: () => inner.recv_epoch(),
+        needs_rekey: () => {
+          if (inner.send_epoch() !== lastEpoch) { lastEpoch = inner.send_epoch(); epochFrames = 0; }
+          return epochFrames >= 2 || inner.needs_rekey();
+        },
+        has_pending_rekey: () => inner.has_pending_rekey(),
+        sas_fingerprint: () => inner.sas_fingerprint(),
+        peer_key_id_hex: () => inner.peer_key_id_hex(),
+        take_client_finished: () => inner.take_client_finished(),
+        seal: pt => {
+          if (inner.send_epoch() !== lastEpoch) { lastEpoch = inner.send_epoch(); epochFrames = 0; }
+          const out = inner.seal(pt);
+          epochFrames++;
+          return out;
+        },
+        seal_with_client_finished: pt => { epochFrames++; return inner.seal_with_client_finished(pt); },
+        open: frame => {
+          const out = inner.open(frame);
+          if (inner.send_epoch() !== lastEpoch) { lastEpoch = inner.send_epoch(); epochFrames = 0; }
+          return out;
+        },
+        initiate_rekey: () => inner.initiate_rekey(),
+        close: () => inner.close(),
+        free: () => inner.free(),
+      };
+    }
+    const wrappedPqc = {
+      wasm_frame_overhead: () => realPqc.wasm_frame_overhead(),
+      wasm_build_prologue: (...a) => realPqc.wasm_build_prologue(...a),
+      wasm_decode_base64url: s => realPqc.wasm_decode_base64url(s),
+      wasm_encode_base64url: b => realPqc.wasm_encode_base64url(b),
+      wasm_generate_identity_keypair: () => realPqc.wasm_generate_identity_keypair(),
+      WasmNonceReplayCache: realPqc.WasmNonceReplayCache,
+      WasmTunnelInitiator: class {
+        constructor(...a) { this._i = new realPqc.WasmTunnelInitiator(...a); }
+        client_hello() { return this._i.client_hello(); }
+        finish(sh) { return wrapSession(this._i.finish(sh)); }
+        free() { this._i.free(); }
+      },
+      WasmTunnelResponder: realPqc.WasmTunnelResponder,
+    };
+
+    const { DirectWS } = makeDirectWsFactory();
+    const exportId = crypto.randomUUID();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=rk2`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS, pqcOptions: { wasmModule: wrappedPqc } });
+    t.after(() => { owner.close(); target.close(); });
+    const receivedSeqs = [];
+    attachMockOsfsServer(owner.port, req => {
+      receivedSeqs.push(req.seq);
+      return { Ok: { seq: req.seq } };
+    });
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+
+    // Send 4 pipelined frames in one burst: frame 1 & 2 hit `needs_rekey() === true`, triggering
+    // `initiate_rekey()`; frames 3 & 4 queue in `pendingAfterRekey` and flush cleanly in FIFO order on epoch 1!
+    const replies = await Promise.all([
+      client.request({ op: 'read', seq: 1 }),
+      client.request({ op: 'read', seq: 2 }),
+      client.request({ op: 'read', seq: 3 }),
+      client.request({ op: 'read', seq: 4 }),
+    ]);
+    assert.deepEqual(replies.map(r => r.seq), [1, 2, 3, 4]);
+    assert.deepEqual(receivedSeqs, [1, 2, 3, 4]);
+    assert.ok(target.sendEpoch >= 1, `expected automatic rekey epoch >= 1, got ${target.sendEpoch}`);
+    assert.ok(owner.sendEpoch >= 1);
+  }
+});
+
+test('pinned ML-DSA-87 peer identity succeeds when matched and fails closed on mismatch or wrong relay nonce', async t => {
+  const pqc = await loadPqcTunnel();
+  const ownerId = pqc.wasm_generate_identity_keypair();
+  const mounterId = pqc.wasm_generate_identity_keypair();
+  const wrongId = pqc.wasm_generate_identity_keypair();
+  const exportId = crypto.randomUUID();
+
+  // Matching pinned key IDs succeed.
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=pin1`;
+    const owner = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: ownerId.seed, peerKeyId: mounterId.key_id,
+    });
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: mounterId.seed, peerPublicKey: ownerId.public_key,
+    });
+    t.after(() => { owner.close(); target.close(); });
+    attachMockOsfsServer(owner.port, () => ({ Ok: { pinned: true } }));
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await client.connect({ transport: 'relay', expires: Date.now() + 60_000, url });
+    assert.equal(client.peerKeyIdHex, ownerId.key_id_hex);
+    assert.deepEqual(await client.request({ op: 'stat' }), { pinned: true });
+    assert.equal(owner.peerKeyIdHex, mounterId.key_id_hex);
+  }
+
+  // Wrong pinned peerPublicKey causes responder to reject expected_id_kid_r mismatch (EACCES) and fail connect.
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=pin2`;
+    const owner = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: ownerId.seed,
+    });
+    const target = mountTransport({
+      p2p: false, origin: ORIGIN, WebSocket: DirectWS,
+      identitySeed: mounterId.seed, peerPublicKey: wrongId.public_key,
+    });
+    t.after(() => { owner.close(); target.close(); });
+    let ownerErrno;
+    const ownerClosed = new Promise(r => { ownerErrno = r; });
+    owner.port.onmessage = ({ data }) => { if (data.type === 'closed') ownerErrno(data.errno); };
+    owner.port.start();
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    await Promise.all([
+      assert.rejects(
+        client.connect({ transport: 'relay', expires: Date.now() + 60_000, url }),
+        err => err.errno === 'EACCES' || err.errno === 'ENOTCONN',
+      ),
+      ownerClosed.then(e => assert.equal(e, 'EACCES')),
+    ]);
+    assert.equal(owner.established, false);
+    assert.equal(target.established, false);
+  }
+
+  // Mismatched relay_session_nonce between connect command and WS ready fails closed with EACCES.
+  {
+    const { DirectWS } = makeDirectWsFactory();
+    const url = `/api/mounts/channel/${exportId}/${crypto.randomUUID()}?ticket=pin3`;
+    const owner = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    const target = mountTransport({ p2p: false, origin: ORIGIN, WebSocket: DirectWS });
+    t.after(() => { owner.close(); target.close(); });
+    owner.port.postMessage({ type: 'connect', role: 'owner', transport: 'relay', expires: Date.now() + 60_000, url });
+    const client = attachPortTransport(target.port);
+    const otherNonce = pqc.wasm_encode_base64url(crypto.getRandomValues(new Uint8Array(32)));
+    await assert.rejects(
+      client.connect({ transport: 'relay', expires: Date.now() + 60_000, url, relaySessionNonce: otherNonce }),
+      err => err.errno === 'EACCES',
+    );
+  }
+});

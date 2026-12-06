@@ -1,22 +1,30 @@
-// The relay authenticates OS accounts and optional export passwords. The owner
-// serves its published subtree and enforces VFS ACLs for that verified identity.
+// The relay authenticates OS accounts and relays opaque Pure-PQC `pqc-tunnel`
+// ciphertext frames plus WebRTC signaling. It NEVER receives, stores, hashes,
+// or verifies export passwords (those are bound end-to-end as Argon2id PSKs
+// inside the peer `pqc-tunnel` handshake using public `export_salt` metadata).
 // Publishing never targets a device and never creates a receiver's mount.
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 const bad = (errno, message = errno) => Object.assign(new Error(message), { errno });
 const hex = bytes => [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('');
+const base64url = bytes => {
+  let bin = '';
+  const view = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  for (let i = 0; i < view.length; i++) bin += String.fromCharCode(view[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
 const secret = () => hex(crypto.getRandomValues(new Uint8Array(32)));
+const randomSessionNonce = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
+// Canonical unpadded base64url encoding of exactly 32 random bytes (trailing 2 padding bits zero).
+const isCanonical32ByteB64Url = value => typeof value === 'string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
+const endpointId = (role, who) => `${role}:${who.id}:${typeof who.principal_id === 'string' ? who.principal_id : ''}`;
 const digest = async text => hex(await crypto.subtle.digest('SHA-384', new TextEncoder().encode(text)));
 const id = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
 const sameOwner = (a, b) => a.id === b.id && a.principal_id === b.principal_id;
-const FRAME_MAX = 384 * 1024;
-async function passwordHash(password, salt) {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
-  return hex(await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: new TextEncoder().encode(salt), iterations: 100000, hash: 'SHA-512' }, key, 256));
-}
+export const MAX_RELAY_FRAME_BYTES = 384 * 1024;
+export const MAX_SIGNAL_BYTES = 32768;
 const equalHex = (a, b, len) => typeof a === 'string' && typeof b === 'string' && a.length === len && b.length === len
   && /^[0-9a-f]+$/.test(a) && /^[0-9a-f]+$/.test(b)
   && crypto.subtle.timingSafeEqual(new TextEncoder().encode(a), new TextEncoder().encode(b));
-const equalPasswordHash = (a, b) => equalHex(a, b, 64);
 const equalSha384Hex = (a, b) => equalHex(a, b, 96);
 const credDeadlineMs = who => Number.isSafeInteger(who?.expires_at) ? who.expires_at * 1000 : Infinity;
 const credHandle = who => (typeof who?.ns === 'string' && typeof who?.cred_hash === 'string' && typeof who?.instance_id === 'string')
@@ -66,7 +74,7 @@ export async function mountRoute(request, env) {
   return env.MOUNTS.get(env.MOUNTS.idFromName(name)).fetch(new Request(request, { headers }));
 }
 export class MountRelay {
-  constructor(state, env) { this.state = state; this.env = env; this.sessions = new Map(); this.tickets = new Map(); this.serial = Promise.resolve(); this.attempts = new Map(); this.lastCheck = 0; }
+  constructor(state, env) { this.state = state; this.env = env; this.sessions = new Map(); this.tickets = new Map(); this.serial = Promise.resolve(); this.lastCheck = 0; }
   relay(id) { return this.env.MOUNTS.get(this.env.MOUNTS.idFromName('export:' + id)); }
   async checkRevocations(items) {
     const handles = items.map(credHandle).filter(Boolean);
@@ -134,6 +142,7 @@ export class MountRelay {
     }
     if (url.pathname === '/internal/configure') {
       const asked = await request.json();
+      if (Object.hasOwn(asked, 'password') || Object.hasOwn(asked, 'verifier')) throw bad('EINVAL', 'relay must never store export passwords');
       const stored = await this.state.storage.get('export');
       if (stored && (stored.id !== asked.id || stored.op !== asked.op || !sameOwner(stored.owner, asked.owner))) throw bad('EEXIST');
       const grant = stored ?? asked;
@@ -153,7 +162,7 @@ export class MountRelay {
       const configure = async (key, entry) => {
         if (!sameOwner(identity, entry.grant.owner)) throw bad('EACCES');
         const response = await this.relay(key).fetch(new Request('https://mount/internal/configure', {
-          method: 'POST', body: JSON.stringify({ ...entry.grant, verifier: entry.verifier, op: entry.op }),
+          method: 'POST', body: JSON.stringify({ ...entry.grant, op: entry.op }),
         }));
         if (!response.ok) throw bad((await response.json()).errno ?? 'EIO');
         const { ticket } = await response.json();
@@ -175,7 +184,17 @@ export class MountRelay {
       if (action === 'list') {
         return json({ uid: identity.id, exports: Object.values(exports).filter(e => !e.pending && sameOwner(identity, e.grant.owner)).map(e => e.grant) });
       }
-      if (typeof args.name !== 'string' || !args.name || args.name.length > 80 || !Number.isInteger(args.seconds) || args.seconds < 1 || args.seconds > 3600 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean' || typeof args.password !== 'string' || args.password.length > 256) throw bad('EINVAL');
+      if (Object.hasOwn(args, 'password')) throw bad('EINVAL', 'export passwords must never be sent to the relay');
+      if (typeof args.name !== 'string' || !args.name || args.name.length > 80 || !Number.isInteger(args.seconds) || args.seconds < 1 || args.seconds > 3600 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean') throw bad('EINVAL');
+      if (args.password_protected !== undefined && typeof args.password_protected !== 'boolean') throw bad('EINVAL');
+      const passwordProtected = args.password_protected === true;
+      let exportSalt = null;
+      if (passwordProtected) {
+        if (!isCanonical32ByteB64Url(args.export_salt)) throw bad('EINVAL', 'password-protected export requires a 32-byte base64url export_salt');
+        exportSalt = args.export_salt;
+      } else if (args.export_salt !== undefined && args.export_salt !== null) {
+        throw bad('EINVAL');
+      }
       if (args.id !== undefined && !id(args.id)) throw bad('EINVAL');
       const key = args.id ?? args.op_id ?? crypto.randomUUID();
       if (!id(key)) throw bad('EINVAL');
@@ -189,9 +208,13 @@ export class MountRelay {
       if (!Array.isArray(transports) || transports.some(t => !['ipc', 'p2p', 'relay'].includes(t))) throw bad('EINVAL');
       const expires = Math.min(Date.now() + args.seconds * 1000, credDeadlineMs(identity));
       if (expires <= Date.now()) throw bad('ESTALE');
-      const grant = { version: 3, transports, id: key, owner: identity, name: args.name, write: args.write, execute: args.execute, expires, password: !!args.password };
-      const salt = secret(), verifier = args.password ? { salt, hash: await passwordHash(args.password, salt) } : null;
-      const entry = { grant, verifier, pending: true, op: crypto.randomUUID() };
+      const grant = {
+        version: 3, transports, id: key, owner: identity, name: args.name,
+        write: args.write, execute: args.execute, expires,
+        password_protected: passwordProtected,
+        ...(exportSalt ? { export_salt: exportSalt } : {}),
+      };
+      const entry = { grant, pending: true, op: crypto.randomUUID() };
       exports[key] = entry;
       await this.state.storage.put('exports-v3', exports);
       const ticket = await configure(key, entry);
@@ -208,36 +231,74 @@ export class MountRelay {
     if (grant.closed || grant.expires <= Date.now() || credDeadlineMs(grant.owner) <= Date.now()) throw bad('ESTALE');
     if (action === 'connect') {
       const args = await body(request);
+      if (Object.hasOwn(args, 'password')) throw bad('EINVAL', 'export passwords must never be sent to the relay');
       if (!this.listener) throw bad('ENODEV', 'the publishing host is offline');
       if (this.sessions.size >= 16) throw bad('EBUSY');
-      if (typeof args.password !== 'string' || args.password.length > 256 || typeof args.write !== 'boolean' || typeof args.execute !== 'boolean') throw bad('EINVAL');
+      if (typeof args.write !== 'boolean' || typeof args.execute !== 'boolean') throw bad('EINVAL');
       const ownerRevoked = await this.checkRevocations([grant.owner]);
       if (grant.owner?.cred_hash && ownerRevoked.has(grant.owner.cred_hash)) {
         await this.finish('EACCES');
         throw bad('EACCES');
       }
-      let password = false;
       if (identity.read_only && args.write) throw bad('EACCES');
-      if (grant.password === true || args.password) {
-        const minute = Math.floor(Date.now() / 60000), attempts = await this.state.storage.get('attempts') ?? { minute, total: 0, users: {} };
-        if (attempts.minute !== minute) { attempts.minute = minute; attempts.total = 0; attempts.users = {}; }
-        if (++attempts.total > 32 || (attempts.users[identity.id] = (attempts.users[identity.id] ?? 0) + 1) > 5) { await this.state.storage.put('attempts', attempts); throw bad('EAGAIN', 'too many password attempts; try again in a minute'); }
-        await this.state.storage.put('attempts', attempts);
-        if (!grant.verifier || !equalPasswordHash(await passwordHash(args.password, grant.verifier.salt), grant.verifier.hash)) throw bad('EACCES', 'invalid export credentials');
-        password = true;
-      }
+      if (grant.password === true || grant.verifier != null) throw bad('ESTALE');
+      const passwordProtected = grant.password_protected === true;
+      const exportSalt = passwordProtected ? grant.export_salt : null;
+      if (passwordProtected && !isCanonical32ByteB64Url(exportSalt)) throw bad('ESTALE');
       const transport = args.transport ?? 'relay';
       if (!['p2p', 'relay'].includes(transport) || !(grant.transports ?? ['p2p', 'relay']).includes(transport)) throw bad('EPROTONOSUPPORT');
       const sessionExpires = Math.min(grant.expires, credDeadlineMs(grant.owner), credDeadlineMs(identity));
       if (sessionExpires <= Date.now()) throw bad('ESTALE');
       const session = crypto.randomUUID(), admission = secret();
+      const relaySessionNonce = randomSessionNonce();
+      const exporterId = endpointId('exporter', grant.owner);
+      const mounterId = endpointId('mounter', identity);
       const peer_identity = { uid: identity.id, gid: identity.id, groups: [] };
-      const value = { sockets: new Map(), peer: identity, expires: sessionExpires, lastCheck: Date.now(), admission: await digest(admission), claim: { export_id: grant.id, session, transport, publisher_account: grant.owner.id, peer_identity, password_auth: password, expires_at: sessionExpires, rule: { writable: args.write, execute: args.execute } } };
+      // For password-protected exports, the exporter MUST NOT redeem `/admit` or execute
+      // any filesystem RPC until the peer proves knowledge of the Argon2id export PSK via
+      // `pqc-tunnel` `ClientFinished` verification.
+      const value = {
+        sockets: new Map(),
+        peer: identity,
+        expires: sessionExpires,
+        lastCheck: Date.now(),
+        relay_session_nonce: relaySessionNonce,
+        exporter_id: exporterId,
+        mounter_id: mounterId,
+        password_protected: passwordProtected,
+        export_salt: exportSalt,
+        admission: await digest(admission),
+        claim: {
+          export_id: grant.id,
+          session,
+          transport,
+          publisher_account: grant.owner.id,
+          peer_identity,
+          password_auth: passwordProtected,
+          expires_at: sessionExpires,
+          rule: { writable: args.write, execute: args.execute },
+        },
+      };
       this.sessions.set(session, value); value.timer = setTimeout(() => this.closeSession(session, 'ETIMEDOUT'), 15000);
       await this.scheduleNextAlarm(grant);
       const ownerTicket = await this.ticket('owner', grant.owner.id, session, sessionExpires), targetTicket = await this.ticket('target', identity.id, session, sessionExpires);
-      this.listener.send(JSON.stringify({ type: 'client', session, transport, ticket: ownerTicket, admission, peer_identity, password_auth: password, identity, password, write: args.write, execute: args.execute }));
-      return json({ id: grant.id, name: grant.name, expires: sessionExpires, transport, session, ticket: targetTicket, write: args.write, execute: args.execute, uid: identity.id });
+      const pqcMeta = {
+        relay_session_nonce: relaySessionNonce,
+        exporter_id: exporterId,
+        mounter_id: mounterId,
+        password_protected: passwordProtected,
+        ...(exportSalt ? { export_salt: exportSalt } : {}),
+      };
+      this.listener.send(JSON.stringify({
+        type: 'client', session, transport, expires: sessionExpires,
+        ticket: ownerTicket, admission, peer_identity, identity,
+        write: args.write, execute: args.execute, ...pqcMeta,
+      }));
+      return json({
+        id: grant.id, name: grant.name, expires: sessionExpires, transport, session,
+        ticket: targetTicket, write: args.write, execute: args.execute, uid: identity.id,
+        ...pqcMeta,
+      });
     }
     if (action === 'admit') {
       const args = await body(request), state = this.sessions.get(sessionId);
@@ -277,7 +338,8 @@ export class MountRelay {
         if (typeof event.data !== 'string' || event.data.length > 1024) throw bad('E2BIG');
         const message = JSON.parse(event.data);
         if (message.type !== 'reject' || !id(message.session)) throw bad('EINVAL');
-        this.closeSession(message.session, message.errno === 'EACCES' ? 'EACCES' : 'ENODEV');
+        const reason = message.errno === 'EACCES' || message.errno === 'EAGAIN' ? message.errno : 'ENODEV';
+        this.closeSession(message.session, reason);
       } catch { void this.finish('EIO'); }
     });
     server.addEventListener('close', () => { void this.finish('ENODEV'); }); server.addEventListener('error', () => { void this.finish('ENODEV'); });
@@ -307,25 +369,43 @@ export class MountRelay {
           if (!(await this.revalidateSession(grant, session, false))) return;
           if (this.sessions.get(session) !== state) return;
           const other = state.sockets.get(role === 'owner' ? 'target' : 'owner');
-          if (data instanceof ArrayBuffer) {
-            if (!other || data.byteLength > FRAME_MAX + 4) throw bad('EIO');
-            other.send(data); return;
+          if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+            if (!other || data.byteLength === 0) throw bad('EIO');
+            if (data.byteLength > MAX_RELAY_FRAME_BYTES) throw bad('E2BIG');
+            const out = data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+            other.send(out); return;
           }
-          if (typeof data !== 'string' || data.length > FRAME_MAX) throw bad('E2BIG');
+          if (typeof data !== 'string' || data.length > MAX_SIGNAL_BYTES) throw bad('E2BIG');
           const message = JSON.parse(data);
           if (!other) throw bad('ENODEV');
-          if (message.type === 'signal') {
-            if (Date.now() - window > 60000) { signals = 0; window = Date.now(); }
-            if (data.length > 32768 || ++signals > 128) throw bad('E2BIG');
-          } else if (!((role === 'target' && message.type === 'request') || (role === 'owner' && message.type === 'reply'))) throw bad('EACCES');
+          // Plaintext JSON `request`/`reply` relay frames are forbidden; only WebRTC
+          // signaling traverses text frames while all `pqc-tunnel` handshakes (~9 KiB)
+          // and encrypted data frames traverse strictly bounded binary frames.
+          if (message.type !== 'signal') throw bad('EACCES', 'plaintext mount frames are forbidden');
+          if (Date.now() - window > 60000) { signals = 0; window = Date.now(); }
+          if (++signals > 128) throw bad('E2BIG');
           other.send(data);
-        } catch { this.closeSession(session, 'EIO'); }
+        } catch (err) {
+          const errno = err?.errno === 'E2BIG' ? 'E2BIG' : (err?.errno === 'EACCES' ? 'EACCES' : 'EIO');
+          this.closeSession(session, errno);
+        }
       });
     });
     server.addEventListener('close', () => this.closeSession(session, 'ENODEV')); server.addEventListener('error', () => this.closeSession(session, 'ENODEV'));
     if (state.sockets.size === 2) {
       clearTimeout(state.timer);
-      for (const [peerRole, socket] of state.sockets) socket.send(JSON.stringify({ type: 'ready', role: peerRole, expires: state.expires }));
+      for (const [peerRole, socket] of state.sockets) {
+        socket.send(JSON.stringify({
+          type: 'ready',
+          role: peerRole,
+          expires: state.expires,
+          relay_session_nonce: state.relay_session_nonce,
+          exporter_id: state.exporter_id,
+          mounter_id: state.mounter_id,
+          password_protected: state.password_protected,
+          ...(state.export_salt ? { export_salt: state.export_salt } : {}),
+        }));
+      }
       for (const socket of state.sockets.values()) socket.send(JSON.stringify({ type: 'peer' }));
     }
     return new Response(null, { status: 101, webSocket: client });

@@ -62,6 +62,7 @@ const HOSTFS_SOURCE_MODULES: &[&str] = &[
     "web/kernel/protocol.js",
     "web/mount-api.js",
     "web/mount-transport.js",
+    "web/pqc-tunnel-client.js",
     "web/kernel/local-mounts.js",
     "web/kernel/local-transform.js",
     "web/kernel/transform.js",
@@ -2199,11 +2200,66 @@ fn init_relay_peer<'c>(
     let relay_uid = shared_info["uid"]
         .as_u64()
         .ok_or_else(|| CdpError::Message(format!("sharedMounts missing uid: {shared_info}")))?;
+    page.evaluate(
+        r#"(() => {
+            window.__mountSas = [];
+            window.addEventListener('os:mount-sas', e => {
+                if (e?.detail) window.__mountSas.push(e.detail);
+            });
+        })()"#,
+    )?;
     Ok(RelayPeer {
         page,
         relay_uid,
         local_uid,
     })
+}
+
+fn assert_matching_mount_sas(owner: &Page<'_>, peer: &Page<'_>, share_id: &str, label: &str) -> Result<()> {
+    let pred = format!(
+        "Array.isArray(window.__mountSas) && window.__mountSas.some(s => s?.shareId === {})",
+        json!(share_id)
+    );
+    owner.wait_for(READY, POLL, &pred)?;
+    peer.wait_for(READY, POLL, &pred)?;
+    let owner_sas = owner.evaluate(&format!(
+        "window.__mountSas.filter(s => s?.shareId === {})",
+        json!(share_id)
+    ))?;
+    let peer_sas = peer.evaluate(&format!(
+        "window.__mountSas.filter(s => s?.shareId === {})",
+        json!(share_id)
+    ))?;
+    let peer_last = peer_sas
+        .as_array()
+        .and_then(|a| a.last())
+        .ok_or_else(|| CdpError::Message(format!("{label}: missing peer os:mount-sas event")))?;
+    let fp = peer_last["sasFingerprint"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("{label}: missing sasFingerprint: {peer_last}")))?;
+    let valid_fp = fp.len() == 29
+        && fp
+            .split('-')
+            .enumerate()
+            .all(|(idx, grp)| idx < 6 && grp.len() == 4 && grp.bytes().all(|b| matches!(b, b'0'..=b'9' | b'A'..=b'F')));
+    assert_true(valid_fp, format!("{label}: invalid SHA-384 SAS format: {fp:?}"))?;
+    let peer_kid = peer_last["peerKeyIdHex"].as_str().unwrap_or_default();
+    assert_true(
+        peer_kid.len() == 96 && peer_kid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        format!("{label}: invalid peerKeyIdHex: {peer_kid:?}"),
+    )?;
+    let matched = owner_sas.as_array().is_some_and(|rows| {
+        rows.iter().any(|r| {
+            r["sasFingerprint"].as_str() == Some(fp)
+                && r["peerKeyIdHex"].as_str().is_some_and(|k| {
+                    k.len() == 96 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && k != peer_kid
+                })
+        })
+    });
+    assert_true(
+        matched,
+        format!("{label}: owner/peer SAS mismatch for {share_id}: owner={owner_sas} peer={peer_sas}"),
+    )
 }
 
 fn write_local_file(page: &Page<'_>, path: &str, bytes: &[u8]) -> Result<()> {
@@ -2354,6 +2410,7 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         "window.os.mountTransports().then(t => t.mounts.find(m => m.path === '/mnt/shared/project')?.mode === 'relay')",
     )?;
+    assert_matching_mount_sas(&owner.page, &receiver.page, &grant_id, "relay mount pqc-tunnel SAS")?;
     assert_eq_val(
         &read_shared_file(&receiver.page, "project", "text")?,
         &(200, "OWNER_PRIVATE_DATA".to_owned()),
@@ -2453,16 +2510,26 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         &relay_worker_request(
             &receiver.page,
             &format!("connect/{grant_id}"),
-            json!({"password": "", "write": false, "execute": false}),
+            json!({"write": false, "execute": false}),
             json!({"X-Process-Token": "fake"}),
         )?["value"]["errno"],
         &json!("EACCES"),
         "fake process token EACCES",
     )?;
+    assert_eq_val(
+        &relay_worker_request(
+            &receiver.page,
+            &format!("connect/{grant_id}"),
+            json!({"password": "must-never-reach-relay", "write": false, "execute": false}),
+            json!({}),
+        )?["value"]["errno"],
+        &json!("EINVAL"),
+        "relay rejects export password field with EINVAL",
+    )?;
     let forged = relay_worker_request(
         &receiver.page,
         &format!("connect/{grant_id}"),
-        json!({"password": "", "write": false, "execute": false, "identity": {"id": owner.relay_uid}, "authenticated": true}),
+        json!({"write": false, "execute": false, "identity": {"id": owner.relay_uid}, "authenticated": true}),
         json!({"X-OS-Mount-Identity": json!({"id": owner.relay_uid, "group": owner.relay_uid, "groups": []}).to_string()}),
     )?;
     let forged_uid = forged["value"]["uid"]
@@ -2585,6 +2652,8 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         POLL,
         "window.os.mountTransports().then(t => t.mounts.find(m => m.path === '/mnt/shared/p2p')?.mode === 'p2p')",
     )?;
+    assert_matching_mount_sas(&owner.page, &receiver.page, &p2p_id, "p2p peer A pqc-tunnel SAS")?;
+    assert_matching_mount_sas(&owner.page, &stranger.page, &p2p_id, "p2p peer B pqc-tunnel SAS")?;
     assert_eq_val(&read_shared_file(&receiver.page, "p2p", "p2p.txt")?, &(200, "P2P_HELLO".to_owned()), "P2P peer A read")?;
     assert_eq_val(&read_shared_file(&stranger.page, "p2p", "p2p.txt")?, &(200, "P2P_HELLO".to_owned()), "P2P peer B read")?;
 
@@ -2633,7 +2702,11 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     receiver.page.evaluate_async("window.os.unmountLocal('/mnt/shared/sub')")?;
     stranger.page.evaluate_async("window.os.unmountLocal('/mnt/shared/p2p')")?;
 
-    // 6. Password-protected export (scoped, writable, owner chmod 000 still denies) + wrong-password rate limit!
+    // 6. Password-protected export (E2E Argon2id PSK — relay NEVER sees password;
+    //    scoped, writable, owner chmod 000 still denies) + exporter-side wrong-password rate limit!
+    owner.page.clear_requests();
+    receiver.page.clear_requests();
+    stranger.page.clear_requests();
     page_call(&owner.page, json!({"mkdir": {"path": "/mnt/local/source/public", "mode": 0o700}}), false)?;
     write_local_file(&owner.page, "/mnt/local/source/public/text", b"PUBLIC")?;
     let pw_grant = owner.page.evaluate_async(
@@ -2654,6 +2727,7 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         "window.os.attachShared({{ address: {}, name: 'pw', cloud: false, password: 'export-only-password', writable: true }}, {{ p2p: false }})",
         json!(pw_addr)
     ))?;
+    assert_matching_mount_sas(&owner.page, &receiver.page, &pw_id, "password PSK pqc-tunnel SAS")?;
     assert_eq_val(&read_shared_file(&receiver.page, "pw", "text")?, &(200, "PUBLIC".to_owned()), "password export read")?;
     write_local_file(&receiver.page, "/mnt/shared/pw/text", b"UPDATED")?;
     assert_eq_val(&read_shared_file(&receiver.page, "pw", "text")?, &(200, "UPDATED".to_owned()), "password export write")?;
@@ -2689,6 +2763,22 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
             .is_some_and(|s| s.to_ascii_lowercase().contains("too many password attempts")),
         format!("expected rate-limit error on 6th wrong password, got {limited}"),
     )?;
+
+    // Verify no `/api/mounts/` request ever transmitted a plaintext export password.
+    for (who, p) in [("owner", &owner.page), ("receiver", &receiver.page), ("stranger", &stranger.page)] {
+        let leaked: Vec<String> = p
+            .network_requests()
+            .into_iter()
+            .filter(|r| {
+                r.url.contains("/api/mounts/")
+                    && r.post_data
+                        .as_deref()
+                        .is_some_and(|d| d.contains("export-only-password") || d.contains("incorrect"))
+            })
+            .map(|r| r.url)
+            .collect();
+        assert_true(leaked.is_empty(), format!("{who}: export password leaked to relay: {leaked:?}"))?;
+    }
 
     owner.page.evaluate_async(&format!("window.os.revokeMount({})", json!(pw_id)))?;
     receiver.page.evaluate_async("window.os.unmountLocal('/mnt/shared/pw')")?;
