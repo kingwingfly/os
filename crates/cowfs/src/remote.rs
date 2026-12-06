@@ -56,6 +56,12 @@ pub struct RemoteVolumeStore<T> {
     /// Optional vault-lock epoch fence checked before and after every mutating upload/staging/
     /// commit/rotate `.await` (returning `Errno::EACCES` if the vault locked mid-flight).
     write_fence: RefCell<Option<Rc<dyn Fn() -> bool>>>,
+    /// Optional separate predicate gating read-only receipt reconciliation (`Op::Status`) for an
+    /// already-dispatched `op_id`. Falls back to `write_fence` when unset so existing callers
+    /// remain completely silent while locked, while browser mounts can allow `Op::Status` receipt
+    /// polling after lock + same-identity unlock advances the vault key epoch without lifting the
+    /// new-write epoch fence.
+    reconcile_fence: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     reads: [AsyncMutex; 4],
     next_read: Cell<usize>,
 }
@@ -200,15 +206,18 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             last_rekey_required: Cell::new(false),
             pending_initial_epoch: RefCell::new(None),
             write_fence: RefCell::new(None),
+            reconcile_fence: RefCell::new(None),
             reads: Default::default(),
             next_read: Cell::new(0),
         }
     }
     fn scoped(&self, volume: &VolumeId) -> Rc<Self> {
         let fence = self.write_fence.borrow().clone();
+        let reconcile = self.reconcile_fence.borrow().clone();
         Rc::new_cyclic(|weak| Self {
             scoped_writer: Some(weak.clone()),
             write_fence: RefCell::new(fence),
+            reconcile_fence: RefCell::new(reconcile),
             ..Self::shared(volume.clone(), self.transport.clone())
         })
     }
@@ -228,6 +237,14 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         *self.write_fence.borrow_mut() = Some(fence);
     }
 
+    /// Install a synchronous predicate gating read-only `Op::Status` receipt queries for an
+    /// already-dispatched `op_id` (`retry == true` or post-dispatch error recovery). When unset,
+    /// `Op::Status` falls back to [`Self::set_write_fence`]. Never authorizes emitting a brand-new
+    /// or re-dispatched `Op::Commit` / `Op::Receive` — those ALWAYS check `write_fence`.
+    pub fn set_reconcile_fence(&self, fence: Rc<dyn Fn() -> bool>) {
+        *self.reconcile_fence.borrow_mut() = Some(fence);
+    }
+
     fn check_write_fence(&self) -> Result<()> {
         if let Some(fence) = self.write_fence.borrow().as_ref()
             && !fence()
@@ -235,6 +252,15 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             return Err(Errno::EACCES);
         }
         Ok(())
+    }
+
+    fn check_reconcile_fence(&self) -> Result<()> {
+        let guard = self.reconcile_fence.borrow();
+        if let Some(fence) = guard.as_ref() {
+            return if fence() { Ok(()) } else { Err(Errno::EACCES) };
+        }
+        drop(guard);
+        self.check_write_fence()
     }
     fn volume(&self) -> VolumeId {
         self.volume.borrow().clone()
@@ -267,16 +293,17 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
                 fence: r.expected_fence,
             }),
         };
-        if self.check_write_fence().is_err() {
-            // If `retry == true`, an earlier attempt already dispatched `r.op_id`, so we cannot
-            // report a definite abort without server confirmation.
-            return if retry {
-                Uncertain
-            } else {
-                Aborted(Errno::EACCES)
-            };
-        }
+        // Wave E Round-4 H1: Separate read-only receipt reconciliation (`Op::Status` for an
+        // already-dispatched `op_id`) from new-write fencing. A stale pre-lock vault generation
+        // must NOT block resolving an uncertain commit after lock + same-identity unlock, while
+        // brand-new un-dispatched writes and re-dispatches on `Status::Pending` still strictly
+        // enforce `write_fence`.
         if retry {
+            if self.check_reconcile_fence().is_err() {
+                // An earlier attempt already dispatched `r.op_id`, so we cannot report a definite
+                // abort without server confirmation.
+                return Uncertain;
+            }
             let status_res = self.rpc(&r.volume, status.clone()).await;
             match status_res {
                 Ok(Reply::Status(wire::Status::Committed(rec))) => {
@@ -293,6 +320,8 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
                 }
                 _ => return Uncertain,
             }
+        } else if self.check_write_fence().is_err() {
+            return Aborted(Errno::EACCES);
         }
         if let Err(e) = self.lease() {
             // An unrecorded request may still arrive while the DO considers the fence live.
@@ -321,7 +350,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             Ok(Reply::Receipt(rec)) => Self::receipt(r, snapshot, rec),
             Err(e @ (Errno::EIO | Errno::ENOTCONN | Errno::ESTALE)) => {
                 let op_rekey = self.last_rekey_required.get();
-                if self.check_write_fence().is_err() {
+                if self.check_reconcile_fence().is_err() {
                     if op_rekey {
                         self.last_rekey_required.set(true);
                     }
@@ -1779,6 +1808,79 @@ mod tests {
             ));
             assert!(!unlocked.get());
             assert_eq!(transport.seen_ops.borrow().len(), 3);
+
+            // 5. Wave E Round-4 H1: Separate `reconcile_fence` lets read-only `Op::Status` resolve
+            //    an uncertain commit AFTER vault lock + unlock advances the vault key epoch while
+            //    `write_fence` still blocks brand-new un-dispatched writes and `Status::Pending`
+            //    re-dispatches!
+            let vault_epoch = Rc::new(Cell::new(0u64));
+            let mount_epoch = Rc::new(Cell::new(0u64));
+            let same_identity_unlocked = Rc::new(Cell::new(true));
+            let wf_ve = Rc::clone(&vault_epoch);
+            let wf_me = Rc::clone(&mount_epoch);
+            let wf_id = Rc::clone(&same_identity_unlocked);
+            store.set_write_fence(Rc::new(move || {
+                wf_id.get() && wf_ve.get() == wf_me.get()
+            }));
+            let rf_id = Rc::clone(&same_identity_unlocked);
+            store.set_reconcile_fence(Rc::new(move || rf_id.get()));
+
+            // Simulate lock (epoch 0 -> 1) then same-identity unlock while mount_epoch is still 0.
+            same_identity_unlocked.set(false);
+            vault_epoch.set(1);
+            // While still locked, retry does NOT query Op::Status.
+            assert!(matches!(
+                store.publish_commit(&req, true).await,
+                CommitOutcome::Uncertain
+            ));
+            assert_eq!(transport.seen_ops.borrow().len(), 3);
+
+            // Unlock with same identity (stale write_fence: vault_epoch=1 != mount_epoch=0).
+            same_identity_unlocked.set(true);
+            // Brand-new write (`retry = false`) is STILL blocked with Aborted(EACCES)!
+            assert!(matches!(
+                store.publish_commit(&req, false).await,
+                CommitOutcome::Aborted(Errno::EACCES)
+            ));
+            assert_eq!(transport.seen_ops.borrow().len(), 3);
+
+            // `Status::Pending` on retry MUST NOT re-dispatch `Op::Commit` while write_fence is stale!
+            transport
+                .replies
+                .borrow_mut()
+                .push_back(ok_reply(&Reply::Status(wire::Status::Pending)));
+            assert!(matches!(
+                store.publish_commit(&req, true).await,
+                CommitOutcome::Uncertain
+            ));
+            assert_eq!(transport.seen_ops.borrow().len(), 4);
+            assert!(matches!(
+                transport.seen_ops.borrow().last(),
+                Some(Op::Status { op_id, .. }) if *op_id == req.op_id
+            ));
+
+            // `Status::Committed(receipt)` on retry reconciles cleanly despite advanced vault_epoch!
+            let rec2 = wire::Receipt {
+                op_id: req.op_id,
+                payload_hash,
+                head: committed_head.clone(),
+            };
+            transport
+                .replies
+                .borrow_mut()
+                .push_back(ok_reply(&Reply::Status(wire::Status::Committed(rec2))));
+            match store.publish_commit(&req, true).await {
+                CommitOutcome::Committed(h) => assert_eq!(h, committed_head),
+                CommitOutcome::Uncertain => panic!("expected Committed receipt after unlock, got Uncertain"),
+                CommitOutcome::Aborted(e) => {
+                    panic!("expected Committed receipt after unlock, got Aborted({e:?})")
+                }
+            }
+            assert_eq!(transport.seen_ops.borrow().len(), 5);
+            assert!(matches!(
+                transport.seen_ops.borrow().last(),
+                Some(Op::Status { op_id, .. }) if *op_id == req.op_id
+            ));
         })
         .unwrap();
     }

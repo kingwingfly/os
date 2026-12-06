@@ -1700,10 +1700,13 @@ pub(crate) struct RekeyController<T: RemoteVolumeTransport + 'static> {
     signal: RekeySignal,
     encrypted: bool,
     read_only: bool,
+    authorized_user_id: Option<String>,
+    authorized_key_epoch: Rc<Cell<u64>>,
     rotate_lock: LocalAsyncMutex,
 }
 
 impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         volume: VolumeId,
         store: Rc<RemoteVolumeStore<T>>,
@@ -1712,6 +1715,8 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
         signal: RekeySignal,
         encrypted: bool,
         read_only: bool,
+        authorized_user_id: Option<String>,
+        authorized_key_epoch: Rc<Cell<u64>>,
     ) -> Self {
         Self {
             volume,
@@ -1721,8 +1726,76 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
             signal,
             encrypted,
             read_only,
+            authorized_user_id,
+            authorized_key_epoch,
             rotate_lock: LocalAsyncMutex::default(),
         }
+    }
+
+    /// Refresh this mount's authorized write-fence `VOLUME_KEY_EPOCH` strictly after the vault
+    /// has been re-unlocked under the exact same `user_id` that originally opened the mount.
+    /// Rejects locked mounts or mismatched user identities fail-closed with `Errno::EACCES`.
+    #[allow(dead_code)]
+    pub(crate) fn refresh_authorized_key_epoch(&self) -> vfs::Result<()> {
+        if !self.encrypted {
+            return Ok(());
+        }
+        if self.fs.crypto_is_locked() {
+            return Err(Errno::EACCES);
+        }
+        let expected_uid = self.authorized_user_id.as_deref().ok_or(Errno::EACCES)?;
+        let identity = self.vault.identity()?.ok_or(Errno::EACCES)?;
+        identity.validate()?;
+        if identity.user_id != expected_uid {
+            return Err(Errno::EACCES);
+        }
+        self.authorized_key_epoch.set(current_volume_key_epoch());
+        Ok(())
+    }
+
+    /// Re-resolve and reinstall `VolumeCryptoContext` after vault lock + same-identity unlock,
+    /// refreshing this mount's authorized write-fence generation atomically once keyrings are
+    /// restored. Fails closed with `Errno::EACCES` on lock or mismatched `user_id`.
+    #[allow(dead_code)]
+    pub(crate) async fn unlock_same_identity(&self) -> vfs::Result<()> {
+        if !self.encrypted {
+            return Ok(());
+        }
+        let expected_uid = self.authorized_user_id.as_deref().ok_or(Errno::EACCES)?;
+        let unlock_epoch = current_volume_key_epoch();
+        let identity = self.vault.identity()?.ok_or(Errno::EACCES)?;
+        identity.validate()?;
+        if identity.user_id != expected_uid {
+            return Err(Errno::EACCES);
+        }
+        let head = self.store.read_head(&self.volume).await?;
+        if current_volume_key_epoch() != unlock_epoch {
+            return Err(Errno::EACCES);
+        }
+        let resolved = resolve_mount_crypto(
+            &self.store,
+            &*self.vault,
+            &self.volume,
+            &head,
+            self.read_only,
+            false,
+            false,
+            WriterMode::Exclusive,
+            unlock_epoch,
+        )
+        .await?;
+        if current_volume_key_epoch() != unlock_epoch {
+            return Err(Errno::EACCES);
+        }
+        let post_id = self.vault.identity()?.ok_or(Errno::EACCES)?;
+        post_id.validate()?;
+        if post_id.user_id != expected_uid || !resolved.ctx.is_encrypted() {
+            return Err(Errno::EACCES);
+        }
+        self.fs.set_crypto(resolved.ctx.clone());
+        self.authorized_key_epoch.set(unlock_epoch);
+        cache_volume_crypto(&self.volume.0, &resolved.ctx);
+        Ok(())
     }
 
     /// Rotate to `new_key_epoch = meta.key_epoch.saturating_add(1).max(meta.min_write_epoch)`
@@ -3264,9 +3337,59 @@ async fn open_remote_cowfs_with_host_pinned_root<T: RemoteVolumeTransport + 'sta
             cfg
         }
     };
-    if resolved.ctx.is_encrypted() {
+    let authorized_key_epoch = Rc::new(Cell::new(start_key_epoch));
+    let authorized_user_id = if resolved.ctx.is_encrypted() {
+        let id = vault.identity()?.ok_or(Errno::EACCES)?;
+        id.validate()?;
+        Some(id.user_id)
+    } else {
+        None
+    };
+    let fs_fence_slot: Rc<
+        RefCell<Option<Weak<CowFs<RemoteVolumeStore<T>, RemoteVolumeStore<T>>>>>,
+    > = Rc::new(RefCell::new(None));
+    if let Some(ref expected_user_id) = authorized_user_id {
+        let write_epoch = Rc::clone(&authorized_key_epoch);
+        let write_vault = Rc::clone(&vault);
+        let write_user_id = expected_user_id.clone();
+        let write_fs = Rc::clone(&fs_fence_slot);
         store.set_write_fence(Rc::new(move || {
-            current_volume_key_epoch() == start_key_epoch
+            if current_volume_key_epoch() != write_epoch.get() {
+                return false;
+            }
+            let fs_ok = write_fs
+                .borrow()
+                .as_ref()
+                .is_none_or(|w| w.upgrade().is_some_and(|fs| !fs.crypto_is_locked()));
+            if !fs_ok {
+                return false;
+            }
+            matches!(
+                write_vault.identity(),
+                Ok(Some(id)) if id.user_id == write_user_id
+            )
+        }));
+        // Wave E Round-4 H1: Separate read-only `Op::Status` receipt reconciliation from the
+        // new-write epoch fence so that after lock + same-identity unlock advances
+        // `VOLUME_KEY_EPOCH`, querying the server receipt for a preserved `pending_commit_op_id`
+        // succeeds without waiting on a stale pre-lock vault generation — while still failing
+        // closed while locked or when unlocked under a different user identity.
+        let rec_vault = Rc::clone(&vault);
+        let rec_user_id = expected_user_id.clone();
+        let rec_fs = Rc::clone(&fs_fence_slot);
+        store.set_reconcile_fence(Rc::new(move || {
+            let fs_unlocked = rec_fs
+                .borrow()
+                .as_ref()
+                .and_then(Weak::upgrade)
+                .is_some_and(|fs| !fs.crypto_is_locked());
+            if !fs_unlocked {
+                return false;
+            }
+            matches!(
+                rec_vault.identity(),
+                Ok(Some(id)) if id.user_id == rec_user_id
+            )
         }));
     }
 
@@ -3323,6 +3446,7 @@ async fn open_remote_cowfs_with_host_pinned_root<T: RemoteVolumeTransport + 'sta
         }
         Err(e) => return Err(e),
     };
+    *fs_fence_slot.borrow_mut() = Some(Rc::downgrade(&fs));
 
     if let Some(exp) = expected_root {
         let opened_head = fs.current_head();
@@ -3347,6 +3471,8 @@ async fn open_remote_cowfs_with_host_pinned_root<T: RemoteVolumeTransport + 'sta
         rekey_signal.clone(),
         encrypted,
         effective_ro,
+        authorized_user_id,
+        authorized_key_epoch,
     ));
 
     if encrypted {
@@ -5755,5 +5881,234 @@ mod tests {
             assert!(VOLUME_CRYPTO_CACHE.with(|c| !c.borrow().contains_key(vol_name)));
             vfs::now_or_never(fs.close_clean()).unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn h1_uncertain_commit_reconciles_via_op_status_after_vault_lock_and_unlock() {
+        // Wave E Round-4 H1: When an encrypted commit is applied on the server, the vault locks
+        // mid-flight (bumping `VOLUME_KEY_EPOCH` and locking `fs`), and the HTTP reply fails with
+        // `EIO`, `CowFs` preserves `pending_commit_op_id`. After the SAME user unlocks (at a NEW
+        // `VOLUME_KEY_EPOCH`!), read-only `Op::Status` receipt reconciliation MUST succeed even
+        // though the mount's original pre-lock write-fence epoch is stale — while locked mounts,
+        // mismatched user identities, and brand-new un-dispatched writes stay fenced with EACCES!
+        struct UncertainCommitTransport {
+            inner: MockRemoteTransport,
+            vault_state: Rc<RefCell<MockVaultState>>,
+            drop_next_commit_and_lock: Rc<Cell<bool>>,
+            receipts: Rc<RefCell<HashMap<[u8; 16], Receipt>>>,
+            status_queries: Rc<RefCell<Vec<[u8; 16]>>>,
+        }
+
+        impl RemoteVolumeTransport for UncertainCommitTransport {
+            fn monotonic_seconds(&self) -> u64 {
+                self.inner.monotonic_seconds()
+            }
+
+            fn fetch<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, RemoteHttpReply> {
+                let parsed = serde_json::from_slice::<RpcRequest>(body)
+                    .ok()
+                    .map(|r| r.call);
+                if let Some(Op::Status { op_id, .. }) = parsed {
+                    self.status_queries.borrow_mut().push(op_id);
+                    if let Some(rec) = self.receipts.borrow().get(&op_id).cloned() {
+                        let reply = MockRemoteTransport::json_ok(&RpcResponse::Status(
+                            abi::remote_volume::Status::Committed(rec),
+                        ));
+                        return Box::pin(async move { Ok(reply) });
+                    }
+                }
+                let drop_and_lock = matches!(parsed, Some(Op::Commit { .. }))
+                    && self.drop_next_commit_and_lock.replace(false);
+                let fut = self.inner.fetch(method, path, headers, body);
+                let receipts = Rc::clone(&self.receipts);
+                let vault_state = Rc::clone(&self.vault_state);
+                Box::pin(async move {
+                    let res = fut.await;
+                    if drop_and_lock {
+                        if let Ok(ref ok_reply) = res
+                            && let Ok(RpcResponse::Receipt(rec)) =
+                                serde_json::from_slice::<RpcResponse>(&ok_reply.body)
+                        {
+                            receipts.borrow_mut().insert(rec.op_id, rec);
+                        }
+                        // Lock vault mid-flight (bumping VOLUME_KEY_EPOCH & clearing identity).
+                        vault_state.borrow_mut().identity = None;
+                        clear_volume_key_material();
+                        return Err(Errno::EIO);
+                    }
+                    res
+                })
+            }
+        }
+
+        clear_volume_key_material();
+        let alice = make_test_identity("u_alice_h1_rec", 0xa1);
+        let bob = make_test_identity("u_bob_h1_rec", 0xb2);
+        let srv = Rc::new(RefCell::new(MockServerState::default()));
+        let vault_st = Rc::new(RefCell::new(MockVaultState {
+            identity: Some(alice.clone()),
+            members: vec![member_from_identity(&alice, 1000)],
+            granters: vec![VolumeGranterKey {
+                uid: Some(1000),
+                user_id: Some("u_alice_h1_rec".into()),
+                principal_kind: Some("user".into()),
+                ml_dsa_87_pk_b64: alice.ml_dsa_87_pk_b64.clone(),
+                dsa_kid_hex: alice.granter_kid_hex.clone(),
+                active: Some(true),
+            }],
+            ..Default::default()
+        }));
+        let vault: Rc<dyn VolumeVaultHost> = Rc::new(MockVaultHost(vault_st.clone()));
+        let sig = RekeySignal::new();
+        let drop_next_commit_and_lock = Rc::new(Cell::new(false));
+        let status_queries = Rc::new(RefCell::new(Vec::new()));
+        let transport = UncertainCommitTransport {
+            inner: MockRemoteTransport {
+                server: srv.clone(),
+                signal: sig.clone(),
+            },
+            vault_state: vault_st.clone(),
+            drop_next_commit_and_lock: Rc::clone(&drop_next_commit_and_lock),
+            receipts: Rc::new(RefCell::new(HashMap::new())),
+            status_queries: Rc::clone(&status_queries),
+        };
+        let store = Rc::new(RemoteVolumeStore::new(
+            VolumeId("vol_h1_lock_reconcile".into()),
+            transport,
+        ));
+
+        vfs::now_or_never(async {
+            format_remote_cowfs_with_host(
+                &store,
+                &*vault,
+                VolumeId("vol_h1_lock_reconcile".into()),
+                &CowfsMkfsReq::default(),
+            )
+            .await
+            .unwrap();
+            let opts = CowfsMountOptions::parse(None).unwrap();
+            let epoch_at_open = current_volume_key_epoch();
+            let (fs, rekey, enc) = open_remote_cowfs_with_host(
+                store.clone(),
+                vault.clone(),
+                sig.clone(),
+                VolumeId("vol_h1_lock_reconcile".into()),
+                None,
+                None,
+                &opts,
+                false,
+                make_remote_cfg,
+            )
+            .await
+            .unwrap();
+            assert!(enc);
+            let saved_ctx = fs.crypto().unwrap();
+
+            let rfs = RekeyingRemoteFs::new(fs.clone(), rekey.clone());
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true).create(true);
+            let (_, fh) = rfs
+                .create(
+                    &Cred::root(),
+                    &rfs.root(),
+                    "uncertain.txt",
+                    0o600,
+                    &open_opts,
+                )
+                .await
+                .unwrap();
+            rfs.write_at(&fh, b"committed-before-lock", WriteAt::Offset(0))
+                .await
+                .unwrap();
+
+            // Server commits the RPC, vault locks mid-flight (advancing VOLUME_KEY_EPOCH), and
+            // the HTTP reply is lost with `EIO`.
+            drop_next_commit_and_lock.set(true);
+            let err = fs.commit_tx_group().await.unwrap_err();
+            assert_eq!(err, Errno::EIO);
+            assert!(fs.crypto_is_locked());
+            assert_ne!(current_volume_key_epoch(), epoch_at_open);
+            let pending_op = fs
+                .pending_commit_op_id()
+                .expect("pending_commit_op_id must be preserved across lock");
+            assert!(
+                status_queries.borrow().is_empty(),
+                "must NOT query Op::Status while vault is locked"
+            );
+
+            // Unlock under a DIFFERENT user (Bob): reconcile MUST stay fenced!
+            vault_st.borrow_mut().identity = Some(bob.clone());
+            assert_eq!(rekey.unlock_same_identity().await, Err(Errno::EACCES));
+            fs.set_crypto(saved_ctx.clone());
+            assert_eq!(rekey.refresh_authorized_key_epoch(), Err(Errno::EACCES));
+            assert_eq!(fs.commit_tx_group().await, Err(Errno::EIO));
+            assert!(
+                status_queries.borrow().is_empty(),
+                "must NOT query Op::Status under a different user's identity"
+            );
+
+            // Unlock under the SAME user (Alice) at the NEW `VOLUME_KEY_EPOCH` — WITHOUT even
+            // refreshing `authorized_key_epoch` yet! Read-only `Op::Status` MUST resolve the
+            // preserved `pending_commit_op_id` cleanly!
+            vault_st.borrow_mut().identity = Some(alice.clone());
+            let commit_count_before = srv.borrow().commit_rpc_count;
+            let reconciled = rekey
+                .commit_tx_group()
+                .await
+                .expect("uncertain commit must reconcile via Op::Status after same-identity unlock");
+            assert_eq!(reconciled.epoch, srv.borrow().head.as_ref().unwrap().epoch);
+            assert_eq!(fs.pending_commit_op_id(), None);
+            assert_eq!(
+                *status_queries.borrow(),
+                vec![pending_op],
+                "exact preserved op_id must be queried via Op::Status"
+            );
+            assert_eq!(
+                srv.borrow().commit_rpc_count,
+                commit_count_before,
+                "receipt reconciliation must NOT emit a duplicate Op::Commit"
+            );
+
+            // Brand-new write BEFORE refreshing authorized_key_epoch is STILL rejected with EACCES!
+            let (_, fh2) = rfs
+                .create(&Cred::root(), &rfs.root(), "after.txt", 0o600, &open_opts)
+                .await
+                .unwrap();
+            rfs.write_at(&fh2, b"post-unlock", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            assert_eq!(fs.commit_tx_group().await, Err(Errno::EACCES));
+
+            // After explicit same-identity fence refresh (or `unlock_same_identity`), new writes succeed!
+            rekey.refresh_authorized_key_epoch().unwrap();
+            let (_, fh3) = rfs
+                .create(&Cred::root(), &rfs.root(), "after_ok.txt", 0o600, &open_opts)
+                .await
+                .unwrap();
+            rfs.write_at(&fh3, b"post-refresh", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            let next_head = rekey.commit_tx_group().await.unwrap();
+            assert_eq!(next_head.epoch, reconciled.epoch + 1);
+
+            // Full lock + `unlock_same_identity()` restores keyring and refreshes epoch automatically.
+            vault_st.borrow_mut().identity = None;
+            clear_volume_key_material();
+            assert!(fs.crypto_is_locked());
+            vault_st.borrow_mut().identity = Some(alice.clone());
+            rekey.unlock_same_identity().await.unwrap();
+            assert!(!fs.crypto_is_locked());
+            let mut buf = [0u8; 32];
+            let n = rfs.read_at(&fh, &mut buf, 0).await.unwrap();
+            assert_eq!(&buf[..n], b"committed-before-lock");
+            rekey.close_clean().await.unwrap();
+        })
+        .unwrap();
     }
 }

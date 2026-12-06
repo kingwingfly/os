@@ -877,16 +877,77 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     );
     await rotHost.handleRpc('vault_discard_staged', { stageId: wrongStage.stageId });
 
-    // Stage identity rotation while old bundle remains unlocked in Worker memory!
+    // Wave E Round-4 Blocker: XSS script on an already-unlocked vault MUST NOT be able to stage a
+    // replacement rotation key (or obtain wrapped historical volume DEKs) without proving knowledge
+    // of the user's current password matching the Worker's own authoritative wrapped slot!
     const recoverySaltB64 = enrolled.recovery_salt_b64;
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Attacker-Chosen-Pass-1!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'current_auth_required',
+      'missing currentPassword on unlocked vault must be rejected with EACCES',
+    );
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Attacker-Chosen-Pass-1!',
+        currentPassword: 'Wrong-Current-Pass-9!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'invalid_current_password',
+      'wrong currentPassword on unlocked vault must be rejected with EACCES',
+    );
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: 'u_wrong_user',
+        password: 'Rot-Pass-1!',
+        currentPassword: 'Rot-Pass-1!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'current_auth_required',
+      'mismatched userId on unlocked vault must be rejected with EACCES',
+    );
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Rot-Pass-1!',
+        currentPassword: 'Rot-Pass-1!',
+        pwWrappedKeys: enrolled.pw_wrapped_keys,
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EINVAL',
+      'caller-supplied pwWrappedKeys must be rejected with EINVAL',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0, 'failed currentPassword checks must leak zero transient buffers');
+    assert.equal(fetchCalls.length, 0, 'failed rotation auth checks must not fetch rotation-volumes');
+
+    // Stage identity rotation with verified currentPassword while old bundle remains unlocked in Worker memory!
     const prep = await rotHost.handleRpc('vault_prepare_rotation', {
       userId: enrolled.user_id,
       password: 'Rot-Pass-1!',
+      currentPassword: 'Rot-Pass-1!',
       recoveryKey: enrolled.recovery_key_display,
       kdfParamsJson: JSON.stringify(enrolled.kdf_params),
       recoverySaltB64,
       newKeyVersion: 2,
     });
+    assert.equal(prep.currentAuthVerified, true);
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
     const newKemPkB64 = prep.rotated.ml_kem_1024_pk_b64;
     const newKemKidHex = await sha384Hex(b64urlDecode(newKemPkB64));
     assert.notEqual(newKemKidHex, oldId.recipient_kid_hex);
@@ -1222,6 +1283,251 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     forkNewDek.fill(0);
     bobNewDek.fill(0);
     for (const e of [...homeKr, ...forkKr]) e.dekBytes.fill(0);
+  });
+
+  await t.test('Wave E Round-4: rotation staged while locked carries currentAuthVerified=false and cannot prepare handoffs after lock/unlock', async () => {
+    let statusCalls = 0;
+    const lockedHost = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      api: {
+        fetch: async url => {
+          if (url === '/api/cloud-auth/status') {
+            statusCalls += 1;
+            return { ok: false, status: 401, json: async () => ({ signed_in: false }) };
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        },
+      },
+    });
+    t.after(() => lockedHost.close());
+
+    const { pub: enrolled } = await enrollAndUnlock(lockedHost, 'u_rot_locked_r4', 'Locked-Pass-1!');
+    await lockedHost.handleRpc('vault_lock', { wipeIdb: false, broadcast: false });
+
+    // While locked, vault_prepare_rotation succeeds for allowUnmigrated flows with currentAuthVerified=false.
+    const unverifiedPrep = await lockedHost.handleRpc('vault_prepare_rotation', {
+      userId: enrolled.user_id,
+      password: 'Attacker-Pass-2!',
+      recoveryKey: enrolled.recovery_key_display,
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      recoverySaltB64: enrolled.recovery_salt_b64,
+      newKeyVersion: 2,
+    });
+    assert.equal(unverifiedPrep.currentAuthVerified, false);
+
+    // Locked vault rejects vault_prepare_volume_handoffs with EACCES.
+    await assert.rejects(
+      () => lockedHost.handleRpc('vault_prepare_volume_handoffs', { stageId: unverifiedPrep.stageId }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Even after legitimate unlock, a pre-unlock unverified stage is rejected (never mints wraps).
+    const unlocked = await lockedHost.handleRpc('vault_unwrap_and_install', {
+      userId: enrolled.user_id,
+      password: 'Locked-Pass-1!',
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      pwWrappedJson: JSON.stringify(enrolled.pw_wrapped_keys),
+      keyVersion: 1,
+      expectedKemPkB64: enrolled.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: enrolled.ml_dsa_87_pk_b64,
+      persistReload: false,
+    });
+    assert.equal(unlocked.unlocked, true);
+    await assert.rejects(
+      () => lockedHost.handleRpc('vault_prepare_volume_handoffs', { stageId: unverifiedPrep.stageId }),
+      err => err?.errno === 'EACCES' || err?.errno === 'ESTALE',
+    );
+
+    // And while unlocked via vault_unwrap_and_install, wrong currentPassword is rejected with EACCES,
+    // without wiping the active unlocked vault custody.
+    await assert.rejects(
+      () => lockedHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'New-Attacker-Pass-3!',
+        currentPassword: 'Not-The-Real-Password!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64: enrolled.recovery_salt_b64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'invalid_current_password',
+    );
+    assert.equal((await lockedHost.handleRpc('vault_status', {})).unlocked, true);
+    assert.equal(statusCalls, 0);
+    assert.equal(lockedHost._debugActiveTransientBufferCountForTests(), 0);
+  });
+
+  await t.test('Wave E Round-4: vault_prepare_rotation falls back to same-origin /api/cloud-auth/status when reload left pwWrappedKeysJson unset', async () => {
+    const { pub: enrolled } = await (async () => {
+      const tmp = createVaultHost({ cryptoApi, wasmModule: realWasm });
+      try {
+        return await enrollAndUnlock(tmp, 'u_rot_status_fb', 'Reload-Pass-1!');
+      } finally {
+        tmp.close();
+      }
+    })();
+    // Simulate reload restore where initial /status omitted pw_wrapped_keys, then later /status returns it.
+    let serveWrappedSlot = false;
+    let statusFetches = 0;
+    const shareBytes = Buffer.from(randomBytes(32)).toString('base64url');
+    const idbData = new Map();
+    const mockIdb = {
+      open() {
+        const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          transaction() {
+            const tx = { oncomplete: null, onerror: null, onabort: null };
+            const store = {
+              get(k) {
+                const r = { result: idbData.get(k), onsuccess: null, onerror: null };
+                queueMicrotask(() => r.onsuccess?.());
+                return r;
+              },
+              put(v, k) {
+                idbData.set(k, v);
+                const r = { result: k, onsuccess: null, onerror: null };
+                queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                return r;
+              },
+              clear() {
+                idbData.clear();
+                const r = { result: undefined, onsuccess: null, onerror: null };
+                queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                return r;
+              },
+            };
+            tx.objectStore = () => store;
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    };
+    const mkFetch = async (url, init = {}) => {
+      const path = new URL(url, 'https://vault.test').pathname;
+      if (path === '/api/cloud-auth/unlock-share') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            session_id: 'sess-r4',
+            unlock_share_b64: shareBytes,
+            user_id: enrolled.user_id,
+            key_version: 1,
+            ml_kem_1024_pk_b64: enrolled.ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64: enrolled.ml_dsa_87_pk_b64,
+            strict_volatile: false,
+            strict_volatile_ver: 0,
+          }),
+        };
+      }
+      if (path === '/api/cloud-auth/status') {
+        statusFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            signed_in: true,
+            cloud_user: 'reload_u',
+            uid: 42,
+            user_id: enrolled.user_id,
+            key_version: 1,
+            keyless: false,
+            ml_kem_1024_pk_b64: enrolled.ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64: enrolled.ml_dsa_87_pk_b64,
+            ...(serveWrappedSlot ? { pw_wrapped_keys: enrolled.pw_wrapped_keys } : {}),
+            strict_volatile: false,
+            strict_volatile_ver: 0,
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch ${init.method || 'GET'} ${url}`);
+    };
+    const host1 = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      fetchFn: mkFetch,
+      idbFactory: mockIdb,
+      origin: 'https://vault.test',
+      getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'reload_u', cloud_uid: 42 }),
+    });
+    t.after(() => host1.close());
+    const u1 = await host1.handleRpc('vault_unwrap_and_install', {
+      userId: enrolled.user_id,
+      password: 'Reload-Pass-1!',
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      pwWrappedJson: JSON.stringify(enrolled.pw_wrapped_keys),
+      keyVersion: 1,
+      expectedKemPkB64: enrolled.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: enrolled.ml_dsa_87_pk_b64,
+      persistReload: true,
+      origin: 'https://vault.test',
+    });
+    assert.equal(u1.reload_persisted, true);
+
+    const host2 = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      fetchFn: mkFetch,
+      api: { fetch: mkFetch },
+      idbFactory: mockIdb,
+      origin: 'https://vault.test',
+      getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'reload_u', cloud_uid: 42 }),
+    });
+    t.after(() => host2.close());
+    const restored = await host2.handleRpc('vault_restore_reload', {
+      origin: 'https://vault.test',
+      expectedIdentity: { userId: enrolled.user_id, cloudUser: 'reload_u', uid: 42 },
+    });
+    assert.equal(restored.unlocked, true);
+
+    // Without pw_wrapped_keys on /status -> fails closed with EACCES.
+    await assert.rejects(
+      () => host2.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Reload-Pass-1!',
+        currentPassword: 'Reload-Pass-1!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64: enrolled.recovery_salt_b64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'current_auth_required',
+    );
+    assert.ok(statusFetches >= 2);
+
+    // With authoritative /status returning pw_wrapped_keys: wrong password fails EACCES, right password passes!
+    serveWrappedSlot = true;
+    await assert.rejects(
+      () => host2.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Reload-Pass-1!',
+        currentPassword: 'Wrong-Reload-Pass!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64: enrolled.recovery_salt_b64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'invalid_current_password',
+    );
+    const okPrep = await host2.handleRpc('vault_prepare_rotation', {
+      userId: enrolled.user_id,
+      password: 'Reload-Pass-1!',
+      currentPassword: 'Reload-Pass-1!',
+      recoveryKey: enrolled.recovery_key_display,
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      recoverySaltB64: enrolled.recovery_salt_b64,
+      newKeyVersion: 2,
+    });
+    assert.equal(okPrep.currentAuthVerified, true);
+    assert.equal(host2._debugActiveTransientBufferCountForTests(), 0);
   });
 
   dek1.fill(0);

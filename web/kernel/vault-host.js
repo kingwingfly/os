@@ -1521,6 +1521,12 @@ export function createVaultHost(options = {}) {
       granterKidHex: typeof meta.granterKidHex === 'string' && HEX96.test(meta.granterKidHex)
         ? meta.granterKidHex
         : null,
+      pwWrappedKeysJson: typeof meta.pwWrappedKeysJson === 'string' && meta.pwWrappedKeysJson
+        ? meta.pwWrappedKeysJson
+        : null,
+      kdfParamsJson: typeof meta.kdfParamsJson === 'string' && meta.kdfParamsJson
+        ? meta.kdfParamsJson
+        : null,
       bundleBytes: ownedBytes,
       unlockedAt: getNow(),
       epoch: installedEpoch,
@@ -1708,6 +1714,7 @@ export function createVaultHost(options = {}) {
         mlKem1024PkB64: pub.ml_kem_1024_pk_b64,
         mlDsa87PkB64: pub.ml_dsa_87_pk_b64,
         expectedPwWrapped: pub.pw_wrapped_keys,
+        kdfParamsJson: pub.kdf_params ? JSON.stringify(pub.kdf_params) : null,
         bundleBytes,
         epoch: opEpoch,
         lockEpoch: opLockEpoch,
@@ -1722,10 +1729,19 @@ export function createVaultHost(options = {}) {
     }
 
     if (type === 'vault_prepare_rotation') {
+      if (args.pwWrappedKeys !== undefined || args.pwWrappedJson !== undefined) {
+        throw makeVaultError(
+          'invalid_argument',
+          'vault_prepare_rotation refuses caller-supplied pwWrappedKeys; the authoritative wrapped key slot is sourced strictly inside the vault Worker.',
+          { errno: 'EINVAL' },
+        );
+      }
       const userId = typeof args.userId === 'string' ? args.userId.trim() : '';
       const password = typeof args.password === 'string' ? args.password : '';
+      const currentPassword = typeof args.currentPassword === 'string' ? args.currentPassword : '';
       const recoveryKey = typeof args.recoveryKey === 'string' ? args.recoveryKey : '';
       const kdfParamsJson = typeof args.kdfParamsJson === 'string' ? args.kdfParamsJson : '';
+      const currentKdfParamsJson = typeof args.currentKdfParamsJson === 'string' ? args.currentKdfParamsJson : '';
       const recoverySaltB64 = typeof args.recoverySaltB64 === 'string' ? args.recoverySaltB64.trim() : '';
       const newKeyVersion = Number(args.newKeyVersion);
       if (!userId || !password || !recoveryKey || !kdfParamsJson || !recoverySaltB64 || !Number.isInteger(newKeyVersion) || newKeyVersion < 2) {
@@ -1734,6 +1750,150 @@ export function createVaultHost(options = {}) {
       const opEpoch = custodyEpoch;
       const opLockEpoch = lockEpoch;
       const mod = await loadPqcAuth();
+      if (opEpoch !== custodyEpoch || opLockEpoch !== lockEpoch) {
+        throw Object.assign(new Error('Vault custody epoch changed during rotation.'), { errno: 'ESTALE' });
+      }
+
+      // Wave E Round-4 Blocker: When the vault is currently unlocked, cryptographically verify
+      // `currentPassword` against the Worker's own authoritative `pw_wrapped_keys` slot and
+      // confirm constant-time equality with the active unlocked 96-byte `UserSecretBundle` BEFORE
+      // staging a replacement identity or marking `currentAuthVerified = true`. This prevents an
+      // XSS caller on an already-unlocked vault from staging an attacker-chosen replacement key
+      // and calling `vault_prepare_volume_handoffs` to exfiltrate historical volume DEKs.
+      let currentAuthVerified = false;
+      let authVerifiedMeta = null;
+      const activeUnlocked = Boolean(
+        custody
+        && custody.bundleBytes instanceof Uint8Array
+        && custody.bundleBytes.byteLength === VAULT_BUNDLE_BYTES,
+      );
+      if (activeUnlocked) {
+        if (userId !== custody.userId) {
+          throw makeVaultError(
+            'current_auth_required',
+            'vault_prepare_rotation userId does not match the active unlocked vault identity.',
+            { errno: 'EACCES' },
+          );
+        }
+        if (newKeyVersion <= custody.keyVersion) {
+          throw makeVaultError(
+            'invalid_argument',
+            `vault_prepare_rotation newKeyVersion (${newKeyVersion}) must exceed active keyVersion (${custody.keyVersion}).`,
+            { errno: 'EINVAL' },
+          );
+        }
+        if (!currentPassword) {
+          throw makeVaultError(
+            'current_auth_required',
+            'vault_prepare_rotation requires currentPassword matching the active unlocked vault.',
+            { errno: 'EACCES' },
+          );
+        }
+        let pwWrappedKeysJson = typeof custody.pwWrappedKeysJson === 'string' && custody.pwWrappedKeysJson
+          ? custody.pwWrappedKeysJson
+          : null;
+        if (!pwWrappedKeysJson) {
+          const authFetch = getAuthoritativeFetch();
+          if (typeof authFetch === 'function') {
+            let stRes;
+            try {
+              stRes = await authFetch('/api/cloud-auth/status', {
+                method: 'GET',
+                credentials: 'same-origin',
+                headers: { Accept: 'application/json' },
+                cache: 'no-store',
+              });
+            } catch {
+              stRes = null;
+            }
+            if (opEpoch !== custodyEpoch || opLockEpoch !== lockEpoch) {
+              throw Object.assign(new Error('Vault custody epoch changed during rotation.'), { errno: 'ESTALE' });
+            }
+            if (stRes && stRes.ok === true && stRes.status === 200) {
+              const stBody = await stRes.json().catch(() => null);
+              if (opEpoch !== custodyEpoch || opLockEpoch !== lockEpoch) {
+                throw Object.assign(new Error('Vault custody epoch changed during rotation.'), { errno: 'ESTALE' });
+              }
+              if (
+                stBody
+                && stBody.signed_in === true
+                && stBody.keyless !== true
+                && stBody.user_id === custody.userId
+                && Number(stBody.key_version) === custody.keyVersion
+                && stBody.ml_kem_1024_pk_b64 === custody.mlKem1024PkB64
+                && stBody.ml_dsa_87_pk_b64 === custody.mlDsa87PkB64
+                && stBody.pw_wrapped_keys
+                && typeof stBody.pw_wrapped_keys === 'object'
+              ) {
+                pwWrappedKeysJson = JSON.stringify(stBody.pw_wrapped_keys);
+              }
+            }
+          }
+        }
+        if (!pwWrappedKeysJson) {
+          throw makeVaultError(
+            'current_auth_required',
+            'Active unlocked vault lacks authoritative password-wrapped key slot to verify currentPassword.',
+            { errno: 'EACCES' },
+          );
+        }
+        const verifyKdfJson = custody.kdfParamsJson || currentKdfParamsJson || kdfParamsJson;
+        let rawVerified;
+        try {
+          rawVerified = mod.wasm_unwrap_and_verify_user_bundle_bytes(
+            currentPassword,
+            custody.userId,
+            verifyKdfJson,
+            pwWrappedKeysJson,
+            custody.keyVersion,
+            custody.mlKem1024PkB64,
+            custody.mlDsa87PkB64,
+          );
+        } catch {
+          throw makeVaultError(
+            'invalid_current_password',
+            'Current password verification failed against active unlocked vault.',
+            { errno: 'EACCES' },
+          );
+        }
+        const verifiedBytes = rawVerified instanceof Uint8Array
+          ? trackTransientBuffer(new Uint8Array(rawVerified))
+          : null;
+        if (rawVerified instanceof Uint8Array) rawVerified.fill(0);
+        try {
+          if (
+            opEpoch !== custodyEpoch
+            || opLockEpoch !== lockEpoch
+            || !custody
+            || !(custody.bundleBytes instanceof Uint8Array)
+            || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+          ) {
+            throw Object.assign(new Error('Vault custody epoch changed during rotation.'), { errno: 'ESTALE' });
+          }
+          if (
+            !verifiedBytes
+            || verifiedBytes.byteLength !== VAULT_BUNDLE_BYTES
+            || !constantTimeEqual(verifiedBytes, custody.bundleBytes)
+          ) {
+            throw makeVaultError(
+              'invalid_current_password',
+              'Current password unwrapped bundle does not match active unlocked vault.',
+              { errno: 'EACCES' },
+            );
+          }
+          currentAuthVerified = true;
+          authVerifiedMeta = {
+            authVerifiedEpoch: opEpoch,
+            authVerifiedUserId: custody.userId,
+            authVerifiedKeyVersion: custody.keyVersion,
+            authVerifiedKemPkB64: custody.mlKem1024PkB64,
+            authVerifiedDsaPkB64: custody.mlDsa87PkB64,
+          };
+        } finally {
+          releaseTransientBuffer(verifiedBytes);
+        }
+      }
+
       const generated = mod.wasm_generate_rotated_identity_with_bundle_bytes(
         userId,
         password,
@@ -1763,6 +1923,9 @@ export function createVaultHost(options = {}) {
         mlKem1024PkB64: pub.ml_kem_1024_pk_b64,
         mlDsa87PkB64: pub.ml_dsa_87_pk_b64,
         expectedPwWrapped: pub.pw_wrapped_keys,
+        kdfParamsJson,
+        currentAuthVerified,
+        ...(authVerifiedMeta ?? {}),
         bundleBytes,
         epoch: opEpoch,
         lockEpoch: opLockEpoch,
@@ -1771,6 +1934,7 @@ export function createVaultHost(options = {}) {
         stageId,
         epoch: opEpoch,
         lockEpoch: opLockEpoch,
+        currentAuthVerified,
         workerAck: true,
         rotated: pub,
       };
@@ -1826,6 +1990,20 @@ export function createVaultHost(options = {}) {
             'missing_or_expired_stage',
             'Missing, expired, or mismatched staged identity rotation for volume handoffs.',
             { errno: 'ESTALE' },
+          );
+        }
+        if (
+          curStage.currentAuthVerified !== true
+          || curStage.authVerifiedEpoch !== startEpoch
+          || curStage.authVerifiedUserId !== custody.userId
+          || curStage.authVerifiedKeyVersion !== custody.keyVersion
+          || curStage.authVerifiedKemPkB64 !== custody.mlKem1024PkB64
+          || curStage.authVerifiedDsaPkB64 !== custody.mlDsa87PkB64
+        ) {
+          throw makeVaultError(
+            'current_auth_required',
+            'Staged identity rotation lacks verified current-password authorization; refusing volume rotation handoffs.',
+            { errno: 'EACCES' },
           );
         }
         return curStage;
@@ -2383,6 +2561,7 @@ export function createVaultHost(options = {}) {
         mlKem1024PkB64: expectedKemPkB64,
         mlDsa87PkB64: expectedDsaPkB64,
         expectedPwWrapped: pub.new_pw_wrapped_keys,
+        kdfParamsJson: pub.new_kdf_params ? JSON.stringify(pub.new_kdf_params) : null,
         bundleBytes,
         epoch: opEpoch,
         lockEpoch: opLockEpoch,
@@ -2600,6 +2779,8 @@ export function createVaultHost(options = {}) {
           mlDsa87PkB64: entry.mlDsa87PkB64,
           recipientKidHex: volumeKeyIds.recipientKidHex,
           granterKidHex: volumeKeyIds.granterKidHex,
+          pwWrappedKeysJson: entry.expectedPwWrapped ? JSON.stringify(entry.expectedPwWrapped) : null,
+          kdfParamsJson: typeof entry.kdfParamsJson === 'string' ? entry.kdfParamsJson : null,
         };
 
         let reloadPersisted = false;
@@ -2726,6 +2907,8 @@ export function createVaultHost(options = {}) {
           mlDsa87PkB64: expectedDsaPkB64,
           recipientKidHex: volumeKeyIds.recipientKidHex,
           granterKidHex: volumeKeyIds.granterKidHex,
+          pwWrappedKeysJson: pwWrappedJson,
+          kdfParamsJson,
         };
 
         let reloadPersisted = false;
@@ -3052,6 +3235,10 @@ export function createVaultHost(options = {}) {
             mlDsa87PkB64: wrapped.ml_dsa_87_pk_b64,
             recipientKidHex: volumeKeyIds.recipientKidHex,
             granterKidHex: volumeKeyIds.granterKidHex,
+            pwWrappedKeysJson: authStatus?.pw_wrapped_keys && typeof authStatus.pw_wrapped_keys === 'object'
+              ? JSON.stringify(authStatus.pw_wrapped_keys)
+              : null,
+            kdfParamsJson: null,
           };
           const installedEpoch = installOwnedBundle(owned, meta, opEpoch);
           if (installedEpoch === null || !custody || custody.epoch !== installedEpoch) {

@@ -271,9 +271,10 @@ export function buildTaskOutputScope(spec) {
 }
 
 export function buildTaskStorageScopes(spec) {
+  const hasOutputRepo = typeof spec.output_repo === 'string' && spec.output_repo.trim().length > 0;
   return {
     read: buildTaskReadScope(spec),
-    output: buildTaskOutputScope(spec),
+    output: hasOutputRepo ? buildTaskOutputScope(spec) : null,
   };
 }
 
@@ -401,7 +402,11 @@ export class KubeletAgent {
       : () => ({
           trustJson: typeof opts.trustJson === 'string' ? opts.trustJson : null,
           allowUnsignedDev: opts.allowUnsignedDev === true,
+          allowPublicOutput: opts.allowPublicOutput === true,
         });
+    this.provisionOutputCustody = typeof opts.provisionOutputCustody === 'function'
+      ? opts.provisionOutputCustody
+      : null;
     this.createSandboxWorker = opts.createSandboxWorker || (() => {
       const workerUrl = opts.sandboxWorkerUrl || '/sandbox-worker.js';
       return new Worker(workerUrl, { type: 'module' });
@@ -842,6 +847,9 @@ export class KubeletAgent {
     const ttl = Math.max(60, Math.min(3600, Number(spec.timeout_secs || 300) + 120));
     const requestedExpires = nowSecs() + ttl;
     const readToken = await this._deriveAttemptToken(spec, scopes.read, requestedExpires);
+    if (!scopes.output) {
+      return { readToken, outputToken: null };
+    }
     try {
       const outputToken = await this._deriveAttemptToken(spec, scopes.output, requestedExpires);
       return { readToken, outputToken };
@@ -1131,6 +1139,58 @@ export class KubeletAgent {
         ? trustPolicy.trustJson
         : null;
       const allowUnsignedDev = !trustJson && trustPolicy.allowUnsignedDev === true;
+      const hasOutputRepo = typeof spec.output_repo === 'string' && spec.output_repo.trim().length > 0;
+      const explicitAllowPublic = spec.allow_public_output === true || trustPolicy.allowPublicOutput === true;
+      let outputCrypto = spec.output_crypto ?? null;
+      let outputInitialEpochJson = spec.output_initial_epoch_json ?? null;
+      const hasExplicitOutputCfg = outputCrypto !== null || outputInitialEpochJson !== null;
+      // When a job has NO `output_repo`, `/output` is ephemeral scratch-only and is never published,
+      // so `allow_public_output` defaults to `true` unless the caller explicitly supplied `output_crypto`.
+      const allowPublicOutput = explicitAllowPublic || (!hasOutputRepo && !hasExplicitOutputCfg);
+
+      if (!allowUnsignedDev && hasOutputRepo && !allowPublicOutput && !outputCrypto) {
+        if (this.provisionOutputCustody) {
+          try {
+            const provisioned = await this.provisionOutputCustody({
+              spec,
+              workloadId: wid,
+              attemptGeneration: attemptGen,
+            });
+            if (!provisioned || typeof provisioned !== 'object' || !provisioned.output_crypto) {
+              throw Object.assign(
+                new Error('provisionOutputCustody returned neither output_crypto nor error'),
+                { errno: 'EACCES' },
+              );
+            }
+            outputCrypto = provisioned.output_crypto;
+            if (provisioned.output_initial_epoch_json !== undefined && provisioned.output_initial_epoch_json !== null) {
+              outputInitialEpochJson = provisioned.output_initial_epoch_json;
+            }
+          } catch (custodyErr) {
+            const msg = String(custodyErr?.message ?? custodyErr ?? 'custody provisioning failed');
+            await this._publishResult(
+              spec,
+              claimed,
+              127,
+              null,
+              `EACCES: failed to provision output_crypto for signed workload (or set allow_public_output: true): ${msg}`.slice(0, 900),
+            );
+            this.completedAttempts++;
+            return;
+          }
+        } else {
+          await this._publishResult(
+            spec,
+            claimed,
+            127,
+            null,
+            'EACCES: signed workload with output_repo requires output_crypto (or provisionOutputCustody callback) or explicit allow_public_output: true',
+          );
+          this.completedAttempts++;
+          return;
+        }
+      }
+
       const bootCfg = {
         workload_id: wid,
         attempt_generation: attemptGen,
@@ -1142,6 +1202,16 @@ export class KubeletAgent {
         env: spec.env,
         input_ref: spec.input_snapshot_ref,
         extra_inputs: spec.extra_inputs,
+        ...(spec.input_crypto !== undefined && spec.input_crypto !== null ? { input_crypto: spec.input_crypto } : {}),
+        ...(spec.input_cryptos !== undefined && spec.input_cryptos !== null ? { input_cryptos: spec.input_cryptos } : {}),
+        ...(outputCrypto !== null ? { output_crypto: outputCrypto } : {}),
+        ...(outputInitialEpochJson !== null
+          ? {
+              output_initial_epoch_json: typeof outputInitialEpochJson === 'string'
+                ? outputInitialEpochJson
+                : JSON.stringify(outputInitialEpochJson),
+            }
+          : {}),
         base_url: this.baseUrl,
         storage_token: readToken,
         instance_id: en.instance_id,
@@ -1149,6 +1219,7 @@ export class KubeletAgent {
         pids_max: spec.pids_max,
         ...(trustJson ? { trust_json: trustJson } : {}),
         allow_unsigned_dev: allowUnsignedDev,
+        allow_public_output: allowPublicOutput,
       };
       const ociFetch = defaultOciFetch(this.fetchImpl, this.baseUrl, () => activeOciToken);
       let exitCode = 0;
@@ -1284,7 +1355,7 @@ export class KubeletAgent {
       summary = (await sb.read_summary()) || runResult.error || null;
       if (summary && summary.length > 900) summary = summary.slice(0, 900);
 
-      if (exitCode === 0 && !this.isSelfFenced() && !active.abortedReason) {
+      if (exitCode === 0 && hasOutputRepo && !this.isSelfFenced() && !active.abortedReason) {
         const stagingTag = `staging-${wid}-${attemptGen}-${nodeGen}`;
         const annotation = `${wid}:${attemptGen}:${nodeGen}`;
         // Switch OCI token exchange to the output-only push token strictly AFTER the guest worker
@@ -1307,6 +1378,7 @@ export class KubeletAgent {
           exitCode,
           staged ? staged.output_ref : null,
           summary,
+          staged?.key_custody ?? null,
         );
       } catch (pubErr) {
         // Reconcile ambiguous cluster transaction outcome BEFORE allowing `finally` to clean staged bytes.
@@ -1354,7 +1426,7 @@ export class KubeletAgent {
         try { sb.free?.(); } catch { /* ignore */ }
       }
       if (this.activeAttempt === active) this.activeAttempt = null;
-      await this._revokeTokens([readToken, outputToken]);
+      await this._revokeTokens([readToken, outputToken].filter(Boolean));
     }
   }
 
@@ -1368,7 +1440,7 @@ export class KubeletAgent {
     return rec?.attempt_generation === attemptGen && (!outputRef || rec?.output_ref === outputRef);
   }
 
-  async _publishResult(spec, claimed, exitCode, outputRef, summary) {
+  async _publishResult(spec, claimed, exitCode, outputRef, summary, keyCustody = null) {
     const en = this.enrollment;
     const wid = spec.workload_id;
     const attemptGen = claimed.attempt.attempt_generation;
@@ -1378,6 +1450,16 @@ export class KubeletAgent {
     const nodeK = `/t/${en.tenant}/nodes/${en.node_id}`;
     const attK = `/t/${en.tenant}/attempts/${wid}/${attemptGen}`;
     const resK = `/t/${en.tenant}/results/${wid}`;
+    const custodyK = `${resK}/key_custody`;
+
+    if (keyCustody !== null && keyCustody !== undefined) {
+      if (typeof keyCustody !== 'object' || Array.isArray(keyCustody)) {
+        throw Object.assign(new Error('Invalid key_custody metadata returned by stage_output'), { errno: 'EINVAL' });
+      }
+      if ('dek_b64' in keyCustody) {
+        throw Object.assign(new Error('Refusing to publish plaintext dek_b64 inside key_custody metadata'), { errno: 'EACCES' });
+      }
+    }
 
     const finishedWl = {
       ...claimed.workload,
@@ -1411,6 +1493,9 @@ export class KubeletAgent {
       ],
       success: [
         { op: 'put', key: resK, value_b64: encodeRecord(resultRec), lease_id: 0, prev_kv: false },
+        ...(keyCustody
+          ? [{ op: 'put', key: custodyK, value_b64: encodeRecord(keyCustody), lease_id: 0, prev_kv: false }]
+          : []),
         { op: 'put', key: attK, value_b64: encodeRecord(finishedAtt), lease_id: 0, prev_kv: false },
         { op: 'put', key: wlK, value_b64: encodeRecord(finishedWl), lease_id: 0, prev_kv: false },
       ],

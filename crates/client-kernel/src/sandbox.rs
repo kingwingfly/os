@@ -59,12 +59,15 @@ use wasm_bindgen_futures::JsFuture;
 
 const SANDBOX_HOST_LABEL: &str = "browser-sandbox";
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
+const DEK_WRAP_V2_VERSION: u8 = 2;
 const DEK_WRAP_V2_KEM_CT_BYTES: usize = 1568;
 const DEK_WRAP_V2_NONCE_BYTES: usize = 12;
 const DEK_WRAP_V2_COMMIT_BYTES: usize = 48;
 const DEK_WRAP_V2_WRAPPED_DEK_BYTES: usize = 48;
-const DEK_WRAP_V2_ML_DSA_87_SIG_BYTES: usize = 4627;
+const DEK_WRAP_V2_ML_DSA_87_PK_BYTES: usize = image::ML_DSA_87_PUBLIC_KEY_LEN;
+const DEK_WRAP_V2_ML_DSA_87_SIG_BYTES: usize = image::ML_DSA_87_SIGNATURE_LEN;
 const DOMAIN_VOL_DEK_COMMIT_V2: &[u8] = b"os.vol-dek-commit.v2";
+const CTX_VOL_DEK_WRAP_V2: &str = "os.vol-dek-wrap.v2";
 
 struct EphemeralGuard;
 impl WriterLockGuard for EphemeralGuard {}
@@ -703,6 +706,16 @@ impl Drop for SandboxInputCryptoConfig {
 }
 
 #[derive(Clone, Deserialize)]
+#[serde(untagged)]
+enum SandboxGranterVkSpec {
+    /// Single canonical unpadded base64url 2592-byte FIPS 204 ML-DSA-87 verifying key.
+    Single(String),
+    /// Map of lowercase 96-hex `granter_kid_hex` (`SHA-384(granter_vk)`) to canonical unpadded
+    /// base64url 2592-byte FIPS 204 ML-DSA-87 verifying key.
+    Map(BTreeMap<String, String>),
+}
+
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SandboxOutputCryptoConfig {
     origin_lineage_id: String,
@@ -710,12 +723,20 @@ struct SandboxOutputCryptoConfig {
     /// Canonical unpadded base64url-encoded 32-byte `VolumeDek` (zeroized on drop; NEVER returned).
     dek_b64: String,
     /// Durable wrapped key custody manifest (`KeyEpochUpdate` JSON with verified `DekWrapV2`
-    /// recipient wraps whose `dek_commit_b64` matches `dek_b64`).
+    /// recipient wraps whose `dek_commit_b64` matches `dek_b64` and whose ML-DSA-87 signatures
+    /// verify under `granter_vk_b64`).
     #[serde(default)]
     initial_epoch_json: Option<String>,
     /// Optional opaque external durable custody reference (only valid alongside verified wraps).
     #[serde(default)]
     custody_ref: Option<String>,
+    /// Required granter FIPS 204 ML-DSA-87 verifying key(s): either a single unpadded base64url
+    /// 2592-byte key or a map keyed by lowercase 96-hex `granter_kid_hex`.
+    #[serde(default)]
+    granter_vk_b64: Option<SandboxGranterVkSpec>,
+    /// Optional map alias (`granter_kid_hex` -> unpadded base64url 2592-byte ML-DSA-87 key).
+    #[serde(default)]
+    granter_vks_b64: BTreeMap<String, String>,
 }
 
 impl Drop for SandboxOutputCryptoConfig {
@@ -725,6 +746,7 @@ impl Drop for SandboxOutputCryptoConfig {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct DekWrapV2CustodyView {
     version: u8,
     origin_lineage_id_hex: String,
@@ -1025,6 +1047,116 @@ fn resolve_sandbox_input_crypto(
     }
 }
 
+/// Canonical length-prefixed transcript encoding matching `pqc_common::encode_fields`:
+/// `u32_be(fields.len()) || (u32_be(field.len()) || field)*`.
+fn encode_pqc_fields(fields: &[&[u8]]) -> Vec<u8> {
+    let total: usize = 4 + fields.iter().map(|f| 4 + f.len()).sum::<usize>();
+    let mut out = Vec::with_capacity(total);
+    out.extend_from_slice(&(fields.len() as u32).to_be_bytes());
+    for f in fields {
+        out.extend_from_slice(&(f.len() as u32).to_be_bytes());
+        out.extend_from_slice(f);
+    }
+    out
+}
+
+/// Canonical `DekWrapV2` signing preimage matching `pqc_auth::dek_wrap::dek_wrap_v2_signing_input`
+/// byte-for-byte.
+#[allow(clippy::too_many_arguments)]
+fn encode_dek_wrap_v2_signing_input(
+    lineage: &cowtree::LineageId,
+    key_epoch: cowtree::KeyEpoch,
+    recipient_kid: &[u8; 48],
+    granter_kid: &[u8; 48],
+    kem_ct: &[u8],
+    nonce: &[u8],
+    dek_commit: &[u8],
+    wrapped_dek: &[u8],
+) -> Vec<u8> {
+    let version = [DEK_WRAP_V2_VERSION];
+    let epoch_be = key_epoch.to_be_bytes();
+    encode_pqc_fields(&[
+        CTX_VOL_DEK_WRAP_V2.as_bytes(),
+        &version,
+        lineage.as_bytes(),
+        &epoch_be,
+        recipient_kid,
+        granter_kid,
+        kem_ct,
+        nonce,
+        dek_commit,
+        wrapped_dek,
+    ])
+}
+
+fn decode_and_insert_granter_vk(
+    out: &mut BTreeMap<String, Vec<u8>>,
+    declared_kid_hex: Option<&str>,
+    vk_b64: &str,
+) -> Result<(), (Errno, &'static str)> {
+    let vk_bytes = decode_b64url_canonical(vk_b64.trim())
+        .map_err(|_| (Errno::EINVAL, "invalid output_crypto granter_vk_b64 base64url"))?;
+    if vk_bytes.len() != DEK_WRAP_V2_ML_DSA_87_PK_BYTES {
+        return Err((
+            Errno::EINVAL,
+            "invalid output_crypto granter_vk_b64 ML-DSA-87 public key length",
+        ));
+    }
+    let actual_kid = Sha384::digest(&vk_bytes);
+    let actual_kid_hex = encode_hex_lower(&actual_kid);
+    if let Some(declared) = declared_kid_hex {
+        let declared_bytes = image::unhex::<48>(declared).map_err(|_| {
+            (
+                Errno::EINVAL,
+                "invalid lowercase 96-hex granter_kid_hex key in output_crypto",
+            )
+        })?;
+        if !ct_eq_bytes(&actual_kid, &declared_bytes) {
+            return Err((
+                Errno::EACCES,
+                "output_crypto granter_vk_b64 SHA-384 does not match granter_kid_hex",
+            ));
+        }
+    }
+    if let Some(existing) = out.get(&actual_kid_hex)
+        && !ct_eq_bytes(existing, &vk_bytes)
+    {
+        return Err((
+            Errno::EINVAL,
+            "conflicting output_crypto granter_vk_b64 entries for same granter_kid_hex",
+        ));
+    }
+    out.insert(actual_kid_hex, vk_bytes);
+    Ok(())
+}
+
+fn resolve_output_granter_vks(
+    out_cfg: &SandboxOutputCryptoConfig,
+) -> Result<BTreeMap<String, Vec<u8>>, (Errno, &'static str)> {
+    let mut map = BTreeMap::new();
+    match out_cfg.granter_vk_b64.as_ref() {
+        Some(SandboxGranterVkSpec::Single(s)) => {
+            decode_and_insert_granter_vk(&mut map, None, s)?;
+        }
+        Some(SandboxGranterVkSpec::Map(entries)) => {
+            for (kid_hex, vk_b64) in entries {
+                decode_and_insert_granter_vk(&mut map, Some(kid_hex), vk_b64)?;
+            }
+        }
+        None => {}
+    }
+    for (kid_hex, vk_b64) in &out_cfg.granter_vks_b64 {
+        decode_and_insert_granter_vk(&mut map, Some(kid_hex), vk_b64)?;
+    }
+    if map.is_empty() {
+        return Err((
+            Errno::EACCES,
+            "encrypted sandbox output_crypto requires granter_vk_b64 to cryptographically verify DekWrapV2 ML-DSA-87 signatures",
+        ));
+    }
+    Ok(map)
+}
+
 fn resolve_sandbox_output_custody(
     cfg: &SandboxBootConfig,
     allow_unsigned_dev: bool,
@@ -1100,6 +1232,7 @@ fn resolve_sandbox_output_custody(
     let expected_commit = compute_dek_commit_v2(&dek, &lineage, out_cfg.key_epoch)
         .map_err(|e| (e, "failed to compute DekWrapV2 dek_commit"))?;
     let expected_commit_b64 = encode_b64url_canonical(&expected_commit);
+    let granter_vks = resolve_output_granter_vks(out_cfg)?;
     let lineage_hex = lineage.to_hex();
     let mut recipient_set = BTreeSet::new();
     let mut granter_set = BTreeSet::new();
@@ -1111,7 +1244,7 @@ fn resolve_sandbox_output_custody(
                     "output_initial_epoch_json contains malformed DekWrapV2 wrap_json",
                 )
             })?;
-        if parsed.version != 2
+        if parsed.version != DEK_WRAP_V2_VERSION
             || parsed.origin_lineage_id_hex != lineage_hex
             || parsed.key_epoch != out_cfg.key_epoch
             || parsed.recipient_kid_hex != stored.recipient_kid_hex
@@ -1122,29 +1255,61 @@ fn resolve_sandbox_output_custody(
                 "output_initial_epoch_json DekWrapV2 metadata mismatch",
             ));
         }
-        let kem_ct_len = decode_b64url_canonical(&parsed.kem_ct_b64)
-            .map_err(|e| (e, "invalid DekWrapV2 kem_ct_b64"))?
-            .len();
-        let nonce_len = decode_b64url_canonical(&parsed.nonce_b64)
-            .map_err(|e| (e, "invalid DekWrapV2 nonce_b64"))?
-            .len();
-        let wrapped_len = decode_b64url_canonical(&parsed.wrapped_dek_b64)
-            .map_err(|e| (e, "invalid DekWrapV2 wrapped_dek_b64"))?
-            .len();
-        let sig_len = decode_b64url_canonical(&parsed.granter_sig_b64)
-            .map_err(|e| (e, "invalid DekWrapV2 granter_sig_b64"))?
-            .len();
+        let recipient_kid = image::unhex::<48>(&parsed.recipient_kid_hex).map_err(|_| {
+            (
+                Errno::EINVAL,
+                "invalid DekWrapV2 recipient_kid_hex encoding",
+            )
+        })?;
+        let granter_kid = image::unhex::<48>(&parsed.granter_kid_hex)
+            .map_err(|_| (Errno::EINVAL, "invalid DekWrapV2 granter_kid_hex encoding"))?;
+        let kem_ct = decode_b64url_canonical(&parsed.kem_ct_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 kem_ct_b64"))?;
+        let nonce = decode_b64url_canonical(&parsed.nonce_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 nonce_b64"))?;
+        let wrapped_dek = decode_b64url_canonical(&parsed.wrapped_dek_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 wrapped_dek_b64"))?;
+        let sig_bytes = decode_b64url_canonical(&parsed.granter_sig_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 granter_sig_b64"))?;
         let commit_bytes = decode_b64url_canonical(&parsed.dek_commit_b64)
             .map_err(|e| (e, "invalid DekWrapV2 dek_commit_b64"))?;
-        if kem_ct_len != DEK_WRAP_V2_KEM_CT_BYTES
-            || nonce_len != DEK_WRAP_V2_NONCE_BYTES
-            || wrapped_len != DEK_WRAP_V2_WRAPPED_DEK_BYTES
-            || sig_len != DEK_WRAP_V2_ML_DSA_87_SIG_BYTES
+        if kem_ct.len() != DEK_WRAP_V2_KEM_CT_BYTES
+            || nonce.len() != DEK_WRAP_V2_NONCE_BYTES
+            || wrapped_dek.len() != DEK_WRAP_V2_WRAPPED_DEK_BYTES
+            || sig_bytes.len() != DEK_WRAP_V2_ML_DSA_87_SIG_BYTES
             || !ct_eq_bytes(&commit_bytes, &expected_commit)
         {
             return Err((
                 Errno::EACCES,
                 "output_initial_epoch_json DekWrapV2 failed length or dek_commit_b64 verification",
+            ));
+        }
+        let Some(granter_vk) = granter_vks.get(&parsed.granter_kid_hex) else {
+            return Err((
+                Errno::EACCES,
+                "output_initial_epoch_json DekWrapV2 granter_kid_hex does not match any provided granter_vk_b64",
+            ));
+        };
+        if !ct_eq_bytes(&Sha384::digest(granter_vk), &granter_kid) {
+            return Err((
+                Errno::EACCES,
+                "output_crypto granter_vk_b64 SHA-384 mismatch against DekWrapV2 granter_kid_hex",
+            ));
+        }
+        let signing_input = encode_dek_wrap_v2_signing_input(
+            &lineage,
+            out_cfg.key_epoch,
+            &recipient_kid,
+            &granter_kid,
+            &kem_ct,
+            &nonce,
+            &commit_bytes,
+            &wrapped_dek,
+        );
+        if !image::verify_mldsa87_raw(CTX_VOL_DEK_WRAP_V2, &signing_input, granter_vk, &sig_bytes) {
+            return Err((
+                Errno::EACCES,
+                "output_initial_epoch_json DekWrapV2 failed ML-DSA-87 signature verification",
             ));
         }
         recipient_set.insert(stored.recipient_kid_hex.clone());
@@ -3642,9 +3807,9 @@ mod store_tests {
             Some(Errno::EACCES)
         );
 
-        //    (b) With verified `DekWrapV2` recipient custody, formats encrypted `/output`, pushes
-        //        cleanly under strict default `OciPushOptions`, returns durable custody metadata
-        //        (and ZERO raw plaintext DEK bytes!), and can be re-opened via `input_crypto`!
+        //    (b) Real `pqc_auth::wasm_wrap_volume_dek_v2` deterministic ML-DSA-87 signed
+        //        `DekWrapV2` vector (lineage=[0xab;16], epoch=1, dek=[0xcd;32],
+        //        granter_dsa_seed=[0x55;32], recipient_kem_seed=[0x77;64]).
         let out_lineage = cowtree::LineageId([0xab; 16]);
         let out_dek = cowtree::VolumeDek::from_bytes([0xcd; 32]);
         let out_dek_b64 = encode_b64url_canonical(out_dek.as_bytes());
@@ -3652,20 +3817,29 @@ mod store_tests {
         let commit_bytes =
             compute_dek_commit_v2(&out_dek, &out_lineage, cowtree::KEY_EPOCH_INITIAL).unwrap();
         let commit_b64 = encode_b64url_canonical(&commit_bytes);
-        let recipient_kid = "1".repeat(96);
-        let granter_kid = "2".repeat(96);
-        let make_wrap_json = |commit: &str, sig_len: usize| {
+        assert_eq!(
+            commit_b64,
+            "1XrY943NuP_ZAZhtHbDBwP7Cj1o5ZFoxiLjvUAJL8lb3KipHZ4adaDAJdEDa1U7u"
+        );
+        const REAL_GRANTER_VK_B64: &str = "NP7ZYdDTuJsGSlzCpHEdoF2K3hccJ1dATHWPdg5J5ly9nRTxI56-q_znoq6iqlLY45Rm3ApPqN7a0RW9X0C_LwQUJoeSqhBAF482gT4gyNMn3DJxoZH5P8Wp9wABxO56ue9eNLwLzkCSJDX7TIoeDiQhWBmMlxScM4aFycmPopsNKJH6tM5YWgc4ytgFohg2xV96OBaA7cLLJVL9P1X338XBj37_0ToxIRykDJrMS7UB-S9hi2EHQl_QDdfnBTd7-ddsOny4vWHIKswXQUPNMNkzmF4KuKLDF6yR5TfhGhvqLuxX3qiiqpzwqBcQm_8N6VDVCU01Zghwx3FC1Nkznlx1ndoE_OyI57jLGBv7HMruUyqQeQSOTYC9DBBx8jNiqKiqIQWU_1UNRGFmAVbvRU1hy0biCCYskP-I6n214Xu9ygKbVrXllZHKYZtyDAEHRHsy_VNfLYFaS4aPD3RD8RXiv_qDlURoXneov1IC6Hp71hGCVybIJnEFX-Vy5QF9FpVLjpdP7O1zNCXs9lpbQ803fiwojoSaCUu51iQ5IBHgBv4pLgDx_xjGheq9V9-D0p9jebI34SczI99aHN2YSaHCjV66Izr4wkd8TIP-V7xTItdZj4zoKrvGdgqOwzTiFsiELVlUz6nqZK8Jn6-gt9L7rY5IzWwM4XRagyG0cYWQtetY9V4ccKgF4qzDvo2OgqzwLM9mqPDv3r8dPmRg61YgjAAb5iTcshMX-1RqjAd8-4OawO_2MESb_ZrjPr02Y8brUz_sSOIxZCNVb3HwAjFPXkUfIoBIpFvKP31wIh0p66mKGt8uvMSnT1njJwceaFPEN1SaYBvrOMWyq5Y9ULNRWh_5Gz-AvQ7NDDqLY9CsVVZqrA3jNS5PWxwef_xgHyQ59-TMdyhRzBo-RQsNC5AYXtDXMh0MbevZjk6TOnrCNyDo-LnEFjTr0Rq6tqhNJjbTxjuiplFXWFKV6DqjDDG1-B9vX08F_7AHCW_GXn0eDJDIdzlkPE1OQR892Hp1fb2yQCY77MWAkCjrn_u91CaNEah0Z55-pYVUbw1mTEpDxxzS9S4zEhlmegSDRHT5VCofr0le4oPmz6x0CGJ4y2rxRFkS6TE6Je41YzrNuIhPmK3CD2Von1hieAUAcQt9xb3R5jPk5wOtf8h-a0kKi1SEPfgL1j5LKrYoeDlzFAmWmOgn8CsNiHcaGMXlb9gjAKEJMo0JczO5XWzXhJ0oIEPglSmcJz8fkl0VqEyWn97xMqKw5elgdlP-L-sopPNcwJ251JzvNWpAYdQnTbdOyyyXOJqsEwYDM8twPKYAwVybS0Zj-6WhqUoIQSVI8AL-vfvSS7bMP856dABtywWVMnpgqrqNCmU-gdJUvwV8rhdSSCp4jAEr0wE6tn7LnEFMc1wl-ss5ToEB5HePPBwBUcF9AhAL06-9RIBataceS6ZInNc9v_Lhf9b7hT5cE7-ZHZA5rxlSOQuap2gDJP5LbCqNxMujL7ivtjajWEr6rvfIvQNebrckQu21mLAqyrdBh_BXF1x994Hf6S_S73ESEbViPTSsiECeP8phOkm1B5xq0AduGZpBfScd5rh0iOICzdVCm8_zElfluy-MRWRkihWq86li8YGLtf1vbFoWo4Et2BkDigwuOzy1aN2ZbnHZEgQ-Lrl9lUpcBqRJfBMq6srbQ-xQs_t79_obHje6uf2Qvg80epZoE0usHoukL813MYkkyzdNpbeEZw9NoeR8WZ3EGX__-Eh3u6SVxJgofY6DZVeE5KFxhR_qDJLteTr4Pt0JhgksUVPN8RhpRKX5oJoWptDaxlgzH-c4KwW2ZUHsRJfBiHMmDMCN8NwzfL3i0k3uy1K0ZOhE4FXU70hO4HuBFBCy9z-d-sLW0faMm8NyKf40ic9jyQe33AebHw9TzJVGgOHn8st7QsSYXYsCELA-4kzYFJZ9VXi0SXuudw7UwmO8mgmluFs6dEEM70otdD02o5CUXeSwFqqwSL76LdOYyaSVmC0yhM-zJdjeoG20aE3bqb2ugemNv87oMUPUHpkHqaeojWzUivcT0cHmN-H0VKuzjKxDw_JzSyroldS2bgQJw28u5W139fz5ceqHnL6Yn8USWw13OExlfTTLtlVGfQA7171SM9Qz9rNnDAqlzy-U_uONcodKpvifTb80bCuEvR3CFTvAqkp1y9aWVKCZI3q4AV058oOxDiEnY6lpQGePEXuQsTVAG480dkv56luuFK1J8Opg-NXG6Um3cK0oeCYQQa2evWhisYM7bD2cXxU59wX-sWQyZJINU6mc-o8ZkcLxJnJj4xHYKvhj2qBeUPH1V1EQan3VxRgJOx3REozOOsqCGB53kd4pVRQr0vcHYkvz1UrO6DR06Vy08upQMCuWpKdW6Sv5UQiJvw4r4mjvo8ZfSxSfJ1Mgg0qvvtSFVw64KX1UHSy-mtvv2O-9gzeTmgBVT0vEjRTg9ttoci8ETD95xxW3ZSGMyh6rrPK9cXYHZov5TbFQWRnPAuhh_cnmTsye1GOmg8j2U64IRhcUldZ0J_M1DzCkUAYiDqlwIb4QvUfxTQY4MMMaFci6jJPwc7pliPl1V2CvDR4w8gVf4R_JGYc9pj1KvTsMRQshW1zw_LzNKSay3xPZYcQeXVqfSSnJOXV3krkn86DvzVNMLfV8rX63WsAOMjr9eoRS5rbIraNSDARPEkC8PjKYUxzcI1KtiGjpq1GIoPk0yUaZYvGlzHBHPJT0Bnx57J7NcBRnaHDrsZkSiAgdJ7ZMtRrluCEfvjLampoyw6WVQWRAf5hvYgV0Q4uzygdqEVBcg9mMS3lIso2r0FOGS8hdyOXdtgUebX0zZNeH2DJtj8rc1t8fp_iUqV33sUxkDhAxHqkBVcb29oYUoSjAasX0_1aZxp7HjwZAm2-VdrFHLKsw3wvx44qBGpCzyh1-C9074cI9Ex-6o6hHSFeEG9nPGw-VNHv1JqSULmeisdbrodL4qZvEFsFj053-DkxcAiU24ooEmCBLEn3_IW_KVZy0zNbW2KESjN_X13SQrKg8HYw7sNgk7NaarUldgjuaGzz3WmfsF7_VRqxWTL4osaIdZRyVQ-PNf6EumdSM6E29WKOwLdv8v34pFKr0D72Fvw4KhWzpuKCA08el6wRfSkwCVmbPuX3SZq6fg7MBFWncfqISKiVHnzAZH17qt6NcjRbR4FgupzF_hHjq7qbfQ6ufQgp7WJOCLlpX6yCQwS5rQ6nCaIah2bFASYLkAKqkZBJwSnzkNN0DdIMFM2BdlLjZieU7GaraGU0Un7qH3Yj2c-uiypbua-dHfn1OFgn-nj9lkWrZ7hQYM1oha9HO-rFAEjv_YLGs4DjuO3OigC_6JT00Py5vNcfBJ8WhYwXhMs_IGjW-YTGWn8ONFe8nnT_DTUMaPmBhrenVFpYYVhEFWjG8wE-xzDmCrq-xfHf2";
+        const REAL_KEM_CT_B64: &str = "9Gwse9PzoWH5FJMrP1MUUWri4tY8854X65AcrDdcglORNq34vMa_dNUeJ3Y8rIWy0Jf_qwNWfkEvznIVYdY-Z6fsw2ZnLHqCNPMiLYDaA9TxMZyCA7TnHSnDCzXu6Ox_n9nLLDkUkXE4oYo2ESSdek6iNbJr682xKD-iA86uFvxUjdOgJb9wNEmwCnKY8VbYXevzr3EbphMC8r_3kOA86wDvm-o9vEtQIDvmXZXFehqJQVLERL5sD7CXqtthztrpsPHJ0kVQk8_-tb06d5nUeZIaIzmC6vKGTsqLLLrwcSsn5JEVebZN7fNtCprMBNopmhJPIsZteF0HZw7kmpuD4urI4WlCRmNC4RcDuLxFrynxcMWLoj3PeWRd00OgJrsj6jnmGLD6ZTPilmAkfuUenP7Zn9xRNmVlPGKtKykmPAVUxzqlyGxbb0WSVqTjMmtv9kKgUPsq76uw6NRWEdytajA6jPofAatAAwWekX5E1Jse8eRiZprbD8eIlWKQVvJkq8L5Z2ls78yZ54XXpY7JCpVxGItP3Iv6b7c-bm5pQr9YMz8f-MiRE7BP_QqqW-4qf7QiQqWWrU3nyd_PE33xoKOMAxy4ZHi1zwb1w-5NB3muF4KPbu3-6Y3pXidpv0p8oY5txWgFaPHuZsMe_ifjiHOv4wjKFRFViH732r4ltwaZIlWeMr_dTi5FArfpQvmIAVDaWPrEBGTwScdpcVz1F1d0JtSl525sFibj2lHUe89K-_rFTBcOurrXrj0M2MFefG3n5ikGDQjd0kx68ts0jLIz6cXtEQ1mJsxrZqlvBXe8PXzyZ-XhKw-VAw0oUCVsBDPrCx7GKiK4U3lJMjT7vSTiVDEyW6rEmZzW_BzzmcAkv6t2mdZK3kHVikJqY8aPScZyxJsNDKVX9s2WU5VwV-3Pt-vw7wlC9prIf6zHIlfyBxY4ESXPDjXxaTvD4BVNHWF55uIi5k54UB1P-aZue-bGJw8a0_hrqVpPs3As8L-X3T7mgDcjaQUVdYShCCAWhEyX6GtUMLJK5SLrgnKmrjAy785U_4kx7HbzzJ2bA5FblZBL4EfpVik5-8W5NjyXENAzA1rTssJ1moKbyuw7WgA2Zk6O33lzICMDM01umNXte2qrdeiONcO-ifc2UGs77Kq0tr2cgJ3R4awggZmWgWI8dH2DfBCgs0EmtwJcEReBcg7lIfZ6UQukXjCDUHQqeZEWFJP5GtDOvITY85Wo6u1IPk3Y2zGXtcFkAUxE8N3g4mJsSm_EcAWNREAh99eOeP6ur5bbv_bMmJXNBlOXlU8aMdYm47A1AjPttaZIkEYwa6s10kpJZUeFjLonUMM5qPypkezz9q6OtAflMz60HM4szQHUDtlwZrsxgKfObK0c0ewKl9Z2-pnKFY2nMOI9nwqx2DqxXcy8YQDa7OVi5TfV0gg-mjh4x6n0QWPR9PI1wJ-xoYEon1xqPQYU4aMiELPtDvq1X6Cs6bAjCk71m_JIqekx2pLrqp2XY4ViYzHxvAoptYFT74LbhOJWkkn-HJfGreKfmPST1SGqlj1JiUcOS8wTaIlwwpLWRJYmVEGegDN_n8jmGWzem91lTW3VhbxJLcHxD2R6B3Su23y_nOUthJfZKKNEwdRruIx6-O4N-cD38DHTFAMJINZvUflV0FZI6cMLI13s0WcTvS2CcZ5qPq3WDt4iTJoeXfzXjTIsV63yc37qR5FuaTVx-erd-8l4FoZEUtZWNdBEEGxJa0KHiVXEAauaMdBB78JivGJmmeGCIHIm95TfgzDTwO_iLQ0ChGI_0og0c9-k0cOnETJUsDH8qEzersnmwEQfT0-bcgpUMfiStEdMm-OcWoRF3-sbUfxOtWfiMYzVxalecLbSRa2opw4qqjhjzcnmJPxz21OvvSNNd_xuxH_EGEg7p1frrdUGn7MreWuZoihitkxoXGsh2ePFhSc4It0-s9Wahrx66d-hht_ZYRG-8Jiv-uVFfRKLhxfRMh25iBH9b0ZMGhDUgXWbMnrjdi5o1T6EbvI7O1I4au44sJnKKR1frwsk7EZaOmbdICzEZxPcZUPlDqTLJApXJsIN7bpRNw0";
+        const REAL_NONCE_B64: &str = "WatfljnCueoqRNUj";
+        const REAL_WRAPPED_DEK_B64: &str = "mPmxU4UTQLDWw5mklXDr6YDaGuzX_tpcVdUASiSxZ3dHH6vG9n8XfjSmrewregBz";
+        const REAL_GRANTER_SIG_B64: &str = "46y_fzkIfxQSaP2MC3IOzUk95nU9fy1CseFArT3NV7PQeMr1E4utULbIXSNqVy46JQCbuIzWz1HDwGVcLruspaVB_hRwhSxgYUpyFzRjp5M34gTZjqaLoDt0bUQf0YZA2eNWUEaAMlcJvRR3-nAkvxOh_27MJTPnX8lGk6ZCoS61dD1C146WFNO0cCaPzG8o9qi3RzTpkaamUpJkzP2YpXiH3xApQiKW4Hq3VHU6j83X8LHQ7VYTXDwNE0V9UlawVsOhoSz-r2sFgUgJAzjeEJH-MWVGHmDfZtk0-4ehuqx6BIyL34ijWjAgUTghgkzHU6c2NL6EUgqmqfxL3GiK9Zg81rb-4ZarK0iT--006R8Fx6Dj6i2YWD0btXYO7N0Yz8mnDPvFueZFF56OZM4uJ-ipafnNm4RJWPXt1WjhgtqDwxBuPuMSn-WpT7M2A2JB4_z1BY1iK0yZGzQ10PF2_cCvpR4tuXAEDbqgTp0GW5f7XE2CFsZAZVM8h7nkev_9ILPz5z5DkNKtXURNP4dEgZ9aJrA0YDpWMxdpBcn-2G2PhM8GJsKLi8gAIiUZc9gImcKVNxNRci2B2BFTIa1MRedjaekqrWHRSsIA-nUJPwvJPYzp1H1bSJ8vtEHloQut5r2ZAMOagso0slhsn2LEnX0o6xH4wfPnSwfTEAF2waWxCsoWHLxP6dJvJG62F9nz5SDVlGgRcsWYzMavpzHG9ct19nhrFVQogx00cbHg0DalKgzXZQbCGa59Ssfnmhuf070IWzSjJ5wQYO52Vcnyh4lJMp7UUWgc6Oq1bHo-BgZbmAACtA7_HqmwSTKnXB4sj4Kv-Qi3850sQr7l_I--6QuQJYi6jYtudgBQZkdsiEJJiwhAgqTcQWAulgZgFqaTm7t1A-Lsu_8nHseAULUAa80fxFLmroQ2Ul2YdZdzJqmg9LTMZ3ygXIa8Tdffue04jLAa7RP3gXZ5eCHVyY-GK4d_GCe2qQRZrNeKBuKgTHtPoRD_IhLvUAr87NhyLcktP1rryc01brCOJJ6P9OqcwVrBV3o2uJzRFYBmZrv3PHX8lFB9iTWXv9YhJSCAEKKmThXhUkhoN2CWmZaaLuo1uY86FVUyHtrkqEUgT782mPkCYRXleyFeSd61yU9_hvHgXM15AgdoHhySBEURplRywc8ysLkj4QdFq2oS0QjZSTuR50m8vDtYUHBZM6PGzbBZ4_7HTTEgP03vDYnYbRgOTi3OuVekOLN0jsHSrvVImRs8N8hTwGnlreMQR0X4Q61pDn7o5dC5ckXgZ_mijcrykmXHOCU1Uym1d4eKLOTPR3ULy3FslxVFepM38u6t8CSk_TXCCsTTS7Xy6YlC2VvVYqlZ6lzA1AYAK3famzrYFg4PQrUoZ6keZQcRBbCSSyd5HtpgqRKNpVRbrHtRdFm3CYNkD5NDuA7ALP7hSUedu9obkG8XsTR9OQvfpnlxxi9LapiA5XPaWp6TXncVJogyKB1s3P6fMTKglfqJv3hCKGF919feIvj0WmKTQQg9N8SrwTkQR8IuoE8hZaFJugOg4aWgeagCSGo35OchBUEyAc6Kl6wADLVKOmwaPSnkQIhPQsoRF-LfcRu2Thyp6G92N4vZZKBQLgTUur4S3K7WUiEt6e2-MW_aFiNm7WJZnbEs9_q6rxVh-8obbXVAr6LBJSeE8HHws37Y-Ph2msvh5lFj6GFsbhbqdTgLoOpmexUt6mumfJNHms_9Me3JT-5ArV16H9I0qAp_J56eWV_QbuA35F9qO3i42DeP0QZQRgY_Z-SxcCVTGelnNtIKg26Ai2H7ZvYTbKgeiSkgxD1wOmC1QYFIpgGyDHhmVZZVcsQNVmvDZ5-8zqgK4SP1gIwn6Aum_3VyqQ3BD2nCFIPKbGKDe4x3qgV0lAYwnihq6uHYh7o93oB8GPSe4KVHBRng6H7ogaps-glzUVepooFogzjWAL6qFh_Z1f7Hi0H4vc5MX17QpR1Dijjrp7GguxWXxqe7sLCuPmq-eqwuJb3rqiy1KDXInVkTHfzgTDcVoG6tuYXA_U-ZT2Rbof4IfXRefHBM4MfvgxTCw9krODrCKaq4tRb-23CtoASrYWJ79cdTMtcmBcU4BuSKC8MN1G-Cg34AA-N2zNMK0JSKetin3II23vNZMILI5diII0vMNKdrHDcKOdBf3pBfHKH2A1uwmn9pOkTLWJsyhYYg4ZZpWsOiUywabsrathpTkFzOcGHR2PWMOXH-QEZXi7bdONmbmTS9Mjf6Vp_PDDZ1483mWrF6wB7ERDAXSjZcs0gZVlFUfLTVPNtzG1w-8oc5RN8FK8AgHo0EP5uc3A-YmICdxWH26stsGDTvcKeNabkH0Sk0mhuELgCmyc9YF7ERzxmXwCsOCqllb56H8Zr603jsjreQgxg-7OSPwY7ks_hwb05_qULH22j4nHkE5nu-KDayNEe-8Iw4OZ9pk9dJv3jbPN6oKGRXJ4rHpNMrjqq8UPkVhq5pw3ZjzynR0kmu68Rt9rZUc-R1KpE5wIoO3RFcwgH5MVbA6M8K29qy8qaNRW_Tm3EGR4XMesqUWaNKE4I4cCsXaZmh-3EESfquEfg7RFctoBYgj7X0Xbo2bzjyAuc-bKBypIYoM1wTkdIDOHd6kdUFJ1dTo5odXlFhh_g14PpO4CIXOH2fMjrrR0ZGF4oAAzyOeC0lxBH9UuYp7UtwhWQSxWjeVWgD3REeGfT8hws0K0C-yeEBSimomViXVk3q8xG_dIlPt8rv0YWN2mr7kYWjdSe1wG_eMF0pzcrjx6vyTmcq0B8A70c9bTIDLcFbliXOQjBDmhHA9uh6iOHdY9FlTZpwoN75Hfk--GwDflBgKMyGZ_R75un5BeudJNUnedf5bD2FmINMXuWzfeN6ppOHeThomtl6CnaMs5xeWmMIi-O1A7fLJsyQzEnTCn2zdjknXecFxPwzINmbUoJvMA4wn0_Gw4c9gf18SwZ61KAEEE9wY-8vWxv2ASDZUCf8l28BvfpVUOti8I-QR7u4468Cdc15ENP1uPabeAg7fgXGhZgPBki38fmQQvLdMQf9hMlJvVTn-11Q-THIeCTujqS-_PJuFyI4tR1PYCxDHvQhuj0S0c1OdLEM8Uvc-pBApBFkK5Y7dmSsHVcBBwBOtW-Z9cGn1K236CcbDQEqpZ-0S9tLFuyG9buIk1p9QzaQ0ed0sgj1Kp89GwwDe2x790Ch7XLj4zEZDVwBkCVzk4fD9cppk_SoYSyZgbiQMnye8j__RvUZA1KOMa0dKV36QE8_pDNOZkiZ3UJD7uLkObuVebDiRdNTTVCYzJI1yeN3k3jbEMiQ-6Qq4VkGMOD5yIbx6hBvtjZolqXhYVDqIpi0QWII8iaPJ9VIJFYthEFIwMdUdpzLvj__nt_bJBYCzw2F7cySef7_0ZvkaKAjkT3GyFSuLy_IQo_DyamtJTOG4v01sWOfiNrII_xexZZIuwzDKj2t0rrcnE7Zbqrsb3SAoKMNF39Nte_dW6oGYbxVVxz08HMEIhv6yAmB0CJozS-te7fF3BMKg1rxpsOexLRtCG3G9QW2J4ZZiIwdDTxobbbJ269Vq7kPWq-q_7AKQwXayW8G6nNs0OvB3JhoAvk91M6IIUWE-aVvwEK6G1xrGfUjScLMYx8EDxvNw-_Jd3OArO-_aDShGPW9f2xkDKkOVayL077ABYLlkgC05xfjK9nbxs3OvUko7TvE5c2YDUO3VGz-ZiIhBP2D2Hh3m48wSYwvRN_vMHgtf21_3UBJderMORDl1rD3ZQMmkwHc_T55NucB8Ludb-F73L5hvtIgXFmlqBEfHJIN1ASY3R9AImmOfEBdEdHqLjHThMMeU603gQYMOzAtt7EtcLjylipN34YIoVMWQMgxV7jqgE6H0ozw4Gw18DjnTquM8ctOjyVD-SbaSABSZFCQhDSfZ9ogn9XErRsPqnq4E0T9xCKbtSUkUBpf4yH2Mch2mc_2psEmyUTZTB-X1TeUJOAbAjQiQxKUDXVf6_msQpP979chbZWSELnUyBGZZGjcU6aEjyAofgWs8LWj9Fcv5OnXM80uwBl08wIg5mgX0M483z9eClHLKLl9fVsqkYVAxiXOYSK6JWUGRDJrzTxLna2WfhmUTjBiQl6C0SGThoMPpKG3xHxKR7o_XAQyoeTLJ7rg7CpqwJoHEpwOVTZGaC7kauFhIKNUTm0p8h6qYZ_b-1bVyK1Uf55TnCEm0J0Nib6cztBEy-doPoJI97D7N5JNy02fEXMHj7irXDALhZBMhP7ydsKY068M1XlTQLkaYJYb1LFIeevLEd6bX9lGfum2m7HjbLBTsQfOy4hrkQPWIayI2G2sqk9rlvvodKIxM9MrDt1oyjQPio0tWJXZDyiBwOmS1sTR8GMXGcXmkN3pGZqxHtmzsU0j2KV_v9bM_PAU0tQSX-2lcXqpNc3yUnJmcvDh1NU9Z7KByiBqSSaoSA-ZvW-WOqpd6ugEyBW2PpKvL7W7hSPH5ep2-s46qSKJ31Ewx9PX1g7Nu7aBcaZvIa-UJLOUAkaC7mz3vnUjG2zZCXAUP-OxUFL9_Dw3dXL_gQK7x83B9su0SdUB1aNKOUgVaQAk2VMn4iuIyCiq7zCnsNsWbS8mf_yJ9cX0W4GbQoOBd1d1PcZHxki_dyMYeyyn14G8sNihFNje5ggoCKcOmmkVdPN3d2ofsoA7HWRmdbnLiML9wzqtZ_d6sBhQCAL-Tm7pIV4sgETUFJ1uzY8Fbtyb0Wahqx0EvaToJUgzxU0oYaOodlwJ7UwPXT11euAbVWyb1j2ZSM6Jl6TXTdHVC8H1yJYbM2F1T1fabr7VRlM4fzUuoRUD2AsD1ADRGjvCavZ8IVqggLIpeiIHQfgevkeNnFGLSMSLZlp30XY2pAKs-usd5hgA3-rB_1vLSvqs9MZphErQEOMkoZzOfeUKXQY3vW0hg0MGWhVZakNQvkyLcVCCulcApGIRyoGT0cIRX4krW9NYVtPkuU4xbSOU2A5VgKZPo9-8A-Y_UGsIlOBkE89yMLwv8mXqEWOqK4zCZSLkizyoxiCnyRBmrJoHEiEoh8qHMtjOPuI2Syb3GhZAFkhXok9ILFfhGUi7_XAfXW3tluy757WEsoVQME4avV8vEu1Z9iZaGkVjiFS4GYu18_zu0PeM4HpJP0YHns2G0S4YBp18lHPUPXar4bxxPm0QHPWNDVwAtEWlMroenDES9vxIx0tB_1tj58-ZzNzoQcS3kZxS4zLfrtv9hs6BjYnJVG4OTghE37zMFQeIEpRfSByY94MCP-KZAqetM38d4v5MzPE82YiUA60TiTaIajs9yjc2s2t3Chza8eeZoTJ9EZofrkI_egZtvJa1eq0NVm_JYJbau1W-0A6JHyMVELc9QANc3ohjjbrxExe0kvgwyhvOPFL0zzj35OebEJGA3vf7KPDLdQLFUIqdHfxsFPzRXIIhhIG5EiweTsofjuG5Mf3XdFMnB_20ldlKPLBqdHcfrYErY4aE2ut2P_E1lJmKey-CgGXakxvY6lQce-g0YxbQn5KWb3xLfDTsl7UwsfSIlJVYIrV7Yha4-3Ima8Ba8x2cSF6ubkeLHXgoalLcGdrC10KpQjIwJk2kDOROTgJYu1p0I7NRmLlp9athdplDgVXpazvNUHpwQwYPOUdO6Mdb9Taa4C3NikujQtvGb04sGbqh-MBd8szIChVoefSuoLT7aYYQ5flz9S5hZJgV_aqk0AGCiRM2ROvw4Jh00SlgmdJ3Eo1KFpY8tD_MXs-Jo4LeIYfoxk9D0kkQRYKXowptlRWeRh0CV1SLga_CJl9NE2EHIYEPl8JDlB5JwGCK-S7atuiCgVrWBiJmM02yTXaHGaLUZUvh30hMBZnVCMrd12E4xr8MoMFdJkGmSlubMCfe7OV0LVr3r-udsC9AwMFKAo5fv9tUp-bnkf4WjnVjLoW9IItqaJos0Iq1rcral6CPNywj-uURAgzEfy_6OCN9RRCxV-yfE6nGFyUYKrIWh1UuRXBhFH6JZVArJCsDF2mj6l6YPhQGpRLxvicWJU1PhK3tBQ5LTYqY2iZZa3errcPO3y45S1ZYcZMTU2RsobbJ0T5MaJevt83q_iYtRliH5vQvW4iMjZ6ftrfBxwAAAAAAAAAAAAAHDhceJi82QQ";
+        let recipient_kid = "5787ddc0ec30ba1f5a8c955236e5d9bc2ae40800e2a05959441b51df4f51e61db41a2fd7afc94a8fad46429b69f4a1d0".to_string();
+        let granter_kid = "29d0937a52e4af4a579faf8b869c7e58b2d161446fd54308f35dea1307c23691986f2e491e3870a46e5b429be6927dd7".to_string();
+        let make_wrap_json = |commit: &str, sig_b64: &str| {
             serde_json::to_string(&json!({
                 "version": 2,
                 "origin_lineage_id_hex": out_lineage.to_hex(),
                 "key_epoch": 1,
                 "recipient_kid_hex": recipient_kid,
                 "granter_kid_hex": granter_kid,
-                "kem_ct_b64": encode_b64url_canonical(&vec![0x11u8; DEK_WRAP_V2_KEM_CT_BYTES]),
-                "nonce_b64": encode_b64url_canonical(&[0x22u8; DEK_WRAP_V2_NONCE_BYTES]),
+                "kem_ct_b64": REAL_KEM_CT_B64,
+                "nonce_b64": REAL_NONCE_B64,
                 "dek_commit_b64": commit,
-                "wrapped_dek_b64": encode_b64url_canonical(&[0x33u8; DEK_WRAP_V2_WRAPPED_DEK_BYTES]),
-                "granter_sig_b64": encode_b64url_canonical(&vec![0x44u8; sig_len]),
+                "wrapped_dek_b64": REAL_WRAPPED_DEK_B64,
+                "granter_sig_b64": sig_b64,
             }))
             .unwrap()
         };
@@ -3684,6 +3858,7 @@ mod store_tests {
             })
             .unwrap()
         };
+        let valid_wrap_json = make_wrap_json(&commit_b64, REAL_GRANTER_SIG_B64);
 
         // Missing initial_epoch_json fails closed with EACCES.
         let mut missing_wrap_cfg = sample_boot_cfg(None, false);
@@ -3693,9 +3868,69 @@ mod store_tests {
             dek_b64: out_dek_b64.clone(),
             initial_epoch_json: None,
             custody_ref: Some("kms://orphan-ref-without-wrap".into()),
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
         });
         assert_eq!(
             resolve_sandbox_output_custody(&missing_wrap_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Missing `granter_vk_b64` fails closed with EACCES even when signature is valid!
+        let mut missing_vk_cfg = sample_boot_cfg(None, false);
+        missing_vk_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(valid_wrap_json.clone(), vec![])),
+            custody_ref: None,
+            granter_vk_b64: None,
+            granter_vks_b64: BTreeMap::new(),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&missing_vk_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Wrong `granter_vk_b64` (different ML-DSA-87 key whose SHA-384 != granter_kid_hex) fails with EACCES.
+        let other_vk = image::mldsa87_public_key_from_seed(&[0x99u8; 32]);
+        let other_vk_b64 = encode_b64url_canonical(&other_vk);
+        let mut wrong_vk_cfg = sample_boot_cfg(None, false);
+        wrong_vk_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(valid_wrap_json.clone(), vec![])),
+            custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(other_vk_b64.clone())),
+            granter_vks_b64: BTreeMap::new(),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&wrong_vk_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+        // Map entry claiming `granter_kid` -> `other_vk_b64` fails SHA-384 binding check with EACCES.
+        let mut spoofed_map_cfg = sample_boot_cfg(None, false);
+        spoofed_map_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(valid_wrap_json.clone(), vec![])),
+            custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Map(BTreeMap::from([(
+                granter_kid.clone(),
+                other_vk_b64,
+            )]))),
+            granter_vks_b64: BTreeMap::new(),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&spoofed_map_cfg, false)
                 .err()
                 .map(|(e, _)| e),
             Some(Errno::EACCES)
@@ -3709,10 +3944,12 @@ mod store_tests {
             key_epoch: 1,
             dek_b64: out_dek_b64.clone(),
             initial_epoch_json: Some(make_initial_epoch_json(
-                make_wrap_json(&wrong_commit_b64, DEK_WRAP_V2_ML_DSA_87_SIG_BYTES),
+                make_wrap_json(&wrong_commit_b64, REAL_GRANTER_SIG_B64),
                 vec![],
             )),
             custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
         });
         assert_eq!(
             resolve_sandbox_output_custody(&bad_commit_cfg, false)
@@ -3722,32 +3959,111 @@ mod store_tests {
         );
 
         // Truncated ML-DSA-87 signature in wrap fails closed with EACCES.
-        let mut bad_sig_cfg = sample_boot_cfg(None, false);
-        bad_sig_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+        let mut short_sig_cfg = sample_boot_cfg(None, false);
+        short_sig_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
             origin_lineage_id: out_lineage.to_hex(),
             key_epoch: 1,
             dek_b64: out_dek_b64.clone(),
             initial_epoch_json: Some(make_initial_epoch_json(
-                make_wrap_json(&commit_b64, 64),
+                make_wrap_json(&commit_b64, &encode_b64url_canonical(&[0x44u8; 64])),
                 vec![],
             )),
             custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
         });
         assert_eq!(
-            resolve_sandbox_output_custody(&bad_sig_cfg, false)
+            resolve_sandbox_output_custody(&short_sig_cfg, false)
                 .err()
                 .map(|(e, _)| e),
             Some(Errno::EACCES)
         );
 
-        // Valid durable custody with sealed COWK v2 keyring succeeds!
+        // Wave E Round-4 Blocker (New High 3): Matching `dek_commit_b64` with a DUMMY 4627-byte
+        // signature MUST fail closed with EACCES!
+        let dummy_sig_b64 = encode_b64url_canonical(&vec![0x44u8; DEK_WRAP_V2_ML_DSA_87_SIG_BYTES]);
+        let mut dummy_sig_cfg = sample_boot_cfg(None, false);
+        dummy_sig_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(
+                make_wrap_json(&commit_b64, &dummy_sig_b64),
+                vec![],
+            )),
+            custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&dummy_sig_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Matching `dek_commit_b64` with a 1-bit corrupted valid 4627-byte signature fails EACCES!
+        let mut flipped_sig = decode_b64url_canonical(REAL_GRANTER_SIG_B64).unwrap();
+        flipped_sig[0] ^= 0x01;
+        let flipped_sig_b64 = encode_b64url_canonical(&flipped_sig);
+        let mut flipped_sig_cfg = sample_boot_cfg(None, false);
+        flipped_sig_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(
+                make_wrap_json(&commit_b64, &flipped_sig_b64),
+                vec![],
+            )),
+            custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&flipped_sig_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Tampered `wrapped_dek_b64` under original signature also fails EACCES!
+        let mut bad_wrapped = decode_b64url_canonical(REAL_WRAPPED_DEK_B64).unwrap();
+        bad_wrapped[0] ^= 0x80;
+        let tampered_wrap_json = serde_json::to_string(&json!({
+            "version": 2,
+            "origin_lineage_id_hex": out_lineage.to_hex(),
+            "key_epoch": 1,
+            "recipient_kid_hex": recipient_kid,
+            "granter_kid_hex": granter_kid,
+            "kem_ct_b64": REAL_KEM_CT_B64,
+            "nonce_b64": REAL_NONCE_B64,
+            "dek_commit_b64": commit_b64,
+            "wrapped_dek_b64": encode_b64url_canonical(&bad_wrapped),
+            "granter_sig_b64": REAL_GRANTER_SIG_B64,
+        }))
+        .unwrap();
+        let mut tampered_wrapped_cfg = sample_boot_cfg(None, false);
+        tampered_wrapped_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(tampered_wrap_json, vec![])),
+            custody_ref: None,
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&tampered_wrapped_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Valid durable custody with cryptographically verified ML-DSA-87 wrap & sealed COWK v2 keyring succeeds!
         let mut out_kr = cowtree::LineageKeyring::new();
         out_kr.insert(out_lineage, 1, out_dek.clone()).unwrap();
         let sealed_out_kr = out_kr.seal_keyring(out_lineage, 1, &out_dek).unwrap();
-        let valid_epoch_json = make_initial_epoch_json(
-            make_wrap_json(&commit_b64, DEK_WRAP_V2_ML_DSA_87_SIG_BYTES),
-            sealed_out_kr.clone(),
-        );
+        let valid_epoch_json = make_initial_epoch_json(valid_wrap_json, sealed_out_kr.clone());
         let mut valid_out_cfg = sample_boot_cfg(None, false);
         valid_out_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
             origin_lineage_id: out_lineage.to_hex(),
@@ -3755,11 +4071,26 @@ mod store_tests {
             dek_b64: out_dek_b64.clone(),
             initial_epoch_json: None,
             custody_ref: Some("vault://org/job-out/epoch-1".into()),
+            granter_vk_b64: Some(SandboxGranterVkSpec::Single(REAL_GRANTER_VK_B64.into())),
+            granter_vks_b64: BTreeMap::new(),
         });
-        valid_out_cfg.output_initial_epoch_json = Some(valid_epoch_json);
+        valid_out_cfg.output_initial_epoch_json = Some(valid_epoch_json.clone());
         let (is_pub, resolved_key) = resolve_sandbox_output_custody(&valid_out_cfg, false)
-            .expect("valid wrapped custody must resolve cleanly");
+            .expect("valid ML-DSA-87 signed wrapped custody must resolve cleanly");
         assert!(!is_pub);
+
+        // Map form of `granter_vk_b64` keyed by `granter_kid_hex` also deserializes and verifies!
+        let map_cfg_json = serde_json::to_string(&json!({
+            "origin_lineage_id": out_lineage.to_hex(),
+            "key_epoch": 1,
+            "dek_b64": out_dek_b64,
+            "initial_epoch_json": valid_epoch_json,
+            "granter_vk_b64": { granter_kid.clone(): REAL_GRANTER_VK_B64 },
+        }))
+        .unwrap();
+        let mut map_out_cfg = sample_boot_cfg(None, false);
+        map_out_cfg.output_crypto = Some(serde_json::from_str(&map_cfg_json).unwrap());
+        assert!(resolve_sandbox_output_custody(&map_out_cfg, false).is_ok());
 
         // Conflicting `allow_public_output: true` + `output_crypto` rejected with EINVAL.
         let mut conflict_cfg = sample_boot_cfg(None, false);
