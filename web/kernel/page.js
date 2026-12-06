@@ -5,6 +5,7 @@ import { requireExecutionSupport } from './capabilities.js';
 import { KEY_ID_HEX_RE, mountConnector, mountListener } from '../mount-transport.js';
 
 const pendingMountSasQueue = [];
+const activeMountSasBanners = new Map();
 let activeMountSasPrompt = null;
 let defaultMountSasInstalled = false;
 
@@ -14,6 +15,98 @@ function matchesMountSasFilter(entry, filter) {
   if (filter.sessionId && entry.sessionId !== filter.sessionId) return false;
   if (filter.role && entry.role !== filter.role) return false;
   return true;
+}
+
+function bannerKeyFor(detail) {
+  return `${detail.role}:${detail.shareId}:${detail.sessionId ?? ''}`;
+}
+
+export function dismissMountSasBanners(filter = null) {
+  for (const [key, entry] of [...activeMountSasBanners.entries()]) {
+    if (matchesMountSasFilter(entry, filter)) {
+      activeMountSasBanners.delete(key);
+      if (entry.timer !== null) clearTimeout(entry.timer);
+      try { entry.el.remove(); } catch {}
+    }
+  }
+}
+
+export function showMountSasBanner(detail) {
+  if (!detail || typeof detail !== 'object'
+    || (detail.role !== 'owner' && detail.role !== 'target')
+    || typeof detail.shareId !== 'string' || !detail.shareId
+    || typeof detail.sasFingerprint !== 'string' || !detail.sasFingerprint
+    || typeof detail.peerKeyIdHex !== 'string' || !KEY_ID_HEX_RE.test(detail.peerKeyIdHex)
+    || typeof document === 'undefined' || !document.body) {
+    return null;
+  }
+  const sessionId = typeof detail.sessionId === 'string' ? detail.sessionId : '';
+  // Avoid duplicating a blocking interactive confirmation dialog already showing the same SAS.
+  if (activeMountSasPrompt && matchesMountSasFilter(activeMountSasPrompt, {
+    shareId: detail.shareId,
+    sessionId,
+    role: detail.role,
+  })) {
+    return null;
+  }
+  const key = bannerKeyFor({ role: detail.role, shareId: detail.shareId, sessionId });
+  dismissMountSasBanners({ shareId: detail.shareId, sessionId, role: detail.role });
+
+  const aside = document.createElement('aside');
+  aside.dataset.mountSasBanner = '1';
+  aside.dataset.shareId = detail.shareId;
+  if (sessionId) aside.dataset.sessionId = sessionId;
+  aside.dataset.role = detail.role;
+  aside.dataset.sasFingerprint = detail.sasFingerprint;
+  aside.dataset.peerKeyId = detail.peerKeyIdHex;
+  aside.setAttribute('role', 'status');
+  aside.setAttribute('aria-live', 'polite');
+  aside.setAttribute('aria-label', 'Remote Mount SAS Fingerprint');
+  aside.style.cssText = 'position:fixed;right:16px;bottom:16px;z-index:2147483050;max-width:420px;width:calc(100vw - 32px);padding:12px 14px;border:1px solid #3f4451;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 12px 32px rgba(0,0,0,0.45);font-family:system-ui,sans-serif;font-size:12px;';
+
+  const top = document.createElement('div');
+  top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;';
+  const title = document.createElement('strong');
+  title.textContent = detail.role === 'target' ? 'Remote Share SAS (Compare with Owner)' : 'Remote Mount SAS';
+  title.style.cssText = 'font-size:12px;color:#e5e7eb;';
+  const closeBtn = document.createElement('button');
+  closeBtn.type = 'button';
+  closeBtn.dataset.mountSasBannerClose = '1';
+  closeBtn.setAttribute('aria-label', 'Dismiss SAS notice');
+  closeBtn.textContent = '\u00d7';
+  closeBtn.style.cssText = 'border:0;background:none;color:#9ca3af;font-size:16px;line-height:1;cursor:pointer;padding:0 4px;';
+  top.append(title, closeBtn);
+
+  const sas = document.createElement('pre');
+  sas.dataset.mountSasBannerValue = '1';
+  sas.textContent = detail.sasFingerprint;
+  sas.style.cssText = 'margin:0 0 6px;padding:7px 10px;background:#0e1014;color:#fef08a;border:1px solid #3f4451;border-radius:6px;font-size:14px;font-weight:700;letter-spacing:0.06em;text-align:center;user-select:all;';
+
+  const meta = document.createElement('div');
+  meta.style.cssText = 'color:#9ca3af;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:10px;word-break:break-all;user-select:all;';
+  meta.textContent = `share ${detail.shareId} · peer ${detail.peerKeyIdHex}`;
+
+  const remove = () => {
+    const cur = activeMountSasBanners.get(key);
+    if (cur?.el === aside) {
+      activeMountSasBanners.delete(key);
+      if (cur.timer !== null) clearTimeout(cur.timer);
+    }
+    try { aside.remove(); } catch {}
+  };
+  closeBtn.onclick = remove;
+  aside.append(top, sas, meta);
+  document.body.appendChild(aside);
+  const timer = setTimeout(remove, 120_000);
+  timer?.unref?.();
+  activeMountSasBanners.set(key, {
+    shareId: detail.shareId,
+    sessionId,
+    role: detail.role,
+    el: aside,
+    timer,
+  });
+  return aside;
 }
 
 function showNextMountSasPrompt() {
@@ -140,6 +233,8 @@ function showNextMountSasPrompt() {
 }
 
 export function dismissMountSasDialogs(filter = null) {
+  dismissMountSasBanners(filter);
+  if (filter?.bannerOnly === true) return;
   for (let i = pendingMountSasQueue.length - 1; i >= 0; i--) {
     const entry = pendingMountSasQueue[i];
     if (matchesMountSasFilter(entry, filter)) {
@@ -232,8 +327,17 @@ export function installDefaultMountSasConfirm() {
     if (event.detail.role !== 'owner' && event.detail.role !== 'target') return;
     event.detail.respond(promptMountSasConfirmation(event.detail));
   });
+  window.addEventListener('os:mount-sas', event => {
+    if (!event || event.defaultPrevented || !event.detail) return;
+    // Show non-blocking read-only SAS banner so a mounter connecting to a pinned
+    // `osfs:<uuid>.<96hex>` address can compare its SAS out-of-band with the owner modal (NH1).
+    showMountSasBanner(event.detail);
+  });
   window.addEventListener('os:mount-sas-dismiss', event => {
     dismissMountSasDialogs(event?.detail ?? null);
+  });
+  window.addEventListener('os:mount-sas-banner-dismiss', event => {
+    dismissMountSasBanners(event?.detail ?? null);
   });
 }
 

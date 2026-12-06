@@ -1561,12 +1561,10 @@ impl CompositorCore {
                                 answer_sdp,
                                 stream_instance_id,
                             } => {
-                                let valid_instance = stream_instance_id.as_deref().is_some_and(|id| {
-                                    id.len() == 32
-                                        && id
-                                            .bytes()
-                                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                                });
+                                let valid_instance = stream_instance_id.len() == 32
+                                    && stream_instance_id
+                                        .bytes()
+                                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
                                 valid_stream(stream_id) && valid_sdp(answer_sdp) && valid_instance
                             }
                         };
@@ -2966,7 +2964,8 @@ fn validate_mount_consent_action(action: &MountConsentAction) -> Result<()> {
         MountConsentAction::RegisterShare {
             address, password, ..
         } => {
-            check_field(address, 128, false)?;
+            // Pinned `osfs:<36-uuid>.<96-sha384-hex>` addresses are 138 bytes (#867).
+            check_field(address, 256, false)?;
             check_field(password, 256, true)
         }
     }

@@ -101,6 +101,17 @@ function hasAuthoritativeSubject({ subjectUid = null, subjectSession = null, sub
     || normalizeNonEmptyString(subjectRoute) !== null;
 }
 
+const SUBJECT_SESSION_HEX_RE = /^[0-9a-f]{48}$/;
+const SUBJECT_ROUTE_HEX_RE = /^[0-9a-f]{32}$/;
+
+function normalizeSubjectSession(value) {
+  return typeof value === 'string' && SUBJECT_SESSION_HEX_RE.test(value) ? value : null;
+}
+
+function normalizeSubjectRoute(value) {
+  return typeof value === 'string' && SUBJECT_ROUTE_HEX_RE.test(value) ? value : null;
+}
+
 function canonicalSubjectKey({ subjectUid = null, subjectSession = null, subjectRoute = null }) {
   return JSON.stringify([
     normalizeSubjectUid(subjectUid),
@@ -115,8 +126,8 @@ function parseCanonicalSubjectKey(value) {
   try { parsed = JSON.parse(value); } catch { return null; }
   if (!Array.isArray(parsed) || parsed.length !== 3) return null;
   const subjectUid = normalizeSubjectUid(parsed[0]);
-  const subjectSession = normalizeNonEmptyString(parsed[1]);
-  const subjectRoute = normalizeNonEmptyString(parsed[2]);
+  const subjectSession = normalizeSubjectSession(parsed[1]);
+  const subjectRoute = normalizeSubjectRoute(parsed[2]);
   if (parsed[0] !== null && subjectUid === null) return null;
   if (parsed[1] !== null && subjectSession === null) return null;
   if (parsed[2] !== null && subjectRoute === null) return null;
@@ -303,8 +314,8 @@ function createSFrameWorkerHandle({ role, streamId, workerUrl, workerFactory }) 
       const res = await request({ type: 'set_paused', role, streamId, paused: Boolean(paused) });
       return res.stats ?? null;
     },
-    async renewLease(ttlMs) {
-      const res = await request({ type: 'renew_lease', role, streamId, ttlMs });
+    async renewLease(deadlineMs) {
+      const res = await request({ type: 'renew_lease', role, streamId, deadlineMs });
       return res.stats ?? null;
     },
     async evictBeforeEpoch(minEpoch) {
@@ -807,29 +818,36 @@ export function createHostMediaBroker({
   function renewPublisherLease(pub, anchorSentAtMs = null) {
     if (!pub?.active || pub.superseded) return false;
     const now = Date.now();
-    let remainingMs = heartbeatLeaseMs;
-    if (anchorSentAtMs !== null) {
-      if (typeof anchorSentAtMs !== 'number' || !Number.isFinite(anchorSentAtMs)) {
-        return false;
-      }
-      const elapsedMs = Math.max(0, now - anchorSentAtMs);
-      remainingMs = heartbeatLeaseMs - elapsedMs;
-      if (remainingMs <= 0) {
-        // Delayed pong/sync whose probe was sent >= heartbeatLeaseMs ago MUST NOT
-        // renew the lease or resume expired-key transmission (Codex B2).
-        clearPublisherLeaseTimer(pub);
-        pub.leaseExpired = true;
-        void syncPublisherPause(pub, { force: true });
-        return false;
-      }
+    if (anchorSentAtMs !== null && (typeof anchorSentAtMs !== 'number' || !Number.isFinite(anchorSentAtMs))) {
+      return false;
     }
+    const anchor = anchorSentAtMs ?? now;
+    const candidateDeadlineMs = anchor + heartbeatLeaseMs;
+    if (candidateDeadlineMs <= now) {
+      // Delayed pong/sync/rekey_ack whose request was sent >= heartbeatLeaseMs ago
+      // MUST NOT renew the lease or resume expired-key transmission (Codex B2).
+      // Never regress an already-active newer lease deadline.
+      if (pub.leaseDeadlineMs <= now) {
+        clearPublisherLeaseTimer(pub);
+        pub.leaseDeadlineMs = 0;
+        pub.leaseExpired = true;
+        void pub.sframe?.renewLease?.(0).catch(() => {});
+        void syncPublisherPause(pub, { force: true });
+      }
+      return false;
+    }
+    const effectiveDeadlineMs = Math.max(pub.leaseDeadlineMs || 0, candidateDeadlineMs);
+    const remainingMs = Math.max(0, effectiveDeadlineMs - now);
     clearPublisherLeaseTimer(pub);
+    pub.leaseDeadlineMs = effectiveDeadlineMs;
     pub.leaseExpired = false;
-    pub.lastConfirmedAt = anchorSentAtMs ?? now;
-    // Dispatch FIFO into the SFrame Worker BEFORE any subsequent `setPausedForRekey(false)` RPC.
+    pub.lastConfirmedAt = Math.max(pub.lastConfirmedAt || 0, anchor);
+    // Send absolute epoch `deadlineMs` (`pingSentAtMs + heartbeatLeaseMs`) FIFO into the
+    // SFrame Worker so message-queue delay NEVER extends encryption past the deadline (Codex B2).
     if (pub.sframe?.renewLease) {
-      void pub.sframe.renewLease(remainingMs).catch(err => {
+      void pub.sframe.renewLease(effectiveDeadlineMs).catch(err => {
         if (!pub.active) return;
+        pub.leaseDeadlineMs = 0;
         pub.leaseExpired = true;
         void syncPublisherPause(pub, { force: true });
         emitSFrameError({
@@ -841,26 +859,35 @@ export function createHostMediaBroker({
         });
       });
     }
-    pub.leaseTimer = setTimeout(() => {
-      pub.leaseTimer = null;
-      if (!pub.active || pub.superseded) return;
-      pub.leaseExpired = true;
-      void syncPublisherPause(pub, { force: true });
-      emitSFrameError({
-        streamId: pub.streamId,
-        device: pub.device,
-        surfaceId: pub.surfaceId,
-        reason: 'heartbeat_lease_expired',
-        error: new Error(
-          `SFrame publisher heartbeat lease (${heartbeatLeaseMs}ms) expired without server sync/pong confirmation for ${pub.streamId}; pausing outbound audio.`,
-        ),
-      });
-      if (ws?.readyState === WebSocket.OPEN) {
-        try {
-          ws.send(JSON.stringify({ type: 'ping', seq: issueControlSeq('ping') }));
-        } catch {}
-      }
-    }, remainingMs);
+    const scheduleExpiry = delay => {
+      pub.leaseTimer = setTimeout(() => {
+        pub.leaseTimer = null;
+        if (!pub.active || pub.superseded) return;
+        const left = pub.leaseDeadlineMs - Date.now();
+        if (left > 0) {
+          scheduleExpiry(left);
+          return;
+        }
+        pub.leaseDeadlineMs = 0;
+        pub.leaseExpired = true;
+        void syncPublisherPause(pub, { force: true });
+        emitSFrameError({
+          streamId: pub.streamId,
+          device: pub.device,
+          surfaceId: pub.surfaceId,
+          reason: 'heartbeat_lease_expired',
+          error: new Error(
+            `SFrame publisher heartbeat lease (${heartbeatLeaseMs}ms) expired without server sync/pong confirmation for ${pub.streamId}; pausing outbound audio.`,
+          ),
+        });
+        if (ws?.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'ping', seq: issueControlSeq('ping') }));
+          } catch {}
+        }
+      }, delay);
+    };
+    scheduleExpiry(remainingMs);
     return true;
   }
 
@@ -869,6 +896,7 @@ export function createHostMediaBroker({
     const alreadySuperseded = pub.superseded;
     pub.superseded = true;
     pub.awaitingSync = true;
+    pub.leaseDeadlineMs = 0;
     pub.leaseExpired = true;
     pub.rekeyError = message;
     clearPublisherLeaseTimer(pub);
@@ -880,6 +908,7 @@ export function createHostMediaBroker({
     try { pub.baseKey?.fill(0); } catch {}
     const err = new Error(message);
     failPendingRekeyAcks(pub, err);
+    failPendingRevokeAcks(pub, err);
     void syncPublisherPause(pub, { force: true });
     void pub.sframe?.clearKeys?.();
     if (!alreadySuperseded) {
@@ -1029,6 +1058,36 @@ export function createHostMediaBroker({
     return run;
   }
 
+  function failPendingRevokeAcks(pub, err) {
+    for (const waiter of pub.pendingRevokeAcks.splice(0)) {
+      clearTimeout(waiter.timer);
+      waiter.reject(err);
+    }
+  }
+
+  function waitForRevokeAck(pub) {
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, timer: null };
+      waiter.timer = setTimeout(() => {
+        const idx = pub.pendingRevokeAcks.indexOf(waiter);
+        if (idx >= 0) pub.pendingRevokeAcks.splice(idx, 1);
+        reject(new Error(`Timed out waiting for server sframe_revoke_ack on ${pub.streamId}.`));
+      }, sframeRekeyAckTimeoutMs);
+      pub.pendingRevokeAcks.push(waiter);
+    });
+  }
+
+  function resolveRevokeAck(pub, msg) {
+    const waiter = pub.pendingRevokeAcks.shift();
+    if (!waiter) return;
+    clearTimeout(waiter.timer);
+    if (msg.ok === true) {
+      waiter.resolve({ ok: true, requiredKeyEpoch: pub.requiredKeyEpoch });
+    } else {
+      waiter.reject(new Error(String(msg.error || 'Server rejected sframe_revoke.')));
+    }
+  }
+
   function failPendingRekeyAcks(pub, err) {
     for (const waiter of pub.pendingRekeyAcks.values()) {
       clearTimeout(waiter.timer);
@@ -1037,14 +1096,20 @@ export function createHostMediaBroker({
     pub.pendingRekeyAcks.clear();
   }
 
-  function waitForRekeyAck(pub, targetEpoch) {
+  function waitForRekeyAck(pub, targetEpoch, sentAtMs = Date.now()) {
+    pub.rekeySentAtByEpoch.set(targetEpoch, sentAtMs);
+    while (pub.rekeySentAtByEpoch.size > 64) {
+      const oldest = pub.rekeySentAtByEpoch.keys().next().value;
+      if (oldest === undefined) break;
+      pub.rekeySentAtByEpoch.delete(oldest);
+    }
     return new Promise((resolve, reject) => {
       const id = ++pub.nextRekeyWaitId;
       const timer = setTimeout(() => {
         pub.pendingRekeyAcks.delete(id);
         reject(new Error(`Timed out waiting for server confirmation of SFrame rekey to epoch ${targetEpoch}.`));
       }, sframeRekeyAckTimeoutMs);
-      pub.pendingRekeyAcks.set(id, { targetEpoch, resolve, reject, timer });
+      pub.pendingRekeyAcks.set(id, { targetEpoch, sentAtMs, resolve, reject, timer });
     });
   }
 
@@ -1090,13 +1155,22 @@ export function createHostMediaBroker({
     }
     if (ok && keyEpoch !== null) {
       pub.confirmedEpoch = Math.max(pub.confirmedEpoch, keyEpoch);
-      renewPublisherLease(pub);
+      // Codex B2: Anchor lease renewal strictly to `rekeySentAtMs` recorded when `sframe_rekey`
+      // was transmitted (NEVER receipt time `Date.now()`, and never regressing a newer lease!).
+      let rekeySentAtMs = pub.rekeySentAtByEpoch.get(keyEpoch) ?? null;
+      pub.rekeySentAtByEpoch.delete(keyEpoch);
       for (const [id, waiter] of [...pub.pendingRekeyAcks.entries()]) {
         if (keyEpoch >= waiter.targetEpoch) {
+          if (rekeySentAtMs === null && waiter.targetEpoch === keyEpoch) {
+            rekeySentAtMs = waiter.sentAtMs;
+          }
           clearTimeout(waiter.timer);
           pub.pendingRekeyAcks.delete(id);
           waiter.resolve({ keyEpoch, requiredKeyEpoch: pub.requiredKeyEpoch });
         }
+      }
+      if (rekeySentAtMs !== null) {
+        renewPublisherLease(pub, rekeySentAtMs);
       }
       if (pub.epoch >= pub.requiredKeyEpoch && pub.confirmedEpoch >= pub.requiredKeyEpoch) {
         pub.rekeyError = null;
@@ -1121,16 +1195,16 @@ export function createHostMediaBroker({
   function pauseAllPublishersForDisconnect(reason = 'ws_disconnected') {
     for (const pub of publishedStreams.values()) {
       pub.awaitingSync = true;
+      pub.leaseDeadlineMs = 0;
       pub.leaseExpired = true;
       clearPublisherLeaseTimer(pub);
       if (pub.rekeyRetryTimer != null) {
         clearTimeout(pub.rekeyRetryTimer);
         pub.rekeyRetryTimer = null;
       }
-      failPendingRekeyAcks(
-        pub,
-        new Error(`SFrame control socket disconnected (${reason}) before server rekey confirmation.`),
-      );
+      const discErr = new Error(`SFrame control socket disconnected (${reason}) before server confirmation.`);
+      failPendingRekeyAcks(pub, discErr);
+      failPendingRevokeAcks(pub, discErr);
       void syncPublisherPause(pub);
     }
   }
@@ -1271,6 +1345,7 @@ export function createHostMediaBroker({
       requiredKeyEpoch: 0,
       awaitingSync: false,
       leaseExpired: false,
+      leaseDeadlineMs: 0,
       lastConfirmedAt: 0,
       leaseTimer: null,
       minSyncSeq: 0,
@@ -1285,6 +1360,8 @@ export function createHostMediaBroker({
       rekeyRetryTimer: null,
       nextRekeyWaitId: 0,
       pendingRekeyAcks: new Map(),
+      rekeySentAtByEpoch: new Map(),
+      pendingRevokeAcks: [],
       pendingRevokes: [],
       allowGuests,
       requireEnrolledKey,
@@ -1329,9 +1406,17 @@ export function createHostMediaBroker({
           const revokeCount = Array.isArray(revokePayloads) ? revokePayloads.length : 0;
           // Snapshot epoch floor BEFORE sending revokes so synchronous acks in tests never double-count.
           const baseEpochBeforeRevokes = Math.max(pub.epoch, pub.requiredKeyEpoch);
+          const revokeAckSettled = [];
           if (revokeCount > 0) {
             if (ws?.readyState === WebSocket.OPEN) {
               for (const payload of revokePayloads) {
+                // Register waiter BEFORE `ws.send` so synchronous test mocks resolve cleanly,
+                // and capture rejections without unhandled-rejection noise until both acks settle.
+                const p = waitForRevokeAck(pub).then(
+                  value => ({ ok: true, value }),
+                  error => ({ ok: false, error }),
+                );
+                revokeAckSettled.push(p);
                 ws.send(JSON.stringify(payload));
               }
             } else {
@@ -1390,7 +1475,8 @@ export function createHostMediaBroker({
             });
             throw err;
           }
-          const ackPromise = waitForRekeyAck(pub, nextEpoch);
+          const rekeySentAtMs = Date.now();
+          const ackPromise = waitForRekeyAck(pub, nextEpoch, rekeySentAtMs);
           try {
             const rekeyPayload = {
               type: 'sframe_rekey',
@@ -1417,6 +1503,9 @@ export function createHostMediaBroker({
           }
           try {
             const ack = await ackPromise;
+            const revokeResults = revokeAckSettled.length > 0
+              ? await Promise.all(revokeAckSettled)
+              : [];
             pub.confirmedEpoch = Math.max(pub.confirmedEpoch, ack.keyEpoch);
             pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, ack.requiredKeyEpoch);
             if (pub.epoch >= pub.requiredKeyEpoch && pub.confirmedEpoch >= pub.requiredKeyEpoch) {
@@ -1426,11 +1515,18 @@ export function createHostMediaBroker({
                 pub.rekeyRetryTimer = null;
               }
             }
+            const failedRevoke = revokeResults.find(r => !r.ok);
+            if (failedRevoke) {
+              // Codex H8: NEVER return `confirmed: true` when ANY `sframe_revoke_ack` failed!
+              await syncPublisherPause(pub);
+              throw failedRevoke.error;
+            }
             await syncPublisherPause(pub);
             return {
               epoch: nextEpoch,
               kid: next.kid.toString(),
               confirmed: true,
+              ...(revokeCount > 0 ? { revokeConfirmed: true } : {}),
               requiredKeyEpoch: pub.requiredKeyEpoch,
             };
           } catch (err) {
@@ -1474,8 +1570,14 @@ export function createHostMediaBroker({
         }) => {
           const normUidRaw = normalizeSubjectUid(subjectUid);
           const normUid = normUidRaw !== null && normUidRaw !== FALLBACK_GUEST_UID ? normUidRaw : null;
-          const normSess = normalizeNonEmptyString(subjectSession);
-          const normRoute = normalizeNonEmptyString(subjectRoute);
+          if (subjectSession !== null && subjectSession !== undefined && !SUBJECT_SESSION_HEX_RE.test(subjectSession)) {
+            throw new Error('Invalid subject_session format (expected 48 lowercase hex chars).');
+          }
+          if (subjectRoute !== null && subjectRoute !== undefined && !SUBJECT_ROUTE_HEX_RE.test(subjectRoute)) {
+            throw new Error('Invalid subject_route format (expected 32 lowercase hex chars).');
+          }
+          const normSess = normalizeSubjectSession(subjectSession);
+          const normRoute = normalizeSubjectRoute(subjectRoute);
           // Fail closed: NEVER emit an ID-only revocation rule lacking an authoritative server subject.
           if (normUid === null && normSess === null && normRoute === null) {
             return false;
@@ -1532,7 +1634,9 @@ export function createHostMediaBroker({
             });
           }
           if (stagedPayloads.length === 0) {
-            stageAuthoritative(parsedKey);
+            throw new Error(
+              `No active tracked authoritative listener matched subjectKey "${target}"; refusing untracked revocation.`,
+            );
           }
         } else if (typeof target === 'number' && Number.isSafeInteger(target) && target >= 0) {
           if (target === FALLBACK_GUEST_UID) {
@@ -1558,12 +1662,28 @@ export function createHostMediaBroker({
         } else if (target && typeof target === 'object' && !Array.isArray(target)) {
           const tLid = normalizeNonEmptyString(target.listenerId ?? target.listener_id);
           const tUser = normalizeNonEmptyString(target.user);
-          const keyFromObj = typeof (target.subjectKey ?? target.subject_key) === 'string'
-            ? parseCanonicalSubjectKey(target.subjectKey ?? target.subject_key)
+          const rawKeyFromObj = target.subjectKey ?? target.subject_key;
+          const keyFromObj = typeof rawKeyFromObj === 'string'
+            ? parseCanonicalSubjectKey(rawKeyFromObj)
             : null;
-          const tUid = normalizeSubjectUid(target.subjectUid ?? target.subject_uid) ?? keyFromObj?.subjectUid ?? null;
-          const tSess = normalizeNonEmptyString(target.subjectSession ?? target.subject_session) ?? keyFromObj?.subjectSession ?? null;
-          const tRoute = normalizeNonEmptyString(target.subjectRoute ?? target.subject_route) ?? keyFromObj?.subjectRoute ?? null;
+          if (rawKeyFromObj !== undefined && rawKeyFromObj !== null && !keyFromObj) {
+            throw new Error('Invalid canonical subjectKey in revocation target.');
+          }
+          const rawUid = target.subjectUid ?? target.subject_uid;
+          const rawSess = target.subjectSession ?? target.subject_session;
+          const rawRoute = target.subjectRoute ?? target.subject_route;
+          if (rawUid !== undefined && rawUid !== null && normalizeSubjectUid(rawUid) === null) {
+            throw new Error('Invalid subject_uid in revocation target.');
+          }
+          if (rawSess !== undefined && rawSess !== null && normalizeSubjectSession(rawSess) === null) {
+            throw new Error('Invalid subject_session format (expected 48 lowercase hex chars).');
+          }
+          if (rawRoute !== undefined && rawRoute !== null && normalizeSubjectRoute(rawRoute) === null) {
+            throw new Error('Invalid subject_route format (expected 32 lowercase hex chars).');
+          }
+          const tUid = normalizeSubjectUid(rawUid) ?? keyFromObj?.subjectUid ?? null;
+          const tSess = normalizeSubjectSession(rawSess) ?? keyFromObj?.subjectSession ?? null;
+          const tRoute = normalizeSubjectRoute(rawRoute) ?? keyFromObj?.subjectRoute ?? null;
           const hasExplicitAuth = hasAuthoritativeSubject({
             subjectUid: tUid,
             subjectSession: tSess,
@@ -1643,7 +1763,10 @@ export function createHostMediaBroker({
           clearTimeout(pub.rekeyRetryTimer);
           pub.rekeyRetryTimer = null;
         }
-        failPendingRekeyAcks(pub, new Error('Published SFrame stream ended.'));
+        const endErr = new Error('Published SFrame stream ended.');
+        failPendingRekeyAcks(pub, endErr);
+        failPendingRevokeAcks(pub, endErr);
+        pub.rekeySentAtByEpoch.clear();
         pub.pendingRevokes.length = 0;
         try { pub.baseKey?.fill(0); } catch {}
         if (pub.dsaSeedOwned && pub.dsaSeed) {
@@ -2223,7 +2346,7 @@ export function createHostMediaBroker({
           if (typeof msg.required_key_epoch === 'number' && Number.isSafeInteger(msg.required_key_epoch) && msg.required_key_epoch >= 0) {
             pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, msg.required_key_epoch);
           }
-          if (msg.ok === false) {
+          if (msg.ok !== true) {
             emitSFrameError({
               streamId: pub.streamId,
               device: pub.device,
@@ -2232,6 +2355,7 @@ export function createHostMediaBroker({
               error: new Error(String(msg.error || 'Server rejected sframe_revoke.')),
             });
           }
+          resolveRevokeAck(pub, msg);
           void syncPublisherPause(pub);
         }
         return;

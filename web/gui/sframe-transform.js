@@ -690,6 +690,27 @@ export function createSFrameProcessor({
     return getStats();
   }
 
+  function setLeaseDeadline(deadlineMs) {
+    if (role !== 'encrypt') {
+      throw new Error('Cannot set heartbeat lease on a decrypt processor.');
+    }
+    if (deadlineMs === null || deadlineMs === undefined) {
+      leaseExpiresAtMs = null;
+      return getStats();
+    }
+    if (typeof deadlineMs !== 'number' || !Number.isFinite(deadlineMs) || deadlineMs < 0) {
+      throw new RangeError('Heartbeat lease deadlineMs must be a finite non-negative timestamp or null.');
+    }
+    // Never let a delayed older renewal regress an already-newer absolute lease deadline
+    // (0 explicitly expires the lease immediately).
+    if (deadlineMs === 0) {
+      leaseExpiresAtMs = 0;
+    } else if (leaseExpiresAtMs === null || deadlineMs > leaseExpiresAtMs) {
+      leaseExpiresAtMs = deadlineMs;
+    }
+    return getStats();
+  }
+
   function renewLease(ttlMs) {
     if (role !== 'encrypt') {
       throw new Error('Cannot set heartbeat lease on a decrypt processor.');
@@ -996,6 +1017,7 @@ export function createSFrameProcessor({
     setEncryptKey,
     setDecryptKey,
     setPausedForRekey,
+    setLeaseDeadline,
     renewLease,
     evictKeysBeforeEpoch,
     clearKeys,
@@ -1140,7 +1162,9 @@ export function installSFrameWorkerHandlers(scope, { cryptoApi, now } = {}) {
           streamId,
           msg.replayWindowSize ?? SFRAME_DEFAULT_REPLAY_WINDOW,
         );
-        const stats = proc.renewLease(msg.ttlMs);
+        const stats = msg.deadlineMs !== undefined
+          ? proc.setLeaseDeadline(msg.deadlineMs)
+          : proc.renewLease(msg.ttlMs);
         reply({ type: 'ack', ok: true, stats });
         return;
       }

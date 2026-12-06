@@ -2638,6 +2638,27 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'carol-1'), /non-authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'alice'), /non-authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', JSON.stringify([65534, null, null])), /non-authoritative/i);
+    // Malformed non-hex session/route in serialized subjectKey or object AND untracked subjectKey MUST fail closed!
+    await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', JSON.stringify([null, 'not-48-hex', null])),
+      /non-authoritative/i,
+    );
+    await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', JSON.stringify([null, null, 'not-32-hex'])),
+      /non-authoritative/i,
+    );
+    await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', JSON.stringify([1099, 'fe'.repeat(24), 'dc'.repeat(16)])),
+      /untracked/i,
+    );
+    await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', { subject_session: 'bad-session' }),
+      /48 lowercase hex/i,
+    );
+    await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', { subject_route: 'bad-route' }),
+      /32 lowercase hex/i,
+    );
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { listener_id: 'shared-tab' }), /authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { user: 'alice' }), /authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { listener_id: 'does-not-exist' }), /authoritative/i);
@@ -2667,8 +2688,113 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
     const carolKey = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1004).subjectKey;
     const revCarol = await h8Broker.revokeLiveSoundListener('/dev/snd/room', carolKey);
     assert.equal(revCarol.epoch, 4);
+    assert.equal(revCarol.revokeConfirmed, true);
     assert.equal(h8Revokes[h8Revokes.length - 1].subject_uid, 1004);
     assert.equal(h8Broker.getLiveSoundListeners('/dev/snd/room').length, 0);
+
+    // 8. H8 final: Server rejecting `sframe_revoke_ack` (`ok: false`) MUST fail `revokeLiveSoundListener`
+    //    even if the separate `sframe_rekey_ack` returns `ok: true`!
+    const sessEve = '55'.repeat(24);
+    const routeEve = '55'.repeat(16);
+    h8Ws.deliver(mkKeyReq({ listenerId: 'eve-1', uid: 1006, session: sessEve, route: routeEve, user: 'eve' }));
+    await waitCond(() => h8Broker.getLiveSoundListeners('/dev/snd/room').some(x => x.subject_uid === 1006), 'eve joined');
+    const eveKey = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1006).subjectKey;
+    const prevH8OnSend = h8Ws.onClientSend;
+    h8Ws.onClientSend = msg => {
+      if (msg.type === 'sframe_revoke') {
+        h8Revokes.push(msg);
+        h8Ws.deliver({
+          type: 'sframe_revoke_ack',
+          ok: false,
+          device: '/dev/snd/room',
+          stream_id: h8StreamId,
+          stream_instance_id: h8Inst,
+          error: 'revocation storage full',
+        });
+        return;
+      }
+      return prevH8OnSend(msg);
+    };
+    await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', eveKey),
+      /revocation storage full/i,
+    );
+
+    // 9. B2 final: absolute `setLeaseDeadline` prevents Worker message-queue delay from extending
+    //    encryption past `pingSentAtMs + leaseMs`, and delayed `sframe_rekey_ack` cannot renew a full
+    //    lease from receipt time!
+    let fakeClock = 10_000;
+    const deadlineProc = createSFrameProcessor({ role: 'encrypt', streamId: '/dev/snd/dl#1', now: () => fakeClock });
+    await deadlineProc.setEncryptKey({ baseKey: new Uint8Array(32).fill(7), kid: 1n, epoch: 0 });
+    // Ping sent at t=9,900 with 150ms lease -> absolute deadline 10,050; queued 60ms until t=10,060.
+    fakeClock = 10_060;
+    deadlineProc.setLeaseDeadline(10_050);
+    const dlOut = [];
+    await deadlineProc.transformFrame(makeFrame(enc.encode('must-drop-queued-deadline')), { enqueue: f => dlOut.push(f) });
+    assert.equal(dlOut.length, 0, 'absolute deadline already in the past must drop despite queue delay');
+    // Newer deadline 10,200 allows encryption; older delayed deadline 10,100 must NOT regress it.
+    deadlineProc.setLeaseDeadline(10_200);
+    deadlineProc.setLeaseDeadline(10_100);
+    fakeClock = 10_150;
+    await deadlineProc.transformFrame(makeFrame(enc.encode('allowed-before-10200')), { enqueue: f => dlOut.push(f) });
+    assert.equal(dlOut.length, 1);
+    fakeClock = 10_200;
+    await deadlineProc.transformFrame(makeFrame(enc.encode('dropped-at-10200')), { enqueue: f => dlOut.push(f) });
+    assert.equal(dlOut.length, 1);
+
+    // Delayed `sframe_rekey_ack` sent at t0, delivered > leaseMs later MUST NOT resume paused publisher!
+    const rkErrs = [];
+    const rkEvs = [];
+    const rkInst = 'f1'.repeat(16);
+    const rkBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => rkEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: d => rkErrs.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeHeartbeatIntervalMs: 5000,
+      sframeHeartbeatLeaseMs: 70,
+      sframeRekeyAckTimeoutMs: 500,
+      pqcTunnelLoader: async () => pqc,
+    }));
+    rkBroker.setCloudSignedIn(true);
+    const rkWs = sockets[sockets.length - 1];
+    let heldRekeyEpoch = null;
+    rkWs.onClientSend = msg => {
+      if (msg.type === 'sframe_rekey') heldRekeyEpoch = msg.key_epoch;
+    };
+    await rkBroker.handleMediaControl({
+      surface_id: 4,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/rkdelay' },
+    });
+    const rkStreamId = rkEvs.find(e => e.event === 'mic_offer').sframe.stream_id;
+    await rkBroker.handleMediaControl({
+      surface_id: 4,
+      request_id: 2,
+      control: { action: 'capture_mic_answer', stream_id: '/dev/snd/rkdelay', answer_sdp: fakeSdp, stream_instance_id: rkInst },
+    });
+    const rkPromise = rkBroker.rekeyLiveSound('/dev/snd/rkdelay', 'manual');
+    await waitCond(() => heldRekeyEpoch === 1, 'rekey sent');
+    // Delay sframe_rekey_ack strictly past the 70ms heartbeat lease!
+    await new Promise(r => setTimeout(r, 110));
+    rkWs.deliver({
+      type: 'sframe_rekey_ack',
+      ok: true,
+      device: '/dev/snd/rkdelay',
+      stream_id: rkStreamId,
+      stream_instance_id: rkInst,
+      key_epoch: 1,
+      required_key_epoch: 1,
+    });
+    await rkPromise;
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(
+      (await rkBroker.getSFrameStats('/dev/snd/rkdelay')).pausedForRekey,
+      true,
+      'delayed sframe_rekey_ack past rekeySentAtMs + leaseMs MUST NOT renew lease or unpause',
+    );
+    rkBroker.setCloudSignedIn(false);
+    rkBroker.resetAll();
 
     h8Broker.setCloudSignedIn(false);
     h8Broker.resetAll();

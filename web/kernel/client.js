@@ -3594,9 +3594,11 @@ async function guiRequest(type, args) {
             writable: Boolean(action.writable),
           };
         } else if (action.action === 'register_share') {
-          const shareId = typeof action.address === 'string' && action.address.startsWith('osfs:')
+          const shareRest = typeof action.address === 'string' && action.address.startsWith('osfs:')
             ? action.address.slice(5)
             : '';
+          const dotIdx = shareRest.indexOf('.');
+          const shareId = dotIdx >= 0 ? shareRest.slice(0, dotIdx) : shareRest;
           if (shareId && !kernel.local_export_available(shareId) && local.relayUid == null) {
             outcome = {
               status: 'error',

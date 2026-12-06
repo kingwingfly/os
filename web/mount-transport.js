@@ -457,9 +457,9 @@ function dispatchMountSas(detail, callback) {
   }
 }
 
-function dispatchMountSasDismiss(detail) {
+function dispatchMountSasDismiss(detail, eventName = 'os:mount-sas-dismiss') {
   if (typeof globalThis.dispatchEvent === 'function' && typeof globalThis.CustomEvent === 'function') {
-    try { globalThis.dispatchEvent(new globalThis.CustomEvent('os:mount-sas-dismiss', { detail })); } catch {}
+    try { globalThis.dispatchEvent(new globalThis.CustomEvent(eventName, { detail })); } catch {}
   }
 }
 
@@ -592,6 +592,8 @@ export function mountTransport(options = {}) {
       const dismissDetail = activeSasDismissDetail;
       activeSasDismissDetail = null;
       dispatchMountSasDismiss(dismissDetail);
+    } else if (sasEmitted && exportId && role) {
+      dispatchMountSasDismiss({ shareId: exportId, sessionId, role }, 'os:mount-sas-banner-dismiss');
     }
     wirePartial = EMPTY_U8;
     pendingWireBytes = 0;
@@ -653,8 +655,13 @@ export function mountTransport(options = {}) {
     }
   };
 
+  let sasBannerDismissed = false;
   const deliverInboundPlaintext = plaintext => {
     if (closed) return;
+    if (role === 'target' && sasEmitted && !sasBannerDismissed) {
+      sasBannerDismissed = true;
+      dispatchMountSasDismiss({ shareId: exportId, sessionId, role }, 'os:mount-sas-banner-dismiss');
+    }
     const bytes = toUint8Array(plaintext);
     if (!bytes) { close('EIO'); return; }
     if (deferAccept && !accepted) {
@@ -989,9 +996,9 @@ export function mountTransport(options = {}) {
       return;
     }
     sasEmitted = true;
-    const detail = { shareId: exportId, role, sasFingerprint, peerKeyIdHex };
+    const detail = { shareId: exportId, sessionId, role, sasFingerprint, peerKeyIdHex };
     dispatchMountSas(detail, onSasFingerprint);
-    tell({ type: 'sas', ...detail, sessionId });
+    tell({ type: 'sas', ...detail });
   };
 
   const ensurePeerAuthenticated = async (activeSession, beforeAwaitSas = null) => {
