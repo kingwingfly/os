@@ -325,6 +325,62 @@ export function parseTaskSpec(wl) {
   );
   const pids_max = parseExactInt(labels['os.task/pids_max'], 16, 1, SDK_MAX_PIDS_MAX);
   if (timeout_secs === null || memory_max_bytes === null || pids_max === null) return null;
+  const isPlainObj = v => Boolean(v) && typeof v === 'object' && !Array.isArray(v);
+  let allow_public_output;
+  if (labels['os.task/allow_public_output'] !== undefined) {
+    const raw = labels['os.task/allow_public_output'];
+    if (raw === 'true') allow_public_output = true;
+    else if (raw === 'false') allow_public_output = false;
+    else return null;
+  } else if (wl.allow_public_output !== undefined) {
+    if (typeof wl.allow_public_output !== 'boolean') return null;
+    allow_public_output = wl.allow_public_output;
+  }
+  const parseOptPlainObj = (labelKey, directVal) => {
+    if (labels[labelKey] !== undefined) {
+      try {
+        const parsed = JSON.parse(labels[labelKey]);
+        return isPlainObj(parsed) ? parsed : false;
+      } catch {
+        return false;
+      }
+    }
+    if (directVal !== undefined && directVal !== null) {
+      return isPlainObj(directVal) ? directVal : false;
+    }
+    return undefined;
+  };
+  const input_crypto = parseOptPlainObj('os.task/input_crypto_json', wl.input_crypto);
+  const input_cryptos = parseOptPlainObj('os.task/input_cryptos_json', wl.input_cryptos);
+  const output_crypto = parseOptPlainObj('os.task/output_crypto_json', wl.output_crypto);
+  if (input_crypto === false || input_cryptos === false || output_crypto === false) return null;
+  let output_initial_epoch_json;
+  if (labels['os.task/output_initial_epoch_json'] !== undefined) {
+    const raw = labels['os.task/output_initial_epoch_json'];
+    if (typeof raw !== 'string' || !raw.length) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!isPlainObj(parsed)) return null;
+    } catch {
+      return null;
+    }
+    output_initial_epoch_json = raw;
+  } else if (wl.output_initial_epoch_json !== undefined && wl.output_initial_epoch_json !== null) {
+    if (typeof wl.output_initial_epoch_json === 'string') {
+      if (!wl.output_initial_epoch_json.length) return null;
+      try {
+        const parsed = JSON.parse(wl.output_initial_epoch_json);
+        if (!isPlainObj(parsed)) return null;
+      } catch {
+        return null;
+      }
+      output_initial_epoch_json = wl.output_initial_epoch_json;
+    } else if (isPlainObj(wl.output_initial_epoch_json)) {
+      output_initial_epoch_json = wl.output_initial_epoch_json;
+    } else {
+      return null;
+    }
+  }
   return {
     workload_id: wl.workload_id,
     image_ref: wl.image_ref,
@@ -342,6 +398,11 @@ export function parseTaskSpec(wl) {
     required_caps: labels['os.task/required_caps']
       ? labels['os.task/required_caps'].split(',').map(s => s.trim()).filter(Boolean)
       : [],
+    ...(allow_public_output !== undefined ? { allow_public_output } : {}),
+    ...(input_crypto !== undefined ? { input_crypto } : {}),
+    ...(input_cryptos !== undefined ? { input_cryptos } : {}),
+    ...(output_crypto !== undefined ? { output_crypto } : {}),
+    ...(output_initial_epoch_json !== undefined ? { output_initial_epoch_json } : {}),
   };
 }
 
@@ -1481,25 +1542,101 @@ export class KubeletAgent {
       published_at: now,
     };
 
+    const compareGuards = [
+      { key: cancelK, op: 'equal', target: { version: 0 } },
+      { key: wlK, op: 'equal', target: { mod_revision: claimed.workloadModRev } },
+      { key: nodeK, op: 'equal', target: { mod_revision: this.nodeModRevision } },
+      { key: nodeK, op: 'equal', target: { lease: this.leaseId } },
+      { key: attK, op: 'equal', target: { mod_revision: claimed.attemptModRev } },
+      { key: resK, op: 'equal', target: { version: 0 } },
+    ];
+    const failureReads = [
+      exactRange(cancelK),
+      exactRange(resK),
+      exactRange(nodeK),
+      exactRange(attK),
+      exactRange(wlK),
+    ];
+    const MAX_INLINE_KEY_CUSTODY_BYTES = 200 * 1024;
+    const MAX_CHUNK_TXN_WRITE_BYTES = 400 * 1024;
+    let finalCustodyPuts = [];
+    if (keyCustody) {
+      const custodyBytes = encoder.encode(JSON.stringify(keyCustody));
+      if (custodyBytes.byteLength <= MAX_INLINE_KEY_CUSTODY_BYTES) {
+        finalCustodyPuts = [
+          { op: 'put', key: custodyK, value_b64: bytesToB64(custodyBytes), lease_id: 0, prev_kv: false },
+        ];
+      } else {
+        // Wave E Round-4b (#8): Chunk serialized key_custody > 200 KiB across
+        // `.../key_custody/0..N-1` (staying strictly below the 256 KiB cluster-state value cap
+        // and 512 KiB per-txn write cap) with a compact SHA-384 manifest at `.../key_custody`.
+        const digestBuf = await globalThis.crypto.subtle.digest('SHA-384', custodyBytes);
+        const sha384Hex = Array.from(new Uint8Array(digestBuf), b => b.toString(16).padStart(2, '0')).join('');
+        const chunkOps = [];
+        for (let off = 0, idx = 0; off < custodyBytes.byteLength; off += MAX_INLINE_KEY_CUSTODY_BYTES, idx += 1) {
+          const slice = custodyBytes.subarray(off, Math.min(custodyBytes.byteLength, off + MAX_INLINE_KEY_CUSTODY_BYTES));
+          chunkOps.push({
+            op: 'put',
+            key: `${custodyK}/${idx}`,
+            value_b64: bytesToB64(slice),
+            lease_id: 0,
+            prev_kv: false,
+          });
+        }
+        const manifest = {
+          chunked: true,
+          encoding: 'utf8-json-bytes',
+          chunk_count: chunkOps.length,
+          chunk_max_bytes: MAX_INLINE_KEY_CUSTODY_BYTES,
+          total_bytes: custodyBytes.byteLength,
+          sha384: sha384Hex,
+          attempt_generation: attemptGen,
+          ...(typeof keyCustody.dek_commit_b64 === 'string' ? { dek_commit_b64: keyCustody.dek_commit_b64 } : {}),
+          ...(typeof keyCustody.wrap_count === 'number' ? { wrap_count: keyCustody.wrap_count } : {}),
+          ...(typeof keyCustody.initial_epoch_sha384 === 'string' ? { initial_epoch_sha384: keyCustody.initial_epoch_sha384 } : {}),
+          ...(typeof keyCustody.custody_ref === 'string' ? { custody_ref: keyCustody.custody_ref } : {}),
+        };
+        const manifestPut = {
+          op: 'put',
+          key: custodyK,
+          value_b64: encodeRecord(manifest),
+          lease_id: 0,
+          prev_kv: false,
+        };
+        if (custodyBytes.byteLength <= MAX_CHUNK_TXN_WRITE_BYTES) {
+          finalCustodyPuts = [manifestPut, ...chunkOps];
+        } else {
+          // Stage chunks in fenced CAS transactions of <= 400 KiB raw write bytes each before
+          // publishing the manifest + ResultRecord atomically in the final CAS transaction.
+          const chunksPerTxn = Math.max(1, Math.floor(MAX_CHUNK_TXN_WRITE_BYTES / MAX_INLINE_KEY_CUSTODY_BYTES));
+          for (let i = 0; i < chunkOps.length; i += chunksPerTxn) {
+            const preReply = await this._clusterRpc({
+              op: 'txn',
+              compare: compareGuards,
+              success: chunkOps.slice(i, i + chunksPerTxn),
+              failure: failureReads,
+            });
+            if (!preReply.succeeded) {
+              const nodeFail = preReply.responses?.[2]?.kvs?.[0];
+              const nodeFenced = !nodeFail || nodeFail.mod_revision !== this.nodeModRevision || nodeFail.lease_id !== this.leaseId;
+              return { succeeded: false, nodeFenced };
+            }
+          }
+          finalCustodyPuts = [manifestPut];
+        }
+      }
+    }
+
     const reply = await this._clusterRpc({
       op: 'txn',
-      compare: [
-        { key: cancelK, op: 'equal', target: { version: 0 } },
-        { key: wlK, op: 'equal', target: { mod_revision: claimed.workloadModRev } },
-        { key: nodeK, op: 'equal', target: { mod_revision: this.nodeModRevision } },
-        { key: nodeK, op: 'equal', target: { lease: this.leaseId } },
-        { key: attK, op: 'equal', target: { mod_revision: claimed.attemptModRev } },
-        { key: resK, op: 'equal', target: { version: 0 } },
-      ],
+      compare: compareGuards,
       success: [
         { op: 'put', key: resK, value_b64: encodeRecord(resultRec), lease_id: 0, prev_kv: false },
-        ...(keyCustody
-          ? [{ op: 'put', key: custodyK, value_b64: encodeRecord(keyCustody), lease_id: 0, prev_kv: false }]
-          : []),
+        ...finalCustodyPuts,
         { op: 'put', key: attK, value_b64: encodeRecord(finishedAtt), lease_id: 0, prev_kv: false },
         { op: 'put', key: wlK, value_b64: encodeRecord(finishedWl), lease_id: 0, prev_kv: false },
       ],
-      failure: [exactRange(cancelK), exactRange(resK), exactRange(nodeK), exactRange(attK), exactRange(wlK)],
+      failure: failureReads,
     });
     if (reply.succeeded) return { succeeded: true, nodeFenced: false };
     const nodeFail = reply.responses?.[2]?.kvs?.[0];
@@ -1790,13 +1927,14 @@ async function sendKubeletFrame(socketOp, sockId, payloadStr) {
   }
 }
 
-export async function ensureKubeletHost({ kernel, asset, socketOp, getTrustPolicy }) {
+export async function ensureKubeletHost({ kernel, asset, socketOp, getTrustPolicy, provisionOutputCustody }) {
   if (activeHost) return activeHost;
   const listenerId = await kernel.bind_kubelet_host_socket();
   const agent = new KubeletAgent({
     hostKind: 'browser',
     sandboxWorkerUrl: asset('/sandbox-worker.js'),
     getTrustPolicy,
+    ...(typeof provisionOutputCustody === 'function' ? { provisionOutputCustody } : {}),
   });
   let closed = false;
 

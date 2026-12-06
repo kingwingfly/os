@@ -3753,6 +3753,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
                 tenant: tenant.clone(),
                 volume_id: None,
                 exclude_volume_ids: Vec::new(),
+                exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![old_kem_kid.clone()],
                 reason: crate::storage_do::RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(new_kem_kid.clone()),

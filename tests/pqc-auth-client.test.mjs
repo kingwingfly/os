@@ -1047,6 +1047,7 @@ test('B2 independent root passphrase, Argon2id floor, M8 challenge, and Opus X4 
   }
 });
 
+
 // ---------------------------------------------------------------------------
 // 2. H3 Keyless Enrollment (`user_id` required) & Server Echo Verification + L1 Worker Ack
 // ---------------------------------------------------------------------------
@@ -1912,6 +1913,7 @@ test('M1 sudo reauth, M2 new_kdf binding, H2 rotate-identity recovery proof & pe
   }
 });
 
+
 // ---------------------------------------------------------------------------
 // 7. B2 & M3 scripts/seed.mjs Independent Root Passphrase + `--recovery-out` (0600, O_EXCL)
 // ---------------------------------------------------------------------------
@@ -2296,6 +2298,7 @@ test('H2 rejects recoverySaltB64 caller override, H3 enforces account binding on
     kernel.close();
   }
 });
+
 
 // ---------------------------------------------------------------------------
 // 10. Wave C Re-Review: H5 No-Port Honesty, Transient Buffer Wipe, Concurrent Serialization, & Staged TTL
@@ -5083,6 +5086,7 @@ test('Wave E B2: pqcRotateIdentity builds & submits signed volume_handoffs and f
   }
 });
 
+
 // ---------------------------------------------------------------------------
 // Wave E Round-3: Canonical volume_handoffs SHA-384 golden vector, PoP digest
 // binding against mutation/dropping, >256 volume batch pre-staging, abort on
@@ -5343,6 +5347,7 @@ test('Wave E Round-3: canonical handoffs SHA-384 golden vector, PoP binding, and
     kernel.close();
   }
 });
+
 
 // ---------------------------------------------------------------------------
 // Wave E Round-4: Locked v3 staged_handoff_digests wire contract, golden vector,
@@ -5614,7 +5619,107 @@ test('Wave E Round-4: staged_digests_sha384 golden vector, tamper detection, and
   }
 });
 
+test('Wave E Round-4b (#1 & #2): pqcSubmitRotationHandoffs accepts recovery apply mode with staged:[] and pqcRotateIdentity rejects split currentPassword', async () => {
+  const sampleHandoffs = [0, 1, 2, 3, 4].map(i => ({
+    tenant: 'u99',
+    volume_id: `vol-rec-${i}`,
+    update: {
+      origin_lineage_id: `${String(i + 1).padStart(2, '0')}02030405060708090a0b0c0d0e0f10`,
+      new_key_epoch: 2,
+      wraps: [],
+      sealed_keyring: [],
+    },
+  }));
 
+  // (1a) Multi-batch recovery `mode: 'apply'` returns `staged: []` — MUST process every batch
+  // without throwing `staged_handoff_digest_mismatch` and keep `staged_handoff_digests` empty.
+  const applyBatches = [];
+  const applyRes = await pqcSubmitRotationHandoffs(sampleHandoffs, {
+    origin: 'https://recovery.example',
+    maxItems: 2,
+    fetchFn: async (_url, init) => {
+      const reqBody = JSON.parse(init.body);
+      applyBatches.push(reqBody.handoffs.map(h => h.volume_id));
+      const payload = {
+        ok: true,
+        mode: 'apply',
+        applied: reqBody.handoffs.length,
+        already_done: 0,
+        staged: [],
+        staged_count: 0,
+        skipped_handoffs: [],
+        prior_key_retained: applyBatches.length < 3,
+      };
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/json' }),
+        text: async () => JSON.stringify(payload),
+        json: async () => payload,
+      };
+    },
+  });
+  assert.equal(applyRes.ok, true);
+  assert.deepEqual(applyBatches, [
+    ['vol-rec-0', 'vol-rec-1'],
+    ['vol-rec-2', 'vol-rec-3'],
+    ['vol-rec-4'],
+  ]);
+  assert.deepEqual(applyRes.staged_handoff_digests, []);
+  assert.equal(applyRes.batches.length, 3);
 
+  // (1b) Pre-rotation `mode: 'stage'` returning `staged: []` MUST still reject!
+  await assert.rejects(
+    () => pqcSubmitRotationHandoffs(sampleHandoffs.slice(0, 2), {
+      origin: 'https://recovery.example',
+      fetchFn: async () => {
+        const payload = { ok: true, mode: 'stage', staged: [], staged_count: 0, skipped_handoffs: [] };
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify(payload),
+          json: async () => payload,
+        };
+      },
+    }),
+    err => err?.code === 'staged_handoff_digest_mismatch',
+  );
 
+  // (1c) Caller explicitly requiring `expectedMode: 'stage'` rejects an unexpected `mode: 'apply'`.
+  await assert.rejects(
+    () => pqcSubmitRotationHandoffs(sampleHandoffs.slice(0, 1), {
+      origin: 'https://recovery.example',
+      expectedMode: 'stage',
+      fetchFn: async () => {
+        const payload = { ok: true, mode: 'apply', applied: 1, staged: [], staged_count: 0, skipped_handoffs: [] };
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: async () => JSON.stringify(payload),
+          json: async () => payload,
+        };
+      },
+    }),
+    err => err?.code === 'staged_handoff_digest_mismatch',
+  );
+
+  // (2) `pqcRotateIdentity` rejects `options.currentPassword !== password` before any network call.
+  let fetchCalled = 0;
+  for (const badCurrent of ['Different-Pass-2!', '', null]) {
+    await assert.rejects(
+      () => pqcRotateIdentity('alice', 'Actual-Pass-1!', 'RK-TEST-1234', {
+        origin: 'https://recovery.example',
+        currentPassword: badCurrent,
+        fetchFn: async () => {
+          fetchCalled += 1;
+          throw new Error('fetch should not be called');
+        },
+      }),
+      err => err?.code === 'password_mismatch' && err?.errno === 'EINVAL',
+    );
+  }
+  assert.equal(fetchCalled, 0);
+});
 

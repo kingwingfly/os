@@ -14,7 +14,7 @@ pub const STAGING_PIN_TTL_SECS: u64 = 300;
 pub const GC_GRACE_WINDOW_SECS: u64 = 600;
 pub const PACK_MAX_BYTES: usize = 8 * 1024 * 1024;
 pub const NODE_MAX_BYTES: usize = 16 * 1024;
-pub const CONTROL_BODY_MAX: usize = 8 * 1024 * 1024;
+pub const CONTROL_BODY_MAX: usize = 10 * 1024 * 1024;
 pub const EXTENT_MAX_BYTES: u32 = 1024 * 1024;
 
 /// Reserved pack entry flag bit for future compression (rejected until implemented).

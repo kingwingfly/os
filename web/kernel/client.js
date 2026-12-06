@@ -969,6 +969,18 @@ function clearKernelVolumeKeyMaterial() {
   try { globalThis.wasm_bindgen?.clear_volume_key_material?.(); } catch {}
 }
 
+async function unlockKernelSameIdentityVolumeMounts() {
+  try {
+    if (typeof kernel?.unlock_same_identity_mounts === 'function') {
+      return await kernel.unlock_same_identity_mounts();
+    }
+    if (typeof globalThis.wasm_bindgen?.unlock_same_identity_volume_mounts === 'function') {
+      return await globalThis.wasm_bindgen.unlock_same_identity_volume_mounts();
+    }
+  } catch { /* fail closed: mismatched/locked mounts stay locked */ }
+  return 0;
+}
+
 const vaultHost = createVaultHost({
   asset: releaseAsset,
   getKernelCloudIdentity: () => {
@@ -978,6 +990,12 @@ const vaultHost = createVaultHost({
     // Wave E: Synchronously drop & zeroize cached remote volume DEKs and keyrings in client-kernel
     // whenever the vault locks, logs out, switches users, rotates identity, or powers off.
     clearKernelVolumeKeyMaterial();
+  },
+  onVaultUnlocked: () => {
+    // Wave E Round-4b (#5): Re-resolve crypto contexts & reconcile any preserved pending commit
+    // `op_id` receipts on live encrypted mounts opened by the exact same `user_id` (cross-user
+    // mounts remain strictly refused fail-closed with `EACCES`).
+    void unlockKernelSameIdentityVolumeMounts();
   },
   onRemoteSync: msg => {
     // Codex New High 1 + `@tester` #800 + M4 + Additional High 3:

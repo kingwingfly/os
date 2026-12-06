@@ -777,6 +777,9 @@ export function createVaultHost(options = {}) {
   const onVaultLocked = typeof options.onVaultLocked === 'function'
     ? options.onVaultLocked
     : null;
+  const onVaultUnlocked = typeof options.onVaultUnlocked === 'function'
+    ? options.onVaultUnlocked
+    : null;
   const resolveAsset = typeof options.asset === 'function'
     ? options.asset
     : (p => `${resolveWorkerAssetPrefix()}${p}`);
@@ -994,6 +997,18 @@ export function createVaultHost(options = {}) {
         lockEpoch,
       });
     } catch { /* never interrupt custody zeroization */ }
+  }
+
+  function notifyVaultUnlocked(meta, installedEpoch) {
+    if (!onVaultUnlocked) return;
+    try {
+      onVaultUnlocked({
+        userId: meta?.userId ?? null,
+        keyVersion: Number(meta?.keyVersion ?? 0),
+        epoch: installedEpoch,
+        lockEpoch,
+      });
+    } catch { /* never interrupt custody unlock */ }
   }
 
   async function computeVolumeKeyIds(mlKem1024PkB64, mlDsa87PkB64) {
@@ -1534,6 +1549,7 @@ export function createVaultHost(options = {}) {
     if (identityChanged) {
       notifyVaultLocked('identity_replaced');
     }
+    notifyVaultUnlocked(meta, installedEpoch);
     return installedEpoch;
   }
 

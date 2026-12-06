@@ -1016,9 +1016,9 @@ impl NativeSqliteHeadStore {
             if !visited.insert(digest) {
                 continue;
             }
-            let Some(data) = self.lookup_node_bytes_in_txn(&digest)? else {
-                continue;
-            };
+            let data = self
+                .lookup_node_bytes_in_txn(&digest)?
+                .ok_or(Errno::EIO)?;
             let ins = self
                 .db
                 .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
@@ -2268,6 +2268,34 @@ impl HeadStore for NativeSqliteHeadStore {
         Box::pin(async move {
             self.ensure_format_compatible()?;
             self.with_txn(|| {
+                // Wave E Round-4b (#6): Only allow forking a committed root belonging to
+                // `req.source_volume` (`snapshots` when `source_snapshot` is set; otherwise
+                // `heads`, `snapshots`, or `ro_pins`). Never allow selecting a globally
+                // uncommitted staged root from `nodes` or another volume's root.
+                let root_authorized = if let Some(ref snap) = req.source_snapshot {
+                    let s = self.db.prepare(
+                        "SELECT 1 FROM snapshots WHERE volume = ?1 AND name = ?2 AND root = ?3",
+                    )?;
+                    s.bind_str(1, &req.source_volume.0)?;
+                    s.bind_str(2, snap)?;
+                    s.bind_blob(3, &req.source_root)?;
+                    s.step_row()?
+                } else {
+                    let s = self.db.prepare(
+                        "SELECT 1 FROM heads WHERE volume = ?1 AND root = ?2 \
+                         UNION ALL \
+                         SELECT 1 FROM snapshots WHERE volume = ?1 AND root = ?2 \
+                         UNION ALL \
+                         SELECT 1 FROM ro_pins WHERE volume = ?1 AND root = ?2 \
+                         LIMIT 1",
+                    )?;
+                    s.bind_str(1, &req.source_volume.0)?;
+                    s.bind_blob(2, &req.source_root)?;
+                    s.step_row()?
+                };
+                if !root_authorized {
+                    return Err(Errno::ENOENT);
+                }
                 let check = self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
                 check.bind_blob(1, &req.source_root)?;
                 if !check.step_row()? {
@@ -2307,6 +2335,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 ins.bind_u64(7, u64::from(head.updated_at.nsec))?;
                 ins.step_done()?;
                 self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
+                self.invalidate_volume_node_index_in_txn(&head.volume)?;
                 Ok(head)
             })
         })
@@ -3789,6 +3818,105 @@ mod tests {
             assert_eq!(committed2.root, oi_root_dig);
 
             hs.release_writer(lease).await.unwrap();
+
+            // Wave E Round-4b (#6a): `fork_volume` MUST reject selecting a globally uncommitted
+            // staged root sitting in `nodes` (and also reject a root belonging to a sibling volume
+            // or a mismatched `source_snapshot` name).
+            let (staged_only_dig, staged_only_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(ok_int_dig, 9, 2), &int_levels)
+                .unwrap();
+            hs.stage_objects(&[(staged_only_dig, staged_only_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+            assert_eq!(
+                hs.fork_volume(&ForkRequest {
+                    source_volume: child_vol.clone(),
+                    source_snapshot: None,
+                    source_root: staged_only_dig,
+                    new_volume: VolumeId("h5-bad-staged-fork".into()),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::ENOENT,
+                "fork_volume must reject uncommitted staged root"
+            );
+            assert_eq!(
+                hs.fork_volume(&ForkRequest {
+                    source_volume: parent_vol.clone(),
+                    source_snapshot: None,
+                    source_root: committed2.root,
+                    new_volume: VolumeId("h5-bad-sibling-fork".into()),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::ENOENT,
+                "fork_volume must reject root owned only by a different volume"
+            );
+            assert_eq!(
+                hs.fork_volume(&ForkRequest {
+                    source_volume: child_vol.clone(),
+                    source_snapshot: Some("nonexistent-snap".into()),
+                    source_root: committed2.root,
+                    new_volume: VolumeId("h5-bad-snap-fork".into()),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::ENOENT
+            );
+
+            // Wave E Round-4b (#6b): `ensure_volume_nodes_indexed_in_txn` MUST fail closed with
+            // `Errno::EIO` (without marking `indexed_volumes`) if a committed descendant is missing!
+            hs.with_txn(|| {
+                hs.invalidate_volume_node_index_in_txn(&child_vol)?;
+                let del = hs.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
+                del.bind_blob(1, &inherited_leaf_digest)?;
+                del.step_done()
+            })
+            .unwrap();
+            let lease2 = hs
+                .acquire_writer(&child_vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let (next_root_dig, next_root_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(ok_int_dig, 10, 2), &int_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x6c; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease2.incarnation,
+                    expected_fence: lease2.fence,
+                    expected_epoch: committed2.epoch,
+                    new_root: next_root_dig,
+                    put_nodes: vec![(next_root_dig, next_root_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EIO,
+                "missing descendant during volume_nodes indexing must fail closed with EIO"
+            );
+            let is_indexed = hs
+                .with_txn(|| {
+                    let s = hs
+                        .db
+                        .prepare("SELECT 1 FROM indexed_volumes WHERE volume = ?1")?;
+                    s.bind_str(1, &child_vol.0)?;
+                    s.step_row()
+                })
+                .unwrap();
+            assert!(
+                !is_indexed,
+                "failed indexing must roll back and NOT mark volume indexed"
+            );
         })
         .unwrap();
     }

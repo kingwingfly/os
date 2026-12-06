@@ -319,7 +319,7 @@ fn metadata_larger_than_control_body_stages_in_bounded_requests() {
         let cred = Cred::root();
         let root = fs.root();
         let data = vec![211; 2048];
-        for i in 0..1100 {
+        for i in 0..1500 {
             let dir = fs
                 .mkdir(&cred, &root, &format!("dir{i:04}"), 0o755)
                 .await
@@ -338,7 +338,7 @@ fn metadata_larger_than_control_body_stages_in_bounded_requests() {
         assert!(p.staged_bytes.get() > abi::remote_volume::CONTROL_BODY_MAX);
         assert!(p.stage_batches.get() > 4);
         let ro = p.mount("metadata", CowFsOpenMode::ReadOnly, false).await;
-        let dir = ro.lookup(&cred, &ro.root(), "dir1099").await.unwrap();
+        let dir = ro.lookup(&cred, &ro.root(), "dir1499").await.unwrap();
         assert_eq!(
             ro.getxattr(&cred, &dir.handle, "user.data").await.unwrap(),
             data

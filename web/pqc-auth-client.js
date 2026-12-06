@@ -564,7 +564,16 @@ export function chunkRotationHandoffs(
   return chunks;
 }
 
-function verifyServerStagedHandoffDigests(batchBody, chunkDigests) {
+function verifyServerStagedHandoffDigests(batchBody, chunkDigests, { requireStage = false } = {}) {
+  if (requireStage && batchBody?.mode !== undefined && batchBody.mode !== 'stage') {
+    throw Object.assign(
+      new Error(`Server returned mode '${String(batchBody.mode)}' while pre-staging rotation handoffs; expected 'stage'.`),
+      { code: 'staged_handoff_digest_mismatch', errno: 'EIO' },
+    );
+  }
+  if (!requireStage && batchBody?.mode === 'apply') {
+    return;
+  }
   const serverList = Array.isArray(batchBody?.staged_handoff_digests)
     ? batchBody.staged_handoff_digests
     : (Array.isArray(batchBody?.staged_digests)
@@ -664,10 +673,17 @@ export async function pqcSubmitRotationHandoffs(handoffs, options = {}) {
     if (Array.isArray(body?.skipped_handoffs)) {
       skippedHandoffs.push(...body.skipped_handoffs);
     }
-    if (!Array.isArray(body?.skipped_handoffs) || body.skipped_handoffs.length === 0) {
-      verifyServerStagedHandoffDigests(body, chunkDigests);
+    const requireStage = options.expectedMode === 'stage';
+    const isApply = body?.mode === 'apply';
+    if (isApply && !requireStage) {
+      // Prior-key recovery `apply` mode commits wraps immediately and returns `staged: []`;
+      // do not verify staged digests against `staged: []` or record them as pending staged items.
+    } else {
+      if (!Array.isArray(body?.skipped_handoffs) || body.skipped_handoffs.length === 0) {
+        verifyServerStagedHandoffDigests(body, chunkDigests, { requireStage });
+      }
+      stagedHandoffDigests.push(...chunkDigests);
     }
-    stagedHandoffDigests.push(...chunkDigests);
     if (body?.prior_key_retained === true) {
       priorKeyRetained = true;
     }
@@ -2991,6 +3007,12 @@ export async function pqcChangePassword(username, oldPassword, newPassword, opti
 
 export async function pqcRotateIdentity(username, password, recoveryKey, options = {}) {
   if (typeof password !== 'string' || !password) throw new Error('Current password is required.');
+  if (options.currentPassword !== undefined && options.currentPassword !== password) {
+    throw Object.assign(
+      new Error('options.currentPassword must match password during identity rotation so login auth_pk and vault wrap password cannot diverge.'),
+      { code: 'password_mismatch', errno: 'EINVAL' },
+    );
+  }
   if (typeof recoveryKey !== 'string' || !recoveryKey.trim()) throw new Error('Recovery key is required.');
   const resolvedOrigin = resolveOrigin(options.origin);
   const strict = isStrictVolatileMode(options.storage);
@@ -3108,9 +3130,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     });
     const kdfJson = JSON.stringify(challenge.kdf);
 
-    const currentPassword = typeof options.currentPassword === 'string' && options.currentPassword
-      ? options.currentPassword
-      : password;
+    const currentPassword = password;
 
     let rotated;
     let stageId = null;
@@ -3201,7 +3221,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
           { code: 'handoff_batch_skipped', skipped_handoffs: batchBody.skipped_handoffs },
         );
       }
-      verifyServerStagedHandoffDigests(batchBody, chunkDigests);
+      verifyServerStagedHandoffDigests(batchBody, chunkDigests, { requireStage: true });
       stagedHandoffDigests.push(...chunkDigests);
       preStagedBatches.push(batchBody ?? { ok: true, count: chunk.length });
     };

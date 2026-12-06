@@ -144,22 +144,54 @@ extern "C" {
 
 trait LiveCryptoHandle {
     fn is_alive(&self) -> bool;
+    fn is_locked(&self) -> bool;
     fn lock_crypto(&self);
+    fn unlock_same_identity_future(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>>;
 }
 
-struct WeakCowFsCryptoHandle<T: RemoteVolumeTransport + 'static>(
-    Weak<CowFs<RemoteVolumeStore<T>, RemoteVolumeStore<T>>>,
-);
+struct WeakCowFsCryptoHandle<T: RemoteVolumeTransport + 'static> {
+    fs: Weak<CowFs<RemoteVolumeStore<T>, RemoteVolumeStore<T>>>,
+    rekey: Weak<RekeyController<T>>,
+}
 
 impl<T: RemoteVolumeTransport + 'static> LiveCryptoHandle for WeakCowFsCryptoHandle<T> {
     fn is_alive(&self) -> bool {
-        self.0.strong_count() > 0
+        self.fs.strong_count() > 0
+    }
+
+    fn is_locked(&self) -> bool {
+        self.fs
+            .upgrade()
+            .is_some_and(|fs| fs.crypto_is_locked())
     }
 
     fn lock_crypto(&self) {
-        if let Some(fs) = self.0.upgrade() {
+        if let Some(fs) = self.fs.upgrade() {
             fs.lock_and_purge_plaintext_caches();
         }
+    }
+
+    fn unlock_same_identity_future(
+        &self,
+    ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>> {
+        let fs = self.fs.upgrade()?;
+        if !fs.crypto_is_locked() {
+            return None;
+        }
+        let rekey = self.rekey.upgrade()?;
+        Some(Box::pin(async move {
+            if rekey.unlock_same_identity().await.is_err() {
+                return false;
+            }
+            // Immediately attempt read-only receipt reconciliation (`Op::Status`) for any
+            // uncertain commit `op_id` preserved across vault lock + same-identity unlock.
+            if !rekey.read_only && fs.pending_commit_op_id().is_some() {
+                let _ = rekey.commit_tx_group().await;
+            }
+            true
+        }))
     }
 }
 
@@ -200,11 +232,18 @@ fn evict_cached_volume_crypto(volume: &str) {
 fn register_live_encrypted_mount<T: RemoteVolumeTransport + 'static>(
     id: usize,
     fs: &Rc<CowFs<RemoteVolumeStore<T>, RemoteVolumeStore<T>>>,
+    rekey: &Rc<RekeyController<T>>,
 ) {
     ACTIVE_ENCRYPTED_MOUNTS.with(|reg| {
         let mut map = reg.borrow_mut();
         map.retain(|_, handle| handle.is_alive());
-        map.insert(id, Box::new(WeakCowFsCryptoHandle(Rc::downgrade(fs))));
+        map.insert(
+            id,
+            Box::new(WeakCowFsCryptoHandle {
+                fs: Rc::downgrade(fs),
+                rekey: Rc::downgrade(rekey),
+            }),
+        );
     });
 }
 
@@ -243,6 +282,31 @@ pub fn clear_volume_key_material() {
     });
 }
 
+/// Re-resolve and reinstall `VolumeCryptoContext` for every live, currently-locked encrypted
+/// remote `CowFs` mount whose originating `user_id` matches the newly unlocked Worker vault,
+/// eagerly reconciling any uncertain commit's preserved `op_id` via `Op::Status`.
+///
+/// Cross-user unlocks and locked vaults are strictly refused fail-closed (`Errno::EACCES`) and
+/// leave non-matching mounts locked. Returns the count of mounts successfully unlocked.
+#[wasm_bindgen]
+pub async fn unlock_same_identity_volume_mounts() -> u32 {
+    let tasks: Vec<_> = ACTIVE_ENCRYPTED_MOUNTS.with(|reg| {
+        let mut map = reg.borrow_mut();
+        map.retain(|_, handle| handle.is_alive());
+        map.values()
+            .filter(|handle| handle.is_locked())
+            .filter_map(|handle| handle.unlock_same_identity_future())
+            .collect()
+    });
+    let mut unlocked = 0u32;
+    for fut in tasks {
+        if fut.await {
+            unlocked = unlocked.saturating_add(1);
+        }
+    }
+    unlocked
+}
+
 #[wasm_bindgen]
 impl Kernel {
     /// Synchronously clear and zeroize all cached remote volume DEKs, keyrings, and live
@@ -250,6 +314,13 @@ impl Kernel {
     #[wasm_bindgen]
     pub fn clear_volume_key_material(&self) {
         clear_volume_key_material();
+    }
+
+    /// Re-unlock all live encrypted remote mounts belonging to the newly unlocked vault's
+    /// `user_id` and reconcile any preserved uncertain commit `op_id` receipts.
+    #[wasm_bindgen]
+    pub async fn unlock_same_identity_mounts(&self) -> u32 {
+        unlock_same_identity_volume_mounts().await
     }
 }
 
@@ -1756,7 +1827,6 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
     /// Re-resolve and reinstall `VolumeCryptoContext` after vault lock + same-identity unlock,
     /// refreshing this mount's authorized write-fence generation atomically once keyrings are
     /// restored. Fails closed with `Errno::EACCES` on lock or mismatched `user_id`.
-    #[allow(dead_code)]
     pub(crate) async fn unlock_same_identity(&self) -> vfs::Result<()> {
         if !self.encrypted {
             return Ok(());
@@ -3510,7 +3580,7 @@ async fn open_remote_cowfs_with_host_pinned_root<T: RemoteVolumeTransport + 'sta
         }
 
         let id = Rc::as_ptr(&fs) as usize;
-        register_live_encrypted_mount(id, &fs);
+        register_live_encrypted_mount(id, &fs, &rekey);
         if let Some(live_ctx) = fs.crypto() {
             cache_volume_crypto(&volume.0, &live_ctx);
         }
@@ -6096,13 +6166,44 @@ mod tests {
             let next_head = rekey.commit_tx_group().await.unwrap();
             assert_eq!(next_head.epoch, reconciled.epoch + 1);
 
-            // Full lock + `unlock_same_identity()` restores keyring and refreshes epoch automatically.
-            vault_st.borrow_mut().identity = None;
-            clear_volume_key_material();
+            // Full lock + `unlock_same_identity_volume_mounts()` (live browser vault-unlock hook):
+            // create another uncertain commit, lock vault, verify cross-user unlock returns 0 and
+            // keeps mount locked without querying Op::Status, then verify same-user unlock returns
+            // 1, restores keyring, AND reconciles the preserved `pending_commit_op_id` immediately!
+            let (_, fh4) = rfs
+                .create(&Cred::root(), &rfs.root(), "live_unlock.txt", 0o600, &open_opts)
+                .await
+                .unwrap();
+            rfs.write_at(&fh4, b"reconcile-on-live-unlock", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            status_queries.borrow_mut().clear();
+            drop_next_commit_and_lock.set(true);
+            let err2 = fs.commit_tx_group().await.unwrap_err();
+            assert_eq!(err2, Errno::EIO);
+            let pending_op2 = fs
+                .pending_commit_op_id()
+                .expect("pending_commit_op_id must be preserved for live unlock test");
+            let commit_count_before_live = srv.borrow().commit_rpc_count;
+
             assert!(fs.crypto_is_locked());
+            assert_eq!(unlock_same_identity_volume_mounts().await, 0);
+            assert!(fs.crypto_is_locked());
+
+            // Different user (Bob) unlock MUST refuse and leave mount locked without Op::Status.
+            vault_st.borrow_mut().identity = Some(bob.clone());
+            assert_eq!(unlock_same_identity_volume_mounts().await, 0);
+            assert!(fs.crypto_is_locked());
+            assert_eq!(fs.pending_commit_op_id(), Some(pending_op2));
+            assert!(status_queries.borrow().is_empty());
+
+            // Same user (Alice) unlock restores keyring AND reconciles `pending_op2` via Op::Status!
             vault_st.borrow_mut().identity = Some(alice.clone());
-            rekey.unlock_same_identity().await.unwrap();
+            assert_eq!(unlock_same_identity_volume_mounts().await, 1);
             assert!(!fs.crypto_is_locked());
+            assert_eq!(fs.pending_commit_op_id(), None);
+            assert_eq!(*status_queries.borrow(), vec![pending_op2]);
+            assert_eq!(srv.borrow().commit_rpc_count, commit_count_before_live);
             let mut buf = [0u8; 32];
             let n = rfs.read_at(&fh, &mut buf, 0).await.unwrap();
             assert_eq!(&buf[..n], b"committed-before-lock");

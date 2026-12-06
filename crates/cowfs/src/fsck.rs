@@ -414,6 +414,7 @@ struct PackEntryRecord {
 }
 
 struct VerifiedPackMeta {
+    origin_lineage_id: cowtree::LineageId,
     key_epoch: KeyEpoch,
     pack_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]>,
     entries: HashMap<Digest, PackEntryRecord>,
@@ -601,6 +602,7 @@ fn validate_pack_trailer_mode(
             }
         }
         Ok(VerifiedPackMeta {
+            origin_lineage_id: trailer.origin_lineage_id,
             key_epoch: trailer.key_epoch,
             pack_salt: None,
             entries,
@@ -638,6 +640,7 @@ fn validate_pack_trailer_mode(
             );
         }
         Ok(VerifiedPackMeta {
+            origin_lineage_id: trailer.origin_lineage_id,
             key_epoch: trailer.key_epoch,
             pack_salt: None,
             entries,
@@ -1892,7 +1895,12 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
                     return None;
                 }
             };
-            Some((pack_meta.key_epoch, pack_meta.pack_salt, expected_ordinal))
+            Some((
+                pack_meta.origin_lineage_id,
+                pack_meta.key_epoch,
+                pack_meta.pack_salt,
+                expected_ordinal,
+            ))
         }
         Some(VerifiedPackState::ScopedShared { .. }) => None,
         Some(VerifiedPackState::Failed) | None => return None,
@@ -1941,8 +1949,12 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
                 salt.copy_from_slice(&bytes[..salt_len]);
                 let stored_ord =
                     u64::from_be_bytes(bytes[salt_len..hdr_len].try_into().unwrap());
-                let known_epoch = if let Some((trailer_key_epoch, expected_pack_salt, expected_ordinal)) =
-                    full_expect
+                let known_origin = if let Some((
+                    trailer_lineage,
+                    trailer_key_epoch,
+                    expected_pack_salt,
+                    expected_ordinal,
+                )) = full_expect
                 {
                     if let Some(exp_salt) = expected_pack_salt
                         && salt != exp_salt
@@ -1960,7 +1972,7 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
                         ));
                         return None;
                     }
-                    Some(trailer_key_epoch)
+                    Some((trailer_lineage, trailer_key_epoch, expected_ordinal))
                 } else {
                     if let Some(VerifiedPackState::ScopedShared {
                         pack_salt,
@@ -2019,15 +2031,29 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
                 };
                 if let Some(ctx) = crypto.filter(|c| c.is_encrypted()) {
                     // When the full trailer was readable, authenticate strictly under the pack's
-                    // exact declared `trailer.key_epoch` (Wave E Medium 1). For scoped shared
-                    // packs where `read_pack_trailer` returned `EACCES`, authenticate the AEAD
-                    // tag against the volume's authorized keyring (which binds lineage, epoch,
-                    // pack_salt, block_ordinal, flags, and raw_len in HKDF/AAD).
-                    match ctx.open_block(block_digest, &loc, &bytes, known_epoch) {
+                    // exact declared `(trailer.origin_lineage_id, trailer.key_epoch)` (Wave E
+                    // Round-4b #7: NEVER fall back to another same-epoch lineage in the keyring!).
+                    // For scoped shared packs where `read_pack_trailer` returned `EACCES`,
+                    // authenticate against the volume's authorized keyring (which binds lineage,
+                    // epoch, pack_salt, block_ordinal, flags, and raw_len in HKDF/AAD).
+                    let auth_res = match known_origin {
+                        Some((lin, ep, ord)) => ctx.open_block_for_lineage_epoch(
+                            block_digest,
+                            &loc,
+                            &bytes,
+                            lin,
+                            ep,
+                            Some(ord),
+                        ),
+                        None => ctx.open_block(block_digest, &loc, &bytes, None),
+                    };
+                    match auth_res {
                         Ok(pt) => Some(pt.len() as u32),
                         Err(e) => {
-                            let detail = match known_epoch {
-                                Some(ep) => format!(" for declared trailer key_epoch {ep}"),
+                            let detail = match known_origin {
+                                Some((lin, ep, _)) => format!(
+                                    " for declared trailer origin_lineage_id {lin} key_epoch {ep}"
+                                ),
                                 None => " in scoped shared pack".to_string(),
                             };
                             report.errors.push(format!(
@@ -3435,6 +3461,100 @@ mod tests {
                 "expected AEAD failure in scoped shared pack: {:?}",
                 auth_tag.errors
             );
+
+            // 7. Wave E Round-4b (#7): When a COWP v2 pack has a readable Full trailer, fsck MUST
+            //    authenticate entries strictly under `trailer.origin_lineage_id` (NEVER accepting
+            //    ciphertext authenticated under a different same-epoch lineage in the keyring!).
+            let lin_other = cowtree::LineageId([0x11; 16]); // matches `build_raw_cowp_pack`'s declared header lineage
+            let dek_other = cowtree::VolumeDek::generate().unwrap();
+            let mut dual_kr = cowtree::LineageKeyring::new();
+            dual_kr.insert(lineage, 1, dek.clone()).unwrap();
+            dual_kr.insert(lin_other, 1, dek_other).unwrap();
+            let dual_crypto =
+                cowtree::VolumeCryptoContext::encrypted_rw(lineage, 1, std::sync::Arc::new(dual_kr))
+                    .unwrap();
+            // Entries below are sealed under `lineage` (`[0x4c; 16]`, epoch 1), while
+            // `build_raw_cowp_pack(1, ...)` stamps trailer `origin_lineage_id = [0x11; 16]`!
+            let e_lin_a =
+                cowtree::seal_encrypted_pack_block(&pctx, &salt_a, 0, 0, &vec![0x33; 4096])
+                    .unwrap();
+            let e_lin_b =
+                cowtree::seal_encrypted_pack_block(&pctx, &salt_a, 1, 0, &vec![0x44; 4096])
+                    .unwrap();
+            let (pid_mismatch, bytes_mismatch, locs_mismatch) = build_raw_cowp_pack(
+                1,
+                &[
+                    (&e_lin_a.1, 0, PACK_FLAG_ENC_AES256GCM),
+                    (&e_lin_b.1, 0, PACK_FLAG_ENC_AES256GCM),
+                ],
+            );
+            // Notice: Full trailer IS readable (NOT in `ps.trailer_err`).
+            let r_mismatch = stage_two_block_root(
+                locs_mismatch[0].0,
+                locs_mismatch[1].0,
+                pid_mismatch,
+                bytes_mismatch,
+                locs_mismatch,
+            )
+            .await;
+            let auth_mismatch = verify_root_reachable_with_crypto(
+                &hs,
+                &ps,
+                "full-trailer-wrong-lineage",
+                1,
+                r_mismatch,
+                Some(&dual_crypto),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !auth_mismatch.ok
+                    && auth_mismatch
+                        .errors
+                        .iter()
+                        .any(|e| e.contains("declared trailer origin_lineage_id")),
+                "expected strict trailer origin_lineage_id rejection: {:?}",
+                auth_mismatch.errors
+            );
+            // Sanity: matching trailer `origin_lineage_id == lin` succeeds cleanly under `dual_crypto`.
+            let built_ok =
+                cowtree::encode_encrypted_pack(&pctx, &[&vec![0x33; 4096], &vec![0x44; 4096]])
+                    .unwrap();
+            let ok_locs: Vec<(Digest, cowtree::BlockLoc)> = built_ok
+                .entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.digest,
+                        cowtree::BlockLoc {
+                            pack_id: built_ok.pack_id.clone(),
+                            offset: e.offset,
+                            len: e.len,
+                            raw_len: e.raw_len,
+                            flags: e.flags,
+                        },
+                    )
+                })
+                .collect();
+            let r_ok = stage_two_block_root(
+                ok_locs[0].0,
+                ok_locs[1].0,
+                built_ok.pack_id,
+                built_ok.bytes,
+                ok_locs,
+            )
+            .await;
+            let auth_ok = verify_root_reachable_with_crypto(
+                &hs,
+                &ps,
+                "full-trailer-matching-lineage",
+                1,
+                r_ok,
+                Some(&dual_crypto),
+            )
+            .await
+            .unwrap();
+            assert!(auth_ok.ok, "matching trailer lineage must pass: {:?}", auth_ok.errors);
         })
         .unwrap();
     }

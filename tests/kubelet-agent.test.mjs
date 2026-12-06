@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import {
   KubeletAgent,
   buildTaskOutputScope,
   buildTaskReadScope,
   buildTaskStorageScopes,
+  parseTaskSpec,
 } from '../web/kernel/kubelet-agent.js';
 
 test('WEB-R3-P2-01: browser kubelet splits read-only input/image scope from output-only push scope matching os-native', () => {
@@ -457,6 +459,7 @@ function makeCustodyTestHarness({ trustPolicy = { trustJson: '{"version":3}', al
     bootCfgs,
     derivedScopes,
     revokedTokens,
+    txns,
     claimedFor,
     lastPublishedPuts,
     getStageCalls: () => stageCalls,
@@ -615,4 +618,187 @@ test('Wave E Round-4 (New High 3): signed job with output_repo missing custody f
   assert.match(resRec.summary, /output_crypto/);
   assert.match(resRec.summary, /allow_public_output/);
   assert.deepEqual(h.revokedTokens.sort(), ['tok-1', 'tok-2']);
+});
+
+test('Wave E Round-4b (#8a): parseTaskSpec preserves custody fields from os.task/* labels and top-level workload properties', () => {
+  const inputCrypto = { origin_lineage_id: 'aa'.repeat(16), key_epoch: 1, dek_b64: 'A'.repeat(43) };
+  const inputCryptos = { aux: { origin_lineage_id: 'bb'.repeat(16), key_epoch: 2, dek_b64: 'B'.repeat(43) } };
+  const outputCrypto = { origin_lineage_id: 'cc'.repeat(16), key_epoch: 1, dek_b64: 'C'.repeat(43) };
+  const epochJson = JSON.stringify({ origin_lineage_id: 'cc'.repeat(16), new_key_epoch: 1, wraps: [] });
+
+  // From os.task/* labels:
+  const fromLabels = parseTaskSpec({
+    workload_id: 'wl-labels',
+    image_ref: 'oci:team/base:v1',
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/app',
+      'os.task/output_repo': 'team/out',
+      'os.task/allow_public_output': 'true',
+      'os.task/input_crypto_json': JSON.stringify(inputCrypto),
+      'os.task/input_cryptos_json': JSON.stringify(inputCryptos),
+      'os.task/output_crypto_json': JSON.stringify(outputCrypto),
+      'os.task/output_initial_epoch_json': epochJson,
+    },
+  });
+  assert.ok(fromLabels);
+  assert.equal(fromLabels.allow_public_output, true);
+  assert.deepEqual(fromLabels.input_crypto, inputCrypto);
+  assert.deepEqual(fromLabels.input_cryptos, inputCryptos);
+  assert.deepEqual(fromLabels.output_crypto, outputCrypto);
+  assert.equal(fromLabels.output_initial_epoch_json, epochJson);
+
+  // From top-level workload properties:
+  const fromProps = parseTaskSpec({
+    workload_id: 'wl-props',
+    image_ref: 'oci:team/base:v1',
+    allow_public_output: false,
+    input_crypto: inputCrypto,
+    input_cryptos: inputCryptos,
+    output_crypto: outputCrypto,
+    output_initial_epoch_json: epochJson,
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/app',
+      'os.task/output_repo': 'team/out',
+    },
+  });
+  assert.ok(fromProps);
+  assert.equal(fromProps.allow_public_output, false);
+  assert.deepEqual(fromProps.input_crypto, inputCrypto);
+  assert.deepEqual(fromProps.input_cryptos, inputCryptos);
+  assert.deepEqual(fromProps.output_crypto, outputCrypto);
+  assert.equal(fromProps.output_initial_epoch_json, epochJson);
+
+  // Absent custody fields stay omitted; malformed values return null.
+  const plain = parseTaskSpec({
+    workload_id: 'wl-plain',
+    image_ref: 'oci:team/base:v1',
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/app',
+      'os.task/output_repo': 'team/out',
+    },
+  });
+  assert.ok(plain);
+  assert.equal('allow_public_output' in plain, false);
+  assert.equal('output_crypto' in plain, false);
+  assert.equal(parseTaskSpec({
+    workload_id: 'wl-bad',
+    image_ref: 'oci:team/base:v1',
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/app',
+      'os.task/output_repo': 'team/out',
+      'os.task/allow_public_output': 'yes',
+    },
+  }), null);
+  assert.equal(parseTaskSpec({
+    workload_id: 'wl-bad-json',
+    image_ref: 'oci:team/base:v1',
+    labels: {
+      'os.task/sdk_version': '1',
+      'os.task/entrypoint': '/app',
+      'os.task/output_repo': 'team/out',
+      'os.task/output_crypto_json': '[1,2,3]',
+    },
+  }), null);
+});
+
+test('Wave E Round-4b (#8b): _publishResult chunks >200 KiB key_custody across .../key_custody/0..N under cluster-state value and txn limits', async () => {
+  const MAX_VALUE = 256 * 1024;
+  const MAX_TXN_WRITE = 512 * 1024;
+  const makeBigCustody = count => ({
+    dek_commit_b64: 'K'.repeat(64),
+    wrap_count: count,
+    initial_epoch_sha384: 'a'.repeat(96),
+    custody_ref: `ref-${count}`,
+    initial_epoch: {
+      origin_lineage_id: 'cd'.repeat(16),
+      new_key_epoch: 1,
+      wraps: Array.from({ length: count }, (_, i) => ({
+        recipient_kid_hex: i.toString(16).padStart(96, '0'),
+        wrap_json: 'W'.repeat(9000),
+      })),
+    },
+  });
+
+  // Case 1: 32 recipients (~295 KiB > 256 KiB single value, <= 400 KiB single CAS txn).
+  const big32 = makeBigCustody(32);
+  const h32 = makeCustodyTestHarness({
+    stageKeyCustody: big32,
+    provisionOutputCustody: async () => ({
+      output_crypto: { origin_lineage_id: 'cd'.repeat(16), key_epoch: 1, dek_b64: 'D'.repeat(43) },
+    }),
+  });
+  const spec32 = parseTaskSpec({
+    workload_id: 'wl-big-32',
+    image_ref: 'oci:team/base:v1',
+    labels: { 'os.task/sdk_version': '1', 'os.task/entrypoint': '/app', 'os.task/output_repo': 'team/out' },
+  });
+  await h32.agent._executeClaimed(spec32, h32.claimedFor('wl-big-32'));
+  assert.equal(h32.txns.length, 1, '32-recipient manifest (<= 400 KiB) publishes in one atomic CAS txn');
+  const rawPuts32 = new Map();
+  let txnBytes32 = 0;
+  const txn32 = h32.txns[0]?.call ?? h32.txns[0];
+  for (const op of txn32.success) {
+    const raw = Buffer.from(op.value_b64, 'base64');
+    assert.ok(raw.byteLength < MAX_VALUE, `key ${op.key} byteLength ${raw.byteLength} exceeded 256 KiB`);
+    txnBytes32 += raw.byteLength;
+    rawPuts32.set(op.key, raw);
+  }
+  assert.ok(txnBytes32 <= MAX_TXN_WRITE, `txn bytes ${txnBytes32} exceeded 512 KiB`);
+  const manifest32 = JSON.parse(rawPuts32.get('/t/t1/results/wl-big-32/key_custody').toString('utf8'));
+  assert.equal(manifest32.chunked, true);
+  assert.equal(manifest32.chunk_count, 2);
+  assert.equal(manifest32.wrap_count, 32);
+  const joined32 = Buffer.concat([
+    rawPuts32.get('/t/t1/results/wl-big-32/key_custody/0'),
+    rawPuts32.get('/t/t1/results/wl-big-32/key_custody/1'),
+  ]);
+  assert.equal(joined32.byteLength, manifest32.total_bytes);
+  assert.equal(createHash('sha384').update(joined32).digest('hex'), manifest32.sha384);
+  assert.deepEqual(JSON.parse(joined32.toString('utf8')), big32);
+
+  // Case 2: 64 recipients (~590 KiB > 512 KiB single txn) splits across fenced pre-commit txns!
+  const big64 = makeBigCustody(64);
+  const h64 = makeCustodyTestHarness({
+    stageKeyCustody: big64,
+    provisionOutputCustody: async () => ({
+      output_crypto: { origin_lineage_id: 'cd'.repeat(16), key_epoch: 1, dek_b64: 'D'.repeat(43) },
+    }),
+  });
+  const spec64 = parseTaskSpec({
+    workload_id: 'wl-big-64',
+    image_ref: 'oci:team/base:v1',
+    labels: { 'os.task/sdk_version': '1', 'os.task/entrypoint': '/app', 'os.task/output_repo': 'team/out' },
+  });
+  await h64.agent._executeClaimed(spec64, h64.claimedFor('wl-big-64'));
+  assert.ok(h64.txns.length >= 3, '64-recipient manifest (> 400 KiB) must stage chunks in fenced txns before final publish');
+  const allPuts64 = new Map();
+  const unwrapped64 = h64.txns.map(r => r?.call ?? r);
+  for (const t of unwrapped64) {
+    let wBytes = 0;
+    assert.equal(t.compare.length, 6, 'every pre-commit and final txn must carry full CAS fence compares');
+    for (const op of t.success) {
+      const raw = Buffer.from(op.value_b64, 'base64');
+      assert.ok(raw.byteLength < MAX_VALUE);
+      wBytes += raw.byteLength;
+      allPuts64.set(op.key, raw);
+    }
+    assert.ok(wBytes <= MAX_TXN_WRITE, `txn bytes ${wBytes} exceeded 512 KiB`);
+  }
+  // ResultRecord MUST only appear in the very last txn (after all chunks landed).
+  for (let i = 0; i < unwrapped64.length - 1; i++) {
+    assert.equal(unwrapped64[i].success.some(op => op.key === '/t/t1/results/wl-big-64'), false);
+  }
+  const manifest64 = JSON.parse(allPuts64.get('/t/t1/results/wl-big-64/key_custody').toString('utf8'));
+  assert.equal(manifest64.chunked, true);
+  assert.equal(manifest64.chunk_count, 3);
+  const joined64 = Buffer.concat(
+    Array.from({ length: manifest64.chunk_count }, (_, i) => allPuts64.get(`/t/t1/results/wl-big-64/key_custody/${i}`)),
+  );
+  assert.equal(joined64.byteLength, manifest64.total_bytes);
+  assert.equal(createHash('sha384').update(joined64).digest('hex'), manifest64.sha384);
+  assert.deepEqual(JSON.parse(joined64.toString('utf8')), big64);
 });

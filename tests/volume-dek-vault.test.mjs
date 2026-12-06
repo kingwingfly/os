@@ -219,6 +219,8 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     assert.doesNotMatch(workerSrc, /wrapVolumeDek|unwrapVolumeDek|getPublicVolumeIdentity/);
     assert.match(clientSrc, /onVaultLocked\s*:/);
     assert.match(clientSrc, /clear_volume_key_material/);
+    assert.match(clientSrc, /onVaultUnlocked\s*:/);
+    assert.match(clientSrc, /unlock_same_identity_mounts/);
     assert.match(clientSrc, /self\.volume_dek_identity\s*=/);
     assert.match(clientSrc, /self\.volume_dek_unwrap\s*=/);
     assert.match(clientSrc, /self\.volume_dek_wrap\s*=/);

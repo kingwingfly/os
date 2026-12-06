@@ -1356,13 +1356,14 @@ pub(crate) fn snapshot_org_user_volume_access(
 /// strictly where access transitioned `allowed -> denied` (never revoking on sysroots with a
 /// retained direct grant), recording historical `ML-DSA-87` granter keys, and persisting durable
 /// `pending_volume_revocations` outbox rows inside the caller's active SQLite transaction.
-pub(crate) fn diff_and_enqueue_volume_revocations(
+pub(crate) fn try_diff_and_enqueue_volume_revocations(
     db: &mut Db,
     snapshot: OrgVolumeAccessSnapshot,
-) -> Vec<LostVolumeRevocation> {
+) -> std::result::Result<Vec<LostVolumeRevocation>, String> {
     use std::collections::BTreeSet;
     let tenant = org_tenant_name(&snapshot.org_slug);
     let mut grouped: BTreeMap<(Option<String>, Vec<String>), BTreeSet<String>> = BTreeMap::new();
+    let mut generic_lost_srs: BTreeMap<Vec<String>, BTreeSet<String>> = BTreeMap::new();
     for SnapshotEntry {
         cand,
         before_generic,
@@ -1410,6 +1411,10 @@ pub(crate) fn diff_and_enqueue_volume_revocations(
                 .filter(|vid| !lost_srs.contains(*vid))
                 .cloned()
                 .collect();
+            generic_lost_srs
+                .entry(exclude.clone())
+                .or_default()
+                .extend(lost_srs.iter().cloned());
             let slot = grouped.entry((None, exclude)).or_default();
             for k in &cand.keys {
                 slot.insert(k.kem_kid_hex.clone());
@@ -1431,8 +1436,94 @@ pub(crate) fn diff_and_enqueue_volume_revocations(
             revoked_recipient_kids: kids.into_iter().collect(),
         })
         .collect();
-    enqueue_member_removed_revocations(db, &tenant, &out);
-    out
+    let make_cmd = |volume_id: Option<VolumeId>,
+                    exclude_volume_ids: Vec<VolumeId>,
+                    exclude_sysroot_prefix: bool,
+                    kids: Vec<String>| crate::storage_do::RevokeMemberKeysCmd {
+        tenant: tenant.clone(),
+        volume_id,
+        exclude_volume_ids,
+        exclude_sysroot_prefix,
+        revoked_recipient_kids: kids,
+        reason: crate::storage_do::RevocationReason::MemberRemoved,
+        replacement_recipient_kid: None,
+        handoffs: Vec::new(),
+        handoff_granter_dsa_pks_b64: Vec::new(),
+        expected_staged_handoffs: Vec::new(),
+        sole_writer_volume_ids: Vec::new(),
+        writer_policy: None,
+        defer_tenant_sweep: false,
+    };
+    // Pre-plan every outbox row BEFORE inserting so an oversized non-`sr_` exclusion list aborts
+    // cleanly without leaving partial rows or silently dropping a revocation.
+    let mut planned: Vec<(Option<String>, Vec<String>)> = Vec::new();
+    for t in &out {
+        let primary = make_cmd(
+            t.volume_id.as_ref().map(|v| VolumeId(v.clone())),
+            t.exclude_volume_ids
+                .iter()
+                .map(|v| VolumeId(v.clone()))
+                .collect(),
+            false,
+            t.revoked_recipient_kids.clone(),
+        );
+        match plan_pending_revoke_cmd_rows(&primary) {
+            Ok(rows) => planned.push((t.volume_id.clone(), rows)),
+            Err(primary_err) if t.volume_id.is_none() && t.exclude_volume_ids.iter().any(|v| v.starts_with("sr_")) => {
+                // Rewrite oversized `sr_*` exclusion list into a compact `exclude_sysroot_prefix`
+                // generic sweep plus explicit per-volume rows for each `sr_*` that lost access.
+                let non_sr_exclude: Vec<VolumeId> = t
+                    .exclude_volume_ids
+                    .iter()
+                    .filter(|v| !v.starts_with("sr_"))
+                    .map(|v| VolumeId(v.clone()))
+                    .collect();
+                let generic_cmd = make_cmd(
+                    None,
+                    non_sr_exclude,
+                    true,
+                    t.revoked_recipient_kids.clone(),
+                );
+                let generic_rows = plan_pending_revoke_cmd_rows(&generic_cmd)
+                    .map_err(|_| primary_err)?;
+                planned.push((None, generic_rows));
+                if let Some(lost_sr_set) = generic_lost_srs.get(&t.exclude_volume_ids) {
+                    for sr_vid in lost_sr_set.iter().filter(|v| v.starts_with("sr_")) {
+                        let sr_cmd = make_cmd(
+                            Some(VolumeId(sr_vid.clone())),
+                            Vec::new(),
+                            false,
+                            t.revoked_recipient_kids.clone(),
+                        );
+                        let sr_rows = plan_pending_revoke_cmd_rows(&sr_cmd)?;
+                        planned.push((Some(sr_vid.clone()), sr_rows));
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    for (vol_id, rows) in &planned {
+        insert_planned_pending_revocation_rows(db, &tenant, vol_id.as_deref(), rows);
+    }
+    Ok(out)
+}
+
+/// Diff effective per-volume access AFTER an IAM mutation against `snapshot` and persist durable
+/// `pending_volume_revocations` outbox rows inside the caller's active SQLite transaction.
+/// Aborts the enclosing SQLite transaction via [`crate::db::abort_transaction`] if planning fails
+/// so an IAM revocation can never commit silently with dropped volume revocations.
+pub(crate) fn diff_and_enqueue_volume_revocations(
+    db: &mut Db,
+    snapshot: OrgVolumeAccessSnapshot,
+) -> Vec<LostVolumeRevocation> {
+    match try_diff_and_enqueue_volume_revocations(db, snapshot) {
+        Ok(out) => out,
+        Err(err) => {
+            crate::db::abort_transaction(&err);
+            Vec::new()
+        }
+    }
 }
 
 /// Durable transactional outbox row persisted in `OsAuthority` SQLite (`pending_volume_revocations`).
@@ -1505,6 +1596,7 @@ pub(crate) fn compute_rotation_writer_policy(
                 caller_can_write: true,
                 writer_recipient_kids: kids,
             },
+            default_applies_to_sysroots: true,
             per_volume: BTreeMap::new(),
         };
     }
@@ -1548,6 +1640,7 @@ pub(crate) fn compute_rotation_writer_policy(
     }
     crate::storage_do::RotationWriterPolicy {
         default_policy,
+        default_applies_to_sysroots: false,
         per_volume,
     }
 }
@@ -1576,65 +1669,96 @@ pub(crate) fn plan_pending_revoke_cmd_rows(
         return Ok(Vec::new());
     }
     let mut out = Vec::new();
-    for (idx, chunk) in dedup.chunks(w::MAX_REVOKED_RECIPIENT_KIDS).enumerate() {
+    let mut kid_start = 0usize;
+    let mut idx = 0usize;
+    while kid_start < dedup.len() {
+        let mut kid_end = (kid_start + w::MAX_REVOKED_RECIPIENT_KIDS).min(dedup.len());
         if idx > 0 {
-            let tail_cmd = crate::storage_do::RevokeMemberKeysCmd {
+            let payload_json = loop {
+                let tail_cmd = crate::storage_do::RevokeMemberKeysCmd {
+                    tenant: cmd.tenant.clone(),
+                    volume_id: cmd.volume_id.clone(),
+                    exclude_volume_ids: cmd.exclude_volume_ids.clone(),
+                    exclude_sysroot_prefix: cmd.exclude_sysroot_prefix,
+                    revoked_recipient_kids: dedup[kid_start..kid_end].to_vec(),
+                    reason: cmd.reason,
+                    replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
+                    handoffs: Vec::new(),
+                    handoff_granter_dsa_pks_b64: Vec::new(),
+                    expected_staged_handoffs: Vec::new(),
+                    sole_writer_volume_ids: Vec::new(),
+                    writer_policy: None,
+                    defer_tenant_sweep: false,
+                };
+                let s = serde_json::to_string(&tail_cmd)
+                    .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
+                if s.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+                    break s;
+                }
+                let span = kid_end - kid_start;
+                if span <= 1 {
+                    return Err(
+                        "Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string(),
+                    );
+                }
+                kid_end = kid_start + (span / 2).max(1);
+            };
+            out.push(payload_json);
+            kid_start = kid_end;
+            idx += 1;
+            continue;
+        }
+        let (full_cmd, ready_full_json) = loop {
+            let candidate = crate::storage_do::RevokeMemberKeysCmd {
                 tenant: cmd.tenant.clone(),
                 volume_id: cmd.volume_id.clone(),
                 exclude_volume_ids: cmd.exclude_volume_ids.clone(),
-                revoked_recipient_kids: chunk.to_vec(),
+                exclude_sysroot_prefix: cmd.exclude_sysroot_prefix,
+                revoked_recipient_kids: dedup[kid_start..kid_end].to_vec(),
                 reason: cmd.reason,
                 replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
-                handoffs: Vec::new(),
-                handoff_granter_dsa_pks_b64: Vec::new(),
-                expected_staged_handoffs: Vec::new(),
-                sole_writer_volume_ids: Vec::new(),
-                writer_policy: None,
-                defer_tenant_sweep: false,
+                handoffs: cmd.handoffs.clone(),
+                handoff_granter_dsa_pks_b64: cmd.handoff_granter_dsa_pks_b64.clone(),
+                expected_staged_handoffs: cmd.expected_staged_handoffs.clone(),
+                sole_writer_volume_ids: cmd.sole_writer_volume_ids.clone(),
+                writer_policy: cmd.writer_policy.clone(),
+                defer_tenant_sweep: cmd.defer_tenant_sweep,
             };
-            let payload_json = serde_json::to_string(&tail_cmd)
+            let full_json = serde_json::to_string(&candidate)
                 .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
-            if payload_json.len() > MAX_PENDING_REVOCATION_ROW_BYTES {
-                return Err(
-                    "Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string(),
-                );
+            if full_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+                break (candidate, Some(full_json));
             }
-            out.push(payload_json);
-            continue;
-        }
-        let full_cmd = crate::storage_do::RevokeMemberKeysCmd {
-            tenant: cmd.tenant.clone(),
-            volume_id: cmd.volume_id.clone(),
-            exclude_volume_ids: cmd.exclude_volume_ids.clone(),
-            revoked_recipient_kids: chunk.to_vec(),
-            reason: cmd.reason,
-            replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
-            handoffs: cmd.handoffs.clone(),
-            handoff_granter_dsa_pks_b64: cmd.handoff_granter_dsa_pks_b64.clone(),
-            expected_staged_handoffs: cmd.expected_staged_handoffs.clone(),
-            sole_writer_volume_ids: cmd.sole_writer_volume_ids.clone(),
-            writer_policy: cmd.writer_policy.clone(),
-            defer_tenant_sweep: cmd.defer_tenant_sweep,
+            let mut base = candidate.clone();
+            base.expected_staged_handoffs = Vec::new();
+            let base_json = serde_json::to_string(&base)
+                .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
+            if base_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+                break (candidate, None);
+            }
+            let span = kid_end - kid_start;
+            if span <= 1 {
+                if !cmd.handoffs.is_empty() {
+                    return Err(
+                        "Inline volume_handoffs batch exceeds 1 MiB outbox row limit; pre-stage handoffs via POST /api/cloud-auth/rotation-handoffs"
+                            .to_string(),
+                    );
+                }
+                return Err("Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string());
+            }
+            kid_end = kid_start + (span / 2).max(1);
         };
-        let full_json = serde_json::to_string(&full_cmd)
-            .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
-        if full_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+        if let Some(full_json) = ready_full_json {
             out.push(full_json);
+            kid_start = kid_end;
+            idx += 1;
             continue;
         }
+        let chunk = &dedup[kid_start..kid_end];
         let mut final_base = full_cmd;
         final_base.expected_staged_handoffs = Vec::new();
         let final_base_json = serde_json::to_string(&final_base)
             .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
-        if final_base_json.len() > MAX_PENDING_REVOCATION_ROW_BYTES {
-            if !cmd.handoffs.is_empty() {
-                return Err(
-                    "Inline volume_handoffs batch exceeds 1 MiB outbox row limit; pre-stage handoffs via POST /api/cloud-auth/rotation-handoffs"
-                        .to_string(),
-                );
-            }
-            return Err("Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string());
-        }
         if cmd.expected_staged_handoffs.is_empty() {
             return Err("Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string());
         }
@@ -1642,6 +1766,7 @@ pub(crate) fn plan_pending_revoke_cmd_rows(
             tenant: cmd.tenant.clone(),
             volume_id: cmd.volume_id.clone(),
             exclude_volume_ids: cmd.exclude_volume_ids.clone(),
+            exclude_sysroot_prefix: cmd.exclude_sysroot_prefix,
             revoked_recipient_kids: chunk.to_vec(),
             reason: cmd.reason,
             replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
@@ -1724,6 +1849,8 @@ pub(crate) fn plan_pending_revoke_cmd_rows(
         if !emitted_final {
             out.push(final_base_json);
         }
+        kid_start = kid_end;
+        idx += 1;
     }
     Ok(out)
 }
@@ -1766,7 +1893,8 @@ pub(crate) fn insert_planned_pending_revocation_rows(
     ids
 }
 
-/// Fallible variant of [`enqueue_pending_revoke_cmd`] enforcing the 1 MiB per-row DO SQL limit.
+/// Fallible single-command enqueue helper enforcing the 1 MiB per-row DO SQL limit.
+#[cfg(test)]
 pub(crate) fn try_enqueue_pending_revoke_cmd(
     db: &mut Db,
     cmd: &crate::storage_do::RevokeMemberKeysCmd,
@@ -1780,21 +1908,12 @@ pub(crate) fn try_enqueue_pending_revoke_cmd(
     ))
 }
 
-/// Persist one or more chunked idempotent `RevokeMemberKeysCmd` outbox rows inside the caller's
-/// active SQLite transaction (strictly `<= 1 MiB` per row).
-pub(crate) fn enqueue_pending_revoke_cmd(
-    db: &mut Db,
-    cmd: &crate::storage_do::RevokeMemberKeysCmd,
-) -> Vec<String> {
-    try_enqueue_pending_revoke_cmd(db, cmd).unwrap_or_default()
-}
-
-pub(crate) fn enqueue_member_removed_revocations(
+pub(crate) fn try_enqueue_member_removed_revocations(
     db: &mut Db,
     tenant: &str,
     targets: &[LostVolumeRevocation],
-) -> Vec<String> {
-    let mut ids = Vec::new();
+) -> std::result::Result<Vec<String>, String> {
+    let mut planned: Vec<(Option<String>, Vec<String>)> = Vec::with_capacity(targets.len());
     for t in targets {
         let cmd = crate::storage_do::RevokeMemberKeysCmd {
             tenant: tenant.to_owned(),
@@ -1804,6 +1923,7 @@ pub(crate) fn enqueue_member_removed_revocations(
                 .iter()
                 .map(|v| VolumeId(v.clone()))
                 .collect(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: t.revoked_recipient_kids.clone(),
             reason: crate::storage_do::RevocationReason::MemberRemoved,
             replacement_recipient_kid: None,
@@ -1814,9 +1934,33 @@ pub(crate) fn enqueue_member_removed_revocations(
             writer_policy: None,
             defer_tenant_sweep: false,
         };
-        ids.extend(enqueue_pending_revoke_cmd(db, &cmd));
+        let rows = plan_pending_revoke_cmd_rows(&cmd)?;
+        planned.push((t.volume_id.clone(), rows));
     }
-    ids
+    let mut ids = Vec::new();
+    for (vol_id, rows) in &planned {
+        ids.extend(insert_planned_pending_revocation_rows(
+            db,
+            tenant,
+            vol_id.as_deref(),
+            rows,
+        ));
+    }
+    Ok(ids)
+}
+
+pub(crate) fn enqueue_member_removed_revocations(
+    db: &mut Db,
+    tenant: &str,
+    targets: &[LostVolumeRevocation],
+) -> Vec<String> {
+    match try_enqueue_member_removed_revocations(db, tenant, targets) {
+        Ok(ids) => ids,
+        Err(err) => {
+            crate::db::abort_transaction(&err);
+            Vec::new()
+        }
+    }
 }
 
 pub(crate) fn enqueue_tenant_member_removed_kids(
@@ -5725,6 +5869,7 @@ mod security_tests {
             tenant: "u77".into(),
             volume_id: None,
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![old_kid.clone()],
             reason: crate::storage_do::RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(new_kid.clone()),
@@ -5737,6 +5882,7 @@ mod security_tests {
                     caller_can_write: true,
                     writer_recipient_kids: vec![new_kid.clone()],
                 },
+                default_applies_to_sysroots: false,
                 per_volume: BTreeMap::new(),
             }),
             defer_tenant_sweep: false,
@@ -5779,6 +5925,7 @@ mod security_tests {
             tenant: "u78".into(),
             volume_id: None,
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![old_kid],
             reason: crate::storage_do::RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(new_kid),
@@ -5858,5 +6005,141 @@ mod security_tests {
         assert!(pol_two.default_policy.writer_recipient_kids.contains(&carol_rw));
         assert!(pol_two.default_policy.writer_recipient_kids.contains(&alice_new));
         assert!(!pol_two.default_policy.writer_recipient_kids.contains(&bob_ro));
+
+        // Wave E Round-4b (#4): Personal tenant `u<uid>` preserves owner writer policy even for
+        // personal `sr_*` volumes so sole-writer fallback still protects the owner's old wrap if a
+        // read-only viewer holds a wrap.
+        let pol_personal =
+            compute_rotation_writer_policy(&db, "u3001", 3001, "u3001", &alice_new);
+        assert!(pol_personal.default_applies_to_sysroots);
+        assert!(pol_personal.for_volume("vol-home").caller_can_write);
+        assert!(pol_personal.for_volume("sr_personal_root").caller_can_write);
+        assert_eq!(
+            pol_personal.for_volume("sr_personal_root").writer_recipient_kids,
+            vec![alice_new.clone()]
+        );
+        // Org tenants still default uncataloged `sr_*` volumes to non-writer empty policy!
+        assert!(!pol_sole.default_applies_to_sysroots);
+        assert!(!pol_sole.for_volume("sr_uncataloged_org").caller_can_write);
+    }
+
+    #[test]
+    fn wer4b_oversized_iam_revocation_never_silently_dropped() {
+        let mut db = Db::test_authority();
+        let kid = "c".repeat(96);
+        let _ = crate::db::take_failed_transaction_for_test();
+
+        // 1. Oversized `sr_*` exclusion list in `diff_and_enqueue_volume_revocations` (> 1 MiB)
+        //    automatically compacts via `exclude_sysroot_prefix: true` + explicit per-volume lost
+        //    `sr_*` rows, keeping every SQLite row `<= 1 MiB`.
+        let many_sr: Vec<String> = (0..30_000usize)
+            .map(|i| format!("sr_catalog_retained_sysroot_{i:06}"))
+            .collect();
+        let lost_sr_id = "sr_catalog_lost_000001".to_owned();
+        let mut all_sr = many_sr;
+        all_sr.push(lost_sr_id.clone());
+        let snap = OrgVolumeAccessSnapshot {
+            org_id: "org:big".into(),
+            org_slug: "big".into(),
+            all_sysroot_volume_ids: all_sr,
+            scoped_sysroots: vec![SysrootRecord {
+                id: "sr:lost".into(),
+                org_id: "org:big".into(),
+                org_slug: "big".into(),
+                namespace_id: "ns:default".into(),
+                namespace_slug: "default".into(),
+                slug: "lost".into(),
+                display_name: "Lost".into(),
+                backing: abi::sysroot::SysrootBacking::Cowfs,
+                tenant: Some("org-big".into()),
+                volume_id: Some(lost_sr_id.clone()),
+                image_ref: None,
+                do_name: None,
+                labels: BTreeMap::new(),
+                created_by: 1,
+                created_at: 0,
+            }],
+            check_generic: true,
+            entries: vec![SnapshotEntry {
+                cand: CandidatePrincipal {
+                    uid: 9001,
+                    sa_principal: None,
+                    keys: vec![ResolvedPqcKey {
+                        uid: 9001,
+                        user_id: "u-9001".into(),
+                        principal_kind: "user",
+                        key_version: 1,
+                        ml_kem_1024_pk_b64: "kem".into(),
+                        ml_dsa_87_pk_b64: "dsa".into(),
+                        kem_kid_hex: kid.clone(),
+                        dsa_kid_hex: "d".repeat(96),
+                        sa_kid: None,
+                    }],
+                },
+                before_generic: true,
+                before_srs: vec![(lost_sr_id.clone(), true)],
+            }],
+        };
+        let lost = try_diff_and_enqueue_volume_revocations(&mut db, snap).unwrap();
+        assert_eq!(lost.len(), 1);
+        let rows = list_pending_volume_revocations(&db, "org-big", None);
+        assert_eq!(rows.len(), 2, "must emit 1 compact generic row + 1 explicit lost sr_* row");
+        assert!(rows.iter().all(|r| r.payload_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES));
+        let parsed: Vec<crate::storage_do::RevokeMemberKeysCmd> = rows
+            .iter()
+            .map(|r| serde_json::from_str(&r.payload_json).unwrap())
+            .collect();
+        assert!(parsed.iter().any(|c| c.volume_id.is_none() && c.exclude_sysroot_prefix && c.exclude_volume_ids.is_empty()));
+        assert!(parsed.iter().any(|c| c.volume_id.as_ref().map(|v| v.0.as_str()) == Some(lost_sr_id.as_str())));
+        assert!(crate::db::take_failed_transaction_for_test().is_none());
+
+        // 2. Irreducibly oversized non-`sr_` exclusion list (> 1 MiB) MUST fail AND mark the
+        //    active SQLite transaction aborted instead of silently dropping the revocation!
+        let huge_non_sr: Vec<String> = (0..30_000usize)
+            .map(|i| format!("custom_non_sysroot_retained_volume_{i:06}"))
+            .collect();
+        let bad_target = LostVolumeRevocation {
+            volume_id: None,
+            exclude_volume_ids: huge_non_sr,
+            revoked_recipient_kids: vec![kid.clone()],
+        };
+        assert!(try_enqueue_member_removed_revocations(&mut db, "org-huge", &[bad_target.clone()]).is_err());
+        let ids = enqueue_member_removed_revocations(&mut db, "org-huge", &[bad_target]);
+        assert!(ids.is_empty());
+        assert!(
+            crate::db::take_failed_transaction_for_test().is_some(),
+            "enqueue_member_removed_revocations MUST abort transaction on overflow instead of silently dropping"
+        );
+        assert!(list_pending_volume_revocations(&db, "org-huge", None).is_empty());
+
+        // 3. Near-1-MiB exclusion list + multiple revoked kids adaptively chunks kids per row!
+        //    25_000 * 41B ≈ 1,025,000B (< 1 MiB); + 300 * 99B ≈ 1,055,000B (> 1 MiB).
+        let near_cap_exclude: Vec<VolumeId> = (0..25_000usize)
+            .map(|i| VolumeId(format!("custom_retained_volume_id_entry_{i:06}")))
+            .collect();
+        let multi_kids: Vec<String> = (0..300usize).map(|i| format!("{i:096x}")).collect();
+        let near_cmd = crate::storage_do::RevokeMemberKeysCmd {
+            tenant: "org-near".into(),
+            volume_id: None,
+            exclude_volume_ids: near_cap_exclude,
+            exclude_sysroot_prefix: false,
+            revoked_recipient_kids: multi_kids.clone(),
+            reason: crate::storage_do::RevocationReason::MemberRemoved,
+            replacement_recipient_kid: None,
+            handoffs: Vec::new(),
+            handoff_granter_dsa_pks_b64: Vec::new(),
+            expected_staged_handoffs: Vec::new(),
+            sole_writer_volume_ids: Vec::new(),
+            writer_policy: None,
+            defer_tenant_sweep: false,
+        };
+        let chunked_rows = plan_pending_revoke_cmd_rows(&near_cmd).unwrap();
+        assert!(chunked_rows.len() >= 2, "must adaptively split kids when combined payload > 1 MiB");
+        assert!(chunked_rows.iter().all(|r| r.len() <= MAX_PENDING_REVOCATION_ROW_BYTES));
+        let reassembled_kids: Vec<String> = chunked_rows
+            .iter()
+            .flat_map(|r| serde_json::from_str::<crate::storage_do::RevokeMemberKeysCmd>(r).unwrap().revoked_recipient_kids)
+            .collect();
+        assert_eq!(reassembled_kids, multi_kids);
     }
 }

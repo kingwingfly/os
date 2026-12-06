@@ -221,6 +221,10 @@ pub(crate) struct RotationWriterPolicy {
     /// Policy for generic (non-sysroot) tenant volumes.
     #[serde(default)]
     pub default_policy: VolumeWriterPolicy,
+    /// When `true` (personal tenant `u<uid>`), volumes prefixed with `sr_` inherit
+    /// `default_policy` instead of falling back to the org-only empty sysroot policy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default_applies_to_sysroots: bool,
     /// Explicit overrides for catalog sysroots (`sr_*`) or named volumes.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub per_volume: std::collections::BTreeMap<String, VolumeWriterPolicy>,
@@ -231,7 +235,7 @@ impl RotationWriterPolicy {
         if let Some(p) = self.per_volume.get(volume_id) {
             return p;
         }
-        if volume_id.starts_with("sr_") {
+        if volume_id.starts_with("sr_") && !self.default_applies_to_sysroots {
             static EMPTY: VolumeWriterPolicy = VolumeWriterPolicy {
                 caller_can_write: false,
                 writer_recipient_kids: Vec::new(),
@@ -253,6 +257,11 @@ pub(crate) struct RevokeMemberKeysCmd {
     /// volume access never revokes a member on a sysroot where they retain a direct grant.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_volume_ids: Vec<VolumeId>,
+    /// When `true` alongside `volume_id: None`, skip every volume ID prefixed with `sr_` without
+    /// enumerating potentially tens of thousands of catalog sysroots in `exclude_volume_ids`
+    /// (any `sr_*` sysroots that actually lost access are emitted as explicit per-volume rows).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclude_sysroot_prefix: bool,
     pub revoked_recipient_kids: Vec<String>,
     #[serde(default)]
     pub reason: RevocationReason,
@@ -2091,79 +2100,15 @@ fn migrate_wave_e_columns(db: &mut Db) {
     backfill_pack_owner_volumes(db);
 }
 
-/// H7: Best-effort backfill of `packs.owner_volume` for pre-upgrade rows (`owner_volume IS NULL`)
-/// where `volume_blocks` + `staging_pins` + `staged_blocks` collectively reference strictly one
-/// distinct `volume_id`. Un-indexed live volumes are indexed first so shared packs referenced by
-/// an un-indexed sibling volume are never misattributed to a single owner.
+/// H7: Stamp legacy/unclassified `packs.owner_volume IS NULL` rows with the sticky shared
+/// sentinel `''` (NEVER promoting single-survivor `NULL` packs to exclusive ownership, because a
+/// previously shared pack whose other volume already expired could otherwise expose foreign
+/// unreachable entries to the sole surviving volume).
 fn backfill_pack_owner_volumes(db: &mut Db) {
-    let unowned = strings(
-        db,
-        "SELECT pack_id v FROM packs WHERE owner_volume IS NULL AND status != 'deleting'",
+    db.run(
+        "UPDATE packs SET owner_volume = '' WHERE owner_volume IS NULL AND status != 'deleting'",
         vec![],
     );
-    if unowned.is_empty() {
-        return;
-    }
-    let now_ts = auth::now();
-    let unindexed = strings(
-        db,
-        "SELECT DISTINCT volume v FROM (
-           SELECT volume FROM volumes
-           UNION SELECT volume FROM snapshots
-           UNION SELECT volume FROM ro_pins WHERE expires > ?1
-           UNION SELECT volume FROM grace_pins WHERE expires > ?1
-         ) WHERE volume NOT IN (SELECT volume FROM indexed_volumes)",
-        vec![int(now_ts)],
-    );
-    for vid in unindexed {
-        ensure_volume_index(db, &VolumeId(vid));
-    }
-    for pid in unowned {
-        let owners = strings(
-            db,
-            "SELECT DISTINCT vol v FROM (
-               SELECT vb.volume AS vol
-                 FROM pack_entries e
-                 JOIN volume_blocks vb ON vb.digest = e.digest
-                WHERE e.pack_id = ?1
-               UNION
-               SELECT vb.volume AS vol
-                 FROM blocks b
-                 JOIN volume_blocks vb ON vb.digest = b.digest
-                WHERE b.pack_id = ?1
-               UNION
-               SELECT sp.volume AS vol
-                 FROM staging_pins sp
-                WHERE sp.pack_id = ?1 AND sp.volume != '__registry__'
-               UNION
-               SELECT sp.volume AS vol
-                 FROM staging_pins sp
-                 JOIN staged_blocks sb ON sb.pin = sp.id
-                 JOIN pack_entries e ON e.digest = sb.digest
-                WHERE e.pack_id = ?1 AND sp.volume != '__registry__'
-               UNION
-               SELECT sp.volume AS vol
-                 FROM staging_pins sp
-                 JOIN staged_blocks sb ON sb.pin = sp.id
-                 JOIN blocks b ON b.digest = sb.digest
-                WHERE b.pack_id = ?1 AND sp.volume != '__registry__'
-             ) LIMIT 2",
-            vec![text(&pid)],
-        );
-        if owners.len() == 1 {
-            db.run(
-                "UPDATE packs SET owner_volume = ?1 WHERE pack_id = ?2 AND owner_volume IS NULL",
-                vec![text(&owners[0]), text(&pid)],
-            );
-        } else if owners.len() > 1 {
-            // Sticky permanently-shared sentinel (`''`, distinct from `NULL` = legacy unmigrated)
-            // so expiring all but one volume can never promote a shared pack to exclusive owner.
-            db.run(
-                "UPDATE packs SET owner_volume = '' WHERE pack_id = ?1 AND owner_volume IS NULL",
-                vec![text(&pid)],
-            );
-        }
-    }
 }
 
 /// Sentinel 64-bit `min_write_epoch` stored in SQLite when a volume at `key_epoch == u32::MAX`
@@ -3451,6 +3396,9 @@ fn apply_revoke_member_keys_cmd(
         .iter()
         .map(|v| v.0.as_str())
         .collect();
+    let is_excluded = |vid: &str| {
+        excluded.contains(vid) || (cmd.exclude_sysroot_prefix && vid.starts_with("sr_"))
+    };
     let mut handled_vols: HashSet<String> = HashSet::new();
     let mut outcome = RevokeMemberKeysOutcome::default();
     if cmd.reason == RevocationReason::IdentityRotation {
@@ -3460,7 +3408,7 @@ fn apply_revoke_member_keys_cmd(
             {
                 continue;
             }
-            if excluded.contains(h.volume_id.0.as_str()) {
+            if is_excluded(h.volume_id.0.as_str()) {
                 continue;
             }
             for old_kid in &cmd.revoked_recipient_kids {
@@ -3522,7 +3470,7 @@ fn apply_revoke_member_keys_cmd(
             {
                 continue;
             }
-            if excluded.contains(expected.volume_id.as_str()) {
+            if is_excluded(expected.volume_id.as_str()) {
                 continue;
             }
             let matching_rows: Vec<StagedRow> = db
@@ -3678,7 +3626,7 @@ fn apply_revoke_member_keys_cmd(
             {
                 continue;
             }
-            if excluded.contains(row.volume_id.as_str()) {
+            if is_excluded(row.volume_id.as_str()) {
                 continue;
             }
             db.run(
@@ -3704,7 +3652,7 @@ fn apply_revoke_member_keys_cmd(
         )
     };
     for id in targets {
-        if handled_vols.contains(&id) || excluded.contains(id.as_str()) {
+        if handled_vols.contains(&id) || is_excluded(id.as_str()) {
             continue;
         }
         let vol = VolumeId(id);
@@ -3770,6 +3718,7 @@ fn apply_tenant_key_revocation(
             tenant: String::new(),
             volume_id: volume_id.cloned(),
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: revoked_recipient_kids.to_vec(),
             reason: RevocationReason::MemberRemoved,
             replacement_recipient_kid: None,
@@ -10310,6 +10259,7 @@ mod security_tests {
             tenant: "u1001".into(),
             volume_id: None,
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![alice_old.kem_kid_hex.clone()],
             reason: RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(alice_new.kem_kid_hex.clone()),
@@ -10402,6 +10352,7 @@ mod security_tests {
             tenant: "u1001".into(),
             volume_id: Some(sole_vol.clone()),
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![alice_new.kem_kid_hex.clone()],
             reason: RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(alice_v3.kem_kid_hex.clone()),
@@ -10811,6 +10762,7 @@ mod security_tests {
             tenant: "org-acme".into(),
             volume_id: None,
             exclude_volume_ids: vec![sr_keep.clone()],
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![bob.kem_kid_hex.clone()],
             reason: RevocationReason::MemberRemoved,
             replacement_recipient_kid: None,
@@ -11679,6 +11631,7 @@ mod security_tests {
             tenant: "org-acme".into(),
             volume_id: None,
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![alice_old.kem_kid_hex.clone()],
             reason: RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(alice_new.kem_kid_hex.clone()),
@@ -12895,6 +12848,7 @@ mod security_tests {
             tenant: "u40".into(),
             volume_id: None,
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![old_id.kem_kid_hex.clone()],
             reason: RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(new_id.kem_kid_hex.clone()),
@@ -13092,6 +13046,7 @@ mod security_tests {
                 tenant: "u41".into(),
                 volume_id: None,
                 exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![old_id.kem_kid_hex.clone()],
                 reason: RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(new_id.kem_kid_hex.clone()),
@@ -13516,15 +13471,34 @@ mod security_tests {
                 vec![text(pid)],
             )
         };
-        assert_eq!(owner_of(&p_solo_vb).as_deref(), Some("vol-1"));
-        assert_eq!(owner_of(&p_solo_stage).as_deref(), Some("vol-2"));
+        // Wave E Round-4b (#9): NEVER promote legacy/unclassified `owner_volume IS NULL` packs to
+        // exclusive ownership via single-survivor backfill — stamp every non-deleting `NULL` pack
+        // with the sticky shared sentinel `''` so a previously shared pack whose first owner
+        // expired before migration can never expose foreign unreachable entries!
+        assert_eq!(
+            owner_of(&p_solo_vb).as_deref(),
+            Some(""),
+            "single-survivor legacy NULL pack must NOT be promoted to exclusive owner"
+        );
+        assert_eq!(
+            owner_of(&p_solo_stage).as_deref(),
+            Some(""),
+            "single-staging legacy NULL pack must NOT be promoted to exclusive owner"
+        );
         assert_eq!(
             owner_of(&p_shared).as_deref(),
             Some(""),
             "shared pack must be stamped with sticky '' sentinel"
         );
+        assert_eq!(
+            owner_of(&p_orphan).as_deref(),
+            Some(""),
+            "unreferenced legacy NULL pack must be stamped with sticky '' sentinel"
+        );
+        assert!(!is_exclusive_pack_owner(&db, &p_solo_vb, &VolumeId("vol-1".into()), ts));
+        assert!(!is_exclusive_pack_owner(&db, &p_solo_stage, &VolumeId("vol-2".into()), ts));
         assert!(!is_exclusive_pack_owner(&db, &p_shared, &VolumeId("vol-1".into()), ts));
-        assert_eq!(owner_of(&p_orphan), None, "unreferenced pack must stay NULL");
+        assert!(!is_exclusive_pack_owner(&db, &p_orphan, &VolumeId("vol-1".into()), ts));
     }
 
     #[test]
@@ -13856,6 +13830,7 @@ mod security_tests {
                 tenant: "org-max".into(),
                 volume_id: None,
                 exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![alice.kem_kid_hex.clone()],
                 reason: RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(alice_new.kem_kid_hex.clone()),
@@ -14257,6 +14232,7 @@ mod security_tests {
                 tenant: "org-b2".into(),
                 volume_id: Some(vol.clone()),
                 exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![alice_old.kem_kid_hex.clone()],
                 reason: RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(alice_new.kem_kid_hex.clone()),
@@ -14275,6 +14251,7 @@ mod security_tests {
                 tenant: "org-b2".into(),
                 volume_id: Some(vol.clone()),
                 exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![bob_old.kem_kid_hex.clone()],
                 reason: RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(bob_new.kem_kid_hex.clone()),
@@ -14447,6 +14424,7 @@ mod security_tests {
                     carol_rw.kem_kid_hex.clone(),
                 ],
             },
+            default_applies_to_sysroots: false,
             per_volume: per_vol,
         };
         apply_revoke_member_keys_cmd(
@@ -14455,6 +14433,7 @@ mod security_tests {
                 tenant: "org-hc".into(),
                 volume_id: None,
                 exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![alice_old.kem_kid_hex.clone()],
                 reason: RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(alice_new.kem_kid_hex.clone()),
@@ -14601,6 +14580,7 @@ mod security_tests {
             tenant: "u49".into(),
             volume_id: None,
             exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
             revoked_recipient_kids: vec![old_id.kem_kid_hex.clone()],
             reason: RevocationReason::IdentityRotation,
             replacement_recipient_kid: Some(new_id.kem_kid_hex.clone()),
@@ -14632,6 +14612,7 @@ mod security_tests {
                 tenant: "u49".into(),
                 volume_id: None,
                 exclude_volume_ids: Vec::new(),
+            exclude_sysroot_prefix: false,
                 revoked_recipient_kids: vec![old_id.kem_kid_hex.clone()],
                 reason: RevocationReason::IdentityRotation,
                 replacement_recipient_kid: Some(new_id.kem_kid_hex.clone()),

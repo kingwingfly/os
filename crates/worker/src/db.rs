@@ -200,6 +200,17 @@ fn fail(error: Error) {
     });
 }
 
+/// Mark the active SQLite transaction failed so `transact` rolls back all writes and returns an
+/// error instead of committing partially (used when a mandatory durable outbox row cannot fit).
+pub(crate) fn abort_transaction(message: &str) {
+    fail(Error::RustError(message.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_failed_transaction_for_test() -> Option<String> {
+    FAILED.with(|f| f.borrow_mut().take())
+}
+
 /// Idempotently add `column` (`decl`) to `table` if it does not already exist.
 pub(crate) fn ensure_column(sql: &SqlStorage, table: &str, column: &str, decl: &str) -> Result<()> {
     #[derive(Deserialize)]

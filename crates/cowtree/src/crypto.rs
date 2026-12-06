@@ -593,6 +593,72 @@ pub fn open_encrypted_pack_block_with_keyring(
     }
 }
 
+/// Decrypt a stored `COWP` v2 pack block strictly under the caller-declared `(expected_lineage,
+/// expected_epoch)` pair — NEVER falling back to another lineage at the same epoch in `keyring`.
+#[allow(clippy::too_many_arguments)]
+pub fn open_encrypted_pack_block_exact(
+    keyring: &LineageKeyring,
+    expected_lineage: LineageId,
+    expected_epoch: KeyEpoch,
+    expected_digest: &CasDigest,
+    expected_ordinal: Option<u64>,
+    flags: u16,
+    raw_len: u32,
+    stored_payload: &[u8],
+) -> Result<Vec<u8>> {
+    if flags & !PACK_KNOWN_FLAGS != 0
+        || flags & PACK_FLAG_COMPRESSED != 0
+        || flags & PACK_FLAG_ENC_AES256GCM == 0
+        || raw_len != 0
+    {
+        return Err(Errno::EIO);
+    }
+    let min_len = PACK_ENC_FRAMING_BYTES as usize + 1;
+    let max_len = EXTENT_MAX_BYTES as usize + PACK_ENC_FRAMING_BYTES as usize;
+    if stored_payload.len() < min_len || stored_payload.len() > max_len {
+        return Err(Errno::EIO);
+    }
+    if &sha384(stored_payload) != expected_digest {
+        return Err(Errno::EIO);
+    }
+    let salt_len = PACK_ENC_SALT_BYTES as usize;
+    let ord_end = salt_len + PACK_ENC_ORDINAL_BYTES as usize;
+    let pack_salt: [u8; PACK_ENC_SALT_BYTES as usize] = stored_payload[..salt_len]
+        .try_into()
+        .map_err(|_| Errno::EIO)?;
+    let stored_ordinal = u64::from_be_bytes(
+        stored_payload[salt_len..ord_end]
+            .try_into()
+            .map_err(|_| Errno::EIO)?,
+    );
+    if let Some(exp) = expected_ordinal
+        && stored_ordinal != exp
+    {
+        return Err(Errno::EIO);
+    }
+    let dek = keyring
+        .get(&expected_lineage, expected_epoch)
+        .ok_or(Errno::EACCES)?;
+    let k_pack = derive_pack_key(dek, expected_lineage, expected_epoch, &pack_salt)?;
+    let aad = pack_block_aad(
+        expected_lineage,
+        expected_epoch,
+        &pack_salt,
+        stored_ordinal,
+        flags,
+    );
+    let nonce = Nonce::from(pack_block_nonce(stored_ordinal));
+    let ct = &stored_payload[ord_end..];
+    let cipher = <Aes256Gcm as KeyInit>::new((&*k_pack).into());
+    let pt = cipher
+        .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+        .map_err(|_| Errno::EIO)?;
+    if pt.is_empty() || pt.len() > EXTENT_MAX_BYTES as usize {
+        return Err(Errno::EIO);
+    }
+    Ok(pt)
+}
+
 /// Shared symmetric Option 2 encryption hook for `CowTree` and `CowFs` mounts.
 ///
 /// Wraps `Option<Arc<LineageKeyring>>`, an active `(LineageId, KeyEpoch)` write/fast-path-read
@@ -794,6 +860,41 @@ impl VolumeCryptoContext {
                 )
             }
         }
+    }
+
+    /// Verify `SHA-384` and decrypt a stored encrypted `COWP` v2 block payload strictly under the
+    /// pack trailer's declared `(expected_lineage, expected_epoch)` — never accepting ciphertext
+    /// authenticated under a different same-epoch lineage in the keyring.
+    pub fn open_block_for_lineage_epoch(
+        &self,
+        expected_digest: &CasDigest,
+        loc: &BlockLoc,
+        stored_payload: &[u8],
+        expected_lineage: LineageId,
+        expected_epoch: KeyEpoch,
+        expected_ordinal: Option<u64>,
+    ) -> Result<Vec<u8>> {
+        loc.validate()?;
+        if stored_payload.len() != loc.len as usize {
+            return Err(Errno::EIO);
+        }
+        if !self.mode.is_encrypted() {
+            return Err(Errno::EIO);
+        }
+        if loc.flags & PACK_FLAG_ENC_AES256GCM == 0 || loc.raw_len != 0 {
+            return Err(Errno::EIO);
+        }
+        let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+        open_encrypted_pack_block_exact(
+            kr,
+            expected_lineage,
+            expected_epoch,
+            expected_digest,
+            expected_ordinal,
+            loc.flags,
+            loc.raw_len,
+            stored_payload,
+        )
     }
 }
 
