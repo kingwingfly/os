@@ -2,17 +2,20 @@
 //! An upload holds a quota reservation until the DO accepts the trailer under a live lease.
 use crate::{
     resources::{self, IoRequest},
-    storage_do::{self, Action, Command, Grant, VResult, pack_key},
+    storage_do::{
+        self, Action, BeginReply, Command, Grant, VResult, VolErr, VolResult, pack_key,
+        validate_pack_for_encryption,
+    },
 };
 use abi::{Errno, remote_volume as w};
 use cowtree::{
-    CasDigest, PackId, PackIndexEntry, VolumeId, digest_from_hex,
+    CasDigest, PackId, PackIndexEntry, VolumeEncryptionMeta, VolumeId, digest_from_hex,
     pack::{PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer_bytes},
 };
 use futures_util::{StreamExt, TryStreamExt};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha384};
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use worker::*;
 
 fn io(_: worker::Error) -> Errno {
@@ -110,7 +113,7 @@ async fn storage(
     g: &Grant,
     v: &VolumeId,
     action: Action,
-) -> VResult<Response> {
+) -> VolResult<Response> {
     let cmd = Command {
         grant: g.clone(),
         volume: v.clone(),
@@ -131,11 +134,11 @@ async fn storage(
         .await
         .map_err(io)?;
     if r.status_code() >= 400 {
-        return Err(r
+        let err = r
             .json::<w::VolumeError>()
             .await
-            .map(|e| e.errno)
-            .unwrap_or(Errno::EIO));
+            .unwrap_or_else(|_| w::VolumeError::new(Errno::EIO));
+        return Err(VolErr(err));
     }
     Ok(r)
 }
@@ -145,12 +148,152 @@ async fn meta<T: DeserializeOwned>(
     g: &Grant,
     v: &VolumeId,
     action: Action,
-) -> VResult<T> {
+) -> VolResult<T> {
     storage(req, env, g, v, action)
         .await?
         .json()
         .await
-        .map_err(io)
+        .map_err(|e| VolErr::new(io(e)))
+}
+
+/// Active authorized member public key entry returned by `GET /api/volumes/members-keys`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeMemberKey {
+    pub uid: u32,
+    pub user_id: String,
+    pub principal_kind: String,
+    pub key_version: u32,
+    pub ml_kem_1024_pk_b64: String,
+    pub kem_kid_hex: String,
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_kid: Option<String>,
+}
+
+/// Signing-only (`ML-DSA-87`) granter entry for verifying active or pre-revocation `DekWrapV2`
+/// signatures before rotating a volume's key epoch. Never carries an `ML-KEM-1024` encapsulation
+/// key so writers cannot accidentally wrap a new DEK to a revoked principal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeGranterKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    pub user_id: String,
+    pub principal_kind: String,
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeMembersKeysResponse {
+    pub volume: String,
+    pub tenant: String,
+    pub members: Vec<VolumeMemberKey>,
+    #[serde(default)]
+    pub granters: Vec<VolumeGranterKey>,
+}
+
+pub(crate) fn filter_revoked_member_keys(
+    mut payload: VolumeMembersKeysResponse,
+    revoked_kids: &[String],
+) -> VolumeMembersKeysResponse {
+    if revoked_kids.is_empty() {
+        return payload;
+    }
+    let revoked: HashSet<&str> = revoked_kids.iter().map(String::as_str).collect();
+    let mut active_members = Vec::with_capacity(payload.members.len());
+    let mut newly_revoked_granters = Vec::new();
+    for m in payload.members {
+        if revoked.contains(m.kem_kid_hex.as_str()) {
+            newly_revoked_granters.push(VolumeGranterKey {
+                uid: Some(m.uid),
+                user_id: m.user_id,
+                principal_kind: m.principal_kind,
+                ml_dsa_87_pk_b64: m.ml_dsa_87_pk_b64,
+                dsa_kid_hex: m.dsa_kid_hex,
+                active: false,
+            });
+        } else {
+            active_members.push(m);
+        }
+    }
+    let active_dsa_kids: HashSet<String> = active_members
+        .iter()
+        .map(|m| m.dsa_kid_hex.clone())
+        .collect();
+    let mut seen_granters: HashSet<String> = HashSet::new();
+    let mut granters = Vec::with_capacity(payload.granters.len() + newly_revoked_granters.len());
+    for mut g in payload.granters {
+        if !active_dsa_kids.contains(&g.dsa_kid_hex) {
+            g.active = false;
+        }
+        if seen_granters.insert(g.dsa_kid_hex.clone()) {
+            granters.push(g);
+        }
+    }
+    for g in newly_revoked_granters {
+        if seen_granters.insert(g.dsa_kid_hex.clone()) {
+            granters.push(g);
+        }
+    }
+    payload.members = active_members;
+    payload.granters = granters;
+    payload
+}
+
+async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
+    let url = req.url().map_err(io)?;
+    let volume = url
+        .query_pairs()
+        .find_map(|(k, v)| (k == "volume" && !v.is_empty()).then(|| v.into_owned()))
+        .ok_or(Errno::EINVAL)?;
+    if !abi::auth_v2::valid_id(&volume) {
+        return Err(Errno::EINVAL.into());
+    }
+    if let Some(hdr_vol) = header(req, "X-OS-Volume")?.filter(|s| !s.is_empty())
+        && hdr_vol != volume
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    let grant = verify_with_volume(req, env, Some(&volume)).await?;
+    if (!grant.can_read && !grant.can_write) || !grant.scope.allows_volume(&volume, false) {
+        return Err(Errno::EACCES.into());
+    }
+    let sub = internal(
+        req,
+        "https://authority/internal/service-auth/volume-members-keys",
+        None,
+        Some(&volume),
+    )?;
+    let mut resp = env
+        .durable_object("AUTHORITY")
+        .map_err(io)?
+        .get_by_name("filesystem")
+        .map_err(io)?
+        .fetch_with_request(sub)
+        .await
+        .map_err(io)?;
+    if resp.status_code() == 403 {
+        return Err(Errno::EACCES.into());
+    }
+    if resp.status_code() == 400 {
+        return Err(Errno::EINVAL.into());
+    }
+    if resp.status_code() != 200 {
+        return Err(Errno::EIO.into());
+    }
+    let directory: VolumeMembersKeysResponse = resp.json().await.map_err(io)?;
+    let revoked_kids: Vec<String> = meta(
+        req,
+        env,
+        &grant,
+        &VolumeId(volume),
+        Action::RevokedKids,
+    )
+    .await?;
+    let filtered = filter_revoked_member_keys(directory, &revoked_kids);
+    Response::from_json(&filtered).map_err(|e| VolErr::new(io(e)))
 }
 const IO_SLICE: u64 = 64 * 1024;
 
@@ -225,24 +368,30 @@ async fn paced_stream(
 pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
     match route(&mut req, env).await {
         Ok(r) => Ok(r),
-        Err(e) => storage_do::error(e),
+        Err(e) => storage_do::volume_error(e.0),
     }
 }
-async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
+async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
     let path = req.path();
+    if path == "/api/volumes/members-keys" {
+        if req.method() != Method::Get {
+            return Err(Errno::EINVAL.into());
+        }
+        return members_keys(req, env).await;
+    }
     if path == "/api/volumes/rpc" && req.method() == Method::Post {
         if header(req, "Content-Length")?
             .and_then(|s| s.parse::<usize>().ok())
             .is_some_and(|n| n > w::CONTROL_BODY_MAX)
         {
-            return Err(Errno::EFBIG);
+            return Err(Errno::EFBIG.into());
         }
         let mut stream = req.stream().map_err(|_| Errno::EINVAL)?;
         let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(io)?;
             if buf.len() + chunk.len() > w::CONTROL_BODY_MAX {
-                return Err(Errno::EFBIG);
+                return Err(Errno::EFBIG.into());
             }
             buf.extend(chunk);
         }
@@ -250,7 +399,7 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
         let mut grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
         let destination = match &rpc.call {
             w::Operation::Fork { .. } if !grant.can_read || !grant.can_write => {
-                return Err(Errno::EACCES);
+                return Err(Errno::EACCES.into());
             }
             w::Operation::Fork { request } => Some(request.new_volume.0.clone()),
             w::Operation::AttachRw {
@@ -271,13 +420,13 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
                 }
                 Err(Errno::EACCES) | Ok(_) if matches!(rpc.call, w::Operation::AttachRw { .. }) => {
                 }
-                Err(e) => return Err(e),
-                Ok(_) => return Err(Errno::EACCES),
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(Errno::EACCES.into()),
             }
         }
         let action = Action::Rpc(rpc.call);
         if !grant.permits(&rpc.volume, &action) {
-            return Err(Errno::EACCES);
+            return Err(Errno::EACCES.into());
         }
         return storage(req, env, &grant, &rpc.volume, action).await;
     }
@@ -293,12 +442,12 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
         || (matches!(req.method(), Method::Get | Method::Head) && !grant.can_read)
         || !grant.scope.allows_volume(&v.0, req.method() == Method::Put)
     {
-        return Err(Errno::EACCES);
+        return Err(Errno::EACCES.into());
     }
     match req.method() {
         Method::Put => upload(req, env, &grant, &v, &id).await,
         Method::Get | Method::Head => download(req, env, &grant, &v, &id).await,
-        _ => Err(Errno::EINVAL),
+        _ => Err(Errno::EINVAL.into()),
     }
 }
 async fn upload(
@@ -307,13 +456,13 @@ async fn upload(
     g: &Grant,
     v: &VolumeId,
     p: &PackId,
-) -> VResult<Response> {
+) -> VolResult<Response> {
     let size = header(req, "Content-Length")?
         .ok_or(Errno::EINVAL)?
         .parse::<u64>()
         .map_err(|_| Errno::EINVAL)?;
     if size > w::PACK_MAX_BYTES as u64 {
-        return Err(Errno::EFBIG);
+        return Err(Errno::EFBIG.into());
     }
     let fence = |name| {
         header(req, name)?
@@ -325,7 +474,7 @@ async fn upload(
         incarnation: fence("X-OS-Incarnation")?,
         fence: fence("X-OS-Fence")?,
     };
-    let id: String = meta(
+    let begin: BeginReply = meta(
         req,
         env,
         g,
@@ -337,7 +486,9 @@ async fn upload(
         },
     )
     .await?;
-    let result = async {
+    let id = begin.id;
+    let encryption = begin.encryption;
+    let result: VolResult<Response> = async {
         let bucket = env.bucket("FILES").map_err(io)?;
         let key = pack_key(&g.tenant, p);
         let expected = digest_from_hex(&p.0)?;
@@ -355,9 +506,10 @@ async fn upload(
             .map_err(io)?;
         let actual: [u8; 48] = hash.take().finalize().into();
         if CasDigest(actual) != expected {
-            return Err(Errno::EIO);
+            return Err(Errno::EIO.into());
         }
-        let (key_epoch, entries) = verified_entries(&bucket, &key, size as u32).await?;
+        let (key_epoch, entries) =
+            verified_entries(&bucket, &key, size as u32, &encryption).await?;
         storage(
             req,
             env,
@@ -433,19 +585,24 @@ async fn verified_entries(
     bucket: &Bucket,
     key: &str,
     size: u32,
-) -> VResult<(cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
+    encryption: &VolumeEncryptionMeta,
+) -> VolResult<(cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
     let (payload, key_epoch, entries) = verified_trailer(bucket, key, size).await?;
+    // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, and writer
+    // `key_epoch` BEFORE streaming the payload back from R2 (`Action::Seal` also re-checks under
+    // the authoritative DO SQLite lock).
+    validate_pack_for_encryption(encryption, key_epoch, &entries)?;
     // The index authenticates locations. Independently authenticate the actual block content
     // before admitting those locations. Read the payload in a single streaming R2 request.
     let mut offset = 0;
     for e in &entries {
         if e.offset != offset || e.len == 0 {
-            return Err(Errno::EIO);
+            return Err(Errno::EIO.into());
         }
         offset = offset.checked_add(e.len).ok_or(Errno::EIO)?;
     }
     if offset != payload {
-        return Err(Errno::EIO);
+        return Err(Errno::EIO.into());
     }
     if payload > 0 {
         let obj = range(bucket, key, 0, payload).await?;
@@ -463,7 +620,7 @@ async fn verified_entries(
                 if seen == e.len as usize {
                     let actual: [u8; 48] = std::mem::take(&mut block).finalize().into();
                     if CasDigest(actual) != e.digest {
-                        return Err(Errno::EIO);
+                        return Err(Errno::EIO.into());
                     }
                     index += 1;
                     seen = 0;
@@ -471,7 +628,7 @@ async fn verified_entries(
             }
         }
         if index != entries.len() || seen != 0 {
-            return Err(Errno::EIO);
+            return Err(Errno::EIO.into());
         }
     }
     Ok((key_epoch, entries))
@@ -482,7 +639,7 @@ async fn download(
     g: &Grant,
     v: &VolumeId,
     p: &PackId,
-) -> VResult<Response> {
+) -> VolResult<Response> {
     let requested_range = header(req, "Range")?;
     let size: u64 = meta(
         req,

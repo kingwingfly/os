@@ -936,6 +936,13 @@ pub async fn internal(
                                 )
                                 .allowed
                             });
+                        let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
+                            crate::tenancy::resolve_caller_pqc_keys(db, &cred);
+                        let allow_public_unencrypted = tg.is_sysroot
+                            || (tg.admin
+                                && asked_volume
+                                    .as_deref()
+                                    .is_some_and(crate::storage_do::is_public_unencrypted_volume_id));
                         Some(crate::storage_do::Grant {
                             tenant_admin,
                             can_read: tg.volume_read,
@@ -948,10 +955,69 @@ pub async fn internal(
                             owner: cred.token,
                             scope,
                             admin: tg.admin,
+                            kem_kid_hex,
+                            dsa_kid_hex,
+                            ml_dsa_87_pk_b64,
+                            caller_keys,
+                            allow_public_unencrypted,
                         })
                     });
                 match grant {
                     Some(g) => Reply::ok(json!(g)),
+                    None => crate::api::errno_reply(&Errno::EACCES.into()),
+                }
+            })?
+        }
+        "/internal/service-auth/volume-members-keys" => {
+            let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
+            let instance = req.headers().get("X-OS-Instance")?;
+            let asked_tenant = req.headers().get("X-OS-Tenant")?;
+            let asked_volume = req
+                .headers()
+                .get("X-OS-Volume")?
+                .filter(|s| !s.is_empty());
+            let has_cookie = key.is_some() || guest.is_some();
+            let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
+            crate::api::run(state, move |db| {
+                let Some(vol_id) = asked_volume.as_deref() else {
+                    return crate::api::errno_reply(&Errno::EINVAL.into());
+                };
+                if !abi::auth_v2::valid_id(vol_id) {
+                    return crate::api::errno_reply(&Errno::EINVAL.into());
+                }
+                let result =
+                    resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
+                        let mut scope = cred.scope()?;
+                        if !scope.volumes
+                            || cred.job().is_some()
+                            || cred.instance_id().is_none()
+                            || os_core::permissions::is_guest_id(cred.uid)
+                            || cred.check_instance(instance.as_deref()).is_err()
+                        {
+                            return None;
+                        }
+                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let sa_p = cred.sa_principal();
+                        let tg = crate::tenancy::authorize_tenant(
+                            db,
+                            cred.uid,
+                            cred.is_node(),
+                            sa_p.as_deref(),
+                            &mut scope,
+                            cred.ns.strip_prefix("session."),
+                            asked_tenant.as_deref(),
+                            allow_other,
+                            crate::tenancy::TenantService::Volume {
+                                volume_id: Some(vol_id),
+                            },
+                        )?;
+                        if !tg.volume_read && !tg.volume_write {
+                            return None;
+                        }
+                        crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol_id)
+                    });
+                match result {
+                    Some(dir) => Reply::ok(json!(dir)),
                     None => crate::api::errno_reply(&Errno::EACCES.into()),
                 }
             })?
@@ -2423,6 +2489,11 @@ pub(crate) fn verify_registry_bearer_db(
                 owner: format!("pat:{}", pat.id),
                 scope,
                 admin: tg.admin,
+                kem_kid_hex: None,
+                dsa_kid_hex: None,
+                ml_dsa_87_pk_b64: None,
+                caller_keys: Vec::new(),
+                allow_public_unencrypted: false,
             }))
         }
         (Some(ns), Some(cred_hash)) => {
@@ -2487,6 +2558,11 @@ pub(crate) fn verify_registry_bearer_db(
                 owner: cred.token,
                 scope,
                 admin: tg.admin,
+                kem_kid_hex: None,
+                dsa_kid_hex: None,
+                ml_dsa_87_pk_b64: None,
+                caller_keys: Vec::new(),
+                allow_public_unencrypted: false,
             }))
         }
         _ => Reply::error("unauthorized", 401),

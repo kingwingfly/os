@@ -2645,33 +2645,34 @@ pub async fn handle_org_route(
             let Ok(body) = req.json::<PatchServiceAccountReq>().await else {
                 return Ok(Some(Reply::error("Invalid patch service account request", 400)));
             };
-            api::run(state, move |db| {
+            let (reply, revoke_plan) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let Some(mut sa) = get_service_account(db, &org.id, &sa_slug) else {
-                    return Reply::error("Service account not found", 404);
+                    return ((Reply::error("Service account not found", 404), None), false);
                 };
+                let was_disabled = sa.disabled;
                 if let Some(d) = body.disabled {
                     sa.disabled = d;
                 }
                 if let Some(ref dn) = body.display_name {
                     match clean_display_name(dn, &sa.slug) {
                         Ok(v) => sa.display_name = v,
-                        Err(r) => return r,
+                        Err(r) => return ((r, None), false),
                     }
                 }
                 if let Some(ref desc) = body.description {
                     let t = desc.trim();
                     if t.len() > MAX_DESCRIPTION_LEN || t.chars().any(|c| c.is_control()) {
-                        return Reply::error("Invalid description", 400);
+                        return ((Reply::error("Invalid description", 400), None), false);
                     }
                     sa.description = t.to_owned();
                 }
@@ -2685,9 +2686,19 @@ pub async fn handle_org_route(
                     ],
                 );
                 let mut revoked = 0usize;
+                let mut plan = None;
                 if sa.disabled {
                     revoked = revoke_sa_credentials(db, &sa.id);
                     let _ = bump_policy_epoch(db, &org.id);
+                    if !was_disabled {
+                        let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
+                        let keys = crate::tenancy::sa_pqc_keys(db, &sa.id, true, false);
+                        crate::tenancy::record_resolved_keys_history(db, &tenant, &keys);
+                        let kids: Vec<String> = keys.into_iter().map(|k| k.kem_kid_hex).collect();
+                        if !kids.is_empty() {
+                            plan = Some((tenant, kids));
+                        }
+                    }
                 }
                 let actor = caller_actor_principal(&caller);
                 record_audit(
@@ -2700,26 +2711,40 @@ pub async fn handle_org_route(
                     "allow",
                     &format!("disabled={} revoked={revoked}", sa.disabled),
                 );
-                Reply::ok(json!({ "service_account": sa, "revoked_credentials": revoked }))
-            })
+                (
+                    (
+                        Reply::ok(json!({ "service_account": sa, "revoked_credentials": revoked })),
+                        plan,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some((tenant, kids)) = revoke_plan {
+                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            }
+            Ok(reply)
         }
 
         (Method::Delete, ["service-accounts", sa_slug]) => {
             let sa_slug = (*sa_slug).to_owned();
-            api::run(state, move |db| {
+            let (reply, revoke_plan) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
-                    return Reply::error("Service account not found", 404);
+                    return ((Reply::error("Service account not found", 404), None), false);
                 };
+                let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
+                let all_keys = crate::tenancy::sa_pqc_keys(db, &sa.id, true, true);
+                crate::tenancy::record_resolved_keys_history(db, &tenant, &all_keys);
+                let kids: Vec<String> = all_keys.into_iter().map(|k| k.kem_kid_hex).collect();
                 let revoked = revoke_sa_credentials(db, &sa.id);
                 db.run("DELETE FROM service_account_keys WHERE sa_id = ?", vec![text(&sa.id)]);
                 db.run("DELETE FROM workload_identity_bindings WHERE sa_id = ?", vec![text(&sa.id)]);
@@ -2728,8 +2753,19 @@ pub async fn handle_org_route(
                 let epoch = bump_policy_epoch(db, &org.id);
                 let actor = caller_actor_principal(&caller);
                 record_audit(db, &org.id, caller.uid, &actor, "sa.delete", &sa.id, "allow", &format!("revoked={revoked}"));
-                Reply::ok(json!({ "deleted": sa.id, "revoked_credentials": revoked, "policy_epoch": epoch }))
-            })
+                let plan = (!kids.is_empty()).then_some((tenant, kids));
+                (
+                    (
+                        Reply::ok(json!({ "deleted": sa.id, "revoked_credentials": revoked, "policy_epoch": epoch })),
+                        plan,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some((tenant, kids)) = revoke_plan {
+                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            }
+            Ok(reply)
         }
 
         // -------------------------------------------------------------------
@@ -2861,20 +2897,33 @@ pub async fn handle_org_route(
         (Method::Delete, ["service-accounts", sa_slug, "keys", kid]) => {
             let sa_slug = (*sa_slug).to_owned();
             let kid = (*kid).to_owned();
-            api::run(state, move |db| {
+            let (reply, revoke_plan) = crate::db::transact(state, move |db| {
                 let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
                     Ok(c) => c,
-                    Err(r) => return r,
+                    Err(r) => return ((r, None), false),
                 };
                 let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
-                    return Reply::error("Organization not found", 404);
+                    return ((Reply::error("Organization not found", 404), None), false);
                 };
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "iam.serviceAccounts.manage", true) {
-                    return r;
+                    return ((r, None), false);
                 }
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
-                    return Reply::error("Service account not found", 404);
+                    return ((Reply::error("Service account not found", 404), None), false);
                 };
+                let tenant = os_cloud_iam::tenancy::org_tenant_name(&org.slug);
+                let plan = crate::tenancy::sa_pqc_key_by_kid(db, &sa.id, &kid).map(|k| {
+                    crate::tenancy::record_granter_key_history(
+                        db,
+                        &tenant,
+                        Some(k.uid),
+                        &k.user_id,
+                        k.principal_kind,
+                        &k.ml_dsa_87_pk_b64,
+                        &k.dsa_kid_hex,
+                    );
+                    (tenant, vec![k.kem_kid_hex])
+                });
                 db.run(
                     "UPDATE service_account_keys SET revoked = 1 WHERE kid = ? AND sa_id = ?",
                     vec![text(&kid), text(&sa.id)],
@@ -2883,8 +2932,18 @@ pub async fn handle_org_route(
                 let epoch = bump_policy_epoch(db, &org.id);
                 let actor = caller_actor_principal(&caller);
                 record_audit(db, &org.id, caller.uid, &actor, "sa.key.revoke", &sa.id, "allow", &format!("kid={kid} revoked={revoked}"));
-                Reply::ok(json!({ "revoked_kid": kid, "revoked_credentials": revoked, "policy_epoch": epoch }))
-            })
+                (
+                    (
+                        Reply::ok(json!({ "revoked_kid": kid, "revoked_credentials": revoked, "policy_epoch": epoch })),
+                        plan,
+                    ),
+                    true,
+                )
+            })?;
+            if let Some((tenant, kids)) = revoke_plan {
+                crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+            }
+            Ok(reply)
         }
 
         // -------------------------------------------------------------------

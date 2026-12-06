@@ -659,16 +659,45 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 return Ok(Reply::error("Invalid identity rotation request", 400));
             };
             let session_secret = env.secret("SESSION_SECRET")?.to_string();
-            run(state, move |db| {
-                cloud_auth_rotate_identity_db(
+            let (reply, revoke_plan) = transact(state, move |db| {
+                let before = key
+                    .as_deref()
+                    .filter(|k| auth::signed_in(db, Some(k)))
+                    .and_then(|k| {
+                        let who = auth::identity(db, Some(k));
+                        let old_key = crate::tenancy::user_pqc_key_any_lock(db, who.id)?;
+                        let mut tenants = vec![format!("u{}", who.id)];
+                        tenants.extend(crate::tenancy::user_org_tenants(db, who.id));
+                        Some((who.id, old_key.kem_kid_hex, tenants))
+                    });
+                let reply = cloud_auth_rotate_identity_db(
                     db,
                     key.as_deref(),
                     &origin,
                     &session_secret,
                     https,
                     body,
-                )
-            })
+                );
+                let commit = reply.commit;
+                let plan = if reply.status == 200
+                    && let Some((uid, old_kem_kid, tenants)) = before
+                {
+                    let new_kem_kid =
+                        crate::tenancy::user_pqc_key_any_lock(db, uid).map(|k| k.kem_kid_hex);
+                    (new_kem_kid.as_deref() != Some(old_kem_kid.as_str()))
+                        .then_some((old_kem_kid, tenants))
+                } else {
+                    None
+                };
+                ((reply, plan), commit)
+            })?;
+            if let Some((old_kem_kid, tenants)) = revoke_plan {
+                let kids = [old_kem_kid];
+                for tenant in tenants {
+                    crate::storage_do::notify_revoke_member_keys(env, &tenant, None, &kids).await?;
+                }
+            }
+            Ok(reply)
         }
         (Method::Post, "/api/cloud-auth/sudo") => {
             if auth::limited(req, env, "sudo").await? {
@@ -737,6 +766,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             | "/internal/service-auth/exchange-bootstrap"
             | "/internal/service-auth/revoke-node"
             | "/internal/service-auth/verify-volume"
+            | "/internal/service-auth/volume-members-keys"
             | "/internal/service-auth/verify-cluster"
             | "/internal/service-auth/verify-cluster-batch"
             | "/internal/service-auth/verify-net"
@@ -3130,6 +3160,27 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     ) else {
         return Reply::error("Failed to seal recovery key slot", 500).keep();
     };
+    if let (Some(old_kem_b64), Some(old_dsa_b64)) = (
+        pqc.ml_kem_1024_pk_b64.as_deref(),
+        pqc.ml_dsa_87_pk_b64.as_deref(),
+    ) && let Some((_old_kem_kid, old_dsa_kid)) =
+        crate::tenancy::parse_pqc_key_pair(old_kem_b64, old_dsa_b64)
+        && old_dsa_b64 != req.ml_dsa_87_pk_b64
+    {
+        let mut tenants = vec![format!("u{}", who.id)];
+        tenants.extend(crate::tenancy::user_org_tenants(db, who.id));
+        for tenant in tenants {
+            crate::tenancy::record_granter_key_history(
+                db,
+                &tenant,
+                Some(who.id),
+                &pqc.user_id,
+                "user",
+                old_dsa_b64,
+                &old_dsa_kid,
+            );
+        }
+    }
     pqc.key_version = expected_next_ver;
     pqc.ml_kem_1024_pk_b64 = Some(req.ml_kem_1024_pk_b64.clone());
     pqc.ml_dsa_87_pk_b64 = Some(req.ml_dsa_87_pk_b64.clone());

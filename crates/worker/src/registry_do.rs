@@ -1222,6 +1222,11 @@ mod security_tests {
             volume_generation: None,
             fork_generation: None,
             fork_destination: None,
+            kem_kid_hex: None,
+            dsa_kid_hex: None,
+            ml_dsa_87_pk_b64: None,
+            caller_keys: Vec::new(),
+            allow_public_unencrypted: false,
         };
         dispatch(db, RegistryCommand { grant, action }, 1000000, 60)
     }
