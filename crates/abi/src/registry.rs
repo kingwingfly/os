@@ -21,6 +21,10 @@ pub struct CowfsOciPushReq {
     /// Optional max layers per shard for native `cowfs` snapshot artifacts (default 128).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_layers_per_shard: Option<usize>,
+    /// Explicit caller opt-in required to export a `PublicUnencrypted` volume as plaintext OCI
+    /// layers (Wave E H6; defaults to `false`). Always rejected on `Encrypted` volumes.
+    #[serde(default)]
+    pub allow_public_unencrypted: bool,
 }
 
 /// Response for `COWFS_IOC_OCI_PUSH`.
@@ -55,6 +59,10 @@ pub struct CowfsOciPullReq {
     /// Explicit opt-in ONLY for unsigned local development / test OCI pulls.
     #[serde(default)]
     pub allow_unsigned_dev: bool,
+    /// Explicit caller opt-in required to import a `PublicUnencrypted` plaintext OCI snapshot
+    /// (Wave E H6; defaults to `false`). Always rejected when overwriting an `Encrypted` volume.
+    #[serde(default)]
+    pub allow_public_unencrypted: bool,
 }
 
 /// Response for `COWFS_IOC_OCI_PULL`.

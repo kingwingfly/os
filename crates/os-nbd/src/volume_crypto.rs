@@ -27,13 +27,15 @@ use os_cowfs::{RemoteVolumeStore, RemoteVolumeTransport};
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// Maximum size of a native node/SA key bundle file (`256 KiB`).
 const MAX_KEY_BUNDLE_BYTES: usize = 256 * 1024;
+/// Maximum size of a local `0600` `KeyEpochUpdate` wrap manifest or sealed keyring (`4 MiB`).
+const MAX_LOCAL_WRAP_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum size of a `GET /api/volumes/members-keys` response body (`4 MiB`).
 const MAX_MEMBERS_KEYS_BYTES: usize = 4 * 1024 * 1024;
 
@@ -413,6 +415,11 @@ pub struct VolumeMountEncryptionPolicy {
     /// When `true`, reject even unannotated local volumes (`head.encryption == None`) unless
     /// explicitly mounted read-only with `allow_public_unencrypted_ro`.
     pub strict_mode: bool,
+    /// When `true` (e.g., explicit `os.csi/encryption_mode=encrypted`), the volume MUST carry
+    /// `head.encryption == Some(Encrypted)` AND a `COWE` v2 root envelope regardless of the
+    /// global `strict_mode` flag. Plaintext roots and `head.encryption == None` are rejected
+    /// fail-closed with `Errno::EACCES`.
+    pub require_encrypted: bool,
     /// Optional pre-resolved [`VolumeCryptoContext`].
     pub preloaded_crypto: Option<VolumeCryptoContext>,
     /// Optional path to a `0600` node/SA key bundle JSON file.
@@ -426,6 +433,7 @@ impl fmt::Debug for VolumeMountEncryptionPolicy {
         f.debug_struct("VolumeMountEncryptionPolicy")
             .field("allow_public_unencrypted_ro", &self.allow_public_unencrypted_ro)
             .field("strict_mode", &self.strict_mode)
+            .field("require_encrypted", &self.require_encrypted)
             .field("has_preloaded_crypto", &self.preloaded_crypto.is_some())
             .field("key_bundle_path", &self.key_bundle_path)
             .field("has_key_bundle", &self.key_bundle.is_some())
@@ -490,6 +498,9 @@ pub fn enforce_local_head_policy(
     readonly: bool,
     policy: &VolumeMountEncryptionPolicy,
 ) -> Result<Option<VolumeCryptoContext>, Errno> {
+    if policy.require_encrypted && policy.allow_public_unencrypted_ro {
+        return Err(Errno::EACCES);
+    }
     if policy.allow_public_unencrypted_ro && !readonly {
         return Err(Errno::EACCES);
     }
@@ -503,6 +514,7 @@ pub fn enforce_local_head_policy(
         (Some(meta), true) if meta.mode == VolumeEncryptionMode::PublicUnencrypted => {
             Err(Errno::EINVAL)
         }
+        (None, true) if policy.require_encrypted => Err(Errno::EACCES),
         (meta_opt, true) => {
             if policy.allow_public_unencrypted_ro {
                 return Err(Errno::EACCES);
@@ -518,7 +530,7 @@ pub fn enforce_local_head_policy(
             }
         }
         (Some(_pub_meta), false) => {
-            if !readonly || !policy.allow_public_unencrypted_ro {
+            if policy.require_encrypted || !readonly || !policy.allow_public_unencrypted_ro {
                 return Err(Errno::EACCES);
             }
             if policy
@@ -531,6 +543,9 @@ pub fn enforce_local_head_policy(
             Ok(Some(VolumeCryptoContext::public_unencrypted()))
         }
         (None, false) => {
+            if policy.require_encrypted {
+                return Err(Errno::EACCES);
+            }
             if policy.strict_mode && !(readonly && policy.allow_public_unencrypted_ro) {
                 return Err(Errno::EACCES);
             }
@@ -563,6 +578,9 @@ pub async fn resolve_remote_volume_crypto<T: RemoteVolumeTransport>(
     policy: &VolumeMountEncryptionPolicy,
     members_keys: Option<&MembersKeysDirectory>,
 ) -> Result<(VolumeEncryptionMeta, VolumeCryptoContext), Errno> {
+    if policy.require_encrypted && policy.allow_public_unencrypted_ro {
+        return Err(Errno::EACCES);
+    }
     if policy.allow_public_unencrypted_ro && !readonly {
         return Err(Errno::EACCES);
     }
@@ -571,7 +589,7 @@ pub async fn resolve_remote_volume_crypto<T: RemoteVolumeTransport>(
 
     match meta.mode {
         VolumeEncryptionMode::PublicUnencrypted => {
-            if !readonly || !policy.allow_public_unencrypted_ro {
+            if policy.require_encrypted || !readonly || !policy.allow_public_unencrypted_ro {
                 return Err(Errno::EACCES);
             }
             Ok((meta, VolumeCryptoContext::public_unencrypted()))
@@ -732,7 +750,142 @@ pub async fn resolve_and_maybe_rotate_remote_rw_crypto<T: RemoteVolumeTransport>
     }
 }
 
+/// Generate a fresh CSPRNG `(LineageId, key_epoch = 1, VolumeDek)` and wrap it to `bundle`
+/// (signed with `bundle`'s `ML-DSA-87` key), returning an RW [`VolumeCryptoContext`] and a
+/// validated [`KeyEpochUpdate`] containing both the `DekWrapV2` and sealed `COWK` v2 keyring.
+pub fn provision_local_encrypted_volume_context(
+    bundle: &NativeVolumeKeyBundle,
+) -> Result<(VolumeCryptoContext, KeyEpochUpdate), Errno> {
+    let lineage = cowtree::generate_lineage_id()?;
+    let dek = VolumeDek::generate()?;
+    let epoch = KEY_EPOCH_INITIAL;
+    let (stored_wrap, _commit) = bundle.wrap_dek(lineage, epoch, &dek, bundle.kem_pk())?;
+    let mut keyring = LineageKeyring::new();
+    keyring.insert(lineage, epoch, dek.clone())?;
+    let sealed_keyring = keyring.seal_keyring(lineage, epoch, &dek)?;
+    drop(dek);
+    let update = KeyEpochUpdate {
+        origin_lineage_id: lineage,
+        new_key_epoch: epoch,
+        wraps: vec![stored_wrap],
+        sealed_keyring,
+    };
+    update.validate()?;
+    let ctx = VolumeCryptoContext::encrypted_rw(lineage, epoch, Arc::new(keyring))?;
+    Ok((ctx, update))
+}
+
+/// Durably create a new `0600` file (`O_CREAT | O_EXCL`, `O_NOFOLLOW`), write `bytes`, call
+/// `sync_all()`, and `sync_all()` its parent directory. Removes partial files on failure.
+pub fn write_private_file_0600_exclusive(path: &Path, bytes: &[u8]) -> Result<(), Errno> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::AlreadyExists => Errno::EEXIST,
+            std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+            std::io::ErrorKind::NotFound => Errno::ENOENT,
+            _ => Errno::EIO,
+        })?;
+    if file.write_all(bytes).and_then(|_| file.sync_all()).is_err() {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(Errno::EIO);
+    }
+    drop(file);
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let dir_ok = std::fs::File::open(parent).and_then(|d| d.sync_all()).is_ok();
+    if !dir_ok {
+        let _ = std::fs::remove_file(path);
+        return Err(Errno::EIO);
+    }
+    Ok(())
+}
+
+/// Open a local/CSI [`VolumeCryptoContext`] from a `0600` caller PQC key bundle plus a `0600`
+/// `KeyEpochUpdate`, `StoredDekWrap`, or `DekWrapV2` JSON file (and optional standalone `0600`
+/// sealed `COWK` v2 keyring file).
+///
+/// Verifies the granter's `ML-DSA-87` signature against `bundle.dsa_pk()` (self-signed local
+/// controller/node wraps) before ML-KEM-1024 decapsulation. Fails closed with `Errno::EACCES`
+/// on insecure permissions, symlinks, missing recipient wrap, or authentication failure.
+pub fn open_crypto_from_local_wrap_0600(
+    key_bundle_path: &Path,
+    wrap_path: &Path,
+    keyring_path: Option<&Path>,
+    readonly: bool,
+) -> Result<VolumeCryptoContext, Errno> {
+    let bundle = NativeVolumeKeyBundle::load_from_file_0600(key_bundle_path)?;
+    let raw = read_private_file_0600_bounded(wrap_path, MAX_LOCAL_WRAP_FILE_BYTES)?;
+    let (stored, embedded_keyring): (StoredDekWrap, Option<Vec<u8>>) =
+        if let Ok(upd) = serde_json::from_slice::<KeyEpochUpdate>(&raw) {
+            upd.validate().map_err(|_| Errno::EACCES)?;
+            let w = upd
+                .wraps
+                .into_iter()
+                .find(|w| {
+                    w.recipient_kid_hex == bundle.kem_kid_hex()
+                        && w.origin_lineage_id == upd.origin_lineage_id
+                        && w.key_epoch == upd.new_key_epoch
+                })
+                .ok_or(Errno::EACCES)?;
+            (w, Some(upd.sealed_keyring))
+        } else if let Ok(w) = serde_json::from_slice::<StoredDekWrap>(&raw) {
+            w.validate().map_err(|_| Errno::EACCES)?;
+            (w, None)
+        } else if let Ok(wrap) = serde_json::from_slice::<pqc_auth::DekWrapV2>(&raw) {
+            let lin = cowtree::lineage_id_from_hex(&wrap.origin_lineage_id_hex)
+                .map_err(|_| Errno::EACCES)?;
+            let wrap_json = String::from_utf8(raw.to_vec()).map_err(|_| Errno::EACCES)?;
+            let w = StoredDekWrap {
+                recipient_kid_hex: wrap.recipient_kid_hex,
+                granter_kid_hex: wrap.granter_kid_hex,
+                origin_lineage_id: lin,
+                key_epoch: wrap.key_epoch,
+                wrap_json,
+            };
+            w.validate().map_err(|_| Errno::EACCES)?;
+            (w, None)
+        } else {
+            return Err(Errno::EACCES);
+        };
+    if stored.granter_kid_hex != bundle.dsa_kid_hex() {
+        return Err(Errno::EACCES);
+    }
+    let lineage = stored.origin_lineage_id;
+    let epoch = stored.key_epoch;
+    let dek = bundle.unwrap_dek(&stored, lineage, epoch, bundle.dsa_pk())?;
+    let mut keyring = if let Some(kp) = keyring_path {
+        let kr_bytes = read_private_file_0600_bounded(kp, MAX_LOCAL_WRAP_FILE_BYTES)?;
+        LineageKeyring::open_keyring(&kr_bytes, lineage, epoch, &dek)?
+    } else if let Some(kr_bytes) = embedded_keyring.filter(|b| !b.is_empty()) {
+        LineageKeyring::open_keyring(&kr_bytes, lineage, epoch, &dek)?
+    } else {
+        LineageKeyring::new()
+    };
+    keyring.insert(lineage, epoch, dek)?;
+    if readonly {
+        VolumeCryptoContext::encrypted_ro_with_hint(lineage, epoch, Arc::new(keyring))
+    } else {
+        VolumeCryptoContext::encrypted_rw(lineage, epoch, Arc::new(keyring))
+    }
+}
+
 fn read_private_file_0600(path: &Path) -> Result<Zeroizing<Vec<u8>>, Errno> {
+    read_private_file_0600_bounded(path, MAX_KEY_BUNDLE_BYTES)
+}
+
+fn read_private_file_0600_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Zeroizing<Vec<u8>>, Errno> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -748,10 +901,10 @@ fn read_private_file_0600(path: &Path) -> Result<Zeroizing<Vec<u8>>, Errno> {
         return Err(Errno::EACCES);
     }
     let mut buf = Zeroizing::new(Vec::new());
-    file.take((MAX_KEY_BUNDLE_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|_| Errno::EIO)?;
-    if buf.len() > MAX_KEY_BUNDLE_BYTES {
+    if buf.len() > max_bytes {
         return Err(Errno::EFBIG);
     }
     Ok(buf)
@@ -1103,5 +1256,66 @@ mod tests {
             Errno::EACCES
         );
         assert!(!validate_public_unencrypted_mount_flags(&["subvol=@".into()], false).unwrap());
+    }
+
+    #[test]
+    fn require_encrypted_rejects_plaintext_and_unannotated_heads_even_when_non_strict() {
+        let now = abi::fs::Timespec { sec: 10, nsec: 0 };
+        type TestFs = os_cowfs::CowFs<
+            os_cowfs::native_sqlite::NativeSqliteHeadStore,
+            os_cowfs::native_sqlite::NativePackStore,
+        >;
+        let (plain_head, plain_nodes) =
+            TestFs::build_initial_volume_nodes(VolumeId("p".into()), 0, 0, 0o755, now).unwrap();
+        let plain_root = &plain_nodes
+            .iter()
+            .find(|(d, _)| *d == plain_head.root)
+            .unwrap()
+            .1;
+        let policy = VolumeMountEncryptionPolicy {
+            strict_mode: false,
+            require_encrypted: true,
+            ..VolumeMountEncryptionPolicy::default()
+        };
+        assert_eq!(
+            enforce_local_head_policy(&plain_head, plain_root, false, &policy).unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            enforce_local_head_policy(&plain_head, plain_root, true, &policy).unwrap_err(),
+            Errno::EACCES
+        );
+
+        let bundle = NativeVolumeKeyBundle::generate().unwrap();
+        let (enc_ctx, _) = provision_local_encrypted_volume_context(&bundle).unwrap();
+        let (mut enc_head, enc_nodes) = TestFs::build_initial_volume_nodes_with_crypto(
+            VolumeId("e".into()),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&enc_ctx),
+        )
+        .unwrap();
+        let enc_root = &enc_nodes
+            .iter()
+            .find(|(d, _)| *d == enc_head.root)
+            .unwrap()
+            .1;
+        let policy_with_ctx = VolumeMountEncryptionPolicy {
+            strict_mode: false,
+            require_encrypted: true,
+            preloaded_crypto: Some(enc_ctx),
+            ..VolumeMountEncryptionPolicy::default()
+        };
+        assert!(enforce_local_head_policy(&enc_head, enc_root, false, &policy_with_ctx).is_ok());
+
+        // Even with a COWE v2 root, `encryption: None` is rejected when `require_encrypted == true`.
+        enc_head.encryption = None;
+        assert_eq!(
+            enforce_local_head_policy(&enc_head, enc_root, false, &policy_with_ctx).unwrap_err(),
+            Errno::EACCES
+        );
     }
 }

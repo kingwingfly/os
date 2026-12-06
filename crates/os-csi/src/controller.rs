@@ -11,7 +11,7 @@ use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
 use abi::Errno;
 use abi::fs::Timespec;
-use cowtree::{ForkRequest, HeadStore, VolumeId};
+use cowtree::{ForkRequest, HeadStore, VolumeCryptoContext, VolumeEncryptionMode, VolumeId};
 use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{
     ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget, RangeEnd, TxnOp,
@@ -53,6 +53,13 @@ pub struct CsiControllerConfig {
     /// Whether standard CSI `NodePublishVolume` supports `AccessType::Block` (false by default;
     /// userspace NBD block attachments use `/os.csi.NativeNode/PublishForShim`, `CLOUD2-P2-12`).
     pub standard_block_publish: bool,
+    /// Path to the `0600` controller PQC key bundle (`ML-KEM-1024` + `ML-DSA-87`) required to
+    /// provision `Encrypted` CowFS volumes (the default unless `os.csi/encryption_mode=public_unencrypted`
+    /// is explicitly requested). Missing or insecure bundles fail closed with `PermissionDenied`.
+    pub key_bundle_path: Option<PathBuf>,
+    /// Optional directory where durable `0600` `KeyEpochUpdate` wrap manifests are persisted
+    /// (defaults to `<store_dir>/key-wraps`).
+    pub key_wrap_dir: Option<PathBuf>,
     pub clock: ClockFn,
 }
 
@@ -66,8 +73,27 @@ impl CsiControllerConfig {
             enable_controller_capability: true,
             local_node_topology: None,
             standard_block_publish: false,
+            key_bundle_path: None,
+            key_wrap_dir: None,
             clock: system_clock_secs(),
         }
+    }
+}
+
+fn encryption_mode_str(mode: VolumeEncryptionMode) -> &'static str {
+    match mode {
+        VolumeEncryptionMode::Encrypted => "encrypted",
+        VolumeEncryptionMode::PublicUnencrypted => "public_unencrypted",
+    }
+}
+
+fn parse_encryption_mode_param(raw: &str) -> CsiResult<VolumeEncryptionMode> {
+    match raw {
+        "encrypted" => Ok(VolumeEncryptionMode::Encrypted),
+        "public_unencrypted" => Ok(VolumeEncryptionMode::PublicUnencrypted),
+        other => Err(CsiError::invalid_argument(format!(
+            "unsupported os.csi/encryption_mode '{other}'"
+        ))),
     }
 }
 
@@ -266,6 +292,15 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
             "os.csi/store_dir".into(),
             self.cfg.store_dir.to_string_lossy().into_owned(),
         );
+        if let Some(mode) = rec.encryption_mode {
+            ctx.insert(
+                "os.csi/encryption_mode".into(),
+                encryption_mode_str(mode).into(),
+            );
+        }
+        if let Some(ref wp) = rec.dek_wrap_path {
+            ctx.insert("os.csi/dek_wrap_path".into(), wp.clone());
+        }
         let content_source = if let Some(ref sid) = rec.source_snapshot_id {
             Some(VolumeContentSource::Snapshot {
                 snapshot_id: sid.clone(),
@@ -504,6 +539,17 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 })
                 .transpose()?;
             let kind = Self::validate_capabilities_list(&req.volume_capabilities, param_kind)?;
+            let req_enc_mode = req
+                .parameters
+                .get("os.csi/encryption_mode")
+                .map(|s| parse_encryption_mode_param(s))
+                .transpose()?;
+            if kind == CsiVolumeKind::Block && req_enc_mode == Some(VolumeEncryptionMode::Encrypted)
+            {
+                return Err(CsiError::permission_denied(
+                    "encrypted raw block CSI volumes are not supported; refusing plaintext fallback (EACCES)",
+                ));
+            }
             let block_size = req
                 .parameters
                 .get("block_size")
@@ -619,8 +665,10 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 let mut effective_bs = block_size;
                 let mut source_snapshot_id = None;
                 let mut source_volume_id = None;
+                let mut inherited_enc_mode: Option<VolumeEncryptionMode> = None;
+                let mut inherited_wrap_path: Option<String> = None;
                 if let Some(source) = &req.volume_content_source {
-                    let (src_kind, src_size, src_bs) = match source {
+                    let (src_kind, src_size, src_bs, src_enc, src_wrap) = match source {
                         VolumeContentSource::Snapshot { snapshot_id } => {
                             let kv = get_exact_kv(
                                 &*self.store,
@@ -637,11 +685,31 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                                     "source snapshot is not ready",
                                 ));
                             }
+                            let (enc, wrap) = if src.encryption_mode.is_some()
+                                || src.dek_wrap_path.is_some()
+                            {
+                                (src.encryption_mode, src.dek_wrap_path.clone())
+                            } else if let Some(vkv) = get_exact_kv(
+                                &*self.store,
+                                &self.cfg.grant,
+                                csi_volume_key(tenant, &src.source_volume_id)?,
+                                now,
+                            )
+                            .await?
+                            {
+                                let vrec: CsiVolumeRecord =
+                                    decode_record(&vkv).map_err(map_cluster_err)?;
+                                (vrec.encryption_mode, vrec.dek_wrap_path)
+                            } else {
+                                (None, None)
+                            };
                             source_snapshot_id = Some(snapshot_id.clone());
                             (
                                 src.volume_kind,
                                 src.size_bytes,
                                 src.block_size.unwrap_or(block_size),
+                                enc,
+                                wrap,
                             )
                         }
                         VolumeContentSource::Volume { volume_id } => {
@@ -661,7 +729,13 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                                 ));
                             }
                             source_volume_id = Some(volume_id.clone());
-                            (src.kind, src.capacity_bytes, src.block_size)
+                            (
+                                src.kind,
+                                src.capacity_bytes,
+                                src.block_size,
+                                src.encryption_mode,
+                                src.dek_wrap_path,
+                            )
                         }
                     };
                     if src_kind != kind
@@ -671,6 +745,22 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                             "content source has incompatible volume type or block size",
                         ));
                     }
+                    if let (Some(req_m), Some(src_m)) = (req_enc_mode, src_enc)
+                        && req_m != src_m
+                    {
+                        return Err(CsiError::permission_denied(format!(
+                            "cannot clone {} source volume as {} (EACCES)",
+                            encryption_mode_str(src_m),
+                            encryption_mode_str(req_m)
+                        )));
+                    }
+                    if req_enc_mode == Some(VolumeEncryptionMode::Encrypted) && src_enc.is_none() {
+                        return Err(CsiError::permission_denied(
+                            "cannot clone unencrypted source volume as encrypted (EACCES)",
+                        ));
+                    }
+                    inherited_enc_mode = src_enc;
+                    inherited_wrap_path = src_wrap;
                     size = if kind == CsiVolumeKind::Block {
                         src_size
                     } else {
@@ -684,6 +774,44 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                         "provisioned capacity outside requested range",
                     ));
                 }
+                let (encryption_mode, dek_wrap_path) = match kind {
+                    CsiVolumeKind::Cowfs if req.volume_content_source.is_some() => {
+                        (inherited_enc_mode, inherited_wrap_path)
+                    }
+                    CsiVolumeKind::Cowfs => {
+                        // Wave E B4: default to `Encrypted` whenever `os.csi/encryption_mode` is
+                        // `encrypted` or omitted; only `public_unencrypted` opts into plaintext.
+                        let mode = req_enc_mode.unwrap_or(VolumeEncryptionMode::Encrypted);
+                        let wrap_path = if mode == VolumeEncryptionMode::Encrypted {
+                            let kp = self.cfg.key_bundle_path.as_ref().ok_or_else(|| {
+                                CsiError::permission_denied(
+                                    "encrypted CowFS provisioning requires a 0600 controller PQC key bundle (EACCES)",
+                                )
+                            })?;
+                            os_nbd::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(kp)
+                                .map_err(|_| {
+                                    CsiError::permission_denied(
+                                        "invalid or insecure (expected 0600) controller PQC key bundle (EACCES)",
+                                    )
+                                })?;
+                            let wrap_dir = self
+                                .cfg
+                                .key_wrap_dir
+                                .clone()
+                                .unwrap_or_else(|| self.cfg.store_dir.join("key-wraps"));
+                            Some(
+                                wrap_dir
+                                    .join(format!("{}.update.json", sha256_hex(&volume_id)))
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            )
+                        } else {
+                            None
+                        };
+                        (Some(mode), wrap_path)
+                    }
+                    CsiVolumeKind::Block => (req_enc_mode, None),
+                };
                 let rec = CsiVolumeRecord {
                     volume_id: volume_id.clone(),
                     name: req.name.clone(),
@@ -693,6 +821,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     block_size: effective_bs,
                     source_snapshot_id,
                     source_volume_id,
+                    encryption_mode,
+                    dek_wrap_path,
                     created_at: now,
                     state: VolumeState::Provisioning,
                     spec_hash: Some(spec_hash),
@@ -734,11 +864,22 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             let vid = VolumeId(volume_id);
             let cap = rec.capacity_bytes;
             let bs = rec.block_size;
+            let rec_enc_mode = rec.encryption_mode;
+            let rec_wrap_path = rec.dek_wrap_path.clone().map(PathBuf::from);
+            let ctrl_key_bundle_path = self.cfg.key_bundle_path.clone();
             run_local_storage(self.cfg.store_dir.clone(), move |hs, ps| {
                 block_on_local(async move {
                     // A retry may find the head created before a lost catalog response.
                     match hs.read_head(&vid).await {
-                        Ok(_) => return Ok(()),
+                        Ok(existing) => {
+                            if rec_enc_mode == Some(VolumeEncryptionMode::Encrypted)
+                                && existing.encryption.as_ref().map(|m| m.mode)
+                                    != Some(VolumeEncryptionMode::Encrypted)
+                            {
+                                return Err(Errno::EACCES);
+                            }
+                            return Ok(());
+                        }
                         Err(Errno::ENOENT) => {}
                         Err(e) => return Err(e),
                     }
@@ -748,21 +889,86 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                             Some(name) => hs.get_snapshot(&src, name).await?.root,
                             None => hs.read_head(&src).await?.root,
                         };
-                        hs.fork_volume(&ForkRequest {
-                            source_volume: src,
-                            source_snapshot: snapshot,
-                            source_root: root,
-                            new_volume: vid,
-                            ephemeral_if_unmodified: false,
-                            created_at: now_ts,
-                        })
-                        .await?;
+                        let forked = hs
+                            .fork_volume(&ForkRequest {
+                                source_volume: src,
+                                source_snapshot: snapshot,
+                                source_root: root,
+                                new_volume: vid,
+                                ephemeral_if_unmodified: false,
+                                created_at: now_ts,
+                            })
+                            .await?;
+                        if rec_enc_mode == Some(VolumeEncryptionMode::Encrypted)
+                            && forked.encryption.as_ref().map(|m| m.mode)
+                                != Some(VolumeEncryptionMode::Encrypted)
+                        {
+                            return Err(Errno::EACCES);
+                        }
                     } else {
                         match kind {
                             CsiVolumeKind::Cowfs => {
-                                CowFs::format_volume(&hs, &ps, vid, 0, 0, 0o755, now_ts).await?;
+                                let mode = rec_enc_mode.unwrap_or(VolumeEncryptionMode::Encrypted);
+                                match mode {
+                                    VolumeEncryptionMode::Encrypted => {
+                                        let kp = ctrl_key_bundle_path.ok_or(Errno::EACCES)?;
+                                        let wrap_path = rec_wrap_path.ok_or(Errno::EACCES)?;
+                                        let bundle = os_nbd::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(&kp)?;
+                                        let (enc_ctx, update) = os_nbd::volume_crypto::provision_local_encrypted_volume_context(&bundle)?;
+                                        let upd_bytes = serde_json::to_vec_pretty(&update)
+                                            .map_err(|_| Errno::EIO)?;
+                                        if let Some(parent) = wrap_path.parent() {
+                                            use std::os::unix::fs::PermissionsExt;
+                                            std::fs::create_dir_all(parent)
+                                                .map_err(|_| Errno::EIO)?;
+                                            let _ = std::fs::set_permissions(
+                                                parent,
+                                                std::fs::Permissions::from_mode(0o700),
+                                            );
+                                        }
+                                        // Durably write and fsync the 0600 KeyEpochUpdate wrap
+                                        // manifest BEFORE creating the encrypted volume head.
+                                        os_nbd::volume_crypto::write_private_file_0600_exclusive(
+                                            &wrap_path, &upd_bytes,
+                                        )?;
+                                        if let Err(e) = CowFs::format_volume_with_crypto(
+                                            &hs,
+                                            &ps,
+                                            vid,
+                                            0,
+                                            0,
+                                            0o755,
+                                            now_ts,
+                                            None,
+                                            Some(&enc_ctx),
+                                        )
+                                        .await
+                                        {
+                                            let _ = std::fs::remove_file(&wrap_path);
+                                            return Err(e);
+                                        }
+                                    }
+                                    VolumeEncryptionMode::PublicUnencrypted => {
+                                        let pub_ctx = VolumeCryptoContext::public_unencrypted();
+                                        CowFs::format_volume_with_crypto(
+                                            &hs,
+                                            &ps,
+                                            vid,
+                                            0,
+                                            0,
+                                            0o755,
+                                            now_ts,
+                                            None,
+                                            Some(&pub_ctx),
+                                        )
+                                        .await?;
+                                    }
+                                }
                             }
                             CsiVolumeKind::Block => {
+                                if rec_enc_mode == Some(VolumeEncryptionMode::Encrypted) {
+                                    return Err(Errno::EACCES);
+                                }
                                 RawBlockVolume::format(&hs, &ps, vid, cap, bs, 0, now_ts).await?;
                             }
                         }
@@ -934,6 +1140,11 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     "volume_capability access_type mismatches volume kind",
                 ));
             }
+            if rec.encryption_mode == Some(VolumeEncryptionMode::PublicUnencrypted) && !readonly {
+                return Err(CsiError::permission_denied(
+                    "public_unencrypted volume requires read-only publish (EACCES)",
+                ));
+            }
 
             let att = acquire_volume_publish_lease(
                 &*self.store,
@@ -966,6 +1177,15 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 "os.csi/store_dir".into(),
                 self.cfg.store_dir.to_string_lossy().into_owned(),
             );
+            if let Some(mode) = rec.encryption_mode {
+                publish_context.insert(
+                    "os.csi/encryption_mode".into(),
+                    encryption_mode_str(mode).into(),
+                );
+            }
+            if let Some(ref wp) = rec.dek_wrap_path {
+                publish_context.insert("os.csi/dek_wrap_path".into(), wp.clone());
+            }
             Ok(ControllerPublishVolumeResponse { publish_context })
         })
     }
@@ -1202,6 +1422,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     cowfs_snapshot_name: snapshot_id.clone(),
                     volume_kind: vol_rec.kind,
                     size_bytes: vol_rec.capacity_bytes,
+                    encryption_mode: vol_rec.encryption_mode,
+                    dek_wrap_path: vol_rec.dek_wrap_path.clone(),
                     created_at: now,
                 };
                 let rev = self

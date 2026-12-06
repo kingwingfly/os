@@ -499,9 +499,20 @@ fn oci_03_pqc_mldsa87_referrer_sign_verify_tamper_and_revoke() {
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("signed-vol".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = CowFs::open(
             Rc::clone(&head),
             Rc::clone(&packs),
@@ -515,6 +526,26 @@ fn oci_03_pqc_mldsa87_referrer_sign_verify_tamper_and_revoke() {
         fs.commit_tx_group().await.unwrap();
         fs.close_clean().await.unwrap();
 
+        let pub_push = OciPushOptions {
+            allow_public_unencrypted: true,
+            ..OciPushOptions::default()
+        };
+        // Default push rejects PublicUnencrypted without explicit opt-in (Wave E H6).
+        assert_eq!(
+            push_cowfs_snapshot(
+                &*head,
+                &*packs,
+                &vol,
+                None,
+                &client,
+                "org/app",
+                "v1",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
         let pushed = push_cowfs_snapshot(
             &*head,
             &*packs,
@@ -523,7 +554,7 @@ fn oci_03_pqc_mldsa87_referrer_sign_verify_tamper_and_revoke() {
             &client,
             "org/app",
             "v1",
-            OciPushOptions::default(),
+            pub_push.clone(),
         )
         .await
         .unwrap();
@@ -599,7 +630,7 @@ fn oci_03_pqc_mldsa87_referrer_sign_verify_tamper_and_revoke() {
             &client_t,
             "org/app",
             "v1",
-            OciPushOptions::default(),
+            pub_push,
         )
         .await
         .unwrap();
@@ -628,9 +659,20 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("multi-pack-vol".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = CowFs::open(
             Rc::clone(&head),
             Rc::clone(&packs),
@@ -675,6 +717,7 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             "v1",
             OciPushOptions {
                 max_layers_per_shard: 2,
+                allow_public_unencrypted: true,
                 ..OciPushOptions::default()
             },
         )
@@ -761,13 +804,18 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             pack_digest_set.insert(oci_sha256(&raw).to_prefixed());
         }
 
-        let mounted = open_oci_snapshot_cowfs(
+        let pub_pull_opts = os_cowfs::oci_snapshot::OciPullOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        let mounted = os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
             reg_b.client("mirror-b"),
             "mirror/snap",
             "mirrored",
             CowFsConfig::local_native(test_clock()),
             Some(&trust),
             false,
+            pub_pull_opts.clone(),
         )
         .await
         .expect("lazy mount from independent mirror succeeds while origin is offline");
@@ -847,7 +895,7 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
         let local_head = Rc::new(MemoryHeadStore::new());
         let local_packs_store = Rc::new(MemoryPackStore::new());
         let pulled_vol = VolumeId("pulled-local".into());
-        let pull_resp = pull_cowfs_snapshot(
+        let pull_resp = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
             &client_b,
             "mirror/snap",
             "mirrored",
@@ -858,6 +906,7 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             (test_clock())(),
             Some(&trust),
             false,
+            pub_pull_opts,
         )
         .await
         .expect("verified pull from mirror succeeds");
@@ -970,9 +1019,20 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("ioctl-src".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = Rc::new(
             CowFs::open(
                 Rc::clone(&head),
@@ -1040,11 +1100,26 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
 
         // 3. Push via VolumeDevice::cowfs_oci_push and pull via VolumeDevice::cowfs_oci_pull
         let reg = MockRegistry::new();
+        // Default ioctl push without explicit allow_public_unencrypted fails closed (Wave E H6).
+        let push_denied = CowfsOciPushReq {
+            reference: "ioctl/test:v1".into(),
+            snapshot: None,
+            tar: false,
+            max_layers_per_shard: None,
+            allow_public_unencrypted: false,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &push_denied, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
         let push_req = CowfsOciPushReq {
             reference: "ioctl/test:v1".into(),
             snapshot: None,
             tar: false,
             max_layers_per_shard: None,
+            allow_public_unencrypted: true,
         };
         let push_resp: CowfsOciPushResp =
             vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &push_req, reg.transport("reg"))
@@ -1069,11 +1144,31 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             target_volume: None,
             trust_json: None,
             allow_unsigned_dev: false,
+            allow_public_unencrypted: true,
         };
         assert_eq!(
             vfs::vblk::VolumeDevice::cowfs_oci_pull(&pull_dev, &denied_req, reg.transport("reg"))
                 .await
                 .unwrap_err(),
+            Errno::EACCES
+        );
+        // Plaintext pull without explicit allow_public_unencrypted fails closed with EACCES (H6).
+        let denied_plain_req = CowfsOciPullReq {
+            reference: "ioctl/test:v1".into(),
+            snapshot_name: Some("pulled".into()),
+            target_volume: None,
+            trust_json: None,
+            allow_unsigned_dev: true,
+            allow_public_unencrypted: false,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_pull(
+                &pull_dev,
+                &denied_plain_req,
+                reg.transport("reg"),
+            )
+            .await
+            .unwrap_err(),
             Errno::EACCES
         );
 
@@ -1083,6 +1178,7 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             target_volume: None,
             trust_json: None,
             allow_unsigned_dev: true,
+            allow_public_unencrypted: true,
         };
         let pull_resp: CowfsOciPullResp =
             vfs::vblk::VolumeDevice::cowfs_oci_pull(&pull_dev, &pull_req, reg.transport("reg"))
@@ -1128,9 +1224,20 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("vol-cas-oci-map".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = CowFs::open(
             Rc::clone(&head),
             Rc::clone(&packs),
@@ -1155,7 +1262,10 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             &client,
             "org/map",
             "v2",
-            OciPushOptions::default(),
+            OciPushOptions {
+                allow_public_unencrypted: true,
+                ..OciPushOptions::default()
+            },
         )
         .await
         .unwrap();
@@ -1183,7 +1293,11 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
         // Valid pull verifies both OciSha256 and CasDigest (SHA-384).
         let dst_head = Rc::new(MemoryHeadStore::new());
         let dst_packs = Rc::new(MemoryPackStore::new());
-        let pulled = pull_cowfs_snapshot(
+        let pub_pull_opts = os_cowfs::oci_snapshot::OciPullOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        let pulled = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
             &client,
             "org/map",
             &pushed.manifest_digest,
@@ -1194,6 +1308,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             test_clock()(),
             None,
             true,
+            pub_pull_opts.clone(),
         )
         .await
         .unwrap();
@@ -1216,7 +1331,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             )
             .await
             .unwrap();
-        let err = pull_cowfs_snapshot(
+        let err = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
             &client,
             "org/map",
             "missing-ann",
@@ -1227,6 +1342,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             test_clock()(),
             None,
             true,
+            pub_pull_opts.clone(),
         )
         .await
         .unwrap_err();
@@ -1255,7 +1371,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             )
             .await
             .unwrap();
-        let err2 = pull_cowfs_snapshot(
+        let err2 = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
             &client,
             "org/map",
             "mismatch-cas",
@@ -1266,6 +1382,7 @@ fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
             test_clock()(),
             None,
             true,
+            pub_pull_opts,
         )
         .await
         .unwrap_err();
@@ -1279,9 +1396,20 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("trust-mount-vol".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = CowFs::open(
             Rc::clone(&head),
             Rc::clone(&packs),
@@ -1305,7 +1433,10 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
             &client,
             "org/sysroot",
             "v1",
-            OciPushOptions::default(),
+            OciPushOptions {
+                allow_public_unencrypted: true,
+                ..OciPushOptions::default()
+            },
         )
         .await
         .unwrap();
@@ -1361,14 +1492,20 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
             Errno::EACCES
         );
 
-        // 2. Explicit dev flag (trust=None, allow_unsigned_dev=true) still permits unsigned mount & pull.
-        let dev_mounted = open_oci_snapshot_cowfs(
+        // 2. Explicit dev flag (trust=None, allow_unsigned_dev=true) still permits unsigned mount & pull
+        //    when the caller also explicitly opts in to `allow_public_unencrypted: true`.
+        let pub_pull_opts = os_cowfs::oci_snapshot::OciPullOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        let dev_mounted = os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
             reg.client("origin"),
             "org/sysroot",
             "v1",
             CowFsConfig::local_native(test_clock()),
             None,
             true,
+            pub_pull_opts.clone(),
         )
         .await
         .expect("explicit dev flag allows unsigned lazy mount");
@@ -1377,7 +1514,7 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
             read_file_from_fs(&dev_mounted, "hello.txt").await.unwrap(),
             b"signed-lazy-mount"
         );
-        let dev_pull = pull_cowfs_snapshot(
+        let dev_pull = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
             &client,
             "org/sysroot",
             "v1",
@@ -1388,12 +1525,13 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
             (test_clock())(),
             None,
             true,
+            pub_pull_opts.clone(),
         )
         .await
         .expect("explicit dev flag allows unsigned pull");
         assert_eq!(dev_pull.verified_key, None);
 
-        // 3. Attach ML-DSA-87 referrer signature -> verified lazy mount succeeds.
+        // 3. Attach ML-DSA-87 referrer signature -> verified lazy mount succeeds with explicit opt-in.
         attach_pqc_signature(
             &client,
             "org/sysroot",
@@ -1404,13 +1542,14 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
         )
         .await
         .unwrap();
-        let prod_mounted = open_oci_snapshot_cowfs(
+        let prod_mounted = os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
             reg.client("origin"),
             "org/sysroot",
             "v1",
             CowFsConfig::local_native(test_clock()),
             Some(&trust),
             false,
+            pub_pull_opts.clone(),
         )
         .await
         .expect("signed lazy mount succeeds with matching trust");
@@ -1426,13 +1565,14 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
         // 4. Untrusted anchor rejects even if allow_unsigned_dev=true (trust anchor always enforced).
         let (_, other_trust, _) = sign_bytes(&[0x99u8; 32], &sub_bytes);
         assert_eq!(
-            open_oci_snapshot_cowfs(
+            os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
                 reg.client("origin"),
                 "org/sysroot",
                 "v1",
                 CowFsConfig::local_native(test_clock()),
                 Some(&other_trust),
                 true,
+                pub_pull_opts.clone(),
             )
             .await
             .err(),
@@ -1442,20 +1582,21 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
         // 5. Revoking the signing key immediately rejects both lazy mount and pull.
         trust.revoked.insert(key_id);
         assert_eq!(
-            open_oci_snapshot_cowfs(
+            os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
                 reg.client("origin"),
                 "org/sysroot",
                 "v1",
                 CowFsConfig::local_native(test_clock()),
                 Some(&trust),
                 false,
+                pub_pull_opts.clone(),
             )
             .await
             .err(),
             Some(Errno::EACCES)
         );
         assert_eq!(
-            pull_cowfs_snapshot(
+            os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
                 &client,
                 "org/sysroot",
                 "v1",
@@ -1466,6 +1607,7 @@ fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
                 (test_clock())(),
                 Some(&trust),
                 false,
+                pub_pull_opts,
             )
             .await
             .unwrap_err(),

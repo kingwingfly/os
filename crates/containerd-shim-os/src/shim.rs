@@ -21,8 +21,9 @@ use os_csi::node::{
     PublicationState, PublishedVolumeDescriptor, read_published_descriptor, verify_live_publication,
 };
 use os_native::oci_runtime::{
-    OciBundleRunSpec, OciContainerHandle, OciContainerState, OciCsiFenceCheck, OciExecHandle,
-    OciExecSpec, OciExitStatus, OciVolumeMount, validate_stdio_path,
+    OciBundleRunSpec, OciContainerHandle, OciContainerState, OciCowFsEncryptionDescriptor,
+    OciCsiFenceCheck, OciExecHandle, OciExecSpec, OciExitStatus, OciVolumeMount,
+    validate_stdio_path,
 };
 use os_native::overlay::{NativeCniAttachment, NativeOverlaySwitch};
 use serde::{Deserialize, Serialize};
@@ -377,7 +378,36 @@ impl OsShimService {
                                 "cannot mount Encrypted CSI volume as public_unencrypted (EACCES)",
                             ));
                         }
-                        if let Some(ref kp) = self.cfg.key_bundle_path {
+                        if desc.volume_kind == CsiVolumeKind::Cowfs {
+                            // `OciVolumeMount::CowFsVolume` reopens SQLite inside `oci_runtime`
+                            // (including when staged via `fuse3`), so ALWAYS require and validate
+                            // both the `0600` key bundle AND the `0600` wrap manifest here and
+                            // forward them intact on the mount descriptor (Wave E Medium 6).
+                            let kp = self.cfg.key_bundle_path.as_ref().ok_or_else(|| {
+                                RpcStatus::err(
+                                    RpcCode::PermissionDenied,
+                                    "Encrypted CowFS CSI volume requires 0600 shim PQC key bundle (EACCES)",
+                                )
+                            })?;
+                            let wp = desc.dek_wrap_path.as_ref().ok_or_else(|| {
+                                RpcStatus::err(
+                                    RpcCode::PermissionDenied,
+                                    "Encrypted CowFS CSI volume publication missing 0600 dek_wrap_path (EACCES)",
+                                )
+                            })?;
+                            os_csi::volume_crypto::open_crypto_from_local_wrap_0600(
+                                kp,
+                                wp,
+                                desc.keyring_path.as_deref(),
+                                readonly,
+                            )
+                            .map_err(|_| {
+                                RpcStatus::err(
+                                    RpcCode::PermissionDenied,
+                                    "invalid or unauthorized 0600 shim PQC key bundle / dek_wrap_path for Encrypted CowFS volume (EACCES)",
+                                )
+                            })?;
+                        } else if let Some(ref kp) = self.cfg.key_bundle_path {
                             os_csi::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(kp)
                                 .map_err(|_| {
                                     RpcStatus::err(
@@ -385,10 +415,10 @@ impl OsShimService {
                                         "invalid or insecure (expected 0600) shim PQC key bundle (EACCES)",
                                     )
                                 })?;
-                        } else if desc.stage_backend != "fuse3" {
+                        } else {
                             return Err(RpcStatus::err(
                                 RpcCode::PermissionDenied,
-                                "Encrypted CSI volume requires 0600 PQC key bundle or authenticated fuse3 stage (EACCES)",
+                                "Encrypted CSI volume requires 0600 PQC key bundle (EACCES)",
                             ));
                         }
                     }
@@ -401,6 +431,23 @@ impl OsShimService {
                 });
                 match desc.volume_kind {
                     CsiVolumeKind::Cowfs => {
+                        let enc_desc = if desc.encryption_mode.is_some()
+                            || desc.public_unencrypted_ro
+                            || opt_public_unencrypted
+                            || desc.dek_wrap_path.is_some()
+                            || desc.keyring_path.is_some()
+                        {
+                            Some(OciCowFsEncryptionDescriptor {
+                                encryption_mode: desc.encryption_mode,
+                                public_unencrypted_ro: desc.public_unencrypted_ro
+                                    || opt_public_unencrypted,
+                                key_bundle_path: self.cfg.key_bundle_path.clone(),
+                                dek_wrap_path: desc.dek_wrap_path,
+                                keyring_path: desc.keyring_path,
+                            })
+                        } else {
+                            None
+                        };
                         mounts.push(OciVolumeMount::CowFsVolume {
                             store_dir: desc.store_dir,
                             volume_id: desc.volume_id,
@@ -410,6 +457,7 @@ impl OsShimService {
                             lock_file: desc.lock_file,
                             handoff_socket: desc.handoff_socket,
                             csi_fence,
+                            encryption: enc_desc,
                         });
                     }
                     CsiVolumeKind::Block => {
@@ -2216,6 +2264,8 @@ mod tests {
             lock_file: None,
             encryption_mode: Some(abi::remote_volume::VolumeEncryptionMode::PublicUnencrypted),
             public_unencrypted_ro: true,
+            dek_wrap_path: None,
+            keyring_path: None,
         };
         // Explicit RO PublicUnencrypted descriptor passes validation.
         assert!(validate_published_descriptor(&base_desc).is_ok());
@@ -2259,7 +2309,163 @@ mod tests {
         let err = svc.resolve_volumes(&spec).unwrap_err();
         assert_eq!(err.code, RpcCode::PermissionDenied as i32);
 
+        // Medium 6: resolve_volumes preserves validated key_bundle_path + dek_wrap_path on
+        // `OciVolumeMount::CowFsVolume` AND rejects `fuse3` encrypted descriptors lacking keys!
+        let csi_state = dir.join("csi-state");
+        let target = dir.join("pub-target");
+        let pub_dir = csi_state.join("published");
+        let fence_dir = csi_state.join("fences");
+        let lock_dir = csi_state.join("locks");
+        std::fs::create_dir_all(&pub_dir).unwrap();
+        std::fs::create_dir_all(&fence_dir).unwrap();
+        std::fs::create_dir_all(&lock_dir).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let vol_hash = os_csi::fencing::sha256_hex("v-enc-handoff");
+        let fence_file = fence_dir.join(format!("{}.json", &vol_hash[..16]));
+        let lock_file = lock_dir.join(format!("{}.lock", &vol_hash[..16]));
+        let _stage_lock = std::fs::File::create(lock_file.with_extension("stage")).unwrap();
+        _stage_lock.lock().unwrap();
+        let fence_state = os_csi::node::FenceStateFile {
+            volume_id: "v-enc-handoff".into(),
+            fence_epoch: 1,
+            lease_id: 7,
+            node_id: "n0".into(),
+            fenced: false,
+        };
+        std::fs::write(&fence_file, serde_json::to_vec(&fence_state).unwrap()).unwrap();
+
+        let bundle = os_csi::volume_crypto::NativeVolumeKeyBundle::generate().unwrap();
+        let kp_path = dir.join("shim-key.json");
+        let kp_json = serde_json::json!({
+            "ml_kem_1024_seed_b64": base64_url_no_pad(bundle.kem_seed()),
+            "ml_dsa_87_seed_b64": base64_url_no_pad(bundle.dsa_seed()),
+        });
+        os_csi::volume_crypto::write_private_file_0600_exclusive(
+            &kp_path,
+            &serde_json::to_vec(&kp_json).unwrap(),
+        )
+        .unwrap();
+        let (_ctx, upd) =
+            os_csi::volume_crypto::provision_local_encrypted_volume_context(&bundle).unwrap();
+        let wrap_path = store.join("v-enc-handoff.update.json");
+        os_csi::volume_crypto::write_private_file_0600_exclusive(
+            &wrap_path,
+            &serde_json::to_vec(&upd).unwrap(),
+        )
+        .unwrap();
+
+        let enc_pub = PublishedVolumeDescriptor {
+            state: PublicationState::Published,
+            mount_id: None,
+            volume_id: "v-enc-handoff".into(),
+            volume_kind: CsiVolumeKind::Cowfs,
+            store_dir: store.clone(),
+            staging_target_path: dir.join("stage"),
+            target_path: target.clone(),
+            readonly: true,
+            fence_epoch: 1,
+            lease_id: 7,
+            node_id: "n0".into(),
+            block_size: 4096,
+            capacity_bytes: 1024 * 1024,
+            stage_backend: "fuse3".into(),
+            nbd_socket: None,
+            fence_file: Some(fence_file),
+            handoff_socket: None,
+            lock_file: Some(lock_file),
+            encryption_mode: Some(abi::remote_volume::VolumeEncryptionMode::Encrypted),
+            public_unencrypted_ro: false,
+            dek_wrap_path: Some(wrap_path.clone()),
+            keyring_path: None,
+        };
+        let desc_file = pub_dir.join(format!(
+            "{}.json",
+            os_csi::fencing::sha256_hex(&target.to_string_lossy())
+        ));
+        std::fs::write(&desc_file, serde_json::to_vec(&enc_pub).unwrap()).unwrap();
+        let enc_spec: OciSpec = serde_json::from_value(serde_json::json!({
+            "mounts": [{
+                "destination": "/data",
+                "source": target.to_str().unwrap(),
+                "options": ["ro"]
+            }]
+        }))
+        .unwrap();
+
+        // Even with `stage_backend == "fuse3"`, missing shim key bundle MUST fail closed!
+        let (tx_no, _) = watch::channel(false);
+        let svc_no_key = OsShimService::new(
+            ShimConfig {
+                namespace: "default".into(),
+                csi_node_state_dir: Some(csi_state.clone()),
+                cni_state_dir: None,
+                cni_tenant: None,
+                work_root: dir.join("work-no"),
+                containerd_address: None,
+                publish_binary: None,
+                event_publisher: None,
+                key_bundle_path: None,
+            },
+            tx_no,
+        );
+        assert_eq!(
+            svc_no_key.resolve_volumes(&enc_spec).unwrap_err().code,
+            RpcCode::PermissionDenied as i32
+        );
+
+        // With valid 0600 key bundle, `OciVolumeMount::CowFsVolume` carries the full descriptor!
+        let (tx_ok, _) = watch::channel(false);
+        let svc_with_key = OsShimService::new(
+            ShimConfig {
+                namespace: "default".into(),
+                csi_node_state_dir: Some(csi_state),
+                cni_state_dir: None,
+                cni_tenant: None,
+                work_root: dir.join("work-ok"),
+                containerd_address: None,
+                publish_binary: None,
+                event_publisher: None,
+                key_bundle_path: Some(kp_path.clone()),
+            },
+            tx_ok,
+        );
+        let resolved = svc_with_key.resolve_volumes(&enc_spec).unwrap();
+        assert_eq!(resolved.len(), 1);
+        match &resolved[0] {
+            OciVolumeMount::CowFsVolume { encryption, .. } => {
+                let ed = encryption.as_ref().expect("encryption descriptor carried");
+                assert_eq!(
+                    ed.encryption_mode,
+                    Some(abi::remote_volume::VolumeEncryptionMode::Encrypted)
+                );
+                assert_eq!(ed.key_bundle_path.as_deref(), Some(kp_path.as_path()));
+                assert_eq!(ed.dek_wrap_path.as_deref(), Some(wrap_path.as_path()));
+                assert!(!ed.public_unencrypted_ro);
+            }
+            other => panic!("expected CowFsVolume, got {other:?}"),
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn base64_url_no_pad(bytes: &[u8]) -> String {
+        const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+            let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TBL[((n >> 6) & 0x3f) as usize] as char);
+            }
+            if chunk.len() > 2 {
+                out.push(TBL[(n & 0x3f) as usize] as char);
+            }
+        }
+        out
     }
 
     #[tokio::test]

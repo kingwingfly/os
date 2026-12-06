@@ -253,6 +253,13 @@ pub struct PublishedVolumeDescriptor {
     /// opted in (e.g. `rootflags=public_unencrypted,ro` signed sysroot).
     #[serde(default)]
     pub public_unencrypted_ro: bool,
+    /// Optional path to the `0600` `KeyEpochUpdate` / `DekWrapV2` file used to unwrap the volume's
+    /// active DEK (carried into `containerd-shim-os` / `oci_runtime.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dek_wrap_path: Option<PathBuf>,
+    /// Optional path to a standalone `0600` sealed `COWK` v2 keyring file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_path: Option<PathBuf>,
 }
 
 /// Look up a CSI published volume descriptor from `$NODE_STATE/published/` by target path.
@@ -403,6 +410,9 @@ pub struct CsiNodeConfig {
     /// When `true`, reject even unannotated local volumes (`head.encryption == None`) unless
     /// explicitly mounted read-only with `public_unencrypted`.
     pub strict_encryption_policy: bool,
+    /// Optional root confining `os.csi/dek_wrap_path` and `os.csi/keyring_path` from
+    /// publish/volume context (defaults to the staged volume's `store_dir`).
+    pub allowed_key_wrap_root: Option<PathBuf>,
     /// Optional per-volume pre-resolved Wave E [`cowtree::VolumeCryptoContext`] map (e.g. after
     /// calling `os_csi::volume_crypto::resolve_remote_volume_crypto`).
     pub volume_crypto: Arc<std::sync::Mutex<HashMap<String, cowtree::VolumeCryptoContext>>>,
@@ -430,6 +440,7 @@ impl CsiNodeConfig {
             keepalive_interval_override: None,
             key_bundle_path: None,
             strict_encryption_policy: false,
+            allowed_key_wrap_root: None,
             volume_crypto: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -1286,6 +1297,8 @@ struct StagedVolume {
     lock_file: PathBuf,
     encryption_mode: Option<cowtree::VolumeEncryptionMode>,
     public_unencrypted_ro: bool,
+    dek_wrap_path: Option<PathBuf>,
+    keyring_path: Option<PathBuf>,
     keepalive_stop: watch::Sender<bool>,
     keepalive_task: Option<tokio::task::JoinHandle<()>>,
     expiry_task: Option<tokio::task::JoinHandle<()>>,
@@ -1840,6 +1853,41 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
                     "request does not match staged publication",
                 ));
             }
+            let effective_ro = sv.readonly
+                || req.readonly
+                || req
+                    .volume_capability
+                    .as_ref()
+                    .is_some_and(|c| c.access_mode.is_read_only());
+            match req
+                .publish_context
+                .get("os.csi/encryption_mode")
+                .or_else(|| req.volume_context.get("os.csi/encryption_mode"))
+                .map(String::as_str)
+            {
+                Some("encrypted")
+                    if sv.encryption_mode != Some(cowtree::VolumeEncryptionMode::Encrypted) =>
+                {
+                    return Err(CsiError::permission_denied(
+                        "os.csi/encryption_mode=encrypted requires an encrypted staged volume (EACCES)",
+                    ));
+                }
+                Some("public_unencrypted")
+                    if !effective_ro
+                        || sv.encryption_mode
+                            != Some(cowtree::VolumeEncryptionMode::PublicUnencrypted) =>
+                {
+                    return Err(CsiError::permission_denied(
+                        "os.csi/encryption_mode=public_unencrypted requires a read-only public_unencrypted staged volume (EACCES)",
+                    ));
+                }
+                Some("encrypted" | "public_unencrypted") | None => {}
+                Some(other) => {
+                    return Err(CsiError::invalid_argument(format!(
+                        "unsupported os.csi/encryption_mode '{other}'"
+                    )));
+                }
+            }
             (
                 PublishedVolumeDescriptor {
                     state: PublicationState::Published,
@@ -1849,12 +1897,7 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
                     store_dir: sv.store_dir.clone(),
                     staging_target_path: sv.staging_target_path.clone(),
                     target_path: target_path.clone(),
-                    readonly: sv.readonly
-                        || req.readonly
-                        || req
-                            .volume_capability
-                            .as_ref()
-                            .is_some_and(|c| c.access_mode.is_read_only()),
+                    readonly: effective_ro,
                     fence_epoch: sv.fence_epoch,
                     lease_id: sv.lease_id,
                     node_id: self.cfg.node_id.clone(),
@@ -1867,6 +1910,8 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiNode<C> {
                     lock_file: Some(sv.lock_file.clone()),
                     encryption_mode: sv.encryption_mode,
                     public_unencrypted_ro: sv.public_unencrypted_ro,
+                    dek_wrap_path: sv.dek_wrap_path.clone(),
+                    keyring_path: sv.keyring_path.clone(),
                 },
                 sv.readonly,
             )
@@ -2005,33 +2050,13 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     )));
                 }
             };
-            if ctx_enc_mode == Some("encrypted") && flag_public_unencrypted {
+            let require_encrypted = ctx_enc_mode == Some("encrypted");
+            if require_encrypted && flag_public_unencrypted {
                 return Err(CsiError::permission_denied(
                     "cannot apply public_unencrypted flag to an encrypted volume (EACCES)",
                 ));
             }
             let allow_public_unencrypted_ro = flag_public_unencrypted || ctx_public_unencrypted;
-            let preloaded_crypto = self
-                .cfg
-                .volume_crypto
-                .lock()
-                .unwrap()
-                .get(&req.volume_id)
-                .cloned();
-            let encryption_policy = os_nbd::volume_crypto::VolumeMountEncryptionPolicy {
-                allow_public_unencrypted_ro,
-                strict_mode: self.cfg.strict_encryption_policy,
-                preloaded_crypto,
-                key_bundle_path: self.cfg.key_bundle_path.clone(),
-                key_bundle: None,
-            };
-            if encryption_policy.key_bundle_path.is_some() {
-                encryption_policy.load_key_bundle().map_err(|_| {
-                    CsiError::permission_denied(
-                        "invalid or insecure (expected 0600) CSI node PQC key bundle (EACCES)",
-                    )
-                })?;
-            }
             let volume_kind = req
                 .publish_context
                 .get("os.csi/volume_kind")
@@ -2051,6 +2076,91 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 validate_node_path(raw_store, Some(&self.cfg.default_store_dir))?
             } else {
                 self.cfg.default_store_dir.clone()
+            };
+            let wrap_root = self
+                .cfg
+                .allowed_key_wrap_root
+                .as_deref()
+                .unwrap_or(&store_dir);
+            let dek_wrap_path = req
+                .publish_context
+                .get("os.csi/dek_wrap_path")
+                .or_else(|| req.volume_context.get("os.csi/dek_wrap_path"))
+                .filter(|s| !s.is_empty())
+                .map(|raw| validate_node_path(raw, Some(wrap_root)))
+                .transpose()?;
+            let keyring_path = req
+                .publish_context
+                .get("os.csi/keyring_path")
+                .or_else(|| req.volume_context.get("os.csi/keyring_path"))
+                .filter(|s| !s.is_empty())
+                .map(|raw| validate_node_path(raw, Some(wrap_root)))
+                .transpose()?;
+            let mut preloaded_crypto = self
+                .cfg
+                .volume_crypto
+                .lock()
+                .unwrap()
+                .get(&req.volume_id)
+                .cloned();
+            if preloaded_crypto.is_none()
+                && !allow_public_unencrypted_ro
+                && let (Some(kp), Some(wp)) =
+                    (self.cfg.key_bundle_path.as_ref(), dek_wrap_path.as_ref())
+            {
+                let ctx = os_nbd::volume_crypto::open_crypto_from_local_wrap_0600(
+                    kp,
+                    wp,
+                    keyring_path.as_deref(),
+                    readonly,
+                )
+                .map_err(|_| {
+                    CsiError::permission_denied(
+                        "failed to unwrap volume DEK with 0600 CSI node PQC key bundle (EACCES)",
+                    )
+                })?;
+                preloaded_crypto = Some(ctx);
+            }
+            let encryption_policy = os_nbd::volume_crypto::VolumeMountEncryptionPolicy {
+                allow_public_unencrypted_ro,
+                strict_mode: self.cfg.strict_encryption_policy,
+                require_encrypted,
+                preloaded_crypto,
+                key_bundle_path: self.cfg.key_bundle_path.clone(),
+                key_bundle: None,
+            };
+            if encryption_policy.key_bundle_path.is_some() {
+                encryption_policy.load_key_bundle().map_err(|_| {
+                    CsiError::permission_denied(
+                        "invalid or insecure (expected 0600) CSI node PQC key bundle (EACCES)",
+                    )
+                })?;
+            }
+            // Wave E B4: verify backing volume head encryption policy fail-closed BEFORE creating
+            // staging dirs, writing fence state, or spawning backend threads. Explicit
+            // `os.csi/encryption_mode=encrypted` (`require_encrypted`) rejects plaintext roots or
+            // `head.encryption == None` regardless of global `--strict-encryption`!
+            let precheck_head_mode = {
+                let sd = store_dir.clone();
+                let vid = VolumeId(req.volume_id.clone());
+                let pol = encryption_policy.clone();
+                tokio::task::spawn_blocking(move || -> Result<Option<cowtree::VolumeEncryptionMode>, Errno> {
+                    let hs = NativeSqliteHeadStore::open(&sd)?;
+                    let head = vfs::now_or_never(cowtree::HeadStore::read_head(&hs, &vid))
+                        .ok_or(Errno::EIO)??;
+                    let raw_root = vfs::now_or_never(cowtree::HeadStore::get_node(&hs, &head.root))
+                        .ok_or(Errno::EIO)??;
+                    let _ = os_nbd::volume_crypto::enforce_local_head_policy(
+                        &head, &raw_root, readonly, &pol,
+                    )?;
+                    Ok(head.encryption.map(|m| m.mode))
+                })
+                .await
+                .map_err(|e| CsiError::internal(format!("encryption policy check panicked: {e}")))?
+                .map_err(|e| match e {
+                    Errno::ENOENT => CsiError::not_found("backing volume not found"),
+                    other => storage_error(other),
+                })?
             };
             let block_size = req
                 .publish_context
@@ -2091,6 +2201,9 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                     || existing.readonly != readonly
                     || existing.volume_kind != volume_kind
                     || existing.store_dir != store_dir
+                    || (require_encrypted
+                        && existing.encryption_mode
+                            != Some(cowtree::VolumeEncryptionMode::Encrypted))
                     || existing.fence_flag.load(Ordering::SeqCst)
                     || existing.lease_deadline.is_expired()
                 {
@@ -2340,17 +2453,20 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 fence_file.clone(),
             );
 
-            let detected_encryption_mode = if encryption_policy
-                .preloaded_crypto
-                .as_ref()
-                .is_some_and(cowtree::VolumeCryptoContext::is_encrypted)
-            {
-                Some(cowtree::VolumeEncryptionMode::Encrypted)
-            } else if allow_public_unencrypted_ro {
-                Some(cowtree::VolumeEncryptionMode::PublicUnencrypted)
-            } else {
-                None
-            };
+            let detected_encryption_mode = precheck_head_mode.or_else(|| {
+                if require_encrypted
+                    || encryption_policy
+                        .preloaded_crypto
+                        .as_ref()
+                        .is_some_and(cowtree::VolumeCryptoContext::is_encrypted)
+                {
+                    Some(cowtree::VolumeEncryptionMode::Encrypted)
+                } else if allow_public_unencrypted_ro {
+                    Some(cowtree::VolumeEncryptionMode::PublicUnencrypted)
+                } else {
+                    None
+                }
+            });
             let sv = StagedVolume {
                 volume_id: req.volume_id.clone(),
                 volume_kind,
@@ -2368,6 +2484,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiNode for OsCsiNode<C> {
                 lock_file,
                 encryption_mode: detected_encryption_mode,
                 public_unencrypted_ro: allow_public_unencrypted_ro && readonly,
+                dek_wrap_path,
+                keyring_path,
                 keepalive_stop,
                 keepalive_task: Some(keepalive_task),
                 expiry_task: Some(expiry_task),

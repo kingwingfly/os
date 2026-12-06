@@ -25,7 +25,8 @@ use cowtree::pack::{
 use cowtree::{
     BlockLoc, COWFS_FORMAT_VERSION, CasDigest, CommitRequest, Digest, ENVELOPE_EDGE_LEVEL_ANY,
     ENVELOPE_ROOT_NODE_LEVEL, EXTENT_MAX_BYTES, EnvelopeKind, ForkRequest, GcLockGuard, GcRoot,
-    HeadStore, KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KIND_EXTENT_DATA, KeyEpoch, LineageId,
+    HeadStore, KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KIND_EXTENT_DATA, KeyEpoch,
+    KeyEpochUpdate, LineageId,
     NODE_MAX_BYTES, Node, OciSha256, PACK_ENC_FRAMING_BYTES, PACK_FLAG_ENC_AES256GCM,
     PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard,
     RootObject, SnapshotRecord, VolumeCryptoContext, VolumeEncryptionMeta, VolumeEncryptionMode,
@@ -89,8 +90,11 @@ pub struct OciPushOptions {
     /// volume is rejected fail-closed with `Errno::EACCES` (an encrypted volume MUST stay
     /// encrypted in OCI layers and is NEVER silently decrypted or downgraded).
     pub allow_public_unencrypted: bool,
-    /// When `true`, even unannotated legacy local volumes (`VolumeHead.encryption == None`) are
-    /// rejected unless `allow_public_unencrypted == true`.
+    /// When `true` (the default), unannotated legacy local volumes (`VolumeHead.encryption == None`)
+    /// are rejected fail-closed with `Errno::EACCES` even if `allow_public_unencrypted == true`;
+    /// plaintext export requires BOTH `allow_public_unencrypted == true` AND an explicit
+    /// `PublicUnencrypted` volume head (set `strict_encryption_policy = false` only for explicit
+    /// migration of legacy unannotated local volumes alongside `allow_public_unencrypted = true`).
     pub strict_encryption_policy: bool,
 }
 
@@ -101,24 +105,20 @@ impl Default for OciPushOptions {
             force_index: false,
             extra_annotations: BTreeMap::new(),
             allow_public_unencrypted: false,
-            strict_encryption_policy: false,
+            strict_encryption_policy: true,
         }
     }
 }
 
 impl OciPushOptions {
-    /// Strict Wave E push options requiring explicit `allow_public_unencrypted = true` even for
-    /// unannotated local plaintext volumes.
+    /// Strict Wave E push options (identical to [`Default::default`]).
     pub fn strict() -> Self {
-        Self {
-            strict_encryption_policy: true,
-            ..Self::default()
-        }
+        Self::default()
     }
 }
 
-/// Wave E encryption policy options for [`pull_cowfs_snapshot_with_options`] and
-/// [`open_oci_snapshot_cowfs_with_options`].
+/// Wave E encryption policy options for [`pull_cowfs_snapshot_with_options`],
+/// [`pull_cowfs_snapshot_to_remote`], and [`open_oci_snapshot_cowfs_with_options`].
 #[derive(Clone, Debug, Default)]
 pub struct OciPullOptions {
     /// Explicitly allow importing or lazily mounting `public_unencrypted` (or legacy unannotated)
@@ -129,6 +129,13 @@ pub struct OciPullOptions {
     /// `None`, encrypted snapshots undergo strict Option 2 zero-knowledge `fsck` verification) or
     /// lazy decryption during mount.
     pub crypto: Option<VolumeCryptoContext>,
+    /// Optional signed [`KeyEpochUpdate`] establishing the imported snapshot's
+    /// `(origin_lineage_id, key_epoch)` on an empty remote destination volume (`generation == 0`)
+    /// via `Op::InitVolumeMode { mode: Encrypted, initial_epoch: Some(update) }` BEFORE
+    /// `BeginReceive` / staging envelopes (Wave E H8). When supplied, its
+    /// `(origin_lineage_id, new_key_epoch)` MUST exactly match the validated OCI manifest
+    /// annotations (`Errno::EINVAL` otherwise).
+    pub initial_epoch: Option<KeyEpochUpdate>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -712,7 +719,11 @@ async fn push_pinned_snapshot<H: HeadStore, P: PackStore, T: OciTransport>(
                 (ParsedSnapshotEncryption::PublicUnencrypted, subvols)
             }
             (None, false) => {
-                if opts.strict_encryption_policy && !opts.allow_public_unencrypted {
+                // Wave E H6: reject unannotated plaintext heads unless the caller explicitly sets
+                // `allow_public_unencrypted = true` AND disables `strict_encryption_policy` for
+                // legacy local volume migration. Production defaults require an explicit
+                // `PublicUnencrypted` head + `allow_public_unencrypted = true`.
+                if opts.strict_encryption_policy || !opts.allow_public_unencrypted {
                     return Err(Errno::EACCES);
                 }
                 let root_obj = RootObject::decode_verified(&root_digest, &raw_root)?;
@@ -1287,8 +1298,13 @@ async fn resolve_snapshot_metadata<T: OciTransport>(
 ///
 /// Refuses plaintext downgrade when the destination volume is already `Encrypted`, and validates
 /// that OCI manifest encryption annotations match actual `COWE` v2 / `COWP` v2 blob formats.
-/// For explicit Wave E import policy (default `allow_public_unencrypted = false` and optional
-/// authenticated `VolumeCryptoContext` verification), call [`pull_cowfs_snapshot_with_options`].
+/// Pull a `cowfs` snapshot artifact from an OCI registry using strict Wave E defaults
+/// (`allow_public_unencrypted = false`; plaintext snapshots are rejected with `Errno::EACCES`).
+///
+/// For explicit `public_unencrypted` opt-in, authenticated `VolumeCryptoContext` verification, or
+/// remote restore `initial_epoch`, call [`pull_cowfs_snapshot_with_options`] (or
+/// [`pull_cowfs_snapshot_to_remote`] when restoring an encrypted snapshot onto an empty remote
+/// `StorageVolume` DO).
 #[allow(clippy::too_many_arguments)]
 pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
     client: &OciClient<T>,
@@ -1302,19 +1318,6 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
     trust: Option<&os_image::Trust>,
     allow_unsigned_dev: bool,
 ) -> Result<CowfsOciPullResp> {
-    let dest_is_encrypted = match dest_head_store.read_head(dest_volume).await {
-        Ok(h) => {
-            h.encryption
-                .as_ref()
-                .is_some_and(|m| m.mode.is_encrypted())
-                || dest_head_store
-                    .get_node(&h.root)
-                    .await
-                    .is_ok_and(|raw| is_encrypted_envelope(&raw))
-        }
-        Err(Errno::ENOENT) => false,
-        Err(e) => return Err(e),
-    };
     pull_cowfs_snapshot_with_options(
         client,
         repo,
@@ -1326,10 +1329,200 @@ pub async fn pull_cowfs_snapshot<T: OciTransport, H: HeadStore, P: PackStore>(
         now,
         trust,
         allow_unsigned_dev,
-        OciPullOptions {
-            allow_public_unencrypted: !dest_is_encrypted,
-            crypto: None,
-        },
+        OciPullOptions::default(),
+    )
+    .await
+}
+
+fn validate_pull_options_for_snapshot(
+    encryption: ParsedSnapshotEncryption,
+    opts: &OciPullOptions,
+) -> Result<()> {
+    let snap_is_encrypted = encryption.is_encrypted();
+    if let Some(ref ctx) = opts.crypto
+        && ctx.is_encrypted() != snap_is_encrypted
+    {
+        return Err(Errno::EACCES);
+    }
+    match (encryption, opts.initial_epoch.as_ref()) {
+        (
+            ParsedSnapshotEncryption::Encrypted {
+                origin_lineage_id,
+                key_epoch,
+            },
+            Some(upd),
+        ) => {
+            upd.validate().map_err(|_| Errno::EINVAL)?;
+            if upd.origin_lineage_id != origin_lineage_id || upd.new_key_epoch != key_epoch {
+                return Err(Errno::EINVAL);
+            }
+        }
+        (ParsedSnapshotEncryption::Encrypted { .. }, None) => {}
+        (_, Some(_)) => return Err(Errno::EINVAL),
+        (_, None) => {}
+    }
+    Ok(())
+}
+
+/// Restore an OCI `cowfs` snapshot artifact into a [`crate::remote::RemoteVolumeStore`], adopting
+/// the imported snapshot's `(origin_lineage_id, key_epoch)` on an empty remote destination volume
+/// (`generation == 0` / `ENOENT`) via `Op::InitVolumeMode { mode: Encrypted, initial_epoch }`
+/// strictly **BEFORE** `BeginReceive` or staging envelopes (Wave E H8).
+///
+/// Fails closed with:
+/// - `Errno::EINVAL` if `opts.initial_epoch` fails validation or does not match the validated OCI
+///   manifest annotations `(org.os.cowfs.origin_lineage_id, org.os.cowfs.key_epoch)`, or if the
+///   destination is `PublicUnencrypted` while the snapshot is `Encrypted`;
+/// - `Errno::EACCES` if restoring an `Encrypted` snapshot onto an empty or populated remote volume
+///   whose lineage does not match and no matching `opts.initial_epoch` was supplied (or if restoring
+///   a plaintext snapshot without `opts.allow_public_unencrypted = true`).
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_cowfs_snapshot_to_remote<
+    T: OciTransport,
+    R: crate::remote::RemoteVolumeTransport,
+>(
+    client: &OciClient<T>,
+    repo: &str,
+    reference: &str,
+    dest_store: &crate::remote::RemoteVolumeStore<R>,
+    dest_volume: &VolumeId,
+    snapshot_name: Option<&str>,
+    now: Timespec,
+    trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
+    opts: OciPullOptions,
+) -> Result<CowfsOciPullResp> {
+    if let Some((scoped_h, scoped_p)) = dest_store.scoped_stores(dest_volume) {
+        return pull_cowfs_snapshot_to_remote_scoped(
+            client,
+            repo,
+            reference,
+            &scoped_h,
+            &scoped_p,
+            dest_volume,
+            snapshot_name,
+            now,
+            trust,
+            allow_unsigned_dev,
+            opts,
+        )
+        .await;
+    }
+    pull_cowfs_snapshot_to_remote_scoped(
+        client,
+        repo,
+        reference,
+        dest_store,
+        dest_store,
+        dest_volume,
+        snapshot_name,
+        now,
+        trust,
+        allow_unsigned_dev,
+        opts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_cowfs_snapshot_to_remote_scoped<
+    T: OciTransport,
+    R: crate::remote::RemoteVolumeTransport,
+    P: PackStore,
+>(
+    client: &OciClient<T>,
+    repo: &str,
+    reference: &str,
+    dest_head_store: &crate::remote::RemoteVolumeStore<R>,
+    dest_pack_store: &P,
+    dest_volume: &VolumeId,
+    snapshot_name: Option<&str>,
+    now: Timespec,
+    trust: Option<&os_image::Trust>,
+    allow_unsigned_dev: bool,
+    opts: OciPullOptions,
+) -> Result<CowfsOciPullResp> {
+    if let Some(ver) = dest_head_store.format_version().await?
+        && ver != COWFS_FORMAT_VERSION
+    {
+        return Err(Errno::EPROTONOSUPPORT);
+    }
+    let (pinned_ref, verified_key) = if let Some(t) = trust {
+        let (digest, key_id) = verify_pqc_referrers(client, repo, reference, t).await?;
+        (digest, Some(key_id))
+    } else if allow_unsigned_dev {
+        (reference.to_string(), None)
+    } else {
+        return Err(Errno::EACCES);
+    };
+    let resolved =
+        resolve_snapshot_metadata(client, repo, &pinned_ref, opts.allow_public_unencrypted).await?;
+    validate_pull_options_for_snapshot(resolved.encryption, &opts)?;
+
+    if let ParsedSnapshotEncryption::Encrypted {
+        origin_lineage_id,
+        key_epoch,
+    } = resolved.encryption
+    {
+        match dest_head_store.read_head(dest_volume).await {
+            Err(Errno::ENOENT) => {
+                // Fresh remote volume (`generation == 0`): establish the imported snapshot's
+                // lineage + epoch wraps via `InitVolumeMode` BEFORE `BeginReceive` / staging
+                // envelopes so the DO never allocates an unrelated random lineage!
+                if let Some(ref upd) = opts.initial_epoch {
+                    let adopted = dest_head_store
+                        .init_volume_mode(VolumeEncryptionMode::Encrypted, Some(upd.clone()))
+                        .await?;
+                    adopted.validate().map_err(|_| Errno::EIO)?;
+                    if !adopted.mode.is_encrypted()
+                        || !adopted.allows_lineage(&origin_lineage_id)
+                        || adopted.key_epoch < key_epoch
+                    {
+                        return Err(Errno::EACCES);
+                    }
+                } else {
+                    match dest_head_store.get_encryption_meta().await {
+                        Ok(meta) => {
+                            meta.validate().map_err(|_| Errno::EINVAL)?;
+                            if meta.mode == VolumeEncryptionMode::PublicUnencrypted {
+                                return Err(Errno::EINVAL);
+                            }
+                            if !meta.allows_lineage(&origin_lineage_id)
+                                || meta.key_epoch < key_epoch
+                            {
+                                return Err(Errno::EACCES);
+                            }
+                        }
+                        Err(Errno::ENOENT) => return Err(Errno::EACCES),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Ok(existing_head) => {
+                if let Some(ref meta) = existing_head.encryption {
+                    if meta.mode == VolumeEncryptionMode::PublicUnencrypted {
+                        return Err(Errno::EINVAL);
+                    }
+                    if !meta.allows_lineage(&origin_lineage_id) {
+                        return Err(Errno::EACCES);
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+
+    pull_cowfs_snapshot_with_resolved(
+        client,
+        repo,
+        resolved,
+        verified_key,
+        dest_head_store,
+        dest_pack_store,
+        dest_volume,
+        snapshot_name,
+        now,
+        opts,
     )
     .await
 }
@@ -1369,12 +1562,36 @@ pub async fn pull_cowfs_snapshot_with_options<T: OciTransport, H: HeadStore, P: 
 
     let resolved =
         resolve_snapshot_metadata(client, repo, &pinned_ref, opts.allow_public_unencrypted).await?;
+    validate_pull_options_for_snapshot(resolved.encryption, &opts)?;
+    pull_cowfs_snapshot_with_resolved(
+        client,
+        repo,
+        resolved,
+        verified_key,
+        dest_head_store,
+        dest_pack_store,
+        dest_volume,
+        snapshot_name,
+        now,
+        opts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pull_cowfs_snapshot_with_resolved<T: OciTransport, H: HeadStore, P: PackStore>(
+    client: &OciClient<T>,
+    repo: &str,
+    resolved: ResolvedSnapshot,
+    verified_key: Option<String>,
+    dest_head_store: &H,
+    dest_pack_store: &P,
+    dest_volume: &VolumeId,
+    snapshot_name: Option<&str>,
+    now: Timespec,
+    opts: OciPullOptions,
+) -> Result<CowfsOciPullResp> {
     let snap_is_encrypted = resolved.encryption.is_encrypted();
-    if let Some(ref ctx) = opts.crypto
-        && ctx.is_encrypted() != snap_is_encrypted
-    {
-        return Err(Errno::EACCES);
-    }
     let _gc = dest_head_store.acquire_gc_lock(false).await?;
 
     let acquired_lease: Option<WriterLease>;
@@ -1393,6 +1610,14 @@ pub async fn pull_cowfs_snapshot_with_options<T: OciTransport, H: HeadStore, P: 
             if existing_enc == Some(VolumeEncryptionMode::PublicUnencrypted) && snap_is_encrypted {
                 return Err(Errno::EINVAL);
             }
+            if let ParsedSnapshotEncryption::Encrypted {
+                origin_lineage_id, ..
+            } = resolved.encryption
+                && let Some(ref meta) = existing_head.encryption
+                && !meta.allows_lineage(&origin_lineage_id)
+            {
+                return Err(Errno::EACCES);
+            }
             let lease = dest_head_store
                 .acquire_writer(dest_volume, WriterMode::Exclusive)
                 .await?;
@@ -1401,7 +1626,26 @@ pub async fn pull_cowfs_snapshot_with_options<T: OciTransport, H: HeadStore, P: 
             Some(triple)
         }
         Err(Errno::ENOENT) => {
-            acquired_lease = dest_head_store.reserve_receive(dest_volume).await?;
+            let reserved = dest_head_store.reserve_receive(dest_volume).await?;
+            if let (
+                Some(lease),
+                ParsedSnapshotEncryption::Encrypted {
+                    origin_lineage_id,
+                    key_epoch,
+                },
+            ) = (reserved.as_ref(), resolved.encryption)
+                && let Some(ref meta) = lease.head.encryption
+            {
+                if meta.mode == VolumeEncryptionMode::PublicUnencrypted {
+                    let _ = dest_head_store.release_writer(reserved.unwrap()).await;
+                    return Err(Errno::EINVAL);
+                }
+                if !meta.allows_lineage(&origin_lineage_id) || meta.key_epoch < key_epoch {
+                    let _ = dest_head_store.release_writer(reserved.unwrap()).await;
+                    return Err(Errno::EACCES);
+                }
+            }
+            acquired_lease = reserved;
             acquired_lease
                 .as_ref()
                 .map(|l| (l.incarnation, l.fence, l.epoch))
@@ -1919,10 +2163,9 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
     trust: Option<&os_image::Trust>,
     allow_unsigned_dev: bool,
 ) -> Result<CowFs<OciSnapshotHeadStore<T>, OciSnapshotPackStore<T>>> {
-    let allow_public_unencrypted = !config
-        .crypto
-        .as_ref()
-        .is_some_and(VolumeCryptoContext::is_encrypted);
+    // Wave E H6: never implicitly enable plaintext! Callers mounting a `public_unencrypted`
+    // snapshot MUST call `open_oci_snapshot_cowfs_with_options` with
+    // `allow_public_unencrypted: true`.
     open_oci_snapshot_cowfs_with_options(
         client,
         repo,
@@ -1930,10 +2173,7 @@ pub async fn open_oci_snapshot_cowfs<T: OciTransport>(
         config,
         trust,
         allow_unsigned_dev,
-        OciPullOptions {
-            allow_public_unencrypted,
-            crypto: None,
-        },
+        OciPullOptions::default(),
     )
     .await
 }
@@ -2394,6 +2634,7 @@ mod tests {
                 OciPullOptions {
                     allow_public_unencrypted: false,
                     crypto: Some(crypto),
+                    initial_epoch: None,
                 },
             )
             .await
@@ -2564,6 +2805,7 @@ mod tests {
                     OciPullOptions {
                         allow_public_unencrypted: true,
                         crypto: None,
+                        initial_epoch: None,
                     },
                 )
                 .await
@@ -2585,10 +2827,591 @@ mod tests {
                 OciPullOptions {
                     allow_public_unencrypted: true,
                     crypto: None,
+                    initial_epoch: None,
                 },
             )
             .await
             .unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn h6_default_push_pull_and_lazy_mount_reject_plaintext_and_unannotated_heads() {
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let now = (clock())();
+            let reg = Rc::new(InMemRegistry::default());
+            let client = reg.client();
+
+            // Default `OciPushOptions` MUST have `strict_encryption_policy == true` and
+            // `allow_public_unencrypted == false`.
+            let def = OciPushOptions::default();
+            assert!(!def.allow_public_unencrypted);
+            assert!(def.strict_encryption_policy);
+
+            // Unannotated local plaintext head (`encryption: None`) rejected by default AND even
+            // with `allow_public_unencrypted: true` when `strict_encryption_policy` stays true!
+            let legacy_vol = VolumeId("unannotated-plain".into());
+            CowFs::format_volume(&*hs, &*ps, legacy_vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            assert_eq!(
+                push_cowfs_snapshot(
+                    &*hs,
+                    &*ps,
+                    &legacy_vol,
+                    None,
+                    &client,
+                    "org/legacy",
+                    "v1",
+                    OciPushOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            assert_eq!(
+                push_cowfs_snapshot(
+                    &*hs,
+                    &*ps,
+                    &legacy_vol,
+                    None,
+                    &client,
+                    "org/legacy",
+                    "v1",
+                    OciPushOptions {
+                        allow_public_unencrypted: true,
+                        ..OciPushOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            assert_eq!(
+                push_cowfs_snapshot(
+                    &*hs,
+                    &*ps,
+                    &legacy_vol,
+                    None,
+                    &client,
+                    "org/legacy",
+                    "v1",
+                    OciPushOptions {
+                        allow_public_unencrypted: false,
+                        strict_encryption_policy: false,
+                        ..OciPushOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Annotated PublicUnencrypted volume requires explicit `allow_public_unencrypted: true`.
+            let pub_vol = VolumeId("pub-vol".into());
+            let pub_ctx = VolumeCryptoContext::public_unencrypted();
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                pub_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&pub_ctx),
+            )
+            .await
+            .unwrap();
+            push_cowfs_snapshot(
+                &*hs,
+                &*ps,
+                &pub_vol,
+                None,
+                &client,
+                "org/pub-h6",
+                "v1",
+                OciPushOptions {
+                    allow_public_unencrypted: true,
+                    ..OciPushOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            // Default `pull_cowfs_snapshot` wrapper rejects plaintext even on a fresh destination!
+            let dst_hs = Rc::new(MemoryHeadStore::new());
+            let dst_ps = Rc::new(MemoryPackStore::new());
+            assert_eq!(
+                pull_cowfs_snapshot(
+                    &client,
+                    "org/pub-h6",
+                    "v1",
+                    &*dst_hs,
+                    &*dst_ps,
+                    &VolumeId("fresh-dst".into()),
+                    None,
+                    now,
+                    None,
+                    true,
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+
+            // Default `open_oci_snapshot_cowfs` wrapper rejects plaintext when crypto is None!
+            assert_eq!(
+                open_oci_snapshot_cowfs(
+                    client.clone(),
+                    "org/pub-h6",
+                    "v1",
+                    CowFsConfig::local_native(clock()),
+                    None,
+                    true,
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+
+            // Explicit `open_oci_snapshot_cowfs_with_options` with `allow_public_unencrypted: true`
+            // succeeds on the public snapshot.
+            let ro = open_oci_snapshot_cowfs_with_options(
+                client,
+                "org/pub-h6",
+                "v1",
+                CowFsConfig::local_native(clock()),
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: true,
+                    ..OciPullOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            ro.close_clean().await.unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn h8_remote_encrypted_restore_adopts_imported_lineage_before_begin_receive() {
+        use crate::remote::{RemoteHttpReply, RemoteVolumeStore, RemoteVolumeTransport};
+        use abi::remote_volume::{Operation as Op, Receipt, Response as Reply, VolumeError};
+        use std::cell::RefCell;
+
+        struct MockRestoreTransport {
+            ops_log: RefCell<Vec<String>>,
+            meta: RefCell<Option<VolumeEncryptionMeta>>,
+            head: RefCell<Option<VolumeHead>>,
+            nodes: RefCell<HashMap<Digest, Vec<u8>>>,
+            packs: RefCell<HashMap<PackId, Vec<u8>>>,
+            blocks: RefCell<HashMap<Digest, BlockLoc>>,
+            in_receive: RefCell<bool>,
+        }
+
+        impl MockRestoreTransport {
+            fn new() -> Self {
+                Self {
+                    ops_log: RefCell::new(Vec::new()),
+                    meta: RefCell::new(None),
+                    head: RefCell::new(None),
+                    nodes: RefCell::new(HashMap::new()),
+                    packs: RefCell::new(HashMap::new()),
+                    blocks: RefCell::new(HashMap::new()),
+                    in_receive: RefCell::new(false),
+                }
+            }
+
+            fn json_ok(reply: Reply) -> RemoteHttpReply {
+                let body = serde_json::to_vec(&reply).unwrap();
+                RemoteHttpReply {
+                    status: 200,
+                    content_length: Some(body.len() as u64),
+                    body,
+                }
+            }
+
+            fn err(status: u16, errno: Errno) -> RemoteHttpReply {
+                let body = serde_json::to_vec(&VolumeError::new(errno)).unwrap();
+                RemoteHttpReply {
+                    status,
+                    content_length: Some(body.len() as u64),
+                    body,
+                }
+            }
+        }
+
+        #[derive(Clone)]
+        struct SharedMock(Rc<MockRestoreTransport>);
+
+        impl RemoteVolumeTransport for SharedMock {
+            fn monotonic_seconds(&self) -> u64 {
+                100
+            }
+
+            fn fetch<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                _headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, RemoteHttpReply> {
+                let inner = Rc::clone(&self.0);
+                let method = method.to_string();
+                let path = path.to_string();
+                let body = body.to_vec();
+                Box::pin(async move {
+                    if path.contains("/rpc") {
+                        let req: abi::remote_volume::Request =
+                            serde_json::from_slice(&body).unwrap();
+                        let op = req.call;
+                        let tag = match &op {
+                            Op::Hello { .. } => "Hello",
+                            Op::FormatVersion {} => "FormatVersion",
+                            Op::ReadHead {} => "ReadHead",
+                            Op::GetEncryptionMeta {} => "GetEncryptionMeta",
+                            Op::InitVolumeMode { .. } => "InitVolumeMode",
+                            Op::BeginReceive {} => "BeginReceive",
+                            Op::StageObjects { .. } => "StageObjects",
+                            Op::Receive { .. } => "Receive",
+                            Op::DetachRw { .. } => "DetachRw",
+                            Op::GetNode { .. } => "GetNode",
+                            Op::LookupBlock { .. } => "LookupBlock",
+                            _ => "Other",
+                        };
+                        inner.ops_log.borrow_mut().push(tag.into());
+                        return Ok(match op {
+                            Op::Hello { versions } => MockRestoreTransport::json_ok(
+                                Reply::Version {
+                                    version: versions[0],
+                                    tenant: "test-tenant".into(),
+                                },
+                            ),
+                            Op::FormatVersion {} => MockRestoreTransport::json_ok(Reply::Version {
+                                version: COWFS_FORMAT_VERSION,
+                                tenant: "test-tenant".into(),
+                            }),
+                            Op::ReadHead {} => match inner.head.borrow().clone() {
+                                Some(h) => MockRestoreTransport::json_ok(Reply::Head(h)),
+                                None => MockRestoreTransport::err(404, Errno::ENOENT),
+                            },
+                            Op::GetEncryptionMeta {} => {
+                                // Mimic DO `ensure_volume_encryption`: allocate random lineage if unset!
+                                let mut m = inner.meta.borrow_mut();
+                                if m.is_none() {
+                                    *m = Some(
+                                        VolumeEncryptionMeta::encrypted(
+                                            generate_lineage_id().unwrap(),
+                                            1,
+                                        )
+                                        .unwrap(),
+                                    );
+                                }
+                                MockRestoreTransport::json_ok(Reply::EncryptionMeta(
+                                    m.clone().unwrap(),
+                                ))
+                            }
+                            Op::InitVolumeMode {
+                                mode,
+                                initial_epoch,
+                            } => {
+                                if inner.head.borrow().is_some() {
+                                    return Ok(MockRestoreTransport::err(409, Errno::EEXIST));
+                                }
+                                let upd = initial_epoch.unwrap();
+                                upd.validate().unwrap();
+                                assert_eq!(mode, VolumeEncryptionMode::Encrypted);
+                                let adopted = VolumeEncryptionMeta::encrypted(
+                                    upd.origin_lineage_id,
+                                    upd.new_key_epoch,
+                                )
+                                .unwrap();
+                                *inner.meta.borrow_mut() = Some(adopted.clone());
+                                MockRestoreTransport::json_ok(Reply::EncryptionMeta(adopted))
+                            }
+                            Op::BeginReceive {} => {
+                                let mut m = inner.meta.borrow_mut();
+                                if m.is_none() {
+                                    *m = Some(
+                                        VolumeEncryptionMeta::encrypted(
+                                            generate_lineage_id().unwrap(),
+                                            1,
+                                        )
+                                        .unwrap(),
+                                    );
+                                }
+                                *inner.in_receive.borrow_mut() = true;
+                                let h = VolumeHead {
+                                    format_version: COWFS_FORMAT_VERSION,
+                                    volume: VolumeId("remote-dst".into()),
+                                    incarnation: 1,
+                                    fence: 1,
+                                    epoch: 0,
+                                    root: CasDigest::ZERO,
+                                    parent_volume: None,
+                                    ephemeral_if_unmodified: false,
+                                    modified: false,
+                                    updated_at: (clock())(),
+                                    encryption: m.clone(),
+                                };
+                                MockRestoreTransport::json_ok(Reply::Attached {
+                                    head: h,
+                                    forked_from: None,
+                                    expires: 160,
+                                })
+                            }
+                            Op::StageObjects { nodes, blocks, .. } => {
+                                let active_meta = inner.meta.borrow().clone().unwrap();
+                                for (d, raw) in nodes {
+                                    let env = inspect_outer_envelope_verified(&d, &raw).unwrap();
+                                    if !active_meta.allows_lineage(&env.origin_lineage_id) {
+                                        return Ok(MockRestoreTransport::err(403, Errno::EACCES));
+                                    }
+                                    inner.nodes.borrow_mut().insert(d, raw);
+                                }
+                                for (d, loc) in blocks {
+                                    inner.blocks.borrow_mut().insert(d, loc);
+                                }
+                                MockRestoreTransport::json_ok(Reply::Done)
+                            }
+                            Op::GetNode { digest } => match inner.nodes.borrow().get(&digest) {
+                                Some(b) => MockRestoreTransport::json_ok(Reply::Node(b.clone())),
+                                None => MockRestoreTransport::err(404, Errno::ENOENT),
+                            },
+                            Op::LookupBlock { digest } => MockRestoreTransport::json_ok(
+                                Reply::Block(inner.blocks.borrow().get(&digest).cloned()),
+                            ),
+                            Op::Receive { request, snapshot } => {
+                                let h = VolumeHead {
+                                    format_version: COWFS_FORMAT_VERSION,
+                                    volume: request.volume.clone(),
+                                    incarnation: request.expected_incarnation,
+                                    fence: request.expected_fence,
+                                    epoch: request.expected_epoch + 1,
+                                    root: request.new_root,
+                                    parent_volume: None,
+                                    ephemeral_if_unmodified: false,
+                                    modified: true,
+                                    updated_at: request.committed_at,
+                                    encryption: inner.meta.borrow().clone(),
+                                };
+                                *inner.head.borrow_mut() = Some(h.clone());
+                                let payload = match snapshot.as_deref() {
+                                    Some(name) => serde_json::to_vec(&(&request, name)).unwrap(),
+                                    None => serde_json::to_vec(&request).unwrap(),
+                                };
+                                MockRestoreTransport::json_ok(Reply::Receipt(Receipt {
+                                    op_id: request.op_id,
+                                    payload_hash: sha384(&payload),
+                                    head: h,
+                                }))
+                            }
+                            Op::DetachRw { .. } => {
+                                *inner.in_receive.borrow_mut() = false;
+                                MockRestoreTransport::json_ok(Reply::Done)
+                            }
+                            _ => MockRestoreTransport::err(500, Errno::EIO),
+                        });
+                    }
+                    if path.contains("/packs/") {
+                        let pid_str = path.rsplit('/').next().unwrap();
+                        let pid = PackId(pid_str.to_string());
+                        if method == "HEAD" {
+                            if let Some(p) = inner.packs.borrow().get(&pid) {
+                                return Ok(RemoteHttpReply {
+                                    status: 200,
+                                    content_length: Some(p.len() as u64),
+                                    body: vec![],
+                                });
+                            }
+                            return Ok(MockRestoreTransport::err(404, Errno::ENOENT));
+                        }
+                        if method == "PUT" {
+                            let tr = decode_pack_trailer(&body).unwrap();
+                            let meta = PackMeta {
+                                pack_id: pid.clone(),
+                                size: body.len() as u32,
+                                entry_count: tr.entries.len() as u32,
+                                created_at: (clock())(),
+                            };
+                            inner.packs.borrow_mut().insert(pid, body);
+                            let resp_body = serde_json::to_vec(&meta).unwrap();
+                            return Ok(RemoteHttpReply {
+                                status: 200,
+                                content_length: Some(resp_body.len() as u64),
+                                body: resp_body,
+                            });
+                        }
+                    }
+                    Ok(MockRestoreTransport::err(404, Errno::ENOENT))
+                })
+            }
+        }
+
+        vfs::now_or_never(async {
+            let now = (clock())();
+            let src_hs = Rc::new(MemoryHeadStore::new());
+            let src_ps = Rc::new(MemoryPackStore::new());
+            let src_vol = VolumeId("enc-backup-src".into());
+            let lin = generate_lineage_id().unwrap();
+            let dek = VolumeDek::generate().unwrap();
+            let mut kr = LineageKeyring::new();
+            kr.insert(lin, 2, dek.clone()).unwrap();
+            let sealed_keyring = kr.seal_keyring(lin, 2, &dek).unwrap();
+            let enc_ctx = VolumeCryptoContext::encrypted_rw(lin, 2, Arc::new(kr)).unwrap();
+            CowFs::format_volume_with_crypto(
+                &*src_hs,
+                &*src_ps,
+                src_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&enc_ctx),
+            )
+            .await
+            .unwrap();
+            let fs = CowFs::open(
+                src_hs.clone(),
+                src_ps.clone(),
+                src_vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(enc_ctx.clone()),
+            )
+            .await
+            .unwrap();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true);
+            let (_, fh) = fs
+                .create(&Cred::root(), &fs.root(), "inline.txt", 0o600, &wopts)
+                .await
+                .unwrap();
+            fs.write_at(&fh, b"inline-encrypted-backup", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            fs.release(&fh).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+            fs.close_clean().await.unwrap();
+
+            let reg = Rc::new(InMemRegistry::default());
+            let client = reg.client();
+            push_cowfs_snapshot(
+                &*src_hs,
+                &*src_ps,
+                &src_vol,
+                None,
+                &client,
+                "org/enc-backup",
+                "v2",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            let mk_update = |u_lin: LineageId, u_ep: KeyEpoch| KeyEpochUpdate {
+                origin_lineage_id: u_lin,
+                new_key_epoch: u_ep,
+                wraps: vec![cowtree::StoredDekWrap {
+                    recipient_kid_hex: "a".repeat(96),
+                    granter_kid_hex: "b".repeat(96),
+                    origin_lineage_id: u_lin,
+                    key_epoch: u_ep,
+                    wrap_json: r#"{"v":2}"#.into(),
+                }],
+                sealed_keyring: sealed_keyring.clone(),
+            };
+
+            // 1. Missing `initial_epoch` on fresh remote volume with unrelated random lineage
+            //    MUST fail closed with EACCES before calling `BeginReceive` / `StageObjects`!
+            let dst_vol = VolumeId("remote-dst".into());
+            let t_missing = Rc::new(MockRestoreTransport::new());
+            let store_missing = RemoteVolumeStore::new(dst_vol.clone(), SharedMock(t_missing.clone()));
+            assert_eq!(
+                pull_cowfs_snapshot_to_remote(
+                    &client,
+                    "org/enc-backup",
+                    "v2",
+                    &store_missing,
+                    &dst_vol,
+                    None,
+                    now,
+                    None,
+                    true,
+                    OciPullOptions::default(),
+                )
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            assert!(!t_missing.ops_log.borrow().iter().any(|s| s == "StageObjects"));
+
+            // 2. Mismatched `initial_epoch` lineage or epoch MUST fail closed with EINVAL before
+            //    sending `InitVolumeMode`!
+            let t_bad = Rc::new(MockRestoreTransport::new());
+            let store_bad = RemoteVolumeStore::new(dst_vol.clone(), SharedMock(t_bad.clone()));
+            assert_eq!(
+                pull_cowfs_snapshot_to_remote(
+                    &client,
+                    "org/enc-backup",
+                    "v2",
+                    &store_bad,
+                    &dst_vol,
+                    None,
+                    now,
+                    None,
+                    true,
+                    OciPullOptions {
+                        initial_epoch: Some(mk_update(generate_lineage_id().unwrap(), 2)),
+                        ..OciPullOptions::default()
+                    },
+                )
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert!(!t_bad.ops_log.borrow().iter().any(|s| s == "InitVolumeMode"));
+
+            // 3. Matching `initial_epoch` calls `InitVolumeMode` strictly BEFORE `BeginReceive`,
+            //    adopts `(lin, 2)`, stages envelopes cleanly, and commits the restored head!
+            let t_ok = Rc::new(MockRestoreTransport::new());
+            let store_ok = RemoteVolumeStore::new(dst_vol.clone(), SharedMock(t_ok.clone()));
+            let resp = pull_cowfs_snapshot_to_remote(
+                &client,
+                "org/enc-backup",
+                "v2",
+                &store_ok,
+                &dst_vol,
+                None,
+                now,
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(enc_ctx),
+                    initial_epoch: Some(mk_update(lin, 2)),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.volume, "remote-dst");
+            let ops = t_ok.ops_log.borrow();
+            let init_idx = ops.iter().position(|s| s == "InitVolumeMode").unwrap();
+            let begin_idx = ops.iter().position(|s| s == "BeginReceive").unwrap();
+            let stage_idx = ops.iter().position(|s| s == "StageObjects").unwrap();
+            assert!(
+                init_idx < begin_idx && begin_idx < stage_idx,
+                "expected InitVolumeMode < BeginReceive < StageObjects, got {ops:?}"
+            );
+            let adopted = t_ok.meta.borrow().clone().unwrap();
+            assert_eq!(adopted.origin_lineage_id, lin);
+            assert_eq!(adopted.key_epoch, 2);
         })
         .unwrap();
     }

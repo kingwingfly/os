@@ -1796,15 +1796,31 @@ mod tests {
             let src_hs = Rc::new(NativeSqliteHeadStore::open(&src_dir).unwrap());
             let src_ps = Rc::new(NativePackStore::open(&src_dir).unwrap());
             let src_vol = VolumeId("src-native-oci".into());
-            CowFs::format_volume(&*src_hs, &*src_ps, src_vol.clone(), 0, 0, 0o755, (clock)())
-                .await
-                .unwrap();
+            let lin = cowtree::generate_lineage_id().unwrap();
+            let dek = cowtree::VolumeDek::generate().unwrap();
+            let mut kr = cowtree::LineageKeyring::new();
+            kr.insert(lin, 1, dek).unwrap();
+            let enc_ctx =
+                cowtree::VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr)).unwrap();
+            CowFs::format_volume_with_crypto(
+                &*src_hs,
+                &*src_ps,
+                src_vol.clone(),
+                0,
+                0,
+                0o755,
+                (clock)(),
+                None,
+                Some(&enc_ctx),
+            )
+            .await
+            .unwrap();
             let fs = CowFs::open(
                 Rc::clone(&src_hs),
                 Rc::clone(&src_ps),
                 src_vol.clone(),
                 CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-                CowFsConfig::local_native(Rc::clone(&clock)),
+                CowFsConfig::local_native(Rc::clone(&clock)).with_crypto(enc_ctx.clone()),
             )
             .await
             .unwrap();
@@ -1903,7 +1919,7 @@ mod tests {
                     client.clone(),
                     "org/native-app",
                     "v1",
-                    CowFsConfig::local_native(Rc::clone(&clock)),
+                    CowFsConfig::local_native(Rc::clone(&clock)).with_crypto(enc_ctx.clone()),
                     None,
                     true,
                 )
@@ -2010,7 +2026,7 @@ mod tests {
                     client,
                     "org/native-app",
                     "v1",
-                    CowFsConfig::local_native(Rc::clone(&clock)),
+                    CowFsConfig::local_native(Rc::clone(&clock)).with_crypto(enc_ctx),
                     revoked_trust.as_ref(),
                     revoked_dev,
                 )

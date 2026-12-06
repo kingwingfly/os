@@ -4597,9 +4597,27 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         let trailer = decode_pack_trailer(&raw_pack)
             .map_err(|e| fail(format!("decode_pack_trailer: {e:?}")))?;
         ensure_eq(trailer.key_epoch, 1, "pack trailer key_epoch == 1")?;
-        for e in &trailer.entries {
+        let rpc_trailer = vfs::now_or_never(store.read_pack_trailer(pid))
+            .unwrap()
+            .map_err(|e| fail(format!("read_pack_trailer: {e:?}")))?;
+        ensure_eq(rpc_trailer.key_epoch, 1, "read_pack_trailer key_epoch == 1")?;
+        ensure_eq(
+            rpc_trailer.entries.len(),
+            trailer.entries.len(),
+            "read_pack_trailer entry count matches full-pack trailer",
+        )?;
+        let mut shared_salt: Option<&[u8]> = None;
+        for (idx, e) in trailer.entries.iter().enumerate() {
             ensure_eq(e.flags, PACK_FLAG_ENC_AES256GCM, "trailer entry flags == 0x0002")?;
             ensure_eq(e.raw_len, 0, "trailer entry raw_len == 0")?;
+            let off = e.offset as usize;
+            let salt = &raw_pack[off..off + 32];
+            let ord = u64::from_be_bytes(raw_pack[off + 32..off + 40].try_into().unwrap());
+            ensure_eq(ord, idx as u64, "pack entry embedded block_ordinal == index")?;
+            match shared_salt {
+                Some(prev) => ensure_eq(salt, prev, "all pack entries share one 32-byte pack_salt")?,
+                None => shared_salt = Some(salt),
+            }
         }
     }
 
@@ -4717,7 +4735,9 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         ),
     )?;
 
-    // 6. Op::Fork reads inherited parent encrypted data cleanly!
+    // 6. Op::Fork isolates child write keys (`rekey_required = true`, `min_write_epoch = key_epoch + 1`,
+    //    fresh child `origin_lineage_id`, parent retained in `ancestor_lineages` per Wave E H5)
+    //    while inherited parent encrypted reads succeed immediately!
     let (fork_st, fork_body) = raw_rpc(
         &vol_str,
         Op::Fork {
@@ -4737,6 +4757,31 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         &format!("Op::Fork failed ({fork_st}): {}", String::from_utf8_lossy(&fork_body)),
     )?;
     let fork_store = make_store(&fork_str);
+    let fork_meta = vfs::now_or_never(fork_store.get_encryption_meta())
+        .unwrap()
+        .map_err(|e| fail(format!("fork get_encryption_meta: {e:?}")))?;
+    ensure_eq(
+        fork_meta.mode,
+        VolumeEncryptionMode::Encrypted,
+        "forked child volume must stay Encrypted",
+    )?;
+    ensure(
+        fork_meta.origin_lineage_id != lineage,
+        "forked encrypted child must receive a fresh origin_lineage_id (H5)",
+    )?;
+    ensure(
+        fork_meta.ancestor_lineages.contains(&lineage),
+        "forked encrypted child must preserve parent origin_lineage_id in ancestor_lineages (H5)",
+    )?;
+    ensure(
+        fork_meta.rekey_required,
+        "forked encrypted child must set rekey_required = true before post-fork writes (H5)",
+    )?;
+    ensure_eq(
+        fork_meta.min_write_epoch,
+        fork_meta.key_epoch + 1,
+        "forked encrypted child must set min_write_epoch = key_epoch + 1 (H5)",
+    )?;
     let fork_fs = vfs::now_or_never(CowFs::open(
         fork_store.clone(),
         fork_store.clone(),
@@ -4769,6 +4814,39 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
     ensure_eq(fx.as_slice(), xattr_val.as_bytes(), "fork reads inherited xattr")?;
     vfs::now_or_never(fork_fs.release(&foh)).unwrap().unwrap();
     vfs::now_or_never(fork_fs.close_clean()).unwrap().unwrap();
+
+    // Confirm post-fork writes on the child are rejected under the parent DEK until rekeyed!
+    let fork_rw = vfs::now_or_never(CowFs::open(
+        fork_store.clone(),
+        fork_store.clone(),
+        VolumeId(fork_str.clone()),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        CowFsConfig::remote(clock.clone()).with_crypto(crypto1.clone()),
+    ))
+    .unwrap();
+    if let Ok(frw) = fork_rw {
+        let (_, fw) = vfs::now_or_never(frw.create(
+            &root_cred,
+            &frw.root(),
+            "post_fork_unrekeyed.txt",
+            0o600,
+            &wopts,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(frw.write_at(&fw, b"must-require-rekey", WriteAt::Offset(0)))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(frw.release(&fw)).unwrap().unwrap();
+        let fork_write_err = vfs::now_or_never(frw.commit_tx_group())
+            .unwrap()
+            .expect_err("post-fork commit with stale parent key must be rejected (H5)");
+        ensure(
+            fork_write_err == abi::Errno::ESTALE || fork_write_err == abi::Errno::EACCES,
+            format!("expected ESTALE or EACCES on unrekeyed fork commit, got {fork_write_err:?}"),
+        )?;
+        let _ = vfs::now_or_never(frw.close_clean());
+    }
 
     // 7. RevokeMemberRequireRekey rejects stale epoch-1 Seal/Commit with HTTP 412 ESTALE
     //    (`rekey_required: true`), and RotateKeyEpoch (epoch 2) unblocks writes while keeping

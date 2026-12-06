@@ -1204,6 +1204,7 @@ fn run_oci_push(args: &[String]) -> i32 {
     let mut snapshot: Option<String> = None;
     let mut tar = false;
     let mut max_layers_per_shard: Option<usize> = None;
+    let mut allow_public_unencrypted = false;
     let mut json_out = false;
     let mut pos: Vec<String> = Vec::new();
     let mut iter = args.iter();
@@ -1248,6 +1249,19 @@ fn run_oci_push(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--allow-public-unencrypted" => allow_public_unencrypted = true,
+            s if s.starts_with("--allow-public-unencrypted=") => {
+                match &s["--allow-public-unencrypted=".len()..] {
+                    "true" => allow_public_unencrypted = true,
+                    "false" => allow_public_unencrypted = false,
+                    other => {
+                        eprintln!(
+                            "cowfs push: invalid boolean for --allow-public-unencrypted: '{other}' (expected true or false)"
+                        );
+                        return 2;
+                    }
+                }
+            }
             s if s.starts_with('-') => {
                 eprintln!("cowfs push: unsupported option '{s}'");
                 return 2;
@@ -1283,6 +1297,7 @@ fn run_oci_push(args: &[String]) -> i32 {
         snapshot,
         tar,
         max_layers_per_shard,
+        allow_public_unencrypted,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PUSH, arg);
@@ -1320,6 +1335,7 @@ fn run_oci_pull(args: &[String]) -> i32 {
     let mut target_volume: Option<String> = None;
     let mut trust_path: Option<String> = None;
     let mut allow_unsigned_dev = false;
+    let mut allow_public_unencrypted = false;
     let mut json_out = false;
     let mut pos: Vec<String> = Vec::new();
     let mut iter = args.iter();
@@ -1361,6 +1377,31 @@ fn run_oci_pull(args: &[String]) -> i32 {
                 trust_path = Some(s["--trust=".len()..].to_string());
             }
             "--allow-unsigned-dev" => allow_unsigned_dev = true,
+            s if s.starts_with("--allow-unsigned-dev=") => {
+                match &s["--allow-unsigned-dev=".len()..] {
+                    "true" => allow_unsigned_dev = true,
+                    "false" => allow_unsigned_dev = false,
+                    other => {
+                        eprintln!(
+                            "cowfs pull: invalid boolean for --allow-unsigned-dev: '{other}' (expected true or false)"
+                        );
+                        return 2;
+                    }
+                }
+            }
+            "--allow-public-unencrypted" => allow_public_unencrypted = true,
+            s if s.starts_with("--allow-public-unencrypted=") => {
+                match &s["--allow-public-unencrypted=".len()..] {
+                    "true" => allow_public_unencrypted = true,
+                    "false" => allow_public_unencrypted = false,
+                    other => {
+                        eprintln!(
+                            "cowfs pull: invalid boolean for --allow-public-unencrypted: '{other}' (expected true or false)"
+                        );
+                        return 2;
+                    }
+                }
+            }
             s if s.starts_with('-') => {
                 eprintln!("cowfs pull: unsupported option '{s}'");
                 return 2;
@@ -1414,6 +1455,7 @@ fn run_oci_pull(args: &[String]) -> i32 {
         target_volume: target_volume.or(vol_from_target),
         trust_json,
         allow_unsigned_dev,
+        allow_public_unencrypted,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PULL, arg);
@@ -1901,12 +1943,18 @@ fn run_reencrypt(args: &[String]) -> i32 {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let vol_id = cowtree::VolumeId(vol_name);
-        let (report, update) = match crate::cowfs_crypto::run_reencrypt_native_store(
+        // Wave E B1: `run_reencrypt_native_store` durably creates (`O_CREAT | O_EXCL`, mode 0600),
+        // writes, fsyncs, and parent-dir fsyncs `--out-update` (and optional `--out-keyring`)
+        // strictly BEFORE publishing the rewritten volume head.
+        let (report, _update) = match crate::cowfs_crypto::run_reencrypt_native_store(
             &store_dir,
             &vol_id,
             &source_crypto,
             &caller,
             &recipients,
+            &out_update,
+            out_keyring.as_deref(),
+            force,
         ) {
             Ok(pair) => pair,
             Err(e) => {
@@ -1914,29 +1962,6 @@ fn run_reencrypt(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        let upd_bytes = match serde_json::to_vec_pretty(&update) {
-            Ok(b) => b,
-            Err(e) => {
-                eprintln!("cowfs re-encrypt: serialize KeyEpochUpdate: {e}");
-                return 1;
-            }
-        };
-        if let Err(e) =
-            crate::cowfs_crypto::write_private_file_0600(&out_update, &upd_bytes, force)
-        {
-            eprintln!("cowfs re-encrypt: {e}");
-            return 1;
-        }
-        if let Some(ref kr_path) = out_keyring
-            && let Err(e) = crate::cowfs_crypto::write_private_file_0600(
-                kr_path,
-                &update.sealed_keyring,
-                force,
-            )
-        {
-            eprintln!("cowfs re-encrypt: {e}");
-            return 1;
-        }
         if json_out {
             println!(
                 "{}",

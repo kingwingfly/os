@@ -131,12 +131,83 @@ impl OciCsiFenceCheck {
     }
 }
 
+/// Validated Wave E encryption descriptor carried from `containerd-shim-os` into
+/// `oci_runtime` when opening a CSI/local CowFS SQLite volume (`Medium 6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OciCowFsEncryptionDescriptor {
+    pub encryption_mode: Option<cowtree::VolumeEncryptionMode>,
+    pub public_unencrypted_ro: bool,
+    pub key_bundle_path: Option<PathBuf>,
+    pub dek_wrap_path: Option<PathBuf>,
+    pub keyring_path: Option<PathBuf>,
+}
+
+/// Resolve and enforce the Wave E [`cowtree::VolumeCryptoContext`] for a CowFS SQLite volume
+/// mount before calling [`CowFs::open`]. Fails closed with `Errno::EACCES` if an encrypted root
+/// or `Encrypted` descriptor lacks a valid `0600` key bundle + wrap manifest, or if a plaintext
+/// volume mismatches `Encrypted`.
+pub fn resolve_cowfs_mount_crypto(
+    head: &cowtree::VolumeHead,
+    raw_root: &[u8],
+    readonly: bool,
+    desc: Option<&OciCowFsEncryptionDescriptor>,
+) -> Result<Option<cowtree::VolumeCryptoContext>, Errno> {
+    let enc_mode = desc.and_then(|d| d.encryption_mode);
+    let public_unencrypted_ro = desc.is_some_and(|d| d.public_unencrypted_ro);
+    let key_bundle_path = desc.and_then(|d| d.key_bundle_path.as_deref());
+    let dek_wrap_path = desc.and_then(|d| d.dek_wrap_path.as_deref());
+    let keyring_path = desc.and_then(|d| d.keyring_path.as_deref());
+
+    let require_encrypted = enc_mode == Some(cowtree::VolumeEncryptionMode::Encrypted);
+    if public_unencrypted_ro && !readonly {
+        return Err(Errno::EACCES);
+    }
+    if require_encrypted && public_unencrypted_ro {
+        return Err(Errno::EACCES);
+    }
+    if enc_mode == Some(cowtree::VolumeEncryptionMode::PublicUnencrypted)
+        && (!readonly || !public_unencrypted_ro)
+    {
+        return Err(Errno::EACCES);
+    }
+
+    let head_is_encrypted = head
+        .encryption
+        .as_ref()
+        .is_some_and(|m| m.mode.is_encrypted());
+    let root_is_cowe = cowtree::is_encrypted_envelope(raw_root);
+    let preloaded_crypto = if !public_unencrypted_ro
+        && let (Some(kp), Some(wp)) = (key_bundle_path, dek_wrap_path)
+    {
+        Some(os_nbd::volume_crypto::open_crypto_from_local_wrap_0600(
+            kp,
+            wp,
+            keyring_path,
+            readonly,
+        )?)
+    } else if require_encrypted || head_is_encrypted || root_is_cowe {
+        return Err(Errno::EACCES);
+    } else {
+        None
+    };
+
+    let policy = os_nbd::volume_crypto::VolumeMountEncryptionPolicy {
+        allow_public_unencrypted_ro: public_unencrypted_ro,
+        strict_mode: false,
+        require_encrypted,
+        preloaded_crypto,
+        key_bundle_path: key_bundle_path.map(Path::to_path_buf),
+        key_bundle: None,
+    };
+    os_nbd::volume_crypto::enforce_local_head_policy(head, raw_root, readonly, &policy)
+}
+
 /// Volume mount attached to an OCI container.
 #[derive(Clone, Debug)]
 pub enum OciVolumeMount {
     /// Live CSI `cowfs` filesystem volume mounted directly at `container_path` (strictly
-    /// `WriterMode::Exclusive` with optional CSI handoff socket, exclusive lock file, and live
-    /// CSI fence-state verification).
+    /// `WriterMode::Exclusive` with optional CSI handoff socket, exclusive lock file, live
+    /// CSI fence-state verification, and Wave E encryption descriptor).
     CowFsVolume {
         store_dir: PathBuf,
         volume_id: String,
@@ -146,6 +217,7 @@ pub enum OciVolumeMount {
         lock_file: Option<PathBuf>,
         handoff_socket: Option<PathBuf>,
         csi_fence: Option<OciCsiFenceCheck>,
+        encryption: Option<OciCowFsEncryptionDescriptor>,
     },
     /// Live CSI raw LBA block volume attached at `/dev/<dev_name>` directly via `RawBlockVolume`
     /// (`WriterMode::Exclusive` for non-NBD direct volumes).
@@ -2869,6 +2941,7 @@ async fn boot_oci_actor(
                     lock_file,
                     handoff_socket,
                     csi_fence,
+                    encryption,
                 } => {
                     if !container_path.starts_with('/')
                         || matches!(container_path.as_str(), "/" | "/dev" | "/proc")
@@ -2901,16 +2974,20 @@ async fn boot_oci_actor(
                     } else {
                         CowFsOpenMode::ReadWrite(WriterMode::Exclusive)
                     };
-                    let fs = Rc::new(
-                        CowFs::open(
-                            hs,
-                            ps,
-                            VolumeId(volume_id.clone()),
-                            open_mode,
-                            CowFsConfig::remote(Rc::clone(&clock)),
-                        )
-                        .await?,
-                    );
+                    let vol_id = VolumeId(volume_id.clone());
+                    let head = cowtree::HeadStore::read_head(&*hs, &vol_id).await?;
+                    let raw_root = cowtree::HeadStore::get_node(&*hs, &head.root).await?;
+                    let resolved_crypto = resolve_cowfs_mount_crypto(
+                        &head,
+                        &raw_root,
+                        *readonly,
+                        encryption.as_ref(),
+                    )?;
+                    let mut cowfs_cfg = CowFsConfig::remote(Rc::clone(&clock));
+                    if let Some(ctx) = resolved_crypto {
+                        cowfs_cfg = cowfs_cfg.with_crypto(ctx);
+                    }
+                    let fs = Rc::new(CowFs::open(hs, ps, vol_id, open_mode, cowfs_cfg).await?);
                     let mounted_fs: Rc<dyn Filesystem> =
                         if !*readonly && (fence_flag.is_some() || csi_fence.is_some()) {
                             Rc::new(FencedCowFs {
@@ -3381,5 +3458,158 @@ fn empty_stdin_fifo_delivers_eof_promptly_without_hanging() {
     stop.store(true, Ordering::SeqCst);
     pump.join().unwrap();
     reader_th.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cowfs_mount_crypto_handoff_opens_encrypted_sqlite_and_fails_closed_without_keys() {
+    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+    use cowtree::HeadStore as _;
+
+    let dir = std::env::temp_dir().join(format!(
+        "os-oci-runtime-crypto-{}",
+        crate::dev_backend::new_uuid_v4()
+    ));
+    let store_dir = dir.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+
+    let bundle = os_nbd::volume_crypto::NativeVolumeKeyBundle::generate().unwrap();
+    let bundle_json = serde_json::json!({
+        "ml_kem_1024_seed_b64": URL_SAFE_NO_PAD.encode(bundle.kem_seed()),
+        "ml_dsa_87_seed_b64": URL_SAFE_NO_PAD.encode(bundle.dsa_seed()),
+        "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(bundle.kem_pk()),
+        "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(bundle.dsa_pk()),
+    });
+    let key_bundle_path = dir.join("node-key.json");
+    os_nbd::volume_crypto::write_private_file_0600_exclusive(
+        &key_bundle_path,
+        &serde_json::to_vec(&bundle_json).unwrap(),
+    )
+    .unwrap();
+
+    let (enc_ctx, update) =
+        os_nbd::volume_crypto::provision_local_encrypted_volume_context(&bundle).unwrap();
+    let wrap_path = dir.join("vol.update.json");
+    os_nbd::volume_crypto::write_private_file_0600_exclusive(
+        &wrap_path,
+        &serde_json::to_vec_pretty(&update).unwrap(),
+    )
+    .unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let hs = Rc::new(NativeSqliteHeadStore::open(&store_dir).unwrap());
+        let ps = Rc::new(NativePackStore::open(&store_dir).unwrap());
+        let vol = VolumeId("enc-handoff-vol".into());
+        let now = Timespec { sec: 1000, nsec: 0 };
+        CowFs::format_volume_with_crypto(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&enc_ctx),
+        )
+        .await
+        .unwrap();
+        let clock: os_cowfs::CowFsClock = Rc::new(move || now);
+        {
+            let fs = CowFs::open(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::remote(Rc::clone(&clock)).with_crypto(enc_ctx.clone()),
+            )
+            .await
+            .unwrap();
+            let mut wopts = vfs::OpenOptions::new();
+            wopts.write(true).create(true);
+            let (_, fh) = fs
+                .create(&vfs::Cred::root(), &fs.root(), "secret.txt", 0o600, &wopts)
+                .await
+                .unwrap();
+            fs.write_at(&fh, b"sealed-in-sqlite", vfs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            fs.release(&fh).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+            fs.close_clean().await.unwrap();
+        }
+
+        let head = hs.read_head(&vol).await.unwrap();
+        let raw_root = hs.get_node(&head.root).await.unwrap();
+
+        // Missing descriptor / missing keys fails closed with EACCES.
+        assert_eq!(
+            resolve_cowfs_mount_crypto(&head, &raw_root, false, None).unwrap_err(),
+            Errno::EACCES
+        );
+        let no_wrap = OciCowFsEncryptionDescriptor {
+            encryption_mode: Some(cowtree::VolumeEncryptionMode::Encrypted),
+            key_bundle_path: Some(key_bundle_path.clone()),
+            ..OciCowFsEncryptionDescriptor::default()
+        };
+        assert_eq!(
+            resolve_cowfs_mount_crypto(&head, &raw_root, false, Some(&no_wrap)).unwrap_err(),
+            Errno::EACCES
+        );
+
+        // Valid descriptor unwraps the DEK, opens the encrypted volume via `with_crypto`, and reads!
+        let valid_desc = OciCowFsEncryptionDescriptor {
+            encryption_mode: Some(cowtree::VolumeEncryptionMode::Encrypted),
+            public_unencrypted_ro: false,
+            key_bundle_path: Some(key_bundle_path.clone()),
+            dek_wrap_path: Some(wrap_path.clone()),
+            keyring_path: None,
+        };
+        let resolved = resolve_cowfs_mount_crypto(&head, &raw_root, true, Some(&valid_desc))
+            .unwrap()
+            .expect("expected encrypted VolumeCryptoContext");
+        let ro_fs = CowFs::open(
+            Rc::clone(&hs),
+            Rc::clone(&ps),
+            vol.clone(),
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::remote(Rc::clone(&clock)).with_crypto(resolved),
+        )
+        .await
+        .unwrap();
+        let ent = ro_fs
+            .lookup(&vfs::Cred::root(), &ro_fs.root(), "secret.txt")
+            .await
+            .unwrap();
+        let mut ropts = vfs::OpenOptions::new();
+        ropts.read(true);
+        let fh = ro_fs
+            .open(&vfs::Cred::root(), &ent.handle, &ropts)
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 64];
+        let n = ro_fs.read_at(&fh, &mut buf, 0).await.unwrap();
+        assert_eq!(&buf[..n], b"sealed-in-sqlite");
+        ro_fs.release(&fh).await.unwrap();
+        ro_fs.close_clean().await.unwrap();
+
+        // Plaintext volume rejected when descriptor requires `Encrypted`!
+        let plain_vol = VolumeId("plain-handoff-vol".into());
+        CowFs::format_volume(&*hs, &*ps, plain_vol.clone(), 0, 0, 0o755, now)
+            .await
+            .unwrap();
+        let phead = hs.read_head(&plain_vol).await.unwrap();
+        let proot = hs.get_node(&phead.root).await.unwrap();
+        assert_eq!(
+            resolve_cowfs_mount_crypto(&phead, &proot, true, Some(&valid_desc)).unwrap_err(),
+            Errno::EACCES
+        );
+    });
+
     let _ = std::fs::remove_dir_all(&dir);
 }

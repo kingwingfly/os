@@ -12,8 +12,9 @@ use cowtree::pack::{
 use cowtree::{
     BlockLoc, COWFS_FORMAT_VERSION, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot,
     HeadStore, PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest,
-    RoPinGuard, SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode,
-    digest_to_hex, sha384,
+    RoPinGuard, SnapshotRecord, VolumeEncryptionMeta, VolumeEncryptionMode, VolumeHead, VolumeId,
+    WriterLease, WriterLockGuard, WriterMode, digest_to_hex, inspect_outer_envelope_verified,
+    is_encrypted_envelope, sha384,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -633,6 +634,11 @@ CREATE TABLE IF NOT EXISTS ro_pins (
     volume TEXT NOT NULL,
     root BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS volume_encryption (
+    volume TEXT PRIMARY KEY,
+    meta_json TEXT NOT NULL
+);
 "#;
 
 impl NativeSqliteHeadStore {
@@ -760,10 +766,151 @@ impl NativeSqliteHeadStore {
         d_rec.bind_str(1, &volume.0)?;
         d_rec.step_done()?;
 
+        let d_enc = self
+            .db
+            .prepare("DELETE FROM volume_encryption WHERE volume = ?1")?;
+        d_enc.bind_str(1, &volume.0)?;
+        d_enc.step_done()?;
+
         let d_head = self.db.prepare("DELETE FROM heads WHERE volume = ?1")?;
         d_head.bind_str(1, &volume.0)?;
         d_head.step_done()?;
         Ok(())
+    }
+
+    fn read_volume_encryption_sync(
+        &self,
+        volume: &VolumeId,
+    ) -> Result<Option<VolumeEncryptionMeta>> {
+        let stmt = self
+            .db
+            .prepare("SELECT meta_json FROM volume_encryption WHERE volume = ?1")?;
+        stmt.bind_str(1, &volume.0)?;
+        if !stmt.step_row()? {
+            return Ok(None);
+        }
+        let json = stmt.col_str(0)?;
+        let meta: VolumeEncryptionMeta = serde_json::from_str(&json).map_err(|_| Errno::EIO)?;
+        meta.validate()?;
+        Ok(Some(meta))
+    }
+
+    fn write_volume_encryption_in_txn(
+        &self,
+        volume: &VolumeId,
+        meta: Option<&VolumeEncryptionMeta>,
+    ) -> Result<()> {
+        match meta {
+            Some(m) => {
+                m.validate()?;
+                let json = serde_json::to_string(m).map_err(|_| Errno::EIO)?;
+                let stmt = self.db.prepare(
+                    "INSERT OR REPLACE INTO volume_encryption (volume, meta_json) VALUES (?1, ?2)",
+                )?;
+                stmt.bind_str(1, &volume.0)?;
+                stmt.bind_str(2, &json)?;
+                stmt.step_done()
+            }
+            None => {
+                let stmt = self
+                    .db
+                    .prepare("DELETE FROM volume_encryption WHERE volume = ?1")?;
+                stmt.bind_str(1, &volume.0)?;
+                stmt.step_done()
+            }
+        }
+    }
+
+    fn find_root_bytes_in_txn(
+        &self,
+        root: &Digest,
+        staged_nodes: &[(Digest, Vec<u8>)],
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some((_, bytes)) = staged_nodes.iter().find(|(d, _)| d == root) {
+            return Ok(Some(bytes.clone()));
+        }
+        let stmt = self
+            .db
+            .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
+        stmt.bind_blob(1, root)?;
+        if stmt.step_row()? {
+            Ok(Some(stmt.col_blob(0)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn validate_explicit_head_encryption(
+        &self,
+        root: &Digest,
+        staged_nodes: &[(Digest, Vec<u8>)],
+        encryption: Option<&VolumeEncryptionMeta>,
+    ) -> Result<()> {
+        let Some(meta) = encryption else {
+            return Ok(());
+        };
+        meta.validate()?;
+        if let Some(raw_root) = self.find_root_bytes_in_txn(root, staged_nodes)? {
+            let root_is_cowe = is_encrypted_envelope(&raw_root);
+            match (meta.mode, root_is_cowe) {
+                (VolumeEncryptionMode::Encrypted, false) => return Err(Errno::EACCES),
+                (VolumeEncryptionMode::PublicUnencrypted, true) => return Err(Errno::EINVAL),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_next_encryption_in_txn(
+        &self,
+        cur: Option<VolumeEncryptionMeta>,
+        new_root: &Digest,
+        staged_nodes: &[(Digest, Vec<u8>)],
+        allow_public_upgrade: bool,
+    ) -> Result<Option<VolumeEncryptionMeta>> {
+        let Some(raw_root) = self.find_root_bytes_in_txn(new_root, staged_nodes)? else {
+            return Ok(cur);
+        };
+        if is_encrypted_envelope(&raw_root) {
+            let env = inspect_outer_envelope_verified(new_root, &raw_root)?;
+            match cur {
+                Some(mut m) if m.mode == VolumeEncryptionMode::Encrypted => {
+                    if env.origin_lineage_id != m.origin_lineage_id {
+                        Ok(Some(VolumeEncryptionMeta::encrypted(
+                            env.origin_lineage_id,
+                            env.key_epoch,
+                        )?))
+                    } else if env.key_epoch > m.key_epoch {
+                        m.key_epoch = env.key_epoch;
+                        m.rekey_required = false;
+                        Ok(Some(m))
+                    } else {
+                        Ok(Some(m))
+                    }
+                }
+                Some(m) if m.mode == VolumeEncryptionMode::PublicUnencrypted => {
+                    if !allow_public_upgrade {
+                        return Err(Errno::EINVAL);
+                    }
+                    Ok(Some(VolumeEncryptionMeta::encrypted(
+                        env.origin_lineage_id,
+                        env.key_epoch,
+                    )?))
+                }
+                _ => Ok(Some(VolumeEncryptionMeta::encrypted(
+                    env.origin_lineage_id,
+                    env.key_epoch,
+                )?)),
+            }
+        } else {
+            if cur
+                .as_ref()
+                .is_some_and(|m| m.mode == VolumeEncryptionMode::Encrypted)
+            {
+                return Err(Errno::EACCES);
+            }
+            Ok(cur)
+        }
     }
 
     fn put_received_objects(
@@ -873,7 +1020,7 @@ impl NativeSqliteHeadStore {
                 sec: stmt.col_u64(8),
                 nsec: stmt.col_u32(9),
             },
-            encryption: None,
+            encryption: self.read_volume_encryption_sync(volume)?,
         })
     }
 
@@ -936,6 +1083,11 @@ impl HeadStore for NativeSqliteHeadStore {
                     s.step_done()?;
                 }
 
+                self.validate_explicit_head_encryption(
+                    &head.root,
+                    initial_nodes,
+                    head.encryption.as_ref(),
+                )?;
                 let ins = self.db.prepare(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
                      parent_volume, ephemeral_if_unmodified, modified, updated_sec, updated_nsec) \
@@ -953,6 +1105,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 ins.bind_u64(10, head.updated_at.sec)?;
                 ins.bind_u64(11, u64::from(head.updated_at.nsec))?;
                 ins.step_done()?;
+                self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
                 Ok(head.clone())
             })
         })
@@ -972,8 +1125,10 @@ impl HeadStore for NativeSqliteHeadStore {
             )?;
             let mut out = Vec::new();
             while stmt.step_row()? {
+                let vol = VolumeId(stmt.col_str(0)?);
+                let encryption = self.read_volume_encryption_sync(&vol)?;
                 out.push(VolumeHead {
-                    volume: VolumeId(stmt.col_str(0)?),
+                    volume: vol,
                     format_version: stmt.col_u32(1),
                     incarnation: stmt.col_u64(2),
                     fence: stmt.col_u64(3),
@@ -986,7 +1141,7 @@ impl HeadStore for NativeSqliteHeadStore {
                         sec: stmt.col_u64(9),
                         nsec: stmt.col_u32(10),
                     },
-                    encryption: None,
+                    encryption,
                 });
             }
             Ok(out)
@@ -1074,6 +1229,12 @@ impl HeadStore for NativeSqliteHeadStore {
                             pin.bind_u64(4, u64::from(req.committed_at.nsec))?;
                             pin.step_done()?;
                         }
+                        let next_enc = self.resolve_next_encryption_in_txn(
+                            cur.encryption,
+                            &req.new_root,
+                            &req.put_nodes,
+                            false,
+                        )?;
                         VolumeHead {
                             format_version: COWFS_FORMAT_VERSION,
                             volume: req.volume.clone(),
@@ -1085,13 +1246,19 @@ impl HeadStore for NativeSqliteHeadStore {
                             ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                             modified: true,
                             updated_at: req.committed_at,
-                            encryption: None,
+                            encryption: next_enc,
                         }
                     }
                     None => {
                         if self.read_head_sync(&req.volume).is_ok() {
                             return Err(Errno::EEXIST);
                         }
+                        let next_enc = self.resolve_next_encryption_in_txn(
+                            None,
+                            &req.new_root,
+                            &req.put_nodes,
+                            false,
+                        )?;
                         VolumeHead {
                             format_version: COWFS_FORMAT_VERSION,
                             volume: req.volume.clone(),
@@ -1103,7 +1270,7 @@ impl HeadStore for NativeSqliteHeadStore {
                             ephemeral_if_unmodified: false,
                             modified: true,
                             updated_at: req.committed_at,
-                            encryption: None,
+                            encryption: next_enc,
                         }
                     }
                 };
@@ -1136,6 +1303,10 @@ impl HeadStore for NativeSqliteHeadStore {
                     ins.bind_u64(8, u64::from(next_head.updated_at.nsec))?;
                     ins.step_done()?;
                 }
+                self.write_volume_encryption_in_txn(
+                    &next_head.volume,
+                    next_head.encryption.as_ref(),
+                )?;
 
                 if let Some(ref snap) = req.snapshot_name {
                     let s = self.db.prepare(
@@ -1311,7 +1482,7 @@ impl HeadStore for NativeSqliteHeadStore {
                                     ephemeral_if_unmodified: true,
                                     modified: false,
                                     updated_at: latest.updated_at,
-                                    encryption: None,
+                                    encryption: latest.encryption.clone(),
                                 };
                                 let ins = self.db.prepare(
                                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, \
@@ -1328,6 +1499,10 @@ impl HeadStore for NativeSqliteHeadStore {
                                 ins.bind_u64(8, fh.updated_at.sec)?;
                                 ins.bind_u64(9, u64::from(fh.updated_at.nsec))?;
                                 ins.step_done()?;
+                                self.write_volume_encryption_in_txn(
+                                    &fh.volume,
+                                    fh.encryption.as_ref(),
+                                )?;
                                 Ok(fh)
                             });
                             match inserted {
@@ -1529,7 +1704,13 @@ impl HeadStore for NativeSqliteHeadStore {
                     pin.step_done()?;
                 }
 
-                // 4. Advance head atomically.
+                // 4. Advance head atomically (preserving/upgrading Wave E encryption metadata).
+                let next_enc = self.resolve_next_encryption_in_txn(
+                    cur.encryption,
+                    &req.new_root,
+                    &req.put_nodes,
+                    true,
+                )?;
                 let next_head = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
                     volume: req.volume.clone(),
@@ -1541,7 +1722,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                     modified: true,
                     updated_at: req.committed_at,
-                    encryption: None,
+                    encryption: next_enc,
                 };
                 let upd = self.db.prepare(
                     "UPDATE heads SET epoch = ?1, root = ?2, modified = 1, \
@@ -1553,6 +1734,10 @@ impl HeadStore for NativeSqliteHeadStore {
                 upd.bind_u64(4, u64::from(next_head.updated_at.nsec))?;
                 upd.bind_str(5, &req.volume.0)?;
                 upd.step_done()?;
+                self.write_volume_encryption_in_txn(
+                    &next_head.volume,
+                    next_head.encryption.as_ref(),
+                )?;
 
                 let head_json = serde_json::to_string(&next_head).map_err(|_| Errno::EIO)?;
                 let rec_ins = self.db.prepare(
@@ -1703,12 +1888,28 @@ impl HeadStore for NativeSqliteHeadStore {
         Box::pin(async move {
             self.ensure_format_compatible()?;
             self.with_txn(|| {
-                let check = self.db.prepare("SELECT 1 FROM nodes WHERE digest = ?1")?;
+                let check = self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
                 check.bind_blob(1, &req.source_root)?;
                 if !check.step_row()? {
                     return Err(Errno::ENOENT);
                 }
+                let src_root_bytes = check.col_blob(0);
                 drop(check);
+                let inherited_enc =
+                    match self.read_volume_encryption_sync(&req.source_volume)? {
+                        Some(m) => Some(m),
+                        None if is_encrypted_envelope(&src_root_bytes) => {
+                            let env = inspect_outer_envelope_verified(
+                                &req.source_root,
+                                &src_root_bytes,
+                            )?;
+                            Some(VolumeEncryptionMeta::encrypted(
+                                env.origin_lineage_id,
+                                env.key_epoch,
+                            )?)
+                        }
+                        None => None,
+                    };
                 let head = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
                     volume: req.new_volume.clone(),
@@ -1720,7 +1921,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                     modified: false,
                     updated_at: req.created_at,
-                    encryption: None,
+                    encryption: inherited_enc,
                 };
                 let ins = self.db.prepare(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
@@ -1735,6 +1936,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 ins.bind_u64(6, head.updated_at.sec)?;
                 ins.bind_u64(7, u64::from(head.updated_at.nsec))?;
                 ins.step_done()?;
+                self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
                 Ok(head)
             })
         })
@@ -1819,6 +2021,11 @@ impl HeadStore for NativeSqliteHeadStore {
                     s.step_done()?;
                 }
 
+                self.validate_explicit_head_encryption(
+                    &new_head.root,
+                    initial_nodes,
+                    new_head.encryption.as_ref(),
+                )?;
                 let next_incarnation = cur.incarnation.saturating_add(1);
                 let replaced = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
@@ -1831,7 +2038,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: false,
                     modified: false,
                     updated_at: new_head.updated_at,
-                    encryption: None,
+                    encryption: new_head.encryption.clone(),
                 };
                 let upd = self.db.prepare(
                     "UPDATE heads SET format_version = ?1, incarnation = ?2, fence = 1, \
@@ -1845,6 +2052,10 @@ impl HeadStore for NativeSqliteHeadStore {
                 upd.bind_u64(5, u64::from(replaced.updated_at.nsec))?;
                 upd.bind_str(6, &replaced.volume.0)?;
                 upd.step_done()?;
+                self.write_volume_encryption_in_txn(
+                    &replaced.volume,
+                    replaced.encryption.as_ref(),
+                )?;
                 Ok(replaced)
             });
             drop(lease);
@@ -2504,5 +2715,123 @@ mod tests {
             .unwrap();
         assert_eq!(meta.pack_id, pack.pack_id);
         assert_eq!(ps.sync_dir_calls(), 1);
+    }
+
+    #[test]
+    fn sqlite_persists_volume_encryption_meta_across_reopen_fork_and_reformat() {
+        vfs::now_or_never(async {
+            let tmp = StateDir::new();
+            let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+            let ps = NativePackStore::open(&tmp.0).unwrap();
+            let now = Timespec { sec: 100, nsec: 0 };
+
+            let lin1 = cowtree::generate_lineage_id().unwrap();
+            let dek1 = cowtree::VolumeDek::generate().unwrap();
+            let mut kr1 = cowtree::LineageKeyring::new();
+            kr1.insert(lin1, 1, dek1).unwrap();
+            let enc1 = cowtree::VolumeCryptoContext::encrypted_rw(lin1, 1, std::sync::Arc::new(kr1))
+                .unwrap();
+
+            let vol = VolumeId("enc-sqlite".into());
+            let created = crate::CowFs::format_volume_with_crypto(
+                &hs,
+                &ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&enc1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                created.encryption.as_ref().map(|m| (m.mode, m.origin_lineage_id, m.key_epoch)),
+                Some((VolumeEncryptionMode::Encrypted, lin1, 1))
+            );
+            drop(hs);
+
+            // Reopen SQLite store: `read_head` and `list_volumes` return persisted encryption meta!
+            let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+            let reread = hs.read_head(&vol).await.unwrap();
+            assert_eq!(reread.encryption, created.encryption);
+            let listed = hs.list_volumes().await.unwrap();
+            assert_eq!(listed[0].encryption, created.encryption);
+
+            // Fork inherits parent encryption metadata durably.
+            let forked_id = VolumeId("enc-sqlite-fork".into());
+            let forked = hs
+                .fork_volume(&ForkRequest {
+                    source_volume: vol.clone(),
+                    source_snapshot: None,
+                    source_root: reread.root,
+                    new_volume: forked_id.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            assert_eq!(forked.encryption, created.encryption);
+            assert_eq!(
+                hs.read_head(&forked_id).await.unwrap().encryption,
+                created.encryption
+            );
+
+            // Plaintext commit onto an Encrypted volume is rejected with EACCES.
+            let lease = hs
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let (plain_head, plain_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes(
+                    vol.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                )
+                .unwrap();
+            let bad_commit = CommitRequest {
+                op_id: [0x55; 16],
+                volume: vol.clone(),
+                expected_incarnation: lease.incarnation,
+                expected_fence: lease.fence,
+                expected_epoch: lease.epoch,
+                new_root: plain_head.root,
+                put_nodes: plain_nodes,
+                put_packs: vec![],
+                put_blocks: vec![],
+                committed_at: now,
+            };
+            assert_eq!(hs.commit_head(&bad_commit).await.unwrap_err(), Errno::EACCES);
+
+            // Reformat updates persisted encryption metadata atomically.
+            let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+            let (pub_head, pub_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes_with_crypto(
+                    vol.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    None,
+                    Some(&pub_ctx),
+                )
+                .unwrap();
+            let reformatted = hs
+                .reformat_volume_with_lease(lease, &pub_head, &pub_nodes)
+                .await
+                .unwrap();
+            assert_eq!(
+                reformatted.encryption.as_ref().map(|m| m.mode),
+                Some(VolumeEncryptionMode::PublicUnencrypted)
+            );
+            assert_eq!(
+                hs.read_head(&vol).await.unwrap().encryption.as_ref().map(|m| m.mode),
+                Some(VolumeEncryptionMode::PublicUnencrypted)
+            );
+        })
+        .unwrap();
     }
 }

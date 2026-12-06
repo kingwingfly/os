@@ -374,16 +374,7 @@ fn populate_dir_rec(
     Ok(())
 }
 
-pub fn run(args: Vec<String>) -> Result<()> {
-    let Some((sub, rest)) = args.split_first() else {
-        println!("{OCI_HELP}");
-        return Ok(());
-    };
-    if matches!(sub.as_str(), "help" | "--help" | "-h") {
-        println!("{OCI_HELP}");
-        return Ok(());
-    }
-
+fn parse_cli_opts(rest: &[String]) -> Result<BTreeMap<String, Vec<String>>> {
     let mut opts: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut iter = rest.iter();
     while let Some(arg) = iter.next() {
@@ -410,6 +401,40 @@ pub fn run(args: Vec<String>) -> Result<()> {
             other => return Err(format!("unexpected argument {other}").into()),
         }
     }
+    Ok(opts)
+}
+
+fn parse_bool_flag(opts: &BTreeMap<String, Vec<String>>, flag: &str) -> Result<bool> {
+    let Some(vals) = opts.get(flag) else {
+        return Ok(false);
+    };
+    let mut parsed = false;
+    for raw in vals {
+        match raw.as_str() {
+            "true" => parsed = true,
+            "false" => parsed = false,
+            other => {
+                return Err(format!(
+                    "invalid boolean value '{other}' for {flag} (expected 'true' or 'false')"
+                )
+                .into());
+            }
+        }
+    }
+    Ok(parsed)
+}
+
+pub fn run(args: Vec<String>) -> Result<()> {
+    let Some((sub, rest)) = args.split_first() else {
+        println!("{OCI_HELP}");
+        return Ok(());
+    };
+    if matches!(sub.as_str(), "help" | "--help" | "-h") {
+        println!("{OCI_HELP}");
+        return Ok(());
+    }
+
+    let opts = parse_cli_opts(rest)?;
 
     let get = |k: &str| opts.get(k).and_then(|v| v.first()).map(String::as_str);
     let req = |k: &str| get(k).ok_or_else(|| format!("missing required option {k}"));
@@ -430,7 +455,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 .map(|s| s.parse::<usize>())
                 .transpose()?
                 .unwrap_or(128);
-            let allow_public_unencrypted = get("--allow-public-unencrypted").is_some();
+            let allow_public_unencrypted = parse_bool_flag(&opts, "--allow-public-unencrypted")?;
             let client = OciClient::new(
                 registry,
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
@@ -457,8 +482,8 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let vol = VolumeId(req("--volume")?.to_string());
             let registry = req("--registry")?;
             let oci_ref = OciReference::parse(req("--ref")?).ok_or("invalid --ref")?;
-            let allow_unsigned_dev = get("--allow-unsigned-dev").is_some();
-            let allow_public_unencrypted = get("--allow-public-unencrypted").is_some();
+            let allow_unsigned_dev = parse_bool_flag(&opts, "--allow-unsigned-dev")?;
+            let allow_public_unencrypted = parse_bool_flag(&opts, "--allow-public-unencrypted")?;
             let trust: Option<Trust> = get("--trust")
                 .map(|p| -> Result<Trust> { Ok(Trust::parse(&fs::read(p)?)?) })
                 .transpose()?;
@@ -486,6 +511,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 cowfs::oci_snapshot::OciPullOptions {
                     allow_public_unencrypted,
                     crypto: None,
+                    initial_epoch: None,
                 },
             ))?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -508,7 +534,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 })
                 .collect();
             let import_opts = OciTarImportOptions {
-                setuid_policy: if get("--strip-setuid").is_some() {
+                setuid_policy: if parse_bool_flag(&opts, "--strip-setuid")? {
                     SetuidPolicy::Strip
                 } else {
                     SetuidPolicy::Reject
@@ -548,7 +574,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
             let cfg = CowFsConfig::local_native(Rc::new(now_timespec));
             let fs = run_sync(CowFs::open(head, packs, vol, mode, cfg))?;
             let export_opts = OciTarExportOptions {
-                compress: get("--uncompressed").is_none(),
+                compress: !parse_bool_flag(&opts, "--uncompressed")?,
                 reproducible: true,
                 ..Default::default()
             };
@@ -575,7 +601,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 Rc::new(NativeOciTransport::new(registry, auth_for(""))?),
             );
             let export_opts = OciTarExportOptions {
-                compress: get("--uncompressed").is_none(),
+                compress: !parse_bool_flag(&opts, "--uncompressed")?,
                 reproducible: true,
                 ..Default::default()
             };
@@ -723,7 +749,7 @@ pub fn run(args: Vec<String>) -> Result<()> {
                 &dst_client,
                 &dst_ref.repo,
                 &dst_ref.reference,
-                get("--referrers").is_some(),
+                parse_bool_flag(&opts, "--referrers")?,
             ))?;
             println!(
                 "{}",
@@ -737,4 +763,49 @@ pub fn run(args: Vec<String>) -> Result<()> {
         other => return Err(format!("unknown oci subcommand {other}\n{OCI_HELP}").into()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn explicit_boolean_flag_parsing_handles_bare_true_false_and_bogus() {
+        for flag in ["--allow-public-unencrypted", "--allow-unsigned-dev"] {
+            let empty = parse_cli_opts(&sv(&[])).unwrap();
+            assert!(!parse_bool_flag(&empty, flag).unwrap());
+
+            let bare = parse_cli_opts(&sv(&[flag])).unwrap();
+            assert!(parse_bool_flag(&bare, flag).unwrap());
+
+            let eq_true = parse_cli_opts(&sv(&[&format!("{flag}=true")])).unwrap();
+            assert!(parse_bool_flag(&eq_true, flag).unwrap());
+
+            let eq_false = parse_cli_opts(&sv(&[&format!("{flag}=false")])).unwrap();
+            assert!(
+                !parse_bool_flag(&eq_false, flag).unwrap(),
+                "{flag}=false MUST evaluate to false"
+            );
+
+            let override_false = parse_cli_opts(&sv(&[flag, &format!("{flag}=false")])).unwrap();
+            assert!(!parse_bool_flag(&override_false, flag).unwrap());
+
+            for bad in ["bogus", "1", "0", "yes", "TRUE", ""] {
+                let bogus = parse_cli_opts(&sv(&[&format!("{flag}={bad}")])).unwrap();
+                let err = parse_bool_flag(&bogus, flag).unwrap_err();
+                assert!(
+                    err.to_string().contains("invalid boolean value"),
+                    "unexpected error for {flag}={bad}: {err}"
+                );
+            }
+
+            let bad_then_good =
+                parse_cli_opts(&sv(&[&format!("{flag}=bogus"), &format!("{flag}=true")])).unwrap();
+            assert!(parse_bool_flag(&bad_then_good, flag).is_err());
+        }
+    }
 }

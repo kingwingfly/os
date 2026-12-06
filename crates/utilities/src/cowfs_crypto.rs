@@ -12,16 +12,17 @@
 
 use abi::fs::Timespec;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use cowfs::reencrypt::reencrypt_volume_store;
+use cowfs::reencrypt::reencrypt_volume_tree;
+use cowtree::store::CommitOutcome;
 use cowtree::{
-    HeadStore, KEY_EPOCH_INITIAL, KeyEpoch, KeyEpochUpdate, LineageKeyring,
+    CommitRequest, HeadStore, KEY_EPOCH_INITIAL, KeyEpoch, KeyEpochUpdate, LineageKeyring,
     MAX_DEK_WRAPS_PER_UPDATE, PackStore, StoredDekWrap, VolumeCryptoContext, VolumeDek, VolumeId,
-    WriterMode, digest_to_hex, generate_lineage_id, lineage_id_from_hex, lineage_id_to_hex,
+    WriterMode, digest_to_hex, generate_lineage_id, lineage_id_from_hex, lineage_id_to_hex, sha384,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -284,51 +285,157 @@ fn read_public_file_bounded(path: &str, max_bytes: usize) -> Result<Vec<u8>, Str
 }
 
 /// Atomically create a new file with mode `0600` (`O_CREAT | O_EXCL` on Unix, restricted umask
-/// `0177` on WASI) and fsync its contents. Never clobbers an existing file unless `overwrite` is
-/// explicitly requested (in which case a `0600` sibling file is written, synced, and renamed).
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+/// `0177` on WASI), fsync its contents, and fsync its parent directory (on Unix). Never clobbers
+/// an existing file unless `overwrite` is explicitly requested (in which case a `0600` sibling
+/// file is written, synced, renamed, and the parent directory is synced).
+#[cfg(test)]
 pub(crate) fn write_private_file_0600(
     path: &str,
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<(), String> {
-    let target = Path::new(path);
-    if !overwrite {
-        let mut f = create_new_0600(target)?;
+    let staged = DurablePrivateOutput::stage_before_commit(path, bytes, overwrite)?;
+    staged.finalize_after_commit()
+}
+
+/// Durably written & synced `0600` private output file staged BEFORE committing a new volume head
+/// so recovery wrap manifests can never be lost on `EEXIST`, disk-full, or crash during publication.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct DurablePrivateOutput {
+    written_path: PathBuf,
+    final_path: PathBuf,
+    needs_rename: bool,
+    armed: bool,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+impl DurablePrivateOutput {
+    fn stage_before_commit(path: &str, bytes: &[u8], allow_overwrite: bool) -> Result<Self, String> {
+        if path.is_empty() || path.contains('\0') {
+            return Err(format!("invalid output path '{path}'"));
+        }
+        let target = PathBuf::from(path);
+        if !allow_overwrite {
+            let mut f = create_new_0600(&target)?;
+            if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+                drop(f);
+                let _ = std::fs::remove_file(&target);
+                return Err(format!("cannot write private file '{path}': {e}"));
+            }
+            drop(f);
+            if let Err(e) = sync_parent_dir(&target) {
+                let _ = std::fs::remove_file(&target);
+                return Err(e);
+            }
+            return Ok(Self {
+                written_path: target.clone(),
+                final_path: target,
+                needs_rename: false,
+                armed: true,
+            });
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && meta.is_dir()
+        {
+            return Err(format!("cannot overwrite directory '{path}'"));
+        }
+        let parent = parent_dir_or_dot(&target);
+        let fname = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("invalid output path '{path}'"))?;
+        let mut rand = [0u8; 8];
+        getrandom::fill(&mut rand).map_err(|e| format!("CSPRNG unavailable: {e}"))?;
+        let mut suffix = String::with_capacity(16);
+        for b in rand {
+            suffix.push_str(&format!("{b:02x}"));
+        }
+        let tmp = parent.join(format!(".{fname}.tmp.{suffix}"));
+        let mut f = create_new_0600(&tmp)?;
         if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
             drop(f);
-            let _ = std::fs::remove_file(target);
-            return Err(format!("cannot write private file '{path}': {e}"));
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write staging file for '{path}': {e}"));
         }
-        return Ok(());
-    }
-    let parent = target
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let fname = target
-        .file_name()
-        .and_then(|s| s.to_str())
-        .ok_or_else(|| format!("invalid output path '{path}'"))?;
-    let mut rand = [0u8; 8];
-    getrandom::fill(&mut rand).map_err(|e| format!("CSPRNG unavailable: {e}"))?;
-    let mut suffix = String::with_capacity(16);
-    for b in rand {
-        suffix.push_str(&format!("{b:02x}"));
-    }
-    let tmp = parent.join(format!(".{fname}.tmp.{suffix}"));
-    let mut f = create_new_0600(&tmp)?;
-    if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
         drop(f);
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot write staging file for '{path}': {e}"));
+        if let Err(e) = sync_parent_dir(&tmp) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(Self {
+            written_path: tmp,
+            final_path: target,
+            needs_rename: true,
+            armed: true,
+        })
     }
-    drop(f);
-    if let Err(e) = std::fs::rename(&tmp, target) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(format!("cannot commit private file '{path}': {e}"));
+
+    fn finalize_after_commit(mut self) -> Result<(), String> {
+        self.armed = false;
+        if self.needs_rename {
+            if let Err(e) = std::fs::rename(&self.written_path, &self.final_path) {
+                return Err(format!(
+                    "cannot commit private file '{}' (durable copy preserved at '{}'): {e}",
+                    self.final_path.display(),
+                    self.written_path.display()
+                ));
+            }
+            sync_parent_dir(&self.final_path)?;
+        }
+        Ok(())
     }
-    Ok(())
+
+    fn keep_on_uncertain(mut self) -> PathBuf {
+        self.armed = false;
+        self.written_path.clone()
+    }
+
+    fn remove_on_abort(mut self) {
+        self.armed = false;
+        let _ = std::fs::remove_file(&self.written_path);
+        let _ = sync_parent_dir(&self.written_path);
+    }
+}
+
+impl Drop for DurablePrivateOutput {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.written_path);
+            let _ = sync_parent_dir(&self.written_path);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn parent_dir_or_dot(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let parent = parent_dir_or_dot(path);
+        let dir = std::fs::File::open(parent).map_err(|e| {
+            format!(
+                "cannot open parent directory '{}' for fsync: {e}",
+                parent.display()
+            )
+        })?;
+        dir.sync_all().map_err(|e| {
+            format!(
+                "cannot fsync parent directory '{}': {e}",
+                parent.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -757,14 +864,25 @@ pub(crate) fn open_crypto_from_dek_file_0600(
         .map_err(|e| format!("failed to construct encrypted RO crypto context: {e:?}"))
 }
 
+/// Optional durable output files written and fsynced (along with their parent directories)
+/// strictly **BEFORE** publishing the rewritten volume head.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ReencryptOutputs<'a> {
+    pub out_update: &'a str,
+    pub out_keyring: Option<&'a str>,
+    pub allow_overwrite: bool,
+}
+
 /// Re-encrypt every reachable node and block of `volume` under a brand-new CSPRNG
 /// `(new_lineage_id, key_epoch = 1, new_dek)` for full historical erasure after revocation.
 ///
 /// Wraps `new_dek` with `pqc_auth::wrap_volume_dek_v2` for every recipient in `recipients`, signed
 /// by `caller.dsa_seed`, builds a fresh sealed `COWK` v2 `LineageKeyring` containing **ONLY**
-/// `(new_lineage_id, 1) -> new_dek`, and drops/zeroizes all DEK material on return.
+/// `(new_lineage_id, 1) -> new_dek`, durably persists and fsyncs `outputs` (when provided) BEFORE
+/// touching the live volume head, and drops/zeroizes all DEK material before head publication.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) async fn execute_reencrypt<H: HeadStore, P: PackStore>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_reencrypt_durable<H: HeadStore, P: PackStore>(
     head_store: &H,
     pack_store: &P,
     volume: &VolumeId,
@@ -772,6 +890,7 @@ pub(crate) async fn execute_reencrypt<H: HeadStore, P: PackStore>(
     caller: &CallerKeyBundle,
     recipients: &[RecipientKemKey],
     now: Timespec,
+    outputs: Option<ReencryptOutputs<'_>>,
 ) -> Result<(ReencryptCliReport, KeyEpochUpdate), String> {
     if recipients.is_empty() {
         return Err("re-encrypt requires at least one explicit ML-KEM-1024 recipient key".into());
@@ -862,27 +981,147 @@ pub(crate) async fn execute_reencrypt<H: HeadStore, P: PackStore>(
         .validate()
         .map_err(|e| format!("KeyEpochUpdate validation failed: {e:?}"))?;
 
+    // Durably create (O_CREAT | O_EXCL, mode 0600), write, fsync, and parent-dir fsync
+    // `--out-update` (and optional `--out-keyring`) strictly BEFORE acquiring leases, writing
+    // packs, or publishing the new volume head (Wave E B1).
+    let (staged_update, staged_keyring) = if let Some(out) = outputs {
+        if let Some(kr_path) = out.out_keyring
+            && Path::new(kr_path) == Path::new(out.out_update)
+        {
+            return Err("--out-update and --out-keyring must reference distinct paths".into());
+        }
+        let upd_bytes = serde_json::to_vec_pretty(&update)
+            .map_err(|e| format!("serialize KeyEpochUpdate: {e}"))?;
+        let upd_file = DurablePrivateOutput::stage_before_commit(
+            out.out_update,
+            &upd_bytes,
+            out.allow_overwrite,
+        )?;
+        let kr_file = match out.out_keyring {
+            Some(kr_path) => Some(DurablePrivateOutput::stage_before_commit(
+                kr_path,
+                &update.sealed_keyring,
+                out.allow_overwrite,
+            )?),
+            None => None,
+        };
+        (Some(upd_file), kr_file)
+    } else {
+        (None, None)
+    };
+
     let lease = head_store
         .acquire_writer(volume, WriterMode::Exclusive)
         .await
         .map_err(|e| format!("acquire exclusive writer lease on '{}': {e:?}", volume.0))?;
-    let commit_res = reencrypt_volume_store(
+    let tree_res = reencrypt_volume_tree(
         head_store,
         pack_store,
-        &lease,
+        lease.head.root,
         source_crypto,
         new_lineage_id,
         &new_dek,
         now,
     )
     .await;
-    let _ = head_store.release_writer(lease).await;
-    // `new_dek` is automatically zeroized when dropped here!
+    // `new_dek` is automatically zeroized when dropped here, before head publication!
     drop(new_dek);
 
-    let (committed, rep) = commit_res
-        .map_err(|e| format!("reencrypt_volume_store failed for '{}': {e:?}", volume.0))?;
+    let tree = match tree_res {
+        Ok(t) => t,
+        Err(e) => {
+            let _ = head_store.release_writer(lease).await;
+            return Err(format!(
+                "reencrypt_volume_tree failed for '{}': {e:?}",
+                volume.0
+            ));
+        }
+    };
 
+    let mut op_seed = Vec::with_capacity(128);
+    op_seed.extend_from_slice(b"os-cowfs-reencrypt-v2\0");
+    op_seed.extend_from_slice(&(lease.volume.0.len() as u32).to_be_bytes());
+    op_seed.extend_from_slice(lease.volume.0.as_bytes());
+    op_seed.extend_from_slice(&lease.incarnation.to_be_bytes());
+    op_seed.extend_from_slice(&lease.fence.to_be_bytes());
+    op_seed.extend_from_slice(&lease.head.epoch.to_be_bytes());
+    op_seed.extend_from_slice(new_lineage_id.as_slice());
+    op_seed.extend_from_slice(tree.new_root.as_slice());
+    let mut op_id = [0u8; 16];
+    op_id.copy_from_slice(&sha384(&op_seed)[..16]);
+
+    let mut req = CommitRequest {
+        op_id,
+        volume: lease.volume.clone(),
+        expected_incarnation: lease.incarnation,
+        expected_fence: lease.fence,
+        expected_epoch: lease.head.epoch,
+        new_root: tree.new_root,
+        put_nodes: tree.put_nodes,
+        put_packs: tree.put_packs,
+        put_blocks: tree.put_blocks,
+        committed_at: now,
+    };
+    if let Err(e) = head_store.prepare_publication(&mut req).await {
+        let _ = head_store.release_writer(lease).await;
+        return Err(format!(
+            "prepare_publication failed for '{}': {e:?}",
+            volume.0
+        ));
+    }
+
+    let outcome = head_store.publish_commit(&req, false).await;
+    let _ = head_store.release_writer(lease).await;
+
+    let committed = match outcome {
+        CommitOutcome::Committed(head) => {
+            if let Some(f) = staged_update {
+                f.finalize_after_commit()?;
+            }
+            if let Some(f) = staged_keyring {
+                f.finalize_after_commit()?;
+            }
+            head
+        }
+        CommitOutcome::Aborted(e) => {
+            if let Some(f) = staged_update {
+                f.remove_on_abort();
+            }
+            if let Some(f) = staged_keyring {
+                f.remove_on_abort();
+            }
+            return Err(format!(
+                "reencrypt commit aborted for '{}': {e:?} (live head unchanged)",
+                volume.0
+            ));
+        }
+        CommitOutcome::Uncertain => {
+            let kept_upd = staged_update.map(DurablePrivateOutput::keep_on_uncertain);
+            let kept_kr = staged_keyring.map(DurablePrivateOutput::keep_on_uncertain);
+            let detail = match (kept_upd, kept_kr) {
+                (Some(u), Some(k)) => format!(
+                    "KEEP durable recovery files '{}' and '{}' until head status is verified",
+                    u.display(),
+                    k.display()
+                ),
+                (Some(u), None) => format!(
+                    "KEEP durable recovery file '{}' until head status is verified",
+                    u.display()
+                ),
+                (None, Some(k)) => format!(
+                    "KEEP durable keyring file '{}' until head status is verified",
+                    k.display()
+                ),
+                (None, None) => "verify head status before retrying".into(),
+            };
+            return Err(format!(
+                "reencrypt commit status for '{}' is ambiguous (may have committed); WARNING: {detail}",
+                volume.0
+            ));
+        }
+    };
+
+    let rep = tree.report;
     let report = ReencryptCliReport {
         volume: committed.volume.0,
         epoch: committed.epoch,
@@ -901,6 +1140,29 @@ pub(crate) async fn execute_reencrypt<H: HeadStore, P: PackStore>(
     Ok((report, update))
 }
 
+#[cfg(test)]
+pub(crate) async fn execute_reencrypt<H: HeadStore, P: PackStore>(
+    head_store: &H,
+    pack_store: &P,
+    volume: &VolumeId,
+    source_crypto: &VolumeCryptoContext,
+    caller: &CallerKeyBundle,
+    recipients: &[RecipientKemKey],
+    now: Timespec,
+) -> Result<(ReencryptCliReport, KeyEpochUpdate), String> {
+    execute_reencrypt_durable(
+        head_store,
+        pack_store,
+        volume,
+        source_crypto,
+        caller,
+        recipients,
+        now,
+        None,
+    )
+    .await
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn current_timespec() -> Timespec {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -917,18 +1179,22 @@ pub(crate) fn current_timespec() -> Timespec {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_reencrypt_native_store(
     store_dir: &str,
     volume: &VolumeId,
     source_crypto: &VolumeCryptoContext,
     caller: &CallerKeyBundle,
     recipients: &[RecipientKemKey],
+    out_update: &str,
+    out_keyring: Option<&str>,
+    allow_overwrite: bool,
 ) -> Result<(ReencryptCliReport, KeyEpochUpdate), String> {
     let hs = cowfs::native_sqlite::NativeSqliteHeadStore::open(Path::new(store_dir))
         .map_err(|e| format!("open head store '{store_dir}': {e:?}"))?;
     let ps = cowfs::native_sqlite::NativePackStore::open(Path::new(store_dir))
         .map_err(|e| format!("open pack store '{store_dir}': {e:?}"))?;
-    futures::executor::block_on(execute_reencrypt(
+    futures::executor::block_on(execute_reencrypt_durable(
         &hs,
         &ps,
         volume,
@@ -936,6 +1202,11 @@ pub(crate) fn run_reencrypt_native_store(
         caller,
         recipients,
         current_timespec(),
+        Some(ReencryptOutputs {
+            out_update,
+            out_keyring,
+            allow_overwrite,
+        }),
     ))
 }
 
@@ -1324,21 +1595,22 @@ mod tests {
             kem_kid_hex: loaded.kem_kid_hex.clone(),
             label: None,
         }];
-        let (rep, upd) = run_reencrypt_native_store(
+        let (rep, _upd) = run_reencrypt_native_store(
             store_dir.to_str().unwrap(),
             &vol,
             &VolumeCryptoContext::public_unencrypted(),
             &loaded,
             &recips,
-        )
-        .unwrap();
-        assert_eq!(rep.new_key_epoch, 1);
-        write_private_file_0600(
             out_upd.to_str().unwrap(),
-            &serde_json::to_vec_pretty(&upd).unwrap(),
+            None,
             false,
         )
         .unwrap();
+        assert_eq!(rep.new_key_epoch, 1);
+        assert_eq!(
+            std::fs::metadata(&out_upd).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         // Native store ZK fsck succeeds without DEK!
         let zk = run_fsck_native_store(store_dir.to_str().unwrap(), &vol, None, None, true).unwrap();
@@ -1357,6 +1629,184 @@ mod tests {
         )
         .unwrap();
         assert!(auth.ok, "auth fsck failed: {:?}", auth.errors);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reencrypt_leaves_head_unchanged_when_out_update_exists_unwritable_or_commit_fails() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cowfs-reenc-b1-{}",
+            r.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let store_dir = dir.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+
+        let caller = fresh_bundle();
+        let recips = vec![RecipientKemKey {
+            kem_pk: caller.kem_pk.clone(),
+            kem_kid_hex: caller.kem_kid_hex.clone(),
+            label: Some("owner".into()),
+        }];
+        let vol = VolumeId("b1-vol".into());
+        let hs = cowfs::native_sqlite::NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let ps = cowfs::native_sqlite::NativePackStore::open(&store_dir).unwrap();
+        let orig_head = futures::executor::block_on(CowFs::format_volume(
+            &hs,
+            &ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            current_timespec(),
+        ))
+        .unwrap();
+
+        // 1. Existing `--out-update` MUST abort before touching the live head or existing file.
+        let existing_upd = dir.join("existing-update.json");
+        std::fs::write(&existing_upd, b"preserve-old-recovery-keys").unwrap();
+        let err_exists = run_reencrypt_native_store(
+            store_dir.to_str().unwrap(),
+            &vol,
+            &VolumeCryptoContext::public_unencrypted(),
+            &caller,
+            &recips,
+            existing_upd.to_str().unwrap(),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err_exists.contains("cannot create 0600 file"),
+            "unexpected error for existing out-update: {err_exists}"
+        );
+        assert_eq!(
+            std::fs::read(&existing_upd).unwrap(),
+            b"preserve-old-recovery-keys"
+        );
+        let head_after_exists = futures::executor::block_on(hs.read_head(&vol)).unwrap();
+        assert_eq!(head_after_exists.root, orig_head.root);
+        assert_eq!(head_after_exists.epoch, orig_head.epoch);
+
+        // 2. Unwritable / nonexistent parent directory MUST abort before touching the live head.
+        let missing_upd = dir.join("no-such-dir").join("update.json");
+        assert!(
+            run_reencrypt_native_store(
+                store_dir.to_str().unwrap(),
+                &vol,
+                &VolumeCryptoContext::public_unencrypted(),
+                &caller,
+                &recips,
+                missing_upd.to_str().unwrap(),
+                None,
+                false,
+            )
+            .is_err()
+        );
+        let head_after_missing = futures::executor::block_on(hs.read_head(&vol)).unwrap();
+        assert_eq!(head_after_missing.root, orig_head.root);
+        assert_eq!(head_after_missing.epoch, orig_head.epoch);
+
+        let ro_dir = dir.join("readonly");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let ro_upd = ro_dir.join("update.json");
+        // Skip only if DAC mode 0555 does not block file creation (e.g. root/CAP_DAC_OVERRIDE).
+        let probe = ro_dir.join(".probe");
+        let ro_enforced = match std::fs::File::create(&probe) {
+            Ok(f) => {
+                drop(f);
+                let _ = std::fs::remove_file(&probe);
+                false
+            }
+            Err(_) => true,
+        };
+        if ro_enforced {
+            assert!(
+                run_reencrypt_native_store(
+                    store_dir.to_str().unwrap(),
+                    &vol,
+                    &VolumeCryptoContext::public_unencrypted(),
+                    &caller,
+                    &recips,
+                    ro_upd.to_str().unwrap(),
+                    None,
+                    false,
+                )
+                .is_err()
+            );
+            assert!(!ro_upd.exists());
+            let head_after_ro = futures::executor::block_on(hs.read_head(&vol)).unwrap();
+            assert_eq!(head_after_ro.root, orig_head.root);
+            assert_eq!(head_after_ro.epoch, orig_head.epoch);
+        }
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 3. Definite pre-commit abort (`ESTALE`) removes staged `--out-update` and keeps head intact.
+        let aborted_upd = dir.join("aborted.json");
+        hs.fail_next_commit(abi::Errno::ESTALE);
+        let err_abort = futures::executor::block_on(execute_reencrypt_durable(
+            &hs,
+            &ps,
+            &vol,
+            &VolumeCryptoContext::public_unencrypted(),
+            &caller,
+            &recips,
+            current_timespec(),
+            Some(ReencryptOutputs {
+                out_update: aborted_upd.to_str().unwrap(),
+                out_keyring: None,
+                allow_overwrite: false,
+            }),
+        ))
+        .unwrap_err();
+        assert!(err_abort.contains("aborted"), "unexpected error: {err_abort}");
+        assert!(
+            !aborted_upd.exists(),
+            "definite pre-commit failure must remove staged out-update"
+        );
+        let head_after_abort = futures::executor::block_on(hs.read_head(&vol)).unwrap();
+        assert_eq!(head_after_abort.root, orig_head.root);
+        assert_eq!(head_after_abort.epoch, orig_head.epoch);
+
+        // 4. Ambiguous commit outcome (`EIO` -> `CommitOutcome::Uncertain`) MUST KEEP the durable
+        //    recovery manifest on disk and warn with its path!
+        let uncertain_upd = dir.join("uncertain.json");
+        hs.fail_next_commit(abi::Errno::EIO);
+        let err_unc = futures::executor::block_on(execute_reencrypt_durable(
+            &hs,
+            &ps,
+            &vol,
+            &VolumeCryptoContext::public_unencrypted(),
+            &caller,
+            &recips,
+            current_timespec(),
+            Some(ReencryptOutputs {
+                out_update: uncertain_upd.to_str().unwrap(),
+                out_keyring: None,
+                allow_overwrite: false,
+            }),
+        ))
+        .unwrap_err();
+        assert!(
+            err_unc.contains(uncertain_upd.to_str().unwrap()),
+            "ambiguous error must warn with recovery path: {err_unc}"
+        );
+        assert!(
+            uncertain_upd.exists(),
+            "ambiguous commit failure must preserve durable recovery manifest"
+        );
+        assert_eq!(
+            std::fs::metadata(&uncertain_upd).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let parsed: KeyEpochUpdate =
+            serde_json::from_slice(&std::fs::read(&uncertain_upd).unwrap()).unwrap();
+        parsed.validate().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

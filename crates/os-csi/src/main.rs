@@ -206,14 +206,6 @@ fn main() {
     if cli.store_is_node_local {
         ctrl_cfg.local_node_topology = Some(cli.node_id.clone());
     }
-    let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
-    let mut node_cfg = CsiNodeConfig::new(
-        cli.node_id.clone(),
-        cli.tenant.clone(),
-        grant,
-        node_state,
-        store_dir,
-    );
     if let Some(ref kp) = cli.key_bundle_path {
         if let Err(e) = os_csi::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(kp) {
             eprintln!(
@@ -222,8 +214,17 @@ fn main() {
             );
             std::process::exit(2);
         }
-        node_cfg.key_bundle_path = Some(kp.clone());
+        ctrl_cfg.key_bundle_path = Some(kp.clone());
     }
+    let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
+    let mut node_cfg = CsiNodeConfig::new(
+        cli.node_id.clone(),
+        cli.tenant.clone(),
+        grant,
+        node_state,
+        store_dir,
+    );
+    node_cfg.key_bundle_path = cli.key_bundle_path.clone();
     node_cfg.strict_encryption_policy = cli.strict_encryption;
     node_cfg.stage_mode = cli.stage_mode;
     node_cfg.fuse_allow_other = cli.fuse_allow_other;

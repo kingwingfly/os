@@ -30,6 +30,43 @@ fn unique_test_dir(tag: &str) -> PathBuf {
     dir
 }
 
+fn b64url_no_pad(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TBL[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TBL[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn write_test_key_bundle(dir: &std::path::Path) -> PathBuf {
+    let bundle = os_csi::volume_crypto::NativeVolumeKeyBundle::generate().unwrap();
+    let json = serde_json::json!({
+        "ml_kem_1024_seed_b64": b64url_no_pad(bundle.kem_seed()),
+        "ml_dsa_87_seed_b64": b64url_no_pad(bundle.dsa_seed()),
+        "ml_kem_1024_pk_b64": b64url_no_pad(bundle.kem_pk()),
+        "ml_dsa_87_pk_b64": b64url_no_pad(bundle.dsa_pk()),
+    });
+    let path = dir.join("test-csi-key.json");
+    os_csi::volume_crypto::write_private_file_0600_exclusive(
+        &path,
+        &serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+    path
+}
+
 fn csi_grant(tenant: &str) -> ClusterGrant {
     ClusterGrant {
         tenant: tenant.to_string(),
@@ -69,9 +106,11 @@ fn csi_grpc_unix_fs_and_block_lifecycle_snapshots_ro_and_fencing() {
         let cluster = Arc::new(MemoryClusterStore::new("default"));
         let grant = csi_grant("u0");
 
+        let key_bundle = write_test_key_bundle(&dir);
         let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
         ctrl_cfg.lease_ttl_secs = 5;
         ctrl_cfg.clock = Arc::clone(&clock_fn);
+        ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
         let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
 
         let mut n1_cfg = CsiNodeConfig::new(
@@ -85,6 +124,7 @@ fn csi_grpc_unix_fs_and_block_lifecycle_snapshots_ro_and_fencing() {
         n1_cfg.stage_mode = StageMode::HostSubvol;
         n1_cfg.clock = Arc::clone(&clock_fn);
         n1_cfg.keepalive_interval_override = Some(Duration::from_secs(60));
+        n1_cfg.key_bundle_path = Some(key_bundle.clone());
         let node1 = Arc::new(OsCsiNode::new(Arc::clone(&cluster), n1_cfg));
 
         let mut n2_cfg = CsiNodeConfig::new(
@@ -98,6 +138,7 @@ fn csi_grpc_unix_fs_and_block_lifecycle_snapshots_ro_and_fencing() {
         n2_cfg.stage_mode = StageMode::HostSubvol;
         n2_cfg.clock = Arc::clone(&clock_fn);
         n2_cfg.keepalive_interval_override = Some(Duration::from_secs(60));
+        n2_cfg.key_bundle_path = Some(key_bundle);
         let node2 = Arc::new(OsCsiNode::new(Arc::clone(&cluster), n2_cfg));
 
         let mut srv1 = CsiGrpcServerHandle::bind_and_spawn(
@@ -805,6 +846,8 @@ async fn catalog_lists_pin_revision_and_validate_continuations_past_512() {
             block_size: 4096,
             source_snapshot_id: None,
             source_volume_id: None,
+            encryption_mode: None,
+            dek_wrap_path: None,
             created_at: 1,
             state: VolumeState::Ready,
             spec_hash: None,
@@ -819,6 +862,8 @@ async fn catalog_lists_pin_revision_and_validate_continuations_past_512() {
             cowfs_snapshot_name: id.clone(),
             volume_kind: CsiVolumeKind::Cowfs,
             size_bytes: 4096,
+            encryption_mode: None,
+            dek_wrap_path: None,
             created_at: 1,
             block_size: None,
         };
@@ -976,6 +1021,8 @@ async fn unpublish_validates_persisted_actor_before_touching_target_and_retains_
         lock_file: Some(lock_path),
         encryption_mode: None,
         public_unencrypted_ro: false,
+        dek_wrap_path: None,
+        keyring_path: None,
     };
     let desc_path = state
         .join("published")
@@ -1023,12 +1070,13 @@ async fn private_shim_rpc_publishes_fenced_backing_without_a_host_projection() {
     let state = root.join("state");
     let grant = csi_grant("u0");
     let cluster = Arc::new(MemoryClusterStore::new("default"));
-    let ctrl = Arc::new(OsCsiController::new(
-        cluster.clone(),
-        CsiControllerConfig::new("u0", grant.clone(), store.clone()),
-    ));
+    let key_bundle = write_test_key_bundle(&root);
+    let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store.clone());
+    ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
+    let ctrl = Arc::new(OsCsiController::new(cluster.clone(), ctrl_cfg));
     let mut cfg = CsiNodeConfig::new("node", "u0", grant, state.clone(), store);
     cfg.stage_mode = StageMode::HostSubvol;
+    cfg.key_bundle_path = Some(key_bundle);
     let node = Arc::new(OsCsiNode::new(cluster, cfg));
     let router = CsiServiceRouter::new(ctrl.clone(), Some(ctrl.clone()), Some(node.clone()));
     let cap = VolumeCapability::mount("cowfs", AccessMode::MultiNodeReaderOnly);
@@ -1116,8 +1164,10 @@ async fn publish_and_validate_require_ready_state_enforce_topology_and_align_blo
     let store_dir = root.join("store");
     let grant = csi_grant("u0");
     let cluster = Arc::new(MemoryClusterStore::new("default"));
+    let key_bundle = write_test_key_bundle(&root);
     let mut cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
     cfg.local_node_topology = Some("node-1".into());
+    cfg.key_bundle_path = Some(key_bundle);
     let ctrl = OsCsiController::new(Arc::clone(&cluster), cfg);
 
     // 1. Plugin capabilities advertise VolumeAccessibilityConstraints when node-local.
@@ -1209,6 +1259,8 @@ async fn publish_and_validate_require_ready_state_enforce_topology_and_align_blo
             block_size: 4096,
             source_snapshot_id: None,
             source_volume_id: None,
+            encryption_mode: None,
+            dek_wrap_path: None,
             created_at: 1,
         };
         cluster
@@ -1363,15 +1415,18 @@ async fn monotonic_deadline_fences_staged_writer_even_when_keepalive_rpc_stalls(
         let c = Arc::clone(&clock_secs);
         Arc::new(move || c.load(Ordering::SeqCst))
     };
+    let key_bundle = write_test_key_bundle(&root);
     let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
     ctrl_cfg.lease_ttl_secs = 5;
     ctrl_cfg.clock = Arc::clone(&clk_fn);
+    ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
     let ctrl = OsCsiController::new(Arc::clone(&cluster), ctrl_cfg);
 
     let mut node_cfg = CsiNodeConfig::new("node-1", "u0", grant, node_state, store_dir);
     node_cfg.stage_mode = StageMode::HostSubvol;
     node_cfg.clock = Arc::clone(&clk_fn);
     node_cfg.keepalive_interval_override = Some(Duration::from_millis(100));
+    node_cfg.key_bundle_path = Some(key_bundle);
     let node = OsCsiNode::new(Arc::clone(&cluster), node_cfg);
 
     let fs_cap = VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter);
@@ -1474,10 +1529,10 @@ async fn release_publish_lease_returns_retryable_error_when_store_fails() {
         inner: Arc::clone(&inner),
         fail_writes: Arc::clone(&fail_flag),
     });
-    let ctrl = OsCsiController::new(
-        Arc::clone(&cluster),
-        CsiControllerConfig::new("u0", grant, store_dir),
-    );
+    let key_bundle = write_test_key_bundle(&root);
+    let mut ctrl_cfg = CsiControllerConfig::new("u0", grant, store_dir);
+    ctrl_cfg.key_bundle_path = Some(key_bundle);
+    let ctrl = OsCsiController::new(Arc::clone(&cluster), ctrl_cfg);
     let fs_cap = VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter);
     let vol = ctrl
         .create_volume(CreateVolumeRequest {
@@ -1528,10 +1583,10 @@ async fn wave_e_csi_encryption_policy_fail_closed_and_authorized_stage() {
     std::fs::create_dir_all(&store_dir).unwrap();
     let cluster = Arc::new(MemoryClusterStore::new("default"));
     let grant = csi_grant("u0");
-    let ctrl = Arc::new(OsCsiController::new(
-        Arc::clone(&cluster),
-        CsiControllerConfig::new("u0", grant.clone(), store_dir.clone()),
-    ));
+    let key_bundle = write_test_key_bundle(&root);
+    let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+    ctrl_cfg.key_bundle_path = Some(key_bundle);
+    let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
     let mut node_cfg = CsiNodeConfig::new(
         "node-e",
         "u0",
@@ -1712,5 +1767,222 @@ async fn wave_e_csi_encryption_policy_fail_closed_and_authorized_stage() {
     })
     .await
     .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn b4_explicit_encrypted_mode_fails_closed_without_keys_and_rejects_plaintext_with_default_flags() {
+    use os_cluster_state::fencing::encode_record;
+    use os_cluster_state::{ClusterCall, ClusterStore, TxnOp};
+    use os_csi::fencing::{CsiVolumeKind, CsiVolumeRecord, VolumeState, csi_volume_key, sha256_hex};
+
+    let root = unique_test_dir("wave-e-b4");
+    let store_dir = root.join("store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    let cluster = Arc::new(MemoryClusterStore::new("default"));
+    let grant = csi_grant("u0");
+
+    // 1. Controller WITHOUT key bundle MUST fail closed (PermissionDenied) on both omitted and
+    //    explicit `os.csi/encryption_mode=encrypted` CowFS provisioning — NEVER silently format plaintext!
+    let keyless_ctrl = Arc::new(OsCsiController::new(
+        Arc::clone(&cluster),
+        CsiControllerConfig::new("u0", grant.clone(), store_dir.clone()),
+    ));
+    let fs_cap = VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter);
+    let mut enc_params = BTreeMap::new();
+    enc_params.insert("os.csi/encryption_mode".into(), "encrypted".into());
+    for (name, params) in [("default-enc", BTreeMap::new()), ("explicit-enc", enc_params.clone())] {
+        let err = keyless_ctrl
+            .create_volume(CreateVolumeRequest {
+                name: name.into(),
+                volume_capabilities: vec![fs_cap.clone()],
+                parameters: params,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.code,
+            CsiStatusCode::PermissionDenied,
+            "keyless controller must fail closed for {name}"
+        );
+    }
+
+    // 2. Controller WITH 0600 key bundle formats new CowFS volumes encrypted with persisted
+    //    `VolumeEncryptionMeta` in SQLite and propagates `os.csi/encryption_mode=encrypted`.
+    let key_bundle = write_test_key_bundle(&root);
+    let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+    ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
+    let ctrl = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
+    let enc_vol = ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "real-enc".into(),
+            volume_capabilities: vec![fs_cap.clone()],
+            parameters: enc_params,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    assert_eq!(
+        enc_vol.volume_context.get("os.csi/encryption_mode").map(String::as_str),
+        Some("encrypted")
+    );
+    let wrap_path = enc_vol
+        .volume_context
+        .get("os.csi/dek_wrap_path")
+        .expect("encrypted CSI volume exposes 0600 dek_wrap_path");
+    assert_eq!(
+        std::fs::metadata(wrap_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    {
+        let hs = os_cowfs::native_sqlite::NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let head = vfs::now_or_never(cowtree::HeadStore::read_head(
+            &hs,
+            &cowtree::VolumeId(enc_vol.volume_id.clone()),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            head.encryption.as_ref().map(|m| m.mode),
+            Some(cowtree::VolumeEncryptionMode::Encrypted),
+            "NativeSqliteHeadStore must return persisted Encrypted meta"
+        );
+    }
+
+    // 3. Explicit `os.csi/encryption_mode=encrypted` on `NodeStageVolume` with DEFAULT global
+    //    flags (`strict_encryption_policy == false`) MUST reject a plaintext unannotated SQLite
+    //    volume (`encryption: None`) BEFORE staging or publishing!
+    let plain_vid = "vol-legacy-plaintext";
+    {
+        let hs = os_cowfs::native_sqlite::NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let ps = os_cowfs::native_sqlite::NativePackStore::open(&store_dir).unwrap();
+        vfs::now_or_never(os_cowfs::CowFs::format_volume(
+            &hs,
+            &ps,
+            cowtree::VolumeId(plain_vid.into()),
+            0,
+            0,
+            0o755,
+            abi::fs::Timespec { sec: 100, nsec: 0 },
+        ))
+        .unwrap()
+        .unwrap();
+    }
+    let plain_rec = CsiVolumeRecord {
+        state: VolumeState::Ready,
+        spec_hash: None,
+        topology_node: None,
+        volume_id: plain_vid.into(),
+        name: "legacy-plain".into(),
+        name_hash: sha256_hex("legacy-plain"),
+        kind: CsiVolumeKind::Cowfs,
+        capacity_bytes: 4 * 1024 * 1024,
+        block_size: 4096,
+        source_snapshot_id: None,
+        source_volume_id: None,
+        encryption_mode: None,
+        dek_wrap_path: None,
+        created_at: 100,
+    };
+    cluster
+        .rpc(
+            &grant,
+            ClusterCall::Txn {
+                compare: vec![],
+                success: vec![TxnOp::Put {
+                    key: csi_volume_key("u0", plain_vid).unwrap(),
+                    value_b64: encode_record(&plain_rec).unwrap(),
+                    lease_id: 0,
+                    prev_kv: false,
+                }],
+                failure: vec![],
+            },
+            100,
+        )
+        .await
+        .unwrap();
+    let mut plain_pub_ctx = ctrl
+        .controller_publish_volume(ControllerPublishVolumeRequest {
+            volume_id: plain_vid.into(),
+            node_id: "node-default".into(),
+            volume_capability: Some(fs_cap.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .publish_context;
+    plain_pub_ctx.insert("os.csi/encryption_mode".into(), "encrypted".into());
+
+    // Default node config: `strict_encryption_policy == false`!
+    let mut node_cfg = CsiNodeConfig::new(
+        "node-default",
+        "u0",
+        grant.clone(),
+        root.join("node"),
+        store_dir.clone(),
+    );
+    assert!(!node_cfg.strict_encryption_policy);
+    node_cfg.stage_mode = StageMode::HostSubvol;
+    node_cfg.key_bundle_path = Some(key_bundle);
+    let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
+    let stage_plain = root.join("stage-plain");
+    let err = node
+        .node_stage_volume(NodeStageVolumeRequest {
+            volume_id: plain_vid.into(),
+            publish_context: plain_pub_ctx,
+            staging_target_path: stage_plain.to_str().unwrap().into(),
+            volume_capability: Some(fs_cap),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err.code,
+        CsiStatusCode::PermissionDenied,
+        "explicit os.csi/encryption_mode=encrypted MUST reject plaintext even when strict_encryption_policy=false"
+    );
+    assert!(
+        !stage_plain.exists(),
+        "staging dir must not be created when encryption policy check rejects the volume"
+    );
+
+    // 4. Explicit `os.csi/encryption_mode=public_unencrypted` succeeds without key bundle,
+    //    refuses RW publish, and persists `PublicUnencrypted` in SQLite.
+    let mut pub_params = BTreeMap::new();
+    pub_params.insert("os.csi/encryption_mode".into(), "public_unencrypted".into());
+    let ro_cap = VolumeCapability {
+        access_type: AccessType::Mount {
+            fs_type: "cowfs".into(),
+            mount_flags: vec!["public_unencrypted".into()],
+        },
+        access_mode: AccessMode::MultiNodeReaderOnly,
+    };
+    let pub_vol = keyless_ctrl
+        .create_volume(CreateVolumeRequest {
+            name: "pub-sysroot".into(),
+            volume_capabilities: vec![ro_cap],
+            parameters: pub_params,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .volume;
+    assert_eq!(
+        pub_vol.volume_context.get("os.csi/encryption_mode").map(String::as_str),
+        Some("public_unencrypted")
+    );
+    let rw_pub_err = keyless_ctrl
+        .controller_publish_volume(ControllerPublishVolumeRequest {
+            volume_id: pub_vol.volume_id,
+            node_id: "node-default".into(),
+            volume_capability: Some(VolumeCapability::mount("cowfs", AccessMode::SingleNodeWriter)),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rw_pub_err.code, CsiStatusCode::PermissionDenied);
+
     std::fs::remove_dir_all(root).unwrap();
 }

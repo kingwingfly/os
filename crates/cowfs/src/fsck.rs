@@ -25,8 +25,9 @@ use cowtree::{
     COWFS_FORMAT_VERSION, Digest, ENVELOPE_EDGE_LEVEL_ANY, ENVELOPE_ROOT_NODE_LEVEL,
     EXTENT_MAX_BYTES, EncryptedNodeEnvelope, EncryptedRootEnvelope, EnvelopeKind, HeadStore,
     KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KIND_DIR_INDEX, KIND_DIR_ITEM, KIND_EXTENT_DATA,
-    KIND_INODE_ITEM, KIND_INODE_REF, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META, KIND_XATTR_ITEM, Node,
-    PACK_ENC_FRAMING_BYTES, PACK_FLAG_ENC_AES256GCM, PackId, PackStore, PackTrailer, RAW_BLOCK_INO,
+    KIND_INODE_ITEM, KIND_INODE_REF, KIND_ORPHAN_ITEM, KIND_RAW_BLOCK_META, KIND_XATTR_ITEM,
+    KeyEpoch, Node, PACK_ENC_FRAMING_BYTES, PACK_ENC_HEADER_BYTES, PACK_ENC_SALT_BYTES,
+    PACK_FLAG_ENC_AES256GCM, PackId, PackStore, PackTrailer, RAW_BLOCK_INO,
     ROOT_FEATURE_RAW_BLOCK, RawVolumeMeta, RootObject, TreeKey, VolumeCryptoContext,
     VolumeEncryptionMeta, VolumeEncryptionMode, digest_to_hex, inspect_outer_envelope_verified,
     is_encrypted_envelope, verify_block_digest,
@@ -404,7 +405,21 @@ async fn verify_root_reachable_inner<H: HeadStore, P: PackStore>(
     Ok(report)
 }
 
-type VerifiedPackIndex = Option<HashMap<Digest, (u32, u32, u32, u16)>>;
+struct PackEntryRecord {
+    offset: u32,
+    len: u32,
+    raw_len: u32,
+    flags: u16,
+    ordinal: u64,
+}
+
+struct VerifiedPackMeta {
+    key_epoch: KeyEpoch,
+    pack_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]>,
+    entries: HashMap<Digest, PackEntryRecord>,
+}
+
+type VerifiedPackIndex = Option<VerifiedPackMeta>;
 
 fn validate_strictly_ascending_edges(edges: &[(Digest, u8)]) -> bool {
     let mut prev: Option<Digest> = None;
@@ -514,14 +529,12 @@ fn validate_outer_meta_strict(
     Ok(())
 }
 
-/// Indexed pack trailer entries: `digest -> (offset, stored_len, raw_len, flags)`.
-type PackTrailerIndex = HashMap<Digest, (u32, u32, u32, u16)>;
-
+/// Indexed pack trailer entries plus validated declared `key_epoch` and shared `pack_salt`.
 fn validate_pack_trailer_mode(
     pack_id: &PackId,
     trailer: &PackTrailer,
     expect_encrypted: bool,
-) -> std::result::Result<PackTrailerIndex, String> {
+) -> std::result::Result<VerifiedPackMeta, String> {
     if expect_encrypted {
         if trailer.key_epoch < KEY_EPOCH_INITIAL {
             return Err(format!(
@@ -529,8 +542,8 @@ fn validate_pack_trailer_mode(
                 pack_id.0, trailer.key_epoch
             ));
         }
-        let mut index = HashMap::with_capacity(trailer.entries.len());
-        for e in &trailer.entries {
+        let mut entries = HashMap::with_capacity(trailer.entries.len());
+        for (ordinal, e) in trailer.entries.iter().enumerate() {
             if e.flags != PACK_FLAG_ENC_AES256GCM {
                 return Err(format!(
                     "pack {} contains entry with invalid flags 0x{:04x} (expected PACK_FLAG_ENC_AES256GCM; no mixed plaintext/encrypted entries)",
@@ -551,9 +564,25 @@ fn validate_pack_trailer_mode(
                     pack_id.0, e.len
                 ));
             }
-            index.insert(e.digest, (e.offset, e.len, e.raw_len, e.flags));
+            let rec = PackEntryRecord {
+                offset: e.offset,
+                len: e.len,
+                raw_len: e.raw_len,
+                flags: e.flags,
+                ordinal: ordinal as u64,
+            };
+            if entries.insert(e.digest, rec).is_some() {
+                return Err(format!(
+                    "pack {} contains duplicate encrypted entry digest at ordinal {ordinal}",
+                    pack_id.0
+                ));
+            }
         }
-        Ok(index)
+        Ok(VerifiedPackMeta {
+            key_epoch: trailer.key_epoch,
+            pack_salt: None,
+            entries,
+        })
     } else {
         if trailer.key_epoch != KEY_EPOCH_UNENCRYPTED {
             return Err(format!(
@@ -561,18 +590,80 @@ fn validate_pack_trailer_mode(
                 pack_id.0, trailer.key_epoch
             ));
         }
-        let mut index = HashMap::with_capacity(trailer.entries.len());
-        for e in &trailer.entries {
+        let mut entries = HashMap::with_capacity(trailer.entries.len());
+        for (ordinal, e) in trailer.entries.iter().enumerate() {
             if e.flags != 0 || e.raw_len == 0 || e.raw_len != e.len || e.len > EXTENT_MAX_BYTES {
                 return Err(format!(
                     "pack {} contains encrypted or malformed entry (flags=0x{:04x}, len={}, raw_len={}) in plaintext volume",
                     pack_id.0, e.flags, e.len, e.raw_len
                 ));
             }
-            index.insert(e.digest, (e.offset, e.len, e.raw_len, e.flags));
+            entries.insert(
+                e.digest,
+                PackEntryRecord {
+                    offset: e.offset,
+                    len: e.len,
+                    raw_len: e.raw_len,
+                    flags: e.flags,
+                    ordinal: ordinal as u64,
+                },
+            );
         }
-        Ok(index)
+        Ok(VerifiedPackMeta {
+            key_epoch: trailer.key_epoch,
+            pack_salt: None,
+            entries,
+        })
     }
+}
+
+async fn verify_encrypted_pack_framing<P: PackStore>(
+    pack_store: &P,
+    pack_id: &PackId,
+    trailer: &PackTrailer,
+) -> std::result::Result<Option<[u8; PACK_ENC_SALT_BYTES as usize]>, String> {
+    let salt_len = PACK_ENC_SALT_BYTES as usize;
+    let hdr_len = PACK_ENC_HEADER_BYTES as usize;
+    let mut shared_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]> = None;
+    for (idx, e) in trailer.entries.iter().enumerate() {
+        let hdr = pack_store
+            .read_pack_range(pack_id, e.offset, PACK_ENC_HEADER_BYTES)
+            .await
+            .map_err(|err| {
+                format!(
+                    "pack {} entry {idx} framing header read failed: {err:?}",
+                    pack_id.0
+                )
+            })?;
+        if hdr.len() != hdr_len {
+            return Err(format!(
+                "pack {} entry {idx} truncated framing header ({} < {hdr_len})",
+                pack_id.0,
+                hdr.len()
+            ));
+        }
+        let mut salt = [0u8; PACK_ENC_SALT_BYTES as usize];
+        salt.copy_from_slice(&hdr[..salt_len]);
+        let stored_ord = u64::from_be_bytes(hdr[salt_len..hdr_len].try_into().unwrap());
+        let expected_ord = idx as u64;
+        if stored_ord != expected_ord {
+            return Err(format!(
+                "pack {} entry {idx} has mismatched block_ordinal {stored_ord} (expected {expected_ord})",
+                pack_id.0
+            ));
+        }
+        match shared_salt {
+            Some(prev) if prev != salt => {
+                return Err(format!(
+                    "pack {} entry {idx} has mismatched pack_salt (all encrypted entries must share one 32-byte pack_salt)",
+                    pack_id.0
+                ));
+            }
+            None => shared_salt = Some(salt),
+            _ => {}
+        }
+    }
+    Ok(shared_salt)
 }
 
 async fn ensure_pack_verified<P: PackStore>(
@@ -590,9 +681,24 @@ async fn ensure_pack_verified<P: PackStore>(
         verified_packs.clear();
     }
     report.packs_verified += 1;
-    let index = match pack_store.read_pack_trailer(pack_id).await {
+    let meta = match pack_store.read_pack_trailer(pack_id).await {
         Ok(trailer) => match validate_pack_trailer_mode(pack_id, &trailer, expect_encrypted) {
-            Ok(idx) => Some(idx),
+            Ok(mut m) => {
+                if expect_encrypted {
+                    match verify_encrypted_pack_framing(pack_store, pack_id, &trailer).await {
+                        Ok(salt) => {
+                            m.pack_salt = salt;
+                            Some(m)
+                        }
+                        Err(msg) => {
+                            report.errors.push(format!("{label}: {msg}"));
+                            None
+                        }
+                    }
+                } else {
+                    Some(m)
+                }
+            }
             Err(msg) => {
                 report.errors.push(format!("{label}: {msg}"));
                 None
@@ -606,8 +712,8 @@ async fn ensure_pack_verified<P: PackStore>(
             None
         }
     };
-    let ok = index.is_some();
-    verified_packs.insert(pack_id.clone(), index);
+    let ok = meta.is_some();
+    verified_packs.insert(pack_id.clone(), meta);
     ok
 }
 
@@ -1721,7 +1827,7 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
         ));
         return None;
     }
-    if ensure_pack_verified(
+    if !ensure_pack_verified(
         pack_store,
         &format!("subvol {subvol_name}"),
         &loc.pack_id,
@@ -1730,23 +1836,31 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
         report,
     )
     .await
-        && let Some(Some(idx)) = verified_packs.get(&loc.pack_id)
     {
-        match idx.get(block_digest) {
-            Some(&(off, len, raw_len, flags))
-                if off == loc.offset
-                    && len == loc.len
-                    && raw_len == loc.raw_len
-                    && flags == loc.flags => {}
-            _ => {
-                report.errors.push(format!(
-                    "subvol {subvol_name}: block index entry disagrees with COWP v2 trailer in pack {}",
-                    loc.pack_id.0
-                ));
-                return None;
-            }
-        }
+        return None;
     }
+    let Some(Some(pack_meta)) = verified_packs.get(&loc.pack_id) else {
+        return None;
+    };
+    let trailer_key_epoch = pack_meta.key_epoch;
+    let expected_pack_salt = pack_meta.pack_salt;
+    let expected_ordinal = match pack_meta.entries.get(block_digest) {
+        Some(rec)
+            if rec.offset == loc.offset
+                && rec.len == loc.len
+                && rec.raw_len == loc.raw_len
+                && rec.flags == loc.flags =>
+        {
+            rec.ordinal
+        }
+        _ => {
+            report.errors.push(format!(
+                "subvol {subvol_name}: block index entry disagrees with COWP v2 trailer in pack {}",
+                loc.pack_id.0
+            ));
+            return None;
+        }
+    };
     match pack_store
         .read_pack_range(&loc.pack_id, loc.offset, loc.len)
         .await
@@ -1767,19 +1881,49 @@ async fn verify_extent_block<H: HeadStore, P: PackStore>(
                 return None;
             }
             if expect_encrypted {
+                let salt_len = PACK_ENC_SALT_BYTES as usize;
+                let hdr_len = PACK_ENC_HEADER_BYTES as usize;
+                if bytes.len() <= PACK_ENC_FRAMING_BYTES as usize {
+                    report.errors.push(format!(
+                        "subvol {subvol_name}: truncated encrypted block in pack {}",
+                        loc.pack_id.0
+                    ));
+                    return None;
+                }
+                if let Some(exp_salt) = expected_pack_salt
+                    && bytes[..salt_len] != exp_salt
+                {
+                    report.errors.push(format!(
+                        "subvol {subvol_name}: block pack_salt disagrees with pack {} shared salt",
+                        loc.pack_id.0
+                    ));
+                    return None;
+                }
+                let stored_ord =
+                    u64::from_be_bytes(bytes[salt_len..hdr_len].try_into().unwrap());
+                if stored_ord != expected_ordinal {
+                    report.errors.push(format!(
+                        "subvol {subvol_name}: block_ordinal {stored_ord} disagrees with positional index {expected_ordinal} in pack {}",
+                        loc.pack_id.0
+                    ));
+                    return None;
+                }
                 if let Some(ctx) = crypto.filter(|c| c.is_encrypted()) {
-                    match ctx.open_block(block_digest, &loc, &bytes, None) {
+                    // Wave E Medium 1: authenticate strictly under the pack's EXACT declared
+                    // `trailer.key_epoch` (never silently fall back to arbitrary historical epochs).
+                    match ctx.open_block(block_digest, &loc, &bytes, Some(trailer_key_epoch)) {
                         Ok(pt) => Some(pt.len() as u32),
                         Err(e) => {
                             report.errors.push(format!(
-                                "subvol {subvol_name}: encrypted block AES-256-GCM authentication failed in pack {}: {e:?}",
+                                "subvol {subvol_name}: encrypted block AES-256-GCM authentication failed in pack {} for declared trailer key_epoch {trailer_key_epoch}: {e:?}",
                                 loc.pack_id.0
                             ));
                             None
                         }
                     }
                 } else {
-                    // Zero-knowledge mode: ciphertext SHA-384 and COWP v2 encrypted flags verified.
+                    // Zero-knowledge mode: ciphertext SHA-384, shared pack_salt, positional
+                    // block_ordinal, and COWP v2 encrypted flags verified.
                     Some(loc.len.saturating_sub(PACK_ENC_FRAMING_BYTES))
                 }
             } else {
@@ -2617,6 +2761,129 @@ mod tests {
                     .any(|e| e.contains("AES-256-GCM authentication failed")),
                 "unexpected errors: {:?}",
                 auth_bad.errors
+            );
+
+            // 4. Medium 1: mismatched `pack_salt` across entries in the same COWP v2 pack MUST be
+            //    rejected in BOTH ZK and authenticated fsck!
+            let salt_a = [0x11u8; PACK_ENC_SALT_BYTES as usize];
+            let salt_b = [0x22u8; PACK_ENC_SALT_BYTES as usize];
+            let pctx_e1 = cowtree::PackEncryptionCtx::new(lineage, 1, dek.clone()).unwrap();
+            let ct_salt_a = cowtree::seal_encrypted_pack_block(
+                &pctx_e1,
+                &salt_a,
+                0,
+                PACK_FLAG_ENC_AES256GCM,
+                &vec![0xAA; 4096],
+            )
+            .unwrap();
+            let ct_salt_b = cowtree::seal_encrypted_pack_block(
+                &pctx_e1,
+                &salt_b,
+                1,
+                PACK_FLAG_ENC_AES256GCM,
+                &vec![0xBB; 4096],
+            )
+            .unwrap();
+            let (pid_salt, bytes_salt, locs_salt) = build_raw_cowp_pack(
+                1,
+                &[
+                    (&ct_salt_a.1, 0, PACK_FLAG_ENC_AES256GCM),
+                    (&ct_salt_b.1, 0, PACK_FLAG_ENC_AES256GCM),
+                ],
+            );
+            let r_salt = stage_single_block_root(
+                locs_salt[0].0,
+                pid_salt,
+                bytes_salt,
+                vec![locs_salt[0].clone()],
+            )
+            .await;
+            let zk_salt = verify_root_reachable_zk(&hs, &ps, "salt", 1, r_salt)
+                .await
+                .unwrap();
+            assert!(!zk_salt.ok, "mismatched pack_salt must fail zk fsck");
+            assert!(
+                zk_salt.errors.iter().any(|e| e.contains("pack_salt")),
+                "unexpected salt errors: {:?}",
+                zk_salt.errors
+            );
+            assert!(
+                !verify_root_reachable_with_crypto(&hs, &ps, "salt", 1, r_salt, Some(&crypto))
+                    .await
+                    .unwrap()
+                    .ok,
+                "mismatched pack_salt must fail authenticated fsck"
+            );
+
+            // 5. Medium 1: mismatched embedded `block_ordinal` (entry 0 claiming ordinal 1) MUST be
+            //    rejected in BOTH ZK and authenticated fsck!
+            let ct_wrong_ord = cowtree::seal_encrypted_pack_block(
+                &pctx_e1,
+                &salt_a,
+                1,
+                PACK_FLAG_ENC_AES256GCM,
+                &vec![0xCC; 4096],
+            )
+            .unwrap();
+            let (pid_ord, bytes_ord, locs_ord) =
+                build_raw_cowp_pack(1, &[(&ct_wrong_ord.1, 0, PACK_FLAG_ENC_AES256GCM)]);
+            let r_ord = stage_single_block_root(locs_ord[0].0, pid_ord, bytes_ord, locs_ord).await;
+            let zk_ord = verify_root_reachable_zk(&hs, &ps, "ord", 1, r_ord)
+                .await
+                .unwrap();
+            assert!(!zk_ord.ok, "mismatched block_ordinal must fail zk fsck");
+            assert!(
+                zk_ord.errors.iter().any(|e| e.contains("block_ordinal")),
+                "unexpected ordinal errors: {:?}",
+                zk_ord.errors
+            );
+            assert!(
+                !verify_root_reachable_with_crypto(&hs, &ps, "ord", 1, r_ord, Some(&crypto))
+                    .await
+                    .unwrap()
+                    .ok,
+                "mismatched block_ordinal must fail authenticated fsck"
+            );
+
+            // 6. Medium 1: wrong declared `trailer.key_epoch` (block encrypted under epoch 1,
+            //    keyring holds BOTH epoch 1 AND epoch 2 DEKs, trailer falsely claims epoch 2) MUST
+            //    be rejected by authenticated fsck — never silently falling back to epoch 1!
+            let dek2 = cowtree::VolumeDek::generate().unwrap();
+            let mut multi_kr = cowtree::LineageKeyring::new();
+            multi_kr.insert(lineage, 1, dek.clone()).unwrap();
+            multi_kr.insert(lineage, 2, dek2).unwrap();
+            let multi_crypto =
+                VolumeCryptoContext::encrypted_rw(lineage, 2, std::sync::Arc::new(multi_kr))
+                    .unwrap();
+            let ct_e1_ord0 = cowtree::seal_encrypted_pack_block(
+                &pctx_e1,
+                &salt_a,
+                0,
+                PACK_FLAG_ENC_AES256GCM,
+                &vec![0xDD; 4096],
+            )
+            .unwrap();
+            let (pid_ep, bytes_ep, locs_ep) =
+                build_raw_cowp_pack(2, &[(&ct_e1_ord0.1, 0, PACK_FLAG_ENC_AES256GCM)]);
+            let r_ep = stage_single_block_root(locs_ep[0].0, pid_ep, bytes_ep, locs_ep).await;
+            let auth_ep = verify_root_reachable_with_crypto(
+                &hs,
+                &ps,
+                "wrong-epoch",
+                1,
+                r_ep,
+                Some(&multi_crypto),
+            )
+            .await
+            .unwrap();
+            assert!(
+                !auth_ep.ok,
+                "wrong declared trailer.key_epoch must fail authenticated fsck even when historical epoch 1 key is in keyring"
+            );
+            assert!(
+                auth_ep.errors.iter().any(|e| e.contains("key_epoch 2")),
+                "unexpected wrong-epoch errors: {:?}",
+                auth_ep.errors
             );
         })
         .unwrap();

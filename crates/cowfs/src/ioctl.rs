@@ -3,7 +3,9 @@
 
 use crate::fs::{CowFs, CowFsClock, CowFsConfig, CowFsOpenMode};
 use crate::oci_client::OciClient;
-use crate::oci_snapshot::{OciPushOptions, pull_cowfs_snapshot, push_cowfs_snapshot_pinned};
+use crate::oci_snapshot::{
+    OciPullOptions, OciPushOptions, pull_cowfs_snapshot_with_options, push_cowfs_snapshot_pinned,
+};
 use crate::oci_tar::{
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, SetuidPolicy,
     export_and_push_oci_image, export_cowfs_oci_tar_layer, import_oci_tar_layers,
@@ -907,6 +909,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             }
             let opts = OciPushOptions {
                 max_layers_per_shard: req.max_layers_per_shard.unwrap_or(128).max(1),
+                allow_public_unencrypted: req.allow_public_unencrypted,
+                strict_encryption_policy: true,
                 ..OciPushOptions::default()
             };
             push_cowfs_snapshot_pinned(
@@ -955,8 +959,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 .transpose()?;
             let client = OciClient::new("", Rc::new(transport));
             let now = (self.clock)();
+            let pull_opts = OciPullOptions {
+                allow_public_unencrypted: req.allow_public_unencrypted,
+                ..OciPullOptions::default()
+            };
             if let Some((head, packs)) = self.head_store.scoped_stores(&target_vol) {
-                return pull_cowfs_snapshot(
+                return pull_cowfs_snapshot_with_options(
                     &client,
                     &oci_ref.repo,
                     &oci_ref.reference,
@@ -967,10 +975,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     now,
                     trust.as_ref(),
                     req.allow_unsigned_dev,
+                    pull_opts,
                 )
                 .await;
             }
-            pull_cowfs_snapshot(
+            pull_cowfs_snapshot_with_options(
                 &client,
                 &oci_ref.repo,
                 &oci_ref.reference,
@@ -981,6 +990,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 now,
                 trust.as_ref(),
                 req.allow_unsigned_dev,
+                pull_opts,
             )
             .await
         })
