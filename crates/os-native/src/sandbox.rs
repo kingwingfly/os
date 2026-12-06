@@ -133,6 +133,9 @@ pub struct SandboxRemoteAuth {
     pub trust_path: Option<PathBuf>,
     /// Explicit dev/test opt-in allowing unsigned OCI artifacts when no trust anchor is configured.
     pub allow_unsigned_dev: bool,
+    /// Optional TLS 1.3 client configuration (e.g. `os_strict` with pinned ML-DSA-87 CA).
+    /// Defaults to [`crate::tls::default_third_party_tls_config`] when `None`.
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 fn resolve_sandbox_oci_trust(
@@ -356,6 +359,9 @@ async fn ensure_image_cached(
             let (trust, allow_unsigned_dev) = resolve_sandbox_oci_trust(kubelet_store_dir, auth)?;
             let mut transport =
                 NativeOciTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(cfg) = auth.tls_config.as_ref() {
+                transport = transport.with_tls_config(Arc::clone(cfg));
+            }
             if let Some(deadline) = auth.attempt_deadline {
                 transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
             }
@@ -391,6 +397,9 @@ async fn open_input_backing(
             let (trust, allow_unsigned_dev) = resolve_sandbox_oci_trust(kubelet_store_dir, auth)?;
             let mut transport =
                 NativeOciTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(cfg) = auth.tls_config.as_ref() {
+                transport = transport.with_tls_config(Arc::clone(cfg));
+            }
             if let Some(deadline) = auth.attempt_deadline {
                 transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
             }
@@ -416,6 +425,9 @@ async fn open_input_backing(
             let auth = remote_auth.ok_or(Errno::EACCES)?;
             let mut transport =
                 NativeVolumeTransport::new(&auth.base_url, &auth.storage_token, &auth.instance_id);
+            if let Some(cfg) = auth.tls_config.as_ref() {
+                transport = transport.with_tls_config(Arc::clone(cfg));
+            }
             if let Some(deadline) = auth.attempt_deadline {
                 transport = transport.with_attempt_guard(Arc::clone(cancel_flag), deadline);
             }
@@ -1713,6 +1725,7 @@ mod tests {
             trust: None,
             trust_path: None,
             allow_unsigned_dev: false,
+            tls_config: None,
         }
     }
 
@@ -2105,6 +2118,152 @@ mod tests {
             }
             assert!(!is_oci_cache_volume("img-test"));
             assert!(!is_oci_cache_volume("in-test"));
+        });
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sandbox_remote_auth_propagates_os_strict_tls_config_to_all_transports() {
+        use crate::tls::test_certs::loopback_ml_dsa_87_bundle;
+        use crate::tls::{os_strict_server_config, os_strict_tls_config};
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let base = std::env::temp_dir().join(format!(
+            "os-native-sandbox-tls-prop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let bundle = loopback_ml_dsa_87_bundle();
+            let srv_cfg =
+                os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+            let cli_cfg = os_strict_tls_config(bundle.root_store()).unwrap();
+            let acceptor = TlsAcceptor::from(srv_cfg);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let base_url = format!("https://127.0.0.1:{port}");
+
+            let hs_ok = Arc::new(AtomicUsize::new(0));
+            let hs_err = Arc::new(AtomicUsize::new(0));
+            let hs_ok_srv = Arc::clone(&hs_ok);
+            let hs_err_srv = Arc::clone(&hs_err);
+
+            let srv = tokio::spawn(async move {
+                for _ in 0..4 {
+                    let (sock, _) = listener.accept().await.unwrap();
+                    match acceptor.accept(sock).await {
+                        Ok(mut tls) => {
+                            hs_ok_srv.fetch_add(1, Ordering::SeqCst);
+                            let mut buf = [0u8; 512];
+                            let _ = tls.read(&mut buf).await;
+                            let _ = tls
+                                .write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                )
+                                .await;
+                            let _ = tls.shutdown().await;
+                        }
+                        Err(_) => {
+                            hs_err_srv.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            });
+
+            let hs = Rc::new(NativeSqliteHeadStore::open(&base).unwrap());
+            let ps = Rc::new(NativePackStore::open(&base).unwrap());
+            let cancel = Arc::new(AtomicBool::new(false));
+            let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec { sec: 100, nsec: 0 });
+
+            let strict_auth = SandboxRemoteAuth {
+                base_url: base_url.clone(),
+                allow_unsigned_dev: true,
+                tls_config: Some(cli_cfg),
+                ..base_auth()
+            };
+            // 1. ensure_image_cached -> NativeOciTransport
+            assert!(
+                ensure_image_cached(
+                    &base,
+                    &hs,
+                    &ps,
+                    "oci:team/app:latest",
+                    Some(&strict_auth),
+                    &cancel,
+                    Rc::clone(&clock),
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(hs_ok.load(Ordering::SeqCst), 1);
+
+            // 2. open_input_backing (OCI) -> NativeOciTransport
+            assert!(
+                open_input_backing(
+                    &base,
+                    "oci:team/input:latest",
+                    &hs,
+                    &ps,
+                    Some(&strict_auth),
+                    &cancel,
+                    Rc::clone(&clock),
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(hs_ok.load(Ordering::SeqCst), 2);
+
+            // 3. open_input_backing (RemoteSnapshot) -> NativeVolumeTransport
+            assert!(
+                open_input_backing(
+                    &base,
+                    "remote:snapshot:vol-1@snap-1",
+                    &hs,
+                    &ps,
+                    Some(&strict_auth),
+                    &cancel,
+                    Rc::clone(&clock),
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(hs_ok.load(Ordering::SeqCst), 3);
+
+            // 4. Control: tls_config: None falls back to default webpki roots and rejects pinned CA.
+            let default_auth = SandboxRemoteAuth {
+                base_url,
+                allow_unsigned_dev: true,
+                tls_config: None,
+                ..base_auth()
+            };
+            assert!(
+                ensure_image_cached(
+                    &base,
+                    &hs,
+                    &ps,
+                    "oci:team/app:latest",
+                    Some(&default_auth),
+                    &cancel,
+                    clock,
+                )
+                .await
+                .is_err()
+            );
+            srv.await.unwrap();
+            assert_eq!(hs_ok.load(Ordering::SeqCst), 3);
+            assert_eq!(hs_err.load(Ordering::SeqCst), 1);
         });
 
         let _ = std::fs::remove_dir_all(&base);

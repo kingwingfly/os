@@ -358,6 +358,7 @@ struct NativeSandboxRunner {
     trust: Option<os_image::Trust>,
     trust_path: Option<PathBuf>,
     allow_unsigned_dev: bool,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl SandboxRunner for NativeSandboxRunner {
@@ -507,6 +508,7 @@ impl SandboxRunner for NativeSandboxRunner {
                     trust: self.trust.clone(),
                     trust_path: self.trust_path.clone(),
                     allow_unsigned_dev: self.allow_unsigned_dev,
+                    tls_config: self.tls_config.clone(),
                 }),
                 memory_max_bytes: req.spec.memory_max_bytes,
                 pids_max: req.spec.pids_max,
@@ -1185,6 +1187,7 @@ pub async fn run_native_kubelet_loop(
         trust: opts.trust.clone(),
         trust_path: opts.trust_path.clone(),
         allow_unsigned_dev: opts.allow_unsigned_dev,
+        tls_config: opts.tls_config.clone(),
     };
     let stager = NativeArtifactStager {
         enroll: enroll.clone(),
@@ -1870,6 +1873,7 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
         trust: None,
         trust_path: None,
         allow_unsigned_dev: false,
+        tls_config: None,
     };
     let stager = NativeArtifactStager {
         active: active.clone(),
