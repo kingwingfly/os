@@ -591,3 +591,94 @@ test('alarm revalidation coalesces with incoming binary socket frames and blocks
     assert.equal(ownerServer.sent.filter(m => m instanceof ArrayBuffer).length, 0);
   });
 });
+
+test('publish validates exporter_key_id, omits relay pin on connect, and preserves ordered close frame + owner close errno', async () => {
+  await withMockWorkerdSockets(async pairs => {
+    const owner = { id: 7, principal_id: 'a'.repeat(64), read_only: false };
+    const target = { id: 8, principal_id: 'b'.repeat(64), read_only: false };
+    const exportDo = new MountRelay({ storage: storage() }, {});
+    const accountDo = new MountRelay({ storage: storage() }, {});
+    accountDo.relay = () => exportDo;
+    const exportId = crypto.randomUUID();
+    const validKid = '0123456789abcdef'.repeat(6);
+
+    for (const badKid of ['', 'abc', 'A'.repeat(96), 'g'.repeat(96), '0'.repeat(95), '0'.repeat(97), 123]) {
+      const resp = await accountDo.fetch(new Request('https://mount/api/mounts/publish', {
+        method: 'POST',
+        headers: { 'X-OS-Mount-Identity': JSON.stringify(owner) },
+        body: JSON.stringify({
+          op_id: exportId, name: 'share', seconds: 60, write: false, execute: false,
+          password_protected: false, exporter_key_id: badKid,
+        }),
+      }));
+      assert.equal(resp.status, 403);
+      assert.equal((await resp.json()).errno, 'EINVAL');
+    }
+
+    const pubResp = await accountDo.fetch(new Request('https://mount/api/mounts/publish', {
+      method: 'POST',
+      headers: { 'X-OS-Mount-Identity': JSON.stringify(owner) },
+      body: JSON.stringify({
+        op_id: exportId, name: 'share', seconds: 120, write: false, execute: false,
+        password_protected: false, exporter_key_id: validKid,
+      }),
+    }));
+    assert.equal(pubResp.status, 200);
+    const pub = await pubResp.json();
+    assert.equal(pub.exporter_key_id, validKid);
+
+    // /internal/configure also rejects malformed exporter_key_id.
+    const badCfg = await exportDo.fetch(new Request('https://mount/internal/configure', {
+      method: 'POST',
+      body: JSON.stringify({ ...(await exportDo.state.storage.get('export')), exporter_key_id: 'BAD' }),
+    }));
+    assert.equal(badCfg.status, 403);
+    assert.equal((await badCfg.json()).errno, 'EINVAL');
+
+    const grant = await exportDo.state.storage.get('export');
+    exportDo.listen(grant);
+
+    const conn = await (await exportDo.fetch(new Request('https://mount/api/mounts/connect/' + exportId, {
+      method: 'POST',
+      headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+      body: JSON.stringify({ write: false, execute: false }),
+    }))).json();
+    // Relay must NOT supply exporter_key_id on /connect as a trust anchor.
+    assert.equal(Object.hasOwn(conn, 'exporter_key_id'), false);
+
+    // Final binary frame (e.g. encrypted PSK_CTRL_REJECT) followed immediately by owner close(EACCES)
+    // is forwarded in order before the closed(EACCES) notification.
+    const base = pairs.length;
+    exportDo.socket(grant, conn.session, 'owner', null);
+    exportDo.socket(grant, conn.session, 'target', null);
+    const ownerServer = pairs[base].server;
+    const targetServer = pairs[base + 1].server;
+    targetServer.sent.length = 0;
+
+    const finalReject = makeBinaryFrame(0x10, 32);
+    ownerServer.emit('message', { data: finalReject });
+    ownerServer.emit('close', { code: 1000, reason: 'EACCES' });
+    await flushMicrotasks();
+
+    assert.equal(exportDo.sessions.has(conn.session), false);
+    assert.equal(targetServer.sent[0] instanceof ArrayBuffer, true);
+    assert.equal(targetServer.sent[0].byteLength, 32);
+    assert.deepEqual(JSON.parse(targetServer.sent[1]), { type: 'closed', errno: 'EACCES' });
+
+    // Target close reason MUST NOT spoof EACCES/EAGAIN; clamped to ENODEV.
+    const conn2 = await (await exportDo.fetch(new Request('https://mount/api/mounts/connect/' + exportId, {
+      method: 'POST',
+      headers: { 'X-OS-Mount-Identity': JSON.stringify(target) },
+      body: JSON.stringify({ write: false, execute: false }),
+    }))).json();
+    const base2 = pairs.length;
+    exportDo.socket(grant, conn2.session, 'owner', null);
+    exportDo.socket(grant, conn2.session, 'target', null);
+    const ownerServer2 = pairs[base2].server;
+    const targetServer2 = pairs[base2 + 1].server;
+    ownerServer2.sent.length = 0;
+    targetServer2.emit('close', { code: 1000, reason: 'EAGAIN' });
+    await flushMicrotasks();
+    assert.deepEqual(JSON.parse(ownerServer2.sent[0]), { type: 'closed', errno: 'ENODEV' });
+  });
+});

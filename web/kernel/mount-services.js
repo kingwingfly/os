@@ -1,6 +1,14 @@
 // Worker-side ownership of browser grants, authenticated page sockets and transferred ports.
 import { SourceRegistry, mountPageRequest, startMountHost } from './source-registry.js';
-import { connectExportTransport, exportRelayAdapter, mountConnector, mountListener } from '../mount-transport.js';
+import {
+  KEY_ID_HEX_RE,
+  connectExportTransport,
+  exportRelayAdapter,
+  formatShareAddress,
+  mountConnector,
+  mountListener,
+  parseShareAddress,
+} from '../mount-transport.js';
 import { mountSocketOp } from '../wasi/exec.mjs';
 import { currentWorkspace } from './workspaces.js';
 
@@ -10,6 +18,38 @@ let table, registry, starting, joining, epoch = 0;
 const incarnation = crypto.randomUUID();
 const publishers = new Map(), connectors = new Map();
 const reached = new Set();
+// Explicit, fail-closed worker-side hooks (NEVER auto-accept in production default).
+let mountSasConfirmer = null;
+let mountClientKeyResolver = null;
+
+export function setMountSasConfirmer(fn) {
+  if (fn !== null && typeof fn !== 'function') throw fail('EINVAL');
+  mountSasConfirmer = fn;
+}
+
+export function setMountClientKeyResolver(fn) {
+  if (fn !== null && typeof fn !== 'function') throw fail('EINVAL');
+  mountClientKeyResolver = fn;
+}
+
+function activeSasConfirmer() {
+  return typeof mountSasConfirmer === 'function' ? mountSasConfirmer : null;
+}
+
+function activeClientKeyResolver() {
+  return typeof mountClientKeyResolver === 'function' ? mountClientKeyResolver : null;
+}
+
+function annotateExportGrant(entry) {
+  if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') return entry;
+  const exporterKeyId = globalThis.exportRelayCall?.exporterKeyId?.(entry.id) ?? null;
+  if (!exporterKeyId) return entry;
+  return {
+    ...entry,
+    exporter_key_id: exporterKeyId,
+    pinned_address: formatShareAddress(entry.id, exporterKeyId),
+  };
+}
 
 function checkedSession(id) {
   const s = registry?.session;
@@ -65,14 +105,30 @@ async function exportsFor(uid) {
     const { exports, errno } = await serviceCall(s, socket, fallback, { op: 'list' });
     if (!exports) throw fail(errno);
     const { exports: routes } = await serviceCall(s, socket, fallback, { op: 'transports' });
-    return exports.map(e => ({ id: e.id, name: e.name, address: 'osfs:' + e.id, source_path: e.source_path,
-      owner_uid: e.owner_uid, writable: e.rule.writable, execute: e.rule.execute, password_protected: e.password,
-      expires_at: e.expires_at, active_clients: routes.find(r => r.id === e.id)?.clients.length ?? 0, transports: e.transports }));
+    return exports.map(e => {
+      const exporterKeyId = globalThis.exportRelayCall?.exporterKeyId?.(e.id) ?? null;
+      return {
+        id: e.id, name: e.name, address: formatShareAddress(e.id, exporterKeyId), source_path: e.source_path,
+        owner_uid: e.owner_uid, writable: e.rule.writable, execute: e.rule.execute, password_protected: e.password,
+        expires_at: e.expires_at, active_clients: routes.find(r => r.id === e.id)?.clients.length ?? 0, transports: e.transports,
+      };
+    });
   } catch (e) { if (missing(e)) return []; throw e; }
 }
 
 async function connectShare(op, s) {
-  const id = op.address.slice(5), options = new URLSearchParams((op.options ?? '').replaceAll(',', '&'));
+  const { id, exporterKeyIdHex: addressKeyId } = parseShareAddress(op.address);
+  const options = new URLSearchParams((op.options ?? '').replaceAll(',', '&'));
+  let optionKeyId = null;
+  for (const param of ['exporter_key_id', 'peer_key_id', 'expected_peer_key_id']) {
+    for (const val of options.getAll(param)) {
+      if (!KEY_ID_HEX_RE.test(val)) throw fail('EINVAL');
+      if (optionKeyId !== null && optionKeyId !== val) throw fail('EACCES');
+      optionKeyId = val;
+    }
+  }
+  if (addressKeyId && optionKeyId && addressKeyId !== optionKeyId) throw fail('EACCES');
+  const expectedPeerKeyId = addressKeyId ?? optionKeyId ?? undefined;
   const supplied = connectors.get(op.pid)?.get(op.target);
   const rule = { writable: !(op.flags & 1), execute: !(op.flags & 8) };
   const selected = options.get('transport');
@@ -88,8 +144,15 @@ async function connectShare(op, s) {
     }
   }
   const broker = supplied ?? (await globalThis.openWindowMountTransport?.('connector').catch(() => null)) ?? mountConnector().port;
-  const client = await connectExportTransport(broker, { id, ...rule,
-    password, transport: selected }, () => relayCredential(s));
+  const confirmSas = activeSasConfirmer();
+  const client = await connectExportTransport(broker, {
+    id,
+    ...rule,
+    password,
+    transport: selected,
+    ...(expectedPeerKeyId ? { expectedPeerKeyId } : {}),
+    ...(confirmSas ? { onConfirmSas: confirmSas } : {}),
+  }, () => relayCredential(s));
   checkedSession(s.id);
   connectors.get(op.pid)?.delete(op.target);
   return { description: JSON.stringify({ ...description, transport: client.mode,
@@ -116,6 +179,9 @@ function ensureRegistry() {
     }, ({ port, publisherSession, ...header }) => {
       checkedSession(publisherSession);
       return globalThis.kernel.accept_export_port(publisherSession, JSON.stringify(header), port);
+    }, {
+      getExpectedClientKeyId: info => activeClientKeyResolver()?.(info) ?? null,
+      get onConfirmSas() { return activeSasConfirmer() ?? undefined; },
     });
   }
 }
@@ -196,6 +262,14 @@ export async function mountServiceRequest(type, args) {
     } else if (port && tracked !== 'publish') throw fail('EINVAL');
     const reply = await serviceCall(s, socket, args.fallbackSocket, request, fd);
     if (tracked === 'publish' && reply.export?.transports.some(t => t !== 'ipc')) publishers.delete(proxyPid);
+    if (reply && typeof reply === 'object') {
+      if (reply.export && (request.op === 'publish' || request.op === 'status')) {
+        return { ...reply, export: annotateExportGrant(reply.export) };
+      }
+      if (Array.isArray(reply.exports) && request.op === 'list') {
+        return { ...reply, exports: reply.exports.map(annotateExportGrant) };
+      }
+    }
     return reply;
   } finally {
     if (fd != null) await k.kfd_close(proxyPid, fd);

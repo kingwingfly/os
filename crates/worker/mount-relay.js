@@ -1,7 +1,9 @@
 // The relay authenticates OS accounts and relays opaque Pure-PQC `pqc-tunnel`
 // ciphertext frames plus WebRTC signaling. It NEVER receives, stores, hashes,
-// or verifies export passwords (those are bound end-to-end as Argon2id PSKs
-// inside the peer `pqc-tunnel` handshake using public `export_salt` metadata).
+// or verifies export passwords (those are authenticated end-to-end INSIDE the
+// established, server-authenticated `pqc-tunnel` via mutual HMAC-SHA-384
+// PSK_PROOF/PSK_ACK over an Argon2id PSK derived from public `export_salt`;
+// `ServerHello` carries zero password-derived bits).
 // Publishing never targets a device and never creates a receiver's mount.
 const json = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } });
 const bad = (errno, message = errno) => Object.assign(new Error(message), { errno });
@@ -16,6 +18,7 @@ const secret = () => hex(crypto.getRandomValues(new Uint8Array(32)));
 const randomSessionNonce = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 // Canonical unpadded base64url encoding of exactly 32 random bytes (trailing 2 padding bits zero).
 const isCanonical32ByteB64Url = value => typeof value === 'string' && /^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(value);
+const isKeyIdHex = value => typeof value === 'string' && /^[0-9a-f]{96}$/.test(value);
 const endpointId = (role, who) => `${role}:${who.id}:${typeof who.principal_id === 'string' ? who.principal_id : ''}`;
 const digest = async text => hex(await crypto.subtle.digest('SHA-384', new TextEncoder().encode(text)));
 const id = value => typeof value === 'string' && /^[a-f0-9-]{36}$/.test(value);
@@ -143,6 +146,7 @@ export class MountRelay {
     if (url.pathname === '/internal/configure') {
       const asked = await request.json();
       if (Object.hasOwn(asked, 'password') || Object.hasOwn(asked, 'verifier')) throw bad('EINVAL', 'relay must never store export passwords');
+      if (asked.exporter_key_id !== undefined && !isKeyIdHex(asked.exporter_key_id)) throw bad('EINVAL', 'exporter_key_id must be 96 lowercase hex chars');
       const stored = await this.state.storage.get('export');
       if (stored && (stored.id !== asked.id || stored.op !== asked.op || !sameOwner(stored.owner, asked.owner))) throw bad('EEXIST');
       const grant = stored ?? asked;
@@ -195,6 +199,11 @@ export class MountRelay {
       } else if (args.export_salt !== undefined && args.export_salt !== null) {
         throw bad('EINVAL');
       }
+      let exporterKeyId = null;
+      if (args.exporter_key_id !== undefined && args.exporter_key_id !== null) {
+        if (!isKeyIdHex(args.exporter_key_id)) throw bad('EINVAL', 'exporter_key_id must be 96 lowercase hex chars');
+        exporterKeyId = args.exporter_key_id;
+      }
       if (args.id !== undefined && !id(args.id)) throw bad('EINVAL');
       const key = args.id ?? args.op_id ?? crypto.randomUUID();
       if (!id(key)) throw bad('EINVAL');
@@ -213,6 +222,7 @@ export class MountRelay {
         write: args.write, execute: args.execute, expires,
         password_protected: passwordProtected,
         ...(exportSalt ? { export_salt: exportSalt } : {}),
+        ...(exporterKeyId ? { exporter_key_id: exporterKeyId } : {}),
       };
       const entry = { grant, pending: true, op: crypto.randomUUID() };
       exports[key] = entry;
@@ -254,9 +264,12 @@ export class MountRelay {
       const exporterId = endpointId('exporter', grant.owner);
       const mounterId = endpointId('mounter', identity);
       const peer_identity = { uid: identity.id, gid: identity.id, groups: [] };
-      // For password-protected exports, the exporter MUST NOT redeem `/admit` or execute
-      // any filesystem RPC until the peer proves knowledge of the Argon2id export PSK via
-      // `pqc-tunnel` `ClientFinished` verification.
+      // For BOTH ACL-only and password-protected exports, the exporter MUST NOT redeem
+      // `/admit` or execute any filesystem RPC until `ClientFinished` verifies in constant
+      // time, peer identity is authenticated (out-of-band ML-DSA-87 pin or explicit SAS
+      // confirmation), and (when password-protected) in-tunnel PSK_PROOF verifies.
+      // `exporter_key_id` is intentionally NOT returned on `/connect` as a trust anchor;
+      // mounters obtain the exporter's pin out-of-band in the share address/descriptor.
       const value = {
         sockets: new Map(),
         peer: identity,
@@ -391,7 +404,13 @@ export class MountRelay {
         }
       });
     });
-    server.addEventListener('close', () => this.closeSession(session, 'ENODEV')); server.addEventListener('error', () => this.closeSession(session, 'ENODEV'));
+    server.addEventListener('close', event => {
+      const reason = role === 'owner' && (event?.reason === 'EACCES' || event?.reason === 'EAGAIN' || event?.reason === 'ESTALE')
+        ? event.reason
+        : 'ENODEV';
+      queue = queue.then(() => this.closeSession(session, reason));
+    });
+    server.addEventListener('error', () => { queue = queue.then(() => this.closeSession(session, 'ENODEV')); });
     if (state.sockets.size === 2) {
       clearTimeout(state.timer);
       for (const [peerRole, socket] of state.sockets) {

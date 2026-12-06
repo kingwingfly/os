@@ -2161,6 +2161,7 @@ struct RelayPeer<'c> {
     page: Page<'c>,
     relay_uid: u64,
     local_uid: u64,
+    key_id_hex: String,
 }
 
 fn init_relay_peer<'c>(
@@ -2200,18 +2201,32 @@ fn init_relay_peer<'c>(
     let relay_uid = shared_info["uid"]
         .as_u64()
         .ok_or_else(|| CdpError::Message(format!("sharedMounts missing uid: {shared_info}")))?;
-    page.evaluate(
-        r#"(() => {
+    let key_id_val = page.evaluate_async(
+        r#"(async () => {
             window.__mountSas = [];
             window.addEventListener('os:mount-sas', e => {
                 if (e?.detail) window.__mountSas.push(e.detail);
             });
+            const m = location.pathname.match(/^(\/boot\/releases\/[a-f0-9]{96}\/assets)(?:\/|$)/);
+            const prefix = m ? m[1] : '';
+            const pqc = await import(prefix + '/pqc-tunnel.js');
+            await pqc.default(prefix + '/pqc_tunnel_bg.wasm');
+            const kp = pqc.wasm_generate_identity_keypair();
+            window.__mountIdentitySeed = kp.seed;
+            window.__mountKeyIdHex = kp.key_id_hex;
+            return kp.key_id_hex;
         })()"#,
     )?;
+    let key_id_hex = key_id_val
+        .as_str()
+        .filter(|k| k.len() == 96 && k.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+        .ok_or_else(|| CdpError::Message(format!("invalid peer ML-DSA-87 key_id_hex: {key_id_val}")))?
+        .to_owned();
     Ok(RelayPeer {
         page,
         relay_uid,
         local_uid,
+        key_id_hex,
     })
 }
 
@@ -2373,11 +2388,17 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         ExecOpts::default(),
     )?;
 
-    // 2. Relay explicit mount, setfacl admission, RO ceiling, live-fd ACL revocation,
-    //    default ACL inheritance, and forged relay-control rejection.
-    let grant = owner.page.evaluate_async(
-        "window.os.shareMount({ path: '/mnt/local/source', name: 'project', seconds: 300 }, { p2p: false })",
-    )?;
+    let client_pins = json!({
+        receiver.relay_uid.to_string(): receiver.key_id_hex,
+        stranger.relay_uid.to_string(): stranger.key_id_hex,
+    });
+
+    // 2. Relay explicit mount, ML-DSA-87 key pinning, setfacl admission, RO ceiling,
+    //    live-fd ACL revocation, default ACL inheritance, and forged relay-control rejection.
+    let grant = owner.page.evaluate_async(&format!(
+        "window.os.shareMount({{ path: '/mnt/local/source', name: 'project', seconds: 300 }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice(), expectedClientKeyIds: {pins} }})",
+        pins = client_pins,
+    ))?;
     let grant_id = grant["id"]
         .as_str()
         .ok_or_else(|| CdpError::Message(format!("missing grant id: {grant}")))?
@@ -2386,11 +2407,25 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_str()
         .ok_or_else(|| CdpError::Message(format!("missing grant address: {grant}")))?
         .to_owned();
+    assert_eq_val(
+        &grant["exporter_key_id"].as_str().map(str::to_owned),
+        &Some(owner.key_id_hex.clone()),
+        "published grant embeds exporter ML-DSA-87 key_id",
+    )?;
+    let grant_pinned_addr = grant["pinned_address"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("missing grant pinned_address: {grant}")))?
+        .to_owned();
+    assert_eq_val(
+        &grant_pinned_addr,
+        &format!("osfs:{grant_id}.{}", owner.key_id_hex),
+        "published grant pinned_address format",
+    )?;
 
     assert_eq_val(&receiver.page.evaluate_async("window.os.localMountList()")?, &json!([]), "receiver starts empty")?;
     let pre_acl = receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'project', cloud: false }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
-        json!(grant_addr)
+        "window.os.attachShared({{ address: {}, name: 'project', cloud: false }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
+        json!(grant_pinned_addr)
     ))?;
     assert_true(
         pre_acl.as_str().is_some_and(|s| s.contains("Permission denied")),
@@ -2401,9 +2436,30 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     setfacl_rx(&owner.page, receiver.relay_uid, "/mnt/local/source", false)?;
     setfacl_rx(&owner.page, receiver.relay_uid, "/mnt/local/source/text", false)?;
 
-    receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'project', cloud: false, transport: 'relay' }}, {{ p2p: false }})",
+    // Unpinned bare `osfs:<id>` attach WITHOUT explicit SAS confirmation MUST fail closed (EACCES).
+    let unpinned_err = receiver.page.evaluate_async(&format!(
+        "window.os.attachShared({{ address: {}, name: 'unpinned', cloud: false, transport: 'relay' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
         json!(grant_addr)
+    ))?;
+    assert_true(
+        unpinned_err.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
+        format!("expected EACCES for unpinned mount without SAS confirmation, got {unpinned_err}"),
+    )?;
+
+    // Substituted / mismatched exporter ML-DSA-87 pin (simulated MITM key) MUST fail closed (EACCES).
+    let wrong_pin_err = receiver.page.evaluate_async(&format!(
+        "window.os.attachShared({{ address: {}, name: 'badpin', cloud: false, transport: 'relay' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice(), expectedPeerKeyId: {} }}).then(() => null, e => String(e?.message ?? e))",
+        json!(grant_addr),
+        json!(stranger.key_id_hex),
+    ))?;
+    assert_true(
+        wrong_pin_err.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
+        format!("expected EACCES for mismatched ML-DSA-87 pin, got {wrong_pin_err}"),
+    )?;
+
+    receiver.page.evaluate_async(&format!(
+        "window.os.attachShared({{ address: {}, name: 'project', cloud: false, transport: 'relay' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }})",
+        json!(grant_pinned_addr)
     ))?;
     receiver.page.wait_for(
         READY,
@@ -2421,8 +2477,8 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         "unauthorized sibling file must be denied",
     )?;
     let stranger_err = stranger.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'project', cloud: false }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
-        json!(grant_addr)
+        "window.os.attachShared({{ address: {}, name: 'project', cloud: false }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
+        json!(grant_pinned_addr)
     ))?;
     assert_true(stranger_err.is_string(), "stranger must not attach")?;
 
@@ -2601,8 +2657,8 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("expected Permission/EACCES without execute:true, got {noexec_err}"),
     )?;
     receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'tools', cloud: false, execute: true }}, {{ p2p: false }})",
-        json!(grant_addr)
+        "window.os.attachShared({{ address: {}, name: 'tools', cloud: false, execute: true }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }})",
+        json!(grant_pinned_addr)
     ))?;
     exec_cmd_ok(&receiver.page, &["/mnt/shared/tools/tool"], ExecOpts::default())?;
 
@@ -2628,18 +2684,19 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     setfacl_rx(&owner.page, receiver.relay_uid, "/mnt/local/source", true)?;
     setfacl_rx(&owner.page, stranger.relay_uid, "/mnt/local/source", true)?;
 
-    let p2p_grant = owner.page.evaluate_async(
-        "window.os.shareMount({ path: '/mnt/local/source', name: 'p2p', seconds: 300, writable: true }, { p2p: true })",
-    )?;
+    let p2p_grant = owner.page.evaluate_async(&format!(
+        "window.os.shareMount({{ path: '/mnt/local/source', name: 'p2p', seconds: 300, writable: true }}, {{ p2p: true, identitySeed: window.__mountIdentitySeed.slice(), expectedClientKeyIds: {pins} }})",
+        pins = client_pins,
+    ))?;
     let p2p_id = p2p_grant["id"].as_str().unwrap().to_owned();
-    let p2p_addr = p2p_grant["address"].as_str().unwrap().to_owned();
+    let p2p_addr = p2p_grant["pinned_address"].as_str().unwrap().to_owned();
 
     receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'p2p', cloud: false, writable: true, transport: 'p2p' }}, {{ p2p: true }})",
+        "window.os.attachShared({{ address: {}, name: 'p2p', cloud: false, writable: true, transport: 'p2p' }}, {{ p2p: true, identitySeed: window.__mountIdentitySeed.slice() }})",
         json!(p2p_addr)
     ))?;
     stranger.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'p2p', cloud: false, transport: 'p2p' }}, {{ p2p: true }})",
+        "window.os.attachShared({{ address: {}, name: 'p2p', cloud: false, transport: 'p2p' }}, {{ p2p: true, identitySeed: window.__mountIdentitySeed.slice() }})",
         json!(p2p_addr)
     ))?;
     receiver.page.wait_for(
@@ -2667,13 +2724,14 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     assert_eq_val(&read_shared_file(&stranger.page, "p2p", "p2p.txt")?, &(200, "P2P_HELLO".to_owned()), "unrevoked P2P peer B allowed")?;
 
     // Move file outside exported tree -> open fd returns ESTALE (export-service E-05).
-    let p2p_sub_grant = owner.page.evaluate_async(
-        "window.os.shareMount({ path: '/mnt/local/source/sub', name: 'sub', seconds: 300, writable: true }, { p2p: true })",
-    )?;
+    let p2p_sub_grant = owner.page.evaluate_async(&format!(
+        "window.os.shareMount({{ path: '/mnt/local/source/sub', name: 'sub', seconds: 300, writable: true }}, {{ p2p: true, identitySeed: window.__mountIdentitySeed.slice(), expectedClientKeyIds: {pins} }})",
+        pins = client_pins,
+    ))?;
     let p2p_sub_id = p2p_sub_grant["id"].as_str().unwrap().to_owned();
-    let p2p_sub_addr = p2p_sub_grant["address"].as_str().unwrap().to_owned();
+    let p2p_sub_addr = p2p_sub_grant["pinned_address"].as_str().unwrap().to_owned();
     receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'sub', cloud: false, writable: true, transport: 'p2p' }}, {{ p2p: true }})",
+        "window.os.attachShared({{ address: {}, name: 'sub', cloud: false, writable: true, transport: 'p2p' }}, {{ p2p: true, identitySeed: window.__mountIdentitySeed.slice() }})",
         json!(p2p_sub_addr)
     ))?;
     let p2p_opened = page_call(&receiver.page, json!({"open": {"path": "/mnt/shared/sub/moved.txt"}}), false)?;
@@ -2709,22 +2767,23 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     stranger.page.clear_requests();
     page_call(&owner.page, json!({"mkdir": {"path": "/mnt/local/source/public", "mode": 0o700}}), false)?;
     write_local_file(&owner.page, "/mnt/local/source/public/text", b"PUBLIC")?;
-    let pw_grant = owner.page.evaluate_async(
-        "window.os.shareMount({ path: '/mnt/local/source/public', name: 'pw', password: 'export-only-password', seconds: 300, writable: true }, { p2p: false })",
-    )?;
+    let pw_grant = owner.page.evaluate_async(&format!(
+        "window.os.shareMount({{ path: '/mnt/local/source/public', name: 'pw', password: 'export-only-password', seconds: 300, writable: true }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice(), expectedClientKeyIds: {pins} }})",
+        pins = client_pins,
+    ))?;
     let pw_id = pw_grant["id"].as_str().unwrap().to_owned();
-    let pw_addr = pw_grant["address"].as_str().unwrap().to_owned();
+    let pw_addr = pw_grant["pinned_address"].as_str().unwrap().to_owned();
 
     // Missing password rejected.
     let no_pw = receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'pw', cloud: false }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
+        "window.os.attachShared({{ address: {}, name: 'pw', cloud: false }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
         json!(pw_addr)
     ))?;
     assert_true(no_pw.is_string(), "password export must reject empty password")?;
 
     // Valid password mounts, reads, writes, preserves receiver local UID, denies .. escape, respects chmod 000.
     receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'pw', cloud: false, password: 'export-only-password', writable: true }}, {{ p2p: false }})",
+        "window.os.attachShared({{ address: {}, name: 'pw', cloud: false, password: 'export-only-password', writable: true }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }})",
         json!(pw_addr)
     ))?;
     assert_matching_mount_sas(&owner.page, &receiver.page, &pw_id, "password PSK pqc-tunnel SAS")?;
@@ -2745,7 +2804,7 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     // Password guessing rate limit: 5 wrong attempts -> credentials error; 6th -> too many password attempts!
     for i in 0..5 {
         let err = stranger.page.evaluate_async(&format!(
-            "window.os.attachShared({{ address: {}, name: 'wrong-{i}', cloud: false, password: 'incorrect' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
+            "window.os.attachShared({{ address: {}, name: 'wrong-{i}', cloud: false, password: 'incorrect' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
             json!(pw_addr)
         ))?;
         assert_true(
@@ -2754,7 +2813,7 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
     }
     let limited = stranger.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'limited', cloud: false, password: 'incorrect' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
+        "window.os.attachShared({{ address: {}, name: 'limited', cloud: false, password: 'incorrect' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
         json!(pw_addr)
     ))?;
     assert_true(
@@ -2798,12 +2857,102 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_str()
         .unwrap_or_default()
         .to_owned();
-    assert_true(ui_addr.starts_with("osfs:"), format!("UI share address invalid: {ui_addr:?}"))?;
+    let (ui_share_id, ui_exporter_kid) = ui_addr
+        .strip_prefix("osfs:")
+        .and_then(|rest| rest.split_once('.'))
+        .ok_or_else(|| CdpError::Message(format!("UI share address missing embedded exporter_key_id: {ui_addr:?}")))?;
+    assert_true(
+        ui_share_id.len() == 36
+            && ui_exporter_kid.len() == 96
+            && ui_exporter_kid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        format!("UI share address invalid pinned format: {ui_addr:?}"),
+    )?;
 
+    // Ad-hoc unpinned mounter connecting to UI export WITHOUT SAS confirmation on owner MUST fail closed.
+    let unconfirmed_ui = receiver.page.evaluate_async(&format!(
+        "window.os.attachShared({{ address: {}, name: 'nosas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e))",
+        json!(ui_addr)
+    ))?;
+    assert_true(
+        unconfirmed_ui.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
+        format!("expected EACCES when owner has no SAS confirmer for ad-hoc UI mounter, got {unconfirmed_ui}"),
+    )?;
+
+    // Install explicit out-of-band SAS confirmation queue on owner's Window (never auto-accepts).
+    owner.page.evaluate(
+        r#"(() => {
+            window.__pendingMountSas = [];
+            window.__mountSasConfirmHandler = e => {
+                if (!e?.detail?.respond) return;
+                let resolve;
+                const promise = new Promise(r => { resolve = r; });
+                window.__pendingMountSas.push({
+                    shareId: e.detail.shareId,
+                    role: e.detail.role,
+                    sasFingerprint: e.detail.sasFingerprint,
+                    peerKeyIdHex: e.detail.peerKeyIdHex,
+                    resolve,
+                });
+                e.detail.respond(promise);
+            };
+            window.addEventListener('os:mount-sas-confirm', window.__mountSasConfirmHandler);
+        })()"#,
+    )?;
+
+    // Rejecting SAS on owner aborts BEFORE ready and BEFORE /admit.
+    receiver.page.evaluate(&format!(
+        "window.__rejectedSasAttach = window.os.attachShared({{ address: {}, name: 'rejsas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e));",
+        json!(ui_addr)
+    ))?;
+    owner.page.wait_for(
+        READY,
+        POLL,
+        &format!("window.__pendingMountSas.some(p => p.shareId === {})", json!(ui_share_id)),
+    )?;
+    owner.page.evaluate(&format!(
+        "(() => {{ const p = window.__pendingMountSas.find(x => x.shareId === {}); p?.resolve(false); window.__pendingMountSas = []; }})()",
+        json!(ui_share_id)
+    ))?;
+    let rejected_ui = receiver.page.evaluate_async("window.__rejectedSasAttach")?;
+    assert_true(
+        rejected_ui.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
+        format!("expected EACCES after rejecting SAS on owner, got {rejected_ui}"),
+    )?;
+
+    // Clear prior SAS logs for ui_share_id, connect via UI (receiver pins exporter via ui_addr;
+    // owner confirms matching out-of-band SAS before admitting).
+    receiver.page.evaluate(&format!(
+        "window.__mountSas = window.__mountSas.filter(s => s?.shareId !== {});",
+        json!(ui_share_id)
+    ))?;
+    owner.page.evaluate("window.__pendingMountSas = [];")?;
     let recv_app = open_mounts_pane(&receiver.page, "connect")?;
     fill_frame_input(&recv_app, r#"[data-shared-form] input[name="name"]"#, "frompub")?;
     fill_frame_input(&recv_app, r#"[data-shared-form] input[name="address"]"#, &ui_addr)?;
     recv_app.click_selector("[data-connect-share]")?;
+    receiver.page.wait_for(
+        Duration::from_secs(25),
+        POLL,
+        &format!("window.__mountSas.some(s => s?.shareId === {})", json!(ui_share_id)),
+    )?;
+    owner.page.wait_for(
+        Duration::from_secs(25),
+        POLL,
+        &format!("window.__pendingMountSas.some(p => p.shareId === {})", json!(ui_share_id)),
+    )?;
+    let recv_ui_fp = receiver.page.evaluate(&format!(
+        "window.__mountSas.filter(s => s?.shareId === {}).at(-1)?.sasFingerprint || ''",
+        json!(ui_share_id)
+    ))?;
+    let owner_ui_fp = owner.page.evaluate(&format!(
+        "window.__pendingMountSas.find(p => p.shareId === {})?.sasFingerprint || ''",
+        json!(ui_share_id)
+    ))?;
+    assert_eq_val(&owner_ui_fp, &recv_ui_fp, "UI ad-hoc out-of-band SAS matches before confirmation")?;
+    owner.page.evaluate(&format!(
+        "(() => {{ const p = window.__pendingMountSas.find(x => x.shareId === {}); p?.resolve(true); window.__pendingMountSas = []; window.removeEventListener('os:mount-sas-confirm', window.__mountSasConfirmHandler); }})()",
+        json!(ui_share_id)
+    ))?;
     recv_app.wait_for(
         Duration::from_secs(25),
         POLL,
