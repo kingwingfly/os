@@ -2878,13 +2878,11 @@ impl Kernel {
                             chosen_bls_entry.id.clone(),
                         ));
                     };
-                    let allow_cmdline_sole_pin = custom_cmdline.is_none() && preset.is_none();
                     match resolve_public_unencrypted_sysroot_pinned_root(
                         &effective_cmdline,
                         record,
                         &vol_id,
                         &tenant,
-                        allow_cmdline_sole_pin,
                     ) {
                         Ok(digest) => Some(digest),
                         Err(detail) => {
@@ -7215,14 +7213,15 @@ fn parse_pinned_root_sha384(raw: &str, label: &str) -> std::result::Result<cowtr
 ///
 /// Fails closed if the sysroot catalog record does not match the canonical `(volume_id, tenant)`,
 /// if any supplied digest is malformed or all-zero, if catalog metadata and cmdline disagree, or
-/// if no verified pinned root digest is available. Caller overrides (`cmdline_override` /
-/// `boot_entry_override`) may NOT serve as the sole pin source (`allow_cmdline_sole_pin == false`).
+/// if the verified catalog sysroot record lacks a pinned immutable SHA-384 root digest label
+/// (`os.root.sha384`, `os.cowfs.root_sha384`, or `os.cowfs.pinned_root`). Unsigned BLS boot entries
+/// and caller cmdline/preset overrides may NEVER serve as the sole pin source (signature
+/// verification on ESP covers kernel and initrd, not arbitrary BLS `options` lines).
 pub(crate) fn resolve_public_unencrypted_sysroot_pinned_root(
     cmdline: &str,
     record: &abi::sysroot::SysrootRecord,
     canonical_vol_id: &str,
     canonical_tenant: &str,
-    allow_cmdline_sole_pin: bool,
 ) -> std::result::Result<cowtree::CasDigest, String> {
     if record.backing != abi::sysroot::SysrootBacking::Cowfs {
         return Err(format!(
@@ -7295,13 +7294,12 @@ pub(crate) fn resolve_public_unencrypted_sysroot_pinned_root(
             "cmdline pinned root digest does not match verified catalog sysroot digest".to_string(),
         ),
         (Some(cat), _) => Ok(cat),
-        (None, Some(cmd)) if allow_cmdline_sole_pin => Ok(cmd),
         (None, Some(_)) => Err(
-            "unverified cmdline/preset override cannot supply sole pinned root for public_unencrypted sysroot"
+            "unsigned BLS entry or cmdline override cannot supply sole pinned root for public_unencrypted sysroot; verified catalog root digest label is required"
                 .to_string(),
         ),
         (None, None) => Err(
-            "missing pinned immutable SHA-384 root digest (os.root.sha384 / pinned_root) for public_unencrypted sysroot"
+            "missing verified catalog pinned immutable SHA-384 root digest (os.root.sha384 / os.cowfs.root_sha384 / os.cowfs.pinned_root) for public_unencrypted sysroot"
                 .to_string(),
         ),
     }
@@ -8206,12 +8204,11 @@ mod stage1_validation_tests {
                 &make_record(BTreeMap::new()),
                 "sr_acme_sys_base",
                 "org-acme",
-                true,
             )
             .is_err()
         );
 
-        // 2. Verified catalog label pins root digest cleanly (even with cmdline_override).
+        // 2. Verified catalog label pins root digest cleanly.
         let mut labels_a = BTreeMap::new();
         labels_a.insert("os.root.sha384".into(), format!("sha384:{hex_a}"));
         assert_eq!(
@@ -8220,7 +8217,6 @@ mod stage1_validation_tests {
                 &make_record(labels_a.clone()),
                 "sr_acme_sys_base",
                 "org-acme",
-                false,
             )
             .unwrap(),
             digest_a
@@ -8235,7 +8231,6 @@ mod stage1_validation_tests {
                 &make_record(labels_a.clone()),
                 "sr_acme_sys_base",
                 "org-acme",
-                false,
             )
             .unwrap(),
             digest_a
@@ -8246,25 +8241,13 @@ mod stage1_validation_tests {
                 &make_record(labels_a),
                 "sr_acme_sys_base",
                 "org-acme",
-                true,
             )
             .is_err()
         );
 
-        // 4. ESP BLS cmdline pin accepted when no override, rejected when unverified override!
+        // 4. B3-boot: Unsigned BLS entry cmdline pin MUST NEVER serve as the sole root digest!
         let rf_cmd = format!(
             "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted,pinned_root={hex_a}"
-        );
-        assert_eq!(
-            resolve_public_unencrypted_sysroot_pinned_root(
-                &rf_cmd,
-                &make_record(BTreeMap::new()),
-                "sr_acme_sys_base",
-                "org-acme",
-                true,
-            )
-            .unwrap(),
-            digest_a
         );
         assert!(
             resolve_public_unencrypted_sysroot_pinned_root(
@@ -8272,7 +8255,41 @@ mod stage1_validation_tests {
                 &make_record(BTreeMap::new()),
                 "sr_acme_sys_base",
                 "org-acme",
-                false,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &cmd_a,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+        // Secondary catalog label key (`os.cowfs.root_sha384`) matches `rootflags=pinned_root=...`
+        // and rejects any mismatching `pinned_root`.
+        let mut labels_cowfs = BTreeMap::new();
+        labels_cowfs.insert("os.cowfs.root_sha384".into(), hex_a.clone());
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd,
+                &make_record(labels_cowfs.clone()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .unwrap(),
+            digest_a
+        );
+        let rf_cmd_b = format!(
+            "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted,pinned_root={hex_b}"
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd_b,
+                &make_record(labels_cowfs),
+                "sr_acme_sys_base",
+                "org-acme",
             )
             .is_err()
         );
@@ -8286,7 +8303,6 @@ mod stage1_validation_tests {
                 &make_record(zero_lbl),
                 "sr_acme_sys_base",
                 "org-acme",
-                true,
             )
             .is_err()
         );
@@ -8298,7 +8314,6 @@ mod stage1_validation_tests {
                 &make_record(bad_lbl),
                 "sr_acme_sys_base",
                 "org-acme",
-                true,
             )
             .is_err()
         );
@@ -8310,7 +8325,6 @@ mod stage1_validation_tests {
                 &make_record(ok_lbl),
                 "sr_acme_sys_other",
                 "org-acme",
-                true,
             )
             .is_err()
         );

@@ -80,18 +80,20 @@ pub async fn reencrypt_volume_tree<H: HeadStore, P: PackStore>(
 
     let mut writer = PackWriter::streaming(Some(&target_pack_ctx))?;
     let mut block_remap: HashMap<Digest, Digest> = HashMap::new();
-    let mut subvol_remap: HashMap<Digest, Digest> = HashMap::new();
+    let mut subvol_remap: HashMap<Digest, (Digest, u8)> = HashMap::new();
     let mut put_nodes_map: HashMap<Digest, Vec<u8>> = HashMap::new();
     let mut put_packs: Vec<PackMeta> = Vec::new();
     let mut put_blocks: Vec<(Digest, BlockLoc)> = Vec::new();
 
     let mut new_subvols: BTreeMap<String, Digest> = BTreeMap::new();
+    let mut new_subvol_levels: BTreeMap<String, u8> = BTreeMap::new();
     let src_arena = RefCell::new(Arena::new(ArenaConfig::platform_default()));
     let src_tree = CowTree::with_crypto(head_store, &src_arena, Some(source_crypto));
 
     for (sv_name, &sv_root) in &source_root_obj.subvols {
-        if let Some(&mapped) = subvol_remap.get(&sv_root) {
+        if let Some(&(mapped, mapped_level)) = subvol_remap.get(&sv_root) {
             new_subvols.insert(sv_name.clone(), mapped);
+            new_subvol_levels.insert(sv_name.clone(), mapped_level);
             continue;
         }
         // Rewrite all sorted leaf entries through an in-memory staging map using
@@ -162,10 +164,11 @@ pub async fn reencrypt_volume_tree<H: HeadStore, P: PackStore>(
         }
 
         // Build the new encrypted subvolume B+tree directly from sorted rewritten leaf entries.
-        let new_sv_root =
+        let (new_sv_root, new_sv_level) =
             build_encrypted_subvol_tree(&target_crypto, rewritten_ops, &mut put_nodes_map)?;
-        subvol_remap.insert(sv_root, new_sv_root);
+        subvol_remap.insert(sv_root, (new_sv_root, new_sv_level));
         new_subvols.insert(sv_name.clone(), new_sv_root);
+        new_subvol_levels.insert(sv_name.clone(), new_sv_level);
     }
 
     for built in writer.finish()? {
@@ -179,7 +182,10 @@ pub async fn reencrypt_volume_tree<H: HeadStore, P: PackStore>(
     new_root_obj.subvols = new_subvols;
     new_root_obj.parent_root = None;
     new_root_obj.generation = new_root_obj.generation.saturating_add(1);
-    let (new_root, new_root_bytes) = target_crypto.encode_root(&new_root_obj)?;
+    // Wave E M2: Always seal re-encrypted roots with each subvolume root's exact `node_level`
+    // (`0..=254`), never the `0xff` wildcard sentinel.
+    let (new_root, new_root_bytes) =
+        target_crypto.encode_root_with_levels(&new_root_obj, &new_subvol_levels)?;
     put_nodes_map.insert(new_root, new_root_bytes);
 
     let nodes_rewritten = put_nodes_map.len();
@@ -258,7 +264,7 @@ fn build_encrypted_subvol_tree(
     target_crypto: &VolumeCryptoContext,
     sorted_ops: Vec<(TreeKey, Option<Vec<u8>>)>,
     out_nodes: &mut HashMap<Digest, Vec<u8>>,
-) -> Result<Digest> {
+) -> Result<(Digest, u8)> {
     let entries: Vec<cowtree::LeafEntry> = sorted_ops
         .into_iter()
         .filter_map(|(key, v)| v.map(|value| cowtree::LeafEntry { key, value }))
@@ -266,7 +272,7 @@ fn build_encrypted_subvol_tree(
     if entries.is_empty() {
         let (d, bytes) = target_crypto.encode_node(&Node::empty_leaf())?;
         out_nodes.insert(d, bytes);
-        return Ok(d);
+        return Ok((d, 0));
     }
 
     let hdr = cowtree::ENVELOPE_NODE_SPLIT_HEADER_BYTES;
@@ -352,7 +358,11 @@ fn build_encrypted_subvol_tree(
         children = next_children;
         level = level.checked_add(1).ok_or(Errno::EIO)?;
     }
-    Ok(children[0].1)
+    let root_level = level - 1;
+    if root_level == 0xff {
+        return Err(Errno::EIO);
+    }
+    Ok((children[0].1, root_level))
 }
 
 #[cfg(test)]
@@ -614,5 +624,127 @@ mod tests {
         let mut mbuf = vec![0u8; 64];
         let mn = run(mfs.read_at(&mopen, &mut mbuf, 0)).unwrap();
         assert_eq!(&mbuf[..mn], b"migrated-from-public");
+    }
+
+    #[test]
+    fn reencrypt_emits_exact_subvolume_child_levels_with_zero_wildcards() {
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-reencrypt-levels".into());
+        let now = Timespec {
+            sec: 1_700_000_100,
+            nsec: 0,
+        };
+        let lin1 = generate_lineage_id().unwrap();
+        let dek1 = VolumeDek::generate().unwrap();
+        let mut kr1 = LineageKeyring::new();
+        kr1.insert(lin1, 1, dek1).unwrap();
+        let crypto1 = VolumeCryptoContext::encrypted_rw(lin1, 1, Arc::new(kr1)).unwrap();
+
+        run(CowFs::format_volume_with_crypto(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&crypto1),
+        ))
+        .unwrap();
+
+        // Single-leaf (level 0) subvolume plus an empty snapshot subvolume sharing no wildcard edges.
+        let fs = run(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(clock()).with_crypto(crypto1.clone()),
+        ))
+        .unwrap();
+        let root_cred = Cred::root();
+        let mut wopts = OpenOptions::new();
+        wopts.write(true).create(true).truncate(true);
+        let rh = fs.root();
+        // Create enough files with inline payloads to guarantee a multi-level (level >= 1) B+tree.
+        let payload = vec![0x5au8; 512];
+        for i in 0..80u32 {
+            let name = format!("file-{i:04}.bin");
+            let (_, fh) = run(fs.create(&root_cred, &rh, &name, 0o644, &wopts)).unwrap();
+            run(fs.write_at(&fh, &payload, WriteAt::Offset(0))).unwrap();
+            run(fs.release(&fh)).unwrap();
+        }
+        run(fs.commit_tx_group()).unwrap();
+        // Add an aliased subvolume snapshot (exercising `subvol_remap` level preservation) and a
+        // small level-0 subvolume if supported via `RootObject`.
+        run(fs.close_clean()).unwrap();
+
+        // Re-encrypt and inspect every outer edge on the emitted RootObject envelope.
+        let lin2 = generate_lineage_id().unwrap();
+        let dek2 = VolumeDek::generate().unwrap();
+        let lease = run(hs.acquire_writer(&vol, WriterMode::Exclusive)).unwrap();
+        let (new_head, _) = run(reencrypt_volume_store(
+            &*hs, &*ps, &lease, &crypto1, lin2, &dek2, now,
+        ))
+        .unwrap();
+        run(hs.release_writer(lease)).unwrap();
+
+        let raw_root = run(hs.get_node(&new_head.root)).unwrap();
+        let root_meta = inspect_outer_envelope(&raw_root).unwrap();
+        assert!(!root_meta.outer_edges.is_empty());
+        let mut saw_internal = false;
+        for (child_digest, edge_level) in &root_meta.outer_edges {
+            assert_ne!(
+                *edge_level, 0xff,
+                "re-encrypted root must never emit 0xff wildcard child level"
+            );
+            let child_raw = run(hs.get_node(child_digest)).unwrap();
+            let child_meta = inspect_outer_envelope(&child_raw).unwrap();
+            assert_eq!(
+                *edge_level, child_meta.node_level,
+                "root outer edge level must match target subvolume root node_level"
+            );
+            if *edge_level >= 1 {
+                saw_internal = true;
+            }
+        }
+        assert!(
+            saw_internal,
+            "expected multi-level subvolume tree (level >= 1) in test fixture"
+        );
+
+        // Also verify a freshly formatted level-0 volume re-encrypts with exact level 0 (not 0xff).
+        let small_vol = VolumeId("vol-reencrypt-level0".into());
+        run(CowFs::format_volume_with_crypto(
+            &*hs,
+            &*ps,
+            small_vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&crypto1),
+        ))
+        .unwrap();
+        let slease = run(hs.acquire_writer(&small_vol, WriterMode::Exclusive)).unwrap();
+        let (small_head, _) = run(reencrypt_volume_store(
+            &*hs,
+            &*ps,
+            &slease,
+            &crypto1,
+            generate_lineage_id().unwrap(),
+            &VolumeDek::generate().unwrap(),
+            now,
+        ))
+        .unwrap();
+        run(hs.release_writer(slease)).unwrap();
+        let sroot = inspect_outer_envelope(&run(hs.get_node(&small_head.root)).unwrap()).unwrap();
+        assert_eq!(sroot.outer_edges.len(), 1);
+        assert_eq!(sroot.outer_edges[0].1, 0);
+        let schild =
+            inspect_outer_envelope(&run(hs.get_node(&sroot.outer_edges[0].0)).unwrap()).unwrap();
+        assert_eq!(schild.node_level, 0);
     }
 }

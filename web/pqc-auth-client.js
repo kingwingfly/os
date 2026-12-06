@@ -2593,15 +2593,6 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
   if (!Number.isInteger(curKeyVersion) || curKeyVersion < 1) {
     throw new Error('Authenticated status omitted valid key_version.');
   }
-  const user = (typeof username === 'string' && username.trim()) || status.cloud_user;
-  const { body: challenge } = await fetchJson('/api/cloud-auth/challenge', {
-    method: 'POST',
-    body: { username: user, purpose: 'reauth', action: 'rotate_identity' },
-    origin: resolvedOrigin,
-    fetchFn: options.fetchFn,
-    headers: options.headers,
-  });
-
   // Codex H2: ALWAYS require and use the authoritative `recovery_salt_b64` from authenticated
   // server status. NEVER allow a caller override ahead of authenticated status, NEVER fall back
   // to `challenge.kdf.salt_b64`, and fail closed if missing OR if caller supplied a conflicting value!
@@ -2621,9 +2612,93 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
 
   const userId = status.user_id;
   const newKeyVersion = curKeyVersion + 1;
-  const kdfJson = JSON.stringify(challenge.kdf);
+  const allowUnmigrated = options.allowUnmigratedPersonalVolumes === true;
+
+  // Wave E B2: Resolve populated encrypted personal (and sole-owner) volumes BEFORE consuming
+  // the single-use reauth challenge so any fetch failure or locked-vault check fails closed
+  // cleanly without discarding a challenge!
+  let callerVolumeHandoffs = null;
+  let pendingRotationVolumes = [];
+  if (options.volumeHandoffs !== undefined) {
+    if (!Array.isArray(options.volumeHandoffs)) {
+      throw new Error('options.volumeHandoffs must be an array when supplied.');
+    }
+    callerVolumeHandoffs = options.volumeHandoffs;
+  } else {
+    let rawVolumes;
+    if (options.rotationVolumes !== undefined) {
+      if (!Array.isArray(options.rotationVolumes)) {
+        throw new Error('options.rotationVolumes must be an array when supplied.');
+      }
+      rawVolumes = options.rotationVolumes;
+    } else {
+      const { body: rotVolsBody } = await fetchJson('/api/cloud-auth/rotation-volumes', {
+        method: 'GET',
+        origin: resolvedOrigin,
+        fetchFn: options.fetchFn,
+        headers: options.headers,
+      });
+      if (!rotVolsBody || !Array.isArray(rotVolsBody.volumes)) {
+        throw new Error('Failed to load encrypted rotation volumes from /api/cloud-auth/rotation-volumes; refusing identity rotation to protect volume access.');
+      }
+      rawVolumes = rotVolsBody.volumes;
+    }
+    const defaultPersonalTenant = typeof status.uid === 'number' && Number.isInteger(status.uid) && status.uid >= 0
+      ? `u${status.uid}`
+      : '';
+    for (const v of rawVolumes) {
+      if (!v || typeof v !== 'object') {
+        throw new Error('Malformed volume snapshot returned for identity rotation handoff.');
+      }
+      if (v.populated === false) continue;
+      if (v.meta?.mode === 'public_unencrypted') continue;
+      const tenant = (typeof v.tenant === 'string' && v.tenant.trim()) || defaultPersonalTenant;
+      if (!tenant) {
+        throw new Error(`Encrypted volume '${String(v.volume_id ?? '')}' is missing tenant for identity rotation handoff.`);
+      }
+      pendingRotationVolumes.push({ ...v, tenant });
+    }
+  }
 
   return withVaultWorkerPort(options, async (port, { ephemeral }) => {
+    let skipHandoffsDueToLockedOptIn = false;
+    if (callerVolumeHandoffs === null && pendingRotationVolumes.length > 0) {
+      if (!port) {
+        if (!allowUnmigrated) {
+          throw Object.assign(
+            new Error(
+              `Cannot rotate identity: ${pendingRotationVolumes.length} populated encrypted personal volume(s) require key handoff, but no unlocked vault Worker is available. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
+            ),
+            { code: 'vault_locked', errno: 'EACCES' },
+          );
+        }
+        skipHandoffsDueToLockedOptIn = true;
+      } else {
+        const curVaultStatus = await port.request('vault_status', {});
+        if (curVaultStatus?.unlocked !== true) {
+          if (!allowUnmigrated) {
+            throw Object.assign(
+              new Error(
+                `Cannot rotate identity: vault is locked and ${pendingRotationVolumes.length} populated encrypted personal volume(s) require key handoff. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
+              ),
+              { code: 'vault_locked', errno: 'EACCES' },
+            );
+          }
+          skipHandoffsDueToLockedOptIn = true;
+        }
+      }
+    }
+
+    const user = (typeof username === 'string' && username.trim()) || status.cloud_user;
+    const { body: challenge } = await fetchJson('/api/cloud-auth/challenge', {
+      method: 'POST',
+      body: { username: user, purpose: 'reauth', action: 'rotate_identity' },
+      origin: resolvedOrigin,
+      fetchFn: options.fetchFn,
+      headers: options.headers,
+    });
+    const kdfJson = JSON.stringify(challenge.kdf);
+
     let rotated;
     let stageId = null;
     let stagedEpoch = null;
@@ -2648,6 +2723,36 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
         recoverySaltB64,
         newKeyVersion,
       ));
+    }
+
+    let volumeHandoffs = callerVolumeHandoffs ?? [];
+    if (callerVolumeHandoffs === null && pendingRotationVolumes.length > 0 && !skipHandoffsDueToLockedOptIn) {
+      try {
+        const handoffResp = await port.request('vault_prepare_volume_handoffs', {
+          stageId,
+          expectedEpoch: stagedEpoch,
+          expectedNewKemPkB64: rotated.ml_kem_1024_pk_b64,
+          volumes: pendingRotationVolumes,
+        });
+        if (!handoffResp || !Array.isArray(handoffResp.volume_handoffs)) {
+          throw new Error('vault_prepare_volume_handoffs returned an invalid response.');
+        }
+        if (handoffResp.volume_handoffs.length !== pendingRotationVolumes.length) {
+          throw new Error(
+            `Expected ${pendingRotationVolumes.length} volume rotation handoff(s), received ${handoffResp.volume_handoffs.length}.`,
+          );
+        }
+        volumeHandoffs = handoffResp.volume_handoffs;
+      } catch (err) {
+        if (err?.code === 'vault_locked' && allowUnmigrated) {
+          volumeHandoffs = [];
+        } else {
+          if (port && stageId) {
+            await port.request('vault_discard_staged', { stageId }).catch(() => {});
+          }
+          throw err;
+        }
+      }
     }
 
     const payloadSha384B64 = rotated.payload_sha384_b64
@@ -2696,6 +2801,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
           ml_dsa_87_pk_b64: rotated.ml_dsa_87_pk_b64,
           pw_wrapped_keys: rotated.pw_wrapped_keys,
           recovery_wrapped_keys: rotated.recovery_wrapped_keys,
+          ...(volumeHandoffs.length > 0 ? { volume_handoffs: volumeHandoffs } : {}),
         },
         origin: resolvedOrigin,
         fetchFn: options.fetchFn,

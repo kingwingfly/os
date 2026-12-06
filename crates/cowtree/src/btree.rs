@@ -16,7 +16,7 @@ use crate::key::TreeKey;
 use crate::node::{InternalEntry, KEY_TAIL_MAX_BYTES, LeafEntry, NODE_HEADER_BYTES, Node};
 use crate::store::{Digest, HeadStore};
 use abi::Errno;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
 use std::rc::Rc;
@@ -154,12 +154,20 @@ impl TreeOverlay {
     }
 }
 
+enum CryptoSource<'a> {
+    Static(Option<&'a VolumeCryptoContext>),
+    Live {
+        cell: &'a RefCell<Option<VolumeCryptoContext>>,
+        lock_epoch: Option<(&'a Cell<u64>, u64)>,
+    },
+}
+
 /// Stateless CoW B+tree engine borrowing a [`HeadStore`], [`Arena`], and optional Wave E
 /// [`VolumeCryptoContext`].
 pub struct CowTree<'a, H: HeadStore> {
     store: &'a H,
     arena: &'a RefCell<Arena>,
-    crypto: Option<&'a VolumeCryptoContext>,
+    crypto: CryptoSource<'a>,
 }
 
 impl<'a, H: HeadStore> CowTree<'a, H> {
@@ -167,7 +175,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         Self {
             store,
             arena,
-            crypto: None,
+            crypto: CryptoSource::Static(None),
         }
     }
 
@@ -180,15 +188,61 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         Self {
             store,
             arena,
-            crypto,
+            crypto: CryptoSource::Static(crypto),
+        }
+    }
+
+    /// Construct a `CowTree` backed by a live `RefCell<Option<VolumeCryptoContext>>` and optional
+    /// monotonic `lock_epoch` cell so NO cloned `VolumeCryptoContext` / `Arc<LineageKeyring>` is
+    /// ever retained across `.await` points (Wave E H1).
+    ///
+    /// If the mount locks or `lock_epoch` advances while an async node fetch is suspended,
+    /// `load_node` returns `Err(Errno::EACCES)` without decoding or repopulating `Arena`.
+    pub fn with_live_crypto(
+        store: &'a H,
+        arena: &'a RefCell<Arena>,
+        crypto: &'a RefCell<Option<VolumeCryptoContext>>,
+        lock_epoch: Option<&'a Cell<u64>>,
+    ) -> Self {
+        Self {
+            store,
+            arena,
+            crypto: CryptoSource::Live {
+                cell: crypto,
+                lock_epoch: lock_epoch.map(|c| (c, c.get())),
+            },
+        }
+    }
+
+    fn with_crypto_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&VolumeCryptoContext>) -> Result<R>,
+    ) -> Result<R> {
+        match &self.crypto {
+            CryptoSource::Static(ctx) => {
+                if ctx.is_some_and(VolumeCryptoContext::is_locked) {
+                    return Err(Errno::EACCES);
+                }
+                f(*ctx)
+            }
+            CryptoSource::Live { cell, lock_epoch } => {
+                if let Some((epoch_cell, start_epoch)) = lock_epoch
+                    && epoch_cell.get() != *start_epoch
+                {
+                    return Err(Errno::EACCES);
+                }
+                let guard = cell.borrow();
+                let ctx = guard.as_ref();
+                if ctx.is_some_and(VolumeCryptoContext::is_locked) {
+                    return Err(Errno::EACCES);
+                }
+                f(ctx)
+            }
         }
     }
 
     fn check_unlocked(&self) -> Result<()> {
-        if self.crypto.is_some_and(VolumeCryptoContext::is_locked) {
-            return Err(Errno::EACCES);
-        }
-        Ok(())
+        self.with_crypto_ref(|_| Ok(()))
     }
 
     /// Load a node by digest from LRU cache or [`HeadStore`], verifying SHA-384 (and decrypting +
@@ -200,10 +254,11 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         }
         let raw = self.store.get_node(digest).await?;
         let raw_len = raw.len();
-        let decoded = match self.crypto {
-            Some(ctx) => ctx.decode_node(digest, &raw)?,
-            None => Node::decode_verified(digest, &raw)?,
-        };
+        let decoded = self.with_crypto_ref(|crypto| match crypto {
+            Some(ctx) => ctx.decode_node(digest, &raw),
+            None => Node::decode_verified(digest, &raw),
+        })?;
+        self.check_unlocked()?;
         let node = Rc::new(decoded);
         self.arena
             .borrow_mut()
@@ -615,7 +670,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
             return Ok((*root, Vec::new()));
         }
         // Validate every key and value against B+tree leaf/internal size bounds before mutating.
-        let (hdr_bytes, _, encrypted) = node_budget(self.crypto);
+        let (hdr_bytes, _, encrypted) = self.with_crypto_ref(|ctx| Ok(node_budget(ctx)))?;
         let leaf_delta = if encrypted {
             ENVELOPE_LEAF_ENTRY_MAX_DELTA
         } else {
@@ -638,7 +693,8 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         let mut children = self.apply_node(root, ops, &mut pending).await?;
 
         if children.is_empty() {
-            let d = insert_pending(Node::empty_leaf(), self.crypto, &mut pending)?;
+            let d =
+                self.with_crypto_ref(|ctx| insert_pending(Node::empty_leaf(), ctx, &mut pending))?;
             let new_nodes = collect_reachable_pending(d, &pending);
             return Ok((d, new_nodes));
         }
@@ -668,7 +724,8 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                 .into_iter()
                 .map(|(key, child)| InternalEntry { key, child })
                 .collect();
-            let packed = pack_internal_nodes(level, entries, self.crypto, &mut pending)?;
+            let packed =
+                self.with_crypto_ref(|ctx| pack_internal_nodes(level, entries, ctx, &mut pending))?;
             if packed.len() == 1 {
                 let root_dig = packed[0].1;
                 let new_nodes = collect_reachable_pending(root_dig, &pending);
@@ -707,7 +764,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                     if merged.is_empty() {
                         return Ok(Vec::new());
                     }
-                    pack_leaf_nodes(merged, self.crypto, pending)
+                    self.with_crypto_ref(|ctx| pack_leaf_nodes(merged, ctx, pending))
                 }
                 Node::Internal { level, entries } => {
                     let mut next_children: Vec<InternalEntry> = Vec::with_capacity(entries.len());
@@ -777,7 +834,9 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                                 let mut merged = Vec::with_capacity(e1.len() + e2.len());
                                 merged.extend(e1.iter().cloned());
                                 merged.extend(e2.iter().cloned());
-                                let repacked = pack_internal_nodes(*level - 1, merged, self.crypto, pending)?;
+                                let repacked = self.with_crypto_ref(|ctx| {
+                                    pack_internal_nodes(*level - 1, merged, ctx, pending)
+                                })?;
                                 let repacked_entries: Vec<InternalEntry> = repacked
                                     .into_iter()
                                     .map(|(key, child)| InternalEntry { key, child })
@@ -792,7 +851,9 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                     }
                     // Always emit nodes at `*level`; single-child root collapse happens only in
                     // `apply_batch` so parent/sibling heights remain strictly uniform.
-                    pack_internal_nodes(*level, next_children, self.crypto, pending)
+                    self.with_crypto_ref(|ctx| {
+                        pack_internal_nodes(*level, next_children, ctx, pending)
+                    })
                 }
             }
         })
@@ -1113,5 +1174,250 @@ mod tests {
         assert_eq!(le.0, TreeKey::dir_index(1, 2999));
 
         now_or_never(store.release_writer(lease)).unwrap().unwrap();
+    }
+
+    #[test]
+    fn live_crypto_load_node_rejects_mid_await_lock_without_repopulating_arena() {
+        use crate::crypto::{LineageKeyring, VolumeDek};
+        use crate::store::{
+            BlockLoc, GcLockGuard, GcRoot, PackId, RoPinGuard, SnapshotRecord, VolumeHead,
+            WriterLease,
+        };
+        use abi::remote_volume::LineageId;
+        use std::collections::HashSet;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        struct YieldOnceStore {
+            inner: MemoryHeadStore,
+            gate: Rc<Cell<bool>>,
+        }
+        struct WaitGate {
+            gate: Rc<Cell<bool>>,
+            bytes: Vec<u8>,
+        }
+        impl Future for WaitGate {
+            type Output = Result<Vec<u8>>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.gate.get() {
+                    Poll::Ready(Ok(self.bytes.clone()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl HeadStore for YieldOnceStore {
+            fn format_version(&self) -> vfs::BoxFuture<'_, Option<u32>> {
+                self.inner.format_version()
+            }
+            fn grace_window_secs(&self) -> u64 {
+                self.inner.grace_window_secs()
+            }
+            fn read_head<'a>(&'a self, v: &'a VolumeId) -> vfs::BoxFuture<'a, VolumeHead> {
+                self.inner.read_head(v)
+            }
+            fn create_volume<'a>(
+                &'a self,
+                h: &'a VolumeHead,
+                n: &'a [(Digest, Vec<u8>)],
+            ) -> vfs::BoxFuture<'a, VolumeHead> {
+                self.inner.create_volume(h, n)
+            }
+            fn acquire_writer<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                m: WriterMode,
+            ) -> vfs::BoxFuture<'a, WriterLease> {
+                self.inner.acquire_writer(v, m)
+            }
+            fn renew_writer<'a>(&'a self, l: &'a mut WriterLease) -> vfs::BoxFuture<'a, ()> {
+                self.inner.renew_writer(l)
+            }
+            fn release_writer<'a>(&'a self, l: WriterLease) -> vfs::BoxFuture<'a, ()> {
+                self.inner.release_writer(l)
+            }
+            fn commit_head<'a>(&'a self, r: &'a CommitRequest) -> vfs::BoxFuture<'a, VolumeHead> {
+                self.inner.commit_head(r)
+            }
+            fn get_node<'a>(&'a self, d: &'a Digest) -> vfs::BoxFuture<'a, Vec<u8>> {
+                let bytes = now_or_never(self.inner.get_node(d)).unwrap().unwrap();
+                let gate = Rc::clone(&self.gate);
+                Box::pin(WaitGate { gate, bytes })
+            }
+            fn lookup_block<'a>(&'a self, d: &'a Digest) -> vfs::BoxFuture<'a, Option<BlockLoc>> {
+                self.inner.lookup_block(d)
+            }
+            fn pin_ro_root<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                s: Option<&'a str>,
+            ) -> vfs::BoxFuture<'a, (VolumeHead, Box<dyn RoPinGuard>)> {
+                self.inner.pin_ro_root(v, s)
+            }
+            fn unpin_ro_root<'a>(&'a self, p: Box<dyn RoPinGuard>) -> vfs::BoxFuture<'a, ()> {
+                self.inner.unpin_ro_root(p)
+            }
+            fn create_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+                h: &'a VolumeHead,
+                t: Timespec,
+            ) -> vfs::BoxFuture<'a, SnapshotRecord> {
+                self.inner.create_snapshot(v, n, h, t)
+            }
+            fn get_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+            ) -> vfs::BoxFuture<'a, SnapshotRecord> {
+                self.inner.get_snapshot(v, n)
+            }
+            fn list_snapshots<'a>(
+                &'a self,
+                v: &'a VolumeId,
+            ) -> vfs::BoxFuture<'a, Vec<SnapshotRecord>> {
+                self.inner.list_snapshots(v)
+            }
+            fn delete_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+            ) -> vfs::BoxFuture<'a, ()> {
+                self.inner.delete_snapshot(v, n)
+            }
+            fn fork_volume<'a>(
+                &'a self,
+                r: &'a crate::ForkRequest,
+            ) -> vfs::BoxFuture<'a, VolumeHead> {
+                self.inner.fork_volume(r)
+            }
+            fn delete_volume<'a>(&'a self, v: &'a VolumeId) -> vfs::BoxFuture<'a, ()> {
+                self.inner.delete_volume(v)
+            }
+            fn delete_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                only_if_unmodified_ephemeral: bool,
+            ) -> vfs::BoxFuture<'a, bool> {
+                self.inner
+                    .delete_volume_with_lease(lease, only_if_unmodified_ephemeral)
+            }
+            fn reformat_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                new_head: &'a VolumeHead,
+                initial_nodes: &'a [(Digest, Vec<u8>)],
+            ) -> vfs::BoxFuture<'a, VolumeHead> {
+                self.inner
+                    .reformat_volume_with_lease(lease, new_head, initial_nodes)
+            }
+            fn acquire_gc_lock(&self, exclusive: bool) -> vfs::BoxFuture<'_, Box<dyn GcLockGuard>> {
+                self.inner.acquire_gc_lock(exclusive)
+            }
+            fn list_all_roots(&self) -> vfs::BoxFuture<'_, Vec<GcRoot>> {
+                self.inner.list_all_roots()
+            }
+            fn list_indexed_packs(&self) -> vfs::BoxFuture<'_, HashSet<PackId>> {
+                self.inner.list_indexed_packs()
+            }
+            fn prune_abandoned_ephemeral_forks(
+                &self,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> vfs::BoxFuture<'_, usize> {
+                self.inner
+                    .prune_abandoned_ephemeral_forks(now, grace_window_secs)
+            }
+            fn sweep_metadata<'a>(
+                &'a self,
+                keep_nodes: &'a HashSet<Digest>,
+                keep_packs: &'a HashSet<PackId>,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> vfs::BoxFuture<'a, Vec<PackId>> {
+                self.inner
+                    .sweep_metadata(keep_nodes, keep_packs, now, grace_window_secs)
+            }
+        }
+
+        let inner = MemoryHeadStore::new();
+        let lin = LineageId([0x44; 16]);
+        let dek = VolumeDek::from_bytes([0x55; 32]);
+        let mut kr = LineageKeyring::new();
+        kr.insert(lin, 1, dek.clone()).unwrap();
+        let kr_arc = Arc::new(kr);
+        let weak_kr = Arc::downgrade(&kr_arc);
+        let enc_ctx = VolumeCryptoContext::encrypted_rw(lin, 1, kr_arc).unwrap();
+        let leaf = Node::Leaf {
+            entries: vec![LeafEntry {
+                key: TreeKey::dir_index(1, 1),
+                value: b"secret-node".to_vec(),
+            }],
+        };
+        let (digest, raw) = enc_ctx.encode_node(&leaf).unwrap();
+        let vol = VolumeId("vol-live-lock".into());
+        let head = VolumeHead {
+            volume: vol,
+            format_version: crate::COWFS_FORMAT_VERSION,
+            incarnation: 1,
+            fence: 0,
+            epoch: 0,
+            root: digest,
+            parent_volume: None,
+            ephemeral_if_unmodified: false,
+            modified: false,
+            updated_at: Timespec { sec: 1, nsec: 0 },
+            encryption: None,
+        };
+        now_or_never(inner.create_volume(&head, &[(digest, raw)]))
+            .unwrap()
+            .unwrap();
+
+        let gate = Rc::new(Cell::new(false));
+        let store = YieldOnceStore {
+            inner,
+            gate: Rc::clone(&gate),
+        };
+        let arena = RefCell::new(Arena::new(ArenaConfig::platform_default()));
+        let crypto_cell = RefCell::new(Some(enc_ctx));
+        let lock_epoch = Cell::new(0u64);
+        let tree = CowTree::with_live_crypto(&store, &arena, &crypto_cell, Some(&lock_epoch));
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = Box::pin(tree.load_node(&digest));
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Lock mid-await: zero keyring strong refs remain even while `load_node` is suspended!
+        crypto_cell
+            .borrow_mut()
+            .replace(VolumeCryptoContext::locked_encrypted());
+        lock_epoch.set(lock_epoch.get() + 1);
+        arena.borrow_mut().purge_and_zeroize_clean_caches();
+        assert_eq!(weak_kr.strong_count(), 0);
+
+        // Resume fetch: MUST fail with EACCES and MUST NOT insert node into `arena`.
+        gate.set(true);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(Errno::EACCES)));
+        assert_eq!(arena.borrow().stats().tree_lru_bytes, 0);
+
+        // Even if unlocked again before polling a fetch started in an earlier `lock_epoch`,
+        // `lock_epoch` mismatch MUST still reject the stale fetch without caching.
+        let mut kr2 = LineageKeyring::new();
+        kr2.insert(lin, 1, dek).unwrap();
+        let ctx2 = VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr2)).unwrap();
+        crypto_cell.borrow_mut().replace(ctx2.clone());
+        gate.set(false);
+        let tree2 = CowTree::with_live_crypto(&store, &arena, &crypto_cell, Some(&lock_epoch));
+        let mut fut2 = Box::pin(tree2.load_node(&digest));
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+        lock_epoch.set(lock_epoch.get() + 1);
+        crypto_cell.borrow_mut().replace(ctx2);
+        gate.set(true);
+        assert_eq!(fut2.as_mut().poll(&mut cx), Poll::Ready(Err(Errno::EACCES)));
+        assert_eq!(arena.borrow().stats().tree_lru_bytes, 0);
     }
 }

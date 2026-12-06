@@ -5365,4 +5365,123 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    fn b2_post_rotation_mount_unwraps_new_epoch_wrap_and_opens_js_cowk_v2_keyring() {
+        // Exact 197-byte `COWK` v2 output emitted by `web/kernel/vault-host.js::sealLineageKeyringV2`
+        // for `(linA=0x11*16, ep=5, 0xc3*32)`, `(linB=0x22*16, ep=1, 0xa1*32)`,
+        // `(linB=0x22*16, ep=2, 0xb2*32)` sealed under `(linB, ep=2, 0xb2*32)` with nonce `1..=12`.
+        const JS_COWK_V2_HEX: &str = "434f574b020102030405060708090a0b0c000000b05cd1bfcedc6b280d1ca787c261d2423ed1879359150b8affc16d4501ac17dc76cc6f9f5dc8b4df7fed8a30d2dd4de958f3f5109018f1e39a7703cda1a0cf82350c001b02940e947fbe2106cd71981033057ad5e2954172eab446093671fa95cdf223c47820970fb87767b8b1327ad4d0af12d5c5dab698c97615bd75cf6f0c9348e33bfeb2c4a4afe1f2f93b5ba212ec0bac53784e2e7b3dfda5a493258f6866537b6ae0217cfae9546c7d503ff24f2e";
+        let js_cowk: Vec<u8> = (0..JS_COWK_V2_HEX.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&JS_COWK_V2_HEX[i..i + 2], 16).unwrap())
+            .collect();
+        assert_eq!(js_cowk.len(), 197);
+
+        let lin_a = LineageId([0x11; 16]);
+        let lin_b = LineageId([0x22; 16]);
+        let dek_anc = VolumeDek::from_bytes([0xc3; 32]);
+        let dek_e1 = VolumeDek::from_bytes([0xa1; 32]);
+        let dek_e2 = VolumeDek::from_bytes([0xb2; 32]);
+
+        // 1. Direct byte-for-byte interop check against `cowtree::LineageKeyring::open_keyring`.
+        let opened = LineageKeyring::open_keyring(&js_cowk, lin_b, 2, &dek_e2)
+            .expect("Rust LineageKeyring::open_keyring MUST accept JS sealLineageKeyringV2 bytes");
+        assert_eq!(opened.len(), 3);
+        assert_eq!(opened.get(&lin_a, 5), Some(&dek_anc));
+        assert_eq!(opened.get(&lin_b, 1), Some(&dek_e1));
+        assert_eq!(opened.get(&lin_b, 2), Some(&dek_e2));
+
+        // 2. Full post-rotation mount: volume committed under epoch-1 (`dek_e1`), rotated to
+        //    epoch-2 (`dek_e2`) via browser `volume_handoffs` wrapped to `alice_new` and signed
+        //    by historical `alice_old` (present only in `granters` with `active: false`).
+        vfs::now_or_never(async {
+            let alice_old = make_test_identity("u_alice", 0xa1);
+            let mut alice_new = make_test_identity("u_alice", 0xa2);
+            alice_new.key_version = 2;
+
+            let mut kr_e1 = LineageKeyring::new();
+            kr_e1.insert(lin_b, 1, dek_e1.clone()).unwrap();
+            let ctx_e1 = VolumeCryptoContext::encrypted_rw(lin_b, 1, Arc::new(kr_e1)).unwrap();
+            let (mut head, nodes) = CowFs::<
+                RemoteVolumeStore<MockRemoteTransport>,
+                RemoteVolumeStore<MockRemoteTransport>,
+            >::build_initial_volume_nodes_with_crypto(
+                VolumeId("vol_home_rotated".into()),
+                0,
+                0,
+                0o755,
+                abi::fs::Timespec { sec: 60, nsec: 0 },
+                None,
+                Some(&ctx_e1),
+            )
+            .unwrap();
+            head.epoch = 1;
+            let mut meta = VolumeEncryptionMeta::encrypted(lin_b, 2).unwrap();
+            meta.min_write_epoch = 2;
+            meta.rekey_required = false;
+            meta.ancestor_lineages = vec![lin_a];
+            head.encryption = Some(meta.clone());
+
+            let mut srv = MockServerState {
+                head: Some(head),
+                meta: Some(meta),
+                ..Default::default()
+            };
+            for (d, b) in nodes {
+                srv.nodes.insert(d, b);
+            }
+            // Only the new epoch-2 wrap targeting `alice_new` (signed by `alice_old`) remains.
+            srv.wraps
+                .push(make_mock_wrap(lin_b, 2, &dek_e2, &alice_new, &alice_old));
+            srv.sealed_keyrings.insert((lin_b, 2), js_cowk);
+            let srv = Rc::new(RefCell::new(srv));
+
+            let vault_st = Rc::new(RefCell::new(MockVaultState {
+                identity: Some(alice_new.clone()),
+                members: vec![member_from_identity(&alice_new, 1000)],
+                granters: vec![VolumeGranterKey {
+                    uid: Some(1000),
+                    user_id: Some("u_alice".into()),
+                    principal_kind: Some("user".into()),
+                    ml_dsa_87_pk_b64: alice_old.ml_dsa_87_pk_b64.clone(),
+                    dsa_kid_hex: alice_old.granter_kid_hex.clone(),
+                    active: Some(false),
+                }],
+                ..Default::default()
+            }));
+            let vault: Rc<dyn VolumeVaultHost> = Rc::new(MockVaultHost(vault_st));
+            let sig = RekeySignal::new();
+            let store = Rc::new(RemoteVolumeStore::new(
+                VolumeId("vol_home_rotated".into()),
+                MockRemoteTransport {
+                    server: srv,
+                    signal: sig.clone(),
+                },
+            ));
+            let opts = CowfsMountOptions::parse(None).unwrap();
+            let (fs, rekey, enc) = open_remote_cowfs_with_host(
+                store,
+                vault,
+                sig,
+                VolumeId("vol_home_rotated".into()),
+                None,
+                None,
+                &opts,
+                false,
+                make_remote_cfg,
+            )
+            .await
+            .expect("post-rotation mount must unwrap epoch-2 wrap & decrypt epoch-1 root via JS COWK v2 keyring");
+            assert!(enc);
+            let active_ctx = fs.crypto().unwrap();
+            assert_eq!(active_ctx.active_write, Some((lin_b, 2)));
+            let kr = active_ctx.keyring.as_ref().unwrap();
+            assert_eq!(kr.get(&lin_a, 5), Some(&dek_anc));
+            assert_eq!(kr.get(&lin_b, 1), Some(&dek_e1));
+            assert_eq!(kr.get(&lin_b, 2), Some(&dek_e2));
+            rekey.close_clean().await.unwrap();
+        })
+        .unwrap();
+    }
 }

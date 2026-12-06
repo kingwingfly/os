@@ -268,19 +268,26 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             }),
         };
         if self.check_write_fence().is_err() {
-            return Aborted(Errno::EACCES);
+            // If `retry == true`, an earlier attempt already dispatched `r.op_id`, so we cannot
+            // report a definite abort without server confirmation.
+            return if retry {
+                Uncertain
+            } else {
+                Aborted(Errno::EACCES)
+            };
         }
         if retry {
             let status_res = self.rpc(&r.volume, status.clone()).await;
-            if self.check_write_fence().is_err() {
-                return Aborted(Errno::EACCES);
-            }
             match status_res {
                 Ok(Reply::Status(wire::Status::Committed(rec))) => {
                     return Self::receipt(r, snapshot, rec);
                 }
                 Ok(Reply::Status(wire::Status::Aborted { errno })) => return Aborted(errno),
-                Ok(Reply::Status(wire::Status::Pending)) => {}
+                Ok(Reply::Status(wire::Status::Pending)) => {
+                    if self.check_write_fence().is_err() {
+                        return Uncertain;
+                    }
+                }
                 Err(e @ (Errno::ESTALE | Errno::EAGAIN)) if self.last_rekey_required.get() => {
                     return Aborted(e);
                 }
@@ -300,23 +307,27 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             Op::Commit { request: r.clone() }
         };
         if self.check_write_fence().is_err() {
-            return Aborted(Errno::EACCES);
+            return if retry {
+                Uncertain
+            } else {
+                Aborted(Errno::EACCES)
+            };
         }
+        // Wave E H1: Once `Op::Commit` / `Op::Receive` has been dispatched, NEVER overwrite a
+        // verified server `Committed(receipt)` with `Aborted(EACCES)` if the local write fence
+        // trips mid-flight; return `Uncertain` instead when the outcome was not confirmed!
         let op_res = self.rpc(&r.volume, op).await;
-        if self.check_write_fence().is_err() {
-            return Aborted(Errno::EACCES);
-        }
         match op_res {
             Ok(Reply::Receipt(rec)) => Self::receipt(r, snapshot, rec),
             Err(e @ (Errno::EIO | Errno::ENOTCONN | Errno::ESTALE)) => {
                 let op_rekey = self.last_rekey_required.get();
                 if self.check_write_fence().is_err() {
-                    return Aborted(Errno::EACCES);
+                    if op_rekey {
+                        self.last_rekey_required.set(true);
+                    }
+                    return Uncertain;
                 }
                 let status_res = self.rpc(&r.volume, status).await;
-                if self.check_write_fence().is_err() {
-                    return Aborted(Errno::EACCES);
-                }
                 match status_res {
                     Ok(Reply::Status(wire::Status::Committed(rec))) => {
                         Self::receipt(r, snapshot, rec)
@@ -1607,6 +1618,152 @@ mod tests {
                 }
                 other => panic!("unexpected op: {other:?}"),
             }
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn write_fence_pre_dispatch_aborts_and_post_dispatch_preserves_receipt_or_uncertain() {
+        struct LockOnFetchTransport {
+            replies: RefCell<std::collections::VecDeque<Result<RemoteHttpReply>>>,
+            seen_ops: RefCell<Vec<Op>>,
+            unlocked: Rc<Cell<bool>>,
+            trip_on_commit: Cell<bool>,
+        }
+        impl RemoteVolumeTransport for LockOnFetchTransport {
+            fn monotonic_seconds(&self) -> u64 {
+                10
+            }
+            fn fetch<'a>(
+                &'a self,
+                _method: &'a str,
+                path: &'a str,
+                _headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, RemoteHttpReply> {
+                Box::pin(async move {
+                    if path == "/api/volumes/rpc" {
+                        let req: wire::Request = serde_json::from_slice(body).unwrap();
+                        if matches!(req.call, Op::Commit { .. } | Op::Receive { .. })
+                            && self.trip_on_commit.get()
+                        {
+                            // Simulate vault lock arriving while the HTTP commit is in flight.
+                            self.unlocked.set(false);
+                        }
+                        self.seen_ops.borrow_mut().push(req.call);
+                    }
+                    self.replies
+                        .borrow_mut()
+                        .pop_front()
+                        .unwrap_or(Err(Errno::EIO))
+                })
+            }
+        }
+
+        vfs::now_or_never(async {
+            let vol = VolumeId("vol-h1-fence".into());
+            let now = Timespec { sec: 10, nsec: 0 };
+            let head = VolumeHead {
+                volume: vol.clone(),
+                format_version: cowtree::COWFS_FORMAT_VERSION,
+                incarnation: 1,
+                fence: 7,
+                epoch: 1,
+                root: cowtree::CasDigest([0x11; 48]),
+                parent_volume: None,
+                ephemeral_if_unmodified: false,
+                modified: true,
+                updated_at: now,
+                encryption: None,
+            };
+            let mut committed_head = head.clone();
+            committed_head.epoch = 2;
+            committed_head.root = cowtree::CasDigest([0x22; 48]);
+            let req = CommitRequest {
+                op_id: [0x99; 16],
+                volume: vol.clone(),
+                expected_incarnation: head.incarnation,
+                expected_fence: head.fence,
+                expected_epoch: head.epoch,
+                new_root: committed_head.root,
+                put_nodes: Vec::new(),
+                put_packs: Vec::new(),
+                put_blocks: Vec::new(),
+                committed_at: now,
+            };
+            let payload_hash = sha384(&serde_json::to_vec(&req).unwrap());
+            let receipt = wire::Receipt {
+                op_id: req.op_id,
+                payload_hash,
+                head: committed_head.clone(),
+            };
+
+            let unlocked = Rc::new(Cell::new(true));
+            let transport = Rc::new(LockOnFetchTransport {
+                replies: RefCell::new(
+                    vec![
+                        ok_reply(&Reply::Attached {
+                            head: head.clone(),
+                            forked_from: None,
+                            expires: 1000,
+                        }),
+                        ok_reply(&Reply::Receipt(receipt)),
+                        Err(Errno::EIO),
+                    ]
+                    .into(),
+                ),
+                seen_ops: RefCell::new(Vec::new()),
+                unlocked: Rc::clone(&unlocked),
+                trip_on_commit: Cell::new(false),
+            });
+            let store = RemoteVolumeStore::shared(vol.clone(), Rc::clone(&transport));
+            let u_flag = Rc::clone(&unlocked);
+            store.set_write_fence(Rc::new(move || u_flag.get()));
+            let _lease = store
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            assert_eq!(transport.seen_ops.borrow().len(), 1);
+
+            // 1. Fence tripped BEFORE dispatch (`retry = false`): definite `Aborted(EACCES)`, zero Commit RPC sent!
+            unlocked.set(false);
+            assert!(matches!(
+                store.publish_commit(&req, false).await,
+                CommitOutcome::Aborted(Errno::EACCES)
+            ));
+            assert_eq!(transport.seen_ops.borrow().len(), 1);
+
+            // 2. Fence tripped BEFORE `retry = true` status poll: `Uncertain` (never falsely claim abort!).
+            assert!(matches!(
+                store.publish_commit(&req, true).await,
+                CommitOutcome::Uncertain
+            ));
+            assert_eq!(transport.seen_ops.borrow().len(), 1);
+
+            // 3. Fence trips WHILE `Op::Commit` is in flight and server returns verified `Receipt`:
+            //    MUST preserve `Committed(committed_head)`, NOT rewrite to `Aborted(EACCES)`!
+            unlocked.set(true);
+            transport.trip_on_commit.set(true);
+            match store.publish_commit(&req, false).await {
+                CommitOutcome::Committed(h) => assert_eq!(h, committed_head),
+                CommitOutcome::Uncertain => panic!("expected Committed receipt, got Uncertain"),
+                CommitOutcome::Aborted(e) => {
+                    panic!("expected Committed receipt after mid-flight lock, got Aborted({e:?})")
+                }
+            }
+            assert!(!unlocked.get());
+            assert_eq!(transport.seen_ops.borrow().len(), 2);
+
+            // 4. Fence trips WHILE `Op::Commit` is in flight and transport returns `EIO`:
+            //    MUST return `Uncertain` (NOT `Aborted(EACCES)`) and avoid sending extra RPCs while locked!
+            unlocked.set(true);
+            transport.trip_on_commit.set(true);
+            assert!(matches!(
+                store.publish_commit(&req, false).await,
+                CommitOutcome::Uncertain
+            ));
+            assert!(!unlocked.get());
+            assert_eq!(transport.seen_ops.borrow().len(), 3);
         })
         .unwrap();
     }

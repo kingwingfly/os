@@ -22,6 +22,18 @@ export const ML_DSA_87_SEED_BYTES = 32;
 export const ML_KEM_1024_PK_BYTES = 1568;
 export const ML_DSA_87_PK_BYTES = 2592;
 export const MAX_DEK_WRAP_JSON_BYTES = 16 * 1024;
+export const COWK_MAGIC = new Uint8Array([0x43, 0x4f, 0x57, 0x4b]); // "COWK"
+export const COWK_VERSION = 2;
+export const COWK_NONCE_BYTES = 12;
+export const COWK_TAG_BYTES = 16;
+export const COWK_HEADER_BYTES = 4 + 1 + COWK_NONCE_BYTES + 4; // 21
+export const COWK_ENTRY_BYTES = 16 + 4 + VOLUME_DEK_BYTES; // 52
+export const COWK_MAX_ENTRIES = 4096;
+export const COWK_MAX_BYTES = COWK_HEADER_BYTES + 4 + COWK_MAX_ENTRIES * COWK_ENTRY_BYTES + COWK_TAG_BYTES;
+export const COWK_HKDF_SALT = 'os.cowfs.keyring-key.v2';
+export const COWK_HKDF_INFO = 'os.cowfs.keyring-enc.v2';
+export const COWK_AAD_DOMAIN = 'os.cowfs.keyring.v2';
+export const MAX_ROTATION_VOLUME_HANDOFFS = 256;
 export const VAULT_IDB_NAME = 'os-pqc-vault-v3';
 export const VAULT_IDB_STORE = 'vault';
 export const RELOAD_WRAP_DOMAIN = 'os.reload-wrap.v3';
@@ -34,6 +46,7 @@ export const VAULT_HOST_RPCS = new Set([
   'vault_notify_session_event',
   'vault_prepare_enrollment',
   'vault_prepare_rotation',
+  'vault_prepare_volume_handoffs',
   'vault_prepare_password_change',
   'vault_recover_sign_unlock',
   'vault_recover_prepare',
@@ -236,6 +249,313 @@ function bytesToHex(bytes) {
   let out = '';
   for (let i = 0; i < bytes.length; i++) {
     out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex, expectedLen = null) {
+  if (typeof hex !== 'string' || (hex.length % 2) !== 0 || !/^[a-f0-9]*$/.test(hex)) {
+    throw new Error('Invalid canonical lowercase hex string.');
+  }
+  const len = hex.length / 2;
+  if (expectedLen !== null && len !== expectedLen) {
+    throw new Error(`Expected ${expectedLen} hex-encoded bytes, got ${len}.`);
+  }
+  const out = new Uint8Array(len);
+  for (let i = 0; i < len; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqual(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array) || a.byteLength !== b.byteLength) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.byteLength; i++) {
+    diff |= a[i] ^ b[i];
+  }
+  return diff === 0;
+}
+
+function compareBytesLex(a, b) {
+  const n = Math.min(a.byteLength, b.byteLength);
+  for (let i = 0; i < n; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.byteLength - b.byteLength;
+}
+
+async function deriveCowkKey(wrappingDekBytes, wrappingLineageBytes, wrappingEpoch, cryptoApi) {
+  const api = getCrypto(cryptoApi);
+  const ikm = await api.subtle.importKey('raw', wrappingDekBytes, 'HKDF', false, ['deriveKey']);
+  const info = encodeFields([COWK_HKDF_INFO, wrappingLineageBytes, u32Be(wrappingEpoch)]);
+  return api.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-384',
+      salt: utf8.encode(COWK_HKDF_SALT),
+      info,
+    },
+    ikm,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
+
+function cowkAad(wrappingLineageBytes, wrappingEpoch) {
+  return encodeFields([COWK_AAD_DOMAIN, wrappingLineageBytes, u32Be(wrappingEpoch)]);
+}
+
+/**
+ * Serialize and encrypt canonical binary `COWK` v2 `LineageKeyring` bytes matching
+ * `cowtree::LineageKeyring::seal_keyring` byte-for-byte (pure WebCrypto HKDF-SHA-384 + AES-256-GCM).
+ *
+ * `entries`: array of `{ lineageHex, epoch, dekBytes }`.
+ * Zeroizes intermediate plaintext buffers before returning.
+ */
+export async function sealLineageKeyringV2(
+  entries,
+  wrappingLineageHex,
+  wrappingEpoch,
+  wrappingDekBytes,
+  cryptoApi,
+  { nonceOverride = null } = {},
+) {
+  if (typeof wrappingLineageHex !== 'string' || !HEX32.test(wrappingLineageHex) || wrappingLineageHex === HEX32_ZERO) {
+    throw Object.assign(new Error('sealLineageKeyringV2 requires a non-zero 32-hex wrappingLineageHex.'), { errno: 'EINVAL' });
+  }
+  if (!Number.isInteger(wrappingEpoch) || wrappingEpoch < 1 || wrappingEpoch > 0xffffffff) {
+    throw Object.assign(new Error('sealLineageKeyringV2 requires an integer wrappingEpoch >= 1.'), { errno: 'EINVAL' });
+  }
+  if (!(wrappingDekBytes instanceof Uint8Array) || wrappingDekBytes.byteLength !== VOLUME_DEK_BYTES) {
+    throw Object.assign(new Error('sealLineageKeyringV2 requires a 32-byte Uint8Array wrappingDekBytes.'), { errno: 'EINVAL' });
+  }
+  if (!Array.isArray(entries) || entries.length > COWK_MAX_ENTRIES) {
+    throw Object.assign(new Error(`sealLineageKeyringV2 entries must be an array of at most ${COWK_MAX_ENTRIES} items.`), { errno: 'E2BIG' });
+  }
+  const normalized = entries.map(item => {
+    const lineageHex = item?.lineageHex;
+    const epoch = item?.epoch;
+    const dekBytes = item?.dekBytes;
+    if (typeof lineageHex !== 'string' || !HEX32.test(lineageHex) || lineageHex === HEX32_ZERO) {
+      throw Object.assign(new Error('Invalid non-zero 32-hex lineageHex in keyring entry.'), { errno: 'EINVAL' });
+    }
+    if (!Number.isInteger(epoch) || epoch < 1 || epoch > 0xffffffff) {
+      throw Object.assign(new Error('Invalid key_epoch in keyring entry.'), { errno: 'EINVAL' });
+    }
+    if (!(dekBytes instanceof Uint8Array) || dekBytes.byteLength !== VOLUME_DEK_BYTES) {
+      throw Object.assign(new Error('Invalid 32-byte DEK in keyring entry.'), { errno: 'EINVAL' });
+    }
+    return { lineageBytes: hexToBytes(lineageHex, 16), epoch, dekBytes };
+  });
+  normalized.sort((a, b) => {
+    const cmp = compareBytesLex(a.lineageBytes, b.lineageBytes);
+    return cmp !== 0 ? cmp : a.epoch - b.epoch;
+  });
+  for (let i = 1; i < normalized.length; i++) {
+    if (
+      compareBytesLex(normalized[i - 1].lineageBytes, normalized[i].lineageBytes) === 0
+      && normalized[i - 1].epoch === normalized[i].epoch
+    ) {
+      throw Object.assign(new Error('Duplicate (lineage, epoch) entry in keyring.'), { errno: 'EINVAL' });
+    }
+  }
+
+  const pt = new Uint8Array(4 + normalized.length * COWK_ENTRY_BYTES);
+  const ptView = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+  try {
+    ptView.setUint32(0, normalized.length >>> 0, false);
+    let cursor = 4;
+    for (const item of normalized) {
+      pt.set(item.lineageBytes, cursor);
+      cursor += 16;
+      ptView.setUint32(cursor, item.epoch >>> 0, false);
+      cursor += 4;
+      pt.set(item.dekBytes, cursor);
+      cursor += VOLUME_DEK_BYTES;
+    }
+    const api = getCrypto(cryptoApi);
+    const wrapLineageBytes = hexToBytes(wrappingLineageHex, 16);
+    const key = await deriveCowkKey(wrappingDekBytes, wrapLineageBytes, wrappingEpoch, api);
+    const aad = cowkAad(wrapLineageBytes, wrappingEpoch);
+    let nonce;
+    if (nonceOverride !== null) {
+      if (!(nonceOverride instanceof Uint8Array) || nonceOverride.byteLength !== COWK_NONCE_BYTES) {
+        throw Object.assign(new Error('nonceOverride must be a 12-byte Uint8Array.'), { errno: 'EINVAL' });
+      }
+      nonce = new Uint8Array(nonceOverride);
+    } else {
+      nonce = new Uint8Array(COWK_NONCE_BYTES);
+      api.getRandomValues(nonce);
+    }
+    const encBuf = await api.subtle.encrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: aad },
+      key,
+      pt,
+    );
+    const encPayload = new Uint8Array(encBuf);
+    const out = new Uint8Array(COWK_HEADER_BYTES + encPayload.byteLength);
+    out.set(COWK_MAGIC, 0);
+    out[4] = COWK_VERSION;
+    out.set(nonce, 5);
+    new DataView(out.buffer, out.byteOffset, out.byteLength).setUint32(17, encPayload.byteLength >>> 0, false);
+    out.set(encPayload, COWK_HEADER_BYTES);
+    return out;
+  } finally {
+    pt.fill(0);
+  }
+}
+
+/**
+ * Decrypt and strictly validate canonical binary `COWK` v2 `LineageKeyring` bytes matching
+ * `cowtree::LineageKeyring::open_keyring`. Caller owns and MUST zeroize returned `dekBytes`.
+ */
+export async function openLineageKeyringV2(
+  bytes,
+  wrappingLineageHex,
+  wrappingEpoch,
+  wrappingDekBytes,
+  cryptoApi,
+) {
+  if (typeof wrappingLineageHex !== 'string' || !HEX32.test(wrappingLineageHex) || wrappingLineageHex === HEX32_ZERO) {
+    throw Object.assign(new Error('openLineageKeyringV2 requires a non-zero 32-hex wrappingLineageHex.'), { errno: 'EINVAL' });
+  }
+  if (!Number.isInteger(wrappingEpoch) || wrappingEpoch < 1 || wrappingEpoch > 0xffffffff) {
+    throw Object.assign(new Error('openLineageKeyringV2 requires an integer wrappingEpoch >= 1.'), { errno: 'EINVAL' });
+  }
+  if (!(wrappingDekBytes instanceof Uint8Array) || wrappingDekBytes.byteLength !== VOLUME_DEK_BYTES) {
+    throw Object.assign(new Error('openLineageKeyringV2 requires a 32-byte Uint8Array wrappingDekBytes.'), { errno: 'EINVAL' });
+  }
+  if (
+    !(bytes instanceof Uint8Array)
+    || bytes.byteLength < COWK_HEADER_BYTES + 4 + COWK_TAG_BYTES
+    || bytes.byteLength > COWK_MAX_BYTES
+  ) {
+    throw Object.assign(new Error('Invalid COWK v2 sealed_keyring byte length.'), { errno: 'EIO' });
+  }
+  for (let i = 0; i < 4; i++) {
+    if (bytes[i] !== COWK_MAGIC[i]) {
+      throw Object.assign(new Error('Invalid COWK sealed_keyring magic.'), { errno: 'EIO' });
+    }
+  }
+  if (bytes[4] !== COWK_VERSION) {
+    throw Object.assign(new Error(`Unsupported COWK sealed_keyring version ${bytes[4]}.`), { errno: 'EPROTONOSUPPORT' });
+  }
+  const nonce = bytes.subarray(5, 17);
+  const encLen = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(17, false);
+  if (COWK_HEADER_BYTES + encLen !== bytes.byteLength) {
+    throw Object.assign(new Error('COWK v2 sealed_keyring length header mismatch.'), { errno: 'EIO' });
+  }
+  const api = getCrypto(cryptoApi);
+  const wrapLineageBytes = hexToBytes(wrappingLineageHex, 16);
+  const key = await deriveCowkKey(wrappingDekBytes, wrapLineageBytes, wrappingEpoch, api);
+  const aad = cowkAad(wrapLineageBytes, wrappingEpoch);
+  let ptBuf;
+  try {
+    ptBuf = await api.subtle.decrypt(
+      { name: 'AES-GCM', iv: nonce, additionalData: aad },
+      key,
+      bytes.subarray(COWK_HEADER_BYTES),
+    );
+  } catch {
+    throw Object.assign(new Error('COWK v2 sealed_keyring authentication failed.'), { errno: 'EIO' });
+  }
+  const pt = new Uint8Array(ptBuf);
+  const entries = [];
+  try {
+    if (pt.byteLength < 4) {
+      throw Object.assign(new Error('COWK v2 plaintext truncated.'), { errno: 'EIO' });
+    }
+    const view = new DataView(pt.buffer, pt.byteOffset, pt.byteLength);
+    const count = view.getUint32(0, false);
+    if (count > COWK_MAX_ENTRIES || 4 + count * COWK_ENTRY_BYTES !== pt.byteLength) {
+      throw Object.assign(new Error('COWK v2 plaintext entry count/size mismatch.'), { errno: 'EIO' });
+    }
+    let cursor = 4;
+    let prevLineage = null;
+    let prevEpoch = 0;
+    for (let i = 0; i < count; i++) {
+      const linBytes = pt.subarray(cursor, cursor + 16);
+      cursor += 16;
+      const lineageHex = bytesToHex(linBytes);
+      if (lineageHex === HEX32_ZERO) {
+        throw Object.assign(new Error('COWK v2 contains zero lineage ID.'), { errno: 'EIO' });
+      }
+      const epoch = view.getUint32(cursor, false);
+      cursor += 4;
+      if (epoch < 1) {
+        throw Object.assign(new Error('COWK v2 contains epoch 0.'), { errno: 'EIO' });
+      }
+      if (prevLineage !== null) {
+        const cmp = compareBytesLex(linBytes, prevLineage);
+        if (cmp < 0 || (cmp === 0 && epoch <= prevEpoch)) {
+          throw Object.assign(new Error('COWK v2 entries are not strictly sorted ascending.'), { errno: 'EIO' });
+        }
+      }
+      prevLineage = new Uint8Array(linBytes);
+      prevEpoch = epoch;
+      const dekBytes = new Uint8Array(VOLUME_DEK_BYTES);
+      dekBytes.set(pt.subarray(cursor, cursor + VOLUME_DEK_BYTES));
+      cursor += VOLUME_DEK_BYTES;
+      entries.push({ lineageHex, epoch, dekBytes });
+    }
+    return entries;
+  } catch (err) {
+    for (const item of entries) {
+      try { item.dekBytes.fill(0); } catch {}
+    }
+    throw err;
+  } finally {
+    pt.fill(0);
+  }
+}
+
+function parseOptionalSealedKeyringBytes(vol) {
+  const hasB64 = typeof vol?.sealed_keyring_b64 === 'string' && vol.sealed_keyring_b64.length > 0;
+  const rawField = vol?.sealed_keyring;
+  const hasRaw = rawField instanceof Uint8Array
+    ? rawField.byteLength > 0
+    : (Array.isArray(rawField) && rawField.length > 0);
+  if (!hasB64 && !hasRaw) {
+    if (vol?.sealed_keyring_b64 != null && typeof vol.sealed_keyring_b64 !== 'string') {
+      throw Object.assign(new Error('sealed_keyring_b64 must be a base64url string or null.'), { errno: 'EINVAL' });
+    }
+    if (rawField != null && !(rawField instanceof Uint8Array) && !Array.isArray(rawField)) {
+      throw Object.assign(new Error('sealed_keyring must be a byte array, Uint8Array, or null.'), { errno: 'EINVAL' });
+    }
+    return null;
+  }
+  let fromB64 = null;
+  if (hasB64) {
+    fromB64 = decodeBase64Url(vol.sealed_keyring_b64);
+  }
+  let fromRaw = null;
+  if (hasRaw) {
+    if (rawField instanceof Uint8Array) {
+      fromRaw = new Uint8Array(rawField);
+    } else {
+      if (rawField.length > COWK_MAX_BYTES) {
+        throw Object.assign(new Error('sealed_keyring exceeds maximum COWK v2 size.'), { errno: 'EINVAL' });
+      }
+      fromRaw = new Uint8Array(rawField.length);
+      for (let i = 0; i < rawField.length; i++) {
+        const b = rawField[i];
+        if (!Number.isInteger(b) || b < 0 || b > 255) {
+          throw Object.assign(new Error('sealed_keyring contains invalid byte value.'), { errno: 'EINVAL' });
+        }
+        fromRaw[i] = b;
+      }
+    }
+  }
+  if (fromB64 && fromRaw && !constantTimeEqual(fromB64, fromRaw)) {
+    throw Object.assign(new Error('Conflicting sealed_keyring and sealed_keyring_b64 fields.'), { errno: 'EINVAL' });
+  }
+  const out = fromB64 ?? fromRaw;
+  if (out.byteLength > COWK_MAX_BYTES) {
+    throw Object.assign(new Error('sealed_keyring exceeds maximum COWK v2 size.'), { errno: 'EINVAL' });
   }
   return out;
 }
@@ -1425,6 +1745,7 @@ export function createVaultHost(options = {}) {
       const pub = JSON.parse(generated.public_json);
       detachTransientBuffer(bundleBytes);
       const stageId = stageBundle({
+        kind: 'rotation',
         userId: pub.user_id,
         keyVersion: Number(pub.new_key_version),
         mlKem1024PkB64: pub.ml_kem_1024_pk_b64,
@@ -1440,6 +1761,509 @@ export function createVaultHost(options = {}) {
         lockEpoch: opLockEpoch,
         workerAck: true,
         rotated: pub,
+      };
+    }
+
+    if (type === 'vault_prepare_volume_handoffs') {
+      // Wave E B2: Strictly Worker-local volume DEK rotation handoff builder!
+      // While the Worker holds BOTH the old unlocked identity bundle (`custody`) AND the staged
+      // replacement identity (`stageId`), unwraps each populated encrypted volume's current DEK,
+      // mints a fresh CSPRNG 32B `new_dek` for `new_key_epoch = max(key_epoch + 1, min_write_epoch)`,
+      // re-seals all historical + ancestor + new DEKs in canonical `COWK` v2 format, wraps `new_dek`
+      // to `new_ml_kem_1024_pk` + active non-revoked members (NEVER `old_kem_kid`!) signed by the
+      // old `ml_dsa_87_seed`, zeroizes every raw DEK/seed in `finally`, and returns ONLY the public
+      // signed `volume_handoffs` payload (zero plaintext DEKs or seeds ever cross to the page!).
+      pruneExpiredStaged();
+      if (
+        !custody
+        || !(custody.bundleBytes instanceof Uint8Array)
+        || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+      ) {
+        throw makeVaultError(
+          'vault_locked',
+          'Vault is locked; unlock current identity before preparing volume rotation handoffs.',
+          { errno: 'EACCES' },
+        );
+      }
+      const startEpoch = custodyEpoch;
+      const startLockEpoch = lockEpoch;
+      const assertActiveRotationState = stageId => {
+        if (
+          !custody
+          || !(custody.bundleBytes instanceof Uint8Array)
+          || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+          || custodyEpoch !== startEpoch
+          || lockEpoch !== startLockEpoch
+        ) {
+          throw makeVaultError(
+            'vault_locked',
+            'Vault locked or custody epoch changed while preparing volume rotation handoffs.',
+            { errno: 'EACCES' },
+          );
+        }
+        const curStage = staged.get(stageId);
+        if (
+          !curStage
+          || curStage.kind !== 'rotation'
+          || getNow() - curStage.createdAt > stagedTtlMs
+          || curStage.epoch !== startEpoch
+          || (typeof curStage.lockEpoch === 'number' && curStage.lockEpoch !== startLockEpoch)
+          || curStage.userId !== custody.userId
+        ) {
+          throw makeVaultError(
+            'missing_or_expired_stage',
+            'Missing, expired, or mismatched staged identity rotation for volume handoffs.',
+            { errno: 'ESTALE' },
+          );
+        }
+        return curStage;
+      };
+
+      const stageId = typeof args.stageId === 'string' ? args.stageId.trim() : '';
+      if (!stageId) {
+        throw makeVaultError('invalid_argument', 'vault_prepare_volume_handoffs requires stageId.', { errno: 'EINVAL' });
+      }
+      if (typeof args.expectedEpoch === 'number' && args.expectedEpoch !== startEpoch) {
+        throw makeVaultError('stale_epoch', 'Vault custody epoch changed before preparing volume handoffs.', { errno: 'ESTALE' });
+      }
+      const stagedEntry = assertActiveRotationState(stageId);
+      const newKemPkB64 = typeof stagedEntry.mlKem1024PkB64 === 'string' ? stagedEntry.mlKem1024PkB64 : '';
+      const expectedNewKem = typeof (args.expectedNewKemPkB64 ?? args.newMlKem1024PkB64) === 'string'
+        ? String(args.expectedNewKemPkB64 ?? args.newMlKem1024PkB64).trim()
+        : '';
+      if (expectedNewKem && expectedNewKem !== newKemPkB64) {
+        throw makeVaultError(
+          'invalid_argument',
+          'expectedNewKemPkB64 does not match staged replacement identity ML-KEM-1024 public key.',
+          { errno: 'EINVAL' },
+        );
+      }
+      let newKemBytes;
+      try {
+        newKemBytes = decodeBase64Url(newKemPkB64);
+      } catch {
+        throw makeVaultError('invalid_argument', 'Staged replacement ML-KEM-1024 public key is invalid base64url.', { errno: 'EINVAL' });
+      }
+      if (newKemBytes.byteLength !== ML_KEM_1024_PK_BYTES) {
+        throw makeVaultError('invalid_argument', 'Staged replacement ML-KEM-1024 public key has invalid length.', { errno: 'EINVAL' });
+      }
+      const oldKemKidHex = typeof custody.recipientKidHex === 'string' && HEX96.test(custody.recipientKidHex)
+        ? custody.recipientKidHex
+        : null;
+      const oldGranterKidHex = typeof custody.granterKidHex === 'string' && HEX96.test(custody.granterKidHex)
+        ? custody.granterKidHex
+        : null;
+      const oldDsaPkB64 = typeof custody.mlDsa87PkB64 === 'string' ? custody.mlDsa87PkB64 : '';
+      if (!oldKemKidHex || !oldGranterKidHex || !oldDsaPkB64) {
+        throw makeVaultError('vault_locked', 'Active vault custody lacks verified volume key identifiers.', { errno: 'EACCES' });
+      }
+      const volumes = args.volumes;
+      if (!Array.isArray(volumes)) {
+        throw makeVaultError('invalid_argument', 'vault_prepare_volume_handoffs requires a volumes array.', { errno: 'EINVAL' });
+      }
+      if (volumes.length > MAX_ROTATION_VOLUME_HANDOFFS) {
+        throw makeVaultError(
+          'invalid_argument',
+          `Too many volumes for identity rotation handoff (max ${MAX_ROTATION_VOLUME_HANDOFFS}).`,
+          { errno: 'EINVAL' },
+        );
+      }
+      const api = getCryptoApi();
+      const newKemKidHex = await sha384Hex(newKemBytes, api);
+      assertActiveRotationState(stageId);
+      if (newKemKidHex === oldKemKidHex) {
+        throw makeVaultError(
+          'invalid_argument',
+          'Replacement ML-KEM-1024 public key must differ from rotated-out ML-KEM-1024 key.',
+          { errno: 'EINVAL' },
+        );
+      }
+      if (volumes.length === 0) {
+        return { workerAck: true, volume_handoffs: [] };
+      }
+
+      const handoffs = [];
+      const seenTargets = new Set();
+
+      for (const vol of volumes) {
+        assertActiveRotationState(stageId);
+        if (!vol || typeof vol !== 'object') {
+          throw makeVaultError('invalid_argument', 'Each volume entry must be an object.', { errno: 'EINVAL' });
+        }
+        if (vol.populated === false) {
+          continue;
+        }
+        const tenant = typeof vol.tenant === 'string' ? vol.tenant.trim() : '';
+        const volumeId = typeof (vol.volume_id ?? vol.volumeId) === 'string'
+          ? String(vol.volume_id ?? vol.volumeId).trim()
+          : '';
+        if (!volumeId) {
+          throw makeVaultError('invalid_argument', 'Volume rotation handoff entry requires non-empty volume_id.', { errno: 'EINVAL' });
+        }
+        const targetKey = `${tenant}\0${volumeId}`;
+        if (seenTargets.has(targetKey)) {
+          throw makeVaultError('invalid_argument', `Duplicate volume rotation handoff target '${volumeId}'.`, { errno: 'EINVAL' });
+        }
+        seenTargets.add(targetKey);
+
+        const meta = vol.meta;
+        if (!meta || typeof meta !== 'object') {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' is missing encryption meta.`, { errno: 'EINVAL' });
+        }
+        if (meta.mode === 'public_unencrypted') {
+          continue;
+        }
+        if (meta.mode !== 'encrypted') {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' has unsupported encryption mode '${String(meta.mode)}'.`, { errno: 'EINVAL' });
+        }
+        const originLineageHex = typeof meta.origin_lineage_id === 'string' ? meta.origin_lineage_id : '';
+        if (!HEX32.test(originLineageHex) || originLineageHex === HEX32_ZERO) {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' has invalid origin_lineage_id.`, { errno: 'EINVAL' });
+        }
+        const curKeyEpoch = Number(meta.key_epoch);
+        const minWriteEpoch = meta.min_write_epoch == null ? curKeyEpoch : Number(meta.min_write_epoch);
+        if (
+          !Number.isInteger(curKeyEpoch) || curKeyEpoch < 1 || curKeyEpoch > 0xffffffff
+          || !Number.isInteger(minWriteEpoch) || minWriteEpoch < 1 || minWriteEpoch > 0xffffffff
+        ) {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' has invalid key_epoch / min_write_epoch.`, { errno: 'EINVAL' });
+        }
+        const ancestorLineages = Array.isArray(meta.ancestor_lineages) ? meta.ancestor_lineages : [];
+        const allowedLineages = new Set([originLineageHex]);
+        for (const anc of ancestorLineages) {
+          if (typeof anc !== 'string' || !HEX32.test(anc) || anc === HEX32_ZERO || anc === originLineageHex) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains invalid ancestor_lineage.`, { errno: 'EINVAL' });
+          }
+          allowedLineages.add(anc);
+        }
+        const newKeyEpoch = Math.max(curKeyEpoch + 1, minWriteEpoch);
+        if (!Number.isInteger(newKeyEpoch) || newKeyEpoch < 2 || newKeyEpoch > 0xffffffff) {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' new_key_epoch overflow.`, { errno: 'ENOSPC' });
+        }
+
+        // Collect candidate stored wraps (supports full `wraps[]` from `/rotation-volumes` AND
+        // single-wrap shorthand `wrap_json` for direct callers/tests).
+        const rawWraps = [];
+        if (Array.isArray(vol.wraps)) {
+          for (const w of vol.wraps) rawWraps.push(w);
+        } else if (typeof vol.wrap_json === 'string' && vol.wrap_json.length > 0) {
+          let parsedSingle;
+          try {
+            parsedSingle = JSON.parse(vol.wrap_json);
+          } catch {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' wrap_json is not valid JSON.`, { errno: 'EINVAL' });
+          }
+          rawWraps.push({
+            recipient_kid_hex: parsedSingle?.recipient_kid_hex,
+            granter_kid_hex: parsedSingle?.granter_kid_hex,
+            origin_lineage_id: parsedSingle?.origin_lineage_id_hex ?? originLineageHex,
+            key_epoch: Number(parsedSingle?.key_epoch ?? curKeyEpoch),
+            wrap_json: vol.wrap_json,
+          });
+        }
+        const myWraps = [];
+        for (const w of rawWraps) {
+          if (!w || typeof w !== 'object') {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains malformed wrap entry.`, { errno: 'EINVAL' });
+          }
+          const rKid = w.recipient_kid_hex;
+          const gKid = w.granter_kid_hex;
+          const wLin = w.origin_lineage_id;
+          const wEp = Number(w.key_epoch);
+          const wJson = w.wrap_json;
+          if (
+            typeof rKid !== 'string' || !HEX96.test(rKid)
+            || typeof gKid !== 'string' || !HEX96.test(gKid)
+            || typeof wLin !== 'string' || !HEX32.test(wLin) || wLin === HEX32_ZERO
+            || !Number.isInteger(wEp) || wEp < 1 || wEp > 0xffffffff
+            || typeof wJson !== 'string' || !wJson || utf8.encode(wJson).byteLength > MAX_DEK_WRAP_JSON_BYTES
+          ) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains invalid StoredDekWrap metadata.`, { errno: 'EINVAL' });
+          }
+          if (rKid === oldKemKidHex && allowedLineages.has(wLin)) {
+            myWraps.push({
+              recipient_kid_hex: rKid,
+              granter_kid_hex: gKid,
+              origin_lineage_id: wLin,
+              key_epoch: wEp,
+              wrap_json: wJson,
+            });
+          }
+        }
+        if (myWraps.length === 0) {
+          throw makeVaultError(
+            'missing_volume_wrap',
+            `Volume '${volumeId}' has no active wrap matching the current unlocked ML-KEM-1024 key.`,
+            { errno: 'EACCES' },
+          );
+        }
+
+        // Build verified `dsa_kid_hex -> ml_dsa_87_pk_b64` lookup map for wrap signature verification.
+        const granterVkMap = new Map();
+        const registerGranterVk = async (vkB64, declaredKid = null) => {
+          if (typeof vkB64 !== 'string' || !vkB64) return;
+          let vkBytes;
+          try {
+            vkBytes = decodeBase64Url(vkB64);
+          } catch {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains non-canonical granter ML-DSA-87 key.`, { errno: 'EINVAL' });
+          }
+          if (vkBytes.byteLength !== ML_DSA_87_PK_BYTES) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains invalid-length granter ML-DSA-87 key.`, { errno: 'EINVAL' });
+          }
+          const actualKid = await sha384Hex(vkBytes, api);
+          if (declaredKid !== null && declaredKid !== undefined && declaredKid !== actualKid) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' granter dsa_kid_hex does not match ML-DSA-87 public key.`, { errno: 'EACCES' });
+          }
+          if (!granterVkMap.has(actualKid)) {
+            granterVkMap.set(actualKid, vkB64);
+          }
+        };
+        granterVkMap.set(oldGranterKidHex, oldDsaPkB64);
+        if (typeof vol.expected_granter_vk_b64 === 'string' && vol.expected_granter_vk_b64) {
+          await registerGranterVk(vol.expected_granter_vk_b64, null);
+        }
+        if (Array.isArray(vol.granters)) {
+          for (const g of vol.granters) {
+            if (g && typeof g === 'object' && typeof g.ml_dsa_87_pk_b64 === 'string') {
+              await registerGranterVk(g.ml_dsa_87_pk_b64, g.dsa_kid_hex);
+            }
+          }
+        }
+        if (Array.isArray(vol.members)) {
+          for (const m of vol.members) {
+            if (m && typeof m === 'object' && typeof m.ml_dsa_87_pk_b64 === 'string') {
+              await registerGranterVk(m.ml_dsa_87_pk_b64, m.dsa_kid_hex);
+            }
+          }
+        }
+        assertActiveRotationState(stageId);
+
+        // Sort candidate wraps: exact active `(origin, curKeyEpoch)` first, then own-lineage DESC, then ancestor DESC.
+        myWraps.sort((a, b) => {
+          const aExact = a.origin_lineage_id === originLineageHex && a.key_epoch === curKeyEpoch ? 1 : 0;
+          const bExact = b.origin_lineage_id === originLineageHex && b.key_epoch === curKeyEpoch ? 1 : 0;
+          if (aExact !== bExact) return bExact - aExact;
+          const aOwn = a.origin_lineage_id === originLineageHex ? 1 : 0;
+          const bOwn = b.origin_lineage_id === originLineageHex ? 1 : 0;
+          if (aOwn !== bOwn) return bOwn - aOwn;
+          return b.key_epoch - a.key_epoch;
+        });
+
+        const existingSealed = parseOptionalSealedKeyringBytes(vol);
+        // Track EVERY raw DEK buffer allocated for this volume so both `finally` and concurrent
+        // `vault_lock` (`zeroizeAllTransientBuffers`) zeroize all secrets unconditionally!
+        const localSecrets = [];
+        const trackLocalSecret = buf => {
+          trackTransientBuffer(buf);
+          localSecrets.push(buf);
+          return buf;
+        };
+        const keyringMap = new Map();
+        const insertKeyringEntry = (lineageHex, epoch, dekBytes) => {
+          const k = `${lineageHex}:${epoch}`;
+          const prev = keyringMap.get(k);
+          if (prev) {
+            if (!constantTimeEqual(prev.dekBytes, dekBytes)) {
+              throw makeVaultError(
+                'keyring_conflict',
+                `Volume '${volumeId}' has conflicting DEKs for (${lineageHex}, epoch ${epoch}).`,
+                { errno: 'EIO' },
+              );
+            }
+            return;
+          }
+          if (keyringMap.size >= COWK_MAX_ENTRIES) {
+            throw makeVaultError('keyring_full', `Volume '${volumeId}' keyring exceeds ${COWK_MAX_ENTRIES} entries.`, { errno: 'ENOSPC' });
+          }
+          const copy = trackLocalSecret(new Uint8Array(VOLUME_DEK_BYTES));
+          copy.set(dekBytes);
+          keyringMap.set(k, { lineageHex, epoch, dekBytes: copy });
+        };
+
+        const unwrapStoredWrap = async w => {
+          const expectedGranterVkB64 = granterVkMap.get(w.granter_kid_hex);
+          if (!expectedGranterVkB64) {
+            throw makeVaultError(
+              'unknown_granter',
+              `Volume '${volumeId}' wrap granter ${w.granter_kid_hex.slice(0, 16)}... is not in verified granter directory.`,
+              { errno: 'EACCES' },
+            );
+          }
+          const dek = await unwrapVolumeDek({
+            wrapJson: w.wrap_json,
+            expectedGranterVkB64,
+            expectedLineageIdHex: w.origin_lineage_id,
+            expectedKeyEpoch: w.key_epoch,
+          });
+          trackLocalSecret(dek);
+          assertActiveRotationState(stageId);
+          return dek;
+        };
+
+        try {
+          const primaryWrap = myWraps[0];
+          const primaryDek = await unwrapStoredWrap(primaryWrap);
+
+          if (existingSealed && existingSealed.byteLength > 0) {
+            let openedEntries = null;
+            try {
+              openedEntries = await openLineageKeyringV2(
+                existingSealed,
+                primaryWrap.origin_lineage_id,
+                primaryWrap.key_epoch,
+                primaryDek,
+                api,
+              );
+            } catch {
+              for (let i = 1; i < myWraps.length; i++) {
+                const cand = myWraps[i];
+                const candDek = await unwrapStoredWrap(cand);
+                try {
+                  openedEntries = await openLineageKeyringV2(
+                    existingSealed,
+                    cand.origin_lineage_id,
+                    cand.key_epoch,
+                    candDek,
+                    api,
+                  );
+                  insertKeyringEntry(cand.origin_lineage_id, cand.key_epoch, candDek);
+                  break;
+                } catch {
+                  // Try next candidate wrap.
+                }
+              }
+            }
+            if (!openedEntries) {
+              throw makeVaultError(
+                'keyring_open_failed',
+                `Failed to decrypt existing COWK v2 sealed_keyring for volume '${volumeId}'.`,
+                { errno: 'EIO' },
+              );
+            }
+            for (const entry of openedEntries) {
+              trackLocalSecret(entry.dekBytes);
+            }
+            assertActiveRotationState(stageId);
+            for (const entry of openedEntries) {
+              insertKeyringEntry(entry.lineageHex, entry.epoch, entry.dekBytes);
+            }
+          }
+
+          insertKeyringEntry(primaryWrap.origin_lineage_id, primaryWrap.key_epoch, primaryDek);
+
+          if (!existingSealed || existingSealed.byteLength === 0) {
+            for (let i = 1; i < myWraps.length; i++) {
+              const w = myWraps[i];
+              if (!keyringMap.has(`${w.origin_lineage_id}:${w.key_epoch}`)) {
+                const dek = await unwrapStoredWrap(w);
+                insertKeyringEntry(w.origin_lineage_id, w.key_epoch, dek);
+              }
+            }
+          }
+
+          // Generate fresh CSPRNG 32-byte replacement DEK for `(originLineageHex, newKeyEpoch)`.
+          const newDek = trackLocalSecret(new Uint8Array(VOLUME_DEK_BYTES));
+          api.getRandomValues(newDek);
+          assertActiveRotationState(stageId);
+          insertKeyringEntry(originLineageHex, newKeyEpoch, newDek);
+
+          // Seal full historical + ancestor + new DEK keyring under `(originLineageHex, newKeyEpoch, newDek)`.
+          const sealedBytes = await sealLineageKeyringV2(
+            Array.from(keyringMap.values()),
+            originLineageHex,
+            newKeyEpoch,
+            newDek,
+            api,
+          );
+          assertActiveRotationState(stageId);
+
+          // Deduplicated active recipients: ALWAYS include `newKemPkB64`, NEVER `oldKemKidHex`!
+          const recipients = new Map();
+          recipients.set(newKemKidHex, newKemPkB64);
+          if (Array.isArray(vol.members)) {
+            for (const m of vol.members) {
+              if (!m || typeof m !== 'object') continue;
+              if (m.revoked === true || m.pending_rotation_handoff === true) continue;
+              const ekB64 = typeof m.ml_kem_1024_pk_b64 === 'string' ? m.ml_kem_1024_pk_b64 : '';
+              if (!ekB64) continue;
+              let ekBytes;
+              try {
+                ekBytes = decodeBase64Url(ekB64);
+              } catch {
+                throw makeVaultError('invalid_argument', `Volume '${volumeId}' member ML-KEM-1024 key is invalid base64url.`, { errno: 'EINVAL' });
+              }
+              if (ekBytes.byteLength !== ML_KEM_1024_PK_BYTES) {
+                throw makeVaultError('invalid_argument', `Volume '${volumeId}' member ML-KEM-1024 key has invalid length.`, { errno: 'EINVAL' });
+              }
+              const actualKid = await sha384Hex(ekBytes, api);
+              assertActiveRotationState(stageId);
+              if (typeof m.kem_kid_hex === 'string' && m.kem_kid_hex !== actualKid) {
+                throw makeVaultError('invalid_argument', `Volume '${volumeId}' member kem_kid_hex mismatch.`, { errno: 'EACCES' });
+              }
+              if (actualKid === oldKemKidHex) {
+                continue;
+              }
+              if (!recipients.has(actualKid)) {
+                recipients.set(actualKid, ekB64);
+              }
+            }
+          }
+
+          const wraps = [];
+          let expectedCommit = null;
+          for (const [kidHex, ekB64] of recipients.entries()) {
+            if (kidHex === oldKemKidHex) continue;
+            const wrapped = await wrapVolumeDek({
+              dekBytes: newDek,
+              originLineageIdHex: originLineageHex,
+              keyEpoch: newKeyEpoch,
+              recipientEkB64: ekB64,
+            });
+            assertActiveRotationState(stageId);
+            if (wrapped.recipient_kid_hex === oldKemKidHex || wrapped.recipient_kid_hex !== kidHex) {
+              throw makeVaultError('dek_wrap_failed', `Volume '${volumeId}' emitted wrap for unexpected recipient key.`, { errno: 'EIO' });
+            }
+            const parsedWrap = JSON.parse(wrapped.wrap_json);
+            if (typeof parsedWrap?.dek_commit_b64 !== 'string' || !parsedWrap.dek_commit_b64) {
+              throw makeVaultError('dek_wrap_failed', `Volume '${volumeId}' emitted wrap without dek_commit_b64.`, { errno: 'EIO' });
+            }
+            if (expectedCommit === null) {
+              expectedCommit = parsedWrap.dek_commit_b64;
+            } else if (expectedCommit !== parsedWrap.dek_commit_b64) {
+              throw makeVaultError('dek_wrap_failed', `Volume '${volumeId}' emitted inconsistent dek_commit_b64 across wraps.`, { errno: 'EIO' });
+            }
+            wraps.push({
+              recipient_kid_hex: wrapped.recipient_kid_hex,
+              granter_kid_hex: wrapped.granter_kid_hex,
+              origin_lineage_id: wrapped.origin_lineage_id,
+              key_epoch: wrapped.key_epoch,
+              wrap_json: wrapped.wrap_json,
+            });
+          }
+
+          handoffs.push({
+            ...(tenant ? { tenant } : {}),
+            volume_id: volumeId,
+            update: {
+              origin_lineage_id: originLineageHex,
+              new_key_epoch: newKeyEpoch,
+              wraps,
+              sealed_keyring: Array.from(sealedBytes),
+            },
+          });
+        } finally {
+          keyringMap.clear();
+          for (const buf of localSecrets) {
+            releaseTransientBuffer(buf);
+          }
+          localSecrets.length = 0;
+        }
+      }
+
+      return {
+        workerAck: true,
+        volume_handoffs: handoffs,
       };
     }
 

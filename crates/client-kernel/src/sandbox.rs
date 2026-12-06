@@ -18,10 +18,15 @@ use os_oci::{
     COWFS_SNAPSHOT_ARTIFACT_TYPE, COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE, OciImageConfig,
     OciImageManifest, OciReference, parse_sha256_digest,
 };
+use cowfs::oci_snapshot::{
+    COWFS_ENCRYPTION_MODE_ANNOTATION, COWFS_KEY_EPOCH_ANNOTATION,
+    COWFS_ORIGIN_LINEAGE_ID_ANNOTATION, ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OciPullOptions,
+    open_oci_snapshot_cowfs_with_options, pull_cowfs_snapshot_with_options,
+};
 use cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciClient, OciHttpReply, OciPushOptions,
     OciTarImportOptions, OciTarLayerInput, OciTransport, import_oci_tar_layers,
-    open_oci_snapshot_cowfs, pull_cowfs_snapshot, push_cowfs_snapshot,
+    push_cowfs_snapshot,
 };
 use cowtree::pack::decode_pack_trailer;
 use cowtree::{
@@ -675,6 +680,12 @@ struct SandboxBootConfig {
     trust_json: Option<String>,
     #[serde(default)]
     allow_unsigned_dev: bool,
+    /// Explicit opt-in to stage `/output` as a `public_unencrypted` artifact (still strictly
+    /// annotated with `VolumeEncryptionMode::PublicUnencrypted`, never unannotated plaintext).
+    /// Defaults to `false`: production sandbox `/output` volumes are formatted as Option 2
+    /// encrypted volumes with a fresh per-attempt CSPRNG `VolumeDek` + `LineageId`.
+    #[serde(default)]
+    allow_public_output: bool,
 }
 
 fn resolve_sandbox_trust(cfg: &SandboxBootConfig) -> Result<(Option<image::Trust>, bool), Errno> {
@@ -724,6 +735,23 @@ fn wasi_filetype(ft: FileType) -> u8 {
     }
 }
 
+/// Returns `true` strictly when the manifest/index JSON explicitly annotates
+/// `org.os.cowfs.encryption_mode == "public_unencrypted"` with no conflicting encryption fields.
+/// Unannotated legacy plaintext manifests return `false`.
+fn manifest_declares_public_unencrypted(raw_manifest: &[u8]) -> bool {
+    let Ok(val) = image::parse::<Value>(raw_manifest) else {
+        return false;
+    };
+    let Some(ann) = val.get("annotations").and_then(Value::as_object) else {
+        return false;
+    };
+    ann.get(COWFS_ENCRYPTION_MODE_ANNOTATION)
+        .and_then(Value::as_str)
+        == Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED)
+        && !ann.contains_key(COWFS_ORIGIN_LINEAGE_ID_ANNOTATION)
+        && !ann.contains_key(COWFS_KEY_EPOCH_ANNOTATION)
+}
+
 async fn pull_image_into_sandbox<T: OciTransport>(
     store: &Rc<SandboxCowStore>,
     client: &OciClient<T>,
@@ -771,7 +799,15 @@ async fn pull_image_into_sandbox<T: OciTransport>(
         nsec: 0,
     };
     if is_cowfs_snapshot {
-        pull_cowfs_snapshot(
+        let manifest_verified_signed = trust.is_some();
+        let allow_public = (manifest_verified_signed
+            && manifest_declares_public_unencrypted(&raw_manifest))
+            || (!manifest_verified_signed && allow_unsigned_dev);
+        let opts = OciPullOptions {
+            allow_public_unencrypted: allow_public,
+            ..OciPullOptions::default()
+        };
+        pull_cowfs_snapshot_with_options(
             client,
             &parsed.repo,
             &digest,
@@ -782,6 +818,7 @@ async fn pull_image_into_sandbox<T: OciTransport>(
             now,
             trust,
             allow_unsigned_dev,
+            opts,
         )
         .await?;
     } else {
@@ -824,24 +861,143 @@ async fn mount_oci_ro_input<T: OciTransport + 'static>(
     crypto: Option<cowtree::VolumeCryptoContext>,
 ) -> Result<Rc<MountBacking>, Errno> {
     let parsed = OciReference::parse(raw_ref).ok_or(Errno::EINVAL)?;
+    let explicit_encrypted = crypto
+        .as_ref()
+        .is_some_and(cowtree::VolumeCryptoContext::is_encrypted);
+    let (pinned_ref, manifest_verified_signed, raw_manifest) = if let Some(t) = trust {
+        let (verified_digest, _key_id) =
+            cowfs::verify_pqc_referrers(&client, &parsed.repo, &parsed.reference, t).await?;
+        let (fetched_digest, _mt, raw) =
+            client.get_manifest(&parsed.repo, &verified_digest).await?;
+        if fetched_digest != verified_digest {
+            return Err(Errno::EIO);
+        }
+        (verified_digest, true, raw)
+    } else if allow_unsigned_dev {
+        let (digest, _mt, raw) = client.get_manifest(&parsed.repo, &parsed.reference).await?;
+        (digest, false, raw)
+    } else {
+        return Err(Errno::EACCES);
+    };
+    // Production jobs (`!allow_unsigned_dev`) allow `public_unencrypted` snapshots ONLY when the
+    // Wave B ML-DSA-87 manifest signature verified AND the manifest explicitly carries
+    // `org.os.cowfs.encryption_mode == "public_unencrypted"` (never unannotated plaintext!).
+    // Explicit encrypted contexts always reject plaintext.
+    let allow_public_unencrypted = if explicit_encrypted {
+        false
+    } else if manifest_verified_signed {
+        manifest_declares_public_unencrypted(&raw_manifest)
+    } else {
+        allow_unsigned_dev
+    };
     let mut cfg = sandbox_cowfs_cfg();
     if let Some(ctx) = crypto {
         cfg = cfg.with_crypto(ctx);
     }
+    let opts = OciPullOptions {
+        allow_public_unencrypted,
+        ..OciPullOptions::default()
+    };
     let fs = Rc::new(
-        open_oci_snapshot_cowfs(
+        open_oci_snapshot_cowfs_with_options(
             client,
             &parsed.repo,
-            &parsed.reference,
+            &pinned_ref,
             cfg,
             trust,
             allow_unsigned_dev,
+            opts,
         )
         .await?,
     );
     Ok(Rc::new(
         MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs).with_ceilings(true, true),
     ))
+}
+
+/// Format and open a sandbox `/output` CowFS volume with explicit Wave E encryption metadata
+/// (never unannotated plaintext!).
+///
+/// - When `public_unencrypted == false` (production default): generates a fresh CSPRNG `LineageId`
+///   and 32-byte `VolumeDek` and formats an Option 2 encrypted volume (`COWE` v2 + `COWP` v2).
+/// - When `public_unencrypted == true` (explicit `allow_public_output` opt-in or local unsigned
+///   dev mode): formats with explicit `VolumeEncryptionMode::PublicUnencrypted` head metadata so
+///   staging still succeeds with `strict_encryption_policy = true`.
+async fn format_and_open_sandbox_output(
+    store: &Rc<SandboxCowStore>,
+    output_vol: VolumeId,
+    boot_ts: Timespec,
+    public_unencrypted: bool,
+) -> Result<Rc<CowFs<SandboxCowStore, SandboxCowStore>>, Errno> {
+    let output_ctx = if public_unencrypted {
+        cowtree::VolumeCryptoContext::public_unencrypted()
+    } else {
+        let lineage = cowtree::generate_lineage_id()?;
+        let dek = cowtree::VolumeDek::generate()?;
+        let mut keyring = cowtree::LineageKeyring::new();
+        keyring.insert(lineage, cowtree::KEY_EPOCH_INITIAL, dek)?;
+        cowtree::VolumeCryptoContext::encrypted_rw(
+            lineage,
+            cowtree::KEY_EPOCH_INITIAL,
+            std::sync::Arc::new(keyring),
+        )?
+    };
+    CowFs::format_volume_with_crypto(
+        &**store,
+        &**store,
+        output_vol.clone(),
+        0,
+        0,
+        0o755,
+        boot_ts,
+        None,
+        Some(&output_ctx),
+    )
+    .await?;
+    let fs = CowFs::open(
+        Rc::clone(store),
+        Rc::clone(store),
+        output_vol,
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        sandbox_cowfs_cfg().with_crypto(output_ctx),
+    )
+    .await?;
+    Ok(Rc::new(fs))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stage_sandbox_output<T: OciTransport>(
+    store: &SandboxCowStore,
+    output_fs: &CowFs<SandboxCowStore, SandboxCowStore>,
+    output_vol: &VolumeId,
+    oci_client: &OciClient<T>,
+    repo: &str,
+    staging_tag: &str,
+    attempt_annotation: &str,
+    output_public_unencrypted: bool,
+) -> Result<abi::registry::CowfsOciPushResp, Errno> {
+    output_fs.commit_tx_group().await?;
+    let mut opts = OciPushOptions::default();
+    if output_public_unencrypted {
+        // Explicit `PublicUnencrypted` head metadata is present, so `strict_encryption_policy`
+        // remains `true` (unannotated plaintext is still rejected).
+        opts.allow_public_unencrypted = true;
+    }
+    opts.extra_annotations.insert(
+        "org.os.kubelet.attempt".into(),
+        attempt_annotation.to_string(),
+    );
+    push_cowfs_snapshot(
+        store,
+        store,
+        output_vol,
+        None,
+        oci_client,
+        repo,
+        staging_tag,
+        opts,
+    )
+    .await
 }
 
 #[derive(Clone)]
@@ -860,7 +1016,7 @@ pub struct SandboxKernel {
     output_fs: Rc<CowFs<SandboxCowStore, SandboxCowStore>>,
     output_vol: VolumeId,
     oci_client: OciClient<SandboxOciTransport>,
-    allow_unsigned_dev: bool,
+    output_public_unencrypted: bool,
     wasm_bytes: Vec<u8>,
     argv: Vec<String>,
     env: Vec<String>,
@@ -971,20 +1127,15 @@ impl SandboxKernel {
             }
         }
 
-        CowFs::format_volume(&*store, &*store, output_vol.clone(), 0, 0, 0o755, boot_ts)
-            .await
-            .map_err(map_errno)?;
-        let output_fs = Rc::new(
-            CowFs::open(
-                Rc::clone(&store),
-                Rc::clone(&store),
-                output_vol.clone(),
-                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-                sandbox_cowfs_cfg(),
-            )
-            .await
-            .map_err(map_errno)?,
-        );
+        let output_public_unencrypted = cfg.allow_public_output || allow_unsigned_dev;
+        let output_fs = format_and_open_sandbox_output(
+            &store,
+            output_vol.clone(),
+            boot_ts,
+            output_public_unencrypted,
+        )
+        .await
+        .map_err(map_errno)?;
 
         // 2. Isolated `LocalProcessTable` (PID 1 only, `memory.max` + `pids.max` on `/`).
         let sb_instance = format!(
@@ -1431,7 +1582,7 @@ impl SandboxKernel {
             output_fs,
             output_vol,
             oci_client,
-            allow_unsigned_dev,
+            output_public_unencrypted,
             wasm_bytes: raw,
             argv: resolved.argv,
             env: env_vec,
@@ -1906,27 +2057,15 @@ impl SandboxKernel {
         staging_tag: &str,
         attempt_annotation: &str,
     ) -> Result<String, JsValue> {
-        self.output_fs.commit_tx_group().await.map_err(map_errno)?;
-        let mut opts = OciPushOptions::default();
-        if self.allow_unsigned_dev {
-            // Ephemeral local loopback unsigned-dev sandbox `/output` volumes are formatted
-            // unencrypted in memory without user volume DEKs; production runs stay fail-closed.
-            opts.allow_public_unencrypted = true;
-            opts.strict_encryption_policy = false;
-        }
-        opts.extra_annotations.insert(
-            "org.os.kubelet.attempt".into(),
-            attempt_annotation.to_string(),
-        );
-        let pushed = push_cowfs_snapshot(
-            &*self.store,
-            &*self.store,
+        let pushed = stage_sandbox_output(
+            &self.store,
+            &self.output_fs,
             &self.output_vol,
-            None,
             &self.oci_client,
             repo,
             staging_tag,
-            opts,
+            attempt_annotation,
+            self.output_public_unencrypted,
         )
         .await
         .map_err(map_errno)?;
@@ -1936,6 +2075,7 @@ impl SandboxKernel {
             "manifest_digest": pushed.manifest_digest,
             "media_type": pushed.media_type,
             "output_ref": format!("oci:{}@{}", pushed.repo, pushed.manifest_digest),
+            "encryption_mode": if self.output_public_unencrypted { "public_unencrypted" } else { "encrypted" },
         }))
         .map_err(|_| map_errno(Errno::EIO))
     }
@@ -1947,6 +2087,7 @@ impl SandboxKernel {
             let _ = self.vfs.close(1, f.kfd).await;
         }
         let _ = self.output_fs.close_clean().await;
+        self.output_fs.lock_and_purge_plaintext_caches();
         let _ = self.root_fs.close_clean().await;
     }
 }
@@ -2322,6 +2463,7 @@ mod store_tests {
             pids_max: default_pids_max(),
             trust_json,
             allow_unsigned_dev,
+            allow_public_output: false,
         }
     }
 
@@ -2552,6 +2694,270 @@ mod store_tests {
                 Some(&trust),
                 false,
                 Some(enc_ctx),
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+    }
+
+    #[test]
+    fn prod_sandbox_mounts_signed_public_input_rejects_unannotated_and_stages_encrypted_output() {
+        let ts = Timespec {
+            sec: 1_700_000_200,
+            nsec: 0,
+        };
+        let mut cred = Cred::root();
+        cred.umask = 0;
+        let mut wopts = vfs::OpenOptions::new();
+        wopts.write(true).create(true).truncate(true);
+        let mut ropts = vfs::OpenOptions::new();
+        ropts.read(true);
+
+        // 1. Build & push an explicitly annotated `public_unencrypted` input snapshot.
+        let pub_store = Rc::new(SandboxCowStore::default());
+        let pub_vol = VolumeId("pub-input".into());
+        let pub_fs = ready(format_and_open_sandbox_output(
+            &pub_store,
+            pub_vol.clone(),
+            ts,
+            true,
+        ))
+        .unwrap();
+        let (_, pfh) = ready(pub_fs.create(&cred, &pub_fs.root(), "hello.txt", 0o644, &wopts)).unwrap();
+        ready(pub_fs.write_at(&pfh, b"signed-public-dataset", vfs::WriteAt::Offset(0))).unwrap();
+        ready(pub_fs.release(&pfh)).unwrap();
+
+        let reg = Rc::new(MockOciReg::default());
+        let client = OciClient::new("http://mock.invalid", Rc::clone(&reg));
+        ready(stage_sandbox_output(
+            &pub_store,
+            &pub_fs,
+            &pub_vol,
+            &client,
+            "org/pub-in",
+            "v1",
+            "att-pub-1",
+            true,
+        ))
+        .unwrap();
+        let (pub_dig, pub_mt, pub_bytes) = ready(client.get_manifest("org/pub-in", "v1")).unwrap();
+        assert!(manifest_declares_public_unencrypted(&pub_bytes));
+        let (mut trust, key_id, pub_sig) = make_trust_and_sig(&[0x72u8; 32], &pub_bytes);
+
+        // Unsigned public_unencrypted snapshot MUST be rejected in production mode!
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/pub-in:v1",
+                Some(&trust),
+                false,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/pub-in:v1",
+                None,
+                false,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // Attach Wave B ML-DSA-87 signature -> production mount with `crypto = None` SUCCEEDS!
+        ready(cowfs::attach_pqc_signature(
+            &client,
+            "org/pub-in",
+            &pub_dig,
+            &pub_mt,
+            pub_bytes.len() as u64,
+            &pub_sig,
+        ))
+        .unwrap();
+        let mounted = ready(mount_oci_ro_input(
+            client.clone(),
+            "oci:org/pub-in:v1",
+            Some(&trust),
+            false,
+            None,
+        ))
+        .expect("signed public_unencrypted input must mount cleanly in production");
+        let ent = ready(mounted.fs.lookup(&cred, &mounted.fs.root(), "hello.txt")).unwrap();
+        let rfh = ready(mounted.fs.open(&cred, &ent.handle, &ropts)).unwrap();
+        let mut buf = vec![0u8; 64];
+        let n = ready(mounted.fs.read_at(&rfh, &mut buf, 0)).unwrap();
+        assert_eq!(&buf[..n], b"signed-public-dataset");
+
+        // Explicit encrypted context MUST still reject a signed `public_unencrypted` snapshot!
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let mut kr = cowtree::LineageKeyring::new();
+        kr.insert(lin, 1, dek).unwrap();
+        let enc_ctx =
+            cowtree::VolumeCryptoContext::encrypted_rw(lin, 1, std::sync::Arc::new(kr)).unwrap();
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/pub-in:v1",
+                Some(&trust),
+                false,
+                Some(enc_ctx),
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // Signed base CowFS image pull also accepts `public_unencrypted`.
+        let img_store = Rc::new(SandboxCowStore::default());
+        let (img_vol, img_snap) = ready(pull_image_into_sandbox(
+            &img_store,
+            &client,
+            "oci:org/pub-in:v1",
+            Some(&trust),
+            false,
+        ))
+        .expect("signed public_unencrypted CowFS base image pull succeeds");
+        assert!(ready(img_store.get_snapshot(&img_vol, &img_snap)).is_ok());
+
+        // Signed but UNANNOTATED legacy plaintext manifest MUST be rejected in production!
+        let mut unann_val: Value = serde_json::from_slice(&pub_bytes).unwrap();
+        unann_val
+            .as_object_mut()
+            .unwrap()
+            .get_mut("annotations")
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(COWFS_ENCRYPTION_MODE_ANNOTATION);
+        let unann_bytes = serde_json::to_vec(&unann_val).unwrap();
+        assert!(!manifest_declares_public_unencrypted(&unann_bytes));
+        let (unann_dig, _) =
+            ready(client.put_manifest("org/pub-in", "legacy", &pub_mt, &unann_bytes)).unwrap();
+        let (legacy_trust, _, legacy_sig) = make_trust_and_sig(&[0x73u8; 32], &unann_bytes);
+        ready(cowfs::attach_pqc_signature(
+            &client,
+            "org/pub-in",
+            &unann_dig,
+            &pub_mt,
+            unann_bytes.len() as u64,
+            &legacy_sig,
+        ))
+        .unwrap();
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/pub-in:legacy",
+                Some(&legacy_trust),
+                false,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // Revoked signer rejects signed `public_unencrypted` snapshot too.
+        trust.revoked.insert(key_id);
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/pub-in:v1",
+                Some(&trust),
+                false,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // 2. Production `/output` staging (`output_public_unencrypted = false`):
+        //    formats Option 2 encrypted with fresh CSPRNG DEK + LineageId and pushes cleanly
+        //    under strict default `OciPushOptions`!
+        let out_store = Rc::new(SandboxCowStore::default());
+        let out_vol = VolumeId("prod-output".into());
+        let out_fs = ready(format_and_open_sandbox_output(
+            &out_store,
+            out_vol.clone(),
+            ts,
+            false,
+        ))
+        .unwrap();
+        let (_, ofh) =
+            ready(out_fs.create(&cred, &out_fs.root(), "result.bin", 0o600, &wopts)).unwrap();
+        ready(out_fs.write_at(&ofh, b"confidential-job-result", vfs::WriteAt::Offset(0))).unwrap();
+        ready(out_fs.release(&ofh)).unwrap();
+        let pushed = ready(stage_sandbox_output(
+            &out_store,
+            &out_fs,
+            &out_vol,
+            &client,
+            "org/job-out",
+            "attempt-1",
+            "wl-1/1",
+            false,
+        ))
+        .expect("production encrypted sandbox /output staging must succeed");
+
+        let out_head = ready(out_store.read_head(&out_vol)).unwrap();
+        let out_enc = out_head
+            .encryption
+            .as_ref()
+            .expect("production /output must carry explicit VolumeEncryptionMeta");
+        assert_eq!(
+            out_enc.mode,
+            abi::remote_volume::VolumeEncryptionMode::Encrypted
+        );
+        assert_eq!(out_enc.key_epoch, cowtree::KEY_EPOCH_INITIAL);
+        assert!(cowtree::is_encrypted_envelope(
+            &ready(out_store.get_node(&out_head.root)).unwrap()
+        ));
+
+        let (_, _, staged_manifest_bytes) =
+            ready(client.get_manifest("org/job-out", &pushed.manifest_digest)).unwrap();
+        let staged_val: Value = serde_json::from_slice(&staged_manifest_bytes).unwrap();
+        let ann = staged_val["annotations"].as_object().unwrap();
+        assert_eq!(
+            ann.get(COWFS_ENCRYPTION_MODE_ANNOTATION)
+                .and_then(Value::as_str),
+            Some(cowfs::oci_snapshot::ENCRYPTION_MODE_ENCRYPTED)
+        );
+        assert_eq!(
+            ann.get(COWFS_KEY_EPOCH_ANNOTATION).and_then(Value::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            ann.get(COWFS_ORIGIN_LINEAGE_ID_ANNOTATION)
+                .and_then(Value::as_str),
+            Some(out_enc.origin_lineage_id.to_hex().as_str())
+        );
+        assert_eq!(
+            ann.get("org.os.kubelet.attempt").and_then(Value::as_str),
+            Some("wl-1/1")
+        );
+
+        // And an unkeyed caller (`crypto = None`) MUST NOT mount the staged encrypted output!
+        let (out_dig, out_mt, out_mbytes) =
+            ready(client.get_manifest("org/job-out", "attempt-1")).unwrap();
+        let (out_trust, _, out_sig) = make_trust_and_sig(&[0x74u8; 32], &out_mbytes);
+        ready(cowfs::attach_pqc_signature(
+            &client,
+            "org/job-out",
+            &out_dig,
+            &out_mt,
+            out_mbytes.len() as u64,
+            &out_sig,
+        ))
+        .unwrap();
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client,
+                "oci:org/job-out:attempt-1",
+                Some(&out_trust),
+                false,
+                None,
             ))
             .err(),
             Some(Errno::EACCES)

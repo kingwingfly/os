@@ -11,6 +11,8 @@ import {
   ML_DSA_87_SEED_BYTES,
   ML_KEM_1024_PK_BYTES,
   ML_KEM_1024_SEED_BYTES,
+  openLineageKeyringV2,
+  sealLineageKeyringV2,
   VAULT_HOST_RPCS,
   VAULT_SYNC_CHANNEL,
   VOLUME_DEK_BYTES,
@@ -738,6 +740,317 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     });
     assert.deepEqual(recovered, dek1);
     recovered.fill(0);
+  });
+
+  await t.test('COWK v2 pure-WebCrypto keyring matches Rust cowtree::LineageKeyring::open_keyring byte-for-byte', async () => {
+    // Deterministic cross-language golden vector verified against `cowtree::LineageKeyring::open_keyring`
+    // in `crates/client-kernel/src/remote_volume_bridge.rs` (`b2_post_rotation_mount_unwraps_new_epoch_wrap_and_opens_js_cowk_v2_keyring`).
+    const linA = '11'.repeat(16);
+    const linB = '22'.repeat(16);
+    const dekAnc = new Uint8Array(32).fill(0xc3);
+    const dekE1 = new Uint8Array(32).fill(0xa1);
+    const dekE2 = new Uint8Array(32).fill(0xb2);
+    const fixedNonce = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const expectedHex = '434f574b020102030405060708090a0b0c000000b05cd1bfcedc6b280d1ca787c261d2423ed1879359150b8affc16d4501ac17dc76cc6f9f5dc8b4df7fed8a30d2dd4de958f3f5109018f1e39a7703cda1a0cf82350c001b02940e947fbe2106cd71981033057ad5e2954172eab446093671fa95cdf223c47820970fb87767b8b1327ad4d0af12d5c5dab698c97615bd75cf6f0c9348e33bfeb2c4a4afe1f2f93b5ba212ec0bac53784e2e7b3dfda5a493258f6866537b6ae0217cfae9546c7d503ff24f2e';
+
+    // Deliberately pass unsorted input entries; sealer must emit canonical ascending `(lineage, epoch)`.
+    const sealed = await sealLineageKeyringV2(
+      [
+        { lineageHex: linB, epoch: 2, dekBytes: dekE2 },
+        { lineageHex: linA, epoch: 5, dekBytes: dekAnc },
+        { lineageHex: linB, epoch: 1, dekBytes: dekE1 },
+      ],
+      linB,
+      2,
+      dekE2,
+      cryptoApi,
+      { nonceOverride: fixedNonce },
+    );
+    assert.equal(sealed.byteLength, 197);
+    assert.equal(Buffer.from(sealed).toString('hex'), expectedHex);
+
+    const opened = await openLineageKeyringV2(sealed, linB, 2, dekE2, cryptoApi);
+    assert.equal(opened.length, 3);
+    assert.equal(opened[0].lineageHex, linA);
+    assert.equal(opened[0].epoch, 5);
+    assert.deepEqual(opened[0].dekBytes, dekAnc);
+    assert.equal(opened[1].lineageHex, linB);
+    assert.equal(opened[1].epoch, 1);
+    assert.deepEqual(opened[1].dekBytes, dekE1);
+    assert.equal(opened[2].lineageHex, linB);
+    assert.equal(opened[2].epoch, 2);
+    assert.deepEqual(opened[2].dekBytes, dekE2);
+    for (const item of opened) item.dekBytes.fill(0);
+
+    // Wrong epoch, wrong lineage, wrong DEK, and single-bit ciphertext tamper all fail closed.
+    await assert.rejects(() => openLineageKeyringV2(sealed, linB, 1, dekE2, cryptoApi));
+    await assert.rejects(() => openLineageKeyringV2(sealed, linA, 2, dekE2, cryptoApi));
+    await assert.rejects(() => openLineageKeyringV2(sealed, linB, 2, dekE1, cryptoApi));
+    const tampered = new Uint8Array(sealed);
+    tampered[tampered.byteLength - 1] ^= 0x01;
+    await assert.rejects(() => openLineageKeyringV2(tampered, linB, 2, dekE2, cryptoApi));
+
+    // Zero lineage and duplicate (lineage, epoch) entries fail closed.
+    await assert.rejects(
+      () => sealLineageKeyringV2([{ lineageHex: '00'.repeat(16), epoch: 1, dekBytes: dekE1 }], linB, 2, dekE2, cryptoApi),
+      err => err?.errno === 'EINVAL',
+    );
+    await assert.rejects(
+      () => sealLineageKeyringV2([
+        { lineageHex: linB, epoch: 1, dekBytes: dekE1 },
+        { lineageHex: linB, epoch: 1, dekBytes: dekE1 },
+      ], linB, 2, dekE2, cryptoApi),
+      err => err?.errno === 'EINVAL',
+    );
+  });
+
+  await t.test('B2 vault_prepare_volume_handoffs wraps fresh epoch DEK to new ML-KEM + active members (never old_kem_kid) with zero DEK leakage', async () => {
+    assert.equal(VAULT_HOST_RPCS.has('vault_prepare_volume_handoffs'), true);
+    const rotHost = createVaultHost({ cryptoApi, wasmModule: realWasm });
+    t.after(() => rotHost.close());
+
+    // Locked vault fails closed with EACCES.
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: 'stg-missing', volumes: [] }),
+      err => err?.errno === 'EACCES' && err?.code === 'vault_locked',
+    );
+
+    const { pub: enrolled } = await enrollAndUnlock(rotHost, 'u_rot_b2', 'Rot-Pass-1!');
+    const oldId = rotHost.getPublicVolumeIdentity();
+    const oldBundleSnap = rotHost._debugGetBundleCopyForTests();
+
+    const parentLin = 'a0'.repeat(16);
+    const childLin = 'b1'.repeat(16);
+    const parentDek = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+    const childEpoch1Dek = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+    const soloLin = 'c2'.repeat(16);
+    const soloEpoch1Dek = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+
+    const existingChildKeyring = await sealLineageKeyringV2(
+      [
+        { lineageHex: parentLin, epoch: 5, dekBytes: parentDek },
+        { lineageHex: childLin, epoch: 1, dekBytes: childEpoch1Dek },
+      ],
+      childLin,
+      1,
+      childEpoch1Dek,
+      cryptoApi,
+    );
+    const childOldWrap = await rotHost.wrapVolumeDek({
+      dekBytes: childEpoch1Dek,
+      originLineageIdHex: childLin,
+      keyEpoch: 1,
+      recipientEkB64: oldId.ml_kem_1024_pk_b64,
+    });
+    const soloOldWrap = await rotHost.wrapVolumeDek({
+      dekBytes: soloEpoch1Dek,
+      originLineageIdHex: soloLin,
+      keyEpoch: 1,
+      recipientEkB64: oldId.ml_kem_1024_pk_b64,
+    });
+
+    // Wrong stage kind (enrollment stage) must be rejected.
+    const wrongStage = await rotHost.handleRpc('vault_prepare_enrollment', {
+      userId: 'u_other_kind',
+      password: 'Other-Pass-1!',
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+        stageId: wrongStage.stageId,
+        volumes: [],
+      }),
+      err => err?.errno === 'ESTALE',
+    );
+    await rotHost.handleRpc('vault_discard_staged', { stageId: wrongStage.stageId });
+
+    // Stage identity rotation while old bundle remains unlocked in Worker memory!
+    const recoverySaltB64 = enrolled.recovery_salt_b64;
+    const prep = await rotHost.handleRpc('vault_prepare_rotation', {
+      userId: enrolled.user_id,
+      password: 'Rot-Pass-1!',
+      recoveryKey: enrolled.recovery_key_display,
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      recoverySaltB64,
+      newKeyVersion: 2,
+    });
+    const newKemPkB64 = prep.rotated.ml_kem_1024_pk_b64;
+    const newKemKidHex = await sha384Hex(b64urlDecode(newKemPkB64));
+    assert.notEqual(newKemKidHex, oldId.recipient_kid_hex);
+
+    // Mismatched expectedNewKemPkB64 fails closed.
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+        stageId: prep.stageId,
+        expectedNewKemPkB64: oldId.ml_kem_1024_pk_b64,
+        volumes: [],
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+
+    const revGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_revoked_b2', 'Rev-Pass-1!');
+    revGen.bundle_bytes.fill(0);
+    const revokedMember = JSON.parse(revGen.public_json);
+    const revokedKemKid = await sha384Hex(b64urlDecode(revokedMember.ml_kem_1024_pk_b64));
+
+    const resp = await rotHost.handleRpc('vault_prepare_volume_handoffs', {
+      stageId: prep.stageId,
+      expectedEpoch: prep.epoch,
+      expectedNewKemPkB64: newKemPkB64,
+      volumes: [
+        {
+          tenant: 'u42',
+          volume_id: 'home',
+          populated: true,
+          meta: {
+            mode: 'encrypted',
+            origin_lineage_id: soloLin,
+            key_epoch: 1,
+            min_write_epoch: 1,
+            rekey_required: false,
+            ancestor_lineages: [],
+          },
+          wrap_json: soloOldWrap.wrap_json,
+          expected_granter_vk_b64: oldId.ml_dsa_87_pk_b64,
+          sealed_keyring: [],
+          members: [
+            { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+          ],
+        },
+        {
+          tenant: 'org-shared',
+          volume_id: 'project-fork',
+          populated: true,
+          meta: {
+            mode: 'encrypted',
+            origin_lineage_id: childLin,
+            key_epoch: 1,
+            min_write_epoch: 2,
+            rekey_required: true,
+            ancestor_lineages: [parentLin],
+          },
+          wraps: [childOldWrap],
+          sealed_keyring_b64: b64urlEncode(existingChildKeyring),
+          members: [
+            { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+            { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex },
+            { ml_kem_1024_pk_b64: revokedMember.ml_kem_1024_pk_b64, kem_kid_hex: revokedKemKid, revoked: true },
+          ],
+          granters: [
+            { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+          ],
+        },
+        {
+          tenant: 'u42',
+          volume_id: 'empty-vol',
+          populated: false,
+          meta: { mode: 'encrypted', origin_lineage_id: 'd3'.repeat(16), key_epoch: 1, min_write_epoch: 1 },
+          wraps: [],
+        },
+      ],
+    });
+
+    assert.equal(resp.workerAck, true);
+    assert.equal(resp.volume_handoffs.length, 2);
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0, 'all raw DEK/seed buffers must be released and zeroized');
+
+    // Duplicate target rejection + zero leaked transient buffers.
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+        stageId: prep.stageId,
+        volumes: [
+          { tenant: 'u42', volume_id: 'home', meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 }, wrap_json: soloOldWrap.wrap_json },
+          { tenant: 'u42', volume_id: 'home', meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 }, wrap_json: soloOldWrap.wrap_json },
+        ],
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
+
+    // Commit staged replacement identity inside Worker!
+    const committed = await rotHost.handleRpc('vault_commit_staged', {
+      stageId: prep.stageId,
+      expectedEpoch: prep.epoch,
+      persistReload: false,
+      serverEcho: {
+        user_id: enrolled.user_id,
+        key_version: 2,
+        ml_kem_1024_pk_b64: prep.rotated.ml_kem_1024_pk_b64,
+        ml_dsa_87_pk_b64: prep.rotated.ml_dsa_87_pk_b64,
+        pw_wrapped_keys: prep.rotated.pw_wrapped_keys,
+      },
+    });
+    assert.equal(committed.unlocked, true);
+    assert.equal(rotHost.getPublicVolumeIdentity().recipient_kid_hex, newKemKidHex);
+
+    // Verify `home` handoff: only `newKemKidHex` (NEVER `old_kem_kid`), signed by old ML-DSA-87, unwraps under new identity!
+    const homeH = resp.volume_handoffs[0];
+    assert.equal(homeH.tenant, 'u42');
+    assert.equal(homeH.volume_id, 'home');
+    assert.equal(homeH.update.origin_lineage_id, soloLin);
+    assert.equal(homeH.update.new_key_epoch, 2);
+    assert.deepEqual(homeH.update.wraps.map(w => w.recipient_kid_hex), [newKemKidHex]);
+    assert.equal(homeH.update.wraps[0].granter_kid_hex, oldId.granter_kid_hex);
+    const homeNewDek = await rotHost.unwrapVolumeDek({
+      wrapJson: homeH.update.wraps[0].wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: soloLin,
+      expectedKeyEpoch: 2,
+    });
+    assert.notDeepEqual(homeNewDek, soloEpoch1Dek, 'handoff must mint a fresh epoch-2 DEK');
+    const homeKr = await openLineageKeyringV2(Uint8Array.from(homeH.update.sealed_keyring), soloLin, 2, homeNewDek, cryptoApi);
+    assert.equal(homeKr.length, 2);
+    assert.deepEqual(homeKr[0], { lineageHex: soloLin, epoch: 1, dekBytes: soloEpoch1Dek });
+    assert.deepEqual(homeKr[1], { lineageHex: soloLin, epoch: 2, dekBytes: homeNewDek });
+
+    // Verify `project-fork` handoff: targets `newKemKidHex` + `bobId` (excludes old & revoked!), shares dek_commit_b64, preserves parent epoch 5 + epoch 1 + new epoch 2!
+    const forkH = resp.volume_handoffs[1];
+    assert.equal(forkH.tenant, 'org-shared');
+    assert.equal(forkH.volume_id, 'project-fork');
+    assert.equal(forkH.update.new_key_epoch, 2);
+    assert.deepEqual(
+      forkH.update.wraps.map(w => w.recipient_kid_hex).sort(),
+      [newKemKidHex, bobId.recipient_kid_hex].sort(),
+    );
+    assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === oldId.recipient_kid_hex), false);
+    assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === revokedKemKid), false);
+    const newOwnerWrap = forkH.update.wraps.find(w => w.recipient_kid_hex === newKemKidHex);
+    const bobWrap = forkH.update.wraps.find(w => w.recipient_kid_hex === bobId.recipient_kid_hex);
+    assert.equal(JSON.parse(newOwnerWrap.wrap_json).dek_commit_b64, JSON.parse(bobWrap.wrap_json).dek_commit_b64);
+
+    const forkNewDek = await rotHost.unwrapVolumeDek({
+      wrapJson: newOwnerWrap.wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: childLin,
+      expectedKeyEpoch: 2,
+    });
+    const bobNewDek = await bobHost.unwrapVolumeDek({
+      wrapJson: bobWrap.wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: childLin,
+      expectedKeyEpoch: 2,
+    });
+    assert.deepEqual(bobNewDek, forkNewDek);
+    const forkKr = await openLineageKeyringV2(Uint8Array.from(forkH.update.sealed_keyring), childLin, 2, forkNewDek, cryptoApi);
+    assert.equal(forkKr.length, 3);
+    assert.deepEqual(forkKr[0], { lineageHex: parentLin, epoch: 5, dekBytes: parentDek });
+    assert.deepEqual(forkKr[1], { lineageHex: childLin, epoch: 1, dekBytes: childEpoch1Dek });
+    assert.deepEqual(forkKr[2], { lineageHex: childLin, epoch: 2, dekBytes: forkNewDek });
+
+    // Confirm zero plaintext DEKs or old/new seeds appear anywhere in the returned RPC JSON!
+    const serializedResp = JSON.stringify(resp);
+    for (const secret of [oldBundleSnap.subarray(0, 32), parentDek, childEpoch1Dek, soloEpoch1Dek, homeNewDek, forkNewDek]) {
+      assert.equal(serializedResp.includes(b64urlEncode(secret)), false, 'secret base64url leaked in RPC response');
+      assert.equal(serializedResp.includes(Buffer.from(secret).toString('hex')), false, 'secret hex leaked in RPC response');
+    }
+
+    oldBundleSnap.fill(0);
+    parentDek.fill(0);
+    childEpoch1Dek.fill(0);
+    soloEpoch1Dek.fill(0);
+    homeNewDek.fill(0);
+    forkNewDek.fill(0);
+    bobNewDek.fill(0);
+    for (const e of [...homeKr, ...forkKr]) e.dekBytes.fill(0);
   });
 
   dek1.fill(0);

@@ -35,6 +35,8 @@ import {
   createVaultHost,
   createKernelRemoteSyncHandler,
   executeKernelCloudSignOut,
+  openLineageKeyringV2,
+  sealLineageKeyringV2,
 } from '../web/kernel/vault-host.js';
 import {
   showOneTimeSecretDialog,
@@ -323,6 +325,9 @@ function createMockCloudAuthServer(wasmMod, {
   };
 
   const applyEcho = (route, payload) => (typeof mutateEcho === 'function' ? mutateEcho(route, { ...payload }) : payload);
+  const rotationVolumesByUser = new Map();
+  let rotationVolumesStatusOverride = null;
+  let lastSubmittedVolumeHandoffs = null;
 
   const fetchFn = async (url, init = {}) => {
     const path = new URL(url, origin).pathname;
@@ -761,6 +766,17 @@ function createMockCloudAuthServer(wasmMod, {
       return makeResponse(200, { ok: true });
     }
 
+    if (method === 'GET' && path === '/api/cloud-auth/rotation-volumes') {
+      if (!currentSession) return makeResponse(401, { error: 'not signed in' });
+      if (rotationVolumesStatusOverride !== null) {
+        return makeResponse(rotationVolumesStatusOverride, { error: 'rotation volumes unavailable' });
+      }
+      const user = users.get(currentSession.username);
+      if (!user || user.keyless) return makeResponse(200, { ok: true, volumes: [] });
+      const vols = rotationVolumesByUser.get(user.username) ?? [];
+      return makeResponse(200, { ok: true, volumes: structuredClone(vols) });
+    }
+
     if (method === 'POST' && path === '/api/cloud-auth/rotate-identity') {
       if (!currentSession) return makeResponse(401, { error: 'not signed in' });
       const ch = challenges.get(parsedBody.challenge_id);
@@ -782,6 +798,7 @@ function createMockCloudAuthServer(wasmMod, {
       user.ml_dsa_87_pk_b64 = parsedBody.ml_dsa_87_pk_b64;
       user.pw_wrapped_keys = parsedBody.pw_wrapped_keys;
       user.recovery_wrapped_keys = parsedBody.recovery_wrapped_keys;
+      lastSubmittedVolumeHandoffs = parsedBody.volume_handoffs ?? [];
       // M4: rotate-identity rotates active session!
       const sess = mintSession(user);
       return makeResponse(200, applyEcho('rotate-identity', {
@@ -825,6 +842,15 @@ function createMockCloudAuthServer(wasmMod, {
     },
     clearSession() {
       currentSession = null;
+    },
+    setRotationVolumes(username, volumes) {
+      rotationVolumesByUser.set(username, volumes);
+    },
+    setRotationVolumesStatus(statusCode) {
+      rotationVolumesStatusOverride = statusCode;
+    },
+    getLastVolumeHandoffs() {
+      return lastSubmittedVolumeHandoffs;
     },
   };
 }
@@ -4753,6 +4779,227 @@ test('Final 8 surgical fixes: sibling vault-locked purge, startLockEpoch, strict
     !rotSlice.includes('cloudStatus().catch(() => null)') && rotSlice.includes('cloudSignOutKernel().catch'),
     'Item 8 (M4): handleSessionRotated must detach kernel and throw when cloudStatus() fails',
   );
+});
+
+// ---------------------------------------------------------------------------
+// Wave E B2: pqcRotateIdentity automatically fetches rotation volumes, prepares
+// Worker-only signed volume_handoffs (zero DEKs/seeds on main page), and fails
+// closed when vault is locked or /rotation-volumes errors.
+// ---------------------------------------------------------------------------
+test('Wave E B2: pqcRotateIdentity builds & submits signed volume_handoffs and fails closed when locked', async () => {
+  const mod = await loadPqcAuth();
+  const server = createMockCloudAuthServer(mod);
+  const storage = createMockStorage();
+  const kernel = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: createMockIdbFactory(),
+  });
+  try {
+    const reg = await pqcCloudRegister('rot_owner', 'RotOwner-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    });
+    const oldId = kernel.host.getPublicVolumeIdentity();
+    const oldSeeds = kernel.getBundleSnapshot();
+    const userRec = server.users.get('rot_owner');
+    const personalTenant = `u${userRec.uid}`;
+
+    const lineageHex = 'f1'.repeat(16);
+    const epoch1Dek = new Uint8Array(randomBytes(32));
+    const oldWrap = await kernel.host.wrapVolumeDek({
+      dekBytes: epoch1Dek,
+      originLineageIdHex: lineageHex,
+      keyEpoch: 1,
+      recipientEkB64: oldId.ml_kem_1024_pk_b64,
+    });
+    const epoch1Keyring = await sealLineageKeyringV2(
+      [{ lineageHex, epoch: 1, dekBytes: epoch1Dek }],
+      lineageHex,
+      1,
+      epoch1Dek,
+      globalThis.crypto,
+    );
+
+    server.setRotationVolumes('rot_owner', [
+      {
+        tenant: personalTenant,
+        volume_id: 'home',
+        head_epoch: 3,
+        populated: true,
+        sole_owner: true,
+        meta: {
+          mode: 'encrypted',
+          origin_lineage_id: lineageHex,
+          key_epoch: 1,
+          min_write_epoch: 1,
+          rekey_required: false,
+          ancestor_lineages: [],
+        },
+        wraps: [oldWrap],
+        sealed_keyring_b64: encodeBase64Url(epoch1Keyring),
+        members: [
+          {
+            uid: userRec.uid,
+            user_id: reg.user_id,
+            principal_kind: 'user',
+            key_version: 1,
+            ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64,
+            kem_kid_hex: oldId.recipient_kid_hex,
+            ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64,
+            dsa_kid_hex: oldId.granter_kid_hex,
+          },
+        ],
+        granters: [
+          {
+            uid: userRec.uid,
+            user_id: reg.user_id,
+            principal_kind: 'user',
+            ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64,
+            dsa_kid_hex: oldId.granter_kid_hex,
+            active: true,
+          },
+        ],
+      },
+      {
+        tenant: personalTenant,
+        volume_id: 'scratch-empty',
+        head_epoch: 0,
+        populated: false,
+        sole_owner: true,
+        meta: {
+          mode: 'encrypted',
+          origin_lineage_id: 'e2'.repeat(16),
+          key_epoch: 1,
+          min_write_epoch: 1,
+          rekey_required: false,
+          ancestor_lineages: [],
+        },
+        wraps: [],
+        sealed_keyring_b64: null,
+        members: [],
+        granters: [],
+      },
+    ]);
+
+    // 1. Server 500 on GET /api/cloud-auth/rotation-volumes MUST fail closed without rotating!
+    server.setRotationVolumesStatus(500);
+    const reqsBefore500 = server.requests.length;
+    await assert.rejects(() => pqcRotateIdentity('rot_owner', 'RotOwner-Pass-1!', reg.recovery_key_display, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    }));
+    assert.equal(
+      server.requests.slice(reqsBefore500).some(r => r.path === '/api/cloud-auth/rotate-identity' || r.path === '/api/cloud-auth/challenge'),
+      false,
+      'Must fail closed before issuing challenge or posting rotate-identity when /rotation-volumes fails',
+    );
+    server.setRotationVolumesStatus(null);
+
+    // 2. Locked vault with populated personal encrypted volume MUST fail closed unless opted out!
+    await pqcLockVault({ kernelPort: kernel, wipeIdb: false, broadcast: false });
+    const reqsBeforeLocked = server.requests.length;
+    await assert.rejects(
+      () => pqcRotateIdentity('rot_owner', 'RotOwner-Pass-1!', reg.recovery_key_display, {
+        origin: server.origin,
+        fetchFn: server.fetchFn,
+        kernelPort: kernel,
+        storage,
+        idleLockMs: 0,
+      }),
+      err => err?.code === 'vault_locked' && /vault is locked/i.test(err.message),
+    );
+    assert.equal(
+      server.requests.slice(reqsBeforeLocked).some(r => r.path === '/api/cloud-auth/rotate-identity' || r.path === '/api/cloud-auth/challenge'),
+      false,
+      'Locked vault must fail closed before wasting challenge or posting rotate-identity',
+    );
+
+    // 3. Re-unlock vault -> pqcRotateIdentity automatically fetches rotation volumes, prepares
+    //    signed volume_handoffs inside Worker, submits them, and commits new rotated identity!
+    await pqcUnlockVault('rot_owner', 'RotOwner-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    });
+    const rotRes = await pqcRotateIdentity('rot_owner', 'RotOwner-Pass-1!', reg.recovery_key_display, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    });
+    assert.equal(rotRes.new_key_version, 2);
+    assert.equal(rotRes.vault.unlocked, true);
+
+    const newId = kernel.host.getPublicVolumeIdentity();
+    const newSeeds = kernel.getBundleSnapshot();
+    assert.notEqual(newId.recipient_kid_hex, oldId.recipient_kid_hex);
+
+    const submitted = server.getLastVolumeHandoffs();
+    assert.equal(submitted.length, 1, 'populated volume gets handoff while empty volume is skipped');
+    const h = submitted[0];
+    assert.deepEqual(Object.keys(h).sort(), ['tenant', 'update', 'volume_id']);
+    assert.equal(h.tenant, personalTenant);
+    assert.equal(h.volume_id, 'home');
+    assert.equal(h.update.origin_lineage_id, lineageHex);
+    assert.equal(h.update.new_key_epoch, 2);
+    assert.deepEqual(h.update.wraps.map(w => w.recipient_kid_hex), [newId.recipient_kid_hex]);
+    assert.equal(h.update.wraps[0].granter_kid_hex, oldId.granter_kid_hex);
+    assert.ok(Array.isArray(h.update.sealed_keyring) && h.update.sealed_keyring.length > 41);
+
+    // Next-mount simulation: unwrap epoch-2 wrap using the NEW rotated ML-KEM-1024 identity
+    // (verified against the OLD historical ML-DSA-87 public key) and recover BOTH epochs!
+    const epoch2Dek = await kernel.host.unwrapVolumeDek({
+      wrapJson: h.update.wraps[0].wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: lineageHex,
+      expectedKeyEpoch: 2,
+    });
+    assert.notDeepEqual(epoch2Dek, epoch1Dek);
+    const recoveredKr = await openLineageKeyringV2(
+      Uint8Array.from(h.update.sealed_keyring),
+      lineageHex,
+      2,
+      epoch2Dek,
+      globalThis.crypto,
+    );
+    assert.equal(recoveredKr.length, 2);
+    assert.deepEqual(recoveredKr[0].dekBytes, epoch1Dek);
+    assert.deepEqual(recoveredKr[1].dekBytes, epoch2Dek);
+
+    // Zero raw DEKs or old/new identity seeds crossed RPC boundary or return value!
+    assertNoSeedMaterial(rotRes, [oldSeeds, newSeeds, epoch1Dek, epoch2Dek], 'pqcRotateIdentity B2 return');
+    assertNoSeedMaterial(kernel.calls, [oldSeeds, newSeeds, epoch1Dek, epoch2Dek], 'pqcRotateIdentity B2 RPC trace');
+    assert.equal(kernel.host._debugActiveTransientBufferCountForTests(), 0);
+
+    // 4. Explicit `allowUnmigratedPersonalVolumes: true` succeeds even when vault is locked.
+    await pqcLockVault({ kernelPort: kernel, wipeIdb: false, broadcast: false });
+    const optOutRes = await pqcRotateIdentity('rot_owner', 'RotOwner-Pass-1!', reg.recovery_key_display, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+      allowUnmigratedPersonalVolumes: true,
+    });
+    assert.equal(optOutRes.new_key_version, 3);
+    assert.deepEqual(server.getLastVolumeHandoffs(), []);
+
+    epoch1Dek.fill(0);
+    epoch2Dek.fill(0);
+    for (const item of recoveredKr) item.dekBytes.fill(0);
+  } finally {
+    kernel.close();
+  }
 });
 
 
