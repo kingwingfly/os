@@ -1078,6 +1078,13 @@ fn run(
         | Call::Discard { .. }
         | Call::Fchmod { .. }
         | Call::Ioctl { .. }) => {
+            let fchmod_snd = match &call {
+                Call::Fchmod { fd, .. } => sid
+                    .and_then(|s| db.fd(s, fd.number()))
+                    .and_then(|f| f.device)
+                    .filter(|d| d.starts_with("/dev/snd/")),
+                _ => None,
+            };
             let chmod_fd = match &call {
                 Call::Fchmod { fd, .. } if session.fd_epoch.is_some() => Some(fd.number()),
                 _ => None,
@@ -1096,6 +1103,9 @@ fn run(
                 session.fs_auth(),
                 call,
             )?;
+            if let Some(dev_path) = fchmod_snd {
+                crate::dev::snd::notify_acl_changed(db, &dev_path);
+            }
             if let Some(fd) = chmod_fd {
                 let ino = db
                     .fd(sid.ok_or(Errno::EBADF)?, fd)
@@ -1120,7 +1130,24 @@ fn run(
             }
             Ok(value)
         }
-        call => kernel::call(db, process, call),
+        call => {
+            let acl_snd = match &call {
+                Call::Chmod { path, .. }
+                | Call::Chown { path, .. }
+                | Call::Setxattr { path, .. }
+                | Call::Removexattr { path, .. }
+                    if path.starts_with("/dev/snd/") =>
+                {
+                    Some(path.clone())
+                }
+                _ => None,
+            };
+            let out = kernel::call(db, process, call)?;
+            if let Some(dev_path) = acl_snd {
+                crate::dev::snd::notify_acl_changed(db, &dev_path);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1330,13 +1357,16 @@ struct Asked {
 
 /// What a networked request was decided to be, before Realtime is asked.
 enum Plan {
-    /// Send the sound a descriptor writes.
-    Publish,
-    /// Hear a sound: its speaker's session and track, and what it is.
+    /// Send the sound a descriptor writes, with mandatory RFC 9605 SFrame `0x0005` metadata.
+    Publish {
+        sframe: crate::dev::snd::SFrameMeta,
+    },
+    /// Hear a sound: its speaker's session, track, pinned SFrame metadata, and what it is.
     Listen {
         speaker: String,
         track: String,
         version: String,
+        sframe: crate::dev::snd::SFrameMeta,
         /// The session listening, which alone answers.
         sid: String,
     },
@@ -1403,17 +1433,19 @@ async fn networked(
                 Ok(match (op, rdev.as_str()) {
                     (abi::SND_PUBLISH, "snd") => {
                         dev::snd::may_publish(&request)?;
-                        Plan::Publish
+                        let sframe = dev::snd::parse_sframe_meta(&arg, &request.device.name)?;
+                        Plan::Publish { sframe }
                     }
                     (abi::SND_LISTEN, "snd") => {
                         if request.flags & abi::O_ACCMODE == abi::O_WRONLY {
                             return Err(Errno::EBADF.into());
                         }
-                        let (speaker, track) = dev::snd::heard(&request.device)?;
+                        let (speaker, track, sframe) = dev::snd::heard(&request.device)?;
                         Plan::Listen {
                             speaker,
                             track,
                             version: dev::version(&request.device),
+                            sframe,
                             sid: sid.clone(),
                         }
                     }
@@ -1443,7 +1475,7 @@ async fn networked(
     }?;
     let unreached = |why: String| Error::because(Errno::EIO, why);
     match decided {
-        Plan::Publish => {
+        Plan::Publish { sframe } => {
             let mid = arg["mid"].as_str().unwrap_or_default().to_string();
             let (session, answer) = realtime::publish(env, &sdp(&arg)?, &mid)
                 .await
@@ -1452,8 +1484,9 @@ async fn networked(
                 let made = (|| {
                     let acting = asker.of(db)?;
                     let sid = acting.sid.clone().ok_or(Errno::EBADF)?;
-                    let request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
-                    dev::snd::published(db, &request, &session)
+                    let mut request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
+                    request.ns = asker.namespace();
+                    dev::snd::published(db, &request, &session, sframe)
                 })();
                 let commit = made.is_ok();
                 (made, commit)
@@ -1467,6 +1500,7 @@ async fn networked(
             speaker,
             track,
             version,
+            sframe,
             sid,
         } => {
             let (session, offer) = realtime::pull(env, &speaker, &track)
@@ -1482,7 +1516,12 @@ async fn networked(
                 ((), true)
             })
             .map_err(io)?;
-            Ok(json!({ "session": session, "sdp": offer, "version": version }))
+            Ok(json!({
+                "session": session,
+                "sdp": offer,
+                "version": version,
+                "sframe": sframe,
+            }))
         }
         Plan::Answer { session } => {
             realtime::answer(env, &session, &sdp(&arg)?)

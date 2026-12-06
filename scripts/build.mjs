@@ -433,11 +433,23 @@ await build({
     ...pqcAuthDefine,
   },
 });
+await build({
+  absWorkingDir: root,
+  entryPoints: { 'sframe-transform': 'web/gui/sframe-transform.js' },
+  bundle: true,
+  format: 'esm',
+  outdir: out,
+  minify: true,
+});
+const sframeWorkerSha384 = await fileSha384('sframe-transform.js');
+const sframeWorkerV = sframeWorkerSha384.slice(0, 16);
 const vaultWorkerV = await fileVersion('vault-worker.js');
 const clientKernelWorkerV = await fileVersion('client-kernel.js');
 const pageWorkerDefine = {
   __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV),
   __OS_VAULT_WORKER_V__: JSON.stringify(vaultWorkerV),
+  __OS_SFRAME_WORKER_V__: JSON.stringify(sframeWorkerV),
+  __OS_SFRAME_WORKER_SHA384__: JSON.stringify(sframeWorkerSha384),
   ...pqcVerifyDefine,
   ...pqcAuthDefine,
   ...pqcTunnelDefine,

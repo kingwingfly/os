@@ -1,12 +1,40 @@
 // Blind host media, live-sound, speaker-popup, and `/api/events` transport broker (`#64` `L6c-2`).
 //
 // Replaces `web/dev.mjs`, `web/sound.mjs`, and `web/record.mjs`.
-// Owns browser-only Window APIs (`RTCPeerConnection`, `navigator.mediaDevices.getUserMedia`,
-// `MediaRecorder`, `#listening` `<audio>` elements, `BroadcastChannel('os-present')`,
-// `window.open('/?speaker=...')`, and `window.WebSocket('/api/events')`).
+// Owns browser-only Window APIs (`RTCPeerConnection`, `RTCRtpScriptTransform`,
+// `navigator.mediaDevices.getUserMedia`, `MediaRecorder`, `#listening` `<audio>` elements,
+// `BroadcastChannel('os-present')`, `window.open('/?speaker=...')`, and
+// `window.WebSocket('/api/events')`).
 // Zero network requests on boot; `/api/events` connects strictly when Cloud-signed-in or when
 // an active presentation/live-sound subscription requests it.
+//
+// Live Audio E2EE invariants (Wave D.2.4):
+// - Mandatory RFC 9605 SFrame `0x0005` (`AES_256_GCM_SHA512_128`) via `RTCRtpScriptTransform`
+//   installed on every audio sender and receiver BEFORE the first frame.
+// - Fails closed when `RTCRtpScriptTransform` is unavailable (never sends/receives plaintext).
+// - Disables `audio/red` (RFC 2198 redundancy) via `transceiver.setCodecPreferences(...)` AND
+//   strips `audio/red` from SDP offers/answers as defense-in-depth.
+// - Distributes per-epoch 32-byte SFrame `base_key`s over `/api/events` using ML-DSA-87-signed,
+//   ML-KEM-1024-wrapped grants (`os.sframe-grant.v2`, pinned publisher key verified BEFORE
+//   decapsulation); rotates `epoch + 1` on listener revocation, `/dev/snd` ACL change, or restart.
+// - RTP header extension note: `urn:ietf:params:rtp-hdrext:ssrc-audio-level` (RFC 6464), when
+//   negotiated in SDP, stays hop-by-hop DTLS-SRTP protected so Cloudflare Realtime can perform
+//   optional audio-level/VAD routing while encoded Opus audio frames remain SFrame-encrypted.
 import { O_APPEND, O_CREAT, O_EXCL, O_WRONLY, answered, call, closeOnLeaving, hold, pwrite, sys } from '../http.mjs';
+import { loadPqcTunnel } from '../pqc-tunnel-client.js';
+import {
+  ML_DSA_87_PK_LEN,
+  ML_KEM_1024_PK_LEN,
+  SFRAME_CIPHER_SUITE_HEX,
+  assertRtpScriptTransformSupported,
+  createSFrameKeyGrant,
+  decodeBase64UrlStrict,
+  disableAudioRedOnTransceiver,
+  encodeBase64Url,
+  generateSFrameEpochKey,
+  openSFrameKeyGrant,
+  stripAudioRedFromSdp,
+} from './sframe-transform.js';
 
 const ICE = [{ urls: 'stun:stun.cloudflare.com:3478' }];
 const SND_PUBLISH = 0x5101;
@@ -16,10 +44,208 @@ const O_RDONLY = 0;
 const RECORDED_MIME = 'audio/webm;codecs=opus';
 const RECORD_RETRIES = 3;
 const LISTEN_RETRY_MS = [1000, 2000, 5000, 10000, 20000];
+const SFRAME_KEY_RETRY_MS = [300, 700, 1500, 3000, 5000];
+const SFRAME_OLD_KEY_GRACE_MS = 2000;
+const SFRAME_WORKER_RPC_TIMEOUT_MS = 10_000;
+const MAX_TRACKED_LISTENERS = 512;
+const SFRAME_WORKER_V = typeof __OS_SFRAME_WORKER_V__ === 'string' && __OS_SFRAME_WORKER_V__
+  ? `?v=${__OS_SFRAME_WORKER_V__}` : '';
 
+const textDecoder = new TextDecoder();
 const $ = id => document.getElementById(id);
 const fmtSize = bytes => bytes < 1e3 ? `${bytes} B` : bytes < 1e6 ? `${(bytes / 1e3).toFixed(1)} KB` : `${(bytes / 1e6).toFixed(1)} MB`;
 export const fmtClock = seconds => `${String(Math.floor(seconds / 60)).padStart(2, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+
+function releaseAssetPrefix() {
+  const m = globalThis.location?.pathname?.match(/^(\/boot\/releases\/[a-f0-9]{96}\/assets)(?:\/|$)/);
+  return m ? m[1] : '';
+}
+
+function defaultSFrameWorkerUrl() {
+  const prefix = releaseAssetPrefix();
+  return `${prefix}/sframe-transform.js${prefix ? '' : SFRAME_WORKER_V}`;
+}
+
+function randomHex(byteLen) {
+  const bytes = crypto.getRandomValues(new Uint8Array(byteLen));
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+  return out;
+}
+
+function decodeStdBase64Utf8(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return textDecoder.decode(bytes);
+}
+
+function parsePinnedSFrameMeta(meta, expectedDevice = null) {
+  if (!meta || typeof meta !== 'object' || Array.isArray(meta)) {
+    throw new Error('Live sound is missing required RFC 9605 SFrame 0x0005 metadata.');
+  }
+  if (meta.sframe_suite !== SFRAME_CIPHER_SUITE_HEX) {
+    throw new Error(`Unsupported SFrame cipher suite ${String(meta.sframe_suite)}; refusing unencrypted/downgraded audio.`);
+  }
+  const streamId = typeof meta.stream_id === 'string' ? meta.stream_id : '';
+  if (!streamId || streamId.length > 256) {
+    throw new Error('Invalid SFrame stream_id metadata.');
+  }
+  if (
+    expectedDevice
+    && expectedDevice.startsWith('/dev/snd/')
+    && streamId !== expectedDevice
+    && !streamId.startsWith(`${expectedDevice}#`)
+  ) {
+    throw new Error('SFrame stream_id does not match target /dev/snd device.');
+  }
+  if (typeof meta.key_epoch !== 'number' || !Number.isSafeInteger(meta.key_epoch) || meta.key_epoch < 0) {
+    throw new Error('Invalid SFrame key_epoch metadata.');
+  }
+  const pkB64 = typeof meta.ml_dsa_87_pk_b64 === 'string' ? meta.ml_dsa_87_pk_b64 : '';
+  const pkBytes = decodeBase64UrlStrict(pkB64, 'ml_dsa_87_pk_b64');
+  if (pkBytes.byteLength !== ML_DSA_87_PK_LEN) {
+    throw new Error(`Invalid publisher ML-DSA-87 public key length (${pkBytes.byteLength}).`);
+  }
+  return {
+    streamId,
+    pkB64,
+    pkBytes,
+    keyEpoch: meta.key_epoch,
+    sframeSuite: SFRAME_CIPHER_SUITE_HEX,
+  };
+}
+
+async function readDeviceSFrameMeta(device) {
+  const res = await call('pread', { path: device, offset: 0, count: 16384 });
+  if (typeof res?.data !== 'string') {
+    throw new Error(`Could not read SFrame metadata from ${device}.`);
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(decodeStdBase64Utf8(res.data));
+  } catch {
+    throw new Error(`Malformed device state JSON for ${device}.`);
+  }
+  if (!parsed?.live) {
+    throw new Error(`${device}: not live yet`);
+  }
+  return parsePinnedSFrameMeta(parsed.sframe, device);
+}
+
+/**
+ * Dedicated Worker wrapper managing one RFC 9605 SFrame `RTCRtpScriptTransform`.
+ * Transfers owned key buffers into the Worker so extra copies do not linger on the page thread.
+ */
+function createSFrameWorkerHandle({ role, streamId, workerUrl, workerFactory }) {
+  assertRtpScriptTransformSupported();
+  if (typeof Worker !== 'function' && typeof workerFactory !== 'function') {
+    throw new Error('Dedicated Worker is unavailable for SFrame RTCRtpScriptTransform.');
+  }
+  const url = workerUrl ?? defaultSFrameWorkerUrl();
+  const worker = typeof workerFactory === 'function'
+    ? workerFactory(url, { role, streamId })
+    : new Worker(url, { type: 'module' });
+  let closed = false;
+  let nextReqId = 1;
+  const pending = new Map();
+
+  const failPending = err => {
+    for (const entry of pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    pending.clear();
+  };
+
+  worker.onmessage = event => {
+    const msg = event?.data;
+    if (!msg || typeof msg !== 'object' || msg.reqId == null) return;
+    const entry = pending.get(msg.reqId);
+    if (!entry) return;
+    pending.delete(msg.reqId);
+    clearTimeout(entry.timer);
+    if (msg.ok === false) {
+      entry.reject(new Error(msg.error || 'SFrame worker command failed.'));
+    } else {
+      entry.resolve(msg);
+    }
+  };
+  worker.onerror = event => {
+    failPending(new Error(event?.message || 'SFrame transform Worker crashed.'));
+  };
+
+  function request(payload, transfer = []) {
+    if (closed) {
+      return Promise.reject(new Error('SFrame transform Worker is terminated.'));
+    }
+    const reqId = nextReqId++;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(reqId);
+        reject(new Error(`SFrame worker request ${payload.type} timed out.`));
+      }, SFRAME_WORKER_RPC_TIMEOUT_MS);
+      pending.set(reqId, { resolve, reject, timer });
+      try {
+        worker.postMessage({ ...payload, reqId }, transfer);
+      } catch (err) {
+        clearTimeout(timer);
+        pending.delete(reqId);
+        reject(err);
+      }
+    });
+  }
+
+  return {
+    worker,
+    role,
+    streamId,
+    installTransform(senderOrReceiver) {
+      assertRtpScriptTransformSupported();
+      if (!senderOrReceiver) {
+        throw new Error('Missing RTCRtpSender/RTCRtpReceiver for SFrame transform.');
+      }
+      senderOrReceiver.transform = new RTCRtpScriptTransform(worker, { role, streamId });
+    },
+    async setKey({ baseKey, kid, epoch = 0, initialCtr = 0n, retainPrevious = 1 }) {
+      const copy = new Uint8Array(baseKey.byteLength);
+      copy.set(baseKey);
+      const res = await request(
+        {
+          type: 'set_key',
+          role,
+          streamId,
+          baseKey: copy,
+          kid: BigInt(kid).toString(),
+          epoch,
+          initialCtr: BigInt(initialCtr).toString(),
+          retainPrevious,
+        },
+        [copy.buffer],
+      );
+      return res.stats ?? null;
+    },
+    async evictBeforeEpoch(minEpoch) {
+      const res = await request({ type: 'evict_before_epoch', role, streamId, minEpoch });
+      return res.stats ?? null;
+    },
+    async clearKeys() {
+      if (closed) return;
+      await request({ type: 'clear_keys', role, streamId }).catch(() => {});
+    },
+    async getStats() {
+      const res = await request({ type: 'get_stats', role, streamId });
+      return res.stats ?? null;
+    },
+    terminate() {
+      if (closed) return;
+      closed = true;
+      failPending(new Error('SFrame transform Worker terminated.'));
+      try { worker.postMessage({ type: 'clear_keys', role, streamId, remove: true }); } catch {}
+      try { worker.terminate(); } catch {}
+    },
+  };
+}
 
 function waitConnected(pc) {
   return new Promise((resolve, reject) => {
@@ -88,46 +314,8 @@ async function runSetfacl(path, entries) {
   }
 }
 
-async function publishLiveSound(name, microphone, { acl = null } = {}) {
-  const pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: 'max-bundle' });
-  let endFd = null;
-  let device = null;
-  let version = null;
-  const end = async () => {
-    try { pc.close(); } catch {}
-    if (endFd) {
-      const fn = endFd;
-      endFd = null;
-      await fn();
-    }
-  };
-  try {
-    const transceiver = pc.addTransceiver(microphone.getAudioTracks()[0], { direction: 'sendonly' });
-    await pc.setLocalDescription(await pc.createOffer());
-    const offer = { sdp: pc.localDescription.sdp, mid: transceiver.mid };
-    const defaultName = (await window.os?.cloudStatus?.().catch(() => null))?.cloud_user ?? (await call('getcreds')).user;
-    device = `/dev/snd/${name ?? defaultName}`;
-    answered((await sys([{ mknod: { path: device, mode: 0o666, rdev: 'snd' } }]))[0]);
-    if (acl) {
-      const why = await runSetfacl(device, acl);
-      if (why) {
-        await sys([{ unlink: { path: device } }]).catch(() => {});
-        throw new Error(why.replace(/^setfacl:/, 'stream -m:'));
-      }
-    }
-    const { fd } = await call('open', { path: device, flags: O_WRONLY });
-    endFd = keptServerFd(fd);
-    const ans = await call('ioctl', { fd, request: SND_PUBLISH, arg: offer });
-    device = ans.device ?? device;
-    version = ans.version ?? null;
-    await pc.setRemoteDescription({ type: 'answer', sdp: ans.sdp });
-    await waitConnected(pc);
-    return { device, version, end };
-  } catch (error) {
-    await end();
-    throw error;
-  }
-}
+// `publishLiveSound` lives inside `createHostMediaBroker` so it shares the authenticated
+// `/api/events` SFrame ML-KEM-1024 / ML-DSA-87 key-distribution plane and rekey lifecycle.
 
 async function recordToCloudFile(destination, microphone, { acl = null, progress = () => {}, begun: onBegun = () => {}, signal }) {
   if (!window.MediaRecorder?.isTypeSupported(RECORDED_MIME)) {
@@ -247,13 +435,19 @@ export function createHostMediaBroker({
   sendSessionEvent,
   onSessionEnded,
   onChanged,
+  sframeWorkerUrl,
+  sframeWorkerFactory,
+  listenerKeyProvider,
+  publisherKeyProvider,
+  pqcTunnelLoader = loadPqcTunnel,
 }) {
   let cloudSignedIn = false;
   let speakerPopup = null; // { win, path }
   let muted = false;
   let activeRecording = null; // { controller, surfaceId, device, version }
-  const listeningStreams = new Map(); // streamId -> { pc, audio, label, isVoice, surfaceId, standalone, version }
-  const captureStreams = new Map(); // streamId -> { pc, mic, surfaceId }
+  const listeningStreams = new Map(); // streamId -> listener state (+ SFrame decrypt Worker & ML-KEM-1024 key)
+  const publishedStreams = new Map(); // sframeStreamId -> publisher state (+ SFrame encrypt Worker & ML-DSA-87 key)
+  const captureStreams = new Map(); // streamId -> { pc, mic, surfaceId, pub }
   const subscribedSurfaces = new Set();
   const surfaceFollowed = new Map(); // surfaceId -> string[]
   const standaloneFollowed = new Set();
@@ -299,7 +493,404 @@ export function createHostMediaBroker({
   }
 
   function wantsSocket() {
-    return cloudSignedIn || allFollowedDevices().length > 0;
+    return cloudSignedIn
+      || allFollowedDevices().length > 0
+      || publishedStreams.size > 0
+      || listeningStreams.size > 0;
+  }
+
+  function findPublisher(idOrDevice) {
+    if (!idOrDevice || typeof idOrDevice !== 'string') return null;
+    const direct = publishedStreams.get(idOrDevice);
+    if (direct) return direct;
+    for (const pub of publishedStreams.values()) {
+      if (pub.device === idOrDevice || pub.streamId === idOrDevice) return pub;
+    }
+    return null;
+  }
+
+  function findListenerBySFrame(streamId, listenerId = null) {
+    for (const st of listeningStreams.values()) {
+      if (st.sframeStreamId !== streamId && st.device !== streamId) continue;
+      if (listenerId !== null && st.listenerId !== listenerId) continue;
+      return st;
+    }
+    return null;
+  }
+
+  async function resolvePublisherIdentity(pqc) {
+    if (typeof publisherKeyProvider === 'function') {
+      const provided = await publisherKeyProvider(pqc);
+      if (!provided?.pk || provided.pk.byteLength !== ML_DSA_87_PK_LEN) {
+        throw new Error('publisherKeyProvider must return a 2592-byte ML-DSA-87 public key.');
+      }
+      return {
+        pk: provided.pk,
+        seed: provided.seed ?? null,
+        signTranscript: provided.signTranscript ?? null,
+        owned: Boolean(provided.owned),
+      };
+    }
+    const generated = pqc.ml_dsa_87_generate_keypair();
+    return {
+      pk: generated.pk,
+      seed: generated.seed,
+      signTranscript: null,
+      owned: true,
+    };
+  }
+
+  async function resolveListenerKem(pqc) {
+    if (typeof listenerKeyProvider === 'function') {
+      const provided = await listenerKeyProvider(pqc);
+      if (!provided?.ek || provided.ek.byteLength !== ML_KEM_1024_PK_LEN) {
+        throw new Error('listenerKeyProvider must return a 1568-byte ML-KEM-1024 public key.');
+      }
+      return {
+        ek: provided.ek,
+        dkSeed: provided.dkSeed ?? null,
+        decapsulate: provided.decapsulate ?? null,
+        owned: Boolean(provided.owned),
+      };
+    }
+    // Per-session ephemeral ML-KEM-1024 keypair (also used by anonymous `0666` guest listeners).
+    const generated = pqc.ml_kem_1024_generate_keypair();
+    return {
+      ek: generated.ek,
+      dkSeed: generated.dk_seed,
+      decapsulate: null,
+      owned: true,
+    };
+  }
+
+  async function createPublisherState({ device, streamId, allowGuests = true, requireEnrolledKey = false }) {
+    assertRtpScriptTransformSupported();
+    const pqc = await pqcTunnelLoader();
+    const identity = await resolvePublisherIdentity(pqc);
+    const { baseKey, kid } = generateSFrameEpochKey();
+    let sframe = null;
+    try {
+      sframe = createSFrameWorkerHandle({
+        role: 'encrypt',
+        streamId,
+        workerUrl: sframeWorkerUrl,
+        workerFactory: sframeWorkerFactory,
+      });
+      await sframe.setKey({ baseKey, kid, epoch: 0, initialCtr: 0n });
+    } catch (err) {
+      baseKey.fill(0);
+      if (identity.owned && identity.seed) identity.seed.fill(0);
+      sframe?.terminate();
+      throw err;
+    }
+    const pkB64 = encodeBase64Url(identity.pk);
+    const pub = {
+      active: true,
+      device,
+      streamId,
+      pqc,
+      sframe,
+      dsaPk: identity.pk,
+      dsaPkB64: pkB64,
+      dsaSeed: identity.seed,
+      signTranscript: identity.signTranscript,
+      dsaSeedOwned: identity.owned,
+      baseKey,
+      kid,
+      epoch: 0,
+      allowGuests,
+      requireEnrolledKey,
+      activeListeners: new Map(),
+      revokedListeners: new Set(),
+      rekeying: Promise.resolve(),
+      meta() {
+        return {
+          stream_id: pub.streamId,
+          ml_dsa_87_pk_b64: pub.dsaPkB64,
+          key_epoch: pub.epoch,
+          sframe_suite: SFRAME_CIPHER_SUITE_HEX,
+        };
+      },
+      rekey(reason = 'manual') {
+        const run = pub.rekeying.catch(() => {}).then(async () => {
+          if (!pub.active) return null;
+          const next = generateSFrameEpochKey({ avoidKid: pub.kid });
+          const nextEpoch = pub.epoch + 1;
+          try {
+            await pub.sframe.setKey({
+              baseKey: next.baseKey,
+              kid: next.kid,
+              epoch: nextEpoch,
+              initialCtr: 0n,
+            });
+          } catch (err) {
+            next.baseKey.fill(0);
+            throw err;
+          }
+          const oldKey = pub.baseKey;
+          pub.baseKey = next.baseKey;
+          pub.kid = next.kid;
+          pub.epoch = nextEpoch;
+          oldKey.fill(0);
+          sendWs({
+            type: 'sframe_rekey',
+            stream_id: pub.streamId,
+            key_epoch: nextEpoch,
+            reason: String(reason || 'rekey').slice(0, 64),
+          });
+          return { epoch: nextEpoch, kid: next.kid.toString() };
+        });
+        pub.rekeying = run;
+        return run;
+      },
+      async revokeListener(listenerIdOrUser, reason = 'listener_revoked') {
+        if (typeof listenerIdOrUser === 'string' && listenerIdOrUser) {
+          pub.revokedListeners.add(listenerIdOrUser);
+          for (const [lid, info] of [...pub.activeListeners.entries()]) {
+            if (lid === listenerIdOrUser || info.user === listenerIdOrUser) {
+              pub.activeListeners.delete(lid);
+            }
+          }
+        }
+        return pub.rekey(reason);
+      },
+      destroy() {
+        if (!pub.active) return;
+        pub.active = false;
+        publishedStreams.delete(pub.streamId);
+        try { pub.baseKey?.fill(0); } catch {}
+        if (pub.dsaSeedOwned && pub.dsaSeed) {
+          try { pub.dsaSeed.fill(0); } catch {}
+        }
+        pub.dsaSeed = null;
+        pub.activeListeners.clear();
+        pub.sframe?.terminate();
+        if (!wantsSocket()) stopSocket();
+      },
+    };
+    return pub;
+  }
+
+  async function handleIncomingKeyReq(msg) {
+    const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+    if (!pub || !pub.active) return;
+    const listenerId = typeof msg.listener_id === 'string' ? msg.listener_id : '';
+    const routeId = typeof msg.route_id === 'string' ? msg.route_id : '';
+    if (!listenerId || !routeId) return;
+    const reqUser = typeof msg.requester_user === 'string' ? msg.requester_user : null;
+    if (pub.revokedListeners.has(listenerId) || (reqUser && pub.revokedListeners.has(reqUser))) {
+      return;
+    }
+    if (msg.is_guest === true && !pub.allowGuests) {
+      return;
+    }
+    if (msg.is_guest !== true && pub.requireEnrolledKey && msg.key_binding !== 'enrolled') {
+      return;
+    }
+    let listenerEk;
+    let reqNonce;
+    try {
+      listenerEk = decodeBase64UrlStrict(msg.ml_kem_1024_pk_b64, 'ml_kem_1024_pk_b64');
+      reqNonce = decodeBase64UrlStrict(msg.req_nonce_b64, 'req_nonce_b64');
+    } catch {
+      return;
+    }
+    // Snapshot current epoch key atomically before awaiting crypto work; zero slice in finally.
+    const baseKeySnap = pub.baseKey.slice();
+    const epochSnap = pub.epoch;
+    const kidSnap = pub.kid;
+    try {
+      const grant = await createSFrameKeyGrant({
+        pqc: pub.pqc,
+        publisherSeed: pub.dsaSeed,
+        signTranscript: pub.signTranscript,
+        streamId: pub.streamId,
+        listenerId,
+        epoch: epochSnap,
+        kid: kidSnap,
+        listenerEk,
+        reqNonce,
+        baseKey: baseKeySnap,
+      });
+      if (!pub.active) return;
+      if (pub.revokedListeners.has(listenerId) || (reqUser && pub.revokedListeners.has(reqUser))) {
+        return;
+      }
+      if (pub.activeListeners.size >= MAX_TRACKED_LISTENERS && !pub.activeListeners.has(listenerId)) {
+        const oldest = pub.activeListeners.keys().next().value;
+        if (oldest !== undefined) pub.activeListeners.delete(oldest);
+      }
+      pub.activeListeners.set(listenerId, {
+        listenerId,
+        routeId,
+        uid: msg.requester_uid ?? null,
+        user: reqUser,
+        isGuest: Boolean(msg.is_guest),
+        keyBinding: msg.key_binding ?? 'unknown',
+        grantedEpoch: epochSnap,
+      });
+      sendWs({ ...grant, route_id: routeId });
+    } catch {
+      // Fail closed on malformed/invalid listener encapsulation key.
+    } finally {
+      baseKeySnap.fill(0);
+    }
+  }
+
+  function scheduleListenerKeyReq(st, attempt = 0, { freshNonce = true } = {}) {
+    if (!st || listeningStreams.get(st.mapKey) !== st) return;
+    if (!st.sframeStreamId || !st.kemEk || !st.pinnedPublisherPk) return;
+    if (st.keyRetryTimer != null) {
+      clearTimeout(st.keyRetryTimer);
+      st.keyRetryTimer = null;
+    }
+    if (freshNonce || !st.pendingReqNonce) {
+      st.pendingReqNonce = crypto.getRandomValues(new Uint8Array(32));
+    }
+    const reqMsg = {
+      type: 'sframe_key_req',
+      stream_id: st.sframeStreamId,
+      listener_id: st.listenerId,
+      ml_kem_1024_pk_b64: encodeBase64Url(st.kemEk),
+      req_nonce_b64: encodeBase64Url(st.pendingReqNonce),
+    };
+    ensureSocket(true);
+    sendWs(reqMsg);
+    if (attempt < SFRAME_KEY_RETRY_MS.length) {
+      st.keyRetryTimer = setTimeout(() => {
+        if (listeningStreams.get(st.mapKey) === st && st.pendingReqNonce) {
+          scheduleListenerKeyReq(st, attempt + 1, { freshNonce: false });
+        }
+      }, SFRAME_KEY_RETRY_MS[attempt]);
+    }
+  }
+
+  async function handleIncomingKeyGrant(msg) {
+    const st = findListenerBySFrame(msg.stream_id, msg.listener_id);
+    if (!st || listeningStreams.get(st.mapKey) !== st) return;
+    const expectedNonce = st.pendingReqNonce;
+    if (!expectedNonce || !st.pinnedPublisherPk || !st.pqc || !st.sframe) return;
+    if (typeof msg.key_epoch !== 'number' || !Number.isSafeInteger(msg.key_epoch)) return;
+    if (st.currentEpoch !== null && msg.key_epoch < st.currentEpoch) {
+      // Refuse downgrade to a previous/revoked epoch.
+      return;
+    }
+    let unwrapped = null;
+    try {
+      // Verifies publisher ML-DSA-87 signature against pinned pk BEFORE ML-KEM-1024 decaps!
+      unwrapped = await openSFrameKeyGrant({
+        pqc: st.pqc,
+        grant: msg,
+        pinnedPublisherPk: st.pinnedPublisherPk,
+        expectedStreamId: st.sframeStreamId,
+        expectedListenerId: st.listenerId,
+        expectedReqNonce: expectedNonce,
+        listenerDkSeed: st.kemDkSeed,
+        decapsulate: st.kemDecapsulate,
+        listenerEk: st.kemEk,
+      });
+      if (listeningStreams.get(st.mapKey) !== st) return;
+      if (st.currentEpoch !== null && unwrapped.epoch < st.currentEpoch) return;
+      // Consume single-use request nonce ONLY AFTER signature & AEAD unwrap succeed!
+      st.pendingReqNonce = null;
+      if (st.keyRetryTimer != null) {
+        clearTimeout(st.keyRetryTimer);
+        st.keyRetryTimer = null;
+      }
+      const isRekey = st.currentEpoch !== null && unwrapped.epoch > st.currentEpoch;
+      await st.sframe.setKey({
+        baseKey: unwrapped.baseKey,
+        kid: unwrapped.kid,
+        epoch: unwrapped.epoch,
+        retainPrevious: isRekey ? 1 : 0,
+      });
+      st.currentEpoch = unwrapped.epoch;
+      if (isRekey) {
+        if (st.evictTimer != null) clearTimeout(st.evictTimer);
+        const keepEpoch = unwrapped.epoch;
+        st.evictTimer = setTimeout(() => {
+          if (listeningStreams.get(st.mapKey) === st) {
+            void st.sframe?.evictBeforeEpoch(keepEpoch).catch(() => {});
+          }
+        }, SFRAME_OLD_KEY_GRACE_MS);
+      }
+    } catch {
+      // Drop forged/invalid grant silently without consuming `pendingReqNonce`.
+    } finally {
+      unwrapped?.baseKey?.fill(0);
+    }
+  }
+
+  async function publishLiveSound(name, microphone, { acl = null, allowGuests = true, requireEnrolledKey = false } = {}) {
+    assertRtpScriptTransformSupported();
+    const pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: 'max-bundle' });
+    let endFd = null;
+    let device = null;
+    let version = null;
+    let pub = null;
+    const end = async () => {
+      try { pc.close(); } catch {}
+      if (pub) {
+        const p = pub;
+        pub = null;
+        p.destroy();
+      }
+      if (endFd) {
+        const fn = endFd;
+        endFd = null;
+        await fn();
+      }
+    };
+    try {
+      const defaultName = (await window.os?.cloudStatus?.().catch(() => null))?.cloud_user ?? (await call('getcreds')).user;
+      device = `/dev/snd/${name ?? defaultName}`;
+      const streamId = `${device}#${randomHex(8)}`;
+      pub = await createPublisherState({ device, streamId, allowGuests, requireEnrolledKey });
+      const transceiver = pc.addTransceiver(microphone.getAudioTracks()[0], { direction: 'sendonly' });
+      disableAudioRedOnTransceiver(transceiver, 'sender');
+      // Install RFC 9605 SFrame encrypt transform synchronously BEFORE createOffer / first frame.
+      pub.sframe.installTransform(transceiver.sender);
+      const rawOffer = await pc.createOffer();
+      const cleanOfferSdp = stripAudioRedFromSdp(rawOffer.sdp);
+      await pc.setLocalDescription({ type: 'offer', sdp: cleanOfferSdp });
+      const offer = {
+        sdp: pc.localDescription.sdp,
+        mid: transceiver.mid,
+        sframe: pub.meta(),
+      };
+      answered((await sys([{ mknod: { path: device, mode: 0o666, rdev: 'snd' } }]))[0]);
+      if (acl) {
+        const why = await runSetfacl(device, acl);
+        if (why) {
+          await sys([{ unlink: { path: device } }]).catch(() => {});
+          throw new Error(why.replace(/^setfacl:/, 'stream -m:'));
+        }
+      }
+      const { fd } = await call('open', { path: device, flags: O_WRONLY });
+      endFd = keptServerFd(fd);
+      const ans = await call('ioctl', { fd, request: SND_PUBLISH, arg: offer });
+      device = ans.device ?? device;
+      pub.device = device;
+      version = ans.version ?? null;
+      publishedStreams.set(pub.streamId, pub);
+      ensureSocket(true);
+      const cleanAnswerSdp = stripAudioRedFromSdp(ans.sdp);
+      await pc.setRemoteDescription({ type: 'answer', sdp: cleanAnswerSdp });
+      await waitConnected(pc);
+      return {
+        device,
+        streamId: pub.streamId,
+        version,
+        sframe: pub.meta(),
+        rekey: reason => pub.rekey(reason),
+        revokeListener: (who, reason) => pub.revokeListener(who, reason),
+        getStats: () => pub.sframe.getStats(),
+        end,
+      };
+    } catch (error) {
+      await end();
+      throw error;
+    }
   }
 
   function sendWs(payloadObj) {
@@ -365,6 +956,11 @@ export function createHostMediaBroker({
         socket.send(JSON.stringify(msg));
       }
       if (reconnected) {
+        for (const st of listeningStreams.values()) {
+          if (st.pendingReqNonce) {
+            scheduleListenerKeyReq(st, 0, { freshNonce: false });
+          }
+        }
         const raw = JSON.stringify({ reconnected: true });
         for (const sid of subscribedSurfaces) {
           sendSessionEvent(sid, raw);
@@ -389,6 +985,52 @@ export function createHostMediaBroker({
         inotifyTimer = setTimeout(() => window.dispatchEvent(new CustomEvent('os-remote')), 250);
         return;
       }
+      // RFC 9605 SFrame authenticated key distribution & post-revocation rekey events.
+      if (msg.type === 'sframe_key_req') {
+        void handleIncomingKeyReq(msg);
+        return;
+      }
+      if (msg.type === 'sframe_key_grant') {
+        void handleIncomingKeyGrant(msg);
+        return;
+      }
+      if (msg.type === 'sframe_acl_changed') {
+        const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+        if (pub?.active) {
+          void pub.rekey('acl_changed').catch(() => {});
+        }
+        return;
+      }
+      if (msg.type === 'sframe_rekey') {
+        const st = findListenerBySFrame(msg.stream_id) ?? findListenerBySFrame(msg.device);
+        if (
+          st
+          && typeof msg.key_epoch === 'number'
+          && Number.isSafeInteger(msg.key_epoch)
+          && (st.currentEpoch === null || msg.key_epoch > st.currentEpoch)
+        ) {
+          scheduleListenerKeyReq(st, 0, { freshNonce: true });
+        }
+        return;
+      }
+      if (msg.type === 'sframe_revoked' || msg.type === 'sframe_key_denied') {
+        const st = findListenerBySFrame(msg.stream_id, msg.listener_id ?? null)
+          ?? findListenerBySFrame(msg.device);
+        if (st) {
+          const surfaceId = st.surfaceId;
+          const mapKey = st.mapKey;
+          void st.sframe?.clearKeys();
+          stopStream(mapKey);
+          if (surfaceId != null) {
+            sendMediaEvent(surfaceId, {
+              event: 'stream_state',
+              stream_id: mapKey,
+              state: 'failed',
+            });
+          }
+        }
+        return;
+      }
       // Handle standalone `/dev/snd/*` end/replacement notifications.
       if (msg.device) {
         const { name, version, ended, replaced } = msg.device;
@@ -405,10 +1047,26 @@ export function createHostMediaBroker({
         }
       }
       if (msg.followed) {
-        const { name, version } = msg.followed;
+        const { name, version, sframe: followedSFrame } = msg.followed;
         const st = listeningStreams.get(name);
-        if (st?.standalone && st.version && version && st.version !== version) {
-          void listenStandalone(name, 0).catch(() => stopStream(name));
+        if (st) {
+          const sameStream = Boolean(
+            followedSFrame
+            && st.sframeStreamId
+            && followedSFrame.stream_id === st.sframeStreamId
+            && followedSFrame.ml_dsa_87_pk_b64 === st.pinnedPublisherPkB64,
+          );
+          if (sameStream) {
+            if (
+              typeof followedSFrame.key_epoch === 'number'
+              && Number.isSafeInteger(followedSFrame.key_epoch)
+              && (st.currentEpoch === null || followedSFrame.key_epoch > st.currentEpoch)
+            ) {
+              scheduleListenerKeyReq(st, 0, { freshNonce: true });
+            }
+          } else if (st.standalone && st.version && version && st.version !== version) {
+            void listenStandalone(name, 0).catch(() => stopStream(name));
+          }
         }
       }
       // Forward all presentation/sound/asking/granted/denied/device/followed messages to Preview.
@@ -493,6 +1151,14 @@ export function createHostMediaBroker({
     if (!st) return;
     listeningStreams.delete(streamId);
     if (st.retryTimer != null) clearTimeout(st.retryTimer);
+    if (st.keyRetryTimer != null) clearTimeout(st.keyRetryTimer);
+    if (st.evictTimer != null) clearTimeout(st.evictTimer);
+    st.pendingReqNonce = null;
+    if (st.kemSeedOwned && st.kemDkSeed) {
+      try { st.kemDkSeed.fill(0); } catch {}
+    }
+    st.kemDkSeed = null;
+    st.sframe?.terminate();
     try { st.pc?.close(); } catch {}
     if (st.audio) {
       st.audio.srcObject = null;
@@ -502,6 +1168,7 @@ export function createHostMediaBroker({
       standaloneFollowed.delete(streamId);
       syncFollows();
     }
+    if (!wantsSocket()) stopSocket();
     updatePlayerUi();
   }
 
@@ -510,11 +1177,13 @@ export function createHostMediaBroker({
     if (!cap) return;
     captureStreams.delete(streamId);
     try { cap.pc?.close(); } catch {}
+    cap.pub?.destroy();
     cap.mic?.getTracks().forEach(t => { try { t.stop(); } catch {} });
   }
 
   // Standalone `open /dev/snd/NAME` listener (no Preview window needed; validates ACL via server).
   async function listenStandalone(device, attempt = 0) {
+    assertRtpScriptTransformSupported();
     stopStream(device);
     const audio = Object.assign(document.createElement('audio'), {
       id: 'listening-audio',
@@ -525,6 +1194,8 @@ export function createHostMediaBroker({
     document.body.append(audio);
     const player = $('listening');
     const st = {
+      mapKey: device,
+      device,
       pc: null,
       audio,
       label: device,
@@ -533,6 +1204,20 @@ export function createHostMediaBroker({
       standalone: true,
       version: null,
       retryTimer: null,
+      keyRetryTimer: null,
+      evictTimer: null,
+      listenerId: `lst-${randomHex(8)}`,
+      sframeStreamId: null,
+      pinnedPublisherPk: null,
+      pinnedPublisherPkB64: null,
+      pqc: null,
+      sframe: null,
+      kemEk: null,
+      kemDkSeed: null,
+      kemDecapsulate: null,
+      kemSeedOwned: false,
+      pendingReqNonce: null,
+      currentEpoch: null,
     };
     listeningStreams.set(device, st);
     if (player) player.dataset.state = 'connecting';
@@ -542,16 +1227,66 @@ export function createHostMediaBroker({
     st.pc = pc;
     let fd = null;
     try {
-      pc.ontrack = ev => { audio.srcObject = new MediaStream([ev.track]); };
       const opened = await call('open', { path: device, flags: O_RDONLY });
       fd = opened.fd;
       const offered = await call('ioctl', { fd, request: SND_LISTEN, arg: null });
       st.version = offered.version ?? null;
-      await pc.setRemoteDescription({ type: 'offer', sdp: offered.sdp });
-      await pc.setLocalDescription(await pc.createAnswer());
+      const pinned = parsePinnedSFrameMeta(offered.sframe, device);
+      st.sframeStreamId = pinned.streamId;
+      st.pinnedPublisherPk = pinned.pkBytes;
+      st.pinnedPublisherPkB64 = pinned.pkB64;
+
+      const pqc = await pqcTunnelLoader();
+      const kem = await resolveListenerKem(pqc);
+      if (listeningStreams.get(device) !== st) {
+        if (kem.owned && kem.dkSeed) kem.dkSeed.fill(0);
+        pc.close();
+        audio.remove();
+        return;
+      }
+      st.pqc = pqc;
+      st.kemEk = kem.ek;
+      st.kemDkSeed = kem.dkSeed;
+      st.kemDecapsulate = kem.decapsulate;
+      st.kemSeedOwned = kem.owned;
+      st.sframe = createSFrameWorkerHandle({
+        role: 'decrypt',
+        streamId: pinned.streamId,
+        workerUrl: sframeWorkerUrl,
+        workerFactory: sframeWorkerFactory,
+      });
+
+      let transformInstalled = false;
+      const ensureReceiverTransform = receiver => {
+        if (transformInstalled || !receiver) return;
+        st.sframe.installTransform(receiver);
+        transformInstalled = true;
+      };
+      pc.ontrack = ev => {
+        ensureReceiverTransform(ev.receiver);
+        audio.srcObject = new MediaStream([ev.track]);
+      };
+
+      const cleanOfferSdp = stripAudioRedFromSdp(String(offered.sdp));
+      await pc.setRemoteDescription({ type: 'offer', sdp: cleanOfferSdp });
+      for (const transceiver of pc.getTransceivers()) {
+        if (transceiver.receiver?.track?.kind === 'audio' || transceiver.sender?.track?.kind === 'audio' || !transceiver.receiver?.track) {
+          disableAudioRedOnTransceiver(transceiver, 'receiver');
+          ensureReceiverTransform(transceiver.receiver);
+        }
+      }
+      const rawAnswer = await pc.createAnswer();
+      const cleanAnswerSdp = stripAudioRedFromSdp(rawAnswer.sdp);
+      await pc.setLocalDescription({ type: 'answer', sdp: cleanAnswerSdp });
       await call('ioctl', { fd, request: SND_ANSWER, arg: { session: offered.session, sdp: pc.localDescription.sdp } });
       await sys([{ close: { fd } }]).catch(() => {});
       fd = null;
+
+      // Subscribe & start authenticated ML-KEM-1024/ML-DSA-87 SFrame key grant immediately.
+      standaloneFollowed.add(device);
+      syncFollows();
+      scheduleListenerKeyReq(st, 0, { freshNonce: true });
+
       await waitConnected(pc);
       if (listeningStreams.get(device) !== st) {
         pc.close();
@@ -559,8 +1294,6 @@ export function createHostMediaBroker({
         return;
       }
       if (player) player.dataset.state = 'live';
-      standaloneFollowed.add(device);
-      syncFollows();
       pc.addEventListener('connectionstatechange', () => {
         if (pc.connectionState === 'failed' && listeningStreams.get(device) === st) {
           if (attempt < LISTEN_RETRY_MS.length) {
@@ -583,6 +1316,21 @@ export function createHostMediaBroker({
       try { pc.close(); } catch {}
       if (listeningStreams.get(device) === st) {
         if (attempt > 0 && attempt < LISTEN_RETRY_MS.length && !(error.status >= 400 && error.status < 500)) {
+          if (st.keyRetryTimer != null) {
+            clearTimeout(st.keyRetryTimer);
+            st.keyRetryTimer = null;
+          }
+          if (st.evictTimer != null) {
+            clearTimeout(st.evictTimer);
+            st.evictTimer = null;
+          }
+          st.pendingReqNonce = null;
+          if (st.kemSeedOwned && st.kemDkSeed) {
+            try { st.kemDkSeed.fill(0); } catch {}
+          }
+          st.kemDkSeed = null;
+          st.sframe?.terminate();
+          st.sframe = null;
           audio.remove();
           st.audio = null;
           st.retryTimer = setTimeout(() => {
@@ -751,10 +1499,32 @@ export function createHostMediaBroker({
         return;
       }
       if (action === 'listen_sdp') {
+        assertRtpScriptTransformSupported();
         const streamId = String(op.stream_id);
         const label = String(op.label || streamId);
         const isVoice = Boolean(op.is_voice);
         stopStream(streamId);
+        const pinned = op.sframe
+          ? parsePinnedSFrameMeta(op.sframe, streamId.startsWith('/dev/snd/') ? streamId : null)
+          : streamId.startsWith('/dev/snd/')
+            ? await readDeviceSFrameMeta(streamId)
+            : (() => {
+                throw new Error('listen_sdp requires pinned RFC 9605 SFrame 0x0005 metadata.');
+              })();
+        const pqc = await pqcTunnelLoader();
+        const kem = await resolveListenerKem(pqc);
+        let sframe = null;
+        try {
+          sframe = createSFrameWorkerHandle({
+            role: 'decrypt',
+            streamId: pinned.streamId,
+            workerUrl: sframeWorkerUrl,
+            workerFactory: sframeWorkerFactory,
+          });
+        } catch (err) {
+          if (kem.owned && kem.dkSeed) kem.dkSeed.fill(0);
+          throw err;
+        }
         const audio = Object.assign(document.createElement('audio'), {
           ...(isVoice ? { className: 'voice-audio' } : { id: 'listening-audio' }),
           autoplay: true,
@@ -763,20 +1533,69 @@ export function createHostMediaBroker({
         });
         document.body.append(audio);
         const pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: 'max-bundle' });
-        const st = { pc, audio, label, isVoice, surfaceId, standalone: false, version: null };
+        const st = {
+          mapKey: streamId,
+          device: streamId,
+          pc,
+          audio,
+          label,
+          isVoice,
+          surfaceId,
+          standalone: false,
+          version: null,
+          retryTimer: null,
+          keyRetryTimer: null,
+          evictTimer: null,
+          listenerId: `lst-${randomHex(8)}`,
+          sframeStreamId: pinned.streamId,
+          pinnedPublisherPk: pinned.pkBytes,
+          pinnedPublisherPkB64: pinned.pkB64,
+          pqc,
+          sframe,
+          kemEk: kem.ek,
+          kemDkSeed: kem.dkSeed,
+          kemDecapsulate: kem.decapsulate,
+          kemSeedOwned: kem.owned,
+          pendingReqNonce: null,
+          currentEpoch: null,
+        };
         listeningStreams.set(streamId, st);
         const player = $('listening');
         if (player && (!player.dataset.state || !isVoice)) player.dataset.state = 'connecting';
         updatePlayerUi();
-        pc.ontrack = ev => { audio.srcObject = new MediaStream([ev.track]); };
-        await pc.setRemoteDescription({ type: 'offer', sdp: String(op.offer_sdp) });
-        await pc.setLocalDescription(await pc.createAnswer());
-        sendMediaEvent(surfaceId, {
-          event: 'sdp_answer',
-          request_id: requestId,
-          stream_id: streamId,
-          sdp: pc.localDescription.sdp,
-        });
+        try {
+          let transformInstalled = false;
+          const ensureReceiverTransform = receiver => {
+            if (transformInstalled || !receiver) return;
+            st.sframe.installTransform(receiver);
+            transformInstalled = true;
+          };
+          pc.ontrack = ev => {
+            ensureReceiverTransform(ev.receiver);
+            audio.srcObject = new MediaStream([ev.track]);
+          };
+          const cleanOfferSdp = stripAudioRedFromSdp(String(op.offer_sdp));
+          await pc.setRemoteDescription({ type: 'offer', sdp: cleanOfferSdp });
+          for (const transceiver of pc.getTransceivers()) {
+            if (transceiver.receiver?.track?.kind === 'audio' || !transceiver.receiver?.track) {
+              disableAudioRedOnTransceiver(transceiver, 'receiver');
+              ensureReceiverTransform(transceiver.receiver);
+            }
+          }
+          const rawAnswer = await pc.createAnswer();
+          const cleanAnswerSdp = stripAudioRedFromSdp(rawAnswer.sdp);
+          await pc.setLocalDescription({ type: 'answer', sdp: cleanAnswerSdp });
+          scheduleListenerKeyReq(st, 0, { freshNonce: true });
+          sendMediaEvent(surfaceId, {
+            event: 'sdp_answer',
+            request_id: requestId,
+            stream_id: streamId,
+            sdp: pc.localDescription.sdp,
+          });
+        } catch (err) {
+          stopStream(streamId);
+          throw err;
+        }
         void waitConnected(pc).then(async () => {
           if (listeningStreams.get(streamId) !== st) return;
           if (player) player.dataset.state = 'live';
@@ -806,35 +1625,54 @@ export function createHostMediaBroker({
         return;
       }
       if (action === 'capture_mic_offer') {
+        assertRtpScriptTransformSupported();
         const streamId = String(op.stream_id);
         stopCapture(streamId);
         const mic = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
         const pc = new RTCPeerConnection({ iceServers: ICE, bundlePolicy: 'max-bundle' });
-        const transceiver = pc.addTransceiver(mic.getAudioTracks()[0], { direction: 'sendonly' });
-        await pc.setLocalDescription(await pc.createOffer());
-        captureStreams.set(streamId, { pc, mic, surfaceId });
-        mic.getAudioTracks()[0].addEventListener('ended', () => {
-          if (captureStreams.has(streamId)) {
-            stopCapture(streamId);
-            sendMediaEvent(surfaceId, { event: 'stream_state', stream_id: streamId, state: 'mic_ended' });
-          }
-        }, { once: true });
-        sendMediaEvent(surfaceId, {
-          event: 'mic_offer',
-          request_id: requestId,
-          stream_id: streamId,
-          sdp: pc.localDescription.sdp,
-          mid: transceiver.mid ?? '0',
-        });
+        let pub = null;
+        try {
+          const sframeStreamId = streamId.startsWith('/dev/snd/') ? `${streamId}#${randomHex(8)}` : streamId;
+          pub = await createPublisherState({ device: streamId, streamId: sframeStreamId });
+          const transceiver = pc.addTransceiver(mic.getAudioTracks()[0], { direction: 'sendonly' });
+          disableAudioRedOnTransceiver(transceiver, 'sender');
+          pub.sframe.installTransform(transceiver.sender);
+          const rawOffer = await pc.createOffer();
+          const cleanOfferSdp = stripAudioRedFromSdp(rawOffer.sdp);
+          await pc.setLocalDescription({ type: 'offer', sdp: cleanOfferSdp });
+          publishedStreams.set(pub.streamId, pub);
+          ensureSocket(true);
+          captureStreams.set(streamId, { pc, mic, surfaceId, pub });
+          mic.getAudioTracks()[0].addEventListener('ended', () => {
+            if (captureStreams.has(streamId)) {
+              stopCapture(streamId);
+              sendMediaEvent(surfaceId, { event: 'stream_state', stream_id: streamId, state: 'mic_ended' });
+            }
+          }, { once: true });
+          sendMediaEvent(surfaceId, {
+            event: 'mic_offer',
+            request_id: requestId,
+            stream_id: streamId,
+            sdp: pc.localDescription.sdp,
+            mid: transceiver.mid ?? '0',
+            sframe: pub.meta(),
+          });
+        } catch (err) {
+          try { pc.close(); } catch {}
+          pub?.destroy();
+          mic.getTracks().forEach(t => { try { t.stop(); } catch {} });
+          throw err;
+        }
         return;
       }
       if (action === 'capture_mic_answer') {
         const streamId = String(op.stream_id);
         const cap = captureStreams.get(streamId);
         if (!cap) return;
-        await cap.pc.setRemoteDescription({ type: 'answer', sdp: String(op.answer_sdp) });
+        const cleanAnswerSdp = stripAudioRedFromSdp(String(op.answer_sdp));
+        await cap.pc.setRemoteDescription({ type: 'answer', sdp: cleanAnswerSdp });
         await waitConnected(cap.pc);
         sendMediaEvent(surfaceId, { event: 'mic_connected', request_id: requestId, stream_id: streamId });
         return;
@@ -956,6 +1794,7 @@ export function createHostMediaBroker({
     for (const sid of [...subscribedSurfaces]) cleanupSurface(sid);
     for (const sid of [...listeningStreams.keys()]) stopStream(sid);
     for (const sid of [...captureStreams.keys()]) stopCapture(sid);
+    for (const pub of [...publishedStreams.values()]) pub.destroy();
     stopRecording();
   }
 
@@ -972,6 +1811,36 @@ export function createHostMediaBroker({
     if (cloudSignedIn) openSocket(true);
   }
 
+  async function rekeyLiveSound(deviceOrStreamId, reason = 'manual') {
+    const pub = findPublisher(deviceOrStreamId);
+    if (!pub) throw new Error(`No active published sound matching ${String(deviceOrStreamId)}.`);
+    return pub.rekey(reason);
+  }
+
+  async function revokeLiveSoundListener(deviceOrStreamId, listenerIdOrUser, reason = 'listener_revoked') {
+    const pub = findPublisher(deviceOrStreamId);
+    if (!pub) throw new Error(`No active published sound matching ${String(deviceOrStreamId)}.`);
+    return pub.revokeListener(listenerIdOrUser, reason);
+  }
+
+  async function getSFrameStats(deviceOrStreamId = null) {
+    if (deviceOrStreamId) {
+      const pub = findPublisher(deviceOrStreamId);
+      if (pub) return pub.sframe.getStats();
+      const st = listeningStreams.get(deviceOrStreamId) ?? findListenerBySFrame(deviceOrStreamId);
+      if (st?.sframe) return st.sframe.getStats();
+      return null;
+    }
+    const out = { publishers: {}, listeners: {} };
+    for (const [id, pub] of publishedStreams.entries()) {
+      out.publishers[id] = await pub.sframe.getStats().catch(() => null);
+    }
+    for (const [id, st] of listeningStreams.entries()) {
+      out.listeners[id] = st.sframe ? await st.sframe.getStats().catch(() => null) : null;
+    }
+    return out;
+  }
+
   return {
     handleMediaControl,
     handleSessionEventsCmd,
@@ -982,5 +1851,8 @@ export function createHostMediaBroker({
     listenStandalone,
     recordSound,
     stopRecording,
+    rekeyLiveSound,
+    revokeLiveSoundListener,
+    getSFrameStats,
   };
 }
