@@ -1,5 +1,6 @@
-//! Zero-dependency bounded HTTP/1.1 + RFC-6455 client WebSocket over `tokio::net::TcpStream`
-//! for `os-native` kubelet control-plane, OCI registry, and remote-volume calls.
+//! Bounded HTTP/1.1 + RFC-6455 client WebSocket over `tokio::net::TcpStream` and native TLS 1.3
+//! (`tokio-rustls`) for `os-native` kubelet control-plane, OCI registry, overlay uplink, and
+//! remote-volume calls.
 
 use crate::dev_backend::fill_os_random;
 use crate::seat_server::{
@@ -8,15 +9,66 @@ use crate::seat_server::{
 };
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
 use tokio::net::TcpStream;
 
 pub const DEFAULT_HTTP_MAX_BODY: usize = 64 * 1024 * 1024;
 const MAX_HEADER_LINES: usize = 128;
 
+/// Unified plain TCP or TLS 1.3 client stream implementing [`AsyncRead`] and [`AsyncWrite`].
+pub(crate) enum MaybeTlsStream {
+    Plain(TcpStream),
+    Tls(Box<tokio_rustls::client::TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for MaybeTlsStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for MaybeTlsStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedHttpUrl {
+    pub tls: bool,
     pub host: String,
     pub port: u16,
     pub path_and_query: String,
@@ -26,16 +78,28 @@ pub struct ParsedHttpUrl {
 
 impl ParsedHttpUrl {
     pub fn parse(raw: &str) -> Result<Self, String> {
-        let rest = if let Some(r) = raw.strip_prefix("http://") {
-            r
-        } else if let Some(r) = raw.strip_prefix("ws://") {
-            r
-        } else if raw.starts_with("https://") || raw.starts_with("wss://") {
+        if raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
+            || raw.contains('#')
+        {
             return Err(format!(
-                "unsupported TLS scheme in '{raw}': os-native kubelet uses plain http:// / ws:// (terminate TLS at a local proxy or loopback)"
+                "invalid URL {raw:?}: contains control characters, whitespace, backslash, or fragment"
             ));
+        }
+
+        let (tls, rest) = if let Some(r) = raw.strip_prefix("http://") {
+            (false, r)
+        } else if let Some(r) = raw.strip_prefix("ws://") {
+            (false, r)
+        } else if let Some(r) = raw.strip_prefix("https://") {
+            (true, r)
+        } else if let Some(r) = raw.strip_prefix("wss://") {
+            (true, r)
         } else {
-            return Err(format!("invalid URL '{raw}': expected http:// or ws://"));
+            return Err(format!(
+                "invalid URL '{raw}': expected http://, https://, ws://, or wss://"
+            ));
         };
 
         let (authority, path_and_query) = match rest.find(['/', '?']) {
@@ -54,43 +118,61 @@ impl ParsedHttpUrl {
         if authority.is_empty() {
             return Err(format!("missing host in URL '{raw}'"));
         }
+        if authority.contains('@') {
+            return Err(format!("userinfo not permitted in URL '{raw}'"));
+        }
 
+        let default_port = if tls { 443u16 } else { 80u16 };
         let (host, port, host_header) = if let Some(after_lbr) = authority.strip_prefix('[') {
             let close = after_lbr
                 .find(']')
                 .ok_or_else(|| format!("unterminated IPv6 host in '{raw}'"))?;
             let ip = &after_lbr[..close];
+            if ip.is_empty() || ip.parse::<std::net::Ipv6Addr>().is_err() {
+                return Err(format!("invalid IPv6 host in '{raw}'"));
+            }
             let tail = &after_lbr[close + 1..];
             let port = if let Some(p) = tail.strip_prefix(':') {
                 p.parse::<u16>()
                     .map_err(|_| format!("invalid port in '{raw}'"))?
             } else if tail.is_empty() {
-                80
+                default_port
             } else {
                 return Err(format!("invalid authority in '{raw}'"));
             };
-            let hh = if port == 80 {
+            if port == 0 {
+                return Err(format!("invalid port 0 in '{raw}'"));
+            }
+            let hh = if port == default_port {
                 format!("[{ip}]")
             } else {
                 format!("[{ip}]:{port}")
             };
             (ip.to_string(), port, hh)
         } else if let Some((h, p)) = authority.rsplit_once(':') {
+            if h.is_empty() || h.contains(':') {
+                return Err(format!("invalid host in '{raw}'"));
+            }
             let port = p
                 .parse::<u16>()
                 .map_err(|_| format!("invalid port in '{raw}'"))?;
-            let hh = if port == 80 {
+            if port == 0 {
+                return Err(format!("invalid port 0 in '{raw}'"));
+            }
+            let hh = if port == default_port {
                 h.to_string()
             } else {
                 format!("{h}:{port}")
             };
             (h.to_string(), port, hh)
         } else {
-            (authority.to_string(), 80, authority.to_string())
+            (authority.to_string(), default_port, authority.to_string())
         };
 
-        let origin = format!("http://{host_header}");
+        let origin_scheme = if tls { "https" } else { "http" };
+        let origin = format!("{origin_scheme}://{host_header}");
         Ok(Self {
+            tls,
             host,
             port,
             path_and_query,
@@ -124,11 +206,16 @@ impl HttpResponse {
     }
 }
 
-/// Bounded HTTP/1.1 client over `tokio::net::TcpStream`.
+/// Bounded HTTP/1.1 client over `tokio::net::TcpStream` with native TLS 1.3 support.
+///
+/// Note: redirects (`3xx`) are returned directly to the caller and never followed automatically.
 #[derive(Clone, Debug)]
 pub struct HttpClient {
     pub timeout: Duration,
     pub max_body_bytes: usize,
+    /// Optional TLS 1.3 client configuration for `https://` and `wss://` dials.
+    /// Defaults to [`crate::tls::default_third_party_tls_config`] when `None`.
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl Default for HttpClient {
@@ -136,11 +223,17 @@ impl Default for HttpClient {
         Self {
             timeout: Duration::from_secs(30),
             max_body_bytes: DEFAULT_HTTP_MAX_BODY,
+            tls_config: None,
         }
     }
 }
 
 impl HttpClient {
+    pub fn with_tls_config(mut self, cfg: Arc<rustls::ClientConfig>) -> Self {
+        self.tls_config = Some(cfg);
+        self
+    }
+
     pub fn resolve_url(base_url: &str, path_or_url: &str) -> String {
         if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
             path_or_url.to_string()
@@ -154,6 +247,35 @@ impl HttpClient {
         }
     }
 
+    async fn connect_stream(&self, parsed: &ParsedHttpUrl) -> Result<MaybeTlsStream, String> {
+        let server_name = if parsed.tls {
+            Some(crate::tls::parse_server_name(&parsed.host)?)
+        } else {
+            None
+        };
+        let tls_cfg = if parsed.tls {
+            Some(match &self.tls_config {
+                Some(cfg) => Arc::clone(cfg),
+                None => crate::tls::default_third_party_tls_config()?,
+            })
+        } else {
+            None
+        };
+        let tcp = TcpStream::connect(parsed.connect_addr())
+            .await
+            .map_err(|e| format!("connect {}: {e}", parsed.connect_addr()))?;
+        let _ = tcp.set_nodelay(true);
+        if let (Some(cfg), Some(sni)) = (tls_cfg, server_name) {
+            let tls = tokio_rustls::TlsConnector::from(cfg)
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| format!("TLS handshake {}: {e}", parsed.connect_addr()))?;
+            Ok(MaybeTlsStream::Tls(Box::new(tls)))
+        } else {
+            Ok(MaybeTlsStream::Plain(tcp))
+        }
+    }
+
     pub async fn request(
         &self,
         method: &str,
@@ -161,6 +283,13 @@ impl HttpClient {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<HttpResponse, String> {
+        if method.is_empty()
+            || method
+                .bytes()
+                .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        {
+            return Err(format!("invalid HTTP method {method:?}"));
+        }
         let parsed = ParsedHttpUrl::parse(url)?;
         tokio::time::timeout(
             self.timeout,
@@ -177,10 +306,7 @@ impl HttpClient {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<HttpResponse, String> {
-        let mut stream = TcpStream::connect(parsed.connect_addr())
-            .await
-            .map_err(|e| format!("connect {}: {e}", parsed.connect_addr()))?;
-        let _ = stream.set_nodelay(true);
+        let mut stream = self.connect_stream(parsed).await?;
 
         let mut req_head = String::with_capacity(256 + headers.len() * 48);
         req_head.push_str(method);
@@ -306,18 +432,31 @@ impl HttpClient {
         })
     }
 
-    /// Connect to an RFC-6455 WebSocket endpoint with optional custom HTTP headers.
+    /// Connect to an RFC-6455 WebSocket endpoint (`ws://` or `wss://`) with optional custom HTTP
+    /// headers, bounding TCP connect, TLS 1.3 handshake, and HTTP 101 upgrade under `self.timeout`.
     pub async fn connect_ws(
         &self,
         url: &str,
         extra_headers: &[(String, String)],
     ) -> Result<WsClientConn, String> {
         let parsed = ParsedHttpUrl::parse(url)?;
-        let stream = tokio::time::timeout(self.timeout, TcpStream::connect(parsed.connect_addr()))
+        tokio::time::timeout(
+            self.timeout,
+            self.connect_ws_inner(&parsed, extra_headers),
+        )
+        .await
+        .map_err(|_| format!("ws connect {url} timed out"))?
+    }
+
+    async fn connect_ws_inner(
+        &self,
+        parsed: &ParsedHttpUrl,
+        extra_headers: &[(String, String)],
+    ) -> Result<WsClientConn, String> {
+        let stream = self
+            .connect_stream(parsed)
             .await
-            .map_err(|_| format!("ws connect {url} timed out"))?
-            .map_err(|e| format!("ws connect {}: {e}", parsed.connect_addr()))?;
-        let _ = stream.set_nodelay(true);
+            .map_err(|e| format!("ws {e}"))?;
         let (r, mut w) = tokio::io::split(stream);
         let mut reader = BufReader::new(r);
 
@@ -462,22 +601,22 @@ async fn read_to_eof_bounded<R: tokio::io::AsyncRead + Unpin>(
     Ok(out)
 }
 
-/// Active RFC-6455 client WebSocket connection.
+/// Active RFC-6455 client WebSocket connection (plain or TLS 1.3).
 pub struct WsClientConn {
-    reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
-    writer: tokio::io::WriteHalf<TcpStream>,
+    reader: BufReader<tokio::io::ReadHalf<MaybeTlsStream>>,
+    writer: tokio::io::WriteHalf<MaybeTlsStream>,
     frag_buf: Option<WsFragState>,
 }
 
 /// Split reader half of a client WebSocket connection (for full-duplex text + binary pumping).
 pub struct WsClientReader {
-    reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
+    reader: BufReader<tokio::io::ReadHalf<MaybeTlsStream>>,
     frag_buf: Option<WsFragState>,
 }
 
 /// Split writer half of a client WebSocket connection.
 pub struct WsClientWriter {
-    writer: tokio::io::WriteHalf<TcpStream>,
+    writer: tokio::io::WriteHalf<MaybeTlsStream>,
 }
 
 /// High-level client WebSocket message event.
@@ -567,5 +706,243 @@ impl WsClientConn {
 
     pub async fn close(&mut self) {
         let _ = ws_write_frame(&mut self.writer, 0x8, &[], true).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::test_certs::loopback_ml_dsa_87_bundle;
+    use crate::tls::{os_strict_server_config, os_strict_tls_config};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    #[test]
+    fn parsed_http_url_handles_tls_defaults_ipv6_and_rejects_bad_input() {
+        let https = ParsedHttpUrl::parse("https://example.com/v2/").unwrap();
+        assert!(https.tls);
+        assert_eq!(https.host, "example.com");
+        assert_eq!(https.port, 443);
+        assert_eq!(https.host_header, "example.com");
+        assert_eq!(https.origin, "https://example.com");
+        assert_eq!(https.path_and_query, "/v2/");
+
+        let https_explicit = ParsedHttpUrl::parse("https://example.com:443?a=1").unwrap();
+        assert!(https_explicit.tls);
+        assert_eq!(https_explicit.port, 443);
+        assert_eq!(https_explicit.host_header, "example.com");
+        assert_eq!(https_explicit.path_and_query, "/?a=1");
+
+        let wss_custom = ParsedHttpUrl::parse("wss://[::1]:8443/ws").unwrap();
+        assert!(wss_custom.tls);
+        assert_eq!(wss_custom.host, "::1");
+        assert_eq!(wss_custom.port, 8443);
+        assert_eq!(wss_custom.host_header, "[::1]:8443");
+        assert_eq!(wss_custom.origin, "https://[::1]:8443");
+        assert_eq!(wss_custom.connect_addr(), "[::1]:8443");
+
+        let wss_default = ParsedHttpUrl::parse("wss://[::1]/ws").unwrap();
+        assert!(wss_default.tls);
+        assert_eq!(wss_default.port, 443);
+        assert_eq!(wss_default.host_header, "[::1]");
+        assert_eq!(wss_default.origin, "https://[::1]");
+
+        let http_default = ParsedHttpUrl::parse("http://127.0.0.1:80/x").unwrap();
+        assert!(!http_default.tls);
+        assert_eq!(http_default.port, 80);
+        assert_eq!(http_default.host_header, "127.0.0.1");
+        assert_eq!(http_default.origin, "http://127.0.0.1");
+
+        for bad in [
+            "ftp://example.com/",
+            "https://",
+            "https://:443/",
+            "https://user@example.com/",
+            "https://example.com:0/",
+            "https://example.com/a#frag",
+            "https://example.com/a\r\nX-Bad: 1",
+            "https://example.com/a b",
+            "https://example.com\\evil",
+            "https://[::1/",
+            "https://[not-ipv6]/",
+            "https://::1/",
+        ] {
+            assert!(ParsedHttpUrl::parse(bad).is_err(), "must reject {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn loopback_https_get_post_and_untrusted_rejection_os_strict() {
+        let bundle = loopback_ml_dsa_87_bundle();
+        let other = loopback_ml_dsa_87_bundle();
+        let srv_cfg =
+            os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+        let acceptor = TlsAcceptor::from(srv_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let Ok(mut tls) = acceptor.accept(sock).await else {
+                    continue;
+                };
+                let mut reader = BufReader::new(&mut tls);
+                let req_line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let mut cl = 0usize;
+                loop {
+                    let line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        cl = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; cl];
+                if cl > 0 {
+                    reader.read_exact(&mut body).await.unwrap();
+                }
+                let reply_body = if req_line.starts_with("GET /hello ") {
+                    b"hello-pqc".to_vec()
+                } else if req_line.starts_with("POST /echo ") {
+                    body
+                } else {
+                    b"not-found".to_vec()
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    reply_body.len()
+                );
+                tls.write_all(head.as_bytes()).await.unwrap();
+                tls.write_all(&reply_body).await.unwrap();
+                tls.flush().await.unwrap();
+                let _ = tls.shutdown().await;
+            }
+        });
+
+        let client = HttpClient::default()
+            .with_tls_config(os_strict_tls_config(bundle.root_store()).unwrap());
+
+        let get_resp = client
+            .request("GET", &format!("https://127.0.0.1:{port}/hello"), &[], &[])
+            .await
+            .expect("https GET");
+        assert_eq!(get_resp.status, 200);
+        assert_eq!(get_resp.body, b"hello-pqc");
+
+        let post_resp = client
+            .request(
+                "POST",
+                &format!("https://127.0.0.1:{port}/echo"),
+                &[("Content-Type".into(), "application/octet-stream".into())],
+                b"cnsa-2.0-payload",
+            )
+            .await
+            .expect("https POST");
+        assert_eq!(post_resp.status, 200);
+        assert_eq!(post_resp.body, b"cnsa-2.0-payload");
+
+        // Untrusted CA must fail closed!
+        let bad_client = HttpClient::default()
+            .with_tls_config(os_strict_tls_config(other.root_store()).unwrap());
+        assert!(
+            bad_client
+                .request("GET", &format!("https://127.0.0.1:{port}/hello"), &[], &[])
+                .await
+                .is_err()
+        );
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn loopback_wss_echo_os_strict() {
+        let bundle = loopback_ml_dsa_87_bundle();
+        let srv_cfg =
+            os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+        let acceptor = TlsAcceptor::from(srv_cfg);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(sock).await.unwrap();
+            let (r, mut w) = tokio::io::split(tls);
+            let mut reader = BufReader::new(r);
+            let mut ws_key = String::new();
+            loop {
+                let line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    ws_key = v.trim().to_string();
+                }
+            }
+            let accept = ws_accept_key(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            w.write_all(resp.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+
+            let mut frag = None;
+            while let Some(evt) = ws_read_event(&mut reader, true, &mut frag).await.unwrap() {
+                match evt {
+                    WsEvent::Text(s) => {
+                        ws_write_frame(&mut w, 0x1, s.as_bytes(), false)
+                            .await
+                            .unwrap();
+                    }
+                    WsEvent::Binary(b) => {
+                        ws_write_frame(&mut w, 0x2, &b, false).await.unwrap();
+                    }
+                    WsEvent::Ping(p) => {
+                        ws_write_frame(&mut w, 0xA, &p, false).await.unwrap();
+                    }
+                    WsEvent::Close => {
+                        let _ = ws_write_frame(&mut w, 0x8, &[], false).await;
+                        break;
+                    }
+                }
+            }
+            let _ = w.shutdown().await;
+        });
+
+        let client = HttpClient::default()
+            .with_tls_config(os_strict_tls_config(bundle.root_store()).unwrap());
+        let mut ws = client
+            .connect_ws(&format!("wss://127.0.0.1:{port}/echo"), &[])
+            .await
+            .expect("wss connect");
+
+        ws.send_text("hello-wss-pqc").await.unwrap();
+        assert_eq!(ws.recv_text().await.unwrap().as_deref(), Some("hello-wss-pqc"));
+
+        ws.send_binary(&[0xde, 0xad, 0xbe, 0xef]).await.unwrap();
+        match ws.recv_message().await.unwrap() {
+            Some(WsClientMessage::Binary(b)) => assert_eq!(b, vec![0xde, 0xad, 0xbe, 0xef]),
+            _ => panic!("expected echoed binary frame"),
+        }
+
+        ws.close().await;
+        srv.await.unwrap();
     }
 }

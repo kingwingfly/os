@@ -1534,8 +1534,8 @@ fn check_no_symlinks(path: &Path) -> Result<(), Errno> {
 /// Optional overlay configuration attached to `os-native` hosts or pod sandboxes.
 #[derive(Clone, Debug)]
 pub struct NativeOverlayConfig {
-    /// Optional Worker base HTTP URL (`http://...`) for remote `OverlayRelay` uplink.
-    /// `None` by default -> ZERO boot or runtime network calls.
+    /// Optional Worker base HTTP(S) URL (`https://...`, or loopback `http://...`) for remote
+    /// `OverlayRelay` uplink. `None` by default -> ZERO boot or runtime network calls.
     pub overlay_url: Option<String>,
     /// Optional ServiceAuth v2 token for remote `/api/overlay/*`.
     pub token: Option<String>,
@@ -1550,6 +1550,9 @@ pub struct NativeOverlayConfig {
     pub shared_switch: Option<Arc<NativeOverlaySwitch>>,
     pub host_driver: HostTunMode,
     pub allowed_peer_cidrs: Vec<String>,
+    /// Optional TLS 1.3 client configuration for `https://` / `wss://` overlay uplink calls
+    /// (`None` -> [`crate::tls::default_third_party_tls_config`]).
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl Default for NativeOverlayConfig {
@@ -1566,6 +1569,7 @@ impl Default for NativeOverlayConfig {
             shared_switch: None,
             host_driver: HostTunMode::Userspace,
             allowed_peer_cidrs: Vec::new(),
+            tls_config: None,
         }
     }
 }
@@ -1981,6 +1985,7 @@ struct RemoteDetachInfo {
     network: String,
     endpoint_id: String,
     lease_id: u64,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 struct PendingRemoteUplink {
@@ -2546,6 +2551,7 @@ impl NativeOverlayRuntime {
             let renew_net = rem.detach.network.clone();
             let renew_ep = rem.detach.endpoint_id.clone();
             let renew_lease = rem.detach.lease_id;
+            let renew_tls = rem.detach.tls_config.clone();
             let renew_actor_tx = self.actor_tx.clone();
             let renew_wake = Arc::clone(&self.wake);
             let renew_task = tokio::spawn(async move {
@@ -2554,6 +2560,7 @@ impl NativeOverlayRuntime {
                 };
                 let client = HttpClient {
                     timeout: Duration::from_secs(10),
+                    tls_config: renew_tls,
                     ..HttpClient::default()
                 };
                 let url = HttpClient::resolve_url(&renew_base, "/api/overlay/renew");
@@ -2670,6 +2677,7 @@ impl NativeOverlayRuntime {
         };
         let http = HttpClient {
             timeout: Duration::from_secs(15),
+            tls_config: self.cfg.tls_config.clone(),
             ..HttpClient::default()
         };
 
@@ -2715,6 +2723,7 @@ impl NativeOverlayRuntime {
             network: attached.network.clone(),
             endpoint_id: attached.endpoint_id.clone(),
             lease_id: attached.lease_id,
+            tls_config: self.cfg.tls_config.clone(),
         };
 
         let parse_res: Result<(Ipv4Addr, Ipv4Cidr, Ipv4Addr, Option<Ipv6Addr>), Errno> = (|| {
@@ -2950,9 +2959,9 @@ fn resolve_validated_overlay_ws_url(base_url: &str, ws_url: &str) -> Result<Stri
     }
     let candidate_http = if let Some(rest) = trimmed.strip_prefix("ws://") {
         format!("http://{rest}")
-    } else if trimmed.starts_with("wss://") || trimmed.starts_with("https://") {
-        return Err(Errno::EACCES);
-    } else if trimmed.starts_with("http://") {
+    } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else if trimmed.starts_with('/') && !trimmed.starts_with("//") {
         HttpClient::resolve_url(base_url, trimmed)
@@ -2964,10 +2973,13 @@ fn resolve_validated_overlay_ws_url(base_url: &str, ws_url: &str) -> Result<Stri
     if ws_origin != base_origin {
         return Err(Errno::EACCES);
     }
-    candidate_http
-        .strip_prefix("http://")
-        .map(|rest| format!("ws://{rest}"))
-        .ok_or(Errno::EACCES)
+    if let Some(rest) = candidate_http.strip_prefix("https://") {
+        Ok(format!("wss://{rest}"))
+    } else if let Some(rest) = candidate_http.strip_prefix("http://") {
+        Ok(format!("ws://{rest}"))
+    } else {
+        Err(Errno::EACCES)
+    }
 }
 
 fn spawn_detach_request(info: RemoteDetachInfo) {
@@ -2977,6 +2989,7 @@ fn spawn_detach_request(info: RemoteDetachInfo) {
     tokio::spawn(async move {
         let client = HttpClient {
             timeout: Duration::from_secs(5),
+            tls_config: info.tls_config,
             ..HttpClient::default()
         };
         let url = HttpClient::resolve_url(&info.base_url, "/api/overlay/detach");
@@ -3603,7 +3616,7 @@ fn invalid_allowlist_entries_fail_closed() {
 
 #[test]
 fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
-    // Non-loopback base_url must fail closed before transmitting X-Process-Token.
+    // Non-loopback cleartext base_url must fail closed before transmitting X-Process-Token.
     assert_eq!(
         validate_overlay_base_origin("http://192.0.2.10:8787"),
         Err(Errno::EACCES)
@@ -3612,12 +3625,21 @@ fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
         validate_overlay_base_origin("http://evil.example.com:8787"),
         Err(Errno::EACCES)
     );
+    // Both loopback and non-loopback `https://` base URLs are accepted (default port 443).
     assert_eq!(
         validate_overlay_base_origin("https://127.0.0.1:8787"),
-        Err(Errno::EACCES)
+        Ok("https://127.0.0.1:8787".to_string())
+    );
+    assert_eq!(
+        validate_overlay_base_origin("https://relay.example.com"),
+        Ok("https://relay.example.com:443".to_string())
+    );
+    assert_eq!(
+        validate_overlay_base_origin("https://192.0.2.10:8787"),
+        Ok("https://192.0.2.10:8787".to_string())
     );
 
-    // Loopback base_url + relative or exact same-origin ws_url succeeds.
+    // Loopback http:// base_url + relative or exact same-origin ws:// succeeds.
     assert_eq!(
         resolve_validated_overlay_ws_url("http://127.0.0.1:8787", "/api/overlay/ws?lease=1"),
         Ok("ws://127.0.0.1:8787/api/overlay/ws?lease=1".to_string())
@@ -3630,7 +3652,27 @@ fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
         Ok("ws://127.0.0.1:8787/api/overlay/ws".to_string())
     );
 
-    // Cross-origin, different-port, protocol-relative, or CRLF-injected ws_url MUST fail closed!
+    // https:// base_url + relative or exact same-origin wss:// (default port 443) succeeds.
+    assert_eq!(
+        resolve_validated_overlay_ws_url("https://relay.example.com", "/api/overlay/ws?lease=1"),
+        Ok("wss://relay.example.com/api/overlay/ws?lease=1".to_string())
+    );
+    assert_eq!(
+        resolve_validated_overlay_ws_url(
+            "https://relay.example.com",
+            "wss://relay.example.com:443/api/overlay/ws"
+        ),
+        Ok("wss://relay.example.com:443/api/overlay/ws".to_string())
+    );
+    assert_eq!(
+        resolve_validated_overlay_ws_url(
+            "https://127.0.0.1:8787",
+            "wss://127.0.0.1:8787/api/overlay/ws"
+        ),
+        Ok("wss://127.0.0.1:8787/api/overlay/ws".to_string())
+    );
+
+    // Cross-origin, scheme-mismatch, different-port, protocol-relative, or CRLF ws_url MUST fail!
     for bad in [
         "ws://evil.example.com:8787/ws",
         "http://evil.example.com:8787/ws",
@@ -3644,9 +3686,176 @@ fn overlay_rejects_non_loopback_base_and_cross_origin_ws_url() {
         assert_eq!(
             resolve_validated_overlay_ws_url("http://127.0.0.1:8787", bad),
             Err(Errno::EACCES),
-            "expected ws_url={bad:?} to be rejected"
+            "expected ws_url={bad:?} to be rejected for http:// base"
         );
     }
+
+    // Downgrade from https:// base to cleartext ws:// or http:// (and cross-origin wss://) MUST fail!
+    for bad in [
+        "ws://127.0.0.1:8787/ws",
+        "http://127.0.0.1:8787/ws",
+        "wss://evil.example.com:8787/ws",
+        "wss://127.0.0.1:9999/ws",
+        "wss://localhost:8787/ws",
+        "//evil.example.com/ws",
+    ] {
+        assert_eq!(
+            resolve_validated_overlay_ws_url("https://127.0.0.1:8787", bad),
+            Err(Errno::EACCES),
+            "expected ws_url={bad:?} to be rejected for https:// base"
+        );
+    }
+}
+
+#[tokio::test]
+async fn overlay_loopback_https_attach_and_wss_uplink_os_strict() {
+    use crate::seat_server::{
+        WS_HDR_LINE_MAX, read_bounded_line, ws_accept_key, ws_read_event, ws_write_frame,
+    };
+    use crate::tls::test_certs::loopback_ml_dsa_87_bundle;
+    use crate::tls::{os_strict_server_config, os_strict_tls_config};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    let bundle = loopback_ml_dsa_87_bundle();
+    let srv_cfg = os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+    let cli_cfg = os_strict_tls_config(bundle.root_store()).unwrap();
+    let acceptor = TlsAcceptor::from(srv_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let base_url = format!("https://127.0.0.1:{port}");
+
+    let srv = tokio::spawn(async move {
+        // 1. POST /api/overlay/attach over TLS 1.3
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut tls = acceptor.accept(sock).await.unwrap();
+        let mut reader = BufReader::new(&mut tls);
+        let req_line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(req_line.starts_with("POST /api/overlay/attach "));
+        let mut cl = 0usize;
+        loop {
+            let line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                .await
+                .unwrap()
+                .unwrap();
+            if line.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                cl = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; cl];
+        reader.read_exact(&mut body).await.unwrap();
+        let attach_reply = serde_json::to_vec(&OverlayAttachReply {
+            version: OVERLAY_VERSION,
+            ticket: "tkt-1".into(),
+            tenant: "u1000".into(),
+            network: "default".into(),
+            endpoint_id: "ep-tls-1".into(),
+            ip: "10.64.10.2".into(),
+            prefix_len: 24,
+            gateway: "10.64.10.1".into(),
+            cidr: "10.64.10.0/24".into(),
+            ipv6: None,
+            mtu: 1420,
+            lease_id: 7,
+            lease_ttl_secs: 60,
+            expires_at: 9_999_999_999,
+            ws_url: "/api/overlay/ws?ticket=tkt-1".into(),
+            webtransport_url: None,
+        })
+        .unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            attach_reply.len()
+        );
+        tls.write_all(head.as_bytes()).await.unwrap();
+        tls.write_all(&attach_reply).await.unwrap();
+        tls.flush().await.unwrap();
+        let _ = tls.shutdown().await;
+
+        // 2. GET /api/overlay/ws over wss:// (TLS 1.3 os_strict)
+        let (sock2, _) = listener.accept().await.unwrap();
+        let tls2 = acceptor.accept(sock2).await.unwrap();
+        let (r, mut w) = tokio::io::split(tls2);
+        let mut ws_reader = BufReader::new(r);
+        let mut ws_key = String::new();
+        loop {
+            let line = read_bounded_line(&mut ws_reader, WS_HDR_LINE_MAX)
+                .await
+                .unwrap()
+                .unwrap();
+            let t = line.trim();
+            if t.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = t.split_once(':')
+                && k.eq_ignore_ascii_case("sec-websocket-key")
+            {
+                ws_key = v.trim().to_string();
+            }
+        }
+        let accept = ws_accept_key(&ws_key);
+        let resp = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        w.write_all(resp.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        let mut frag = None;
+        let _hello = ws_read_event(&mut ws_reader, true, &mut frag).await.unwrap();
+        let nonce = encode_base64url(&[0x42u8; 32]);
+        let welcome = serde_json::to_string(&OverlayServerFrame::Welcome {
+            version: OVERLAY_VERSION,
+            tenant: "u1000".into(),
+            network: "default".into(),
+            endpoint_id: "ep-tls-1".into(),
+            ip: "10.64.10.2".into(),
+            cidr: "10.64.10.0/24".into(),
+            gateway: "10.64.10.1".into(),
+            mtu: 1420,
+            lease_id: 7,
+            relay_session_nonce: Some(nonce),
+            allowed_peer_cidrs: Vec::new(),
+            peers: Vec::new(),
+        })
+        .unwrap();
+        ws_write_frame(&mut w, 0x1, welcome.as_bytes(), false)
+            .await
+            .unwrap();
+        let _ = w.shutdown().await;
+    });
+
+    let cfg = NativeOverlayConfig {
+        overlay_url: Some(base_url.clone()),
+        token: Some("tok-overlay".into()),
+        instance_id: Some("inst-overlay".into()),
+        tls_config: Some(cli_cfg),
+        ..NativeOverlayConfig::default()
+    };
+    let (rt, _sink) = NativeOverlayRuntime::new(cfg, WakeBus::new());
+    let prepared = PreparedTunAttach {
+        open_id: 1,
+        name: "tun0".into(),
+        flags: 0,
+        requested_mtu: Some(1420),
+        network: "default".into(),
+        static_ip: None,
+    };
+    let pending = rt
+        .prepare_remote_worker(&base_url, &prepared, 1420, Vec::new())
+        .await
+        .expect("https attach + wss uplink must succeed with os_strict");
+    assert_eq!(pending.binding.endpoint_id, "ep-tls-1");
+    assert!(pending.remote.is_some());
+    drop(pending);
+    srv.await.unwrap();
 }
 
 #[cfg(test)]

@@ -38,10 +38,10 @@ pub struct DerivedAttemptCred {
 /// Returns `true` ONLY when `host` identifies a strictly local loopback interface
 /// (`localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback `::ffff:127.x.x.x`).
 ///
-/// `os-native` does not bundle a TLS stack; reusable bootstrap tokens, host proofs, and
-/// `X-Process-Token` credentials MUST NEVER be transmitted over cleartext HTTP/WS to a
-/// non-loopback host (`BOOT-R2-P1-15`). Remote control planes must terminate TLS at a local
-/// loopback proxy.
+/// Reusable bootstrap tokens, host proofs, and `X-Process-Token` credentials MUST NEVER be
+/// transmitted over cleartext HTTP/WS to a non-loopback host (`BOOT-R2-P1-15`). Remote control
+/// planes MUST use `https://` / `wss://` (native TLS 1.3) or terminate TLS at a local loopback
+/// proxy.
 pub(crate) fn is_loopback_host(host: &str) -> bool {
     let trimmed = host
         .trim()
@@ -79,18 +79,18 @@ pub struct NodeEnrollment {
 }
 
 pub(crate) fn canonical_origin(url: &str) -> Result<String, String> {
-    if !url.starts_with("http://")
+    if !(url.starts_with("http://") || url.starts_with("https://"))
         || url
             .bytes()
             .any(|b| b.is_ascii_control() || b == b' ' || b == b'\\')
         || url.contains('#')
     {
-        return Err("invalid HTTP enrollment endpoint; re-enroll to change origin".into());
+        return Err("invalid HTTP(S) enrollment endpoint; re-enroll to change origin".into());
     }
     let parsed = ParsedHttpUrl::parse(url)?;
-    if !is_loopback_host(&parsed.host) {
+    if !parsed.tls && !is_loopback_host(&parsed.host) {
         return Err(format!(
-            "refusing cleartext HTTP credentials to non-loopback host '{}': use a local loopback TLS proxy (127.0.0.1 / [::1] / localhost)",
+            "refusing cleartext HTTP credentials to non-loopback host '{}': use https:// or a local loopback TLS proxy (127.0.0.1 / [::1] / localhost)",
             parsed.host
         ));
     }
@@ -116,7 +116,8 @@ pub(crate) fn canonical_origin(url: &str) -> Result<String, String> {
         }
         host.to_ascii_lowercase()
     };
-    Ok(format!("http://{host}:{}", parsed.port))
+    let scheme = if parsed.tls { "https" } else { "http" };
+    Ok(format!("{scheme}://{host}:{}", parsed.port))
 }
 
 impl NodeEnrollment {
@@ -176,6 +177,11 @@ impl NativeServiceAuthClient {
             http: HttpClient::default(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
+    }
+
+    pub fn with_tls_config(mut self, cfg: Arc<rustls::ClientConfig>) -> Self {
+        self.http = self.http.with_tls_config(cfg);
+        self
     }
 
     async fn post_auth(
@@ -429,12 +435,18 @@ impl HttpClusterClient {
             http: HttpClient {
                 timeout: Duration::from_secs(20),
                 max_body_bytes: 8 * 1024 * 1024,
+                tls_config: None,
             },
             base_url: base_url.into().trim_end_matches('/').to_string(),
             cluster: cluster.into(),
             token: Arc::new(RwLock::new(token.into())),
             instance_id: instance_id.into(),
         }
+    }
+
+    pub fn with_tls_config(mut self, cfg: Arc<rustls::ClientConfig>) -> Self {
+        self.http = self.http.with_tls_config(cfg);
+        self
     }
 
     pub fn from_enrollment(enroll: &NodeEnrollment) -> Result<Self, String> {
@@ -469,11 +481,13 @@ impl HttpClusterClient {
         prefixes: &[(u64, String, u64)],
     ) -> Result<WsClientConn, String> {
         let _ = canonical_origin(&self.base_url)?;
-        let ws_base = self
-            .base_url
-            .strip_prefix("http://")
-            .map(|r| format!("ws://{r}"))
-            .unwrap_or_else(|| self.base_url.clone());
+        let ws_base = if let Some(r) = self.base_url.strip_prefix("https://") {
+            format!("wss://{r}")
+        } else if let Some(r) = self.base_url.strip_prefix("http://") {
+            format!("ws://{r}")
+        } else {
+            return Err("invalid cluster base URL scheme".into());
+        };
         let url = format!("{ws_base}/api/cluster/watch?cluster={}", self.cluster);
         let hdrs = self.auth_headers();
         let mut ws = self.http.connect_ws(&url, &hdrs).await?;
@@ -616,6 +630,11 @@ impl NativeOciTransport {
         self
     }
 
+    pub fn with_tls_config(mut self, cfg: Arc<rustls::ClientConfig>) -> Self {
+        self.http = self.http.with_tls_config(cfg);
+        self
+    }
+
     fn effective_http(&self) -> Result<HttpClient, Errno> {
         let Some((ref cancel, deadline)) = self.attempt_guard else {
             return Ok(self.http.clone());
@@ -708,6 +727,11 @@ impl NativeVolumeTransport {
         monotonic_deadline: Instant,
     ) -> Self {
         self.attempt_guard = Some((cancel_flag, monotonic_deadline));
+        self
+    }
+
+    pub fn with_tls_config(mut self, cfg: Arc<rustls::ClientConfig>) -> Self {
+        self.http = self.http.with_tls_config(cfg);
         self
     }
 
@@ -998,17 +1022,68 @@ mod tests {
         for url in [
             "http://127.0.0.1:80",
             "http://localhost:81",
+            // Scheme changes (`http://` <-> `https://`) must fail against enrolled_origin.
             "https://localhost",
+            "https://localhost:80",
             "http://localhost@127.0.0.1",
             "ws://localhost",
+            "wss://localhost",
             "http://example.org:80",
         ] {
-            assert!(en.set_endpoint(url).is_err());
+            assert!(en.set_endpoint(url).is_err(), "must reject {url}");
         }
         en.save_0600(&path).unwrap();
         let mut tampered = NodeEnrollment::load(&path).unwrap();
         tampered.base_url = "http://127.0.0.1:9999".into();
         assert!(HttpClusterClient::from_enrollment(&tampered).is_err());
+
+        // Non-loopback and loopback `https://` enrollments are accepted and reject `http://` downgrade.
+        assert_eq!(
+            canonical_origin("https://Example.ORG").unwrap(),
+            "https://example.org:443"
+        );
+        assert_eq!(
+            canonical_origin("https://10.0.0.1:8787").unwrap(),
+            "https://10.0.0.1:8787"
+        );
+        assert_eq!(
+            canonical_origin("https://[2001:db8::1]").unwrap(),
+            "https://[2001:db8::1]:443"
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "base_url":"https://Control.Example.ORG", "enrolled_origin":"https://control.example.org:443",
+                "cluster":"c", "node_id":"n", "tenant":"t", "enrollment_id":"e", "ns":"ns",
+                "instance_id":"i", "host_proof":"p", "token":"secret", "scope":{},
+                "lease_seconds":30, "expires":100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut https_en = NodeEnrollment::load(&path).unwrap();
+        https_en
+            .set_endpoint("https://control.example.org:443/sub")
+            .unwrap();
+        assert!(https_en.set_endpoint("http://control.example.org:443").is_err());
+        assert!(https_en.set_endpoint("https://control.example.org:8443").is_err());
+
+        // Loopback `https://` enrollment must reject downgrade to loopback `http://` on the same port!
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({
+                "base_url":"https://localhost:8443", "enrolled_origin":"https://localhost:8443",
+                "cluster":"c", "node_id":"n", "tenant":"t", "enrollment_id":"e", "ns":"ns",
+                "instance_id":"i", "host_proof":"p", "token":"secret", "scope":{},
+                "lease_seconds":30, "expires":100
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut lo_https = NodeEnrollment::load(&path).unwrap();
+        assert!(lo_https.set_endpoint("http://localhost:8443").is_err());
+        lo_https.set_endpoint("https://LocalHost:8443/api").unwrap();
+
         assert_eq!(
             canonical_origin("http://127.0.0.1:8787").unwrap(),
             "http://127.0.0.1:8787"
@@ -1184,5 +1259,146 @@ mod tests {
             other => panic!("expected DeriveServiceCred, got {other:?}"),
         }
         assert!(matches!(reqs[2], AuthRequest::RevokeTokens(_)));
+    }
+
+    #[tokio::test]
+    async fn loopback_https_os_strict_service_auth_and_watch_wss_succeed() {
+        use crate::seat_server::{WS_HDR_LINE_MAX, read_bounded_line, ws_accept_key, ws_read_event, ws_write_frame};
+        use crate::tls::test_certs::loopback_ml_dsa_87_bundle;
+        use crate::tls::{os_strict_server_config, os_strict_tls_config};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        use tokio_rustls::TlsAcceptor;
+
+        let bundle = loopback_ml_dsa_87_bundle();
+        let srv_cfg =
+            os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+        let cli_cfg = os_strict_tls_config(bundle.root_store()).unwrap();
+        let acceptor = TlsAcceptor::from(srv_cfg);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let base_url = format!("https://127.0.0.1:{port}");
+
+        let srv = tokio::spawn(async move {
+            // 1. Handle POST /api/service-auth (RevokeTokens)
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            let mut reader = BufReader::new(&mut tls);
+            let _req_line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                .await
+                .unwrap()
+                .unwrap();
+            let mut cl = 0usize;
+            loop {
+                let line = read_bounded_line(&mut reader, WS_HDR_LINE_MAX)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    cl = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; cl];
+            reader.read_exact(&mut body).await.unwrap();
+            let req: AuthRequest = serde_json::from_slice(&body).unwrap();
+            assert!(matches!(req, AuthRequest::RevokeTokens(_)));
+            let reply = serde_json::to_vec(&AuthResponse::Revoked { count: 1 }).unwrap();
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                reply.len()
+            );
+            tls.write_all(head.as_bytes()).await.unwrap();
+            tls.write_all(&reply).await.unwrap();
+            tls.flush().await.unwrap();
+            let _ = tls.shutdown().await;
+
+            // 2. Handle GET /api/cluster/watch over wss://
+            let (sock2, _) = listener.accept().await.unwrap();
+            let tls2 = acceptor.accept(sock2).await.unwrap();
+            let (r, mut w) = tokio::io::split(tls2);
+            let mut ws_reader = BufReader::new(r);
+            let mut ws_key = String::new();
+            loop {
+                let line = read_bounded_line(&mut ws_reader, WS_HDR_LINE_MAX)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let t = line.trim();
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':')
+                    && k.eq_ignore_ascii_case("sec-websocket-key")
+                {
+                    ws_key = v.trim().to_string();
+                }
+            }
+            let accept = ws_accept_key(&ws_key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            w.write_all(resp.as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            let mut frag = None;
+            let _hello = ws_read_event(&mut ws_reader, true, &mut frag).await.unwrap();
+            let welcome = serde_json::to_string(&WatchServerFrame::Welcome {
+                boundary: abi::contract::Boundary::ClusterState,
+                version: CLUSTER_STATE_PROTOCOL,
+                cluster: "default".into(),
+                tenant: "u1000".into(),
+                revision: 1,
+                compacted_floor: 0,
+            })
+            .unwrap();
+            ws_write_frame(&mut w, 0x1, welcome.as_bytes(), false)
+                .await
+                .unwrap();
+            let _ = ws_read_event(&mut ws_reader, true, &mut frag).await;
+            let _ = w.shutdown().await;
+        });
+
+        let enroll = NodeEnrollment {
+            base_url: base_url.clone(),
+            enrolled_origin: base_url.clone(),
+            cluster: "default".into(),
+            node_id: "node-1".into(),
+            tenant: "u1000".into(),
+            enrollment_id: "enr-1".into(),
+            ns: "node.enr-1".into(),
+            instance_id: "inst-1".into(),
+            host_proof: "proof-1".into(),
+            token: "parent-node-tok".into(),
+            scope: RemoteScope::node_ceiling("node-1"),
+            lease_seconds: 90,
+            expires: credential_time() + 3600,
+        };
+        let auth = NativeServiceAuthClient::new(&base_url).with_tls_config(Arc::clone(&cli_cfg));
+        let revoked = auth
+            .revoke_tokens(&enroll, vec!["tok-1".into()])
+            .await
+            .expect("https os_strict revoke_tokens");
+        assert_eq!(revoked, 1);
+
+        let cluster = HttpClusterClient::from_enrollment(&enroll)
+            .unwrap()
+            .with_tls_config(Arc::clone(&cli_cfg));
+        let mut ws = cluster
+            .connect_watch(&[])
+            .await
+            .expect("wss os_strict connect_watch");
+        ws.close().await;
+
+        // Smoke-check builders on OCI and volume transports compile & set tls_config.
+        let _oci = NativeOciTransport::new(&base_url, "tok", "inst")
+            .with_tls_config(Arc::clone(&cli_cfg));
+        let _vol = NativeVolumeTransport::new(&base_url, "tok", "inst").with_tls_config(cli_cfg);
+
+        srv.await.unwrap();
     }
 }
