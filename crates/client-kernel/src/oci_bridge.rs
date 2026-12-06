@@ -3,7 +3,8 @@
 
 use abi::Errno;
 use os_oci::OciReference;
-use cowfs::{CowFsConfig, OciClient, OciHttpReply, OciTransport, open_oci_snapshot_cowfs};
+use cowfs::oci_snapshot::{OciPullOptions, open_oci_snapshot_cowfs_with_options};
+use cowfs::{CowFsConfig, OciClient, OciHttpReply, OciTransport};
 use std::{cell::RefCell, rc::Rc};
 use vfs::{
     BoxFuture, Cred, Filesystem, MountBacking, MountedFs,
@@ -234,13 +235,17 @@ pub(crate) async fn mount_oci_cowfs(
         .with_arena(cowtree::ArenaConfig::fixed_32mib())
         .with_subvol(&opts.subvol);
     let fs = Rc::new(
-        open_oci_snapshot_cowfs(
+        open_oci_snapshot_cowfs_with_options(
             client,
             &oci_ref.repo,
             &oci_ref.reference,
             cfg,
             oci_trust.trust.as_ref(),
             oci_trust.allow_unsigned_dev,
+            OciPullOptions {
+                allow_public_unencrypted: opts.public_unencrypted && opts.ro,
+                ..OciPullOptions::default()
+            },
         )
         .await?,
     );

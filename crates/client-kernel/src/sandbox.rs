@@ -821,14 +821,19 @@ async fn mount_oci_ro_input<T: OciTransport + 'static>(
     raw_ref: &str,
     trust: Option<&image::Trust>,
     allow_unsigned_dev: bool,
+    crypto: Option<cowtree::VolumeCryptoContext>,
 ) -> Result<Rc<MountBacking>, Errno> {
     let parsed = OciReference::parse(raw_ref).ok_or(Errno::EINVAL)?;
+    let mut cfg = sandbox_cowfs_cfg();
+    if let Some(ctx) = crypto {
+        cfg = cfg.with_crypto(ctx);
+    }
     let fs = Rc::new(
         open_oci_snapshot_cowfs(
             client,
             &parsed.repo,
             &parsed.reference,
-            sandbox_cowfs_cfg(),
+            cfg,
             trust,
             allow_unsigned_dev,
         )
@@ -855,6 +860,7 @@ pub struct SandboxKernel {
     output_fs: Rc<CowFs<SandboxCowStore, SandboxCowStore>>,
     output_vol: VolumeId,
     oci_client: OciClient<SandboxOciTransport>,
+    allow_unsigned_dev: bool,
     wasm_bytes: Vec<u8>,
     argv: Vec<String>,
     env: Vec<String>,
@@ -1239,6 +1245,7 @@ impl SandboxKernel {
                     inp,
                     oci_trust.as_ref(),
                     allow_unsigned_dev,
+                    None,
                 )
                 .await
                 .map_err(map_errno)?
@@ -1316,6 +1323,7 @@ impl SandboxKernel {
                     inp,
                     oci_trust.as_ref(),
                     allow_unsigned_dev,
+                    None,
                 )
                 .await
                 .map_err(map_errno)?;
@@ -1339,6 +1347,7 @@ impl SandboxKernel {
                     extra_ref,
                     oci_trust.as_ref(),
                     allow_unsigned_dev,
+                    None,
                 )
                 .await
                 .map_err(map_errno)?;
@@ -1422,6 +1431,7 @@ impl SandboxKernel {
             output_fs,
             output_vol,
             oci_client,
+            allow_unsigned_dev,
             wasm_bytes: raw,
             argv: resolved.argv,
             env: env_vec,
@@ -1898,6 +1908,12 @@ impl SandboxKernel {
     ) -> Result<String, JsValue> {
         self.output_fs.commit_tx_group().await.map_err(map_errno)?;
         let mut opts = OciPushOptions::default();
+        if self.allow_unsigned_dev {
+            // Ephemeral local loopback unsigned-dev sandbox `/output` volumes are formatted
+            // unencrypted in memory without user volume DEKs; production runs stay fail-closed.
+            opts.allow_public_unencrypted = true;
+            opts.strict_encryption_policy = false;
+        }
         opts.extra_annotations.insert(
             "org.os.kubelet.attempt".into(),
             attempt_annotation.to_string(),
@@ -2366,7 +2382,13 @@ mod store_tests {
             sec: 1_700_000_000,
             nsec: 0,
         };
-        ready(CowFs::format_volume(
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let mut kr = cowtree::LineageKeyring::new();
+        kr.insert(lin, 1, dek).unwrap();
+        let enc_ctx =
+            cowtree::VolumeCryptoContext::encrypted_rw(lin, 1, std::sync::Arc::new(kr)).unwrap();
+        ready(CowFs::format_volume_with_crypto(
             &*src_store,
             &*src_store,
             src_vol.clone(),
@@ -2374,6 +2396,8 @@ mod store_tests {
             0,
             0o755,
             ts,
+            None,
+            Some(&enc_ctx),
         ))
         .unwrap();
         let src_fs = ready(CowFs::open(
@@ -2381,7 +2405,7 @@ mod store_tests {
             Rc::clone(&src_store),
             src_vol.clone(),
             CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-            sandbox_cowfs_cfg(),
+            sandbox_cowfs_cfg().with_crypto(enc_ctx.clone()),
         ))
         .unwrap();
         let mut cred = Cred::root();
@@ -2438,6 +2462,7 @@ mod store_tests {
                 "oci:org/sb:v1",
                 Some(&trust),
                 false,
+                Some(enc_ctx.clone()),
             ))
             .err(),
             Some(Errno::EACCES)
@@ -2448,6 +2473,7 @@ mod store_tests {
                 "oci:org/sb:v1",
                 None,
                 false,
+                Some(enc_ctx.clone()),
             ))
             .err(),
             Some(Errno::EACCES)
@@ -2470,6 +2496,7 @@ mod store_tests {
                 "oci:org/sb:v1",
                 None,
                 true,
+                Some(enc_ctx.clone()),
             ))
             .is_ok()
         );
@@ -2500,6 +2527,7 @@ mod store_tests {
                 "oci:org/sb:v1",
                 Some(&trust),
                 false,
+                Some(enc_ctx.clone()),
             ))
             .is_ok()
         );
@@ -2523,6 +2551,7 @@ mod store_tests {
                 "oci:org/sb:v1",
                 Some(&trust),
                 false,
+                Some(enc_ctx),
             ))
             .err(),
             Some(Errno::EACCES)
