@@ -35,8 +35,13 @@ use os_net_policy::overlay::{OverlayEndpointPolicy, derive_tenant_v6_cidr};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha384};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 use worker::*;
 
 const CHARGE_BATCH_BYTES: u64 = 32 * 1024;
@@ -53,6 +58,15 @@ const PQC_CLIENT_FINISHED_LEN: usize = 49;
 const PQC_FRAME_DATA: u8 = 0x10;
 const PQC_FRAME_REKEY_INIT: u8 = 0x11;
 const PQC_FRAME_REKEY_RESP: u8 = 0x12;
+/// Exact `pqc-tunnel` wire payload length of `FRAME_REKEY_INIT` (`0x11`) / `FRAME_REKEY_RESP`
+/// (`0x12`): 29B framing/AEAD overhead + 1568B ML-KEM-1024 ek/ct = `1597` B.
+const PQC_REKEY_CONTROL_FRAME_LEN: usize = (OVERLAY_PQC_FRAME_OVERHEAD as usize) + 1568;
+/// Dedicated per-second byte reserve strictly for exact `1597`-byte PCS rekey control envelopes
+/// (`0x11` / `0x12`), fitting two worst-case `1856`-byte `[0x02]` envelopes (`259 + 1597` B) even
+/// when an endpoint's data `max_bytes_per_sec` is configured below `1597` B/s (H5).
+const OVERLAY_REKEY_CONTROL_RESERVE_BYTES: u64 = 4096;
+/// Maximum echoed `signal_kind` length in `OverlayServerFrame::Error` (M5).
+const SIGNAL_KIND_MAX_LEN: usize = 64;
 const ML_DSA_87_PK_B64U_LEN: usize = (OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN / 3) * 4; // 3456
 
 const OVERLAY_SCHEMA_SQL: &str = "
@@ -116,6 +130,8 @@ CREATE TABLE IF NOT EXISTS overlay_endpoints (
     last_revocation_check_ms INTEGER NOT NULL DEFAULT 0,
     rate_window_ms INTEGER NOT NULL DEFAULT 0,
     rate_window_bytes INTEGER NOT NULL DEFAULT 0,
+    rekey_window_ms INTEGER NOT NULL DEFAULT 0,
+    rekey_window_bytes INTEGER NOT NULL DEFAULT 0,
     last_drop_notice_ms INTEGER NOT NULL DEFAULT 0,
     connected_at INTEGER NOT NULL
 );
@@ -249,6 +265,10 @@ struct EndpointRow {
     rate_window_ms: u64,
     #[serde(deserialize_with = "db::exact_u64")]
     rate_window_bytes: u64,
+    #[serde(default, deserialize_with = "db::exact_u64")]
+    rekey_window_ms: u64,
+    #[serde(default, deserialize_with = "db::exact_u64")]
+    rekey_window_bytes: u64,
     #[serde(deserialize_with = "db::exact_u64")]
     last_drop_notice_ms: u64,
 }
@@ -352,6 +372,8 @@ fn ensure_overlay_columns(db: &mut Db) {
         ("signal_window_ms", "INTEGER NOT NULL DEFAULT 0"),
         ("signal_window_count", "INTEGER NOT NULL DEFAULT 0"),
         ("signal_window_bytes", "INTEGER NOT NULL DEFAULT 0"),
+        ("rekey_window_ms", "INTEGER NOT NULL DEFAULT 0"),
+        ("rekey_window_bytes", "INTEGER NOT NULL DEFAULT 0"),
     ] {
         if !ep_cols.iter().any(|c| c.name == col) {
             db.run(
@@ -585,15 +607,130 @@ fn check_raw_control_frame_len(raw: &str) -> std::result::Result<(), OverlayErr>
     Ok(())
 }
 
-/// Enforce MUTUAL sender egress + receiver ingress peer CIDR allowlists using `OverlayRelay`'s
-/// authoritative assigned lease IPs for BOTH `src_id` and `dst_id`, strictly requiring at least
-/// ONE **common permitted IP family** (both permit IPv4 OR both permit IPv6).
-///
-/// Never allows cross-family authorization (e.g. sender IPv4 egress + receiver IPv6 ingress).
-fn check_mutual_peer_policy(
+/// Returns `true` iff `payload` is an exact-length (`1597` B) `pqc-tunnel` PCS rekey control
+/// frame (`FRAME_REKEY_INIT` `0x11` or `FRAME_REKEY_RESP` `0x12`), eligible for the dedicated
+/// `OVERLAY_REKEY_CONTROL_RESERVE_BYTES` (`4096` B/s) bucket (H5).
+fn is_rekey_control_payload(payload: &[u8]) -> bool {
+    matches!(
+        payload.first().copied(),
+        Some(PQC_FRAME_REKEY_INIT | PQC_FRAME_REKEY_RESP)
+    ) && payload.len() == PQC_REKEY_CONTROL_FRAME_LEN
+}
+
+/// Extract a bounded printable-ASCII signal kind label from an `OverlayClientFrame::Signal`
+/// JSON payload so `OverlayServerFrame::Error` (`EAGAIN`, etc.) identifies the exact flight (M5).
+fn extract_signal_kind(payload: &serde_json::Value) -> Option<String> {
+    let raw = payload
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            payload
+                .get("sdp")
+                .and_then(|s| s.get("type"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| payload.get("candidate").map(|_| "candidate"))?;
+    if raw.is_empty()
+        || raw.len() > SIGNAL_KIND_MAX_LEN
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// Fixed-window per-endpoint binary frame byte-rate check with a dedicated
+/// [`OVERLAY_REKEY_CONTROL_RESERVE_BYTES`] (`4096` B/s) control reserve for exact `1597`-byte
+/// PCS rekey frames (`0x11` / `0x12`). Tight `max_bytes_per_sec` limits (even `< 1597` B/s) or
+/// saturated data buckets can never starve key rotation, while data frames remain strictly capped.
+fn check_and_record_binary_rate(
+    db: &mut Db,
+    endpoint_id: &str,
+    conn_id: &str,
+    limit: u64,
+    wire_len: u64,
+    is_rekey_ctrl: bool,
+    cur_ms: u64,
+) -> bool {
+    if limit == 0 {
+        return true;
+    }
+    let Some(cur) = load_endpoint(db, endpoint_id).filter(|r| r.conn_id == conn_id) else {
+        return false;
+    };
+    if is_rekey_ctrl {
+        let same_rk_win = cur_ms.saturating_sub(cur.rekey_window_ms) < RATE_WINDOW_MS;
+        let next_rk_bytes = if same_rk_win {
+            cur.rekey_window_bytes.saturating_add(wire_len)
+        } else {
+            wire_len
+        };
+        if next_rk_bytes <= OVERLAY_REKEY_CONTROL_RESERVE_BYTES {
+            let next_rk_ms = if same_rk_win {
+                cur.rekey_window_ms
+            } else {
+                cur_ms
+            };
+            db.run(
+                "UPDATE overlay_endpoints
+                 SET rekey_window_ms = ?1, rekey_window_bytes = ?2
+                 WHERE endpoint_id = ?3 AND conn_id = ?4",
+                vec![
+                    int(next_rk_ms),
+                    int(next_rk_bytes),
+                    text(endpoint_id),
+                    text(conn_id),
+                ],
+            );
+            return true;
+        }
+        // Reserve exhausted for this 1s window; allow high-rate hub endpoints to overflow into
+        // their normal `max_bytes_per_sec` bucket when headroom exists.
+    }
+    let in_same_window = cur_ms.saturating_sub(cur.rate_window_ms) < RATE_WINDOW_MS;
+    let next_window_bytes = if in_same_window {
+        cur.rate_window_bytes.saturating_add(wire_len)
+    } else {
+        wire_len
+    };
+    if next_window_bytes > limit {
+        return false;
+    }
+    let next_win_ms = if in_same_window {
+        cur.rate_window_ms
+    } else {
+        cur_ms
+    };
+    db.run(
+        "UPDATE overlay_endpoints
+         SET rate_window_ms = ?1, rate_window_bytes = ?2
+         WHERE endpoint_id = ?3 AND conn_id = ?4",
+        vec![
+            int(next_win_ms),
+            int(next_window_bytes),
+            text(endpoint_id),
+            text(conn_id),
+        ],
+    );
+    true
+}
+
+/// Per-IP-family mutual allowability between two endpoints within the same `(tenant, network)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MutualIpFamilies {
+    ipv4: bool,
+    ipv6: bool,
+}
+
+/// Compute symmetric per-family mutual allowability between `sender` and `receiver` using
+/// `OverlayRelay`'s authoritative assigned lease IPs. Never allows cross-family authorization
+/// (e.g. sender IPv4 egress + receiver IPv6 ingress).
+fn mutual_peer_families(
     sender: &OverlayEndpointPolicy,
     receiver: &OverlayEndpointPolicy,
-) -> std::result::Result<(), DropReason> {
+) -> std::result::Result<MutualIpFamilies, DropReason> {
     if sender.tenant != receiver.tenant {
         return Err(DropReason::CrossTenant);
     }
@@ -648,12 +785,25 @@ fn check_mutual_peer_policy(
     let v6_common = sender_allows_v6 && receiver_allows_v6;
 
     if v4_common || v6_common {
-        return Ok(());
+        return Ok(MutualIpFamilies {
+            ipv4: v4_common,
+            ipv6: v6_common,
+        });
     }
     if !sender_allows_v4 && !sender_allows_v6 {
         return Err(DropReason::OutsideCidr);
     }
     Err(DropReason::RxPolicyDenied)
+}
+
+/// Enforce MUTUAL sender egress + receiver ingress peer CIDR allowlists using `OverlayRelay`'s
+/// authoritative assigned lease IPs for BOTH `src_id` and `dst_id`, strictly requiring at least
+/// ONE **common permitted IP family** (both permit IPv4 OR both permit IPv6).
+fn check_mutual_peer_policy(
+    sender: &OverlayEndpointPolicy,
+    receiver: &OverlayEndpointPolicy,
+) -> std::result::Result<(), DropReason> {
+    mutual_peer_families(sender, receiver).map(|_| ())
 }
 
 /// Fixed-window per-peer `Signal` rate limiter (count and total payload bytes per second).
@@ -702,11 +852,30 @@ fn check_and_record_signal_rate(
 }
 
 impl EndpointRow {
-    fn to_peer_info(&self, relay_session_nonce: &str) -> PeerInfo {
-        PeerInfo {
+    /// Build a recipient-tailored [`PeerInfo`] exposing **only** IP address families mutually
+    /// permitted between `self` and `recipient` (H3). Returns `None` when neither IPv4 nor IPv6 is
+    /// mutually allowed, when `(tenant, network)` differs, or when either stored policy is corrupt
+    /// (fail-closed).
+    fn to_peer_info_for(
+        &self,
+        recipient: &EndpointRow,
+        relay_session_nonce: &str,
+    ) -> Option<PeerInfo> {
+        if self.tenant != recipient.tenant || self.network != recipient.network {
+            return None;
+        }
+        let peer_pol = self.to_policy().ok()?;
+        let rcpt_pol = recipient.to_policy().ok()?;
+        let fams = mutual_peer_families(&rcpt_pol, &peer_pol).ok()?;
+        let ip = fams.ipv4.then(|| self.ip.clone());
+        let ipv6 = if fams.ipv6 { self.ipv6.clone() } else { None };
+        if ip.is_none() && ipv6.is_none() {
+            return None;
+        }
+        Some(PeerInfo {
             endpoint_id: self.endpoint_id.clone(),
-            ip: self.ip.clone(),
-            ipv6: self.ipv6.clone(),
+            ip,
+            ipv6,
             host_kind: self.host_kind.clone(),
             mtu: self.mtu,
             ml_dsa_87_pk_b64: (!self.ml_dsa_87_pk_b64.is_empty())
@@ -715,7 +884,7 @@ impl EndpointRow {
                 .then(|| self.ml_dsa_87_kid_hex.clone()),
             relay_session_nonce: (!relay_session_nonce.is_empty())
                 .then(|| relay_session_nonce.to_string()),
-        }
+        })
     }
 
     fn to_policy(&self) -> std::result::Result<OverlayEndpointPolicy, OverlayErr> {
@@ -828,6 +997,8 @@ const ENDPOINT_SELECT_COLS: &str =
                 CAST(last_revocation_check_ms AS TEXT) AS last_revocation_check_ms,
                 CAST(rate_window_ms AS TEXT) AS rate_window_ms,
                 CAST(rate_window_bytes AS TEXT) AS rate_window_bytes,
+                CAST(rekey_window_ms AS TEXT) AS rekey_window_ms,
+                CAST(rekey_window_bytes AS TEXT) AS rekey_window_bytes,
                 CAST(last_drop_notice_ms AS TEXT) AS last_drop_notice_ms";
 
 fn load_endpoint(db: &Db, endpoint_id: &str) -> Option<EndpointRow> {
@@ -865,11 +1036,127 @@ fn load_expired_endpoints(db: &Db, now: u64) -> Vec<EndpointRow> {
     db.rows::<EndpointRow>(&sql, vec![int(now)])
 }
 
+/// Cancellation-safe per-`conn_id` FIFO async turnstile preserving strict WebSocket message
+/// arrival order across `await` points inside `OverlayRelay::websocket_message` (single-threaded
+/// DO instance). Prevents a subsequent binary `[0x02]` datagram (which skips revocation RPC inside
+/// `REVOCATION_POLL_INTERVAL_MS`) from overtaking a preceding text `Signal(pqc_client_finished)`
+/// suspended on `revalidate_overlay_sessions().await` while allowing distinct peers to run in
+/// parallel with zero cross-peer head-of-line blocking.
+#[derive(Clone, Default)]
+struct ConnOrderQueue {
+    inner: Rc<RefCell<ConnOrderInner>>,
+}
+
+#[derive(Default)]
+struct ConnOrderInner {
+    next_ticket: u64,
+    queues: HashMap<String, VecDeque<(u64, Option<Waker>)>>,
+}
+
+impl ConnOrderQueue {
+    fn acquire(&self, conn_id: &str) -> ConnOrderWaiter {
+        let mut inner = self.inner.borrow_mut();
+        let ticket = inner.next_ticket;
+        inner.next_ticket = inner.next_ticket.wrapping_add(1);
+        inner
+            .queues
+            .entry(conn_id.to_string())
+            .or_default()
+            .push_back((ticket, None));
+        ConnOrderWaiter {
+            inner: Rc::clone(&self.inner),
+            conn_id: conn_id.to_string(),
+            ticket,
+            acquired: false,
+        }
+    }
+
+    fn release(inner: &Rc<RefCell<ConnOrderInner>>, conn_id: &str, ticket: u64) {
+        let wake = {
+            let mut st = inner.borrow_mut();
+            let Some(q) = st.queues.get_mut(conn_id) else {
+                return;
+            };
+            let Some(pos) = q.iter().position(|(t, _)| *t == ticket) else {
+                return;
+            };
+            q.remove(pos);
+            if q.is_empty() {
+                st.queues.remove(conn_id);
+                None
+            } else if pos == 0 {
+                q.front_mut().and_then(|(_, w)| w.take())
+            } else {
+                None
+            }
+        };
+        if let Some(w) = wake {
+            w.wake();
+        }
+    }
+}
+
+struct ConnOrderWaiter {
+    inner: Rc<RefCell<ConnOrderInner>>,
+    conn_id: String,
+    ticket: u64,
+    acquired: bool,
+}
+
+impl Future for ConnOrderWaiter {
+    type Output = ConnOrderGuard;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut st = self.inner.borrow_mut();
+        let is_front = st
+            .queues
+            .get(&self.conn_id)
+            .and_then(|q| q.front())
+            .is_some_and(|(t, _)| *t == self.ticket);
+        if is_front {
+            drop(st);
+            self.acquired = true;
+            return Poll::Ready(ConnOrderGuard {
+                inner: Rc::clone(&self.inner),
+                conn_id: self.conn_id.clone(),
+                ticket: self.ticket,
+            });
+        }
+        if let Some(q) = st.queues.get_mut(&self.conn_id)
+            && let Some((_, slot)) = q.iter_mut().find(|(t, _)| *t == self.ticket)
+        {
+            *slot = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+impl Drop for ConnOrderWaiter {
+    fn drop(&mut self) {
+        if !self.acquired {
+            ConnOrderQueue::release(&self.inner, &self.conn_id, self.ticket);
+        }
+    }
+}
+
+struct ConnOrderGuard {
+    inner: Rc<RefCell<ConnOrderInner>>,
+    conn_id: String,
+    ticket: u64,
+}
+
+impl Drop for ConnOrderGuard {
+    fn drop(&mut self) {
+        ConnOrderQueue::release(&self.inner, &self.conn_id, self.ticket);
+    }
+}
+
 #[durable_object]
 pub struct OverlayRelay {
     state: State,
     env: Env,
     ready: Cell<bool>,
+    conn_order: ConnOrderQueue,
 }
 
 impl DurableObject for OverlayRelay {
@@ -878,6 +1165,7 @@ impl DurableObject for OverlayRelay {
             state,
             env,
             ready: Cell::new(false),
+            conn_order: ConnOrderQueue::default(),
         }
     }
 
@@ -906,6 +1194,10 @@ impl DurableObject for OverlayRelay {
             let _ = ws.close(Some(1008), Some("missing attachment"));
             return Ok(());
         };
+        // Reserve FIFO slot synchronously BEFORE any `.await` or SQLite load so subsequent frames
+        // on the same WebSocket observe fresh state committed by earlier frames and binary `[0x02]`
+        // datagrams never overtake `Signal(pqc_client_finished)` during revocation RPCs.
+        let _order_guard = self.conn_order.acquire(&att.conn_id).await;
         let ep_id = att.endpoint_id.clone();
         let row = match tx(&self.state, move |db| Ok(load_endpoint(db, &ep_id))) {
             Ok(Some(r)) if r.conn_id == att.conn_id => r,
@@ -917,10 +1209,10 @@ impl DurableObject for OverlayRelay {
             _ => {
                 send_server_frame(
                     &ws,
-                    &OverlayServerFrame::Error {
-                        errno: Errno::ESTALE,
-                        message: "overlay endpoint closed or expired".into(),
-                    },
+                    &OverlayServerFrame::error(
+                        Errno::ESTALE,
+                        "overlay endpoint closed or expired",
+                    ),
                 );
                 let _ = ws.close(Some(1008), Some("endpoint gone"));
                 return Ok(());
@@ -954,10 +1246,10 @@ impl DurableObject for OverlayRelay {
                 _ => {
                     send_server_frame(
                         &ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EACCES,
-                            message: "overlay credential revoked or expired".into(),
-                        },
+                        &OverlayServerFrame::error(
+                            Errno::EACCES,
+                            "overlay credential revoked or expired",
+                        ),
                     );
                     self.disconnect_endpoint(&ws, &row, "credential revoked", true)
                         .await;
@@ -1178,13 +1470,20 @@ impl OverlayRelay {
         })
     }
 
-    fn broadcast_peer_joined(&self, peer: &PeerInfo, skip_ep: &str) {
-        let frame = OverlayServerFrame::PeerJoined(peer.clone());
+    fn broadcast_peer_joined(&self, joining: &EndpointRow, relay_session_nonce: &str) {
+        let rows = tx(&self.state, |db| Ok(load_all_endpoints(db))).unwrap_or_default();
+        let by_conn: HashMap<(&str, &str), &EndpointRow> = rows
+            .iter()
+            .filter(|r| r.endpoint_id != joining.endpoint_id && !r.ml_dsa_87_pk_b64.is_empty())
+            .map(|r| ((r.endpoint_id.as_str(), r.conn_id.as_str()), r))
+            .collect();
         for ws in self.state.get_websockets() {
             if let Some(att) = read_attachment(&ws)
-                && att.endpoint_id != skip_ep
+                && let Some(rcpt_row) =
+                    by_conn.get(&(att.endpoint_id.as_str(), att.conn_id.as_str()))
+                && let Some(info) = joining.to_peer_info_for(rcpt_row, relay_session_nonce)
             {
-                send_server_frame(&ws, &frame);
+                send_server_frame(&ws, &OverlayServerFrame::PeerJoined(info));
             }
         }
     }
@@ -1613,8 +1912,9 @@ impl OverlayRelay {
                    signal_window_ms, signal_window_count, signal_window_bytes,
                    unbilled_tx, unbilled_rx, last_charge_ms, last_rx_charge_ms,
                    last_revocation_check_ms, rate_window_ms, rate_window_bytes,
+                   rekey_window_ms, rekey_window_bytes,
                    last_drop_notice_ms, connected_at
-                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,'','',0,0,0,0,0,?19,?19,?19,?19,0,0,?20)",
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,'','',0,0,0,0,0,?19,?19,?19,?19,0,?19,0,0,?20)",
                 vec![
                     text(&ticket.endpoint_id),
                     text(&conn_id),
@@ -1671,13 +1971,7 @@ impl OverlayRelay {
         raw: &str,
     ) {
         if let Err(err) = check_raw_control_frame_len(raw) {
-            send_server_frame(
-                ws,
-                &OverlayServerFrame::Error {
-                    errno: err.errno,
-                    message: err.message,
-                },
-            );
+            send_server_frame(ws, &OverlayServerFrame::error(err.errno, err.message));
             return;
         }
         let frame: OverlayClientFrame = match serde_json::from_str(raw) {
@@ -1685,10 +1979,10 @@ impl OverlayRelay {
             Err(e) => {
                 send_server_frame(
                     ws,
-                    &OverlayServerFrame::Error {
-                        errno: Errno::EINVAL,
-                        message: format!("invalid overlay control frame: {e}"),
-                    },
+                    &OverlayServerFrame::error(
+                        Errno::EINVAL,
+                        format!("invalid overlay control frame: {e}"),
+                    ),
                 );
                 return;
             }
@@ -1702,10 +1996,10 @@ impl OverlayRelay {
                 if !versions.contains(&OVERLAY_VERSION) {
                     send_server_frame(
                         ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EPROTONOSUPPORT,
-                            message: format!("overlay protocol v{OVERLAY_VERSION} required"),
-                        },
+                        &OverlayServerFrame::error(
+                            Errno::EPROTONOSUPPORT,
+                            format!("overlay protocol v{OVERLAY_VERSION} required"),
+                        ),
                     );
                     let _ = ws.close(Some(1002), Some("unsupported version"));
                     return;
@@ -1713,11 +2007,10 @@ impl OverlayRelay {
                 let Some(pk_raw) = ml_dsa_87_pk_b64.as_deref() else {
                     send_server_frame(
                         ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EINVAL,
-                            message: "ml_dsa_87_pk_b64 required for Pure-PQC overlay handshake"
-                                .into(),
-                        },
+                        &OverlayServerFrame::error(
+                            Errno::EINVAL,
+                            "ml_dsa_87_pk_b64 required for Pure-PQC overlay handshake",
+                        ),
                     );
                     let _ = ws.close(Some(1008), Some("missing ml_dsa_87_pk_b64"));
                     return;
@@ -1725,13 +2018,7 @@ impl OverlayRelay {
                 let (canonical_pk_b64, kid_hex) = match parse_and_hash_ml_dsa_87_pk(pk_raw) {
                     Ok(v) => v,
                     Err(err) => {
-                        send_server_frame(
-                            ws,
-                            &OverlayServerFrame::Error {
-                                errno: err.errno,
-                                message: err.message,
-                            },
-                        );
+                        send_server_frame(ws, &OverlayServerFrame::error(err.errno, err.message));
                         let _ = ws.close(Some(1008), Some("invalid ml_dsa_87_pk_b64"));
                         return;
                     }
@@ -1740,11 +2027,10 @@ impl OverlayRelay {
                 if already_registered && row.ml_dsa_87_kid_hex != kid_hex {
                     send_server_frame(
                         ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EINVAL,
-                            message: "cannot change ML-DSA-87 identity key on active connection"
-                                .into(),
-                        },
+                        &OverlayServerFrame::error(
+                            Errno::EINVAL,
+                            "cannot change ML-DSA-87 identity key on active connection",
+                        ),
                     );
                     let _ = ws.close(Some(1008), Some("identity key mismatch"));
                     return;
@@ -1752,13 +2038,7 @@ impl OverlayRelay {
                 let mut updated_att = att.clone();
                 updated_att.ml_dsa_87_kid_hex = Some(kid_hex.clone());
                 if let Err(err) = check_attachment_size(&updated_att) {
-                    send_server_frame(
-                        ws,
-                        &OverlayServerFrame::Error {
-                            errno: err.errno,
-                            message: err.message,
-                        },
-                    );
+                    send_server_frame(ws, &OverlayServerFrame::error(err.errno, err.message));
                     let _ = ws.close(Some(1011), Some("attachment budget exceeded"));
                     return;
                 }
@@ -1766,16 +2046,20 @@ impl OverlayRelay {
                     let _ = ws.close(Some(1011), Some("attachment update failed"));
                     return;
                 }
-                let live_ids: std::collections::HashSet<String> = self
+                let live_conns: std::collections::HashSet<(String, String)> = self
                     .state
                     .get_websockets()
                     .into_iter()
-                    .filter_map(|s| read_attachment(&s).map(|a| a.endpoint_id))
+                    .filter_map(|s| read_attachment(&s).map(|a| (a.endpoint_id, a.conn_id)))
                     .collect();
+                let mut self_row = row.clone();
+                self_row.ml_dsa_87_pk_b64 = canonical_pk_b64.clone();
+                self_row.ml_dsa_87_kid_hex = kid_hex.clone();
                 let my_id = row.endpoint_id.clone();
                 let my_cid = row.conn_id.clone();
-                let pk_store = canonical_pk_b64.clone();
-                let kid_store = kid_hex.clone();
+                let pk_store = canonical_pk_b64;
+                let kid_store = kid_hex;
+                let rcpt_row_for_tx = self_row.clone();
                 let Ok((session_nonce, peers)) = tx(&self.state, move |db| {
                     let nonce = ensure_relay_session_nonce(db)?;
                     db.run(
@@ -1788,19 +2072,19 @@ impl OverlayRelay {
                         .into_iter()
                         .filter(|e| {
                             e.endpoint_id != my_id
-                                && live_ids.contains(&e.endpoint_id)
+                                && live_conns.contains(&(e.endpoint_id.clone(), e.conn_id.clone()))
                                 && !e.ml_dsa_87_pk_b64.is_empty()
                         })
-                        .map(|e| e.to_peer_info(&nonce))
+                        .filter_map(|e| e.to_peer_info_for(&rcpt_row_for_tx, &nonce))
                         .collect();
                     Ok((nonce, peers))
                 }) else {
                     send_server_frame(
                         ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EIO,
-                            message: "failed to persist overlay peer identity".into(),
-                        },
+                        &OverlayServerFrame::error(
+                            Errno::EIO,
+                            "failed to persist overlay peer identity",
+                        ),
                     );
                     let _ = ws.close(Some(1011), Some("storage error"));
                     return;
@@ -1811,10 +2095,7 @@ impl OverlayRelay {
                         Err(err) => {
                             send_server_frame(
                                 ws,
-                                &OverlayServerFrame::Error {
-                                    errno: err.errno,
-                                    message: err.message,
-                                },
+                                &OverlayServerFrame::error(err.errno, err.message),
                             );
                             let _ = ws.close(Some(1011), Some("corrupt policy"));
                             return;
@@ -1838,10 +2119,7 @@ impl OverlayRelay {
                     },
                 );
                 if !already_registered {
-                    let mut self_row = row.clone();
-                    self_row.ml_dsa_87_pk_b64 = canonical_pk_b64;
-                    self_row.ml_dsa_87_kid_hex = kid_hex;
-                    self.broadcast_peer_joined(&self_row.to_peer_info(&session_nonce), &row.endpoint_id);
+                    self.broadcast_peer_joined(&self_row, &session_nonce);
                 }
             }
             OverlayClientFrame::KeepAlive { seq } => {
@@ -1902,6 +2180,7 @@ impl OverlayRelay {
                 to_endpoint_id,
                 payload,
             } => {
+                let signal_kind = extract_signal_kind(&payload);
                 if row.ml_dsa_87_kid_hex.is_empty() {
                     send_server_frame(
                         ws,
@@ -1909,6 +2188,8 @@ impl OverlayRelay {
                             errno: Errno::EACCES,
                             message: "must complete hello with ML-DSA-87 public key before signaling"
                                 .into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -1923,6 +2204,8 @@ impl OverlayRelay {
                         &OverlayServerFrame::Error {
                             errno: Errno::E2BIG,
                             message: "signal frame exceeds 32 KiB".into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -1946,6 +2229,8 @@ impl OverlayRelay {
                         &OverlayServerFrame::Error {
                             errno: Errno::EAGAIN,
                             message: "overlay signal rate limit exceeded".into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -1956,6 +2241,8 @@ impl OverlayRelay {
                         &OverlayServerFrame::Error {
                             errno: Errno::EINVAL,
                             message: "cannot signal self".into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -1989,6 +2276,8 @@ impl OverlayRelay {
                         &OverlayServerFrame::Error {
                             errno: Errno::EACCES,
                             message: "target peer not present in this tenant overlay".into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -1999,6 +2288,8 @@ impl OverlayRelay {
                         &OverlayServerFrame::Error {
                             errno: Errno::EACCES,
                             message: "invalid overlay endpoint policy".into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -2009,6 +2300,8 @@ impl OverlayRelay {
                         &OverlayServerFrame::Error {
                             errno: Errno::EACCES,
                             message: "signaling target denied by allowed_peer_cidrs".into(),
+                            to_endpoint_id: Some(to_endpoint_id),
+                            signal_kind,
                         },
                     );
                     return;
@@ -2099,41 +2392,25 @@ impl OverlayRelay {
         let wire_len = raw.len() as u64;
         let cur_ms = now_ms();
 
-        // Enforce per-endpoint `max_bytes_per_sec` fixed-window rate cap atomically inside one `tx`.
+        // Enforce per-endpoint `max_bytes_per_sec` fixed-window rate cap atomically inside one `tx`,
+        // using a dedicated `OVERLAY_REKEY_CONTROL_RESERVE_BYTES` (`4096` B/s) bucket for exact
+        // `1597`-byte PCS rekey control frames (`0x11` / `0x12`) so tight byte-rate limits cannot
+        // starve key rotation (H5).
         if row.max_bytes_per_sec > 0 {
             let eid = row.endpoint_id.clone();
             let cid = row.conn_id.clone();
             let limit = row.max_bytes_per_sec;
+            let is_rekey_ctrl = is_rekey_control_payload(env.payload);
             let rate_ok = tx(&self.state, move |db| {
-                let Some(cur) = load_endpoint(db, &eid).filter(|r| r.conn_id == cid) else {
-                    return Ok(false);
-                };
-                let in_same_window = cur_ms.saturating_sub(cur.rate_window_ms) < RATE_WINDOW_MS;
-                let next_window_bytes = if in_same_window {
-                    cur.rate_window_bytes.saturating_add(wire_len)
-                } else {
-                    wire_len
-                };
-                if next_window_bytes > limit {
-                    return Ok(false);
-                }
-                let next_win_ms = if in_same_window {
-                    cur.rate_window_ms
-                } else {
-                    cur_ms
-                };
-                db.run(
-                    "UPDATE overlay_endpoints
-                     SET rate_window_ms = ?1, rate_window_bytes = ?2
-                     WHERE endpoint_id = ?3 AND conn_id = ?4",
-                    vec![
-                        int(next_win_ms),
-                        int(next_window_bytes),
-                        text(&eid),
-                        text(&cid),
-                    ],
-                );
-                Ok(true)
+                Ok(check_and_record_binary_rate(
+                    db,
+                    &eid,
+                    &cid,
+                    limit,
+                    wire_len,
+                    is_rekey_ctrl,
+                    cur_ms,
+                ))
             })
             .unwrap_or(false);
             if !rate_ok {
@@ -2144,6 +2421,8 @@ impl OverlayRelay {
                     &OverlayServerFrame::Error {
                         errno: Errno::EAGAIN,
                         message: "overlay max_bytes_per_sec exceeded".into(),
+                        to_endpoint_id: Some(env.dst_id.to_string()),
+                        signal_kind: None,
                     },
                 );
                 return;
@@ -2155,10 +2434,7 @@ impl OverlayRelay {
                 ws,
                 row,
                 cur_ms,
-                &OverlayServerFrame::Error {
-                    errno: err.errno,
-                    message: "overlay write charge failed".into(),
-                },
+                &OverlayServerFrame::error(err.errno, "overlay write charge failed"),
             );
             if matches!(err.errno, Errno::EACCES | Errno::EPERM | Errno::ESTALE) {
                 self.disconnect_endpoint(ws, row, "credential revoked", true)
@@ -2219,10 +2495,10 @@ impl OverlayRelay {
                 _ => {
                     send_server_frame(
                         &dst_ws,
-                        &OverlayServerFrame::Error {
-                            errno: Errno::EACCES,
-                            message: "overlay credential revoked or expired".into(),
-                        },
+                        &OverlayServerFrame::error(
+                            Errno::EACCES,
+                            "overlay credential revoked or expired",
+                        ),
                     );
                     self.disconnect_endpoint(&dst_ws, &dst_row, "credential revoked", true)
                         .await;
@@ -2364,6 +2640,8 @@ mod billing_tests {
             last_revocation_check_ms: 0,
             rate_window_ms: 0,
             rate_window_bytes: 0,
+            rekey_window_ms: 0,
+            rekey_window_bytes: 0,
             last_drop_notice_ms: 0,
         }
     }
@@ -2679,5 +2957,167 @@ mod billing_tests {
         rotate_relay_session_nonce_if_idle(&mut db);
         let nonce2 = ensure_relay_session_nonce(&mut db).expect("rotated nonce");
         assert_ne!(nonce1, nonce2);
+    }
+
+    #[test]
+    fn peer_info_strips_non_mutually_allowed_ip_families() {
+        let v6_cidr = derive_tenant_v6_cidr("u1000");
+        let v6_a = v6_cidr.host_ip(0).unwrap();
+        let v6_b = v6_cidr.host_ip(1).unwrap();
+        let make_row = |id: &str, v4: &str, v6: Option<Ipv6Addr>, cidrs: &str| {
+            let mut r = sample_endpoint_row(id, v4, cidrs);
+            r.ipv6 = v6.map(|a| a.to_string());
+            r.ml_dsa_87_pk_b64 = "pk".into();
+            r.ml_dsa_87_kid_hex = "ab".repeat(48);
+            r
+        };
+
+        // Peer A is unrestricted; Peer B allows ONLY IPv4 of A.
+        // Neither side's `PeerInfo` may advertise IPv6 so A drops any rogue IPv6 packet from B!
+        let a_open = make_row("ep_a", "10.64.10.2", Some(v6_a), "[]");
+        let b_v4_only = make_row("ep_b", "10.64.10.3", Some(v6_b), r#"["10.64.10.2/32"]"#);
+        let b_for_a = b_v4_only.to_peer_info_for(&a_open, "nonce1").unwrap();
+        assert_eq!(b_for_a.ip.as_deref(), Some("10.64.10.3"));
+        assert_eq!(b_for_a.ipv6, None, "IPv6 MUST be stripped when not mutually allowed");
+        let a_for_b = a_open.to_peer_info_for(&b_v4_only, "nonce1").unwrap();
+        assert_eq!(a_for_b.ip.as_deref(), Some("10.64.10.2"));
+        assert_eq!(a_for_b.ipv6, None, "IPv6 MUST be stripped symmetrically");
+
+        // Peer A is unrestricted; Peer B allows ONLY IPv6 of A.
+        // Neither side's `PeerInfo` may advertise IPv4 so A drops any rogue IPv4 packet from B!
+        let b_v6_only = make_row(
+            "ep_b",
+            "10.64.10.3",
+            Some(v6_b),
+            &format!(r#"["{v6_a}/128"]"#),
+        );
+        let b_for_a_v6 = b_v6_only.to_peer_info_for(&a_open, "nonce1").unwrap();
+        assert_eq!(b_for_a_v6.ip, None, "IPv4 MUST be stripped when only IPv6 is mutual");
+        assert_eq!(b_for_a_v6.ipv6, Some(v6_b.to_string()));
+        let a_for_b_v6 = a_open.to_peer_info_for(&b_v6_only, "nonce1").unwrap();
+        assert_eq!(a_for_b_v6.ip, None);
+        assert_eq!(a_for_b_v6.ipv6, Some(v6_a.to_string()));
+
+        // Both unrestricted dual-stack -> both families advertised.
+        let b_open = make_row("ep_b", "10.64.10.3", Some(v6_b), "[]");
+        let dual = b_open.to_peer_info_for(&a_open, "nonce1").unwrap();
+        assert_eq!(dual.ip.as_deref(), Some("10.64.10.3"));
+        assert_eq!(dual.ipv6, Some(v6_b.to_string()));
+
+        // Disjoint cross-family (A allows only v4, B allows only v6) -> peer omitted (`None`).
+        let a_v4_only = make_row("ep_a", "10.64.10.2", Some(v6_a), r#"["10.64.10.3/32"]"#);
+        assert!(b_v6_only.to_peer_info_for(&a_v4_only, "nonce1").is_none());
+        assert!(a_v4_only.to_peer_info_for(&b_v6_only, "nonce1").is_none());
+
+        // Different network -> omitted (`None`).
+        let mut other_net = b_open.clone();
+        other_net.network = "other".into();
+        assert!(other_net.to_peer_info_for(&a_open, "nonce1").is_none());
+
+        // Corrupt stored CIDR fails closed (`None`).
+        let corrupt = make_row("ep_bad", "10.64.10.4", Some(v6_b), r#"["not/cidr"]"#);
+        assert!(corrupt.to_peer_info_for(&a_open, "nonce1").is_none());
+        assert!(a_open.to_peer_info_for(&corrupt, "nonce1").is_none());
+    }
+
+    #[test]
+    fn rekey_control_reserve_survives_tight_byte_rate_limit() {
+        let mut db = make_test_db();
+        ensure_overlay_columns(&mut db);
+        db.run(
+            "INSERT INTO overlay_endpoints(endpoint_id,conn_id,tenant,network,ip,prefix_len,gateway,cidr,mtu,lease_id,lease_expires_at,host_kind,ns,cred_hash,instance_id,allowed_peer_cidrs_json,max_bytes_per_sec,connected_at)
+             VALUES('ep1','c1','u1000','default','10.64.10.2',24,'10.64.10.1','10.64.10.0/24',1420,1,500,'browser','session.s','hash','inst','[]',512,0)",
+            vec![],
+        );
+
+        let mut rk_init = vec![0u8; PQC_REKEY_CONTROL_FRAME_LEN];
+        rk_init[0] = PQC_FRAME_REKEY_INIT;
+        assert!(is_rekey_control_payload(&rk_init));
+        let mut rk_resp = vec![0u8; PQC_REKEY_CONTROL_FRAME_LEN];
+        rk_resp[0] = PQC_FRAME_REKEY_RESP;
+        assert!(is_rekey_control_payload(&rk_resp));
+        // Wrong length or data frame type MUST NOT qualify for the rekey control reserve.
+        assert!(!is_rekey_control_payload(&rk_init[..PQC_REKEY_CONTROL_FRAME_LEN - 1]));
+        let mut fake_data = vec![0u8; PQC_REKEY_CONTROL_FRAME_LEN];
+        fake_data[0] = PQC_FRAME_DATA;
+        assert!(!is_rekey_control_payload(&fake_data));
+
+        // Saturate the tight 512 B/s data rate limit completely!
+        assert!(check_and_record_binary_rate(&mut db, "ep1", "c1", 512, 512, false, 10_000));
+        assert!(!check_and_record_binary_rate(&mut db, "ep1", "c1", 512, 1, false, 10_100));
+
+        // Worst-case 1856 B (`259 + 1597`) `RekeyInit` + `RekeyResp` BOTH succeed in the same
+        // saturated window via the dedicated `OVERLAY_REKEY_CONTROL_RESERVE_BYTES` (4096 B/s)!
+        let worst_rekey_wire = 259u64 + (PQC_REKEY_CONTROL_FRAME_LEN as u64);
+        assert_eq!(worst_rekey_wire, 1856);
+        assert!(check_and_record_binary_rate(&mut db, "ep1", "c1", 512, worst_rekey_wire, true, 10_200));
+        assert!(check_and_record_binary_rate(&mut db, "ep1", "c1", 512, worst_rekey_wire, true, 10_300));
+        // Third 1856 B rekey in the same 1s window exceeds 4096 B reserve AND 512 B data limit -> denied.
+        assert!(!check_and_record_binary_rate(&mut db, "ep1", "c1", 512, worst_rekey_wire, true, 10_400));
+        // Next 1s window refreshes cleanly.
+        assert!(check_and_record_binary_rate(&mut db, "ep1", "c1", 512, worst_rekey_wire, true, 11_250));
+
+        // High-rate hub endpoint overflows seamlessly past 4096 B reserve into its data bucket.
+        assert!(check_and_record_binary_rate(&mut db, "ep1", "c1", 100_000, worst_rekey_wire, true, 11_300));
+        assert!(check_and_record_binary_rate(&mut db, "ep1", "c1", 100_000, worst_rekey_wire, true, 11_350));
+    }
+
+    #[test]
+    fn signal_error_metadata_extracts_kind_and_bounds_length() {
+        assert_eq!(
+            extract_signal_kind(&json!({ "type": "pqc_hello", "data": "abc" })).as_deref(),
+            Some("pqc_hello")
+        );
+        assert_eq!(
+            extract_signal_kind(&json!({ "sdp": { "type": "offer", "sdp": "v=0" } })).as_deref(),
+            Some("offer")
+        );
+        assert_eq!(
+            extract_signal_kind(&json!({ "candidate": { "candidate": "a" } })).as_deref(),
+            Some("candidate")
+        );
+        assert_eq!(extract_signal_kind(&json!({ "type": "" })), None);
+        assert_eq!(
+            extract_signal_kind(&json!({ "type": "x".repeat(SIGNAL_KIND_MAX_LEN + 1) })),
+            None
+        );
+        assert_eq!(extract_signal_kind(&json!({ "type": "bad\nkind" })), None);
+    }
+
+    #[test]
+    fn conn_order_queue_preserves_fifo_across_text_await_and_cancellation() {
+        let q = ConnOrderQueue::default();
+        let waker = futures_util::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        let mut f_text = q.acquire("conn-a");
+        let mut f_bin_cancelled = q.acquire("conn-a");
+        let mut f_bin = q.acquire("conn-a");
+        let mut f_other = q.acquire("conn-b");
+
+        // Distinct peer `conn-b` acquires immediately without waiting on `conn-a`.
+        let Poll::Ready(g_other) = Pin::new(&mut f_other).poll(&mut cx) else {
+            panic!("conn-b must not block behind conn-a");
+        };
+        drop(g_other);
+
+        // First frame (`Text: pqc_client_finished`) acquires immediately; queued `Binary` waits!
+        let Poll::Ready(g_text) = Pin::new(&mut f_text).poll(&mut cx) else {
+            panic!("first frame on conn-a must acquire immediately");
+        };
+        assert!(Pin::new(&mut f_bin_cancelled).poll(&mut cx).is_pending());
+        assert!(Pin::new(&mut f_bin).poll(&mut cx).is_pending());
+
+        // Dropping a cancelled middle waiter does not deadlock the tail waiter.
+        drop(f_bin_cancelled);
+        assert!(Pin::new(&mut f_bin).poll(&mut cx).is_pending());
+
+        // Once `Text` finishes and releases its guard, `Binary` acquires cleanly in FIFO order.
+        drop(g_text);
+        let Poll::Ready(g_bin) = Pin::new(&mut f_bin).poll(&mut cx) else {
+            panic!("queued binary frame must acquire once text frame completes");
+        };
+        drop(g_bin);
+        assert!(q.inner.borrow().queues.is_empty(), "released conn entries must be pruned");
     }
 }

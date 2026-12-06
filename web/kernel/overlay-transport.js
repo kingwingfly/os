@@ -27,14 +27,15 @@ export const OVERLAY_PQC_ENVELOPE_HEADER_BUDGET =
 export const OVERLAY_PQC_MTU_OVERHEAD =
   OVERLAY_PQC_ENVELOPE_HEADER_BUDGET + OVERLAY_PQC_FRAME_OVERHEAD; // 288 B
 export const OVERLAY_MAX_PQC_DATAGRAM_BYTES = 2048;
+export const OVERLAY_OUTER_WIRE_MAX_BYTES = OVERLAY_MAX_PQC_DATAGRAM_BYTES;
 export const OVERLAY_SIGNAL_MAX_BYTES = 32 * 1024;
 export const OVERLAY_MAX_PEER_CIDRS = 16;
 export const ML_DSA_87_PUBLIC_KEY_LEN = 2592;
 export const TUN_MIN_MTU = 1280;
 export const TUN_DEFAULT_MTU = 1420;
 export const TUN_MAX_MTU = 1500;
+export const OVERLAY_MIN_OUTER_WIRE_MTU = TUN_MIN_MTU + OVERLAY_PQC_MTU_OVERHEAD; // 1568 B
 
-const MIN_INNER_L3_MTU = 68; // RFC 791 IPv4 minimum MTU
 const PQC_MSG_CLIENT_FINISHED = 0x03;
 const PQC_FRAME_REKEY_INIT = 0x11;
 const PQC_FRAME_REKEY_RESP = 0x12;
@@ -75,6 +76,7 @@ let hostCtx = {
   signalRetryBaseMs: DEFAULT_SIGNAL_RETRY_BASE_MS,
   signalPaceBurst: DEFAULT_SIGNAL_PACE_BURST,
   signalPaceDelayMs: DEFAULT_SIGNAL_PACE_DELAY_MS,
+  maxSignalQueueLen: MAX_SIGNAL_QUEUE_LEN,
 };
 
 export function configureOverlayTransport({
@@ -89,6 +91,7 @@ export function configureOverlayTransport({
   signalRetryBaseMs,
   signalPaceBurst,
   signalPaceDelayMs,
+  maxSignalQueueLen,
 }) {
   hostCtx = {
     kernel,
@@ -114,6 +117,10 @@ export function configureOverlayTransport({
       Number.isFinite(signalPaceDelayMs) && signalPaceDelayMs >= 0
         ? Math.trunc(signalPaceDelayMs)
         : DEFAULT_SIGNAL_PACE_DELAY_MS,
+    maxSignalQueueLen:
+      Number.isFinite(maxSignalQueueLen) && maxSignalQueueLen > 0
+        ? Math.trunc(maxSignalQueueLen)
+        : MAX_SIGNAL_QUEUE_LEN,
   };
 }
 
@@ -174,10 +181,52 @@ export function validEnvelopeId(id) {
 export function computePqcInnerMtu(outerMtu, localIdLen = 27) {
   const localLen = Number.isFinite(localIdLen) ? Math.trunc(localIdLen) : 0;
   if (localLen < 0 || localLen > OVERLAY_ENDPOINT_ID_MAX_LEN) return 0;
-  const base = Number.isFinite(outerMtu) ? Math.trunc(outerMtu) : TUN_DEFAULT_MTU;
+  const base = Number.isFinite(outerMtu) ? Math.trunc(outerMtu) : OVERLAY_OUTER_WIRE_MAX_BYTES;
   if (base <= OVERLAY_PQC_MTU_OVERHEAD) return 0;
-  const clampedOuter = Math.min(OVERLAY_MAX_PQC_DATAGRAM_BYTES, base);
+  const clampedOuter = Math.min(OVERLAY_OUTER_WIRE_MAX_BYTES, base);
   return Math.min(TUN_MAX_MTU, clampedOuter - OVERLAY_PQC_MTU_OVERHEAD);
+}
+
+/**
+ * Checked outer-wire-MTU to inner-TUN-MTU conversion matching `abi::overlay::checked_pqc_inner_mtu`:
+ * returns `0` unless `outerWireMtu >= OVERLAY_MIN_OUTER_WIRE_MTU` (`1280 + 288 = 1568` B) so every
+ * dual-stack overlay link honors RFC 8200 §5's mandatory 1,280-byte IPv6 minimum inner MTU.
+ */
+export function checkedPqcInnerMtu(outerWireMtu, localIdLen = 27) {
+  const inner = computePqcInnerMtu(outerWireMtu, localIdLen);
+  return inner >= TUN_MIN_MTU ? inner : 0;
+}
+
+/**
+ * Derive the worst-case `[0x02]` outer wire envelope byte size (`innerMtu + 288`) for an inner L3
+ * TUN MTU in `1280..=1500`, matching `abi::overlay::pqc_outer_wire_mtu_for_inner` (`0` if invalid).
+ */
+export function derivePqcOuterWireMtu(innerMtu, localIdLen = 27) {
+  const localLen = Number.isFinite(localIdLen) ? Math.trunc(localIdLen) : -1;
+  if (localLen < 0 || localLen > OVERLAY_ENDPOINT_ID_MAX_LEN) return 0;
+  if (!Number.isFinite(innerMtu)) return 0;
+  const inner = Math.trunc(innerMtu);
+  if (inner < TUN_MIN_MTU || inner > TUN_MAX_MTU) return 0;
+  const outer = inner + OVERLAY_PQC_MTU_OVERHEAD;
+  return outer <= OVERLAY_OUTER_WIRE_MAX_BYTES ? outer : 0;
+}
+
+/**
+ * Negotiate an effective inner L3 TUN MTU from a requested/authorized inner MTU (`1280..=1500`)
+ * and carrier outer wire ceiling (default `OVERLAY_OUTER_WIRE_MAX_BYTES = 2048` B), matching
+ * `abi::overlay::negotiated_pqc_inner_mtu`. Returns `0` when invalid or `< 1280` (RFC 8200 §5).
+ */
+export function negotiatePqcInnerMtu(
+  requestedInnerMtu,
+  localIdLen = 27,
+  carrierOuterMax = OVERLAY_OUTER_WIRE_MAX_BYTES,
+) {
+  if (!Number.isFinite(requestedInnerMtu)) return 0;
+  const req = Math.trunc(requestedInnerMtu);
+  if (req < TUN_MIN_MTU || req > TUN_MAX_MTU) return 0;
+  const cap = checkedPqcInnerMtu(carrierOuterMax, localIdLen);
+  if (cap < TUN_MIN_MTU) return 0;
+  return Math.min(req, cap);
 }
 
 /**
@@ -534,12 +583,32 @@ function clearPeerRekeyTimer(state) {
     clearTimeout(state.rekeyTimer);
     state.rekeyTimer = null;
   }
+  if (state?.rekeyRecoveryTimer) {
+    clearTimeout(state.rekeyRecoveryTimer);
+    state.rekeyRecoveryTimer = null;
+  }
   if (state) state.rekeyAttempts = 0;
+}
+
+function clearPeerHandshakeRetryTimer(state) {
+  if (state?.handshakeRetryTimer) {
+    clearTimeout(state.handshakeRetryTimer);
+    state.handshakeRetryTimer = null;
+  }
+  if (state) {
+    state.handshakeRetryKind = null;
+    state.handshakeRetryAttempts = 0;
+  }
 }
 
 function disposePeerTunnel(state) {
   if (!state) return;
   clearPeerRekeyTimer(state);
+  clearPeerHandshakeRetryTimer(state);
+  if (state.pendingClientFinished) {
+    state.pendingClientFinished.fill(0);
+    state.pendingClientFinished = null;
+  }
   if (state.session) {
     try { state.session.close(); } catch {}
     try { state.session.free(); } catch {}
@@ -559,6 +628,8 @@ function disposePeerTunnel(state) {
 function clearPeerSignals(ep, peerEndpointId) {
   ep.signalQueue = ep.signalQueue.filter(item => item.toEndpointId !== peerEndpointId);
   ep.recentSentSignals = ep.recentSentSignals.filter(item => item.toEndpointId !== peerEndpointId);
+  const st = ep.pqcPeers.get(peerEndpointId);
+  if (st) clearPeerHandshakeRetryTimer(st);
 }
 
 function ackPeerSignals(ep, peerEndpointId, pqcTypes) {
@@ -569,6 +640,34 @@ function ackPeerSignals(ep, peerEndpointId, pqcTypes) {
   ep.signalQueue = ep.signalQueue.filter(
     item => !(item.toEndpointId === peerEndpointId && item.pqcType && dropSet.has(item.pqcType)),
   );
+  const st = ep.pqcPeers.get(peerEndpointId);
+  if (st) {
+    if (st.handshakeRetryKind && dropSet.has(st.handshakeRetryKind)) {
+      clearPeerHandshakeRetryTimer(st);
+    }
+    if (dropSet.has('pqc_client_finished') && st.pendingClientFinished) {
+      st.pendingClientFinished.fill(0);
+      st.pendingClientFinished = null;
+    }
+  }
+}
+
+function hasPendingClientFinished(ep, peerEndpointId) {
+  const st = ep.pqcPeers.get(peerEndpointId);
+  if (st?.handshakeRetryKind === 'pqc_client_finished') return true;
+  return ep.signalQueue.some(
+    item => item.toEndpointId === peerEndpointId && item.pqcType === 'pqc_client_finished',
+  );
+}
+
+function inferSignalKind(payload, pqcType) {
+  if (typeof pqcType === 'string' && pqcType.length > 0) return pqcType;
+  if (payload && typeof payload === 'object') {
+    if (typeof payload.type === 'string' && payload.type.length > 0) return payload.type;
+    if (typeof payload.sdp?.type === 'string' && payload.sdp.type.length > 0) return payload.sdp.type;
+    if (payload.candidate !== undefined) return 'candidate';
+  }
+  return null;
 }
 
 function isSignalStillRelevant(ep, item) {
@@ -579,6 +678,93 @@ function isSignalStillRelevant(ep, item) {
   if (item.pqcType === 'pqc_hello') return Boolean(st.initiator && !st.session);
   if (item.pqcType === 'pqc_server_hello') return Boolean(st.responder && !st.session);
   if (item.pqcType === 'pqc_client_finished') return Boolean(st.session && st.session.is_established());
+  if (item.pqcType === 'pqc_rehandshake') return Boolean(st.role === 'responder' && st.session);
+  return true;
+}
+
+function insertSignalPrioritized(queue, item) {
+  if (!item.pqcType) {
+    queue.push(item);
+    return;
+  }
+  // Keep critical PQC handshake signals strictly FIFO ahead of opportunistic WebRTC SDP/ICE signals.
+  const firstNonPqc = queue.findIndex(entry => !entry.pqcType);
+  if (firstNonPqc < 0) queue.push(item);
+  else queue.splice(firstNonPqc, 0, item);
+}
+
+function materializeHandshakeBytes(state, pqcType) {
+  if (!state) return null;
+  try {
+    if (pqcType === 'pqc_hello' && state.initiator && !state.session) {
+      return state.initiator.client_hello();
+    }
+    if (pqcType === 'pqc_server_hello' && state.responder && !state.session) {
+      return state.responder.server_hello();
+    }
+    if (pqcType === 'pqc_client_finished' && state.session?.is_established() && state.pendingClientFinished) {
+      return state.pendingClientFinished.slice();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function schedulePeerHandshakeRetry(ep, state, pqcType) {
+  if (ep.closed || !state || ep.pqcPeers.get(state.peerId) !== state) return false;
+  if (state.handshakeRetryKind === pqcType && state.handshakeRetryTimer) return true;
+  if (state.handshakeRetryKind !== pqcType) {
+    clearPeerHandshakeRetryTimer(state);
+    state.handshakeRetryKind = pqcType;
+  }
+  state.handshakeRetryAttempts += 1;
+  if (state.handshakeRetryAttempts > MAX_SIGNAL_RETRIES) {
+    clearPeerHandshakeRetryTimer(state);
+    ep.debug.signalRetriesExhausted += 1;
+    ep.debug.signalErrors.push({
+      errno: 'EAGAIN',
+      message: `${pqcType} local enqueue retry budget exhausted`,
+      to_endpoint_id: state.peerId,
+      signal_kind: pqcType,
+    });
+    if (pqcType === 'pqc_client_finished' && state.session) {
+      try { state.session.close(); } catch {}
+      try { state.session.free(); } catch {}
+      state.session = null;
+      if (state.pendingClientFinished) {
+        state.pendingClientFinished.fill(0);
+        state.pendingClientFinished = null;
+      }
+    }
+    return false;
+  }
+  const delay = Math.min(
+    MAX_SIGNAL_RETRY_MS,
+    ep.signalRetryBaseMs * (2 ** Math.min(state.handshakeRetryAttempts - 1, 5)),
+  );
+  ep.debug.signalRetriesScheduled += 1;
+  state.handshakeRetryTimer = setTimeout(() => {
+    state.handshakeRetryTimer = null;
+    if (ep.closed || ep.pqcPeers.get(state.peerId) !== state) return;
+    const raw = materializeHandshakeBytes(state, pqcType);
+    if (!raw) {
+      clearPeerHandshakeRetryTimer(state);
+      return;
+    }
+    const res = sendPqcSignalDetailed(ep, state.peerId, pqcType, raw);
+    if (res.ok) {
+      clearPeerHandshakeRetryTimer(state);
+      if (pqcType === 'pqc_client_finished' && !hasPendingClientFinished(ep, state.peerId)) {
+        flushPendingTx(ep, state);
+      }
+    } else if (res.errno !== 'E2BIG') {
+      schedulePeerHandshakeRetry(ep, state, pqcType);
+    } else {
+      clearPeerHandshakeRetryTimer(state);
+    }
+  }, delay);
+  state.handshakeRetryTimer.unref?.();
   return true;
 }
 
@@ -606,6 +792,7 @@ function drainSignalQueue(ep) {
   }
   const paceBurst = ep.signalPaceBurst;
   let sentThisBurst = 0;
+  const flushedFinishedPeers = [];
   while (ep.signalQueue.length > 0) {
     const item = ep.signalQueue[0];
     if (!isSignalStillRelevant(ep, item)) {
@@ -614,7 +801,7 @@ function drainSignalQueue(ep) {
     }
     if (sentThisBurst >= paceBurst) {
       scheduleSignalDrain(ep, ep.signalPaceDelayMs);
-      return;
+      break;
     }
     let sent = false;
     if (wsIsOpen(ep.ws) && (ep.ws.bufferedAmount || 0) <= MAX_WS_BUFFERED_BYTES) {
@@ -633,6 +820,8 @@ function drainSignalQueue(ep) {
         ep.debug.signalErrors.push({
           errno: 'EAGAIN',
           message: `${item.pqcType || 'signal'} local send retry budget exhausted`,
+          to_endpoint_id: item.toEndpointId,
+          ...(item.signalKind ? { signal_kind: item.signalKind } : {}),
         });
         continue;
       }
@@ -643,11 +832,14 @@ function drainSignalQueue(ep) {
       ep.signalBackoffUntil = Date.now() + delay;
       ep.debug.signalRetriesScheduled += 1;
       scheduleSignalDrain(ep, delay);
-      return;
+      break;
     }
     ep.signalQueue.shift();
     ep.debug.signalsSent += 1;
     sentThisBurst += 1;
+    if (item.pqcType === 'pqc_client_finished') {
+      flushedFinishedPeers.push(item.toEndpointId);
+    }
     const sentAt = Date.now();
     ep.recentSentSignals.push({ ...item, sentAt });
     while (
@@ -657,52 +849,109 @@ function drainSignalQueue(ep) {
       ep.recentSentSignals.shift();
     }
   }
+  for (const peerId of flushedFinishedPeers) {
+    const st = ep.pqcPeers.get(peerId);
+    if (st && !hasPendingClientFinished(ep, peerId)) {
+      flushPendingTx(ep, st);
+    }
+  }
 }
 
-function handleRelaySignalBackpressure(ep) {
+function requeueSignalWithBackoff(ep, cand, now) {
+  cand.attempts += 1;
+  if (cand.attempts > MAX_SIGNAL_RETRIES) {
+    ep.debug.signalRetriesExhausted += 1;
+    return;
+  }
+  const delay = Math.min(
+    MAX_SIGNAL_RETRY_MS,
+    ep.signalRetryBaseMs * (2 ** Math.min(cand.attempts - 1, 5)),
+  );
+  ep.signalQueue.unshift(cand);
+  ep.signalBackoffUntil = Math.max(ep.signalBackoffUntil, now + delay);
+  ep.debug.signalRetriesScheduled += 1;
+  scheduleSignalDrain(ep, ep.signalBackoffUntil - now);
+}
+
+function handleRelaySignalBackpressure(ep, msg = null) {
   if (ep.closed) return;
+  const targetPeer =
+    typeof msg?.to_endpoint_id === 'string' && msg.to_endpoint_id.length > 0
+      ? msg.to_endpoint_id
+      : null;
+  const targetKind =
+    typeof msg?.signal_kind === 'string' && msg.signal_kind.length > 0 ? msg.signal_kind : null;
+  // Ignore binary datagram `max_bytes_per_sec` EAGAIN notices so we never replay unrelated signals.
+  if (!targetKind && typeof msg?.message === 'string' && msg.message.includes('max_bytes_per_sec')) {
+    return;
+  }
   const now = Date.now();
   while (ep.recentSentSignals.length > 0 && now - ep.recentSentSignals[0].sentAt > RECENT_SIGNAL_TTL_MS) {
     ep.recentSentSignals.shift();
   }
-  // Under a fixed-window relay rate limiter, accepted burst items precede the rejected tail;
-  // popping the most recent unacknowledged signal retries the rejected tail item(s) first
-  // without replaying already-accepted earlier `pqc_hello` nonces.
+
+  // Prefer exact `(to_endpoint_id, signal_kind)` targeting from `OverlayRelay` EAGAIN metadata (M5)
+  // so another peer's already-accepted `pqc_hello` nonce is NEVER blindly replayed!
+  if (targetPeer !== null) {
+    for (let i = ep.recentSentSignals.length - 1; i >= 0; i--) {
+      const entry = ep.recentSentSignals[i];
+      if (entry.toEndpointId !== targetPeer) continue;
+      if (targetKind && entry.signalKind !== targetKind && entry.pqcType !== targetKind) continue;
+      const [cand] = ep.recentSentSignals.splice(i, 1);
+      if (!isSignalStillRelevant(ep, cand)) return;
+      requeueSignalWithBackoff(ep, cand, now);
+      return;
+    }
+    // Even if evicted from `recentSentSignals` under a >64-peer burst, recover live PQC flights!
+    if (
+      targetKind === 'pqc_hello' ||
+      targetKind === 'pqc_server_hello' ||
+      targetKind === 'pqc_client_finished'
+    ) {
+      const st = ep.pqcPeers.get(targetPeer);
+      if (st && materializeHandshakeBytes(st, targetKind)) {
+        schedulePeerHandshakeRetry(ep, st, targetKind);
+        return;
+      }
+    }
+    if (ep.signalQueue.length > 0) {
+      const delay = Math.min(MAX_SIGNAL_RETRY_MS, ep.signalRetryBaseMs);
+      ep.signalBackoffUntil = Math.max(ep.signalBackoffUntil, now + delay);
+      scheduleSignalDrain(ep, ep.signalBackoffUntil - now);
+    }
+    return;
+  }
+
+  // Fallback for legacy relays omitting `to_endpoint_id` / `signal_kind`.
   while (ep.recentSentSignals.length > 0) {
     const cand = ep.recentSentSignals.pop();
     if (!isSignalStillRelevant(ep, cand)) continue;
-    cand.attempts += 1;
-    if (cand.attempts > MAX_SIGNAL_RETRIES) {
-      ep.debug.signalRetriesExhausted += 1;
-      return;
-    }
-    const delay = Math.min(
-      MAX_SIGNAL_RETRY_MS,
-      ep.signalRetryBaseMs * (2 ** Math.min(cand.attempts - 1, 5)),
-    );
-    ep.signalQueue.unshift(cand);
-    ep.signalBackoffUntil = now + delay;
-    ep.debug.signalRetriesScheduled += 1;
-    scheduleSignalDrain(ep, delay);
+    requeueSignalWithBackoff(ep, cand, now);
     return;
   }
   if (ep.signalQueue.length > 0) {
     const delay = Math.min(MAX_SIGNAL_RETRY_MS, ep.signalRetryBaseMs);
-    ep.signalBackoffUntil = now + delay;
-    scheduleSignalDrain(ep, delay);
+    ep.signalBackoffUntil = Math.max(ep.signalBackoffUntil, now + delay);
+    scheduleSignalDrain(ep, ep.signalBackoffUntil - now);
   }
 }
 
-function enqueueSignal(ep, toEndpointId, payload, pqcType = null) {
-  if (ep.closed) return false;
+function enqueueSignalDetailed(ep, toEndpointId, payload, pqcType = null) {
+  if (ep.closed) return { ok: false, errno: 'ENOTCONN' };
+  const signalKind = inferSignalKind(payload, pqcType);
   const serialized = JSON.stringify({
     kind: 'signal',
     to_endpoint_id: toEndpointId,
     payload,
   });
   if (textEncoder.encode(serialized).length > OVERLAY_SIGNAL_MAX_BYTES) {
-    ep.debug.signalErrors.push({ errno: 'E2BIG', message: `${pqcType || 'signal'} exceeds 32 KiB raw frame limit` });
-    return false;
+    ep.debug.signalErrors.push({
+      errno: 'E2BIG',
+      message: `${signalKind || 'signal'} exceeds 32 KiB raw frame limit`,
+      to_endpoint_id: toEndpointId,
+      ...(signalKind ? { signal_kind: signalKind } : {}),
+    });
+    return { ok: false, errno: 'E2BIG' };
   }
   if (pqcType) {
     const existingIdx = ep.signalQueue.findIndex(
@@ -712,18 +961,36 @@ function enqueueSignal(ep, toEndpointId, payload, pqcType = null) {
       ep.signalQueue.splice(existingIdx, 1);
     }
   }
-  if (ep.signalQueue.length >= MAX_SIGNAL_QUEUE_LEN) {
-    ep.debug.signalErrors.push({ errno: 'EAGAIN', message: 'overlay signal queue full' });
-    return false;
+  const maxLen = ep.maxSignalQueueLen || MAX_SIGNAL_QUEUE_LEN;
+  if (ep.signalQueue.length >= maxLen && pqcType) {
+    // Evict the oldest opportunistic non-PQC signal (e.g. WebRTC ICE) to admit PQC handshake flights.
+    const dropIdx = ep.signalQueue.findIndex(item => !item.pqcType);
+    if (dropIdx >= 0) {
+      ep.signalQueue.splice(dropIdx, 1);
+    }
   }
-  ep.signalQueue.push({
+  if (ep.signalQueue.length >= maxLen) {
+    ep.debug.signalErrors.push({
+      errno: 'EAGAIN',
+      message: 'overlay signal queue full',
+      to_endpoint_id: toEndpointId,
+      ...(signalKind ? { signal_kind: signalKind } : {}),
+    });
+    return { ok: false, errno: 'EAGAIN' };
+  }
+  insertSignalPrioritized(ep.signalQueue, {
     toEndpointId,
     pqcType,
+    signalKind,
     serialized,
     attempts: 0,
   });
   drainSignalQueue(ep);
-  return true;
+  return { ok: true, errno: null };
+}
+
+function enqueueSignal(ep, toEndpointId, payload, pqcType = null) {
+  return enqueueSignalDetailed(ep, toEndpointId, payload, pqcType).ok;
 }
 
 function removePeerTunnel(ep, peerEndpointId) {
@@ -755,12 +1022,89 @@ function parsePeerIdentity(mod, peer) {
   return { peerPublicKey: null, peerKeyId: hexToBytes(keyIdHex), peerKeyIdHex: keyIdHex };
 }
 
-function sendPqcSignal(ep, toEndpointId, type, rawBytes) {
+function sendPqcSignalDetailed(ep, toEndpointId, type, rawBytes) {
   const payload = {
     type,
     data: ep.pqcMod.wasm_encode_base64url(rawBytes),
   };
-  return enqueueSignal(ep, toEndpointId, payload, type);
+  return enqueueSignalDetailed(ep, toEndpointId, payload, type);
+}
+
+function sendOrRetryHandshakeSignal(ep, state, type, rawBytes) {
+  if (type === 'pqc_client_finished') {
+    if (state.pendingClientFinished) state.pendingClientFinished.fill(0);
+    state.pendingClientFinished = rawBytes.slice();
+  }
+  const res = sendPqcSignalDetailed(ep, state.peerId, type, rawBytes);
+  if (res.ok) {
+    if (state.handshakeRetryKind === type) clearPeerHandshakeRetryTimer(state);
+    return true;
+  }
+  if (res.errno === 'E2BIG' || ep.closed) {
+    return false;
+  }
+  return schedulePeerHandshakeRetry(ep, state, type);
+}
+
+function beginPeerInitiatorHandshake(ep, state) {
+  const seedCopy = ep.identitySeed.slice();
+  let initiator;
+  try {
+    const includeLocalPk = !state.peerPublicKey;
+    initiator = new ep.pqcMod.WasmTunnelInitiator(
+      seedCopy,
+      state.prologue,
+      'datagram',
+      state.peerPublicKey,
+      state.peerPublicKey ? null : state.peerKeyId,
+      includeLocalPk,
+      null,
+    );
+  } catch (err) {
+    ep.debug.authFailures += 1;
+    ep.debug.signalErrors.push({ errno: 'EACCES', message: String(err) });
+    return false;
+  } finally {
+    seedCopy.fill(0);
+  }
+  if (state.initiator) {
+    try { state.initiator.free(); } catch {}
+  }
+  state.initiator = initiator;
+  const msg1 = initiator.client_hello();
+  return sendOrRetryHandshakeSignal(ep, state, 'pqc_hello', msg1);
+}
+
+function recoverPeerViaFreshHandshake(ep, state) {
+  if (ep.closed || !state || ep.pqcPeers.get(state.peerId) !== state) return false;
+  const cooldownMs = Math.min(MAX_REKEY_RETRY_MS, ep.rekeyRetryBaseMs * 4);
+  state.lastRehandshakeAt = Date.now();
+  if (state.role === 'initiator') {
+    clearPeerRekeyTimer(state);
+    clearPeerHandshakeRetryTimer(state);
+    clearPeerSignals(ep, state.peerId);
+    if (state.pendingClientFinished) {
+      state.pendingClientFinished.fill(0);
+      state.pendingClientFinished = null;
+    }
+    if (state.session) {
+      try { state.session.close(); } catch {}
+      try { state.session.free(); } catch {}
+      state.session = null;
+    }
+    if (state.responder) {
+      try { state.responder.free(); } catch {}
+      state.responder = null;
+    }
+    state.rekeyExhaustedCycles = 0;
+    state.rekeyDesired = false;
+    state.rekeyCooldownUntil = 0;
+    state.lastCompletedRekeyEpoch = 0;
+    return beginPeerInitiatorHandshake(ep, state);
+  }
+  // Responder respects deterministic initiator tie-break by requesting a fresh handshake from initiator.
+  state.rekeyCooldownUntil = Date.now() + cooldownMs;
+  return enqueueSignal(ep, state.peerId, { type: 'pqc_rehandshake' }, 'pqc_rehandshake');
 }
 
 function startPeerPqcState(ep, peer) {
@@ -802,36 +1146,23 @@ function startPeerPqcState(ep, peer) {
     responder: null,
     session: null,
     pendingTx: [],
+    pendingClientFinished: null,
+    handshakeRetryTimer: null,
+    handshakeRetryKind: null,
+    handshakeRetryAttempts: 0,
     rekeyTimer: null,
+    rekeyRecoveryTimer: null,
     rekeyAttempts: 0,
+    rekeyCooldownUntil: 0,
+    rekeyExhaustedCycles: 0,
+    rekeyDesired: false,
+    lastRehandshakeAt: 0,
     lastCompletedRekeyEpoch: 0,
   };
   ep.pqcPeers.set(peer.endpoint_id, state);
 
   if (localIsInit) {
-    const seedCopy = ep.identitySeed.slice();
-    let initiator;
-    try {
-      const includeLocalPk = !id.peerPublicKey;
-      initiator = new ep.pqcMod.WasmTunnelInitiator(
-        seedCopy,
-        prologue,
-        'datagram',
-        id.peerPublicKey,
-        id.peerPublicKey ? null : id.peerKeyId,
-        includeLocalPk,
-        null,
-      );
-    } catch (err) {
-      ep.debug.authFailures += 1;
-      ep.debug.signalErrors.push({ errno: 'EACCES', message: String(err) });
-      return;
-    } finally {
-      seedCopy.fill(0);
-    }
-    state.initiator = initiator;
-    const msg1 = initiator.client_hello();
-    sendPqcSignal(ep, peer.endpoint_id, 'pqc_hello', msg1);
+    beginPeerInitiatorHandshake(ep, state);
   }
 }
 
@@ -900,16 +1231,62 @@ function enqueueReliableControlEnvelope(ep, framed) {
   return true;
 }
 
+function handleRekeyRetriesExhausted(ep, state, { forceFreshHandshake = false } = {}) {
+  if (!state) return;
+  if (state.rekeyTimer) {
+    clearTimeout(state.rekeyTimer);
+    state.rekeyTimer = null;
+  }
+  if (state.session && state.session.has_pending_rekey()) {
+    try { state.session.cancel_pending_rekey(); } catch {}
+  }
+  state.rekeyAttempts = 0;
+  state.rekeyExhaustedCycles += 1;
+  ep.debug.rekeyRetriesExhausted += 1;
+  if (ep.closed || ep.pqcPeers.get(state.peerId) !== state) return;
+
+  const cooldownMs = Math.min(MAX_REKEY_RETRY_MS, ep.rekeyRetryBaseMs * 4);
+  state.rekeyCooldownUntil = Date.now() + cooldownMs;
+  if (state.rekeyRecoveryTimer) {
+    clearTimeout(state.rekeyRecoveryTimer);
+    state.rekeyRecoveryTimer = null;
+  }
+  const shouldFresh = forceFreshHandshake || state.rekeyExhaustedCycles >= 2;
+  state.rekeyRecoveryTimer = setTimeout(() => {
+    state.rekeyRecoveryTimer = null;
+    if (ep.closed || ep.pqcPeers.get(state.peerId) !== state) return;
+    if (!state.session || !state.session.is_established() || state.session.has_pending_rekey()) {
+      return;
+    }
+    const needRecovery =
+      shouldFresh ||
+      state.rekeyDesired ||
+      state.pendingTx.length > 0 ||
+      state.session.needs_rekey();
+    if (!needRecovery) return;
+    if (shouldFresh) {
+      recoverPeerViaFreshHandshake(ep, state);
+      return;
+    }
+    try {
+      initiatePeerRekeyInternal(ep, state, { explicit: state.rekeyDesired });
+    } catch {
+      recoverPeerViaFreshHandshake(ep, state);
+    }
+  }, cooldownMs);
+  state.rekeyRecoveryTimer.unref?.();
+}
+
 function scheduleRekeyRetransmit(ep, state) {
   if (ep.closed || !state?.session || !state.session.is_established() || !state.session.has_pending_rekey()) {
-    clearPeerRekeyTimer(state);
+    if (state?.rekeyTimer) {
+      clearTimeout(state.rekeyTimer);
+      state.rekeyTimer = null;
+    }
+    if (state) state.rekeyAttempts = 0;
     return;
   }
   if (state.rekeyTimer) return;
-  if (state.rekeyAttempts >= MAX_REKEY_RETRANSMITS) {
-    ep.debug.rekeyRetriesExhausted += 1;
-    return;
-  }
   const shift = Math.min(Math.max(0, state.rekeyAttempts - 1), 4);
   const delay = Math.min(MAX_REKEY_RETRY_MS, ep.rekeyRetryBaseMs * (2 ** shift));
   state.rekeyTimer = setTimeout(() => {
@@ -924,15 +1301,21 @@ function scheduleRekeyRetransmit(ep, state) {
       return;
     }
     if (state.rekeyAttempts >= MAX_REKEY_RETRANSMITS) {
-      ep.debug.rekeyRetriesExhausted += 1;
+      // Cancel pending rekey immediately and schedule cooldown recovery (H5) so transient
+      // backpressure never leaves the session permanently stranded with `pending_rekey`!
+      handleRekeyRetriesExhausted(ep, state);
       return;
     }
-    if (typeof state.session.retransmit_rekey !== 'function') return;
+    if (typeof state.session.retransmit_rekey !== 'function') {
+      handleRekeyRetriesExhausted(ep, state);
+      return;
+    }
     let frame;
     try {
       frame = state.session.retransmit_rekey();
     } catch {
       ep.debug.authFailures += 1;
+      handleRekeyRetriesExhausted(ep, state, { forceFreshHandshake: true });
       return;
     }
     if (!frame) return;
@@ -941,6 +1324,7 @@ function scheduleRekeyRetransmit(ep, state) {
       framed = encodePqcEnvelope(ep.endpoint_id, state.peerId, frame);
     } catch {
       ep.debug.rekeyDispatchFailures += 1;
+      handleRekeyRetriesExhausted(ep, state);
       return;
     }
     state.rekeyAttempts += 1;
@@ -996,9 +1380,17 @@ function dispatchEncryptedEnvelope(ep, peerId, framed, { allowWebTransport = tru
   return true;
 }
 
-function initiatePeerRekeyInternal(ep, state) {
+function initiatePeerRekeyInternal(ep, state, { explicit = false } = {}) {
   if (!state?.session || !state.session.is_established()) {
     throw Object.assign(new Error('peer tunnel not established'), { errno: 'ENOTCONN' });
+  }
+  if (state.rekeyRecoveryTimer) {
+    clearTimeout(state.rekeyRecoveryTimer);
+    state.rekeyRecoveryTimer = null;
+  }
+  if (explicit) {
+    state.rekeyDesired = true;
+    state.rekeyCooldownUntil = 0;
   }
   if (!wsIsOpen(ep.ws)) {
     ep.debug.rekeyDispatchFailures += 1;
@@ -1031,15 +1423,23 @@ function isEpochLimitError(err) {
 
 function flushPendingTx(ep, state) {
   if (!state?.session || !state.session.is_established() || state.pendingTx.length === 0) return;
+  if (hasPendingClientFinished(ep, state.peerId)) return;
   while (state.pendingTx.length > 0) {
     if (ep.closed || !state.session || !state.session.is_established()) break;
+    if (hasPendingClientFinished(ep, state.peerId)) break;
     const pkt = state.pendingTx[0];
     const atHardLimit = sessionWouldExceedEpoch(state.session, pkt.length);
-    if ((state.session.needs_rekey() || atHardLimit) && !state.session.has_pending_rekey()) {
+    if (
+      (state.session.needs_rekey() || atHardLimit) &&
+      !state.session.has_pending_rekey() &&
+      Date.now() >= state.rekeyCooldownUntil
+    ) {
       try {
         initiatePeerRekeyInternal(ep, state);
       } catch {
         ep.debug.rekeyDispatchFailures += 1;
+        recoverPeerViaFreshHandshake(ep, state);
+        break;
       }
     }
     if (atHardLimit) break;
@@ -1048,8 +1448,12 @@ function flushPendingTx(ep, state) {
       ct = state.session.seal(pkt);
     } catch (err) {
       if (isEpochLimitError(err)) {
-        if (!state.session.has_pending_rekey()) {
-          try { initiatePeerRekeyInternal(ep, state); } catch {}
+        if (!state.session.has_pending_rekey() && Date.now() >= state.rekeyCooldownUntil) {
+          try {
+            initiatePeerRekeyInternal(ep, state);
+          } catch {
+            recoverPeerViaFreshHandshake(ep, state);
+          }
         }
         break;
       }
@@ -1123,6 +1527,9 @@ function handleInboundBinaryFrame(ep, rawBytes, transport, boundPeerId = null) {
       plaintext = opened.plaintext;
     } else if (opened.kind === 'rekey_response') {
       clearPeerRekeyTimer(state);
+      state.rekeyExhaustedCycles = 0;
+      state.rekeyDesired = false;
+      state.rekeyCooldownUntil = 0;
       if (opened.new_epoch > state.lastCompletedRekeyEpoch) {
         state.lastCompletedRekeyEpoch = opened.new_epoch;
         ep.debug.pqcRekeysCompleted += 1;
@@ -1142,6 +1549,9 @@ function handleInboundBinaryFrame(ep, rawBytes, transport, boundPeerId = null) {
       return;
     } else if (opened.kind === 'rekey_completed') {
       clearPeerRekeyTimer(state);
+      state.rekeyExhaustedCycles = 0;
+      state.rekeyDesired = false;
+      state.rekeyCooldownUntil = 0;
       if (opened.new_epoch > state.lastCompletedRekeyEpoch) {
         state.lastCompletedRekeyEpoch = opened.new_epoch;
         ep.debug.pqcRekeysCompleted += 1;
@@ -1414,12 +1824,19 @@ export async function attachOverlay({
     throw err;
   }
 
-  const outerMtu = reply.mtu || TUN_DEFAULT_MTU;
-  const innerMtu = computePqcInnerMtu(outerMtu, reply.endpoint_id?.length || 27);
-  if (innerMtu < MIN_INNER_L3_MTU) {
+  const idLen = typeof reply.endpoint_id === 'string' ? reply.endpoint_id.length : 0;
+  const carrierOuterMax = Number.isFinite(reply.outer_mtu)
+    ? Math.trunc(reply.outer_mtu)
+    : OVERLAY_OUTER_WIRE_MAX_BYTES;
+  const requestedInnerMtu = reply.mtu ?? TUN_DEFAULT_MTU;
+  const innerMtu = negotiatePqcInnerMtu(requestedInnerMtu, idLen, carrierOuterMax);
+  const outerMtu = derivePqcOuterWireMtu(innerMtu, idLen);
+  if (innerMtu < TUN_MIN_MTU || outerMtu < OVERLAY_MIN_OUTER_WIRE_MTU) {
     identitySeed.fill(0);
     throw Object.assign(
-      new Error(`overlay outer MTU ${outerMtu} B too small for ${OVERLAY_PQC_MTU_OVERHEAD} B PQC envelope overhead`),
+      new Error(
+        `overlay MTU ${requestedInnerMtu} B (carrier ${carrierOuterMax} B) too small for RFC 8200 IPv6 minimum ${TUN_MIN_MTU} B + ${OVERLAY_PQC_MTU_OVERHEAD} B PQC envelope overhead`,
+      ),
       { errno: 'EINVAL' },
     );
   }
@@ -1454,6 +1871,8 @@ export async function attachOverlay({
     signalRetryBaseMs: hostCtx.signalRetryBaseMs,
     signalPaceBurst: hostCtx.signalPaceBurst,
     signalPaceDelayMs: hostCtx.signalPaceDelayMs,
+    maxSignalQueueLen: hostCtx.maxSignalQueueLen,
+    carrierOuterMax,
     pendingControlEnvelopes: [],
     controlTimer: null,
     rekeyRetryBaseMs: hostCtx.rekeyRetryBaseMs,
@@ -1515,6 +1934,7 @@ export async function attachOverlay({
   try {
     await new Promise((resolve, reject) => {
       let settled = false;
+      const preWelcomeFrames = [];
       const timeout = setTimeout(() => {
         if (!settled) {
           settled = true;
@@ -1616,20 +2036,27 @@ export async function attachOverlay({
               return;
             }
             if (Number.isFinite(msg.mtu)) {
-              const nextInner = computePqcInnerMtu(msg.mtu, ep.endpoint_id.length);
-              if (nextInner < MIN_INNER_L3_MTU) {
+              const nextInner = negotiatePqcInnerMtu(
+                msg.mtu,
+                ep.endpoint_id.length,
+                ep.carrierOuterMax,
+              );
+              const nextOuter = derivePqcOuterWireMtu(nextInner, ep.endpoint_id.length);
+              if (nextInner < TUN_MIN_MTU || nextOuter < OVERLAY_MIN_OUTER_WIRE_MTU) {
                 settled = true;
                 clearTimeout(timeout);
                 reject(
                   Object.assign(
-                    new Error(`overlay welcome outer MTU ${msg.mtu} B too small for PQC envelope overhead`),
+                    new Error(
+                      `overlay welcome MTU ${msg.mtu} B too small for RFC 8200 IPv6 minimum ${TUN_MIN_MTU} B + ${OVERLAY_PQC_MTU_OVERHEAD} B PQC envelope overhead`,
+                    ),
                     { errno: 'EINVAL' },
                   ),
                 );
                 return;
               }
-              ep.outerMtu = msg.mtu;
               ep.mtu = nextInner;
+              ep.outerMtu = nextOuter;
               ep.debug.outerMtu = ep.outerMtu;
               ep.debug.innerMtu = ep.mtu;
             }
@@ -1645,6 +2072,20 @@ export async function attachOverlay({
             for (const peer of msg.peers || []) {
               recordPeerJoined(ep, peer);
             }
+            for (const queued of preWelcomeFrames.splice(0, preWelcomeFrames.length)) {
+              if (queued.kind === 'peer_joined') {
+                recordPeerJoined(ep, queued);
+              } else if (queued.kind === 'peer_left') {
+                const prev = ep.peersById.get(queued.endpoint_id);
+                if (prev) removePeerIpIndex(ep, prev);
+                ep.peersById.delete(queued.endpoint_id);
+                removePeerTunnel(ep, queued.endpoint_id);
+                cleanupPeerRtc(ep, queued.endpoint_id);
+              } else if (queued.kind === 'signal') {
+                ep.debug.signalsReceived += 1;
+                void handleIncomingSignal(ep, queued.from_endpoint_id, queued.payload);
+              }
+            }
             resolve();
             return;
           }
@@ -1654,6 +2095,10 @@ export async function attachOverlay({
             reject(Object.assign(new Error(msg.message || 'overlay error'), { errno: msg.errno || 'EIO' }));
             return;
           }
+          if (msg.kind === 'peer_joined' || msg.kind === 'peer_left' || msg.kind === 'signal') {
+            preWelcomeFrames.push(msg);
+          }
+          return;
         }
 
         if (msg.kind === 'peer_joined') {
@@ -1670,9 +2115,14 @@ export async function attachOverlay({
         } else if (msg.kind === 'drop_notice') {
           if (msg.reason) recordDrop(ep, msg.reason);
         } else if (msg.kind === 'error') {
-          ep.debug.signalErrors.push({ errno: msg.errno || 'EIO', message: msg.message || '' });
+          ep.debug.signalErrors.push({
+            errno: msg.errno || 'EIO',
+            message: msg.message || '',
+            ...(typeof msg.to_endpoint_id === 'string' ? { to_endpoint_id: msg.to_endpoint_id } : {}),
+            ...(typeof msg.signal_kind === 'string' ? { signal_kind: msg.signal_kind } : {}),
+          });
           if (msg.errno === 'EAGAIN') {
-            handleRelaySignalBackpressure(ep);
+            handleRelaySignalBackpressure(ep, msg);
           }
         }
       };
@@ -1738,17 +2188,32 @@ function removePeerIpIndex(ep, peer) {
 
 function recordPeerJoined(ep, peer) {
   if (!peer || !peer.endpoint_id || peer.endpoint_id === ep.endpoint_id) return;
+  const peerIp = typeof peer.ip === 'string' && peer.ip.length > 0 ? peer.ip : null;
+  const peerIpv6 = typeof peer.ipv6 === 'string' && peer.ipv6.length > 0 ? peer.ipv6 : null;
   const prev = ep.peersById.get(peer.endpoint_id);
+  if (
+    (!peerIp && !peerIpv6) ||
+    (peerIp !== null && ipv4ToBytes(peerIp) === null) ||
+    (peerIpv6 !== null && ipv6ToBytes(peerIpv6) === null)
+  ) {
+    // Fail closed if peer has no mutually allowed (or malformed) IP address families (H3).
+    if (prev) removePeerIpIndex(ep, prev);
+    ep.peersById.delete(peer.endpoint_id);
+    removePeerTunnel(ep, peer.endpoint_id);
+    cleanupPeerRtc(ep, peer.endpoint_id);
+    return;
+  }
   if (prev) removePeerIpIndex(ep, prev);
-  ep.peersById.set(peer.endpoint_id, peer);
-  if (peer.ip) ep.peerIdByIp.set(`4:${peer.ip}`, peer.endpoint_id);
-  if (peer.ipv6) {
-    const v6 = ipv6ToBytes(peer.ipv6);
+  const normalizedPeer = { ...peer, ip: peerIp, ipv6: peerIpv6 };
+  ep.peersById.set(peer.endpoint_id, normalizedPeer);
+  if (peerIp) ep.peerIdByIp.set(`4:${peerIp}`, peer.endpoint_id);
+  if (peerIpv6) {
+    const v6 = ipv6ToBytes(peerIpv6);
     if (v6) ep.peerIdByIp.set(`6:${bytesToHexKey(v6)}`, peer.endpoint_id);
   }
 
   // Start (if initiator) or prepare (if responder) the pinned Pure-PQC Datagram tunnel.
-  startPeerPqcState(ep, peer);
+  startPeerPqcState(ep, normalizedPeer);
 
   // Organically initiate an opportunistic unordered WebRTC DataChannel (`os-overlay-l3`):
   // - browser-to-browser uses deterministic offerer tie-break (`ep.endpoint_id < peer.endpoint_id`)
@@ -1811,6 +2276,11 @@ async function handleIncomingSignal(ep, fromEndpointId, payload) {
       seedCopy.fill(0);
     }
     // Replace any prior responder/session state, remaining unestablished until ClientFinished!
+    clearPeerRekeyTimer(state);
+    state.rekeyExhaustedCycles = 0;
+    state.rekeyDesired = false;
+    state.rekeyCooldownUntil = 0;
+    state.lastCompletedRekeyEpoch = 0;
     if (state.responder) {
       try { state.responder.free(); } catch {}
       state.responder = null;
@@ -1821,7 +2291,20 @@ async function handleIncomingSignal(ep, fromEndpointId, payload) {
       state.session = null;
     }
     state.responder = responder;
-    sendPqcSignal(ep, fromEndpointId, 'pqc_server_hello', responder.server_hello());
+    sendOrRetryHandshakeSignal(ep, state, 'pqc_server_hello', responder.server_hello());
+    return;
+  }
+
+  if (payload.type === 'pqc_rehandshake') {
+    const state = ep.pqcPeers.get(fromEndpointId);
+    const minInterval = Math.min(MAX_REKEY_RETRY_MS, ep.rekeyRetryBaseMs * 4);
+    if (
+      state &&
+      state.role === 'initiator' &&
+      Date.now() - state.lastRehandshakeAt >= minInterval
+    ) {
+      recoverPeerViaFreshHandshake(ep, state);
+    }
     return;
   }
 
@@ -1858,14 +2341,20 @@ async function handleIncomingSignal(ep, fromEndpointId, payload) {
       return;
     }
     state.session = session;
-    if (!sendPqcSignal(ep, fromEndpointId, 'pqc_client_finished', cf)) {
+    if (!sendOrRetryHandshakeSignal(ep, state, 'pqc_client_finished', cf)) {
       state.session = null;
+      if (state.pendingClientFinished) {
+        state.pendingClientFinished.fill(0);
+        state.pendingClientFinished = null;
+      }
       try { session.close(); } catch {}
       try { session.free(); } catch {}
       return;
     }
     ep.debug.pqcHandshakesCompleted += 1;
-    flushPendingTx(ep, state);
+    if (!hasPendingClientFinished(ep, fromEndpointId)) {
+      flushPendingTx(ep, state);
+    }
     return;
   }
 
@@ -1927,7 +2416,7 @@ export function initiatePeerRekey(endpointId, peerEndpointId) {
   if (!state || !state.session || !state.session.is_established()) {
     throw Object.assign(new Error('peer PQC tunnel not established'), { errno: 'ENOTCONN' });
   }
-  return initiatePeerRekeyInternal(ep, state);
+  return initiatePeerRekeyInternal(ep, state, { explicit: true });
 }
 
 export function sendOverlayTx(tunId, pktBytes) {
@@ -1964,8 +2453,9 @@ export function sendOverlayTx(tunId, pktBytes) {
     return true;
   }
 
-  // NEVER transmit plaintext before the 3-flight PQC tunnel is established!
-  if (!state.session || !state.session.is_established()) {
+  // NEVER transmit plaintext before the 3-flight PQC tunnel is established, and do NOT transmit
+  // bare `FRAME_DATA` before `pqc_client_finished` has left the local signaling queue (`#850`).
+  if (!state.session || !state.session.is_established() || hasPendingClientFinished(ep, peerId)) {
     if (state.pendingTx.length >= MAX_PENDING_TX_PER_PEER) {
       return false; // EAGAIN backpressure while handshake is in flight
     }
@@ -1974,10 +2464,19 @@ export function sendOverlayTx(tunId, pktBytes) {
   }
 
   const atHardLimit = sessionWouldExceedEpoch(state.session, pkt.length);
-  if ((state.session.needs_rekey() || atHardLimit) && !state.session.has_pending_rekey()) {
-    initiatePeerRekeyInternal(ep, state);
+  if (
+    (state.session.needs_rekey() || atHardLimit) &&
+    !state.session.has_pending_rekey() &&
+    Date.now() >= state.rekeyCooldownUntil
+  ) {
+    try {
+      initiatePeerRekeyInternal(ep, state);
+    } catch {
+      ep.debug.rekeyDispatchFailures += 1;
+      recoverPeerViaFreshHandshake(ep, state);
+    }
   }
-  if (atHardLimit || state.pendingTx.length > 0) {
+  if (!state.session || !state.session.is_established() || atHardLimit || state.pendingTx.length > 0) {
     if (state.pendingTx.length >= MAX_PENDING_TX_PER_PEER) {
       return false; // EAGAIN backpressure while automatic PCS rekey completes
     }
@@ -1989,8 +2488,12 @@ export function sendOverlayTx(tunId, pktBytes) {
     ct = state.session.seal(pkt);
   } catch (err) {
     if (isEpochLimitError(err)) {
-      if (!state.session.has_pending_rekey()) {
-        initiatePeerRekeyInternal(ep, state);
+      if (!state.session.has_pending_rekey() && Date.now() >= state.rekeyCooldownUntil) {
+        try {
+          initiatePeerRekeyInternal(ep, state);
+        } catch {
+          recoverPeerViaFreshHandshake(ep, state);
+        }
       }
       if (state.pendingTx.length >= MAX_PENDING_TX_PER_PEER) {
         return false;
@@ -2112,6 +2615,7 @@ export function getOverlayDebugState() {
             recv: st.session.recv_epoch(),
             role: st.role,
             sas: st.session.sas_fingerprint(),
+            pendingRekey: Boolean(st.session.has_pending_rekey()),
           };
         }
       }

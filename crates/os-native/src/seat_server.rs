@@ -2129,6 +2129,14 @@ pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
             }
         }
     }
+    if opcode == 0x8 {
+        if payload.len() == 1 {
+            return Err("RFC 6455 violation: ws close frame payload cannot be 1 byte".into());
+        }
+        if payload.len() >= 2 && std::str::from_utf8(&payload[2..]).is_err() {
+            return Err("RFC 6455 violation: invalid utf-8 in ws close reason".into());
+        }
+    }
     Ok(Some(WsRawFrame {
         fin,
         opcode,
@@ -2156,7 +2164,17 @@ pub(crate) async fn ws_read_event_bounded<R: AsyncRead + Unpin>(
             return Ok(None);
         };
         match frame.opcode {
-            0x8 => return Ok(Some(WsEvent::Close)),
+            0x8 => {
+                if frame.payload.len() == 1 {
+                    return Err(
+                        "RFC 6455 violation: ws close frame payload cannot be 1 byte".into(),
+                    );
+                }
+                if frame.payload.len() >= 2 && std::str::from_utf8(&frame.payload[2..]).is_err() {
+                    return Err("RFC 6455 violation: invalid utf-8 in ws close reason".into());
+                }
+                return Ok(Some(WsEvent::Close));
+            }
             0x9 => return Ok(Some(WsEvent::Ping(frame.payload))),
             0xA => {}
             0x1 => {
@@ -2542,6 +2560,66 @@ async fn seat_ws_allows_125b_ping_during_49b_client_finished_and_rejects_nonmini
         ws_read_raw_frame_bounded(&mut &ctrl_ext[..], true, 1024)
             .await
             .is_err()
+    );
+
+    // 6b. L3 regression (RFC 6455 §5.5.1): Close frames with length 1 or invalid UTF-8 reason
+    //     in `payload[2..]` MUST be rejected; empty Close, 2-byte status code, and valid UTF-8
+    //     reason MUST be accepted.
+    let mask_frame = |opcode: u8, payload: &[u8]| -> Vec<u8> {
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let mut out = Vec::with_capacity(6 + payload.len());
+        out.push(0x80 | opcode);
+        out.push(0x80 | (payload.len() as u8));
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    };
+    let mut frag = None;
+    let close_empty = mask_frame(0x8, &[]);
+    assert!(matches!(
+        ws_read_event_bounded(&mut &close_empty[..], true, &mut frag, 1024).await,
+        Ok(Some(WsEvent::Close))
+    ));
+    let close_code_only = mask_frame(0x8, &1000u16.to_be_bytes());
+    assert!(matches!(
+        ws_read_event_bounded(&mut &close_code_only[..], true, &mut frag, 1024).await,
+        Ok(Some(WsEvent::Close))
+    ));
+    let mut close_valid_utf8_payload = 1000u16.to_be_bytes().to_vec();
+    close_valid_utf8_payload.extend_from_slice("normal goodbye ✓".as_bytes());
+    let close_valid_utf8 = mask_frame(0x8, &close_valid_utf8_payload);
+    assert!(matches!(
+        ws_read_event_bounded(&mut &close_valid_utf8[..], true, &mut frag, 1024).await,
+        Ok(Some(WsEvent::Close))
+    ));
+    let close_len_1 = mask_frame(0x8, &[0x03]);
+    assert!(
+        ws_read_event_bounded(&mut &close_len_1[..], true, &mut frag, 1024)
+            .await
+            .is_err(),
+        "1-byte Close payload must be rejected"
+    );
+    let close_bad_utf8 = mask_frame(0x8, &[0x03, 0xe8, 0xff, 0xfe]);
+    assert!(
+        ws_read_raw_frame_bounded(&mut &close_bad_utf8[..], true, 1024)
+            .await
+            .is_err(),
+        "invalid UTF-8 Close reason must be rejected by raw frame reader"
+    );
+    assert!(
+        ws_read_event_bounded(&mut &close_bad_utf8[..], true, &mut frag, 1024)
+            .await
+            .is_err(),
+        "invalid UTF-8 Close reason must be rejected by event reader"
+    );
+    let close_truncated_utf8 = mask_frame(0x8, &[0x03, 0xe8, 0xe2, 0x82]);
+    assert!(
+        ws_read_event_bounded(&mut &close_truncated_utf8[..], true, &mut frag, 1024)
+            .await
+            .is_err(),
+        "truncated multi-byte UTF-8 Close reason must be rejected"
     );
 
     // 7. H4 regression: PqcStreamWriter at hard record AND byte epoch limits sends `RekeyInit`

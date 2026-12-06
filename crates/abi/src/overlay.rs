@@ -18,12 +18,16 @@ pub const OVERLAY_VERSION: u32 = NETWORK_VERSION;
 pub const TUN_DEV_PATH: &str = "/dev/net/tun";
 pub const TUN_RDEV: &str = "net:tun";
 
-/// Negotiable outer L3 TUN MTU bounds (RFC 8200 minimum 1280, WireGuard/overlay default 1420, Ethernet 1500).
+/// Negotiable inner L3 TUN MTU bounds (RFC 8200 §5 IPv6 minimum 1280, WireGuard/overlay default
+/// 1420, Ethernet 1500). Worst-case Pure-PQC `[0x02]` encapsulation adds
+/// `OVERLAY_PQC_MTU_OVERHEAD = 288` B, yielding outer wire frames of `1568..=1788` B (default
+/// `1708` B), all strictly within `OVERLAY_OUTER_WIRE_MAX_BYTES = 2048` B carried by
+/// `OverlayRelay` WebSocket and WebRTC DataChannel SCTP (WebTransport datagrams dynamically inspect
+/// `maxDatagramSize` and fall back to WS whenever a wire frame exceeds QUIC datagram PMTU).
 pub const TUN_MIN_MTU: u16 = 1280;
-/// Minimum valid inner TUN MTU after subtracting exact worst-case Pure-PQC `[0x02]` overlay
-/// encapsulation overhead (`OVERLAY_PQC_MTU_OVERHEAD = 288` B): RFC 791 IPv4 minimum (`68` B).
-/// Standard outer MTUs `1280..=1500` map to inner MTUs `992..=1212` (default `1420 -> 1132`).
-pub const TUN_PQC_MIN_INNER_MTU: u16 = 68;
+/// Minimum valid inner TUN MTU for Pure-PQC overlays: strictly equals [`TUN_MIN_MTU`] (`1280` B)
+/// so every dual-stack overlay TUN honors RFC 8200 §5's mandatory 1,280-byte IPv6 minimum link MTU.
+pub const TUN_PQC_MIN_INNER_MTU: u16 = TUN_MIN_MTU;
 pub const TUN_DEFAULT_MTU: u16 = 1420;
 pub const TUN_MAX_MTU: u16 = 1500;
 
@@ -72,11 +76,21 @@ pub const OVERLAY_PQC_MTU_OVERHEAD: u16 =
 /// + 288B overhead = `1856` B).
 pub const OVERLAY_MAX_PQC_DATAGRAM_BYTES: usize = 2048;
 
+/// Authoritative outer wire envelope ceiling (bytes) guaranteed by reliable overlay carriers
+/// (`OverlayRelay` WebSocket and WebRTC DataChannel SCTP).
+pub const OVERLAY_OUTER_WIRE_MAX_BYTES: usize = OVERLAY_MAX_PQC_DATAGRAM_BYTES;
+
+/// Minimum outer carrier wire MTU (bytes) required to encapsulate a full RFC 8200 §5 1,280-byte
+/// IPv6 packet inside a worst-case `[0x02]` Pure-PQC envelope (`1280 + 288 = 1568` B).
+pub const OVERLAY_MIN_OUTER_WIRE_MTU: u16 = TUN_MIN_MTU + OVERLAY_PQC_MTU_OVERHEAD;
+
+const _: () = assert!(OVERLAY_MIN_OUTER_WIRE_MTU == 1568);
+const _: () = assert!((OVERLAY_MIN_OUTER_WIRE_MTU as usize) <= OVERLAY_OUTER_WIRE_MAX_BYTES);
 const _: () = assert!(
     (TUN_MAX_MTU as usize) + (OVERLAY_PQC_MTU_OVERHEAD as usize) + 49
-        <= OVERLAY_MAX_PQC_DATAGRAM_BYTES
+        <= OVERLAY_OUTER_WIRE_MAX_BYTES
 );
-const _: () = assert!(1568 + (OVERLAY_PQC_MTU_OVERHEAD as usize) <= OVERLAY_MAX_PQC_DATAGRAM_BYTES);
+const _: () = assert!(1568 + (OVERLAY_PQC_MTU_OVERHEAD as usize) <= OVERLAY_OUTER_WIRE_MAX_BYTES);
 
 /// Canonical FIPS 204 ML-DSA-87 encoded public key length (bytes).
 pub const OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
@@ -913,7 +927,13 @@ pub struct OverlayDetachRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub endpoint_id: String,
-    pub ip: String,
+    /// Peer's leased IPv4 address, present **only** when IPv4 is mutually permitted between this
+    /// peer and the recipient endpoint's `allowed_peer_cidrs` policy (omitted / `None` otherwise
+    /// so receivers strictly drop rogue IPv4 packets even under an unrestricted local policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Peer's leased IPv6 address, present **only** when IPv6 is mutually permitted between this
+    /// peer and the recipient endpoint's `allowed_peer_cidrs` policy (omitted / `None` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,
     pub host_kind: String,
@@ -1012,7 +1032,27 @@ pub enum OverlayServerFrame {
     Error {
         errno: Errno,
         message: String,
+        /// Target peer endpoint ID when this error pertains to a peer-directed signal or datagram
+        /// (e.g. `EAGAIN` rate-limit rejection so clients target the exact peer instead of guessing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_endpoint_id: Option<String>,
+        /// Signal payload type (e.g. `"pqc_hello"`, `"pqc_server_hello"`, `"pqc_client_finished"`,
+        /// `"offer"`, `"candidate"`) when this error pertains to an `OverlayClientFrame::Signal`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal_kind: Option<String>,
     },
+}
+
+impl OverlayServerFrame {
+    /// Construct a general `OverlayServerFrame::Error` without peer/signal metadata.
+    pub fn error(errno: Errno, message: impl Into<String>) -> Self {
+        Self::Error {
+            errno,
+            message: message.into(),
+            to_endpoint_id: None,
+            signal_kind: None,
+        }
+    }
 }
 
 /// Canonical `channel_id` bound into `pqc_tunnel::build_prologue("overlay", ...)` across both
@@ -1033,29 +1073,62 @@ pub fn valid_overlay_envelope_id(id: &str) -> bool {
 }
 
 /// Compute the exact inner TUN MTU ceiling guaranteeing that an encrypted `[0x02]` envelope
-/// fits within `min(outer_mtu, OVERLAY_MAX_PQC_DATAGRAM_BYTES)` even for worst-case
+/// fits within `min(outer_wire_mtu, OVERLAY_OUTER_WIRE_MAX_BYTES)` even for worst-case
 /// `OVERLAY_ENDPOINT_ID_MAX_LEN` (`128` B) source and destination endpoint IDs
 /// (`1 + 1 + 128 + 1 + 128 + 29 = 288` B overhead).
 ///
-/// NEVER reports an inner MTU above `outer_mtu.saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)`
-/// (returns `0` if `local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_mtu <= 288`).
-pub fn effective_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> u16 {
+/// NEVER reports an inner MTU above `outer_wire_mtu.saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)`
+/// (returns `0` if `local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_wire_mtu <= 288`).
+pub fn effective_pqc_inner_mtu(outer_wire_mtu: u16, local_id_len: usize) -> u16 {
     if local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
         return 0;
     }
-    let clamped_outer = outer_mtu.min(OVERLAY_MAX_PQC_DATAGRAM_BYTES as u16);
+    let clamped_outer = outer_wire_mtu.min(OVERLAY_OUTER_WIRE_MAX_BYTES as u16);
     clamped_outer
         .saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)
         .min(TUN_MAX_MTU)
 }
 
 /// Checked variant of [`effective_pqc_inner_mtu`] returning `None` when `local_id_len` exceeds
-/// `OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_mtu` cannot fit at least [`TUN_PQC_MIN_INNER_MTU`]
-/// (`68`-byte RFC 791 minimum IPv4 packet) plus the exact 288-byte worst-case `[0x02]` PQC
-/// envelope overhead.
-pub fn checked_pqc_inner_mtu(outer_mtu: u16, local_id_len: usize) -> Option<u16> {
-    let inner = effective_pqc_inner_mtu(outer_mtu, local_id_len);
-    (inner >= TUN_PQC_MIN_INNER_MTU).then_some(inner)
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_wire_mtu` is below [`OVERLAY_MIN_OUTER_WIRE_MTU`]
+/// (`1280 + 288 = 1568` B), ensuring every valid dual-stack overlay link honors RFC 8200 §5's
+/// 1,280-byte IPv6 minimum inner MTU while fitting its exact 288-byte worst-case `[0x02]` envelope.
+pub fn checked_pqc_inner_mtu(outer_wire_mtu: u16, local_id_len: usize) -> Option<u16> {
+    let inner = effective_pqc_inner_mtu(outer_wire_mtu, local_id_len);
+    (inner >= TUN_MIN_MTU).then_some(inner)
+}
+
+/// Derive the worst-case `[0x02]` outer wire envelope byte size for an inner L3 TUN MTU in
+/// `TUN_MIN_MTU..=TUN_MAX_MTU` (`1280..=1500`), returning `None` if `local_id_len` exceeds
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN`, `inner_mtu` violates RFC 8200 §5 (`< 1280`) or exceeds
+/// `TUN_MAX_MTU` (`1500`), or `inner_mtu + 288 > OVERLAY_OUTER_WIRE_MAX_BYTES` (`2048`).
+pub fn pqc_outer_wire_mtu_for_inner(inner_mtu: u16, local_id_len: usize) -> Option<u16> {
+    if local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN || !(TUN_MIN_MTU..=TUN_MAX_MTU).contains(&inner_mtu)
+    {
+        return None;
+    }
+    let outer = inner_mtu.checked_add(OVERLAY_PQC_MTU_OVERHEAD)?;
+    (usize::from(outer) <= OVERLAY_OUTER_WIRE_MAX_BYTES).then_some(outer)
+}
+
+/// Negotiate the effective inner L3 TUN MTU from a requested/authorized inner MTU (`1280..=1500`)
+/// and a carrier's outer wire ceiling (default [`OVERLAY_OUTER_WIRE_MAX_BYTES`] = `2048` B).
+///
+/// Guarantees BOTH invariants simultaneously:
+/// - RFC 8200 §5: `1280 <= inner_mtu <= 1500` (rejects `None` if `< 1280` or `> 1500`, or if
+///   `carrier_outer_wire_max < 1568`).
+/// - Exact 288-byte worst-case envelope budget: `inner_mtu + 288 <= min(carrier_outer_wire_max, 2048)`.
+pub fn negotiated_pqc_inner_mtu(
+    requested_inner_mtu: u16,
+    carrier_outer_wire_max: u16,
+    local_id_len: usize,
+) -> Option<u16> {
+    if !(TUN_MIN_MTU..=TUN_MAX_MTU).contains(&requested_inner_mtu) {
+        return None;
+    }
+    let carrier_inner_cap = checked_pqc_inner_mtu(carrier_outer_wire_max, local_id_len)?;
+    let inner = requested_inner_mtu.min(carrier_inner_cap);
+    (inner >= TUN_MIN_MTU).then_some(inner)
 }
 
 /// Decoded Wave D Pure-PQC overlay binary envelope (`[0x02]`).
@@ -1301,39 +1374,103 @@ mod tests {
             Err(DropReason::ExceedsMtu)
         );
 
-        // Exact worst-case envelope overhead (`1 + 1 + 128 + 1 + 128 + 29 = 288` B) — NEVER
-        // reports an inner MTU above `outer_mtu - OVERLAY_PQC_MTU_OVERHEAD`!
+        // Exact worst-case envelope overhead (`1 + 1 + 128 + 1 + 128 + 29 = 288` B) AND RFC 8200 §5
+        // IPv6 minimum inner MTU (`1280` B) over `OVERLAY_OUTER_WIRE_MAX_BYTES = 2048` B!
         assert_eq!(OVERLAY_PQC_ENVELOPE_HEADER_BUDGET, 259);
         assert_eq!(OVERLAY_PQC_MTU_OVERHEAD, 288);
-        assert_eq!(effective_pqc_inner_mtu(1420, 27), 1132);
-        assert_eq!(effective_pqc_inner_mtu(1500, 27), 1212);
-        assert_eq!(effective_pqc_inner_mtu(1280, 27), 992);
-        assert_eq!(effective_pqc_inner_mtu(1420, 64), 1132);
+        assert_eq!(OVERLAY_OUTER_WIRE_MAX_BYTES, 2048);
+        assert_eq!(OVERLAY_MIN_OUTER_WIRE_MTU, 1568);
+        assert_eq!(TUN_PQC_MIN_INNER_MTU, 1280);
         assert_eq!(effective_pqc_inner_mtu(1568, 128), 1280);
+        assert_eq!(effective_pqc_inner_mtu(1708, 27), 1420);
         assert_eq!(effective_pqc_inner_mtu(1788, 128), 1500);
         assert_eq!(effective_pqc_inner_mtu(2048, 128), 1500);
+        assert_eq!(effective_pqc_inner_mtu(1420, 27), 1132);
         assert_eq!(effective_pqc_inner_mtu(288, 27), 0);
         assert_eq!(effective_pqc_inner_mtu(200, 27), 0);
-        assert_eq!(effective_pqc_inner_mtu(1420, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
-        assert_eq!(checked_pqc_inner_mtu(288 + 67, 27), None);
-        assert_eq!(checked_pqc_inner_mtu(288 + 68, 27), Some(68));
+        assert_eq!(effective_pqc_inner_mtu(2048, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
 
-        // Prove worst-case 128B src + 128B dst + inner_mtu + 29B AEAD fits strictly <= outer_mtu
-        // AND <= OVERLAY_MAX_PQC_DATAGRAM_BYTES!
+        // `checked_pqc_inner_mtu` rejects any outer wire ceiling below `1280 + 288 = 1568` B!
+        assert_eq!(checked_pqc_inner_mtu(1420, 27), None);
+        assert_eq!(checked_pqc_inner_mtu(1567, 27), None);
+        assert_eq!(checked_pqc_inner_mtu(1568, 27), Some(1280));
+        assert_eq!(checked_pqc_inner_mtu(1708, 128), Some(1420));
+        assert_eq!(checked_pqc_inner_mtu(1788, 128), Some(1500));
+        assert_eq!(checked_pqc_inner_mtu(2048, 128), Some(1500));
+
+        // Inner MTU -> worst-case outer wire ceiling and carrier negotiation:
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1279, 27), None);
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1280, 128), Some(1568));
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1420, 128), Some(1708));
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1500, 128), Some(1788));
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1501, 27), None);
+        assert_eq!(
+            pqc_outer_wire_mtu_for_inner(1420, OVERLAY_ENDPOINT_ID_MAX_LEN + 1),
+            None
+        );
+        assert_eq!(negotiated_pqc_inner_mtu(1279, 2048, 27), None);
+        assert_eq!(negotiated_pqc_inner_mtu(1501, 2048, 27), None);
+        assert_eq!(negotiated_pqc_inner_mtu(1280, 2048, 128), Some(1280));
+        assert_eq!(negotiated_pqc_inner_mtu(1420, 2048, 128), Some(1420));
+        assert_eq!(negotiated_pqc_inner_mtu(1500, 2048, 128), Some(1500));
+        assert_eq!(negotiated_pqc_inner_mtu(1420, 1600, 128), Some(1312));
+        assert_eq!(negotiated_pqc_inner_mtu(1420, 1567, 128), None);
+
+        // Prove every valid inner MTU (`1280..=1500`) carries a full 1280B IPv6 packet AND its
+        // worst-case 128B src + 128B dst + inner_mtu + 29B AEAD fits strictly <= derived outer wire
+        // ceiling AND <= OVERLAY_OUTER_WIRE_MAX_BYTES (2048 B)!
         let max_src = "s".repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
         let max_dst = "d".repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
-        for outer in [1280u16, 1420, 1500, 1568, 1788, 2048] {
-            let inner = effective_pqc_inner_mtu(outer, max_src.len());
+        for req_inner in [1280u16, 1360, 1420, 1500] {
+            let inner = negotiated_pqc_inner_mtu(
+                req_inner,
+                OVERLAY_OUTER_WIRE_MAX_BYTES as u16,
+                max_src.len(),
+            )
+            .expect("valid inner MTU must negotiate cleanly over 2048B carrier");
+            assert!(inner >= 1280, "must satisfy RFC 8200 §5 IPv6 min MTU");
+            let outer = pqc_outer_wire_mtu_for_inner(inner, max_src.len()).unwrap();
             let sealed_len = usize::from(inner) + usize::from(OVERLAY_PQC_FRAME_OVERHEAD);
             let env = encode_overlay_pqc_envelope(&max_src, &max_dst, &vec![0x10u8; sealed_len])
-                .expect("worst-case envelope must fit OVERLAY_MAX_PQC_DATAGRAM_BYTES");
-            assert!(
-                env.len() <= usize::from(outer),
-                "envelope {} B exceeded outer MTU {outer} B",
-                env.len()
-            );
-            assert!(env.len() <= OVERLAY_MAX_PQC_DATAGRAM_BYTES);
+                .expect("worst-case envelope must fit OVERLAY_OUTER_WIRE_MAX_BYTES");
+            assert_eq!(env.len(), usize::from(outer));
+            assert!(env.len() <= OVERLAY_OUTER_WIRE_MAX_BYTES);
         }
+
+        // `PeerInfo` supports family-stripped advertisements (IPv4-only and IPv6-only mutual).
+        let v6_only_peer = PeerInfo {
+            endpoint_id: "ep_v6".into(),
+            ip: None,
+            ipv6: Some("fd50:6f73:1111:2222::3".into()),
+            host_kind: "native".into(),
+            mtu: 1420,
+            ml_dsa_87_pk_b64: None,
+            key_id_hex: None,
+            relay_session_nonce: None,
+        };
+        let encoded_p = serde_json::to_string(&v6_only_peer).unwrap();
+        assert!(!encoded_p.contains("\"ip\""));
+        assert_eq!(serde_json::from_str::<PeerInfo>(&encoded_p).unwrap(), v6_only_peer);
+
+        // `OverlayServerFrame::Error` keeps legacy JSON compatibility and round-trips M5 metadata.
+        let legacy_err: OverlayServerFrame =
+            serde_json::from_str(r#"{"kind":"error","errno":"EAGAIN","message":"slow down"}"#)
+                .unwrap();
+        assert_eq!(
+            legacy_err,
+            OverlayServerFrame::error(Errno::EAGAIN, "slow down")
+        );
+        let targeted_err = OverlayServerFrame::Error {
+            errno: Errno::EAGAIN,
+            message: "overlay signal rate limit exceeded".into(),
+            to_endpoint_id: Some("ep_beta".into()),
+            signal_kind: Some("pqc_hello".into()),
+        };
+        let encoded_err = serde_json::to_string(&targeted_err).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OverlayServerFrame>(&encoded_err).unwrap(),
+            targeted_err
+        );
 
         // `Welcome.allowed_peer_cidrs` defaults cleanly when omitted and round-trips when set.
         let legacy_welcome = serde_json::json!({

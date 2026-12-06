@@ -8,8 +8,8 @@ use crate::vfs_engine::{json_to_js, map_errno};
 use crate::{Kernel, ServiceMintKind, mint_for_service};
 use abi::Errno;
 use abi::overlay::{
-    DropReason, IpCidr, Ipv4Cidr, OverlayAttachReply, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
-    TUN_PQC_MIN_INNER_MTU, TUN_RDEV, checked_pqc_inner_mtu, tun_ioctl,
+    DropReason, IpCidr, Ipv4Cidr, OVERLAY_OUTER_WIRE_MAX_BYTES, OverlayAttachReply,
+    TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, TUN_RDEV, negotiated_pqc_inner_mtu, tun_ioctl,
 };
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use serde_json::{Value, json};
@@ -313,15 +313,13 @@ impl Kernel {
                 .ok()
                 .or_else(|| cidr_v4.gateway_addr())
                 .ok_or(Errno::EIO)?;
-            let Some(pqc_max_mtu) =
-                checked_pqc_inner_mtu(overlay_scope.max_mtu, reply.endpoint_id.len())
-            else {
+            let Some(eff_mtu) = negotiated_pqc_inner_mtu(
+                reply.mtu.min(overlay_scope.max_mtu),
+                OVERLAY_OUTER_WIRE_MAX_BYTES as u16,
+                reply.endpoint_id.len(),
+            ) else {
                 return Err(Errno::EINVAL.into());
             };
-            let eff_mtu = reply.mtu.min(pqc_max_mtu);
-            if !(TUN_PQC_MIN_INNER_MTU..=TUN_MAX_MTU).contains(&eff_mtu) {
-                return Err(Errno::EINVAL.into());
-            }
             let max_mtu = eff_mtu;
 
             let ipv6 = reply.ipv6.as_deref().and_then(|s| s.parse().ok());

@@ -6,21 +6,26 @@ import {
   FRAME_PQC_DATAGRAM,
   OVERLAY_ENDPOINT_ID_MAX_LEN,
   OVERLAY_MAX_PQC_DATAGRAM_BYTES,
+  OVERLAY_MIN_OUTER_WIRE_MTU,
+  OVERLAY_OUTER_WIRE_MAX_BYTES,
   OVERLAY_PQC_ENVELOPE_HEADER_BUDGET,
   OVERLAY_PQC_FRAME_OVERHEAD,
   OVERLAY_PQC_MTU_OVERHEAD,
   OVERLAY_SIGNAL_MAX_BYTES,
   attachOverlay,
   bindTunId,
+  checkedPqcInnerMtu,
   computePqcInnerMtu,
   configureOverlayTransport,
   decodePqcEnvelope,
+  derivePqcOuterWireMtu,
   detachAllOverlays,
   encodePqcEnvelope,
   flushOverlayDetaches,
   getOverlayDebugState,
   initiatePeerRekey,
   ipAllowedByCidrs,
+  negotiatePqcInnerMtu,
   parseIpCidr,
   sendOverlayTx,
   validateDecryptedInnerPacket,
@@ -113,10 +118,10 @@ function createMockOverlayRelay({
     allocSpecs.set(token, spec);
   }
 
-  function makePeerInfo(rec) {
-    return {
+  function makePeerInfo(rec, recipient = null) {
+    const info = {
       endpoint_id: rec.endpoint_id,
-      ip: rec.ip,
+      ...(rec.ip ? { ip: rec.ip } : {}),
       ...(rec.ipv6 ? { ipv6: rec.ipv6 } : {}),
       host_kind: 'browser',
       mtu: outerMtu,
@@ -124,6 +129,10 @@ function createMockOverlayRelay({
       key_id_hex: rec.kidHex,
       relay_session_nonce: relaySessionNonce,
     };
+    if (typeof rec.transformPeerInfo === 'function') {
+      return rec.transformPeerInfo(info, recipient);
+    }
+    return info;
   }
 
   function deliverSignal(fromId, toId, payload) {
@@ -186,7 +195,8 @@ function createMockOverlayRelay({
           const peers = [];
           for (const other of endpoints.values()) {
             if (other.endpoint_id !== rec.endpoint_id && other.pkB64 && other.ws?.readyState === 1) {
-              peers.push(makePeerInfo(other));
+              const pi = makePeerInfo(other, rec);
+              if (pi) peers.push(pi);
             }
           }
           const welcome = {
@@ -208,10 +218,12 @@ function createMockOverlayRelay({
             if (this.readyState !== 1) return;
             this.onmessage?.({ data: JSON.stringify(welcome) });
             if (!omitWelcomeNonce) {
-              const joined = { kind: 'peer_joined', ...makePeerInfo(rec) };
               for (const other of endpoints.values()) {
                 if (other.endpoint_id !== rec.endpoint_id && other.ws?.readyState === 1) {
-                  other.ws.onmessage?.({ data: JSON.stringify(joined) });
+                  const pi = makePeerInfo(rec, other);
+                  if (pi) {
+                    other.ws.onmessage?.({ data: JSON.stringify({ kind: 'peer_joined', ...pi }) });
+                  }
                 }
               }
             }
@@ -226,6 +238,14 @@ function createMockOverlayRelay({
             `raw signal frame ${rawBytes} exceeds exact 32 KiB`,
           );
           if (rejectSignalWithEagain && rejectSignalWithEagain(rec.endpoint_id, msg.to_endpoint_id, msg.payload)) {
+            const sigKind =
+              typeof msg.payload?.type === 'string'
+                ? msg.payload.type
+                : typeof msg.payload?.sdp?.type === 'string'
+                  ? msg.payload.sdp.type
+                  : msg.payload?.candidate !== undefined
+                    ? 'candidate'
+                    : undefined;
             queueMicrotask(() => {
               if (this.readyState === 1) {
                 this.onmessage?.({
@@ -233,6 +253,8 @@ function createMockOverlayRelay({
                     kind: 'error',
                     errno: 'EAGAIN',
                     message: 'overlay signal rate limit exceeded',
+                    to_endpoint_id: msg.to_endpoint_id,
+                    ...(sigKind ? { signal_kind: sigKind } : {}),
                   }),
                 });
               }
@@ -408,29 +430,53 @@ test('envelope codec, legacy 0x01 rejection, MTU lowering, and inner IP validati
   assert.throws(() => encodePqcEnvelope('ep_a', 'ep_b', new Uint8Array(OVERLAY_MAX_PQC_DATAGRAM_BYTES)));
   assert.equal(decodePqcEnvelope(new Uint8Array(OVERLAY_MAX_PQC_DATAGRAM_BYTES + 1).fill(0x02)), null);
 
-  // Exact worst-case inner TUN MTU matches `abi::overlay::effective_pqc_inner_mtu` (288 B overhead).
+  // Exact worst-case envelope overhead (288 B) AND RFC 8200 §5 IPv6 minimum inner MTU (1280 B)
+  // over `OVERLAY_OUTER_WIRE_MAX_BYTES = 2048` B!
   assert.equal(OVERLAY_PQC_ENVELOPE_HEADER_BUDGET, 259);
   assert.equal(OVERLAY_PQC_MTU_OVERHEAD, 288);
+  assert.equal(OVERLAY_OUTER_WIRE_MAX_BYTES, 2048);
+  assert.equal(OVERLAY_MIN_OUTER_WIRE_MTU, 1568);
   assert.equal(computePqcInnerMtu(1420, 27), 1132);
-  assert.equal(computePqcInnerMtu(1500, 27), 1212);
-  assert.equal(computePqcInnerMtu(1280, 27), 992);
-  assert.equal(computePqcInnerMtu(1420, 64), 1132);
   assert.equal(computePqcInnerMtu(1568, 128), 1280);
+  assert.equal(computePqcInnerMtu(1708, 128), 1420);
   assert.equal(computePqcInnerMtu(1788, 128), 1500);
   assert.equal(computePqcInnerMtu(2048, 128), 1500);
   assert.equal(computePqcInnerMtu(288, 27), 0);
   assert.equal(computePqcInnerMtu(200, 27), 0);
-  assert.equal(computePqcInnerMtu(1420, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
+  assert.equal(computePqcInnerMtu(2048, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
 
-  // Worst-case 128B src + 128B dst + innerMtu + 29B AEAD fits strictly <= outerMtu & <= 2048.
+  // Checked outer wire ceiling MUST be >= 1280 + 288 = 1568 B!
+  assert.equal(checkedPqcInnerMtu(1420, 27), 0);
+  assert.equal(checkedPqcInnerMtu(1567, 27), 0);
+  assert.equal(checkedPqcInnerMtu(1568, 128), 1280);
+  assert.equal(checkedPqcInnerMtu(1708, 128), 1420);
+  assert.equal(checkedPqcInnerMtu(2048, 128), 1500);
+
+  // Negotiated inner MTU (`1280..=1500`) & worst-case outer wire ceiling (`1568..=1788 <= 2048`).
+  assert.equal(derivePqcOuterWireMtu(1279, 27), 0);
+  assert.equal(derivePqcOuterWireMtu(1280, 128), 1568);
+  assert.equal(derivePqcOuterWireMtu(1420, 128), 1708);
+  assert.equal(derivePqcOuterWireMtu(1500, 128), 1788);
+  assert.equal(derivePqcOuterWireMtu(1501, 27), 0);
+  assert.equal(negotiatePqcInnerMtu(1132, 27), 0);
+  assert.equal(negotiatePqcInnerMtu(1279, 27), 0);
+  assert.equal(negotiatePqcInnerMtu(1280, 128), 1280);
+  assert.equal(negotiatePqcInnerMtu(1420, 128), 1420);
+  assert.equal(negotiatePqcInnerMtu(1500, 128), 1500);
+  assert.equal(negotiatePqcInnerMtu(1420, 128, 1600), 1312);
+  assert.equal(negotiatePqcInnerMtu(1420, 128, 1567), 0);
+
+  // Worst-case 128B src + 128B dst + innerMtu + 29B AEAD fits strictly <= derived outer & <= 2048.
   const maxSrc = 's'.repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
   const maxDst = 'd'.repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
-  for (const outer of [1280, 1420, 1500, 1568, 1788, 2048]) {
-    const inner = computePqcInnerMtu(outer, maxSrc.length);
+  for (const reqInner of [1280, 1360, 1420, 1500]) {
+    const inner = negotiatePqcInnerMtu(reqInner, maxSrc.length, OVERLAY_OUTER_WIRE_MAX_BYTES);
+    assert.ok(inner >= 1280, 'every valid overlay config must satisfy RFC 8200 §5 min MTU');
+    const outer = derivePqcOuterWireMtu(inner, maxSrc.length);
     const sealed = new Uint8Array(inner + OVERLAY_PQC_FRAME_OVERHEAD).fill(0x10);
     const env = encodePqcEnvelope(maxSrc, maxDst, sealed);
-    assert.ok(env.length <= outer, `envelope ${env.length} > outer ${outer}`);
-    assert.ok(env.length <= OVERLAY_MAX_PQC_DATAGRAM_BYTES);
+    assert.equal(env.length, outer);
+    assert.ok(env.length <= OVERLAY_OUTER_WIRE_MAX_BYTES);
   }
 
   // CIDR parser & per-family check (including disjoint local + credential policies failing closed).
@@ -557,13 +603,14 @@ test('browser overlay-transport: real pqc-tunnel WASM handshake, glare tie-break
     // 1. Attach Responder (`ep_beta` > `ep_alpha`) first, then Initiator (`ep_alpha`).
     const repB = await attachOverlay({ token: 'tok_beta', instance_id: 'i-b', network: 'default', ifname: 'tun0', mtu: 1420 });
     bindTunId('ep_beta', 2);
-    assert.equal(repB.mtu, 1132, 'inner TUN MTU must subtract exact 288B worst-case envelope + AEAD overhead');
-    assert.equal(repB.outer_mtu, 1420);
+    assert.equal(repB.mtu, 1420, 'inner TUN MTU must preserve RFC 8200 >= 1280 B default 1420 B');
+    assert.equal(repB.outer_mtu, 1708, 'worst-case outer wire envelope = 1420 + 288 = 1708 <= 2048');
     assert.equal(repB.key_id_hex.length, 96);
 
     const repA = await attachOverlay({ token: 'tok_alpha', instance_id: 'i-a', network: 'default', ifname: 'tun0', mtu: 1420 });
     bindTunId('ep_alpha', 1);
-    assert.equal(repA.mtu, 1132);
+    assert.equal(repA.mtu, 1420);
+    assert.equal(repA.outer_mtu, 1708);
 
     await tick(30);
 
@@ -650,7 +697,8 @@ test('browser overlay-transport: real pqc-tunnel WASM handshake, glare tie-break
       assert.equal(containsSubslice(entry.bytes, enc.encode('SECRET_WS_MARKER')), false);
     }
 
-    // Dual-stack IPv6 round-trip over WebTransport!
+    // Dual-stack IPv6 round-trip over WebTransport + full 1,280-byte RFC 8200 §5 IPv6 packet
+    // falling back cleanly to OverlayRelay WS when wire length > wtMaxDatagramSize (512)!
     const v6A = new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 2]);
     const v6B = new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 3]);
     const pktV6 = buildIpv6Packet(v6A, v6B, 'SECRET_IPV6_HELLO');
@@ -658,6 +706,19 @@ test('browser overlay-transport: real pqc-tunnel WASM handshake, glare tie-break
     await tick(20);
     assert.equal(rxByTun.get(2).length, 2);
     assert.deepEqual(rxByTun.get(2)[1], pktV6);
+
+    const wsCountBeforeV6 = relay.capturedWsBinary.length;
+    const pktV6Full = buildIpv6Packet(v6A, v6B, new Uint8Array(1240).fill(0x6b));
+    assert.equal(pktV6Full.length, 1280, 'RFC 8200 §5 exact 1280-byte IPv6 packet');
+    assert.equal(sendOverlayTx(1, pktV6Full), true);
+    await tick(20);
+    assert.equal(rxByTun.get(2).length, 3, 'full 1280B IPv6 packet MUST pass TUN validation & delivery');
+    assert.deepEqual(rxByTun.get(2)[2], pktV6Full);
+    assert.ok(
+      relay.capturedWsBinary.length > wsCountBeforeV6,
+      '1280B IPv6 packet exceeding wtMaxDatagramSize must fall back cleanly to WS',
+    );
+    assert.ok(relay.capturedWsBinary.at(-1).bytes.length <= OVERLAY_OUTER_WIRE_MAX_BYTES);
 
     // 5. PCS Rekey (`0 -> 1 -> 2`) with 2-epoch datagram receive window!
     // Capture two epoch-0 encrypted datagrams from the WS capture stream by pausing delivery?
@@ -987,7 +1048,7 @@ test('H3, H5, and signaling EAGAIN/local-failure retry: Welcome CIDRs, WS-only r
       () => attachOverlay({ token: 'tok_bad_cidr', instance_id: 'ibc', network: 'default', ifname: 'tun0', mtu: 1420 }),
       /invalid CIDR/i,
     );
-    const tinyRelay = createMockOverlayRelay({ outerMtu: 288 });
+    const tinyRelay = createMockOverlayRelay({ outerMtu: 1279 });
     tinyRelay.registerToken('tok_tiny', { endpoint_id: 'ep_tiny', ip: '10.64.10.55' });
     configureOverlayTransport({
       kernel: { tun_inject_rx() {}, tun_record_drop() {}, tun_mark_hungup() {} },
@@ -995,13 +1056,236 @@ test('H3, H5, and signaling EAGAIN/local-failure retry: Welcome CIDRs, WS-only r
       WebSocketCtor: tinyRelay.MockWebSocket,
     });
     await assert.rejects(
-      () => attachOverlay({ token: 'tok_tiny', instance_id: 'it', network: 'default', ifname: 'tun0', mtu: 288 }),
+      () => attachOverlay({ token: 'tok_tiny', instance_id: 'it', network: 'default', ifname: 'tun0', mtu: 1279 }),
       /too small/i,
     );
   } finally {
     for (const mc of openedPorts.values()) {
       try { mc.port1.close(); mc.port2.close(); } catch {}
     }
+    detachAllOverlays();
+    await flushOverlayDetaches();
+  }
+});
+
+test('Wave D R2: H3 family-stripped PeerInfo, H5 exhausted-rekey recovery, M5 targeted EAGAIN + full-queue hello retry, and #850 client_finished ordering', async () => {
+  resetPqcTunnelLoaderForTests();
+
+  // 1. H3: family-stripped PeerInfo blocks rogue IPv6 on an unrestricted receiver, and IPv6-only
+  //    PeerInfo (without `ip`) still establishes and passes IPv6 while dropping IPv4!
+  const v6A = new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 2]);
+  const v6B = new Uint8Array([0xfd, 0x50, 0x6f, 0x73, 0x11, 0x11, 0x22, 0x22, 0, 0, 0, 0, 0, 0, 0, 3]);
+  const v6Pkt = buildIpv6Packet(v6B, v6A, 'ROGUE_V6_FROM_B');
+  const v4Pkt = buildIpv4Packet('10.64.10.3', '10.64.10.2', 'ROGUE_V4_FROM_B');
+  assert.equal(
+    validateDecryptedInnerPacket(v6Pkt, { ip: '10.64.10.3', ipv6: null }, '10.64.10.2', 'fd50:6f73:1111:2222::2', 1420, [], []),
+    false,
+    'stripped ipv6 in PeerInfo must drop rogue IPv6 even when receiver policy is unrestricted',
+  );
+  assert.equal(
+    validateDecryptedInnerPacket(v4Pkt, { ip: null, ipv6: 'fd50:6f73:1111:2222::3' }, '10.64.10.2', 'fd50:6f73:1111:2222::2', 1420, [], []),
+    false,
+    'stripped ip in PeerInfo must drop rogue IPv4 even when receiver policy is unrestricted',
+  );
+  assert.equal(
+    validateDecryptedInnerPacket(v6Pkt, { ip: null, ipv6: 'fd50:6f73:1111:2222::3' }, '10.64.10.2', 'fd50:6f73:1111:2222::2', 1420, [], []),
+    true,
+  );
+
+  // 2. M5: multi-peer targeted EAGAIN retries ONLY the rejected peer (`ep_beta`), NEVER replaying
+  //    already-accepted `ep_gamma`'s `pqc_hello`, AND ignores binary `max_bytes_per_sec` EAGAIN!
+  const relay = createMockOverlayRelay({ outerMtu: 1280, advertiseWebTransport: false });
+  relay.registerToken('tok_a', { endpoint_id: 'ep_alpha', ip: '10.64.10.2', ipv6: 'fd50:6f73:1111:2222::2' });
+  relay.registerToken('tok_b', {
+    endpoint_id: 'ep_beta',
+    ip: '10.64.10.3',
+    ipv6: 'fd50:6f73:1111:2222::3',
+    // Simulate H3 IPv6-only mutual family advertisement (`ip` omitted!).
+    transformPeerInfo: info => ({ ...info, ip: undefined }),
+  });
+  relay.registerToken('tok_c', { endpoint_id: 'ep_gamma', ip: '10.64.10.4', ipv6: 'fd50:6f73:1111:2222::4' });
+
+  let rejectBetaHelloOnce = true;
+  let gammaHellosSeen = 0;
+  relay.setRejectSignalWithEagain((from, to, payload) => {
+    if (from === 'ep_alpha' && payload?.type === 'pqc_hello') {
+      if (to === 'ep_gamma') {
+        gammaHellosSeen += 1;
+        return false;
+      }
+      if (to === 'ep_beta' && rejectBetaHelloOnce) {
+        rejectBetaHelloOnce = false;
+        return true;
+      }
+    }
+    return false;
+  });
+
+  // Also simulate prolonged rekey backpressure (dropping ALL `0x11`/`0x12` frames initially).
+  let dropAllRekey = false;
+  relay.setDropWsBinary((_from, env) => dropAllRekey && (env.payload[0] === 0x11 || env.payload[0] === 0x12));
+
+  const rxByTun = new Map([[201, []], [202, []], [203, []]]);
+  configureOverlayTransport({
+    kernel: {
+      tun_inject_rx(tunId, pkt) {
+        rxByTun.get(tunId)?.push(new Uint8Array(pkt));
+        return true;
+      },
+      tun_record_drop() {},
+      tun_mark_hungup() {},
+    },
+    wake: () => {},
+    fetchFn: relay.fetchFn,
+    WebSocketCtor: relay.MockWebSocket,
+    rekeyRetryBaseMs: 4,
+    signalRetryBaseMs: 8,
+    signalPaceBurst: 8,
+    signalPaceDelayMs: 2,
+    // Tiny queue cap = 1 forces initial `pqc_hello` enqueue contention across peers (M5)!
+    maxSignalQueueLen: 1,
+  });
+
+  try {
+    const repB = await attachOverlay({ token: 'tok_b', instance_id: 'ib', network: 'default', ifname: 'tun0', mtu: 1280 });
+    assert.equal(repB.mtu, 1280, 'minimum inner MTU must stay 1280 B (RFC 8200 §5)');
+    assert.equal(repB.outer_mtu, 1568, '1280 + 288 = 1568 B outer wire ceiling');
+    bindTunId('ep_beta', 202);
+    await attachOverlay({ token: 'tok_c', instance_id: 'ic', network: 'default', ifname: 'tun0', mtu: 1280 });
+    bindTunId('ep_gamma', 203);
+    await attachOverlay({ token: 'tok_a', instance_id: 'ia', network: 'default', ifname: 'tun0', mtu: 1280 });
+    bindTunId('ep_alpha', 201);
+
+    await tick(180);
+    let dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+    assert.equal(dbgA.pqcEstablishedPeers, 2, 'ep_alpha must establish with both ep_beta and ep_gamma');
+    assert.equal(gammaHellosSeen, 1, 'targeted EAGAIN for ep_beta must NOT replay ep_gamma pqc_hello');
+
+    // Inject binary `max_bytes_per_sec` EAGAIN — must NOT increment signalRetriesScheduled!
+    const retriesBefore = dbgA.signalRetriesScheduled;
+    relay.endpoints.get('ep_alpha').ws.onmessage({
+      data: JSON.stringify({
+        kind: 'error',
+        errno: 'EAGAIN',
+        message: 'overlay max_bytes_per_sec exceeded',
+        to_endpoint_id: 'ep_gamma',
+      }),
+    });
+    await tick(20);
+    dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+    assert.equal(dbgA.signalRetriesScheduled, retriesBefore, 'binary EAGAIN must not re-send signals');
+
+    // H3 live IPv6-only peer (`ep_beta` had `ip` stripped): full 1280B IPv6 packet succeeds!
+    const fullV6ToBeta = buildIpv6Packet(v6A, v6B, new Uint8Array(1240).fill(0x7c));
+    assert.equal(sendOverlayTx(201, fullV6ToBeta), true);
+    await tick(25);
+    assert.equal(rxByTun.get(202).length, 1);
+    assert.deepEqual(rxByTun.get(202)[0], fullV6ToBeta);
+
+    // 3. H5: Exhaust all 8 rekey retransmissions while responder `ep_gamma` never receives RekeyInit ->
+    //    `pendingRekey` MUST clear (`cancel_pending_rekey()`), `rekeyRetriesExhausted >= 1`, and once
+    //    backpressure clears, recovery cooldown MUST automatically complete rotation to epoch 1!
+    dropAllRekey = true;
+    assert.equal(initiatePeerRekey('ep_alpha', 'ep_gamma'), true);
+    // Wait until first retry cycle exhausts (`rekeyRetryBaseMs = 4ms`, 8 retries ~ 280ms).
+    let sawExhausted = false;
+    for (let i = 0; i < 60; i++) {
+      await tick(15);
+      dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+      if (dbgA.rekeyRetriesExhausted >= 1) {
+        sawExhausted = true;
+        break;
+      }
+    }
+    assert.ok(sawExhausted, 'expected rekeyRetriesExhausted >= 1 under prolonged outage');
+    // Immediately clear outage and wait for cooldown recovery to converge `ep_alpha` <-> `ep_gamma`!
+    dropAllRekey = false;
+    let recovered = false;
+    for (let i = 0; i < 60; i++) {
+      await tick(15);
+      dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+      const dbgC = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_gamma');
+      if (dbgA.peerEpochs.ep_gamma?.send >= 1 && dbgC.peerEpochs.ep_alpha?.send >= 1 && !dbgA.peerEpochs.ep_gamma.pendingRekey) {
+        recovered = true;
+        break;
+      }
+    }
+    assert.ok(recovered, 'session must automatically recover and rotate once backpressure clears');
+    const postRecoveryPkt = buildIpv4Packet('10.64.10.2', '10.64.10.4', 'AFTER_REKEY_RECOVERY');
+    assert.equal(sendOverlayTx(201, postRecoveryPkt), true);
+    await tick(25);
+    assert.deepEqual(rxByTun.get(203).at(-1), postRecoveryPkt);
+
+    // 4. H5 Subcase 2: Responder ALREADY rotates (only `RekeyResp` `0x12` dropped across > 2 cycles!),
+    //    then outage clears -> fresh pinned 3-flight handshake automatically resynchronizes both peers!
+    let dropOnlyResp = true;
+    relay.setDropWsBinary((_from, env) => dropOnlyResp && env.payload[0] === 0x12);
+    const prevHandshakes = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha').pqcHandshakesCompleted;
+    const prevExhausted = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha').rekeyRetriesExhausted;
+    assert.equal(initiatePeerRekey('ep_alpha', 'ep_gamma'), true);
+    for (let i = 0; i < 100; i++) {
+      await tick(20);
+      dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+      if (dbgA.rekeyRetriesExhausted >= prevExhausted + 2 && dbgA.pqcHandshakesCompleted > prevHandshakes) {
+        break;
+      }
+    }
+    dropOnlyResp = false;
+    await tick(40);
+    dbgA = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+    assert.ok(
+      dbgA.pqcHandshakesCompleted > prevHandshakes,
+      'diverged epoch after repeated RekeyResp loss must recover via fresh pinned PQC handshake',
+    );
+    const postRehsPkt = buildIpv4Packet('10.64.10.2', '10.64.10.4', 'AFTER_FRESH_HANDSHAKE');
+    assert.equal(sendOverlayTx(201, postRehsPkt), true);
+    await tick(25);
+    assert.deepEqual(rxByTun.get(203).at(-1), postRehsPkt);
+  } finally {
+    detachAllOverlays();
+    await flushOverlayDetaches();
+  }
+
+  // 5. #850 client-side ordering: when `pqc_client_finished` hits transient local send failure,
+  //    outbound probe packets MUST stay queued in `pendingTx` and ONLY emit AFTER `pqc_client_finished`
+  //    leaves the socket so the responder never drops the probe!
+  const ordRelay = createMockOverlayRelay({ outerMtu: 1420, advertiseWebTransport: false });
+  ordRelay.registerToken('oa', { endpoint_id: 'ep_alpha', ip: '10.64.10.2' });
+  ordRelay.registerToken('ob', { endpoint_id: 'ep_beta', ip: '10.64.10.3' });
+  let failCfOnce = true;
+  ordRelay.setThrowOnLocalSignalSend((from, msg) => {
+    if (from === 'ep_alpha' && msg.payload?.type === 'pqc_client_finished' && failCfOnce) {
+      failCfOnce = false;
+      return true;
+    }
+    return false;
+  });
+  const ordRxB = [];
+  configureOverlayTransport({
+    kernel: {
+      tun_inject_rx(tunId, pkt) {
+        if (tunId === 302) ordRxB.push(new Uint8Array(pkt));
+        return true;
+      },
+      tun_record_drop() {},
+      tun_mark_hungup() {},
+    },
+    wake: () => {},
+    fetchFn: ordRelay.fetchFn,
+    WebSocketCtor: ordRelay.MockWebSocket,
+    signalRetryBaseMs: 15,
+  });
+  try {
+    await attachOverlay({ token: 'ob', instance_id: 'ib', network: 'default', ifname: 'tun0', mtu: 1420 });
+    bindTunId('ep_beta', 302);
+    await attachOverlay({ token: 'oa', instance_id: 'ia', network: 'default', ifname: 'tun0', mtu: 1420 });
+    bindTunId('ep_alpha', 301);
+    const probe = buildIpv4Packet('10.64.10.2', '10.64.10.3', 'SINGLE_PROBE_MUST_NOT_DROP');
+    assert.equal(sendOverlayTx(301, probe), true);
+    await tick(120);
+    assert.equal(ordRxB.length, 1, 'single probe packet must be held until pqc_client_finished sends');
+    assert.deepEqual(ordRxB[0], probe);
+  } finally {
     detachAllOverlays();
     await flushOverlayDetaches();
   }
