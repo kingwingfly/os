@@ -1456,6 +1456,7 @@ fn run_oci_pull(args: &[String]) -> i32 {
         trust_json,
         allow_unsigned_dev,
         allow_public_unencrypted,
+        initial_epoch: None,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PULL, arg);

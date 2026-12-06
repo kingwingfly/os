@@ -124,6 +124,24 @@ pub trait HeadStore {
         Box::pin(async { Ok(None) })
     }
 
+    /// Adopt an imported encrypted snapshot's `(origin_lineage_id, new_key_epoch)` and DEK wrap
+    /// manifest on an empty destination volume (`ENOENT` / `generation == 0`) strictly before
+    /// `reserve_receive` / staging envelopes (Wave E H8).
+    ///
+    /// Local stores without pre-head encryption wrap storage validate `update` and return the
+    /// canonical `VolumeEncryptionMeta::encrypted(...)`; remote stores override this to invoke
+    /// `Op::InitVolumeMode { mode: Encrypted, initial_epoch: Some(update.clone()) }`.
+    fn adopt_receive_initial_epoch<'a>(
+        &'a self,
+        _volume: &'a VolumeId,
+        update: &'a KeyEpochUpdate,
+    ) -> BoxFuture<'a, VolumeEncryptionMeta> {
+        Box::pin(async move {
+            update.validate()?;
+            VolumeEncryptionMeta::encrypted(update.origin_lineage_id, update.new_key_epoch)
+        })
+    }
+
     /// Select a traversal root under the caller's shared GC guard. Remote stores atomically
     /// select and pin it and return a renewable guard in place of local lock coverage.
     fn pin_view<'a>(

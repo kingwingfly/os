@@ -1459,6 +1459,7 @@ async fn pull_cowfs_snapshot_to_remote_scoped<
         resolve_snapshot_metadata(client, repo, &pinned_ref, opts.allow_public_unencrypted).await?;
     validate_pull_options_for_snapshot(resolved.encryption, &opts)?;
 
+    let mut opts = opts;
     if let ParsedSnapshotEncryption::Encrypted {
         origin_lineage_id,
         key_epoch,
@@ -1469,9 +1470,9 @@ async fn pull_cowfs_snapshot_to_remote_scoped<
                 // Fresh remote volume (`generation == 0`): establish the imported snapshot's
                 // lineage + epoch wraps via `InitVolumeMode` BEFORE `BeginReceive` / staging
                 // envelopes so the DO never allocates an unrelated random lineage!
-                if let Some(ref upd) = opts.initial_epoch {
+                if let Some(upd) = opts.initial_epoch.take() {
                     let adopted = dest_head_store
-                        .init_volume_mode(VolumeEncryptionMode::Encrypted, Some(upd.clone()))
+                        .init_volume_mode(VolumeEncryptionMode::Encrypted, Some(upd))
                         .await?;
                     adopted.validate().map_err(|_| Errno::EIO)?;
                     if !adopted.mode.is_encrypted()
@@ -1626,6 +1627,28 @@ async fn pull_cowfs_snapshot_with_resolved<T: OciTransport, H: HeadStore, P: Pac
             Some(triple)
         }
         Err(Errno::ENOENT) => {
+            if let (
+                ParsedSnapshotEncryption::Encrypted {
+                    origin_lineage_id,
+                    key_epoch,
+                },
+                Some(upd),
+            ) = (resolved.encryption, opts.initial_epoch.as_ref())
+            {
+                // Adopt the imported encrypted snapshot's `(origin_lineage_id, key_epoch)` and
+                // DEK wrap manifest strictly BEFORE `reserve_receive` (`Op::BeginReceive`) so an
+                // empty remote volume does not allocate an unrelated random lineage (Wave E H8).
+                let adopted = dest_head_store
+                    .adopt_receive_initial_epoch(dest_volume, upd)
+                    .await?;
+                adopted.validate().map_err(|_| Errno::EIO)?;
+                if !adopted.mode.is_encrypted()
+                    || !adopted.allows_lineage(&origin_lineage_id)
+                    || adopted.key_epoch < key_epoch
+                {
+                    return Err(Errno::EACCES);
+                }
+            }
             let reserved = dest_head_store.reserve_receive(dest_volume).await?;
             if let (
                 Some(lease),

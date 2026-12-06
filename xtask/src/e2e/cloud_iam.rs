@@ -4979,7 +4979,9 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // Re-open with epoch-2 crypto context (in case the prior 412 ESTALE self-fenced `fs`),
     // write & commit an epoch-2 file, and confirm BOTH epoch-1 and epoch-2 data read cleanly!
-    let _ = vfs::now_or_never(fs.close_clean());
+    vfs::now_or_never(fs.abort_close())
+        .unwrap()
+        .map_err(|e| fail(format!("abort_close epoch 1: {e:?}")))?;
     let crypto2 = VolumeCryptoContext::encrypted_rw(lineage, 2, Arc::new(kr2)).unwrap();
     let fs2 = vfs::now_or_never(CowFs::open(
         store.clone(),

@@ -11,7 +11,10 @@ use crate::spec::*;
 use crate::{CSI_DRIVER_NAME, CSI_DRIVER_VERSION};
 use abi::Errno;
 use abi::fs::Timespec;
-use cowtree::{ForkRequest, HeadStore, VolumeCryptoContext, VolumeEncryptionMode, VolumeId};
+use cowtree::{
+    ForkRequest, HeadStore, KeyEpochUpdate, VolumeCryptoContext, VolumeDek, VolumeEncryptionMeta,
+    VolumeEncryptionMode, VolumeId,
+};
 use os_cluster_state::fencing::{decode_record, encode_record};
 use os_cluster_state::{
     ClusterCall, ClusterReply, Compare, CompareOp, CompareTarget, RangeEnd, TxnOp,
@@ -97,6 +100,105 @@ fn parse_encryption_mode_param(raw: &str) -> CsiResult<VolumeEncryptionMode> {
     }
 }
 
+fn ensure_private_wrap_dir(wrap_path: &Path) -> Result<(), Errno> {
+    if let Some(parent) = wrap_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(parent).map_err(|_| Errno::EIO)?;
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+/// Remove a regular `.update.json` wrap file (ignoring `NotFound`) and fsync its parent directory.
+/// Refuses symlinks and non-regular files with `Errno::EACCES`.
+fn remove_regular_wrap_file(wrap_path: &Path) -> Result<(), Errno> {
+    match std::fs::symlink_metadata(wrap_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(Errno::EACCES);
+            }
+            match std::fs::remove_file(wrap_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    return Err(Errno::EACCES);
+                }
+                Err(_) => return Err(Errno::EIO),
+            }
+            if let Some(parent) = wrap_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let _ = std::fs::File::open(parent).and_then(|d| d.sync_all());
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Err(Errno::EACCES),
+        Err(_) => Err(Errno::EIO),
+    }
+}
+
+/// Generate a fresh CSPRNG child DEK and signed `KeyEpochUpdate` at
+/// `new_key_epoch = max(key_epoch + 1, min_write_epoch)` for a freshly forked encrypted CSI
+/// clone, preserving all inherited parent/ancestor `(lineage, epoch) -> dek` entries inside the
+/// child's sealed `COWK` v2 `LineageKeyring`, durably write its `0600` wrap manifest, and clear
+/// `rekey_required` on the child SQLite head (Wave E H5-native).
+fn seal_forked_child_wrap_and_rotate(
+    hs: &NativeSqliteHeadStore,
+    vid: &VolumeId,
+    fork_meta: &VolumeEncryptionMeta,
+    key_bundle_path: &Path,
+    src_wrap_path: &Path,
+    child_wrap_path: &Path,
+) -> Result<(), Errno> {
+    if child_wrap_path == src_wrap_path {
+        return Err(Errno::EINVAL);
+    }
+    fork_meta.validate()?;
+    if fork_meta.mode != VolumeEncryptionMode::Encrypted {
+        return Err(Errno::EINVAL);
+    }
+    let bundle = os_nbd::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(key_bundle_path)?;
+    let parent_ctx = os_nbd::volume_crypto::open_crypto_from_local_wrap_0600(
+        key_bundle_path,
+        src_wrap_path,
+        None,
+        true,
+    )?;
+    let parent_kr = parent_ctx.keyring.as_ref().ok_or(Errno::EACCES)?;
+    let child_lineage = fork_meta.origin_lineage_id;
+    let child_epoch = fork_meta
+        .key_epoch
+        .checked_add(1)
+        .ok_or(Errno::EFBIG)?
+        .max(fork_meta.min_write_epoch);
+
+    let child_dek = VolumeDek::generate()?;
+    let mut child_kr = (**parent_kr).clone();
+    child_kr.insert(child_lineage, child_epoch, child_dek.clone())?;
+    let sealed_keyring = child_kr.seal_keyring(child_lineage, child_epoch, &child_dek)?;
+    let (stored_wrap, _commit) =
+        bundle.wrap_dek(child_lineage, child_epoch, &child_dek, bundle.kem_pk())?;
+    drop(child_dek);
+
+    let update = KeyEpochUpdate {
+        origin_lineage_id: child_lineage,
+        new_key_epoch: child_epoch,
+        wraps: vec![stored_wrap],
+        sealed_keyring,
+    };
+    update.validate()?;
+    let upd_bytes = serde_json::to_vec_pretty(&update).map_err(|_| Errno::EIO)?;
+    ensure_private_wrap_dir(child_wrap_path)?;
+    // Caller holds `backing_lock(&volume_id)` and verified the child is either freshly forked from
+    // `ENOENT` or resuming an unmodified `rekey_required == true` `Provisioning` reservation.
+    remove_regular_wrap_file(child_wrap_path)?;
+    os_nbd::volume_crypto::write_private_file_0600_exclusive(child_wrap_path, &upd_bytes)?;
+    if let Err(e) = hs.complete_local_key_rotation(vid, child_lineage, child_epoch) {
+        let _ = remove_regular_wrap_file(child_wrap_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// CSI v1.9 Identity + Controller plugin generic over `ClusterStore`.
 pub struct OsCsiController<C: ClusterStore + Send + Sync + 'static> {
     store: Arc<C>,
@@ -111,6 +213,15 @@ impl<C: ClusterStore + Send + Sync + 'static> OsCsiController<C> {
 
     pub fn store_dir(&self) -> &Path {
         &self.cfg.store_dir
+    }
+
+    fn volume_wrap_path(&self, volume_id: &str) -> PathBuf {
+        let wrap_dir = self
+            .cfg
+            .key_wrap_dir
+            .clone()
+            .unwrap_or_else(|| self.cfg.store_dir.join("key-wraps"));
+        wrap_dir.join(format!("{}.update.json", sha256_hex(volume_id)))
     }
 
     fn now_secs(&self) -> u64 {
@@ -776,7 +887,37 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 }
                 let (encryption_mode, dek_wrap_path) = match kind {
                     CsiVolumeKind::Cowfs if req.volume_content_source.is_some() => {
-                        (inherited_enc_mode, inherited_wrap_path)
+                        if inherited_enc_mode == Some(VolumeEncryptionMode::Encrypted) {
+                            // Wave E H5-native: encrypted CSI clones MUST mint their own fresh
+                            // child DEK + wrap manifest for the child's fresh lineage rather than
+                            // reusing the source volume's wrap file!
+                            let kp = self.cfg.key_bundle_path.as_ref().ok_or_else(|| {
+                                CsiError::permission_denied(
+                                    "cloning an encrypted CowFS volume requires a 0600 controller PQC key bundle (EACCES)",
+                                )
+                            })?;
+                            os_nbd::volume_crypto::NativeVolumeKeyBundle::load_from_file_0600(kp)
+                                .map_err(|_| {
+                                    CsiError::permission_denied(
+                                        "invalid or insecure (expected 0600) controller PQC key bundle (EACCES)",
+                                    )
+                                })?;
+                            if inherited_wrap_path.is_none() {
+                                return Err(CsiError::permission_denied(
+                                    "encrypted source volume/snapshot is missing dek_wrap_path (EACCES)",
+                                ));
+                            }
+                            (
+                                inherited_enc_mode,
+                                Some(
+                                    self.volume_wrap_path(&volume_id)
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                ),
+                            )
+                        } else {
+                            (inherited_enc_mode, None)
+                        }
                     }
                     CsiVolumeKind::Cowfs => {
                         // Wave E B4: default to `Encrypted` whenever `os.csi/encryption_mode` is
@@ -794,14 +935,8 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                                         "invalid or insecure (expected 0600) controller PQC key bundle (EACCES)",
                                     )
                                 })?;
-                            let wrap_dir = self
-                                .cfg
-                                .key_wrap_dir
-                                .clone()
-                                .unwrap_or_else(|| self.cfg.store_dir.join("key-wraps"));
                             Some(
-                                wrap_dir
-                                    .join(format!("{}.update.json", sha256_hex(&volume_id)))
+                                self.volume_wrap_path(&volume_id)
                                     .to_string_lossy()
                                     .into_owned(),
                             )
@@ -854,12 +989,43 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                 .await?
                 .ok_or_else(|| CsiError::not_found("source snapshot missing"))?;
                 let snap: CsiSnapshotRecord = decode_record(&kv).map_err(map_cluster_err)?;
+                let src_wrap = if let Some(wp) = snap.dek_wrap_path {
+                    Some(PathBuf::from(wp))
+                } else if let Some(vkv) = get_exact_kv(
+                    &*self.store,
+                    &self.cfg.grant,
+                    csi_volume_key(tenant, &snap.source_volume_id)?,
+                    now,
+                )
+                .await?
+                {
+                    let vrec: CsiVolumeRecord = decode_record(&vkv).map_err(map_cluster_err)?;
+                    vrec.dek_wrap_path.map(PathBuf::from)
+                } else {
+                    None
+                };
                 Some((
                     VolumeId(snap.source_volume_id),
                     Some(snap.cowfs_snapshot_name),
+                    src_wrap,
                 ))
+            } else if let Some(svid) = rec.source_volume_id.clone() {
+                let src_wrap = if let Some(vkv) = get_exact_kv(
+                    &*self.store,
+                    &self.cfg.grant,
+                    csi_volume_key(tenant, &svid)?,
+                    now,
+                )
+                .await?
+                {
+                    let vrec: CsiVolumeRecord = decode_record(&vkv).map_err(map_cluster_err)?;
+                    vrec.dek_wrap_path.map(PathBuf::from)
+                } else {
+                    None
+                };
+                Some((VolumeId(svid), None, src_wrap))
             } else {
-                rec.source_volume_id.clone().map(|v| (VolumeId(v), None))
+                None
             };
             let vid = VolumeId(volume_id);
             let cap = rec.capacity_bytes;
@@ -870,6 +1036,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
             run_local_storage(self.cfg.store_dir.clone(), move |hs, ps| {
                 block_on_local(async move {
                     // A retry may find the head created before a lost catalog response.
+                    // Never overwrite a wrap belonging to an existing live volume head!
                     match hs.read_head(&vid).await {
                         Ok(existing) => {
                             if rec_enc_mode == Some(VolumeEncryptionMode::Encrypted)
@@ -878,12 +1045,44 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                             {
                                 return Err(Errno::EACCES);
                             }
+                            // Complete interrupted encrypted clone rotation if we crashed between
+                            // `fork_volume` (`rekey_required == true`) and `complete_local_key_rotation`.
+                            if let (Some((_, _, src_wrap_opt)), Some(existing_meta)) =
+                                (source.as_ref(), existing.encryption.as_ref())
+                                && existing_meta.mode == VolumeEncryptionMode::Encrypted
+                                && existing_meta.rekey_required
+                            {
+                                let kp = ctrl_key_bundle_path.as_ref().ok_or(Errno::EACCES)?;
+                                let child_wrap = rec_wrap_path.as_ref().ok_or(Errno::EACCES)?;
+                                if let Ok(ctx) = os_nbd::volume_crypto::open_crypto_from_local_wrap_0600(
+                                    kp, child_wrap, None, false,
+                                ) && let Some((lin, ep)) = ctx.active_write
+                                    && lin == existing_meta.origin_lineage_id
+                                    && ep >= existing_meta.min_write_epoch
+                                {
+                                    hs.complete_local_key_rotation(&vid, lin, ep)?;
+                                    return Ok(());
+                                }
+                                if existing.epoch == 0 && !existing.modified {
+                                    let src_wrap = src_wrap_opt.as_ref().ok_or(Errno::EACCES)?;
+                                    seal_forked_child_wrap_and_rotate(
+                                        &hs,
+                                        &vid,
+                                        existing_meta,
+                                        kp,
+                                        src_wrap,
+                                        child_wrap,
+                                    )?;
+                                    return Ok(());
+                                }
+                                return Err(Errno::EACCES);
+                            }
                             return Ok(());
                         }
                         Err(Errno::ENOENT) => {}
                         Err(e) => return Err(e),
                     }
-                    if let Some((src, snapshot)) = source {
+                    if let Some((src, snapshot, src_wrap_opt)) = source {
                         let _gc = hs.acquire_gc_lock(false).await?;
                         let root = match &snapshot {
                             Some(name) => hs.get_snapshot(&src, name).await?.root,
@@ -894,7 +1093,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                                 source_volume: src,
                                 source_snapshot: snapshot,
                                 source_root: root,
-                                new_volume: vid,
+                                new_volume: vid.clone(),
                                 ephemeral_if_unmodified: false,
                                 created_at: now_ts,
                             })
@@ -903,7 +1102,29 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                             && forked.encryption.as_ref().map(|m| m.mode)
                                 != Some(VolumeEncryptionMode::Encrypted)
                         {
+                            let _ = hs.delete_volume(&vid).await;
                             return Err(Errno::EACCES);
+                        }
+                        if let Some(ref fork_meta) = forked.encryption
+                            && fork_meta.mode == VolumeEncryptionMode::Encrypted
+                        {
+                            let rotate_res = (|| -> Result<(), Errno> {
+                                let kp = ctrl_key_bundle_path.as_ref().ok_or(Errno::EACCES)?;
+                                let src_wrap = src_wrap_opt.as_ref().ok_or(Errno::EACCES)?;
+                                let child_wrap = rec_wrap_path.as_ref().ok_or(Errno::EACCES)?;
+                                seal_forked_child_wrap_and_rotate(
+                                    &hs,
+                                    &vid,
+                                    fork_meta,
+                                    kp,
+                                    src_wrap,
+                                    child_wrap,
+                                )
+                            })();
+                            if let Err(e) = rotate_res {
+                                let _ = hs.delete_volume(&vid).await;
+                                return Err(e);
+                            }
                         }
                     } else {
                         match kind {
@@ -917,15 +1138,13 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                                         let (enc_ctx, update) = os_nbd::volume_crypto::provision_local_encrypted_volume_context(&bundle)?;
                                         let upd_bytes = serde_json::to_vec_pretty(&update)
                                             .map_err(|_| Errno::EIO)?;
-                                        if let Some(parent) = wrap_path.parent() {
-                                            use std::os::unix::fs::PermissionsExt;
-                                            std::fs::create_dir_all(parent)
-                                                .map_err(|_| Errno::EIO)?;
-                                            let _ = std::fs::set_permissions(
-                                                parent,
-                                                std::fs::Permissions::from_mode(0o700),
-                                            );
-                                        }
+                                        ensure_private_wrap_dir(&wrap_path)?;
+                                        // Safe under `backing_lock(&volume_id)` because
+                                        // `hs.read_head(&vid)` returned `ENOENT` above: any
+                                        // pre-existing regular wrap file is an orphaned uncommitted
+                                        // artifact from an earlier crash between wrap write and
+                                        // SQLite format (Wave E New High 2).
+                                        remove_regular_wrap_file(&wrap_path)?;
                                         // Durably write and fsync the 0600 KeyEpochUpdate wrap
                                         // manifest BEFORE creating the encrypted volume head.
                                         os_nbd::volume_crypto::write_private_file_0600_exclusive(
@@ -944,7 +1163,7 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                                         )
                                         .await
                                         {
-                                            let _ = std::fs::remove_file(&wrap_path);
+                                            let _ = remove_regular_wrap_file(&wrap_path);
                                             return Err(e);
                                         }
                                     }
@@ -1073,13 +1292,18 @@ impl<C: ClusterStore + Send + Sync + 'static> CsiController for OsCsiController<
                     "deletion generation changed",
                 ));
             }
+            let own_wrap_path = self.volume_wrap_path(&rec.volume_id);
             let vid = VolumeId(req.volume_id);
             run_local_storage(self.cfg.store_dir.clone(), move |hs, _| {
                 block_on_local(async move {
                     match hs.delete_volume(&vid).await {
-                        Ok(()) | Err(Errno::ENOENT) => Ok(()),
-                        Err(e) => Err(e),
+                        Ok(()) | Err(Errno::ENOENT) => {}
+                        Err(e) => return Err(e),
                     }
+                    // Wave E New High 2: remove this volume's own `.update.json` wrap sidecar
+                    // strictly AFTER the SQLite head is gone so same-name recreation succeeds
+                    // cleanly (never touching another volume's wrap path).
+                    remove_regular_wrap_file(&own_wrap_path)
                 })
             })
             .await?;

@@ -298,6 +298,274 @@ pub(crate) fn write_private_file_0600(
     staged.finalize_after_commit()
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct CommittedPrivateOutput {
+    final_path: PathBuf,
+    #[cfg(unix)]
+    written_dev_ino: (u64, u64),
+    #[cfg(unix)]
+    parent_dev_ino: (u64, u64),
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct OutputPathIdentity {
+    canonical_dir_entry: (PathBuf, std::ffi::OsString),
+    resolved_dir_entry: (PathBuf, std::ffi::OsString),
+    #[cfg(unix)]
+    parent_dev_ino: (u64, u64),
+    #[cfg(unix)]
+    resolved_parent_dev_ino: Option<(u64, u64)>,
+    #[cfg(unix)]
+    link_dev_ino: Option<(u64, u64)>,
+    #[cfg(unix)]
+    target_dev_ino: Option<(u64, u64)>,
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn lexical_normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn split_output_entry(path: &Path) -> Result<(&Path, std::ffi::OsString), String> {
+    let raw = path.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(format!("invalid output path '{raw}'"));
+    }
+    if raw.ends_with('/')
+        || (std::path::MAIN_SEPARATOR != '/' && raw.ends_with(std::path::MAIN_SEPARATOR))
+    {
+        return Err(format!(
+            "output path '{raw}' must refer to a regular file, not a directory"
+        ));
+    }
+    let fname = path
+        .file_name()
+        .filter(|n| !n.is_empty())
+        .map(std::ffi::OsStr::to_os_string)
+        .ok_or_else(|| format!("invalid output path '{raw}'"))?;
+    Ok((parent_dir_or_dot(path), fname))
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn canonicalize_parent_dir(parent: &Path) -> Result<PathBuf, String> {
+    #[cfg(unix)]
+    {
+        std::fs::canonicalize(parent).map_err(|e| {
+            format!(
+                "cannot resolve parent directory '{}': {e}",
+                parent.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(std::fs::canonicalize(parent).unwrap_or_else(|_| lexical_normalize(parent)))
+    }
+}
+
+#[cfg(unix)]
+fn dir_dev_ino(dir: &Path) -> Result<(u64, u64), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let f = std::fs::File::open(dir)
+        .map_err(|e| format!("cannot open parent directory '{}': {e}", dir.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat parent directory '{}': {e}", dir.display()))?;
+    if !meta.is_dir() {
+        return Err(format!("parent path '{}' is not a directory", dir.display()));
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
+#[cfg(unix)]
+fn probe_entry_dev_ino_nofollow(path: &Path) -> Result<Option<(u64, u64)>, String> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let lmeta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot stat output path '{}': {e}", path.display())),
+    };
+    if lmeta.is_dir() {
+        return Err(format!("cannot overwrite directory '{}'", path.display()));
+    }
+    if lmeta.file_type().is_symlink() {
+        return Ok(Some((lmeta.dev(), lmeta.ino())));
+    }
+    match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc_o_nofollow())
+        .open(path)
+    {
+        Ok(f) => {
+            let fmeta = f
+                .metadata()
+                .map_err(|e| format!("cannot stat output file '{}': {e}", path.display()))?;
+            Ok(Some((fmeta.dev(), fmeta.ino())))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Ok(Some((lmeta.dev(), lmeta.ino()))),
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn resolve_entry_following_symlinks(
+    canon_parent: &Path,
+    fname: &std::ffi::OsStr,
+) -> Result<(PathBuf, std::ffi::OsString), String> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut cur_parent = canon_parent.to_path_buf();
+    let mut cur_fname = fname.to_os_string();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let candidate = cur_parent.join(&cur_fname);
+        let meta = match std::fs::symlink_metadata(&candidate) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok((cur_parent, cur_fname));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot inspect output path '{}': {e}",
+                    candidate.display()
+                ));
+            }
+        };
+        if !meta.file_type().is_symlink() {
+            return Ok((cur_parent, cur_fname));
+        }
+        let link_target = std::fs::read_link(&candidate).map_err(|e| {
+            format!(
+                "cannot read symlink target for '{}': {e}",
+                candidate.display()
+            )
+        })?;
+        let next = if link_target.is_absolute() {
+            link_target
+        } else {
+            cur_parent.join(link_target)
+        };
+        let (next_parent, next_fname) = split_output_entry(&next)?;
+        cur_parent = std::fs::canonicalize(next_parent)
+            .unwrap_or_else(|_| lexical_normalize(next_parent));
+        cur_fname = next_fname;
+    }
+    Err(format!(
+        "too many levels of symbolic links resolving '{}'",
+        canon_parent.join(fname).display()
+    ))
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn inspect_output_path(path: &Path) -> Result<OutputPathIdentity, String> {
+    let (parent, fname) = split_output_entry(path)?;
+    let canon_parent = canonicalize_parent_dir(parent)?;
+    let resolved_dir_entry = resolve_entry_following_symlinks(&canon_parent, &fname)?;
+    #[cfg(unix)]
+    let (parent_dev_ino, resolved_parent_dev_ino, link_dev_ino, target_dev_ino) = {
+        use std::os::unix::fs::MetadataExt as _;
+        let p_id = dir_dev_ino(&canon_parent)?;
+        let rp_id = dir_dev_ino(&resolved_dir_entry.0).ok();
+        let l_id = probe_entry_dev_ino_nofollow(path)?;
+        let t_id = match std::fs::metadata(path) {
+            Ok(m) => {
+                if m.is_dir() {
+                    return Err(format!("cannot overwrite directory '{}'", path.display()));
+                }
+                Some((m.dev(), m.ino()))
+            }
+            Err(_) => None,
+        };
+        (p_id, rp_id, l_id, t_id)
+    };
+    Ok(OutputPathIdentity {
+        canonical_dir_entry: (canon_parent, fname),
+        resolved_dir_entry,
+        #[cfg(unix)]
+        parent_dev_ino,
+        #[cfg(unix)]
+        resolved_parent_dev_ino,
+        #[cfg(unix)]
+        link_dev_ino,
+        #[cfg(unix)]
+        target_dev_ino,
+    })
+}
+
+/// Reject `--out-update` and `--out-keyring` when they resolve to the same directory entry,
+/// symlink target (including dangling symlinks), or hardlinked inode — even under `--force`
+/// (Wave E B1).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn ensure_distinct_output_paths(upd_path: &str, kr_path: &str) -> Result<(), String> {
+    let a = Path::new(upd_path);
+    let b = Path::new(kr_path);
+    if a == b {
+        return Err("--out-update and --out-keyring must reference distinct paths".into());
+    }
+    let id_a = inspect_output_path(a)?;
+    let id_b = inspect_output_path(b)?;
+    let same_entry = id_a.canonical_dir_entry == id_b.canonical_dir_entry
+        || id_a.resolved_dir_entry == id_b.resolved_dir_entry
+        || id_a.canonical_dir_entry == id_b.resolved_dir_entry
+        || id_a.resolved_dir_entry == id_b.canonical_dir_entry;
+    if same_entry {
+        return Err(
+            "--out-update and --out-keyring must reference distinct directory entries \
+             (canonical/symlink path collision)"
+                .into(),
+        );
+    }
+    #[cfg(unix)]
+    {
+        let same_parent_entry = (id_a.parent_dev_ino == id_b.parent_dev_ino
+            && id_a.canonical_dir_entry.1 == id_b.canonical_dir_entry.1)
+            || (id_a.resolved_parent_dev_ino.is_some()
+                && id_a.resolved_parent_dev_ino == id_b.resolved_parent_dev_ino
+                && id_a.resolved_dir_entry.1 == id_b.resolved_dir_entry.1)
+            || (id_a.resolved_parent_dev_ino == Some(id_b.parent_dev_ino)
+                && id_a.resolved_dir_entry.1 == id_b.canonical_dir_entry.1)
+            || (id_b.resolved_parent_dev_ino == Some(id_a.parent_dev_ino)
+                && id_b.resolved_dir_entry.1 == id_a.canonical_dir_entry.1);
+        if same_parent_entry {
+            return Err(
+                "--out-update and --out-keyring must reference distinct directory entries \
+                 (same parent device/inode and filename)"
+                    .into(),
+            );
+        }
+        let a_inodes = [id_a.link_dev_ino, id_a.target_dev_ino];
+        let b_inodes = [id_b.link_dev_ino, id_b.target_dev_ino];
+        for ai in a_inodes.into_iter().flatten() {
+            for bi in b_inodes.into_iter().flatten() {
+                if ai == bi {
+                    return Err(
+                        "--out-update and --out-keyring resolve to the same file \
+                         (hardlink/symlink device/inode collision)"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Durably written & synced `0600` private output file staged BEFORE committing a new volume head
 /// so recovery wrap manifests can never be lost on `EEXIST`, disk-full, or crash during publication.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -306,15 +574,19 @@ struct DurablePrivateOutput {
     final_path: PathBuf,
     needs_rename: bool,
     armed: bool,
+    #[cfg(unix)]
+    written_dev_ino: (u64, u64),
+    #[cfg(unix)]
+    parent_dev_ino: (u64, u64),
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 impl DurablePrivateOutput {
     fn stage_before_commit(path: &str, bytes: &[u8], allow_overwrite: bool) -> Result<Self, String> {
-        if path.is_empty() || path.contains('\0') {
-            return Err(format!("invalid output path '{path}'"));
-        }
         let target = PathBuf::from(path);
+        let (parent, fname_os) = split_output_entry(&target)?;
+        #[cfg(unix)]
+        let parent_dev_ino = dir_dev_ino(parent)?;
         if !allow_overwrite {
             let mut f = create_new_0600(&target)?;
             if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
@@ -322,6 +594,15 @@ impl DurablePrivateOutput {
                 let _ = std::fs::remove_file(&target);
                 return Err(format!("cannot write private file '{path}': {e}"));
             }
+            #[cfg(unix)]
+            let written_dev_ino = {
+                use std::os::unix::fs::MetadataExt as _;
+                let m = f.metadata().map_err(|e| {
+                    let _ = std::fs::remove_file(&target);
+                    format!("cannot stat private file '{path}': {e}")
+                })?;
+                (m.dev(), m.ino())
+            };
             drop(f);
             if let Err(e) = sync_parent_dir(&target) {
                 let _ = std::fs::remove_file(&target);
@@ -332,6 +613,10 @@ impl DurablePrivateOutput {
                 final_path: target,
                 needs_rename: false,
                 armed: true,
+                #[cfg(unix)]
+                written_dev_ino,
+                #[cfg(unix)]
+                parent_dev_ino,
             });
         }
         if let Ok(meta) = std::fs::symlink_metadata(&target)
@@ -339,10 +624,8 @@ impl DurablePrivateOutput {
         {
             return Err(format!("cannot overwrite directory '{path}'"));
         }
-        let parent = parent_dir_or_dot(&target);
-        let fname = target
-            .file_name()
-            .and_then(|s| s.to_str())
+        let fname = fname_os
+            .to_str()
             .ok_or_else(|| format!("invalid output path '{path}'"))?;
         let mut rand = [0u8; 8];
         getrandom::fill(&mut rand).map_err(|e| format!("CSPRNG unavailable: {e}"))?;
@@ -357,6 +640,15 @@ impl DurablePrivateOutput {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("cannot write staging file for '{path}': {e}"));
         }
+        #[cfg(unix)]
+        let written_dev_ino = {
+            use std::os::unix::fs::MetadataExt as _;
+            let m = f.metadata().map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("cannot stat staging file for '{path}': {e}")
+            })?;
+            (m.dev(), m.ino())
+        };
         drop(f);
         if let Err(e) = sync_parent_dir(&tmp) {
             let _ = std::fs::remove_file(&tmp);
@@ -367,11 +659,58 @@ impl DurablePrivateOutput {
             final_path: target,
             needs_rename: true,
             armed: true,
+            #[cfg(unix)]
+            written_dev_ino,
+            #[cfg(unix)]
+            parent_dev_ino,
         })
     }
 
-    fn finalize_after_commit(mut self) -> Result<(), String> {
+    #[cfg(test)]
+    fn finalize_after_commit(self) -> Result<(), String> {
+        self.finalize_after_commit_with_guard(None).map(|_| ())
+    }
+
+    fn finalize_after_commit_with_guard(
+        mut self,
+        prior_committed: Option<&CommittedPrivateOutput>,
+    ) -> Result<CommittedPrivateOutput, String> {
         self.armed = false;
+        if let Some(prior) = prior_committed {
+            let mut collision_reason: Option<String> = None;
+            if let (Some(a), Some(b)) = (prior.final_path.to_str(), self.final_path.to_str())
+                && let Err(e) = ensure_distinct_output_paths(a, b)
+            {
+                collision_reason = Some(e);
+            }
+            #[cfg(unix)]
+            if collision_reason.is_none() {
+                use std::os::unix::fs::MetadataExt as _;
+                let same_parent = self.parent_dev_ino == prior.parent_dev_ino
+                    && self.final_path.file_name() == prior.final_path.file_name();
+                let target_l_id = probe_entry_dev_ino_nofollow(&self.final_path).ok().flatten();
+                let target_f_id = std::fs::metadata(&self.final_path)
+                    .ok()
+                    .map(|m| (m.dev(), m.ino()));
+                if same_parent
+                    || target_l_id == Some(prior.written_dev_ino)
+                    || target_f_id == Some(prior.written_dev_ino)
+                    || self.written_dev_ino == prior.written_dev_ino
+                {
+                    collision_reason = Some(
+                        "--out-update and --out-keyring collided before post-commit rename".into(),
+                    );
+                }
+            }
+            if let Some(reason) = collision_reason {
+                return Err(format!(
+                    "refusing to rename '{}' over committed '{}' (durable staged copy preserved at '{}'): {reason}",
+                    self.final_path.display(),
+                    prior.final_path.display(),
+                    self.written_path.display()
+                ));
+            }
+        }
         if self.needs_rename {
             if let Err(e) = std::fs::rename(&self.written_path, &self.final_path) {
                 return Err(format!(
@@ -382,7 +721,13 @@ impl DurablePrivateOutput {
             }
             sync_parent_dir(&self.final_path)?;
         }
-        Ok(())
+        Ok(CommittedPrivateOutput {
+            final_path: self.final_path.clone(),
+            #[cfg(unix)]
+            written_dev_ino: self.written_dev_ino,
+            #[cfg(unix)]
+            parent_dev_ino: self.parent_dev_ino,
+        })
     }
 
     fn keep_on_uncertain(mut self) -> PathBuf {
@@ -985,10 +1330,8 @@ pub(crate) async fn execute_reencrypt_durable<H: HeadStore, P: PackStore>(
     // `--out-update` (and optional `--out-keyring`) strictly BEFORE acquiring leases, writing
     // packs, or publishing the new volume head (Wave E B1).
     let (staged_update, staged_keyring) = if let Some(out) = outputs {
-        if let Some(kr_path) = out.out_keyring
-            && Path::new(kr_path) == Path::new(out.out_update)
-        {
-            return Err("--out-update and --out-keyring must reference distinct paths".into());
+        if let Some(kr_path) = out.out_keyring {
+            ensure_distinct_output_paths(out.out_update, kr_path)?;
         }
         let upd_bytes = serde_json::to_vec_pretty(&update)
             .map_err(|e| format!("serialize KeyEpochUpdate: {e}"))?;
@@ -1075,11 +1418,13 @@ pub(crate) async fn execute_reencrypt_durable<H: HeadStore, P: PackStore>(
 
     let committed = match outcome {
         CommitOutcome::Committed(head) => {
-            if let Some(f) = staged_update {
-                f.finalize_after_commit()?;
-            }
+            let committed_upd = if let Some(f) = staged_update {
+                Some(f.finalize_after_commit_with_guard(None)?)
+            } else {
+                None
+            };
             if let Some(f) = staged_keyring {
-                f.finalize_after_commit()?;
+                f.finalize_after_commit_with_guard(committed_upd.as_ref())?;
             }
             head
         }
@@ -1807,6 +2152,157 @@ mod tests {
         let parsed: KeyEpochUpdate =
             serde_json::from_slice(&std::fs::read(&uncertain_upd).unwrap()).unwrap();
         parsed.validate().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reencrypt_rejects_colliding_output_paths_under_force() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mut r = [0u8; 8];
+        getrandom::fill(&mut r).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "cowfs-reenc-b1-collide-{}",
+            r.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ));
+        let store_dir = dir.join("store");
+        let sub_dir = dir.join("sub");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let caller = fresh_bundle();
+        let recips = vec![RecipientKemKey {
+            kem_pk: caller.kem_pk.clone(),
+            kem_kid_hex: caller.kem_kid_hex.clone(),
+            label: Some("owner".into()),
+        }];
+        let vol = VolumeId("b1-collide-vol".into());
+        let hs = cowfs::native_sqlite::NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let ps = cowfs::native_sqlite::NativePackStore::open(&store_dir).unwrap();
+        let orig_head = futures::executor::block_on(CowFs::format_volume(
+            &hs,
+            &ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            current_timespec(),
+        ))
+        .unwrap();
+
+        let assert_rejected = |label: &str, upd: &Path, kr: &Path| {
+            let err = run_reencrypt_native_store(
+                store_dir.to_str().unwrap(),
+                &vol,
+                &VolumeCryptoContext::public_unencrypted(),
+                &caller,
+                &recips,
+                upd.to_str().unwrap(),
+                Some(kr.to_str().unwrap()),
+                true, // --force!
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("distinct") || err.contains("same file") || err.contains("collision"),
+                "{label}: unexpected error: {err}"
+            );
+            let head_now = futures::executor::block_on(hs.read_head(&vol)).unwrap();
+            assert_eq!(head_now.root, orig_head.root, "{label}: head mutated");
+            assert_eq!(head_now.epoch, orig_head.epoch, "{label}: epoch mutated");
+        };
+
+        // 1. Non-canonical dot-dot path (`./sub/../out.json` vs `out.json`), even when absent.
+        let nonexist_out = dir.join("new-out.json");
+        let dotdot_nonexist = dir.join(".").join("sub").join("..").join("new-out.json");
+        assert_rejected("dotdot nonexistent", &nonexist_out, &dotdot_nonexist);
+        assert!(!nonexist_out.exists());
+
+        // 2. Existing file via dot-dot path (`dir/sub/../out.json` vs `dir/out.json`).
+        let existing_out = dir.join("out.json");
+        std::fs::write(&existing_out, b"keep-me").unwrap();
+        let dotdot_existing = dir.join("sub").join("..").join("out.json");
+        assert_rejected("dotdot existing", &existing_out, &dotdot_existing);
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"keep-me");
+
+        // 3. Directory symlink (`dir-link/out.json` vs `dir/out.json`).
+        let dir_link = dir.join("dir-link");
+        symlink(&dir, &dir_link).unwrap();
+        assert_rejected("dir symlink", &existing_out, &dir_link.join("out.json"));
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"keep-me");
+
+        // 4. Symlink to existing file (`sym.json -> out.json` vs `out.json`, both orders).
+        let file_sym = dir.join("sym.json");
+        symlink(&existing_out, &file_sym).unwrap();
+        assert_rejected("file symlink (upd, sym)", &existing_out, &file_sym);
+        assert_rejected("file symlink (sym, upd)", &file_sym, &existing_out);
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"keep-me");
+
+        // 5. Dangling symlink (`dangling.json -> ./sub/../absent.json` vs `absent.json`).
+        let absent = dir.join("absent.json");
+        let dangling = dir.join("dangling.json");
+        symlink(Path::new("./sub/../absent.json"), &dangling).unwrap();
+        assert_rejected("dangling symlink", &absent, &dangling);
+        assert_rejected("dangling symlink reversed", &dangling, &absent);
+
+        // 6. Hardlink (`hard.json` -> same inode as `out.json`, both orders).
+        let hard = dir.join("hard.json");
+        std::fs::hard_link(&existing_out, &hard).unwrap();
+        assert_rejected("hardlink (upd, hard)", &existing_out, &hard);
+        assert_rejected("hardlink (hard, upd)", &hard, &existing_out);
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"keep-me");
+
+        // 7. Symlink pointing to a hardlink (`sym-hard.json -> hard.json` vs `out.json`).
+        let sym_hard = dir.join("sym-hard.json");
+        symlink(&hard, &sym_hard).unwrap();
+        assert_rejected("symlink to hardlink", &existing_out, &sym_hard);
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"keep-me");
+
+        // 8. Positive control: distinct paths under `--force` overwrite cleanly and preserve both!
+        let distinct_upd = dir.join("real-update.json");
+        let distinct_kr = dir.join("real-keyring.bin");
+        std::fs::write(&distinct_upd, b"old-upd").unwrap();
+        std::fs::write(&distinct_kr, b"old-kr").unwrap();
+        let (rep, upd) = run_reencrypt_native_store(
+            store_dir.to_str().unwrap(),
+            &vol,
+            &VolumeCryptoContext::public_unencrypted(),
+            &caller,
+            &recips,
+            distinct_upd.to_str().unwrap(),
+            Some(distinct_kr.to_str().unwrap()),
+            true,
+        )
+        .unwrap();
+        assert_eq!(rep.new_key_epoch, 1);
+        assert_eq!(
+            std::fs::metadata(&distinct_upd).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&distinct_kr).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let parsed_upd: KeyEpochUpdate =
+            serde_json::from_slice(&std::fs::read(&distinct_upd).unwrap()).unwrap();
+        assert_eq!(parsed_upd, upd);
+        assert_eq!(std::fs::read(&distinct_kr).unwrap(), upd.sealed_keyring);
+        let auth_ctx = open_crypto_from_wrap_file(
+            distinct_upd.to_str().unwrap(),
+            &caller,
+            &HashMap::new(),
+            Some(distinct_kr.to_str().unwrap()),
+        )
+        .unwrap();
+        let auth = run_fsck_native_store(
+            store_dir.to_str().unwrap(),
+            &vol,
+            None,
+            Some(&auth_ctx),
+            false,
+        )
+        .unwrap();
+        assert!(auth.ok, "auth fsck failed: {:?}", auth.errors);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
