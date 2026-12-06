@@ -926,6 +926,87 @@ impl NativeSqliteHeadStore {
         }
     }
 
+    /// Wave E H5-native: on ordinary (non-restore) encrypted commits, validate every newly
+    /// supplied `COWE` v2 node (digest NOT already present in `nodes`) carries exact
+    /// `origin_lineage_id == meta.origin_lineage_id` (rejecting newly uploaded ancestor or
+    /// foreign-lineage nodes with `Errno::EINVAL` while still allowing references to already-
+    /// stored inherited ancestor nodes via `outer_edges`).
+    fn validate_commit_nodes_in_txn(
+        &self,
+        next_enc: Option<&VolumeEncryptionMeta>,
+        put_nodes: &[(Digest, Vec<u8>)],
+    ) -> Result<()> {
+        let Some(meta) = next_enc else {
+            return Ok(());
+        };
+        meta.validate()?;
+        let lookup_node = |digest: &Digest| -> Result<Option<Vec<u8>>> {
+            let s = self
+                .db
+                .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
+            s.bind_blob(1, digest)?;
+            if s.step_row()? {
+                Ok(Some(s.col_blob(0)))
+            } else {
+                Ok(None)
+            }
+        };
+        match meta.mode {
+            VolumeEncryptionMode::Encrypted => {
+                let mut edges_to_check: Vec<Digest> = Vec::new();
+                let supplied: HashSet<Digest> = put_nodes.iter().map(|(d, _)| *d).collect();
+                for (digest, bytes) in put_nodes {
+                    if let Some(existing) = lookup_node(digest)? {
+                        if existing != *bytes || !is_encrypted_envelope(&existing) {
+                            return Err(Errno::EINVAL);
+                        }
+                        let existing_env = inspect_outer_envelope_verified(digest, &existing)?;
+                        if !meta.allows_lineage(&existing_env.origin_lineage_id) {
+                            return Err(Errno::EINVAL);
+                        }
+                        continue;
+                    }
+                    if !is_encrypted_envelope(bytes) {
+                        return Err(Errno::EINVAL);
+                    }
+                    let env = inspect_outer_envelope_verified(digest, bytes)?;
+                    if env.origin_lineage_id.is_zero()
+                        || env.origin_lineage_id != meta.origin_lineage_id
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    if env.key_epoch < meta.min_write_epoch {
+                        return Err(ERRNO_REKEY_REQUIRED);
+                    }
+                    for &(child, _) in &env.outer_edges {
+                        if !supplied.contains(&child) {
+                            edges_to_check.push(child);
+                        }
+                    }
+                }
+                for child in edges_to_check {
+                    if let Some(existing_child) = lookup_node(&child)? {
+                        if !is_encrypted_envelope(&existing_child) {
+                            return Err(Errno::EINVAL);
+                        }
+                        let child_env = inspect_outer_envelope_verified(&child, &existing_child)?;
+                        if !meta.allows_lineage(&child_env.origin_lineage_id) {
+                            return Err(Errno::EINVAL);
+                        }
+                    }
+                }
+            }
+            VolumeEncryptionMode::PublicUnencrypted => {
+                for (_, bytes) in put_nodes {
+                    if is_encrypted_envelope(bytes) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn put_received_objects(
         &self,
         nodes: &[(Digest, Vec<u8>)],
@@ -1783,7 +1864,17 @@ impl HeadStore for NativeSqliteHeadStore {
                     return Err(Errno::ESTALE);
                 }
 
-                // 3. Insert put_nodes, put_packs, put_blocks.
+                // 3. Resolve & enforce Wave E encryption policy BEFORE inserting any supplied
+                //    nodes/packs/blocks so rejected commits never admit unchecked child nodes.
+                let next_enc = self.resolve_next_encryption_in_txn(
+                    cur.encryption,
+                    &req.new_root,
+                    &req.put_nodes,
+                    true,
+                )?;
+                self.validate_commit_nodes_in_txn(next_enc.as_ref(), &req.put_nodes)?;
+
+                // 4. Insert put_nodes, put_packs, put_blocks.
                 for (digest, bytes) in &req.put_nodes {
                     let s = self.db.prepare(
                         "INSERT OR IGNORE INTO nodes (digest, data, created_sec, created_nsec) \
@@ -1835,13 +1926,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     pin.step_done()?;
                 }
 
-                // 4. Advance head atomically (preserving/upgrading Wave E encryption metadata).
-                let next_enc = self.resolve_next_encryption_in_txn(
-                    cur.encryption,
-                    &req.new_root,
-                    &req.put_nodes,
-                    true,
-                )?;
+                // 5. Advance head atomically (preserving/upgrading Wave E encryption metadata).
                 let next_head = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
                     volume: req.volume.clone(),
@@ -3104,6 +3189,223 @@ mod tests {
                 hs.read_head(&vol).await.unwrap().encryption.as_ref().map(|m| m.mode),
                 Some(VolumeEncryptionMode::PublicUnencrypted)
             );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn h5_native_commit_enforces_child_node_lineage_after_fork() {
+        vfs::now_or_never(async {
+            let tmp = StateDir::new();
+            let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+            let now = Timespec { sec: 500, nsec: 0 };
+
+            let parent_lin = generate_lineage_id().unwrap();
+            let parent_dek = cowtree::VolumeDek::generate().unwrap();
+            let mut pkr = cowtree::LineageKeyring::new();
+            pkr.insert(parent_lin, 1, parent_dek.clone()).unwrap();
+            let parent_enc = cowtree::VolumeCryptoContext::encrypted_rw(
+                parent_lin,
+                1,
+                std::sync::Arc::new(pkr),
+            )
+            .unwrap();
+
+            let parent_vol = VolumeId("h5-parent".into());
+            let (parent_head, parent_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes_with_crypto(
+                    parent_vol.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    None,
+                    Some(&parent_enc),
+                )
+                .unwrap();
+            let inherited_leaf_digest = parent_nodes
+                .iter()
+                .find(|(d, _)| *d != parent_head.root)
+                .map(|(d, _)| *d)
+                .expect("parent subvol leaf node");
+            hs.create_volume(&parent_head, &parent_nodes).await.unwrap();
+
+            // Fork parent -> child and rotate child to its fresh lineage at epoch 2.
+            let child_vol = VolumeId("h5-child".into());
+            let forked = hs
+                .fork_volume(&ForkRequest {
+                    source_volume: parent_vol.clone(),
+                    source_snapshot: None,
+                    source_root: parent_head.root,
+                    new_volume: child_vol.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            let child_lin = forked.encryption.as_ref().unwrap().origin_lineage_id;
+            assert_ne!(child_lin, parent_lin);
+            hs.complete_local_key_rotation(&child_vol, child_lin, 2)
+                .unwrap();
+
+            let child_dek = cowtree::VolumeDek::generate().unwrap();
+            let mut ckr = cowtree::LineageKeyring::new();
+            ckr.insert(parent_lin, 1, parent_dek.clone()).unwrap();
+            ckr.insert(child_lin, 2, child_dek).unwrap();
+            let child_enc = cowtree::VolumeCryptoContext::encrypted_rw(
+                child_lin,
+                2,
+                std::sync::Arc::new(ckr),
+            )
+            .unwrap();
+
+            // (a) Referencing the ALREADY-STORED inherited ancestor leaf node via `outer_edges`
+            //     from a new child root (`child_lin`, epoch 2) MUST succeed.
+            let mk_root = |leaf: Digest, next_ino: u64, generation: u64| {
+                let mut subvols = std::collections::BTreeMap::new();
+                subvols.insert("@".to_string(), leaf);
+                cowtree::RootObject {
+                    format_version: COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: child_vol.0.clone(),
+                    subvols,
+                    next_ino,
+                    generation,
+                    parent_root: None,
+                    allocated_bytes: 0,
+                    inode_count: 1,
+                }
+            };
+            let mut subvol_levels = std::collections::BTreeMap::new();
+            subvol_levels.insert("@".to_string(), 0u8);
+            let reuse_root_obj = mk_root(inherited_leaf_digest, 2, 1);
+            let (reuse_root_digest, reuse_root_bytes) = child_enc
+                .encode_root_with_levels(&reuse_root_obj, &subvol_levels)
+                .unwrap();
+            let lease = hs
+                .acquire_writer(&child_vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let committed = hs
+                .commit_head(&CommitRequest {
+                    op_id: [0x61; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: lease.epoch,
+                    new_root: reuse_root_digest,
+                    put_nodes: vec![(reuse_root_digest, reuse_root_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap();
+            assert_eq!(committed.root, reuse_root_digest);
+            assert_eq!(committed.epoch, 1);
+
+            // (b) Uploading a BRAND-NEW child node carrying the ancestor's `origin_lineage_id`
+            //     (`parent_lin`) alongside a valid `child_lin` epoch-2 root MUST fail with EINVAL
+            //     and MUST NOT persist the smuggled node in `nodes`.
+            let (forged_anc_digest, forged_anc_bytes) = parent_enc
+                .encode_node(&cowtree::Node::empty_leaf())
+                .unwrap();
+            assert!(hs.get_node(&forged_anc_digest).await.is_err());
+            let bad_root_obj = mk_root(forged_anc_digest, 3, 2);
+            let (bad_root_digest, bad_root_bytes) = child_enc
+                .encode_root_with_levels(&bad_root_obj, &subvol_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x62; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: bad_root_digest,
+                    put_nodes: vec![
+                        (forged_anc_digest, forged_anc_bytes),
+                        (bad_root_digest, bad_root_bytes.clone()),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(
+                hs.get_node(&forged_anc_digest).await.unwrap_err(),
+                Errno::ENOENT
+            );
+            assert_eq!(hs.read_head(&child_vol).await.unwrap().root, reuse_root_digest);
+
+            // (c) Uploading a BRAND-NEW child node carrying a foreign unrelated lineage also fails
+            //     with EINVAL, even at epoch 2.
+            let foreign_lin = generate_lineage_id().unwrap();
+            let foreign_dek = cowtree::VolumeDek::generate().unwrap();
+            let mut fkr = cowtree::LineageKeyring::new();
+            fkr.insert(foreign_lin, 2, foreign_dek).unwrap();
+            let foreign_enc = cowtree::VolumeCryptoContext::encrypted_rw(
+                foreign_lin,
+                2,
+                std::sync::Arc::new(fkr),
+            )
+            .unwrap();
+            let (foreign_digest, foreign_bytes) = foreign_enc
+                .encode_node(&cowtree::Node::empty_leaf())
+                .unwrap();
+            let (froot_digest, froot_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(foreign_digest, 4, 2), &subvol_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x63; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: froot_digest,
+                    put_nodes: vec![
+                        (foreign_digest, foreign_bytes),
+                        (froot_digest, froot_bytes),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(hs.get_node(&foreign_digest).await.unwrap_err(), Errno::ENOENT);
+
+            // (d) Uploading a BRAND-NEW plaintext child node under an encrypted root fails EINVAL.
+            let (plain_digest, plain_bytes) = cowtree::Node::empty_leaf().encode().unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x64; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: bad_root_digest,
+                    put_nodes: vec![
+                        (plain_digest, plain_bytes),
+                        (bad_root_digest, bad_root_bytes),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(hs.get_node(&plain_digest).await.unwrap_err(), Errno::ENOENT);
+
+            hs.release_writer(lease).await.unwrap();
         })
         .unwrap();
     }

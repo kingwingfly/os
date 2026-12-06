@@ -1677,104 +1677,190 @@ async fn pull_cowfs_snapshot_with_resolved<T: OciTransport, H: HeadStore, P: Pac
     };
 
     let res = async {
+        let mut referenced_blocks: HashSet<Digest> = HashSet::new();
+        for (d, raw) in &resolved.nodes {
+            if snap_is_encrypted {
+                let env = inspect_outer_envelope_verified(d, raw)?;
+                referenced_blocks.extend(env.outer_blocks);
+            } else if *d != resolved.root_digest
+                && let Node::Leaf { entries } = Node::decode_verified(d, raw)?
+            {
+                for e in entries {
+                    if e.key.kind == KIND_EXTENT_DATA
+                        && let ExtentDataValue::Extent { digest, .. } =
+                            ExtentDataValue::decode(&e.value)?
+                    {
+                        referenced_blocks.insert(digest);
+                    }
+                }
+            }
+        }
+        let existing_loc_matches_mode = |existing: &BlockLoc| -> bool {
+            if snap_is_encrypted {
+                existing.flags == PACK_FLAG_ENC_AES256GCM && existing.raw_len == 0
+            } else {
+                existing.flags == 0 && existing.raw_len == existing.len
+            }
+        };
+
         let mut packs_pulled = 0u64;
         let mut put_packs: Vec<PackMeta> = Vec::new();
         let mut put_blocks: Vec<(Digest, BlockLoc)> = Vec::new();
 
         for (pack_id, &(oci_digest, expected_size)) in &resolved.packs {
-            if dest_pack_store.stat_pack(pack_id).await?.is_none() {
-                let blob_digest = oci_digest.to_prefixed();
-                let raw_pack = client.get_blob(repo, &blob_digest).await?;
-                // Verify exact size AND BOTH digests (OCI SHA-256 + CowFS SHA-384 CasDigest).
-                if raw_pack.len() as u64 != expected_size
-                    || oci_sha256(&raw_pack) != oci_digest
-                    || digest_to_hex(&sha384(&raw_pack)) != pack_id.0
-                {
-                    return Err(Errno::EIO);
-                }
-                let trailer = decode_pack_trailer(&raw_pack)?;
-                validate_pack_trailer_for_mode(&trailer, snap_is_encrypted)?;
-                // Verify every block digest inside the COWP pack before writing.
-                for e in &trailer.entries {
-                    let start = e.offset as usize;
-                    let end = start.checked_add(e.len as usize).ok_or(Errno::EIO)?;
-                    if end > raw_pack.len() {
+            match dest_pack_store.stat_pack(pack_id).await? {
+                None => {
+                    let blob_digest = oci_digest.to_prefixed();
+                    let raw_pack = client.get_blob(repo, &blob_digest).await?;
+                    // Verify exact size AND BOTH digests (OCI SHA-256 + CowFS SHA-384 CasDigest).
+                    if raw_pack.len() as u64 != expected_size
+                        || oci_sha256(&raw_pack) != oci_digest
+                        || digest_to_hex(&sha384(&raw_pack)) != pack_id.0
+                    {
                         return Err(Errno::EIO);
                     }
-                    verify_block_digest(&e.digest, &raw_pack[start..end])?;
+                    let trailer = decode_pack_trailer(&raw_pack)?;
+                    validate_pack_trailer_for_mode(&trailer, snap_is_encrypted)?;
+                    // Verify every block digest inside the COWP pack before writing.
+                    for e in &trailer.entries {
+                        let start = e.offset as usize;
+                        let end = start.checked_add(e.len as usize).ok_or(Errno::EIO)?;
+                        if end > raw_pack.len() {
+                            return Err(Errno::EIO);
+                        }
+                        verify_block_digest(&e.digest, &raw_pack[start..end])?;
+                    }
+                    let mut meta = dest_pack_store.write_pack(pack_id, &raw_pack).await?;
+                    meta.created_at = now;
+                    let locs: Vec<(Digest, BlockLoc)> = trailer
+                        .entries
+                        .iter()
+                        .map(|e| {
+                            (
+                                e.digest,
+                                BlockLoc {
+                                    pack_id: pack_id.clone(),
+                                    offset: e.offset,
+                                    len: e.len,
+                                    raw_len: e.raw_len,
+                                    flags: e.flags,
+                                },
+                            )
+                        })
+                        .collect();
+                    dest_head_store
+                        .stage_objects(&[], std::slice::from_ref(&meta), &locs, now)
+                        .await?;
+                    put_packs.push(meta);
+                    put_blocks.extend(locs);
+                    packs_pulled = packs_pulled.saturating_add(1);
                 }
-                let mut meta = dest_pack_store.write_pack(pack_id, &raw_pack).await?;
-                meta.created_at = now;
-                let locs: Vec<(Digest, BlockLoc)> = trailer
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        (
-                            e.digest,
-                            BlockLoc {
-                                pack_id: pack_id.clone(),
-                                offset: e.offset,
-                                len: e.len,
-                                raw_len: e.raw_len,
-                                flags: e.flags,
-                            },
-                        )
-                    })
-                    .collect();
-                dest_head_store
-                    .stage_objects(&[], std::slice::from_ref(&meta), &locs, now)
-                    .await?;
-                put_packs.push(meta);
-                put_blocks.extend(locs);
-                packs_pulled = packs_pulled.saturating_add(1);
-            } else {
-                // Pack already exists locally; verify its length AND both digests (CasDigest +
-                // OciSha256) and derive canonical BlockLocs directly from its verified local
-                // trailer (never trusting raw BlockDir offsets).
-                let existing_len = dest_pack_store
-                    .stat_pack(pack_id)
-                    .await?
-                    .ok_or(Errno::EIO)?;
-                if existing_len != expected_size {
-                    return Err(Errno::EIO);
+                Some(existing_len) => {
+                    // Pack already exists on destination: verify its length AND both digests
+                    // (CasDigest + OciSha256), reuse already-indexed authorized blocks by digest
+                    // without calling `stage_objects` without a pack pin (Wave E restore reuse),
+                    // and only acquire a staging pin via `write_pack` if referenced blocks in this
+                    // pack are not yet indexed on the destination.
+                    if existing_len != expected_size {
+                        return Err(Errno::EIO);
+                    }
+                    let read_len = u32::try_from(existing_len).map_err(|_| Errno::EIO)?;
+                    let raw_pack = match dest_pack_store.read_pack_range(pack_id, 0, read_len).await
+                    {
+                        Ok(bytes) => bytes,
+                        Err(Errno::EACCES) => {
+                            // Scoped shared pack: full-pack range read denied because the pack
+                            // also holds blocks belonging to another volume. Allow reuse strictly
+                            // when every referenced block attributed to this pack is already
+                            // indexed & visible via `lookup_block` (each range + SHA-384 digest is
+                            // verified immediately below by `verify_root_reachable_with_crypto`).
+                            let mut saw_any = false;
+                            for (digest, b_loc) in &resolved.blocks {
+                                if b_loc.pack_id != *pack_id || !referenced_blocks.contains(digest)
+                                {
+                                    continue;
+                                }
+                                saw_any = true;
+                                match dest_head_store.lookup_block(digest).await? {
+                                    Some(existing) if existing_loc_matches_mode(&existing) => {}
+                                    _ => return Err(Errno::EACCES),
+                                }
+                            }
+                            if !saw_any {
+                                return Err(Errno::EACCES);
+                            }
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if raw_pack.len() as u64 != expected_size
+                        || oci_sha256(&raw_pack) != oci_digest
+                        || digest_to_hex(&sha384(&raw_pack)) != pack_id.0
+                    {
+                        return Err(Errno::EIO);
+                    }
+                    let trailer = decode_pack_trailer(&raw_pack)?;
+                    validate_pack_trailer_for_mode(&trailer, snap_is_encrypted)?;
+                    let mut missing_locs: Vec<(Digest, BlockLoc)> = Vec::new();
+                    for e in &trailer.entries {
+                        let start = e.offset as usize;
+                        let end = start.checked_add(e.len as usize).ok_or(Errno::EIO)?;
+                        if end > raw_pack.len() {
+                            return Err(Errno::EIO);
+                        }
+                        verify_block_digest(&e.digest, &raw_pack[start..end])?;
+                        if !referenced_blocks.contains(&e.digest) {
+                            continue;
+                        }
+                        let loc = BlockLoc {
+                            pack_id: pack_id.clone(),
+                            offset: e.offset,
+                            len: e.len,
+                            raw_len: e.raw_len,
+                            flags: e.flags,
+                        };
+                        match dest_head_store.lookup_block(&e.digest).await? {
+                            Some(existing)
+                                if existing == loc || existing_loc_matches_mode(&existing) => {}
+                            _ => missing_locs.push((e.digest, loc)),
+                        }
+                    }
+                    if !missing_locs.is_empty() {
+                        let mut meta = dest_pack_store.write_pack(pack_id, &raw_pack).await?;
+                        meta.created_at = now;
+                        dest_head_store
+                            .stage_objects(&[], std::slice::from_ref(&meta), &missing_locs, now)
+                            .await?;
+                        put_packs.push(meta);
+                        put_blocks.extend(missing_locs);
+                    }
                 }
-                let raw_pack = dest_pack_store
-                    .read_pack_range(pack_id, 0, existing_len as u32)
-                    .await?;
-                if raw_pack.len() as u64 != expected_size
-                    || oci_sha256(&raw_pack) != oci_digest
-                    || digest_to_hex(&sha384(&raw_pack)) != pack_id.0
-                {
-                    return Err(Errno::EIO);
-                }
-                let trailer = decode_pack_trailer(&raw_pack)?;
-                validate_pack_trailer_for_mode(&trailer, snap_is_encrypted)?;
-                let locs: Vec<(Digest, BlockLoc)> = trailer
-                    .entries
-                    .iter()
-                    .map(|e| {
-                        (
-                            e.digest,
-                            BlockLoc {
-                                pack_id: pack_id.clone(),
-                                offset: e.offset,
-                                len: e.len,
-                                raw_len: e.raw_len,
-                                flags: e.flags,
-                            },
-                        )
-                    })
-                    .collect();
-                dest_head_store.stage_objects(&[], &[], &locs, now).await?;
-                put_blocks.extend(locs);
             }
         }
 
-        let put_nodes: Vec<(Digest, Vec<u8>)> = resolved.nodes.into_iter().collect();
+        // Wave E restore reuse: check digest presence on the destination store first and stage
+        // ONLY missing nodes so already-stored inherited ancestor / historical-epoch nodes are
+        // reused by digest rather than resubmitted as newly staged writes.
+        let mut put_nodes: Vec<(Digest, Vec<u8>)> = Vec::new();
+        for (digest, bytes) in resolved.nodes {
+            match dest_head_store.get_node(&digest).await {
+                Ok(existing) => {
+                    if existing != bytes {
+                        return Err(Errno::EIO);
+                    }
+                }
+                Err(Errno::ENOENT) => {
+                    put_nodes.push((digest, bytes));
+                }
+                Err(e) => return Err(e),
+            }
+        }
         let nodes_pulled = put_nodes.len() as u64;
-        dest_head_store
-            .stage_objects(&put_nodes, &[], &[], now)
-            .await?;
+        if !put_nodes.is_empty() {
+            dest_head_store
+                .stage_objects(&put_nodes, &[], &[], now)
+                .await?;
+        }
 
         let verify_epoch = expected_lease.map_or(0, |(_, _, ep)| ep.saturating_add(1));
         let report = crate::fsck::verify_root_reachable_with_crypto(
@@ -3435,6 +3521,635 @@ mod tests {
             let adopted = t_ok.meta.borrow().clone().unwrap();
             assert_eq!(adopted.origin_lineage_id, lin);
             assert_eq!(adopted.key_epoch, 2);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn restore_reuse_skips_existing_ancestor_nodes_and_unpinned_pack_blocks() {
+        use crate::remote::{RemoteHttpReply, RemoteVolumeStore, RemoteVolumeTransport};
+        use abi::remote_volume::{Operation as Op, Receipt, Response as Reply, VolumeError};
+        use std::cell::RefCell;
+
+        #[derive(Default)]
+        struct StrictRestoreState {
+            meta: Option<VolumeEncryptionMeta>,
+            head: Option<VolumeHead>,
+            nodes: HashMap<Digest, Vec<u8>>,
+            blocks: HashMap<Digest, BlockLoc>,
+            packs: HashMap<PackId, Vec<u8>>,
+            pinned_packs: HashSet<(u64, PackId)>,
+            fence: u64,
+            stage_calls: usize,
+            put_pack_calls: usize,
+            staged_nodes_total: usize,
+            staged_blocks_total: usize,
+        }
+
+        #[derive(Clone)]
+        struct StrictTransport(Rc<RefCell<StrictRestoreState>>);
+
+        impl StrictTransport {
+            fn json_ok(r: Reply) -> RemoteHttpReply {
+                let body = serde_json::to_vec(&r).unwrap();
+                RemoteHttpReply {
+                    status: 200,
+                    content_length: Some(body.len() as u64),
+                    body,
+                }
+            }
+            fn err(status: u16, errno: Errno) -> RemoteHttpReply {
+                let body = serde_json::to_vec(&VolumeError::new(errno)).unwrap();
+                RemoteHttpReply {
+                    status,
+                    content_length: Some(body.len() as u64),
+                    body,
+                }
+            }
+        }
+
+        impl RemoteVolumeTransport for StrictTransport {
+            fn monotonic_seconds(&self) -> u64 {
+                100
+            }
+            fn fetch<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, RemoteHttpReply> {
+                let st_rc = self.0.clone();
+                let method = method.to_string();
+                let path = path.to_string();
+                let headers = headers.to_vec();
+                let body = body.to_vec();
+                Box::pin(async move {
+                    let mut st = st_rc.borrow_mut();
+                    if path.contains("/rpc") {
+                        let req: abi::remote_volume::Request =
+                            serde_json::from_slice(&body).unwrap();
+                        let op = req.call;
+                        return Ok(match op {
+                            Op::Hello { .. } => Self::json_ok(Reply::Version {
+                                version: abi::contract::Boundary::Volume.version(),
+                                tenant: "t1".into(),
+                            }),
+                            Op::FormatVersion {} => Self::json_ok(Reply::Version {
+                                version: COWFS_FORMAT_VERSION,
+                                tenant: "t1".into(),
+                            }),
+                            Op::ReadHead {} => match st.head.clone() {
+                                Some(h) => Self::json_ok(Reply::Head(h)),
+                                None => Self::err(404, Errno::ENOENT),
+                            },
+                            Op::GetEncryptionMeta {} => {
+                                let meta = st.meta.clone().unwrap_or_else(|| {
+                                    VolumeEncryptionMeta::encrypted(
+                                        generate_lineage_id().unwrap(),
+                                        1,
+                                    )
+                                    .unwrap()
+                                });
+                                Self::json_ok(Reply::EncryptionMeta(meta))
+                            }
+                            Op::InitVolumeMode {
+                                mode,
+                                initial_epoch,
+                            } => {
+                                assert_eq!(mode, VolumeEncryptionMode::Encrypted);
+                                let upd = initial_epoch.unwrap();
+                                upd.validate().unwrap();
+                                let meta = VolumeEncryptionMeta::encrypted(
+                                    upd.origin_lineage_id,
+                                    upd.new_key_epoch,
+                                )
+                                .unwrap();
+                                st.meta = Some(meta.clone());
+                                Self::json_ok(Reply::EncryptionMeta(meta))
+                            }
+                            Op::BeginReceive {} => {
+                                st.fence += 1;
+                                let h = VolumeHead {
+                                    format_version: COWFS_FORMAT_VERSION,
+                                    volume: VolumeId("strict-dst".into()),
+                                    incarnation: 1,
+                                    fence: st.fence,
+                                    epoch: 0,
+                                    root: CasDigest::ZERO,
+                                    parent_volume: None,
+                                    ephemeral_if_unmodified: false,
+                                    modified: false,
+                                    updated_at: (clock())(),
+                                    encryption: st.meta.clone(),
+                                };
+                                Self::json_ok(Reply::Attached {
+                                    head: h,
+                                    forked_from: None,
+                                    expires: 999,
+                                })
+                            }
+                            Op::AttachRw { .. } => {
+                                let mut h = match st.head.clone() {
+                                    Some(h) => h,
+                                    None => return Ok(Self::err(404, Errno::ENOENT)),
+                                };
+                                st.fence += 1;
+                                h.fence = st.fence;
+                                h.encryption = st.meta.clone();
+                                st.head = Some(h.clone());
+                                Self::json_ok(Reply::Attached {
+                                    head: h,
+                                    forked_from: None,
+                                    expires: 999,
+                                })
+                            }
+                            Op::StageObjects {
+                                lease,
+                                nodes,
+                                packs,
+                                blocks,
+                            } => {
+                                st.stage_calls += 1;
+                                st.staged_nodes_total += nodes.len();
+                                st.staged_blocks_total += blocks.len();
+                                let allow_historical = st.head.is_none();
+                                let meta = st.meta.clone().unwrap();
+                                // Mirror storage_do.rs:5088-5099: every staged block MUST reference
+                                // a pack listed in `packs` that holds a verified staging pin for
+                                // this exact fence!
+                                let mut pins: HashSet<PackId> = HashSet::new();
+                                for p in &packs {
+                                    if !st.pinned_packs.contains(&(lease.fence, p.pack_id.clone()))
+                                    {
+                                        return Ok(Self::err(500, Errno::EIO));
+                                    }
+                                    pins.insert(p.pack_id.clone());
+                                }
+                                for (d, loc) in blocks {
+                                    if !pins.contains(&loc.pack_id) {
+                                        return Ok(Self::err(500, Errno::EIO));
+                                    }
+                                    st.blocks.insert(d, loc);
+                                }
+                                // Mirror storage_do.rs:5133-5160: once a head exists
+                                // (`!allow_historical`), resubmitting any ancestor-lineage or
+                                // stale-epoch node MUST fail!
+                                for (d, raw) in nodes {
+                                    let env = inspect_outer_envelope_verified(&d, &raw).unwrap();
+                                    let is_own = env.origin_lineage_id == meta.origin_lineage_id;
+                                    if !is_own && (!allow_historical || env.kind == EnvelopeKind::RootObject)
+                                    {
+                                        return Ok(Self::err(400, Errno::EINVAL));
+                                    }
+                                    if !allow_historical && !meta.allows_write_epoch(env.key_epoch) {
+                                        return Ok(Self::err(409, Errno::ESTALE));
+                                    }
+                                    st.nodes.insert(d, raw);
+                                }
+                                Self::json_ok(Reply::Done)
+                            }
+                            Op::GetNode { digest } => match st.nodes.get(&digest) {
+                                Some(b) => Self::json_ok(Reply::Node(b.clone())),
+                                None => Self::err(404, Errno::ENOENT),
+                            },
+                            Op::LookupBlock { digest } => {
+                                Self::json_ok(Reply::Block(st.blocks.get(&digest).cloned()))
+                            }
+                            Op::Receive { request, snapshot } => {
+                                let allow_historical = st.head.is_none();
+                                let mut meta = st.meta.clone().unwrap();
+                                for (d, raw) in &request.put_nodes {
+                                    let env = inspect_outer_envelope_verified(d, raw).unwrap();
+                                    let is_own = env.origin_lineage_id == meta.origin_lineage_id;
+                                    if !is_own {
+                                        if allow_historical && *d != request.new_root {
+                                            if !meta.ancestor_lineages.contains(&env.origin_lineage_id)
+                                            {
+                                                meta.ancestor_lineages.push(env.origin_lineage_id);
+                                            }
+                                        } else {
+                                            return Ok(Self::err(400, Errno::EINVAL));
+                                        }
+                                    }
+                                    st.nodes.insert(*d, raw.clone());
+                                }
+                                for (d, loc) in &request.put_blocks {
+                                    if !st
+                                        .pinned_packs
+                                        .contains(&(request.expected_fence, loc.pack_id.clone()))
+                                    {
+                                        return Ok(Self::err(500, Errno::EIO));
+                                    }
+                                    st.blocks.insert(*d, loc.clone());
+                                }
+                                // Ensure root is present and all existing nodes satisfy allows_lineage.
+                                let root_raw = st.nodes.get(&request.new_root).unwrap();
+                                let root_env =
+                                    inspect_outer_envelope_verified(&request.new_root, root_raw)
+                                        .unwrap();
+                                assert_eq!(root_env.origin_lineage_id, meta.origin_lineage_id);
+                                st.meta = Some(meta.clone());
+                                let h = VolumeHead {
+                                    format_version: COWFS_FORMAT_VERSION,
+                                    volume: request.volume.clone(),
+                                    incarnation: request.expected_incarnation,
+                                    fence: request.expected_fence,
+                                    epoch: request.expected_epoch + 1,
+                                    root: request.new_root,
+                                    parent_volume: None,
+                                    ephemeral_if_unmodified: false,
+                                    modified: true,
+                                    updated_at: request.committed_at,
+                                    encryption: Some(meta),
+                                };
+                                st.head = Some(h.clone());
+                                let payload = match snapshot.as_deref() {
+                                    Some(name) => serde_json::to_vec(&(&request, name)).unwrap(),
+                                    None => serde_json::to_vec(&request).unwrap(),
+                                };
+                                Self::json_ok(Reply::Receipt(Receipt {
+                                    op_id: request.op_id,
+                                    payload_hash: sha384(&payload),
+                                    head: h,
+                                }))
+                            }
+                            Op::DetachRw { .. } => Self::json_ok(Reply::Done),
+                            _ => Self::err(500, Errno::EIO),
+                        });
+                    }
+                    if path.contains("/packs/") {
+                        let pid = PackId(path.rsplit('/').next().unwrap().to_string());
+                        if method == "HEAD" {
+                            return Ok(match st.packs.get(&pid) {
+                                Some(p) => RemoteHttpReply {
+                                    status: 200,
+                                    content_length: Some(p.len() as u64),
+                                    body: vec![],
+                                },
+                                None => Self::err(404, Errno::ENOENT),
+                            });
+                        }
+                        if method == "GET" {
+                            let Some(p) = st.packs.get(&pid) else {
+                                return Ok(Self::err(404, Errno::ENOENT));
+                            };
+                            let range_hdr = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("range"))
+                                .map(|(_, v)| v.as_str())
+                                .unwrap();
+                            let spec = range_hdr.strip_prefix("bytes=").unwrap();
+                            let (a, b) = spec.split_once('-').unwrap();
+                            let start: usize = a.parse().unwrap();
+                            let end: usize = b.parse().unwrap();
+                            let slice = p[start..=end].to_vec();
+                            return Ok(RemoteHttpReply {
+                                status: 206,
+                                content_length: Some(slice.len() as u64),
+                                body: slice,
+                            });
+                        }
+                        if method == "PUT" {
+                            st.put_pack_calls += 1;
+                            let fence: u64 = headers
+                                .iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("x-os-fence"))
+                                .unwrap()
+                                .1
+                                .parse()
+                                .unwrap();
+                            let tr = decode_pack_trailer(&body).unwrap();
+                            let meta = PackMeta {
+                                pack_id: pid.clone(),
+                                size: body.len() as u32,
+                                entry_count: tr.entries.len() as u32,
+                                created_at: (clock())(),
+                            };
+                            st.packs.insert(pid.clone(), body);
+                            st.pinned_packs.insert((fence, pid));
+                            let resp_body = serde_json::to_vec(&meta).unwrap();
+                            return Ok(RemoteHttpReply {
+                                status: 200,
+                                content_length: Some(resp_body.len() as u64),
+                                body: resp_body,
+                            });
+                        }
+                    }
+                    Ok(Self::err(404, Errno::ENOENT))
+                })
+            }
+        }
+
+        vfs::now_or_never(async {
+            let now = (clock())();
+            let src_hs = Rc::new(MemoryHeadStore::new());
+            let src_ps = Rc::new(MemoryPackStore::new());
+
+            // Build parent encrypted volume (`parent_lin`, epoch 1) with an 8 KiB extent file so a
+            // real `COWP` v2 pack + `COWE` v2 leaf node are produced under `parent_lin`.
+            let parent_vol = VolumeId("reuse-parent".into());
+            let parent_lin = generate_lineage_id().unwrap();
+            let parent_dek = VolumeDek::generate().unwrap();
+            let mut pkr = LineageKeyring::new();
+            pkr.insert(parent_lin, 1, parent_dek.clone()).unwrap();
+            let parent_ctx =
+                VolumeCryptoContext::encrypted_rw(parent_lin, 1, Arc::new(pkr)).unwrap();
+            CowFs::format_volume_with_crypto(
+                &*src_hs,
+                &*src_ps,
+                parent_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&parent_ctx),
+            )
+            .await
+            .unwrap();
+            let pfs = CowFs::open(
+                src_hs.clone(),
+                src_ps.clone(),
+                parent_vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(parent_ctx),
+            )
+            .await
+            .unwrap();
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true);
+            let (_, fh) = pfs
+                .create(&Cred::root(), &pfs.root(), "ancestor.bin", 0o600, &wopts)
+                .await
+                .unwrap();
+            let ancestor_data = vec![0x41u8; 8 * 1024];
+            pfs.write_at(&fh, &ancestor_data, WriteAt::Offset(0))
+                .await
+                .unwrap();
+            pfs.release(&fh).await.unwrap();
+            // Create a second subvolume `@base` so its entire `parent_lin` leaf node remains
+            // untouched and inherited across child commits!
+            pfs.create_subvol("@base", 0o755).await.unwrap();
+            pfs.commit_tx_group().await.unwrap();
+            let parent_head = pfs.current_head();
+            pfs.close_clean().await.unwrap();
+
+            // Fork into child volume (`child_lin`, epoch 2) carrying `parent_lin` in keyring.
+            let child_vol = VolumeId("reuse-child".into());
+            let child_lin = generate_lineage_id().unwrap();
+            let child_dek = VolumeDek::generate().unwrap();
+            let mut ckr = LineageKeyring::new();
+            ckr.insert(parent_lin, 1, parent_dek).unwrap();
+            ckr.insert(child_lin, 2, child_dek.clone()).unwrap();
+            let sealed_kr = ckr.seal_keyring(child_lin, 2, &child_dek).unwrap();
+            let child_ctx =
+                VolumeCryptoContext::encrypted_rw(child_lin, 2, Arc::new(ckr)).unwrap();
+            src_hs
+                .create_volume(
+                    &VolumeHead {
+                        format_version: COWFS_FORMAT_VERSION,
+                        volume: child_vol.clone(),
+                        incarnation: 1,
+                        fence: 1,
+                        epoch: 0,
+                        root: parent_head.root,
+                        parent_volume: Some(parent_vol.clone()),
+                        ephemeral_if_unmodified: false,
+                        modified: false,
+                        updated_at: now,
+                        encryption: Some(VolumeEncryptionMeta {
+                            mode: VolumeEncryptionMode::Encrypted,
+                            origin_lineage_id: child_lin,
+                            key_epoch: 2,
+                            min_write_epoch: 2,
+                            rekey_required: false,
+                            ancestor_lineages: vec![parent_lin],
+                        }),
+                    },
+                    &[],
+                )
+                .await
+                .unwrap();
+            // Open child with rotated write key `(child_lin, 2)` and write `v1.bin` into `@`.
+            let cfs = CowFs::open(
+                src_hs.clone(),
+                src_ps.clone(),
+                child_vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(clock()).with_crypto(child_ctx.clone()),
+            )
+            .await
+            .unwrap();
+            let (_, fh1) = cfs
+                .create(&Cred::root(), &cfs.root(), "v1.bin", 0o600, &wopts)
+                .await
+                .unwrap();
+            cfs.write_at(&fh1, &vec![0x42u8; 8 * 1024], WriteAt::Offset(0))
+                .await
+                .unwrap();
+            cfs.release(&fh1).await.unwrap();
+            cfs.commit_tx_group().await.unwrap();
+
+            let reg = Rc::new(InMemRegistry::default());
+            let client = reg.client();
+            push_cowfs_snapshot(
+                &*src_hs,
+                &*src_ps,
+                &child_vol,
+                None,
+                &client,
+                "org/forked-reuse",
+                "v1",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            // Write `v2.bin` into `@` (keeping inherited `@base` ancestor node and `ancestor.bin`
+            // / `v1.bin` packs untouched!) and push `v2`.
+            let (_, fh2) = cfs
+                .create(&Cred::root(), &cfs.root(), "v2.bin", 0o600, &wopts)
+                .await
+                .unwrap();
+            cfs.write_at(&fh2, &vec![0x43u8; 8 * 1024], WriteAt::Offset(0))
+                .await
+                .unwrap();
+            cfs.release(&fh2).await.unwrap();
+            cfs.commit_tx_group().await.unwrap();
+            cfs.close_clean().await.unwrap();
+
+            push_cowfs_snapshot(
+                &*src_hs,
+                &*src_ps,
+                &child_vol,
+                None,
+                &client,
+                "org/forked-reuse",
+                "v2",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap();
+
+            let init_upd = KeyEpochUpdate {
+                origin_lineage_id: child_lin,
+                new_key_epoch: 2,
+                wraps: vec![cowtree::StoredDekWrap {
+                    recipient_kid_hex: "a".repeat(96),
+                    granter_kid_hex: "b".repeat(96),
+                    origin_lineage_id: child_lin,
+                    key_epoch: 2,
+                    wrap_json: r#"{"v":2}"#.into(),
+                }],
+                sealed_keyring: sealed_kr,
+            };
+
+            let dst_vol = VolumeId("strict-dst".into());
+            let state = Rc::new(RefCell::new(StrictRestoreState::default()));
+            let store = RemoteVolumeStore::new(dst_vol.clone(), StrictTransport(state.clone()));
+
+            // 1. Initial empty-volume restore of `v1` installs ancestor node (`@base`) + both packs.
+            let r1 = pull_cowfs_snapshot_to_remote(
+                &client,
+                "org/forked-reuse",
+                "v1",
+                &store,
+                &dst_vol,
+                None,
+                now,
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(child_ctx.clone()),
+                    initial_epoch: Some(init_upd),
+                },
+            )
+            .await
+            .unwrap();
+            assert!(r1.packs_pulled >= 2, "expected parent + v1 packs pulled, got {}", r1.packs_pulled);
+            assert!(
+                state
+                    .borrow()
+                    .meta
+                    .as_ref()
+                    .unwrap()
+                    .ancestor_lineages
+                    .contains(&parent_lin),
+                "initial restore must record inherited ancestor lineage"
+            );
+
+            // 2. Repeated restore of identical `v1` onto already-populated volume MUST NOT stage
+            //    unpinned pack locations OR resubmit existing ancestor nodes!
+            {
+                let mut st = state.borrow_mut();
+                st.stage_calls = 0;
+                st.put_pack_calls = 0;
+                st.staged_nodes_total = 0;
+                st.staged_blocks_total = 0;
+            }
+            let r1_repeat = pull_cowfs_snapshot_with_options(
+                &client,
+                "org/forked-reuse",
+                "v1",
+                &store,
+                &store,
+                &dst_vol,
+                Some("v1-repeat"),
+                Timespec { sec: now.sec + 1, nsec: 0 },
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(child_ctx.clone()),
+                    initial_epoch: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(r1_repeat.packs_pulled, 0);
+            assert_eq!(r1_repeat.nodes_pulled, 0);
+            assert_eq!(state.borrow().stage_calls, 0);
+            assert_eq!(state.borrow().put_pack_calls, 0);
+
+            // 3. Overlapping restore of `v2` onto already-populated volume reuses existing ancestor
+            //    nodes & packs by digest and stages ONLY the brand-new `v2` pack & child nodes!
+            {
+                let mut st = state.borrow_mut();
+                st.stage_calls = 0;
+                st.put_pack_calls = 0;
+                st.staged_nodes_total = 0;
+                st.staged_blocks_total = 0;
+            }
+            let r2 = pull_cowfs_snapshot_with_options(
+                &client,
+                "org/forked-reuse",
+                "v2",
+                &store,
+                &store,
+                &dst_vol,
+                None,
+                Timespec { sec: now.sec + 2, nsec: 0 },
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(child_ctx.clone()),
+                    initial_epoch: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(r2.packs_pulled, 1, "only the single new v2 pack should be fetched");
+            assert!(r2.nodes_pulled > 0, "new v2 child nodes should be staged");
+            assert_eq!(state.borrow().put_pack_calls, 1);
+
+            // 4. Orphan unindexed pack on destination: pack exists in `PackStore`, but `blocks` is
+            //    empty -> pull acquires a staging pin via `write_pack` and stages WITH `PackMeta`
+            //    (never `packs = &[]`), succeeding cleanly!
+            let orphan_state = Rc::new(RefCell::new(StrictRestoreState::default()));
+            for (pid, bytes) in state.borrow().packs.iter() {
+                orphan_state.borrow_mut().packs.insert(pid.clone(), bytes.clone());
+            }
+            let orphan_store = RemoteVolumeStore::new(
+                VolumeId("strict-dst".into()),
+                StrictTransport(orphan_state.clone()),
+            );
+            let r_orphan = pull_cowfs_snapshot_to_remote(
+                &client,
+                "org/forked-reuse",
+                "v1",
+                &orphan_store,
+                &VolumeId("strict-dst".into()),
+                None,
+                Timespec { sec: now.sec + 3, nsec: 0 },
+                None,
+                true,
+                OciPullOptions {
+                    allow_public_unencrypted: false,
+                    crypto: Some(child_ctx),
+                    initial_epoch: Some(KeyEpochUpdate {
+                        origin_lineage_id: child_lin,
+                        new_key_epoch: 2,
+                        wraps: vec![cowtree::StoredDekWrap {
+                            recipient_kid_hex: "a".repeat(96),
+                            granter_kid_hex: "b".repeat(96),
+                            origin_lineage_id: child_lin,
+                            key_epoch: 2,
+                            wrap_json: r#"{"v":2}"#.into(),
+                        }],
+                        sealed_keyring: vec![1, 2, 3],
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(r_orphan.packs_pulled, 0, "existing orphan packs should not be re-fetched from OCI");
+            assert!(
+                orphan_state.borrow().put_pack_calls >= 2,
+                "orphan packs with missing block rows must acquire a staging pin via write_pack"
+            );
         })
         .unwrap();
     }

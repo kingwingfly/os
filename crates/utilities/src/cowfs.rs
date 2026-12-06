@@ -38,7 +38,7 @@ Commands:\n\
   gc [--grace SECS] [--json] [TARGET]                      Run reachability mark-and-sweep GC\n\
   push [--snapshot SNAP] [--tar] [--shard-max N] [--json] [TARGET] <OCI_REF>\n\
                                                            Push cowfs snapshot or OCI tar image to registry\n\
-  pull [--snapshot NAME] [--volume VOL] [--trust FILE] [--json] <OCI_REF> [TARGET]\n\
+  pull [--snapshot NAME] [--volume VOL] [--trust FILE] [--initial-epoch FILE] [--json] <OCI_REF> [TARGET]\n\
                                                            Pull cowfs snapshot artifact from registry\n\
   import-oci [--snapshot NAME] [--volume VOL] [--strip-setuid] [-i FILE] [--json] [TARGET]\n\
                                                            Import OCI tar/tar+gzip layer into cowfs\n\
@@ -1330,10 +1330,39 @@ fn run_oci_push(args: &[String]) -> i32 {
     0
 }
 
+/// Maximum `COWFS_IOC_OCI_PULL` JSON payload / `--initial-epoch` manifest file size (`1 MiB`),
+/// matching `vfs::vblk::VBLK_IOCTL_PAYLOAD_MAX`.
+const INITIAL_EPOCH_PAYLOAD_MAX_BYTES: usize = 1024 * 1024;
+
+fn load_initial_epoch_manifest(path: &str) -> io::Result<abi::KeyEpochUpdate> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::new();
+    file.take((INITIAL_EPOCH_PAYLOAD_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > INITIAL_EPOCH_PAYLOAD_MAX_BYTES {
+        return Err(errno_io(
+            Errno::E2BIG,
+            "initial-epoch manifest exceeds 1 MiB ioctl payload limit",
+        ));
+    }
+    let update: abi::KeyEpochUpdate = serde_json::from_slice(&raw).map_err(|e| {
+        errno_io(
+            Errno::EINVAL,
+            &format!("invalid initial-epoch manifest JSON: {e}"),
+        )
+    })?;
+    update.validate().map_err(|errno| {
+        errno_io(errno, "invalid initial-epoch KeyEpochUpdate manifest")
+    })?;
+    Ok(update)
+}
+
 fn run_oci_pull(args: &[String]) -> i32 {
     let mut snapshot_name: Option<String> = None;
     let mut target_volume: Option<String> = None;
     let mut trust_path: Option<String> = None;
+    let mut initial_epoch_path: Option<String> = None;
     let mut allow_unsigned_dev = false;
     let mut allow_public_unencrypted = false;
     let mut json_out = false;
@@ -1375,6 +1404,25 @@ fn run_oci_pull(args: &[String]) -> i32 {
             }
             s if s.starts_with("--trust=") => {
                 trust_path = Some(s["--trust=".len()..].to_string());
+            }
+            "--initial-epoch" => {
+                let Some(v) = iter.next() else {
+                    eprintln!("cowfs pull: --initial-epoch requires a manifest file path");
+                    return 2;
+                };
+                if v.is_empty() {
+                    eprintln!("cowfs pull: --initial-epoch path must not be empty");
+                    return 2;
+                }
+                initial_epoch_path = Some(v.clone());
+            }
+            s if s.starts_with("--initial-epoch=") => {
+                let v = &s["--initial-epoch=".len()..];
+                if v.is_empty() {
+                    eprintln!("cowfs pull: --initial-epoch path must not be empty");
+                    return 2;
+                }
+                initial_epoch_path = Some(v.to_string());
             }
             "--allow-unsigned-dev" => allow_unsigned_dev = true,
             s if s.starts_with("--allow-unsigned-dev=") => {
@@ -1442,6 +1490,16 @@ fn run_oci_pull(args: &[String]) -> i32 {
         },
         None => None,
     };
+    let initial_epoch = match initial_epoch_path {
+        Some(path) => match load_initial_epoch_manifest(&path) {
+            Ok(upd) => Some(upd),
+            Err(e) => {
+                eprintln!("{}", format_err("pull", &e));
+                return 1;
+            }
+        },
+        None => None,
+    };
     let (fd, vol_from_target) = match open_target(target.as_deref(), true) {
         Ok(pair) => pair,
         Err(e) => {
@@ -1456,8 +1514,30 @@ fn run_oci_pull(args: &[String]) -> i32 {
         trust_json,
         allow_unsigned_dev,
         allow_public_unencrypted,
-        initial_epoch: None,
+        initial_epoch,
     };
+    let serialized_len = match serde_json::to_vec(&req) {
+        Ok(bytes) => bytes.len(),
+        Err(e) => {
+            close_fd(fd);
+            eprintln!("{}", format_err("pull", &errno_io(Errno::EINVAL, &e.to_string())));
+            return 1;
+        }
+    };
+    if serialized_len > INITIAL_EPOCH_PAYLOAD_MAX_BYTES {
+        close_fd(fd);
+        eprintln!(
+            "{}",
+            format_err(
+                "pull",
+                &errno_io(
+                    Errno::E2BIG,
+                    "pull request exceeds 1 MiB ioctl payload limit"
+                )
+            )
+        );
+        return 1;
+    }
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PULL, arg);
     close_fd(fd);
@@ -2121,6 +2201,8 @@ pub(super) mod tests {
                     json!({"volume":"data", "root":"aa", "epoch":1, "nodes_received":1, "blocks_received":1, "bytes_read":20}),
                 Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_SEND, .. } =>
                     json!({"volume":"data", "snapshot":"s", "root":"aa", "bytes_written":20, "nodes_sent":1, "blocks_sent":1, "subtrees_skipped":0}),
+                Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. } =>
+                    json!({"volume":"data", "root":"aa", "epoch":1, "manifest_digest":"sha256:00", "packs_pulled":1, "nodes_pulled":2}),
                 other => panic!("unexpected device call: {other:?}"),
             }))
         })
@@ -2187,6 +2269,103 @@ pub(super) mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn h8_pull_initial_epoch_flag_validates_and_forwards_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-util-cowfs-pull-h8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lin = abi::LineageId([0x33; 16]);
+        let upd = abi::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 2,
+            wraps: (0u16..12)
+                .map(|i| abi::StoredDekWrap {
+                    recipient_kid_hex: format!("{i:096x}"),
+                    granter_kid_hex: "b".repeat(96),
+                    origin_lineage_id: lin,
+                    key_epoch: 2,
+                    wrap_json: format!(r#"{{"v":2,"blob":"{}"}}"#, "y".repeat(8 * 1024)),
+                })
+                .collect(),
+            sealed_keyring: vec![1, 2, 3, 4],
+        };
+        let manifest_bytes = serde_json::to_vec(&upd).unwrap();
+        assert!(
+            manifest_bytes.len() > 64 * 1024 && manifest_bytes.len() < INITIAL_EPOCH_PAYLOAD_MAX_BYTES,
+            "manifest should exercise >64 KiB within 1 MiB limit, got {}",
+            manifest_bytes.len()
+        );
+        let valid_path = dir.join("epoch.json");
+        std::fs::write(&valid_path, &manifest_bytes).unwrap();
+        let valid_str = valid_path.to_str().unwrap();
+
+        // Missing value or empty `--initial-epoch=` returns exit code 2.
+        assert_eq!(run(&s(&["pull", "--initial-epoch"])), 2);
+        assert_eq!(run(&s(&["pull", "--initial-epoch=", "org/app:v1", "/dev/vd7"])), 2);
+
+        // Invalid JSON fails cleanly without issuing COWFS_IOC_OCI_PULL.
+        let bad_json = dir.join("bad.json");
+        std::fs::write(&bad_json, b"{not-json").unwrap();
+        let (code, calls) = trace_devices(|| {
+            run(&s(&["pull", "--initial-epoch", bad_json.to_str().unwrap(), "org/app:v1", "/dev/vd7"]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(c, abi::Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. })));
+
+        // Structurally invalid KeyEpochUpdate (empty wraps) fails cleanly.
+        let empty_wraps = dir.join("empty-wraps.json");
+        std::fs::write(
+            &empty_wraps,
+            format!(r#"{{"origin_lineage_id":"{}","new_key_epoch":1,"wraps":[]}}"#, lin.to_hex()),
+        )
+        .unwrap();
+        let (code, calls) = trace_devices(|| {
+            run(&s(&["pull", "--initial-epoch", empty_wraps.to_str().unwrap(), "org/app:v1", "/dev/vd7"]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(c, abi::Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. })));
+
+        // Oversized (> 1 MiB) manifest fails cleanly with E2BIG before ioctl.
+        let huge = dir.join("huge.json");
+        std::fs::write(&huge, vec![b' '; INITIAL_EPOCH_PAYLOAD_MAX_BYTES + 1]).unwrap();
+        let (code, calls) = trace_devices(|| {
+            run(&s(&["pull", "--initial-epoch", huge.to_str().unwrap(), "org/app:v1", "/dev/vd7"]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(c, abi::Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. })));
+
+        // Both `--initial-epoch <path>` and `--initial-epoch=<path>` forward the manifest.
+        let eq_flag = format!("--initial-epoch={valid_str}");
+        let (code, calls) = trace_devices(|| {
+            let c1 = run(&s(&["pull", "--initial-epoch", valid_str, "org/app:v1", "/dev/vd7"]));
+            let c2 = run(&s(&["pull", &eq_flag, "org/app:v1", "/dev/vd7"]));
+            let c3 = run(&s(&["pull", "org/app:v1", "/dev/vd7"]));
+            (c1, c2, c3)
+        });
+        assert_eq!(code, (0, 0, 0));
+        let pull_reqs: Vec<CowfsOciPullReq> = calls
+            .into_iter()
+            .filter_map(|c| match c {
+                abi::Call::Ioctl {
+                    request: cowfs_ioctl::COWFS_IOC_OCI_PULL,
+                    arg,
+                    ..
+                } => Some(serde_json::from_value(arg).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pull_reqs.len(), 3);
+        assert_eq!(pull_reqs[0].initial_epoch.as_ref(), Some(&upd));
+        assert_eq!(pull_reqs[1].initial_epoch.as_ref(), Some(&upd));
+        assert!(pull_reqs[2].initial_epoch.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
