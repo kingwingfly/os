@@ -50,6 +50,12 @@ pub struct RemoteVolumeStore<T> {
     volume: RefCell<VolumeId>,
     writer: Cell<Option<(Fence, u64)>>,
     last_rekey_required: Cell<bool>,
+    /// Optional Wave E genesis `KeyEpochUpdate` consumed by generic `HeadStore::create_volume` /
+    /// `reformat_volume_with_lease` so encrypted genesis nodes always publish alongside their wraps.
+    pending_initial_epoch: RefCell<Option<KeyEpochUpdate>>,
+    /// Optional vault-lock epoch fence checked before and after every mutating upload/staging/
+    /// commit/rotate `.await` (returning `Errno::EACCES` if the vault locked mid-flight).
+    write_fence: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     reads: [AsyncMutex; 4],
     next_read: Cell<usize>,
 }
@@ -114,6 +120,71 @@ fn success_flagged(
     }
 }
 
+fn validate_genesis_encryption(
+    head: &VolumeHead,
+    nodes: &[(Digest, Vec<u8>)],
+    encryption_mode: Option<VolumeEncryptionMode>,
+    initial_epoch: Option<&KeyEpochUpdate>,
+) -> Result<()> {
+    let has_encrypted_node = nodes.iter().any(|(_, b)| cowtree::is_encrypted_envelope(b));
+    let explicit_public = encryption_mode == Some(VolumeEncryptionMode::PublicUnencrypted)
+        || (encryption_mode.is_none()
+            && head
+                .encryption
+                .as_ref()
+                .is_some_and(|e| e.mode == VolumeEncryptionMode::PublicUnencrypted));
+    if explicit_public {
+        if has_encrypted_node
+            || initial_epoch.is_some()
+            || head
+                .encryption
+                .as_ref()
+                .is_some_and(|e| e.mode.is_encrypted())
+        {
+            return Err(Errno::EINVAL);
+        }
+        return Ok(());
+    }
+    let is_encrypted = has_encrypted_node
+        || encryption_mode == Some(VolumeEncryptionMode::Encrypted)
+        || head
+            .encryption
+            .as_ref()
+            .is_some_and(|e| e.mode.is_encrypted());
+    if is_encrypted {
+        let Some(upd) = initial_epoch else {
+            if !nodes.is_empty() || head.root != cowtree::CasDigest::ZERO {
+                return Err(Errno::EINVAL);
+            }
+            return Ok(());
+        };
+        upd.validate()?;
+        if let Some(ref enc) = head.encryption
+            && (!enc.mode.is_encrypted()
+                || enc.origin_lineage_id != upd.origin_lineage_id
+                || enc.key_epoch != upd.new_key_epoch)
+        {
+            return Err(Errno::EINVAL);
+        }
+        for (_, raw) in nodes {
+            if !cowtree::is_encrypted_envelope(raw) {
+                return Err(Errno::EINVAL);
+            }
+            let meta = cowtree::inspect_outer_envelope(raw)?;
+            if meta.origin_lineage_id != upd.origin_lineage_id
+                || meta.key_epoch != upd.new_key_epoch
+            {
+                return Err(Errno::EINVAL);
+            }
+        }
+        return Ok(());
+    }
+    if initial_epoch.is_some() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(())
+}
+
 impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
     pub fn new(volume: VolumeId, transport: T) -> Self {
         Self::shared(volume, Rc::new(transport))
@@ -127,15 +198,43 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             volume: RefCell::new(volume),
             writer: Cell::new(None),
             last_rekey_required: Cell::new(false),
+            pending_initial_epoch: RefCell::new(None),
+            write_fence: RefCell::new(None),
             reads: Default::default(),
             next_read: Cell::new(0),
         }
     }
     fn scoped(&self, volume: &VolumeId) -> Rc<Self> {
+        let fence = self.write_fence.borrow().clone();
         Rc::new_cyclic(|weak| Self {
             scoped_writer: Some(weak.clone()),
+            write_fence: RefCell::new(fence),
             ..Self::shared(volume.clone(), self.transport.clone())
         })
+    }
+
+    /// Configure the signed `KeyEpochUpdate` wraps to accompany the next generic
+    /// [`HeadStore::create_volume`] or [`HeadStore::reformat_volume_with_lease`] encrypted genesis.
+    pub fn set_initial_epoch(&self, update: KeyEpochUpdate) -> Result<()> {
+        update.validate()?;
+        *self.pending_initial_epoch.borrow_mut() = Some(update);
+        Ok(())
+    }
+
+    /// Install a synchronous predicate (`true` = unlocked/valid, `false` = locked/fenced) checked
+    /// immediately before and after every async pack upload, `StageObjects`, `Commit`/`Receive`,
+    /// and `RotateKeyEpoch` `.await`. Returns `Errno::EACCES` when `false`.
+    pub fn set_write_fence(&self, fence: Rc<dyn Fn() -> bool>) {
+        *self.write_fence.borrow_mut() = Some(fence);
+    }
+
+    fn check_write_fence(&self) -> Result<()> {
+        if let Some(fence) = self.write_fence.borrow().as_ref()
+            && !fence()
+        {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
     }
     fn volume(&self) -> VolumeId {
         self.volume.borrow().clone()
@@ -168,13 +267,23 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
                 fence: r.expected_fence,
             }),
         };
+        if self.check_write_fence().is_err() {
+            return Aborted(Errno::EACCES);
+        }
         if retry {
-            match self.rpc(&r.volume, status.clone()).await {
+            let status_res = self.rpc(&r.volume, status.clone()).await;
+            if self.check_write_fence().is_err() {
+                return Aborted(Errno::EACCES);
+            }
+            match status_res {
                 Ok(Reply::Status(wire::Status::Committed(rec))) => {
                     return Self::receipt(r, snapshot, rec);
                 }
                 Ok(Reply::Status(wire::Status::Aborted { errno })) => return Aborted(errno),
                 Ok(Reply::Status(wire::Status::Pending)) => {}
+                Err(e @ (Errno::ESTALE | Errno::EAGAIN)) if self.last_rekey_required.get() => {
+                    return Aborted(e);
+                }
                 _ => return Uncertain,
             }
         }
@@ -190,16 +299,49 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         } else {
             Op::Commit { request: r.clone() }
         };
-        match self.rpc(&r.volume, op).await {
+        if self.check_write_fence().is_err() {
+            return Aborted(Errno::EACCES);
+        }
+        let op_res = self.rpc(&r.volume, op).await;
+        if self.check_write_fence().is_err() {
+            return Aborted(Errno::EACCES);
+        }
+        match op_res {
             Ok(Reply::Receipt(rec)) => Self::receipt(r, snapshot, rec),
             Err(e @ (Errno::EIO | Errno::ENOTCONN | Errno::ESTALE)) => {
-                match self.rpc(&r.volume, status).await {
+                let op_rekey = self.last_rekey_required.get();
+                if self.check_write_fence().is_err() {
+                    return Aborted(Errno::EACCES);
+                }
+                let status_res = self.rpc(&r.volume, status).await;
+                if self.check_write_fence().is_err() {
+                    return Aborted(Errno::EACCES);
+                }
+                match status_res {
                     Ok(Reply::Status(wire::Status::Committed(rec))) => {
                         Self::receipt(r, snapshot, rec)
                     }
-                    Ok(Reply::Status(wire::Status::Aborted { errno })) => Aborted(errno),
-                    Ok(Reply::Status(wire::Status::Pending)) if e == Errno::ESTALE => Aborted(e),
-                    _ => Uncertain,
+                    Ok(Reply::Status(wire::Status::Aborted { errno })) => {
+                        if op_rekey && errno == Errno::ESTALE {
+                            self.last_rekey_required.set(true);
+                        }
+                        Aborted(errno)
+                    }
+                    Ok(Reply::Status(wire::Status::Pending)) if e == Errno::ESTALE => {
+                        if op_rekey {
+                            self.last_rekey_required.set(true);
+                        }
+                        Aborted(e)
+                    }
+                    Err(se @ (Errno::ESTALE | Errno::EAGAIN)) if self.last_rekey_required.get() => {
+                        Aborted(se)
+                    }
+                    _ => {
+                        if op_rekey {
+                            self.last_rekey_required.set(true);
+                        }
+                        Uncertain
+                    }
                 }
             }
             Err(e) => Aborted(e),
@@ -270,10 +412,12 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         update: KeyEpochUpdate,
     ) -> Result<VolumeEncryptionMeta> {
         update.validate()?;
-        match self
+        self.check_write_fence()?;
+        let res = self
             .rpc(&self.volume(), Op::RotateKeyEpoch { lease, update })
-            .await?
-        {
+            .await?;
+        self.check_write_fence()?;
+        match res {
             Reply::EncryptionMeta(meta) => Ok(meta),
             _ => Err(Errno::EIO),
         }
@@ -336,13 +480,9 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         encryption_mode: Option<VolumeEncryptionMode>,
         initial_epoch: Option<KeyEpochUpdate>,
     ) -> Result<VolumeHead> {
-        if let Some(ref upd) = initial_epoch {
-            if encryption_mode == Some(VolumeEncryptionMode::PublicUnencrypted) {
-                return Err(Errno::EINVAL);
-            }
-            upd.validate()?;
-        }
-        match self
+        validate_genesis_encryption(head, nodes, encryption_mode, initial_epoch.as_ref())?;
+        self.check_write_fence()?;
+        let res = self
             .rpc(
                 &head.volume,
                 Op::CreateVolume {
@@ -352,8 +492,9 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
                     initial_epoch,
                 },
             )
-            .await?
-        {
+            .await?;
+        self.check_write_fence()?;
+        match res {
             Reply::Head(h) => Ok(h),
             _ => Err(Errno::EIO),
         }
@@ -369,15 +510,12 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         encryption_mode: Option<VolumeEncryptionMode>,
         initial_epoch: Option<KeyEpochUpdate>,
     ) -> Result<VolumeHead> {
-        if let Some(ref upd) = initial_epoch {
-            if encryption_mode == Some(VolumeEncryptionMode::PublicUnencrypted) {
-                let _ = self.release_writer(lease).await;
-                return Err(Errno::EINVAL);
-            }
-            if let Err(e) = upd.validate() {
-                let _ = self.release_writer(lease).await;
-                return Err(e);
-            }
+        if let Err(e) =
+            validate_genesis_encryption(head, nodes, encryption_mode, initial_epoch.as_ref())
+                .and_then(|()| self.check_write_fence())
+        {
+            let _ = self.release_writer(lease).await;
+            return Err(e);
         }
         let r = match self
             .rpc(
@@ -392,7 +530,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             )
             .await
         {
-            Ok(Reply::Head(h)) => Ok(h),
+            Ok(Reply::Head(h)) => self.check_write_fence().map(|()| h),
             Ok(_) => Err(Errno::EIO),
             Err(e) => Err(e),
         };
@@ -477,6 +615,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
     }
     fn writer_result<R>(&self, fence: Fence, result: Result<R>) -> Result<R> {
         if matches!(result, Err(Errno::ESTALE))
+            && !self.last_rekey_required.get()
             && self.writer.get().is_some_and(|(f, _)| f == fence)
         {
             self.writer.set(None);
@@ -593,6 +732,9 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
     fn filesystem_identity(&self, v: &VolumeId) -> String {
         format!("cowfs:remote/{}/{}", self.tenant.borrow(), v.0)
     }
+    fn last_rekey_required(&self) -> bool {
+        self.last_rekey_required.get()
+    }
     fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
         Box::pin(async move {
             let version = abi::contract::Boundary::Volume.version();
@@ -629,18 +771,28 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
         nodes: &'a [(Digest, Vec<u8>)],
     ) -> BoxFuture<'a, VolumeHead> {
         Box::pin(async move {
-            match self
+            let initial_epoch = self.pending_initial_epoch.borrow_mut().take();
+            let encryption_mode = head.encryption.as_ref().map(|e| e.mode).or_else(|| {
+                nodes
+                    .iter()
+                    .any(|(_, b)| cowtree::is_encrypted_envelope(b))
+                    .then_some(VolumeEncryptionMode::Encrypted)
+            });
+            validate_genesis_encryption(head, nodes, encryption_mode, initial_epoch.as_ref())?;
+            self.check_write_fence()?;
+            let res = self
                 .rpc(
                     &head.volume,
                     Op::CreateVolume {
                         head: head.clone(),
                         nodes: nodes.to_vec(),
-                        encryption_mode: head.encryption.as_ref().map(|e| e.mode),
-                        initial_epoch: None,
+                        encryption_mode,
+                        initial_epoch,
                     },
                 )
-                .await?
-            {
+                .await?;
+            self.check_write_fence()?;
+            match res {
                 Reply::Head(h) => Ok(h),
                 _ => Err(Errno::EIO),
             }
@@ -855,6 +1007,7 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
         _: Timespec,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            self.check_write_fence()?;
             let lease = self.lease()?;
             let call = Op::StageObjects {
                 lease,
@@ -862,7 +1015,9 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
                 packs: packs.to_vec(),
                 blocks: blocks.to_vec(),
             };
-            match self.writer_result(lease, self.rpc(&self.volume(), call).await)? {
+            let res = self.rpc(&self.volume(), call).await;
+            self.check_write_fence()?;
+            match self.writer_result(lease, res)? {
                 Reply::Done => Ok(()),
                 _ => Err(Errno::EIO),
             }
@@ -1071,6 +1226,19 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
         n: &'a [(Digest, Vec<u8>)],
     ) -> BoxFuture<'a, VolumeHead> {
         Box::pin(async move {
+            let initial_epoch = self.pending_initial_epoch.borrow_mut().take();
+            let encryption_mode = h.encryption.as_ref().map(|e| e.mode).or_else(|| {
+                n.iter()
+                    .any(|(_, b)| cowtree::is_encrypted_envelope(b))
+                    .then_some(VolumeEncryptionMode::Encrypted)
+            });
+            if let Err(e) =
+                validate_genesis_encryption(h, n, encryption_mode, initial_epoch.as_ref())
+                    .and_then(|()| self.check_write_fence())
+            {
+                let _ = self.release_writer(l).await;
+                return Err(e);
+            }
             let r = match self
                 .rpc(
                     &l.volume,
@@ -1078,13 +1246,13 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
                         expected: l.head.clone(),
                         head: h.clone(),
                         nodes: n.to_vec(),
-                        encryption_mode: h.encryption.as_ref().map(|e| e.mode),
-                        initial_epoch: None,
+                        encryption_mode,
+                        initial_epoch,
                     },
                 )
                 .await
             {
-                Ok(Reply::Head(h)) => Ok(h),
+                Ok(Reply::Head(h)) => self.check_write_fence().map(|()| h),
                 Ok(_) => Err(Errno::EIO),
                 Err(e) => Err(e),
             };
@@ -1126,6 +1294,7 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
 impl<T: RemoteVolumeTransport> PackStore for RemoteVolumeStore<T> {
     fn write_pack<'a>(&'a self, id: &'a PackId, bytes: &'a [u8]) -> BoxFuture<'a, PackMeta> {
         Box::pin(async move {
+            self.check_write_fence()?;
             let lease = self.lease()?;
             if bytes.len() > PACK_MAX_BYTES {
                 return Err(Errno::EFBIG);
@@ -1137,7 +1306,9 @@ impl<T: RemoteVolumeTransport> PackStore for RemoteVolumeStore<T> {
                 ("X-OS-Incarnation".into(), lease.incarnation.to_string()),
                 ("X-OS-Fence".into(), lease.fence.to_string()),
             ];
-            let reply = self.writer_result(lease, self.pack("PUT", id, headers, bytes).await)?;
+            let res = self.pack("PUT", id, headers, bytes).await;
+            self.check_write_fence()?;
+            let reply = self.writer_result(lease, res)?;
             let meta: PackMeta = serde_json::from_slice(&reply.body).map_err(|_| Errno::EIO)?;
             if meta.pack_id != *id || meta.size as usize != bytes.len() {
                 return Err(Errno::EIO);
@@ -1231,5 +1402,212 @@ impl<T: RemoteVolumeTransport> PackStore for RemoteVolumeStore<T> {
     }
     fn delete_pack<'a>(&'a self, _: &'a PackId) -> BoxFuture<'a, ()> {
         Box::pin(async { Err(Errno::EOPNOTSUPP) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+
+    struct ScriptedTransport {
+        replies: RefCell<VecDeque<Result<RemoteHttpReply>>>,
+        seen_ops: RefCell<Vec<Op>>,
+    }
+
+    impl ScriptedTransport {
+        fn new(replies: Vec<Result<RemoteHttpReply>>) -> Self {
+            Self {
+                replies: RefCell::new(replies.into()),
+                seen_ops: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl RemoteVolumeTransport for ScriptedTransport {
+        fn monotonic_seconds(&self) -> u64 {
+            10
+        }
+        fn fetch<'a>(
+            &'a self,
+            _method: &'a str,
+            path: &'a str,
+            _headers: &'a [(String, String)],
+            body: &'a [u8],
+        ) -> BoxFuture<'a, RemoteHttpReply> {
+            Box::pin(async move {
+                if path == "/api/volumes/rpc" {
+                    let req: wire::Request = serde_json::from_slice(body).unwrap();
+                    self.seen_ops.borrow_mut().push(req.call);
+                }
+                self.replies
+                    .borrow_mut()
+                    .pop_front()
+                    .unwrap_or(Err(Errno::EIO))
+            })
+        }
+    }
+
+    fn ok_reply(r: &Reply) -> Result<RemoteHttpReply> {
+        Ok(RemoteHttpReply {
+            status: 200,
+            body: serde_json::to_vec(r).unwrap(),
+            content_length: None,
+        })
+    }
+
+    fn err_reply(status: u16, err: wire::VolumeError) -> Result<RemoteHttpReply> {
+        Ok(RemoteHttpReply {
+            status,
+            body: serde_json::to_vec(&err).unwrap(),
+            content_length: None,
+        })
+    }
+
+    #[test]
+    fn status_recovery_of_lost_412_propagates_rekey_required_without_fencing() {
+        vfs::now_or_never(async {
+            let vol = VolumeId("vol-m3".into());
+            let lineage = LineageId([0x44; 16]);
+            let dek = VolumeDek::from_bytes([0x55; 32]);
+            let mut kr = LineageKeyring::new();
+            kr.insert(lineage, 1, dek).unwrap();
+            let crypto = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr)).unwrap();
+            let now = Timespec { sec: 10, nsec: 0 };
+            let (head, _nodes) = CowFs::<
+                RemoteVolumeStore<ScriptedTransport>,
+                RemoteVolumeStore<ScriptedTransport>,
+            >::build_initial_volume_nodes_with_crypto(
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&crypto),
+            )
+            .unwrap();
+
+            // 1. AttachRw -> 2. Commit reply lost (EIO) -> 3. Status returns HTTP 412 rekey_required!
+            // 4. Retry path (`retry = true`): Status returns HTTP 412 rekey_required!
+            let transport = ScriptedTransport::new(vec![
+                ok_reply(&Reply::Attached {
+                    head: head.clone(),
+                    forked_from: None,
+                    expires: 1000,
+                }),
+                Err(Errno::EIO),
+                err_reply(412, wire::VolumeError::rekey_required()),
+                err_reply(412, wire::VolumeError::rekey_required()),
+            ]);
+            let store = RemoteVolumeStore::new(vol.clone(), transport);
+            let _lease = store
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let req = CommitRequest {
+                op_id: [1u8; 16],
+                volume: vol.clone(),
+                expected_incarnation: head.incarnation,
+                expected_fence: head.fence,
+                expected_epoch: head.epoch,
+                new_root: head.root,
+                put_nodes: Vec::new(),
+                put_packs: Vec::new(),
+                put_blocks: Vec::new(),
+                committed_at: now,
+            };
+            let outcome = store.publish_commit(&req, false).await;
+            assert!(matches!(outcome, CommitOutcome::Aborted(Errno::ESTALE)));
+            assert!(store.last_rekey_required());
+            assert!(store.check_writer_deadline().is_ok());
+
+            let retry_outcome = store.publish_commit(&req, true).await;
+            assert!(matches!(retry_outcome, CommitOutcome::Aborted(Errno::ESTALE)));
+            assert!(store.last_rekey_required());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn encrypted_genesis_requires_and_submits_matching_initial_epoch_wraps() {
+        vfs::now_or_never(async {
+            let vol = VolumeId("vol-m4".into());
+            let lineage = LineageId([0x66; 16]);
+            let dek = VolumeDek::from_bytes([0x77; 32]);
+            let mut kr = LineageKeyring::new();
+            kr.insert(lineage, 1, dek.clone()).unwrap();
+            let sealed = kr.seal_keyring(lineage, 1, &dek).unwrap();
+            let crypto = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr)).unwrap();
+            let now = Timespec { sec: 10, nsec: 0 };
+            let (head, nodes) = CowFs::<
+                RemoteVolumeStore<ScriptedTransport>,
+                RemoteVolumeStore<ScriptedTransport>,
+            >::build_initial_volume_nodes_with_crypto(
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&crypto),
+            )
+            .unwrap();
+
+            let transport = Rc::new(ScriptedTransport::new(vec![ok_reply(&Reply::Head(
+                head.clone(),
+            ))]));
+            let store = RemoteVolumeStore::shared(vol.clone(), transport.clone());
+
+            // Without `initial_epoch`, generic `create_volume` and `create_volume_with_encryption`
+            // refuse to publish pre-encrypted genesis nodes (zero RPCs sent).
+            assert_eq!(store.create_volume(&head, &nodes).await, Err(Errno::EINVAL));
+            assert_eq!(
+                store
+                    .create_volume_with_encryption(
+                        &head,
+                        &nodes,
+                        Some(VolumeEncryptionMode::Encrypted),
+                        None,
+                    )
+                    .await,
+                Err(Errno::EINVAL)
+            );
+            assert!(transport.seen_ops.borrow().is_empty());
+
+            // Configuring matching `initial_epoch` sends wraps alongside encrypted genesis nodes!
+            let kid = "a".repeat(KEY_ID_HEX_LEN);
+            let wrap = StoredDekWrap {
+                origin_lineage_id: lineage,
+                key_epoch: 1,
+                recipient_kid_hex: kid.clone(),
+                granter_kid_hex: kid,
+                wrap_json: "{}".into(),
+            };
+            let upd = KeyEpochUpdate {
+                origin_lineage_id: lineage,
+                new_key_epoch: 1,
+                wraps: vec![wrap],
+                sealed_keyring: sealed,
+            };
+            store.set_initial_epoch(upd.clone()).unwrap();
+            let created = store.create_volume(&head, &nodes).await.unwrap();
+            assert_eq!(created.root, head.root);
+            let ops = transport.seen_ops.borrow();
+            assert_eq!(ops.len(), 1);
+            match &ops[0] {
+                Op::CreateVolume {
+                    encryption_mode,
+                    initial_epoch,
+                    ..
+                } => {
+                    assert_eq!(*encryption_mode, Some(VolumeEncryptionMode::Encrypted));
+                    assert_eq!(initial_epoch.as_ref(), Some(&upd));
+                }
+                other => panic!("unexpected op: {other:?}"),
+            }
+        })
+        .unwrap();
     }
 }

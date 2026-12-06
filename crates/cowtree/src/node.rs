@@ -68,6 +68,32 @@ impl Node {
         }
     }
 
+    /// Scrub all decoded plaintext key tails, leaf values, and child pointers in place.
+    pub fn zeroize_plaintext(&mut self) {
+        use zeroize::Zeroize;
+        match self {
+            Node::Leaf { entries } => {
+                for entry in entries.iter_mut() {
+                    entry.key.ino = 0;
+                    entry.key.kind = 0;
+                    entry.key.tail.zeroize();
+                    entry.value.zeroize();
+                }
+                entries.clear();
+            }
+            Node::Internal { level, entries } => {
+                *level = 0;
+                for entry in entries.iter_mut() {
+                    entry.key.ino = 0;
+                    entry.key.kind = 0;
+                    entry.key.tail.zeroize();
+                    entry.child = CasDigest::ZERO;
+                }
+                entries.clear();
+            }
+        }
+    }
+
     pub fn leaf_entry_encoded_size(key: &TreeKey, val_len: usize) -> usize {
         8 + 1 + 2 + key.tail.len() + 4 + val_len
     }

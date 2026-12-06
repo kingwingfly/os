@@ -238,9 +238,10 @@ pub struct PackEncryptionCtx {
 }
 
 impl PackEncryptionCtx {
-    /// Construct a validated encryption context, rejecting `key_epoch == 0` (`Errno::EINVAL`).
+    /// Construct a validated encryption context, rejecting `LineageId::ZERO` or `key_epoch == 0`
+    /// (`Errno::EINVAL`).
     pub fn new(origin_lineage_id: LineageId, key_epoch: KeyEpoch, dek: VolumeDek) -> Result<Self> {
-        if key_epoch < KEY_EPOCH_INITIAL {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         Ok(Self {
@@ -258,6 +259,22 @@ impl PackEncryptionCtx {
     /// Seal a [`RootObject`] under this context's `(origin_lineage_id, key_epoch, dek)`.
     pub fn seal_root(&self, root: &RootObject) -> Result<(CasDigest, Vec<u8>)> {
         EncryptedRootEnvelope::seal_root(root, self.origin_lineage_id, self.key_epoch, &self.dek)
+    }
+
+    /// Seal a [`RootObject`] with explicit per-subvolume child tree levels under this context's
+    /// `(origin_lineage_id, key_epoch, dek)`.
+    pub fn seal_root_with_levels(
+        &self,
+        root: &RootObject,
+        subvol_levels: &BTreeMap<String, u8>,
+    ) -> Result<(CasDigest, Vec<u8>)> {
+        EncryptedRootEnvelope::seal_root_with_levels(
+            root,
+            subvol_levels,
+            self.origin_lineage_id,
+            self.key_epoch,
+            &self.dek,
+        )
     }
 }
 
@@ -280,7 +297,7 @@ pub fn derive_pack_key(
     key_epoch: KeyEpoch,
     pack_salt: &[u8; PACK_ENC_SALT_BYTES as usize],
 ) -> Result<Zeroizing<[u8; 32]>> {
-    if key_epoch < KEY_EPOCH_INITIAL {
+    if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
         return Err(Errno::EINVAL);
     }
     Ok(Zeroizing::new(pqc_common::hkdf_sha384_derive::<32>(
@@ -602,6 +619,16 @@ impl VolumeCryptoContext {
         }
     }
 
+    /// Locked encrypted context (`mode == Encrypted`, no keyring/DEKs). Callers MUST fail closed
+    /// with `Errno::EACCES` before consulting any cached plaintext node, data block, or overlay.
+    pub const fn locked_encrypted() -> Self {
+        Self {
+            mode: VolumeEncryptionMode::Encrypted,
+            active_write: None,
+            keyring: None,
+        }
+    }
+
     /// Encrypted read-write context validating `origin_lineage_id != 0`, `key_epoch >= 1`, and
     /// that `keyring` holds the active write DEK.
     pub fn encrypted_rw(
@@ -644,6 +671,12 @@ impl VolumeCryptoContext {
 
     pub const fn is_encrypted(&self) -> bool {
         self.mode.is_encrypted()
+    }
+
+    /// Returns `true` when this context represents a locked encrypted mount (`mode == Encrypted`
+    /// with `keyring == None`).
+    pub const fn is_locked(&self) -> bool {
+        self.mode.is_encrypted() && self.keyring.is_none()
     }
 
     /// Return the active [`PackEncryptionCtx`] for sealing new nodes/roots/packs, or `Ok(None)`
@@ -689,6 +722,18 @@ impl VolumeCryptoContext {
         match self.active_pack_ctx()? {
             None => root.encode(),
             Some(ctx) => ctx.seal_root(root),
+        }
+    }
+
+    /// Encode a volume [`RootObject`] declaring exact per-subvolume child tree levels (`0..=254`).
+    pub fn encode_root_with_levels(
+        &self,
+        root: &RootObject,
+        subvol_levels: &BTreeMap<String, u8>,
+    ) -> Result<(CasDigest, Vec<u8>)> {
+        match self.active_pack_ctx()? {
+            None => root.encode(),
+            Some(ctx) => ctx.seal_root_with_levels(root, subvol_levels),
         }
     }
 
@@ -797,7 +842,7 @@ pub fn derive_keyring_key(
     wrapping_lineage: LineageId,
     wrapping_epoch: KeyEpoch,
 ) -> Result<Zeroizing<[u8; 32]>> {
-    if wrapping_epoch < KEY_EPOCH_INITIAL {
+    if wrapping_lineage.is_zero() || wrapping_epoch < KEY_EPOCH_INITIAL {
         return Err(Errno::EINVAL);
     }
     Ok(Zeroizing::new(pqc_common::hkdf_sha384_derive::<32>(
@@ -834,15 +879,15 @@ impl LineageKeyring {
         self.entries.is_empty()
     }
 
-    /// Insert or replace a DEK for `(lineage, epoch)`. Rejects `epoch == 0` with `Errno::EINVAL`
-    /// and growth beyond [`KEYRING_MAX_ENTRIES`] with `Errno::ENOSPC`.
+    /// Insert or replace a DEK for `(lineage, epoch)`. Rejects `LineageId::ZERO` or `epoch == 0`
+    /// with `Errno::EINVAL` and growth beyond [`KEYRING_MAX_ENTRIES`] with `Errno::ENOSPC`.
     pub fn insert(
         &mut self,
         lineage: LineageId,
         epoch: KeyEpoch,
         dek: VolumeDek,
     ) -> Result<Option<VolumeDek>> {
-        if epoch < KEY_EPOCH_INITIAL {
+        if lineage.is_zero() || epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         let key = (lineage, epoch);
@@ -854,7 +899,7 @@ impl LineageKeyring {
 
     /// Look up the DEK for `(lineage, epoch)`.
     pub fn get(&self, lineage: &LineageId, epoch: KeyEpoch) -> Option<&VolumeDek> {
-        if epoch < KEY_EPOCH_INITIAL {
+        if lineage.is_zero() || epoch < KEY_EPOCH_INITIAL {
             return None;
         }
         self.entries.get(&(*lineage, epoch))
@@ -928,7 +973,7 @@ impl LineageKeyring {
         wrapping_epoch: KeyEpoch,
         wrapping_dek: &VolumeDek,
     ) -> Result<Vec<u8>> {
-        if wrapping_epoch < KEY_EPOCH_INITIAL {
+        if wrapping_lineage.is_zero() || wrapping_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         if self.entries.len() > KEYRING_MAX_ENTRIES {
@@ -940,7 +985,7 @@ impl LineageKeyring {
         let count = u32::try_from(self.entries.len()).map_err(|_| Errno::E2BIG)?;
         pt.extend_from_slice(&count.to_be_bytes());
         for ((lineage, epoch), dek) in &self.entries {
-            if *epoch < KEY_EPOCH_INITIAL {
+            if lineage.is_zero() || *epoch < KEY_EPOCH_INITIAL {
                 return Err(Errno::EINVAL);
             }
             pt.extend_from_slice(lineage.as_slice());
@@ -981,7 +1026,7 @@ impl LineageKeyring {
         wrapping_epoch: KeyEpoch,
         wrapping_dek: &VolumeDek,
     ) -> Result<Self> {
-        if wrapping_epoch < KEY_EPOCH_INITIAL {
+        if wrapping_lineage.is_zero() || wrapping_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         if bytes.len() < KEYRING_FIXED_HEADER_BYTES + 4 + ENVELOPE_TAG_BYTES
@@ -1037,6 +1082,9 @@ impl LineageKeyring {
             let lineage =
                 LineageId::from_slice(&pt[cursor..cursor + LineageId::LEN]).map_err(|_| Errno::EIO)?;
             cursor += LineageId::LEN;
+            if lineage.is_zero() {
+                return Err(Errno::EIO);
+            }
             let epoch = u32::from_be_bytes(
                 pt[cursor..cursor + 4]
                     .try_into()
@@ -1129,7 +1177,7 @@ pub fn derive_node_key(
     origin_lineage_id: LineageId,
     key_epoch: KeyEpoch,
 ) -> Result<Zeroizing<[u8; 32]>> {
-    if key_epoch < KEY_EPOCH_INITIAL {
+    if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
         return Err(Errno::EINVAL);
     }
     Ok(Zeroizing::new(pqc_common::hkdf_sha384_derive::<32>(
@@ -1281,6 +1329,9 @@ fn parse_outer_envelope_ref(bytes: &[u8]) -> Result<ParsedEnvelopeRef<'_>> {
     }
     let kind = EnvelopeKind::from_u8(bytes[5])?;
     let origin_lineage_id = LineageId::from_slice(&bytes[6..22]).map_err(|_| Errno::EIO)?;
+    if origin_lineage_id.is_zero() {
+        return Err(Errno::EIO);
+    }
     let key_epoch = u32::from_be_bytes([bytes[22], bytes[23], bytes[24], bytes[25]]);
     if key_epoch < KEY_EPOCH_INITIAL {
         return Err(Errno::EIO);
@@ -1462,6 +1513,9 @@ impl EncryptedNodeEnvelope {
         if self.version != ENVELOPE_VERSION {
             return Err(Errno::EPROTONOSUPPORT);
         }
+        if self.origin_lineage_id.is_zero() {
+            return Err(Errno::EIO);
+        }
         validate_outer_invariants(
             self.kind,
             self.key_epoch,
@@ -1567,7 +1621,7 @@ impl EncryptedNodeEnvelope {
         key_epoch: KeyEpoch,
         dek: &VolumeDek,
     ) -> Result<(CasDigest, Vec<u8>)> {
-        if key_epoch < KEY_EPOCH_INITIAL {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         let (node_level, outer_edges, outer_blocks, pt) = encode_inner_node(node)?;
@@ -1632,7 +1686,7 @@ impl EncryptedNodeEnvelope {
         expected_epoch: KeyEpoch,
         dek: &VolumeDek,
     ) -> Result<Node> {
-        if expected_epoch < KEY_EPOCH_INITIAL {
+        if expected_lineage.is_zero() || expected_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         if bytes.len() > ENVELOPE_MAX_BYTES
@@ -1747,7 +1801,7 @@ impl EncryptedRootEnvelope {
         key_epoch: KeyEpoch,
         dek: &VolumeDek,
     ) -> Result<(CasDigest, Vec<u8>)> {
-        if key_epoch < KEY_EPOCH_INITIAL {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         let (outer_edges, pt) = encode_inner_root(root, None)?;
@@ -1765,7 +1819,7 @@ impl EncryptedRootEnvelope {
         key_epoch: KeyEpoch,
         dek: &VolumeDek,
     ) -> Result<(CasDigest, Vec<u8>)> {
-        if key_epoch < KEY_EPOCH_INITIAL {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
             return Err(Errno::EINVAL);
         }
         let (outer_edges, pt) = encode_inner_root(root, Some(subvol_levels))?;
@@ -2004,7 +2058,8 @@ fn prepare_node_tables_and_size(
             }
             child_digests.sort_unstable();
             child_digests.dedup();
-            if child_digests.len() > ENVELOPE_MAX_NODE_EDGES {
+            // Reject distinct internal separator keys pointing to the same child node.
+            if child_digests.len() != entries.len() || child_digests.len() > ENVELOPE_MAX_NODE_EDGES {
                 return Err(Errno::EIO);
             }
             let outer_edges = child_digests
@@ -2201,6 +2256,9 @@ fn decode_inner_node(
             }
             let &(child, edge_level) = outer_edges.get(idx).ok_or(Errno::EIO)?;
             if edge_level != expected_child_level {
+                return Err(Errno::EIO);
+            }
+            if used_edges[idx] {
                 return Err(Errno::EIO);
             }
             used_edges[idx] = true;
@@ -2598,6 +2656,7 @@ mod tests {
         let epoch = 2;
         let dek = test_dek(0x44);
         let child_hi = CasDigest([0xf0; 48]);
+        let child_mid = CasDigest([0x80; 48]);
         let child_lo = CasDigest([0x10; 48]);
         let internal = Node::Internal {
             level: 2,
@@ -2612,7 +2671,7 @@ mod tests {
                 },
                 InternalEntry {
                     key: TreeKey::inode_item(99),
-                    child: child_hi, // duplicate child pointer deduplicates cleanly
+                    child: child_mid,
                 },
             ],
         };
@@ -2626,7 +2685,10 @@ mod tests {
         assert_eq!(nmeta.kind, EnvelopeKind::Node);
         assert_eq!(nmeta.node_level, 2);
         assert_eq!(nmeta.storage_node_kind(), 2);
-        assert_eq!(nmeta.outer_edges, vec![(child_lo, 1), (child_hi, 1)]);
+        assert_eq!(
+            nmeta.outer_edges,
+            vec![(child_lo, 1), (child_mid, 1), (child_hi, 1)]
+        );
         assert!(nmeta.outer_blocks.is_empty());
 
         let (dec_node, _) = EncryptedNodeEnvelope::open_node(&nd, &nbytes, &dek).unwrap();
@@ -3127,5 +3189,146 @@ mod tests {
             open_encrypted_pack_block_verified(&ctx, &d1, Some(0), f0, 0, &p0),
             Err(Errno::EIO)
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_internal_separator_child_index() {
+        let lineage = test_lineage(0x41);
+        let epoch = 1;
+        let dek = test_dek(0x42);
+        let child_lo = CasDigest([0x10; 48]);
+        let child_hi = CasDigest([0x20; 48]);
+
+        // Encoder rejects two distinct separator keys pointing to the same child digest.
+        let dup_node = Node::Internal {
+            level: 1,
+            entries: vec![
+                InternalEntry {
+                    key: TreeKey::inode_item(1),
+                    child: child_lo,
+                },
+                InternalEntry {
+                    key: TreeKey::inode_item(2),
+                    child: child_hi,
+                },
+                InternalEntry {
+                    key: TreeKey::inode_item(3),
+                    child: child_lo,
+                },
+            ],
+        };
+        assert_eq!(
+            EncryptedNodeEnvelope::seal_node(&dup_node, lineage, epoch, &dek),
+            Err(Errno::EIO)
+        );
+
+        // Forged authenticated inner payload with 3 distinct keys pointing to indices [0, 1, 0]
+        // (so every declared outer edge IS referenced, yet index 0 is duplicated) MUST fail decode!
+        let mut pt = Vec::new();
+        pt.push(1u8); // level
+        pt.push(0u8); // flags
+        pt.extend_from_slice(&3u32.to_be_bytes()); // count = 3
+        for (ino, idx) in [(1u64, 0u16), (2u64, 1u16), (3u64, 0u16)] {
+            pt.extend_from_slice(&ino.to_be_bytes());
+            pt.push(crate::KIND_INODE_ITEM);
+            pt.extend_from_slice(&0u16.to_be_bytes());
+            pt.extend_from_slice(&idx.to_be_bytes());
+        }
+        let outer_edges = vec![(child_lo, 0u8), (child_hi, 0u8)];
+        let (d, raw) = forge_raw_envelope(
+            EnvelopeKind::Node,
+            lineage,
+            epoch,
+            1,
+            &outer_edges,
+            &[],
+            &pt,
+            &dek,
+        );
+        assert_eq!(
+            EncryptedNodeEnvelope::open_node(&d, &raw, &dek),
+            Err(Errno::EIO)
+        );
+    }
+
+    #[test]
+    fn rejects_zero_lineage_in_cowe_seal_parse_and_keyring() {
+        let zero = LineageId::ZERO;
+        let epoch = 1;
+        let dek = test_dek(0x55);
+        let leaf = Node::empty_leaf();
+        let root = RootObject {
+            format_version: COWFS_FORMAT_VERSION,
+            features: ROOT_FEATURE_ACCOUNTING,
+            volume_uuid: "vol-zero".into(),
+            subvols: BTreeMap::new(),
+            next_ino: 2,
+            generation: 1,
+            parent_root: None,
+            allocated_bytes: 0,
+            inode_count: 1,
+        };
+        let levels = BTreeMap::new();
+
+        assert_eq!(
+            EncryptedNodeEnvelope::seal_node(&leaf, zero, epoch, &dek),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            EncryptedRootEnvelope::seal_root(&root, zero, epoch, &dek),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            EncryptedRootEnvelope::seal_root_with_levels(&root, &levels, zero, epoch, &dek),
+            Err(Errno::EINVAL)
+        );
+        assert!(PackEncryptionCtx::new(zero, epoch, dek.clone()).is_err());
+        assert!(derive_node_key(&dek, zero, epoch).is_err());
+        assert!(derive_pack_key(&dek, zero, epoch, &[0x11; 32]).is_err());
+        assert!(derive_keyring_key(&dek, zero, epoch).is_err());
+
+        let mut kr = LineageKeyring::new();
+        assert_eq!(kr.insert(zero, epoch, dek.clone()), Err(Errno::EINVAL));
+        assert!(kr.get(&zero, epoch).is_none());
+        assert_eq!(kr.seal_keyring(zero, epoch, &dek), Err(Errno::EINVAL));
+        assert_eq!(
+            LineageKeyring::open_keyring(&[0u8; 64], zero, epoch, &dek),
+            Err(Errno::EINVAL)
+        );
+
+        // Forge raw COWE v2 bytes with reserved all-zero origin_lineage_id and verify parsers reject it.
+        let valid_lineage = test_lineage(0x66);
+        let (_, mut bytes) =
+            EncryptedNodeEnvelope::seal_node(&leaf, valid_lineage, epoch, &dek).unwrap();
+        bytes[6..22].fill(0);
+        let forged_digest = sha384(&bytes);
+        assert_eq!(inspect_outer_envelope(&bytes), Err(Errno::EIO));
+        assert_eq!(
+            inspect_outer_envelope_verified(&forged_digest, &bytes),
+            Err(Errno::EIO)
+        );
+        assert_eq!(
+            EncryptedNodeEnvelope::decode_unverified(&bytes),
+            Err(Errno::EIO)
+        );
+        assert_eq!(
+            EncryptedNodeEnvelope::open_node(&forged_digest, &bytes, &dek),
+            Err(Errno::EIO)
+        );
+        assert_eq!(
+            EncryptedNodeEnvelope::open_node_with_expected_key(
+                &forged_digest,
+                &bytes,
+                zero,
+                epoch,
+                &dek,
+            ),
+            Err(Errno::EINVAL)
+        );
+        // Locked context predicate check.
+        let locked = VolumeCryptoContext::locked_encrypted();
+        assert!(locked.is_encrypted());
+        assert!(locked.is_locked());
+        assert!(!VolumeCryptoContext::public_unencrypted().is_locked());
     }
 }

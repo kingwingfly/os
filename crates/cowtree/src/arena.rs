@@ -156,6 +156,16 @@ impl<V> LruPool<V> {
         self.order.clear();
         self.bytes = 0;
     }
+
+    fn clear_and_zeroize(&mut self, mut zeroize_val: impl FnMut(&mut V)) {
+        for (_, (_, _, mut val)) in self.entries.drain() {
+            if let Some(inner) = Rc::get_mut(&mut val) {
+                zeroize_val(inner);
+            }
+        }
+        self.order.clear();
+        self.bytes = 0;
+    }
 }
 
 /// Bounded three-pool storage cache arena (`tree_lru` + `clean_data` + `dirty` accounting).
@@ -252,6 +262,13 @@ impl Arena {
     pub fn clear_clean_caches(&mut self) {
         self.tree_lru.clear();
         self.clean_data.clear();
+    }
+
+    /// Drop and zeroize every uniquely-held decoded B+tree node and clean plaintext data block.
+    pub fn purge_and_zeroize_clean_caches(&mut self) {
+        use zeroize::Zeroize;
+        self.tree_lru.clear_and_zeroize(Node::zeroize_plaintext);
+        self.clean_data.clear_and_zeroize(|buf| buf.zeroize());
     }
 
     pub fn stats(&self) -> ArenaStats {

@@ -2820,7 +2820,7 @@ impl Kernel {
                     refresh: false,
                     remote: true,
                     takeover: false,
-                    tenant: Some(tenant),
+                    tenant: Some(tenant.clone()),
                     public_unencrypted: *public_unencrypted,
                 };
                 let (vblk, devfs, cowfs_ctx) = {
@@ -2831,11 +2831,83 @@ impl Kernel {
                         Rc::clone(&rt.cowfs_ctx),
                     )
                 };
+                let expected_public_root = if *public_unencrypted {
+                    let (instance, generation) = {
+                        let st = self.state.borrow();
+                        (st.instance_id.clone(), st.cloud_session_gen)
+                    };
+                    let ctx = match verified_cloud_context(&instance, &cs.page_token, cs.cloud_uid)
+                        .await
+                    {
+                        Ok(ctx) => ctx,
+                        Err(e) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::CloudAccessDenied,
+                                format!(
+                                    "Cannot verify catalog metadata for public_unencrypted sysroot {org_slug}/{namespace_slug}/{slug}."
+                                ),
+                                Some(e.to_string()),
+                                Some(root_spec_str),
+                                chosen_bls_entry.id.clone(),
+                            ));
+                        }
+                    };
+                    if self.state.borrow().cloud_session_gen != generation {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::CloudAccessDenied,
+                            format!(
+                                "Cloud session changed while verifying public_unencrypted sysroot {org_slug}/{namespace_slug}/{slug}."
+                            ),
+                            Some("cloud_session_gen mismatch".into()),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                    let Some(record) = ctx
+                        .sysroots
+                        .iter()
+                        .find(|r| r.id == sr_id && r.backing == abi::sysroot::SysrootBacking::Cowfs)
+                    else {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::CloudAccessDenied,
+                            format!(
+                                "Unregistered public_unencrypted remote sysroot {org_slug}/{namespace_slug}/{slug} rejected."
+                            ),
+                            Some(format!("missing registered cowfs sysroot '{sr_id}'")),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    };
+                    let allow_cmdline_sole_pin = custom_cmdline.is_none() && preset.is_none();
+                    match resolve_public_unencrypted_sysroot_pinned_root(
+                        &effective_cmdline,
+                        record,
+                        &vol_id,
+                        &tenant,
+                        allow_cmdline_sole_pin,
+                    ) {
+                        Ok(digest) => Some(digest),
+                        Err(detail) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::CloudAccessDenied,
+                                format!(
+                                    "Public unencrypted remote sysroot {org_slug}/{namespace_slug}/{slug} requires a verified pinned root digest."
+                                ),
+                                Some(detail),
+                                Some(root_spec_str),
+                                chosen_bls_entry.id.clone(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let remote_src = format!("remote:volume:{vol_id}");
-                match crate::remote_volume_bridge::mount_remote_cowfs(
+                match crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
                     (&remote_src, None),
                     &mount_opts,
                     mount_ro,
+                    expected_public_root,
                     (self.state.clone(), None, cred),
                     vblk,
                     devfs,
@@ -7127,6 +7199,114 @@ pub(crate) fn resolve_canonical_remote_cowfs_coords(
     Ok((canonical_vol_id, canonical_tenant))
 }
 
+fn parse_pinned_root_sha384(raw: &str, label: &str) -> std::result::Result<cowtree::CasDigest, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha384:").unwrap_or(trimmed);
+    let digest = cowtree::CasDigest::from_hex(hex)
+        .map_err(|_| format!("invalid SHA-384 root digest in {label}"))?;
+    if digest == cowtree::CasDigest::ZERO {
+        return Err(format!("all-zero SHA-384 root digest rejected in {label}"));
+    }
+    Ok(digest)
+}
+
+/// Extract and cross-check the mandatory pinned immutable SHA-384 root digest for a
+/// `RootTarget::RemoteCowfs { public_unencrypted: true, .. }` boot (Wave E B3).
+///
+/// Fails closed if the sysroot catalog record does not match the canonical `(volume_id, tenant)`,
+/// if any supplied digest is malformed or all-zero, if catalog metadata and cmdline disagree, or
+/// if no verified pinned root digest is available. Caller overrides (`cmdline_override` /
+/// `boot_entry_override`) may NOT serve as the sole pin source (`allow_cmdline_sole_pin == false`).
+pub(crate) fn resolve_public_unencrypted_sysroot_pinned_root(
+    cmdline: &str,
+    record: &abi::sysroot::SysrootRecord,
+    canonical_vol_id: &str,
+    canonical_tenant: &str,
+    allow_cmdline_sole_pin: bool,
+) -> std::result::Result<cowtree::CasDigest, String> {
+    if record.backing != abi::sysroot::SysrootBacking::Cowfs {
+        return Err(format!(
+            "sysroot '{}' backing {:?} is not cowfs",
+            record.id, record.backing
+        ));
+    }
+    if let Some(ref vid) = record.volume_id
+        && !vid.is_empty()
+        && vid != canonical_vol_id
+    {
+        return Err(format!(
+            "catalog volume_id '{vid}' conflicts with canonical '{canonical_vol_id}'"
+        ));
+    }
+    if let Some(ref ten) = record.tenant
+        && !ten.is_empty()
+        && ten != canonical_tenant
+    {
+        return Err(format!(
+            "catalog tenant '{ten}' conflicts with canonical '{canonical_tenant}'"
+        ));
+    }
+
+    let mut catalog_pin: Option<cowtree::CasDigest> = None;
+    for key in ["os.root.sha384", "os.cowfs.root_sha384", "os.cowfs.pinned_root"] {
+        if let Some(raw) = record.labels.get(key) {
+            let parsed = parse_pinned_root_sha384(raw, key)?;
+            if let Some(prev) = catalog_pin
+                && prev != parsed
+            {
+                return Err(format!("conflicting pinned root digest in label '{key}'"));
+            }
+            catalog_pin = Some(parsed);
+        }
+    }
+
+    let mut cmdline_pin: Option<cowtree::CasDigest> = None;
+    for key in ["os.root.sha384", "rootdigest", "pinned_root"] {
+        if let Some(raw) = abi::boot::cmdline_param(cmdline, key) {
+            let parsed = parse_pinned_root_sha384(&raw, key)?;
+            if let Some(prev) = cmdline_pin
+                && prev != parsed
+            {
+                return Err(format!(
+                    "conflicting pinned root digest in cmdline parameter '{key}'"
+                ));
+            }
+            cmdline_pin = Some(parsed);
+        }
+    }
+    if let Some(rootflags) = abi::boot::cmdline_param(cmdline, "rootflags") {
+        for opt in rootflags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw) = opt.strip_prefix("pinned_root=") {
+                let parsed = parse_pinned_root_sha384(raw, "rootflags.pinned_root")?;
+                if let Some(prev) = cmdline_pin
+                    && prev != parsed
+                {
+                    return Err(
+                        "conflicting pinned root digest in rootflags pinned_root".to_string()
+                    );
+                }
+                cmdline_pin = Some(parsed);
+            }
+        }
+    }
+
+    match (catalog_pin, cmdline_pin) {
+        (Some(cat), Some(cmd)) if cat != cmd => Err(
+            "cmdline pinned root digest does not match verified catalog sysroot digest".to_string(),
+        ),
+        (Some(cat), _) => Ok(cat),
+        (None, Some(cmd)) if allow_cmdline_sole_pin => Ok(cmd),
+        (None, Some(_)) => Err(
+            "unverified cmdline/preset override cannot supply sole pinned root for public_unencrypted sysroot"
+                .to_string(),
+        ),
+        (None, None) => Err(
+            "missing pinned immutable SHA-384 root digest (os.root.sha384 / pinned_root) for public_unencrypted sysroot"
+                .to_string(),
+        ),
+    }
+}
+
 /// Resolve Stage 1 `/usr` DDI policy once (`BOOT-R2-P1-06`).
 ///
 /// Honors explicit `os.usr=none` unconditionally (never overridden by `/etc/fstab`), preserves
@@ -7992,5 +8172,147 @@ mod stage1_validation_tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(resp_ok.status, 201);
         assert_eq!(resp_ok.body["key"]["kid"], json!("k1"));
+    }
+
+    #[test]
+    fn b3_public_unencrypted_sysroot_requires_verified_pinned_root_digest() {
+        let digest_a = cowtree::CasDigest([0x1au8; 48]);
+        let digest_b = cowtree::CasDigest([0x2bu8; 48]);
+        let hex_a = digest_a.to_hex();
+        let hex_b = digest_b.to_hex();
+        let make_record = |labels: BTreeMap<String, String>| abi::sysroot::SysrootRecord {
+            id: "sr:acme:sys:base".into(),
+            org_id: "org:acme".into(),
+            org_slug: "acme".into(),
+            namespace_id: "ns:acme:sys".into(),
+            namespace_slug: "sys".into(),
+            slug: "base".into(),
+            display_name: "Base".into(),
+            backing: abi::sysroot::SysrootBacking::Cowfs,
+            tenant: Some("org-acme".into()),
+            volume_id: Some("sr_acme_sys_base".into()),
+            image_ref: None,
+            do_name: None,
+            labels,
+            created_by: 1,
+            created_at: 100,
+        };
+        let base_cmd = "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted";
+
+        // 1. No pinned digest anywhere -> fail closed!
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+                true,
+            )
+            .is_err()
+        );
+
+        // 2. Verified catalog label pins root digest cleanly (even with cmdline_override).
+        let mut labels_a = BTreeMap::new();
+        labels_a.insert("os.root.sha384".into(), format!("sha384:{hex_a}"));
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(labels_a.clone()),
+                "sr_acme_sys_base",
+                "org-acme",
+                false,
+            )
+            .unwrap(),
+            digest_a
+        );
+
+        // 3. Matching catalog label + cmdline pin succeeds; mismatch fails closed!
+        let cmd_a = format!("{base_cmd} os.root.sha384={hex_a}");
+        let cmd_b = format!("{base_cmd} os.root.sha384={hex_b}");
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &cmd_a,
+                &make_record(labels_a.clone()),
+                "sr_acme_sys_base",
+                "org-acme",
+                false,
+            )
+            .unwrap(),
+            digest_a
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &cmd_b,
+                &make_record(labels_a),
+                "sr_acme_sys_base",
+                "org-acme",
+                true,
+            )
+            .is_err()
+        );
+
+        // 4. ESP BLS cmdline pin accepted when no override, rejected when unverified override!
+        let rf_cmd = format!(
+            "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted,pinned_root={hex_a}"
+        );
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+                true,
+            )
+            .unwrap(),
+            digest_a
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+                false,
+            )
+            .is_err()
+        );
+
+        // 5. All-zero digest, malformed digest, and conflicting volume_id all rejected!
+        let mut zero_lbl = BTreeMap::new();
+        zero_lbl.insert("os.root.sha384".into(), "00".repeat(48));
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(zero_lbl),
+                "sr_acme_sys_base",
+                "org-acme",
+                true,
+            )
+            .is_err()
+        );
+        let mut bad_lbl = BTreeMap::new();
+        bad_lbl.insert("os.root.sha384".into(), "not-a-digest".into());
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(bad_lbl),
+                "sr_acme_sys_base",
+                "org-acme",
+                true,
+            )
+            .is_err()
+        );
+        let mut ok_lbl = BTreeMap::new();
+        ok_lbl.insert("os.cowfs.pinned_root".into(), hex_a);
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(ok_lbl),
+                "sr_acme_sys_other",
+                "org-acme",
+                true,
+            )
+            .is_err()
+        );
     }
 }

@@ -95,6 +95,20 @@ impl TreeOverlay {
         self.bytes = 0;
     }
 
+    /// Remove and zeroize every staged plaintext key tail and value buffer in place.
+    pub fn clear_and_zeroize(&mut self) {
+        use zeroize::Zeroize;
+        for (mut key, mut val) in std::mem::take(&mut self.ops) {
+            key.ino = 0;
+            key.kind = 0;
+            key.tail.zeroize();
+            if let Some(ref mut bytes) = val {
+                bytes.zeroize();
+            }
+        }
+        self.bytes = 0;
+    }
+
     /// Merge `lower` underneath `self`, inserting entries from `lower` only when `self` does not
     /// already override the same key. Used when rolling back a failed committing transaction group
     /// underneath newer live mutations.
@@ -170,9 +184,17 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         }
     }
 
+    fn check_unlocked(&self) -> Result<()> {
+        if self.crypto.is_some_and(VolumeCryptoContext::is_locked) {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
     /// Load a node by digest from LRU cache or [`HeadStore`], verifying SHA-384 (and decrypting +
     /// validating Option 2 `COWE` v2 envelope when `crypto` is encrypted) before decode.
     pub async fn load_node(&self, digest: &Digest) -> Result<Rc<Node>> {
+        self.check_unlocked()?;
         if let Some(hit) = self.arena.borrow_mut().get_node(digest) {
             return Ok(hit);
         }
@@ -191,6 +213,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
 
     /// Point lookup in the committed tree at `root`.
     pub async fn get(&self, root: &Digest, key: &TreeKey) -> Result<Option<Vec<u8>>> {
+        self.check_unlocked()?;
         let mut cur = *root;
         loop {
             let node = self.load_node(&cur).await?;
@@ -220,6 +243,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         overlay: &TreeOverlay,
         key: &TreeKey,
     ) -> Result<Option<Vec<u8>>> {
+        self.check_unlocked()?;
         if let Some(staged) = overlay.get(key) {
             return Ok(staged.map(|v| v.to_vec()));
         }
@@ -233,6 +257,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         min_key: &TreeKey,
         max_key: &TreeKey,
     ) -> Result<Option<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
         if min_key > max_key {
             return Ok(None);
         }
@@ -271,6 +296,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         min_key: &TreeKey,
         upper_excl: &TreeKey,
     ) -> Result<Option<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
         if min_key >= upper_excl {
             return Ok(None);
         }
@@ -345,6 +371,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         min_key: &TreeKey,
         max_key: &TreeKey,
     ) -> Result<Option<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
         if min_key > max_key {
             return Ok(None);
         }
@@ -395,6 +422,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         end_key_excl: &TreeKey,
         limit: usize,
     ) -> Result<Vec<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
         if limit == 0 || start_key >= end_key_excl {
             return Ok(Vec::new());
         }
@@ -482,6 +510,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         end_key_excl: &TreeKey,
         limit: usize,
     ) -> Result<Vec<(TreeKey, Vec<u8>)>> {
+        self.check_unlocked()?;
         if limit == 0 || start_key >= end_key_excl {
             return Ok(Vec::new());
         }
@@ -581,6 +610,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         root: &Digest,
         ops: &[(TreeKey, Option<Vec<u8>>)],
     ) -> Result<(Digest, Vec<(Digest, Vec<u8>)>)> {
+        self.check_unlocked()?;
         if ops.is_empty() {
             return Ok((*root, Vec::new()));
         }

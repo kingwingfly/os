@@ -157,10 +157,8 @@ impl<T: RemoteVolumeTransport + 'static> LiveCryptoHandle for WeakCowFsCryptoHan
     }
 
     fn lock_crypto(&self) {
-        if let Some(fs) = self.0.upgrade()
-            && fs.crypto().is_some_and(|c| c.is_encrypted())
-        {
-            fs.set_crypto(locked_encrypted_context());
+        if let Some(fs) = self.0.upgrade() {
+            fs.lock_and_purge_plaintext_caches();
         }
     }
 }
@@ -174,17 +172,10 @@ thread_local! {
     static VOLUME_CRYPTO_CACHE: RefCell<HashMap<String, VolumeCryptoContext>> =
         RefCell::new(HashMap::new());
     /// Live encrypted `CowFs` mounts tracked by weak reference so `clear_volume_key_material()`
-    /// immediately drops their `Arc<LineageKeyring>` and locks them fail-closed (`Errno::EACCES`).
+    /// immediately drops their `Arc<LineageKeyring>` and purges plaintext caches fail-closed
+    /// (`Errno::EACCES`).
     static ACTIVE_ENCRYPTED_MOUNTS: RefCell<HashMap<usize, Box<dyn LiveCryptoHandle>>> =
         RefCell::new(HashMap::new());
-}
-
-fn locked_encrypted_context() -> VolumeCryptoContext {
-    VolumeCryptoContext {
-        mode: VolumeEncryptionMode::Encrypted,
-        active_write: None,
-        keyring: None,
-    }
 }
 
 fn current_volume_key_epoch() -> u64 {
@@ -1031,6 +1022,7 @@ fn validate_and_collect_recipients(
     Ok(recipients.into_iter().collect())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn wrap_dek_for_members(
     vault: &dyn VolumeVaultHost,
     volume: &str,
@@ -1207,6 +1199,7 @@ struct ResolvedMountCrypto {
     meta: VolumeEncryptionMeta,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_keyring_from_wraps(
     vault: &dyn VolumeVaultHost,
     volume: &str,
@@ -1238,7 +1231,7 @@ async fn open_keyring_from_wraps(
                             && w.key_epoch != primary_wrap.key_epoch
                     })
                     .collect();
-                candidates.sort_by(|a, b| b.key_epoch.cmp(&a.key_epoch));
+                candidates.sort_by_key(|a| std::cmp::Reverse(a.key_epoch));
                 let mut opened = None;
                 for cand in candidates {
                     let cand_dek = unwrap_checked(
@@ -1300,39 +1293,77 @@ async fn open_keyring_from_wraps(
     Ok(keyring)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn init_epoch_one_on_empty_volume<T: RemoteVolumeTransport>(
     store: &RemoteVolumeStore<T>,
     vault: &dyn VolumeVaultHost,
     volume: &VolumeId,
+    head: &cowtree::VolumeHead,
     identity: &PublicVolumeIdentity,
     meta: &VolumeEncryptionMeta,
     writer_mode: WriterMode,
     mut base_keyring: LineageKeyring,
+    allow_verified_ancestor_root: bool,
     start_key_epoch: u64,
 ) -> vfs::Result<ResolvedMountCrypto> {
+    if head.epoch != 0 {
+        return Err(Errno::EACCES);
+    }
+    if head.root != cowtree::CasDigest::ZERO {
+        if !allow_verified_ancestor_root {
+            return Err(Errno::EACCES);
+        }
+        // Only a freshly forked child whose inherited genesis root is sealed under an ancestor
+        // lineage already unwrapped in `base_keyring` may initialize its fresh write lineage.
+        let raw_root = store.get_node(&head.root).await?;
+        if current_volume_key_epoch() != start_key_epoch {
+            return Err(Errno::EACCES);
+        }
+        if !cowtree::is_encrypted_envelope(&raw_root) {
+            return Err(Errno::EACCES);
+        }
+        let outer = cowtree::inspect_outer_envelope_verified(&head.root, &raw_root)?;
+        if outer.kind != cowtree::EnvelopeKind::RootObject
+            || outer.origin_lineage_id == meta.origin_lineage_id
+            || !meta.ancestor_lineages.contains(&outer.origin_lineage_id)
+            || !base_keyring.contains(&outer.origin_lineage_id, outer.key_epoch)
+        {
+            return Err(Errno::EACCES);
+        }
+    }
+    let target_epoch = if allow_verified_ancestor_root
+        && (meta.rekey_required || meta.min_write_epoch > KEY_EPOCH_INITIAL)
+    {
+        meta.key_epoch
+            .checked_add(1)
+            .ok_or(Errno::EINVAL)?
+            .max(meta.min_write_epoch)
+    } else {
+        KEY_EPOCH_INITIAL
+    };
     let dek = VolumeDek::generate()?;
     insert_keyring_checked(
         &mut base_keyring,
         meta.origin_lineage_id,
-        KEY_EPOCH_INITIAL,
+        target_epoch,
         dek.clone(),
     )?;
     let sealed_keyring =
-        base_keyring.seal_keyring(meta.origin_lineage_id, KEY_EPOCH_INITIAL, &dek)?;
+        base_keyring.seal_keyring(meta.origin_lineage_id, target_epoch, &dek)?;
     let wraps = wrap_dek_for_members(
         vault,
         &volume.0,
         identity,
         meta.origin_lineage_id,
-        KEY_EPOCH_INITIAL,
+        target_epoch,
         &dek,
         start_key_epoch,
-        true,
+        !allow_verified_ancestor_root,
     )
     .await?;
     let update = KeyEpochUpdate {
         origin_lineage_id: meta.origin_lineage_id,
-        new_key_epoch: KEY_EPOCH_INITIAL,
+        new_key_epoch: target_epoch,
         wraps,
         sealed_keyring,
     };
@@ -1340,26 +1371,48 @@ async fn init_epoch_one_on_empty_volume<T: RemoteVolumeTransport>(
     if current_volume_key_epoch() != start_key_epoch {
         return Err(Errno::EACCES);
     }
-    let updated_meta = match store
-        .init_volume_mode(VolumeEncryptionMode::Encrypted, Some(update.clone()))
-        .await
-    {
-        Ok(m) => m,
-        Err(Errno::EEXIST | Errno::EINVAL) => {
-            // Mode row already exists without wraps; initialize epoch 1 via `RotateKeyEpoch`
-            // under a temporary writer lease.
-            let lease = store.acquire_writer(volume, writer_mode).await?;
-            let fence = Fence::from(&lease.head);
-            let res = store.rotate_key_epoch(fence, update).await;
+    let updated_meta = if allow_verified_ancestor_root {
+        let lease = store.acquire_writer(volume, writer_mode).await?;
+        if current_volume_key_epoch() != start_key_epoch
+            || lease.head.epoch != 0
+            || lease.head.root != head.root
+        {
             let _ = store.release_writer(lease).await;
-            res?
+            return Err(Errno::EACCES);
         }
-        Err(e) => return Err(e),
+        let fence = Fence::from(&lease.head);
+        let res = store.rotate_key_epoch(fence, update).await;
+        let _ = store.release_writer(lease).await;
+        res?
+    } else {
+        match store
+            .init_volume_mode(VolumeEncryptionMode::Encrypted, Some(update.clone()))
+            .await
+        {
+            Ok(m) => m,
+            Err(Errno::EEXIST | Errno::EINVAL) => {
+                // Mode row already exists without wraps; re-check under writer lease that the
+                // volume is still genuinely empty before registering epoch 1.
+                let lease = store.acquire_writer(volume, writer_mode).await?;
+                if current_volume_key_epoch() != start_key_epoch
+                    || lease.head.epoch != 0
+                    || lease.head.root != cowtree::CasDigest::ZERO
+                {
+                    let _ = store.release_writer(lease).await;
+                    return Err(Errno::EACCES);
+                }
+                let fence = Fence::from(&lease.head);
+                let res = store.rotate_key_epoch(fence, update).await;
+                let _ = store.release_writer(lease).await;
+                res?
+            }
+            Err(e) => return Err(e),
+        }
     };
     updated_meta.validate().map_err(|_| Errno::EIO)?;
     if updated_meta.mode != VolumeEncryptionMode::Encrypted
         || updated_meta.origin_lineage_id != meta.origin_lineage_id
-        || updated_meta.key_epoch != KEY_EPOCH_INITIAL
+        || updated_meta.key_epoch != target_epoch
     {
         return Err(Errno::EIO);
     }
@@ -1433,9 +1486,12 @@ async fn resolve_mount_crypto<T: RemoteVolumeTransport>(
                 .collect();
 
             if my_wraps.is_empty() {
+                // Only initialize a fresh epoch-1 DEK when the volume is genuinely empty
+                // (`epoch == 0 && root == ZERO`); NEVER overwrite a wrap-less non-zero root!
                 if !effective_ro
                     && wraps.is_empty()
                     && head.epoch == 0
+                    && head.root == cowtree::CasDigest::ZERO
                     && fresh_meta.key_epoch == KEY_EPOCH_INITIAL
                     && fresh_meta.ancestor_lineages.is_empty()
                 {
@@ -1443,10 +1499,12 @@ async fn resolve_mount_crypto<T: RemoteVolumeTransport>(
                         store,
                         vault,
                         volume,
+                        head,
                         &identity,
                         &fresh_meta,
                         writer_mode,
                         LineageKeyring::new(),
+                        false,
                         start_key_epoch,
                     )
                     .await;
@@ -1553,7 +1611,7 @@ async fn resolve_mount_crypto<T: RemoteVolumeTransport>(
                     .copied()
                     .filter(|w| fresh_meta.ancestor_lineages.contains(&w.origin_lineage_id))
                     .collect();
-                anc_wraps.sort_by(|a, b| b.key_epoch.cmp(&a.key_epoch));
+                anc_wraps.sort_by_key(|a| std::cmp::Reverse(a.key_epoch));
                 if let Some(&anc) = anc_wraps.first() {
                     let anc_dek = unwrap_checked(
                         vault,
@@ -1590,10 +1648,12 @@ async fn resolve_mount_crypto<T: RemoteVolumeTransport>(
                             store,
                             vault,
                             volume,
+                            head,
                             &identity,
                             &fresh_meta,
                             writer_mode,
                             keyring,
+                            true,
                             start_key_epoch,
                         )
                         .await;
@@ -1788,25 +1848,71 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
         Ok(())
     }
 
-    async fn maybe_rotate_after_err(&self, err: Errno, attempt: usize) -> vfs::Result<bool> {
+    fn check_vault_epoch(&self, start_key_epoch: u64) -> vfs::Result<()> {
+        if self.encrypted
+            && (self.fs.crypto_is_locked() || current_volume_key_epoch() != start_key_epoch)
+        {
+            self.fs.lock_and_purge_plaintext_caches();
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
+    async fn maybe_rotate_after_err(
+        &self,
+        err: Errno,
+        attempt: usize,
+        start_key_epoch: u64,
+    ) -> vfs::Result<bool> {
+        self.check_vault_epoch(start_key_epoch)?;
         let saw_rekey = self.signal.take_rekey_needed() || self.store.last_rekey_required();
-        if err == Errno::EAGAIN && saw_rekey {
+        if matches!(err, Errno::EAGAIN | Errno::ESTALE) && saw_rekey {
             if !self.encrypted || self.read_only || attempt >= MAX_REKEY_RETRIES {
                 return Err(Errno::ESTALE);
             }
             self.rotate_or_refresh_epoch().await?;
+            self.check_vault_epoch(start_key_epoch)?;
             return Ok(true);
         }
         Ok(false)
     }
 
     pub(crate) async fn commit_tx_group(&self) -> vfs::Result<cowtree::VolumeHead> {
+        let start_key_epoch = current_volume_key_epoch();
         for attempt in 0..=MAX_REKEY_RETRIES {
+            self.check_vault_epoch(start_key_epoch)?;
             self.signal.take_rekey_needed();
-            match self.fs.commit_tx_group().await {
+            let res = self.fs.commit_tx_group().await;
+            self.check_vault_epoch(start_key_epoch)?;
+            match res {
                 Ok(head) => return Ok(head),
                 Err(e) => {
-                    if !self.maybe_rotate_after_err(e, attempt).await? {
+                    if !self
+                        .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                        .await?
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Err(Errno::ESTALE)
+    }
+
+    pub(crate) async fn reap_orphans_after_open(&self) -> vfs::Result<usize> {
+        let start_key_epoch = current_volume_key_epoch();
+        for attempt in 0..=MAX_REKEY_RETRIES {
+            self.check_vault_epoch(start_key_epoch)?;
+            self.signal.take_rekey_needed();
+            let res = self.fs.reap_orphans_after_open().await;
+            self.check_vault_epoch(start_key_epoch)?;
+            match res {
+                Ok(reaped) => return Ok(reaped),
+                Err(e) => {
+                    if !self
+                        .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                        .await?
+                    {
                         return Err(e);
                     }
                 }
@@ -1819,13 +1925,14 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
         if self.encrypted
             && !self.read_only
             && !self.fs.is_closed()
+            && !self.fs.crypto_is_locked()
             && self.fs.ms_until_dirty_deadline().is_some()
         {
             self.commit_tx_group().await?;
         }
         let res = self.fs.close_clean().await;
         if res.is_ok() && self.encrypted {
-            self.fs.set_crypto(locked_encrypted_context());
+            self.fs.lock_and_purge_plaintext_caches();
         }
         res
     }
@@ -2048,7 +2155,16 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
         buf: &'a mut [u8],
         offset: u64,
     ) -> BoxFuture<'a, usize> {
-        self.fs.read_at(open, buf, offset)
+        Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
+            self.rekey.check_vault_epoch(start_key_epoch)?;
+            let res = self.fs.read_at(open, buf, offset).await;
+            if let Err(e) = self.rekey.check_vault_epoch(start_key_epoch) {
+                cowtree::zeroize_bytes(buf);
+                return Err(e);
+            }
+            res
+        })
     }
     fn write_at<'a>(
         &'a self,
@@ -2057,20 +2173,27 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
         at: WriteAt,
     ) -> BoxFuture<'a, Written> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
+            self.rekey.check_vault_epoch(start_key_epoch)?;
             let append_start = if matches!(at, WriteAt::End) {
-                self.fs.open_metadata(open).await.map(|m| m.size).ok()
+                let sz = self.fs.open_metadata(open).await.map(|m| m.size).ok();
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                sz
             } else {
                 None
             };
             let mut offset_in_buf = 0usize;
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
                 let slice = &buf[offset_in_buf..];
                 let target = match at {
                     WriteAt::Offset(off) => WriteAt::Offset(off + offset_in_buf as u64),
                     WriteAt::End => WriteAt::End,
                 };
-                match self.fs.write_at(open, slice, target).await {
+                let res = self.fs.write_at(open, slice, target).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(w) => {
                         let start_off = match at {
                             WriteAt::Offset(off) => off,
@@ -2082,21 +2205,27 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
                         });
                     }
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                         if let Some(start) = append_start
                             && let Ok(cur) = self.fs.open_metadata(open).await
-                            && cur.size > start
                         {
-                            let advanced = (cur.size - start) as usize;
-                            if advanced >= buf.len() {
-                                return Ok(Written {
-                                    offset: start,
-                                    len: buf.len(),
-                                });
+                            self.rekey.check_vault_epoch(start_key_epoch)?;
+                            if cur.size > start {
+                                let advanced = (cur.size - start) as usize;
+                                if advanced >= buf.len() {
+                                    return Ok(Written {
+                                        offset: start,
+                                        len: buf.len(),
+                                    });
+                                }
+                                offset_in_buf = advanced;
                             }
-                            offset_in_buf = advanced;
                         }
                     }
                 }
@@ -2109,12 +2238,20 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
     }
     fn sync_all<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.fs.sync_all(open).await {
+                let res = self.fs.sync_all(open).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2125,12 +2262,20 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
     }
     fn sync_data<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.fs.sync_data(open).await {
+                let res = self.fs.sync_data(open).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2175,12 +2320,17 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
     }
     fn release<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
                 self.rekey.signal.take_rekey_needed();
                 match self.fs.release(open).await {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2205,12 +2355,20 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
         dst_open: &'a OpenRef,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.fs.reflink(cred, src_open, dst_open).await {
+                let res = self.fs.reflink(cred, src_open, dst_open).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2221,12 +2379,20 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
     }
     fn clone_source<'a>(&'a self, open: &'a OpenRef) -> BoxFuture<'a, CloneSource> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.fs.clone_source(open).await {
+                let res = self.fs.clone_source(open).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(src) => return Ok(src),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2242,12 +2408,20 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
         range: abi::volume::FileCloneRangeReq,
     ) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.fs.reflink_range(src, dst, range.clone()).await {
+                let res = self.fs.reflink_range(src, dst, range).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2258,12 +2432,20 @@ impl<T: RemoteVolumeTransport + 'static> Filesystem for RekeyingRemoteFs<T> {
     }
     fn sync_fs<'a>(&'a self, cred: &'a Cred) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.fs.sync_fs(cred).await {
+                let res = self.fs.sync_fs(cred).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(()) => return Ok(()),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2327,12 +2509,20 @@ impl<T: RemoteVolumeTransport + 'static> VolumeDevice for RekeyingVolumeDevice<T
     }
     fn cowfs_snapshot<'a>(&'a self, req: &'a CowfsSnapshotReq) -> BoxFuture<'a, CowfsSnapshotResp> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.inner.cowfs_snapshot(req).await {
+                let res = self.inner.cowfs_snapshot(req).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(resp) => return Ok(resp),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2343,12 +2533,20 @@ impl<T: RemoteVolumeTransport + 'static> VolumeDevice for RekeyingVolumeDevice<T
     }
     fn cowfs_fork<'a>(&'a self, req: &'a CowfsForkReq) -> BoxFuture<'a, CowfsForkResp> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.inner.cowfs_fork(req).await {
+                let res = self.inner.cowfs_fork(req).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(resp) => return Ok(resp),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2365,12 +2563,20 @@ impl<T: RemoteVolumeTransport + 'static> VolumeDevice for RekeyingVolumeDevice<T
     }
     fn cowfs_subvol<'a>(&'a self, req: &'a CowfsSubvolReq) -> BoxFuture<'a, CowfsSubvolResp> {
         Box::pin(async move {
+            let start_key_epoch = current_volume_key_epoch();
             for attempt in 0..=MAX_REKEY_RETRIES {
+                self.rekey.check_vault_epoch(start_key_epoch)?;
                 self.rekey.signal.take_rekey_needed();
-                match self.inner.cowfs_subvol(req).await {
+                let res = self.inner.cowfs_subvol(req).await;
+                self.rekey.check_vault_epoch(start_key_epoch)?;
+                match res {
                     Ok(resp) => return Ok(resp),
                     Err(e) => {
-                        if !self.rekey.maybe_rotate_after_err(e, attempt).await? {
+                        if !self
+                            .rekey
+                            .maybe_rotate_after_err(e, attempt, start_key_epoch)
+                            .await?
+                        {
                             return Err(e);
                         }
                     }
@@ -2862,6 +3068,7 @@ pub(crate) async fn format_remote_cowfs_in_tenant(
     format_remote_cowfs_with_host(&store, &*vault, volume, &req).await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
     store: Rc<RemoteVolumeStore<T>>,
@@ -2878,9 +3085,46 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
     Rc<RekeyController<T>>,
     bool,
 )> {
+    open_remote_cowfs_with_host_pinned_root(
+        store,
+        vault,
+        rekey_signal,
+        volume,
+        pinned,
+        snapshot,
+        opts,
+        ro,
+        None,
+        base_cfg,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_remote_cowfs_with_host_pinned_root<T: RemoteVolumeTransport + 'static>(
+    store: Rc<RemoteVolumeStore<T>>,
+    vault: Rc<dyn VolumeVaultHost>,
+    rekey_signal: RekeySignal,
+    volume: VolumeId,
+    pinned: Option<cowtree::VolumeHead>,
+    snapshot: Option<&str>,
+    opts: &CowfsMountOptions,
+    ro: bool,
+    expected_root: Option<cowtree::CasDigest>,
+    base_cfg: impl Fn() -> CowFsConfig,
+) -> vfs::Result<(
+    Rc<CowFs<RemoteVolumeStore<T>, RemoteVolumeStore<T>>>,
+    Rc<RekeyController<T>>,
+    bool,
+)> {
     let is_snapshot_or_pinned = snapshot.is_some() || pinned.is_some();
     let effective_ro = ro || is_snapshot_or_pinned;
     if opts.public_unencrypted && !effective_ro {
+        return Err(Errno::EACCES);
+    }
+    if let Some(exp) = expected_root
+        && (exp == cowtree::CasDigest::ZERO || !effective_ro)
+    {
         return Err(Errno::EACCES);
     }
     let writer_mode = if opts.takeover {
@@ -2893,6 +3137,11 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
         Some(h) => h,
         None => store.read_head(&volume).await?,
     };
+    if let Some(exp) = expected_root
+        && initial_head.root != exp
+    {
+        return Err(Errno::EACCES);
+    }
     let mut resolved = resolve_mount_crypto(
         &store,
         &*vault,
@@ -2921,17 +3170,40 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
         }
     };
 
+    // For encrypted RW mounts, fence every async upload/staging/commit/rotate on `VOLUME_KEY_EPOCH`
+    // and defer crash-orphan reaping until AFTER `RekeyController` completes any pending rotation!
+    let mut caller_deferred_orphan_reap = false;
+    let build_open_cfg = |ctx: &VolumeCryptoContext, defer_flag: &mut bool| {
+        let cfg = base_cfg();
+        *defer_flag = cfg.defer_orphan_reap;
+        let cfg = cfg.with_crypto(ctx.clone());
+        if !effective_ro && ctx.is_encrypted() {
+            cfg.with_defer_orphan_reap(true)
+        } else {
+            cfg
+        }
+    };
+    if resolved.ctx.is_encrypted() {
+        store.set_write_fence(Rc::new(move || {
+            current_volume_key_epoch() == start_key_epoch
+        }));
+    }
+
+    let open_cfg = build_open_cfg(&resolved.ctx, &mut caller_deferred_orphan_reap);
     let fs = match CowFs::open(
         store.clone(),
         store.clone(),
         volume.clone(),
         build_open_mode(),
-        base_cfg().with_crypto(resolved.ctx.clone()),
+        open_cfg,
     )
     .await
     {
         Ok(fs) => Rc::new(fs),
         Err(Errno::EACCES) if resolved.ctx.is_encrypted() => {
+            if current_volume_key_epoch() != start_key_epoch {
+                return Err(Errno::EACCES);
+            }
             // Bounded single refresh if a concurrent writer rotated `key_epoch` mid-open.
             let latest_meta = store.get_encryption_meta().await?;
             latest_meta.validate().map_err(|_| Errno::EACCES)?;
@@ -2956,19 +3228,34 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
                 start_key_epoch,
             )
             .await?;
+            let retry_cfg = build_open_cfg(&resolved.ctx, &mut caller_deferred_orphan_reap);
             Rc::new(
                 CowFs::open(
                     store.clone(),
                     store.clone(),
                     volume.clone(),
                     build_open_mode(),
-                    base_cfg().with_crypto(resolved.ctx.clone()),
+                    retry_cfg,
                 )
                 .await?,
             )
         }
         Err(e) => return Err(e),
     };
+
+    if let Some(exp) = expected_root {
+        let opened_head = fs.current_head();
+        let mode_ok = !opts.public_unencrypted
+            || opened_head
+                .encryption
+                .as_ref()
+                .is_some_and(|m| m.mode == VolumeEncryptionMode::PublicUnencrypted);
+        if !fs.is_read_only() || opened_head.root != exp || !mode_ok {
+            fs.lock_and_purge_plaintext_caches();
+            let _ = fs.close_clean().await;
+            return Err(Errno::EACCES);
+        }
+    }
 
     let encrypted = resolved.ctx.is_encrypted();
     let rekey = Rc::new(RekeyController::new(
@@ -2983,7 +3270,7 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
 
     if encrypted {
         if current_volume_key_epoch() != start_key_epoch {
-            fs.set_crypto(locked_encrypted_context());
+            fs.lock_and_purge_plaintext_caches();
             let _ = fs.close_clean().await;
             return Err(Errno::EACCES);
         }
@@ -2991,7 +3278,7 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
             if opened_meta.validate().is_err()
                 || opened_meta.mode != VolumeEncryptionMode::Encrypted
             {
-                fs.set_crypto(locked_encrypted_context());
+                fs.lock_and_purge_plaintext_caches();
                 let _ = fs.close_clean().await;
                 return Err(Errno::EACCES);
             }
@@ -3002,7 +3289,7 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
                     || opened_meta.key_epoch > active_ep)
                 && let Err(e) = rekey.rotate_or_refresh_epoch().await
             {
-                fs.set_crypto(locked_encrypted_context());
+                fs.lock_and_purge_plaintext_caches();
                 let _ = fs.close_clean().await;
                 return Err(e);
             }
@@ -3011,7 +3298,7 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
                 || resolved.meta.min_write_epoch > resolved.meta.key_epoch)
             && let Err(e) = rekey.rotate_or_refresh_epoch().await
         {
-            fs.set_crypto(locked_encrypted_context());
+            fs.lock_and_purge_plaintext_caches();
             let _ = fs.close_clean().await;
             return Err(e);
         }
@@ -3023,12 +3310,26 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
         }
         if current_volume_key_epoch() != start_key_epoch {
             unregister_live_encrypted_mount(id, &volume.0);
-            fs.set_crypto(locked_encrypted_context());
+            fs.lock_and_purge_plaintext_caches();
             let _ = fs.close_clean().await;
             return Err(Errno::EACCES);
         }
         if !effective_ro {
             rekey_signal.set_intercept(true);
+            if !caller_deferred_orphan_reap
+                && let Err(e) = rekey.reap_orphans_after_open().await
+            {
+                unregister_live_encrypted_mount(id, &volume.0);
+                fs.lock_and_purge_plaintext_caches();
+                let _ = fs.close_clean().await;
+                return Err(e);
+            }
+            if current_volume_key_epoch() != start_key_epoch {
+                unregister_live_encrypted_mount(id, &volume.0);
+                fs.lock_and_purge_plaintext_caches();
+                let _ = fs.close_clean().await;
+                return Err(Errno::EACCES);
+            }
         }
     }
 
@@ -3036,9 +3337,24 @@ async fn open_remote_cowfs_with_host<T: RemoteVolumeTransport + 'static>(
 }
 
 pub(crate) async fn mount_remote_cowfs(
+    source_and_pinned: (&str, Option<cowtree::VolumeHead>),
+    opts: &CowfsMountOptions,
+    ro: bool,
+    caller: (Rc<RefCell<crate::State>>, Option<u32>, Cred),
+    vblk: Rc<VblkRegistry>,
+    devfs: Rc<BrowserDevFs>,
+    mounts: Rc<RefCell<crate::vfs_engine::CowfsMountContext>>,
+) -> vfs::Result<MountedFs> {
+    mount_remote_cowfs_pinned_root(source_and_pinned, opts, ro, None, caller, vblk, devfs, mounts)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn mount_remote_cowfs_pinned_root(
     (source, pinned): (&str, Option<cowtree::VolumeHead>),
     opts: &CowfsMountOptions,
     ro: bool,
+    expected_root: Option<cowtree::CasDigest>,
     caller: (Rc<RefCell<crate::State>>, Option<u32>, Cred),
     vblk: Rc<VblkRegistry>,
     devfs: Rc<BrowserDevFs>,
@@ -3063,6 +3379,11 @@ pub(crate) async fn mount_remote_cowfs(
     if opts.public_unencrypted && !effective_ro {
         return Err(Errno::EACCES);
     }
+    if let Some(exp) = expected_root
+        && (exp == cowtree::CasDigest::ZERO || !effective_ro)
+    {
+        return Err(Errno::EACCES);
+    }
     let (state, pid, cred) = caller;
     let rekey_signal = RekeySignal::new();
     let transport = BrowserVolumeTransport::derive(
@@ -3080,7 +3401,7 @@ pub(crate) async fn mount_remote_cowfs(
     let store = Rc::new(Store::new(volume_id.clone(), transport));
 
     let binder_slot: RefCell<Option<RemoteDirtyFlushBinder>> = RefCell::new(None);
-    let (fs, rekey, encrypted) = open_remote_cowfs_with_host(
+    let (fs, rekey, encrypted) = open_remote_cowfs_with_host_pinned_root(
         store,
         vault,
         rekey_signal,
@@ -3089,6 +3410,7 @@ pub(crate) async fn mount_remote_cowfs(
         snapshot,
         opts,
         ro,
+        expected_root,
         || {
             let cfg = CowFsConfig::remote(Rc::new(crate::cowfs_bridge::now_timespec))
                 .with_subvol(&opts.subvol);
@@ -3105,7 +3427,7 @@ pub(crate) async fn mount_remote_cowfs(
         Err(e) => {
             if encrypted {
                 unregister_live_encrypted_mount(id, &volume_id.0);
-                fs.set_crypto(locked_encrypted_context());
+                fs.lock_and_purge_plaintext_caches();
             }
             let _ = fs.close_clean().await;
             return Err(e);
@@ -3121,7 +3443,7 @@ pub(crate) async fn mount_remote_cowfs(
         let _ = vblk.detach(&name);
         if encrypted {
             unregister_live_encrypted_mount(id, &volume_id.0);
-            fs.set_crypto(locked_encrypted_context());
+            fs.lock_and_purge_plaintext_caches();
         }
         let _ = fs.close_clean().await;
         return Err(e);
@@ -3405,6 +3727,11 @@ mod tests {
         force_persistent_rekey_on_commit: bool,
         force_rekey_on_next_pack_put: bool,
         force_rekey_on_next_commit: bool,
+        force_lost_412_on_next_commit: bool,
+        rekey_aborted_ops: HashMap<[u8; 16], bool>,
+        lock_vault_on_next_pack_put: bool,
+        commit_rpc_count: usize,
+        mutate_root_on_pin_ro: Option<Digest>,
         fence_counter: u64,
         pin_counter: u64,
     }
@@ -3465,7 +3792,18 @@ mod tests {
                     let mut srv = self.server.borrow_mut();
                     match method {
                         "PUT" => {
-                            if srv.force_rekey_on_next_pack_put {
+                            if srv.lock_vault_on_next_pack_put {
+                                srv.lock_vault_on_next_pack_put = false;
+                                drop(srv);
+                                clear_volume_key_material();
+                                let pm = PackMeta {
+                                    pack_id,
+                                    size: body.len() as u32,
+                                    entry_count: 1,
+                                    created_at: abi::fs::Timespec { sec: 100, nsec: 0 },
+                                };
+                                Self::json_ok(&pm)
+                            } else if srv.force_rekey_on_next_pack_put {
                                 srv.force_rekey_on_next_pack_put = false;
                                 srv.trigger_rekey();
                                 Self::err_reply(412, VolumeError::rekey_required())
@@ -3671,6 +4009,11 @@ mod tests {
                         Op::PinRo { .. } => {
                             srv.pin_counter += 1;
                             let pin_id = format!("pin-{}", srv.pin_counter);
+                            if let Some(alt_root) = srv.mutate_root_on_pin_ro.take()
+                                && let Some(h) = srv.head.as_mut()
+                            {
+                                h.root = alt_root;
+                            }
                             let h = srv.current_head_with_meta().unwrap();
                             Self::json_ok(&RpcResponse::Pinned {
                                 head: h,
@@ -3686,6 +4029,13 @@ mod tests {
                             Self::json_ok(&RpcResponse::Block(srv.blocks.get(&digest).cloned()))
                         }
                         Op::Commit { request } => {
+                            srv.commit_rpc_count += 1;
+                            if srv.force_lost_412_on_next_commit {
+                                srv.force_lost_412_on_next_commit = false;
+                                srv.trigger_rekey();
+                                srv.rekey_aborted_ops.insert(request.op_id, true);
+                                return Err(Errno::EIO);
+                            }
                             if srv.force_persistent_rekey_on_commit {
                                 srv.trigger_rekey();
                                 return Ok(self.signal.process_reply(Self::err_reply(
@@ -3731,6 +4081,15 @@ mod tests {
                                 payload_hash,
                                 head: committed,
                             }))
+                        }
+                        Op::Status { op_id, .. } => {
+                            if srv.rekey_aborted_ops.get(&op_id).copied().unwrap_or(false) {
+                                Self::err_reply(412, VolumeError::rekey_required())
+                            } else {
+                                Self::json_ok(&RpcResponse::Status(
+                                    abi::remote_volume::Status::Pending,
+                                ))
+                            }
                         }
                         other => panic!("unexpected RPC in test: {other:?}"),
                     }
@@ -4259,27 +4618,64 @@ mod tests {
             assert!(post_ctx.keyring.is_none());
             assert!(post_ctx.active_write.is_none());
 
-            // Writing and syncing after lock fails closed with EACCES.
-            let (_, fh2) = rfs
-                .create(
+            // Creating/reading/writing/syncing after lock ALL fail closed immediately with EACCES.
+            assert_eq!(
+                rfs.lookup(&Cred::root(), &rfs.root(), secret_name).await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                rfs.create(
                     &Cred::root(),
                     &rfs.root(),
                     "after_lock.txt",
                     0o600,
                     &open_opts,
                 )
-                .await
-                .unwrap();
-            rfs.write_at(&fh2, b"blocked", WriteAt::Offset(0))
-                .await
-                .unwrap();
-            assert_eq!(rfs.sync_all(&fh2).await, Err(Errno::EACCES));
-            let _ = rfs.release(&fh2).await;
+                .await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(rekey.commit_tx_group().await, Err(Errno::EACCES));
             let _ = fs.close_clean().await;
 
-            // Freshly created empty RW Encrypted volume with zero wraps initializes epoch 1 via InitVolumeMode.
+            // Medium 4: Wrap-less encrypted volume with a NON-ZERO head.root (even at epoch 0!)
+            // MUST fail closed with EACCES — never register a fresh replacement DEK onto it!
+            let (wrapless_srv, _, _) =
+                seed_encrypted_server("vol_wrapless", &alice, &alice, false, false);
+            let sig_wl = RekeySignal::new();
+            let store_wl = Rc::new(RemoteVolumeStore::new(
+                VolumeId("vol_wrapless".into()),
+                MockRemoteTransport {
+                    server: wrapless_srv.clone(),
+                    signal: sig_wl,
+                },
+            ));
+            let wrapless_head = wrapless_srv.borrow().current_head_with_meta().unwrap();
+            assert_ne!(wrapless_head.root, cowtree::CasDigest::ZERO);
+            assert_eq!(
+                resolve_mount_crypto(
+                    &store_wl,
+                    &*vault,
+                    &VolumeId("vol_wrapless".into()),
+                    &wrapless_head,
+                    false,
+                    false,
+                    false,
+                    WriterMode::Exclusive,
+                    current_volume_key_epoch(),
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+            assert_eq!(wrapless_srv.borrow().init_mode_count, 0);
+            assert!(wrapless_srv.borrow().wraps.is_empty());
+
+            // Freshly created genuinely empty RW Encrypted volume (`epoch == 0 && root == ZERO`)
+            // with zero wraps initializes epoch 1 via InitVolumeMode.
             let (empty_srv, _, _) =
                 seed_encrypted_server("vol_empty", &alice, &alice, false, false);
+            empty_srv.borrow_mut().head.as_mut().unwrap().root = cowtree::CasDigest::ZERO;
+            empty_srv.borrow_mut().nodes.clear();
             let sig2 = RekeySignal::new();
             let store2 = Rc::new(RemoteVolumeStore::new(
                 VolumeId("vol_empty".into()),
@@ -4559,6 +4955,413 @@ mod tests {
             .await;
             assert_eq!(res.err(), Some(Errno::EACCES));
             assert!(VOLUME_CRYPTO_CACHE.with(|c| !c.borrow().contains_key("vol_race")));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn h1_vault_lock_purges_caches_blocks_open_handles_dirty_reads_and_fences_inflight_commit() {
+        vfs::now_or_never(async {
+            let alice = make_test_identity("u_alice", 0x81);
+            let (srv, _, _) = seed_encrypted_server("vol_h1", &alice, &alice, true, false);
+            let vault_st = Rc::new(RefCell::new(MockVaultState {
+                identity: Some(alice.clone()),
+                members: vec![member_from_identity(&alice, 1000)],
+                ..Default::default()
+            }));
+            let vault: Rc<dyn VolumeVaultHost> = Rc::new(MockVaultHost(vault_st.clone()));
+            let sig = RekeySignal::new();
+            let store = Rc::new(RemoteVolumeStore::new(
+                VolumeId("vol_h1".into()),
+                MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig.clone(),
+                },
+            ));
+            let opts = CowfsMountOptions::parse(None).unwrap();
+            let (fs, rekey, _) = open_remote_cowfs_with_host(
+                store.clone(),
+                vault.clone(),
+                sig.clone(),
+                VolumeId("vol_h1".into()),
+                None,
+                None,
+                &opts,
+                false,
+                make_remote_cfg,
+            )
+            .await
+            .unwrap();
+            let rfs = RekeyingRemoteFs::new(fs.clone(), rekey.clone());
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true).create(true);
+
+            // (1) Commit an outline file and read it so decoded nodes + plaintext block are cached.
+            let (_, fh_cached) = rfs
+                .create(&Cred::root(), &rfs.root(), "cached.bin", 0o600, &open_opts)
+                .await
+                .unwrap();
+            let payload = vec![0x4au8; 70 * 1024];
+            rfs.write_at(&fh_cached, &payload, WriteAt::Offset(0))
+                .await
+                .unwrap();
+            rfs.sync_all(&fh_cached).await.unwrap();
+            let mut out = vec![0u8; 32];
+            assert_eq!(rfs.read_at(&fh_cached, &mut out, 0).await.unwrap(), 32);
+
+            // (2) Stage a dirty uncommitted outline write, then trigger `clear_volume_key_material`
+            //     MID-FLIGHT during the pack PUT upload inside `sync_all`!
+            let (_, fh_dirty) = rfs
+                .create(&Cred::root(), &rfs.root(), "dirty.bin", 0o600, &open_opts)
+                .await
+                .unwrap();
+            let dirty_payload = vec![0x5bu8; 70 * 1024];
+            rfs.write_at(&fh_dirty, &dirty_payload, WriteAt::Offset(0))
+                .await
+                .unwrap();
+            let commits_before = srv.borrow().commit_rpc_count;
+            srv.borrow_mut().lock_vault_on_next_pack_put = true;
+            assert_eq!(rfs.sync_all(&fh_dirty).await, Err(Errno::EACCES));
+            // Commit RPC MUST NOT have been dispatched after the mid-flight vault lock!
+            assert_eq!(srv.borrow().commit_rpc_count, commits_before);
+
+            // (3) After lock: cached file lookup, existing open handle read, and dirty handle read
+            //     ALL return EACCES and arena caches are empty.
+            assert!(fs.crypto_is_locked());
+            let stats = fs.arena_stats();
+            assert_eq!(stats.tree_lru_bytes, 0);
+            assert_eq!(stats.clean_data_bytes, 0);
+            assert_eq!(stats.dirty_bytes, 0);
+            assert_eq!(
+                rfs.lookup(&Cred::root(), &rfs.root(), "cached.bin").await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                rfs.read_at(&fh_cached, &mut out, 0).await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(
+                rfs.read_at(&fh_dirty, &mut out, 0).await,
+                Err(Errno::EACCES)
+            );
+            assert_eq!(rfs.release(&fh_cached).await, Ok(()));
+            assert_eq!(rfs.release(&fh_dirty).await, Ok(()));
+            assert_eq!(rekey.close_clean().await, Ok(()));
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn medium3_rw_open_rotates_before_orphan_reap_and_recovers_lost_412_receipt() {
+        vfs::now_or_never(async {
+            let alice = make_test_identity("u_alice", 0x91);
+            let (srv, _, _) = seed_encrypted_server("vol_m3", &alice, &alice, true, false);
+            let vault_st = Rc::new(RefCell::new(MockVaultState {
+                identity: Some(alice.clone()),
+                members: vec![member_from_identity(&alice, 1000)],
+                ..Default::default()
+            }));
+            let vault: Rc<dyn VolumeVaultHost> = Rc::new(MockVaultHost(vault_st.clone()));
+            let opts = CowfsMountOptions::parse(None).unwrap();
+
+            // 1. Mount RW, create & unlink an open file, commit (persisting ORPHAN_ITEM), simulate crash
+            //    (close without releasing fd so ORPHAN_ITEM remains persisted in committed tree!).
+            {
+                let sig = RekeySignal::new();
+                let store = Rc::new(RemoteVolumeStore::new(
+                    VolumeId("vol_m3".into()),
+                    MockRemoteTransport {
+                        server: srv.clone(),
+                        signal: sig.clone(),
+                    },
+                ));
+                let (fs, rekey, _) = open_remote_cowfs_with_host(
+                    store,
+                    vault.clone(),
+                    sig,
+                    VolumeId("vol_m3".into()),
+                    None,
+                    None,
+                    &opts,
+                    false,
+                    make_remote_cfg,
+                )
+                .await
+                .unwrap();
+                let mut open_opts = OpenOptions::new();
+                open_opts.read(true).write(true).create(true);
+                let (_, _leaked_fd) = fs
+                    .create(&Cred::root(), &fs.root(), "orphan.bin", 0o600, &open_opts)
+                    .await
+                    .unwrap();
+                fs.write_at(&_leaked_fd, b"crash-orphan-data", WriteAt::Offset(0))
+                    .await
+                    .unwrap();
+                fs.unlink(&Cred::root(), &fs.root(), "orphan.bin")
+                    .await
+                    .unwrap();
+                rekey.commit_tx_group().await.unwrap();
+                // Simulate crash without calling `release(_leaked_fd)`!
+                rekey.close_clean().await.unwrap();
+            }
+
+            // 2. Flag `rekey_required = true` while unmounted with persisted crash orphan.
+            let epoch_before_reopen = srv.borrow().head.as_ref().unwrap().epoch;
+            srv.borrow_mut().trigger_rekey();
+
+            let sig2 = RekeySignal::new();
+            let store2 = Rc::new(RemoteVolumeStore::new(
+                VolumeId("vol_m3".into()),
+                MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig2.clone(),
+                },
+            ));
+            let (fs2, rekey2, _) = open_remote_cowfs_with_host(
+                store2,
+                vault.clone(),
+                sig2,
+                VolumeId("vol_m3".into()),
+                None,
+                None,
+                &opts,
+                false,
+                make_remote_cfg,
+            )
+            .await
+            .unwrap();
+            // Rotation MUST have succeeded (epoch 1 -> 2) AND orphan reap committed under epoch 2!
+            assert_eq!(srv.borrow().rotate_count, 1);
+            assert_eq!(srv.borrow().meta.as_ref().unwrap().key_epoch, 2);
+            assert!(!srv.borrow().meta.as_ref().unwrap().rekey_required);
+            assert!(
+                srv.borrow().head.as_ref().unwrap().epoch > epoch_before_reopen,
+                "deferred crash orphan reap must commit after key rotation"
+            );
+
+            // 3. Lost HTTP 412 (`EIO` on `Op::Commit` -> `Op::Status` returns HTTP 412 rekey_required)
+            //    must auto-rotate (epoch 2 -> 3) and commit cleanly without permanently fencing!
+            let rfs2 = RekeyingRemoteFs::new(fs2.clone(), rekey2.clone());
+            let mut open_opts = OpenOptions::new();
+            open_opts.read(true).write(true).create(true);
+            let (_, fh) = rfs2
+                .create(&Cred::root(), &rfs2.root(), "after_412.txt", 0o600, &open_opts)
+                .await
+                .unwrap();
+            rfs2.write_at(&fh, b"recovered-commit", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            srv.borrow_mut().force_lost_412_on_next_commit = true;
+            rfs2.sync_all(&fh).await.unwrap();
+            assert_eq!(srv.borrow().rotate_count, 2);
+            assert_eq!(srv.borrow().meta.as_ref().unwrap().key_epoch, 3);
+            assert!(!srv.borrow().meta.as_ref().unwrap().rekey_required);
+            rfs2.release(&fh).await.unwrap();
+            rekey2.close_clean().await.unwrap();
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn b3_pinned_root_verifies_public_unencrypted_head_and_rejects_tampered_or_raced_head() {
+        vfs::now_or_never(async {
+            let srv = seed_public_unencrypted_server("sr_acme_sys_base");
+            let expected = srv.borrow().head.as_ref().unwrap().root;
+            let wrong = cowtree::CasDigest([0xee; 48]);
+            let vault: Rc<dyn VolumeVaultHost> =
+                Rc::new(MockVaultHost(Rc::new(RefCell::new(MockVaultState::default()))));
+            let opts = CowfsMountOptions::parse(Some("public_unencrypted,ro")).unwrap();
+
+            // Matching pinned root succeeds read-only.
+            let sig1 = RekeySignal::new();
+            let store1 = Rc::new(RemoteVolumeStore::new(
+                VolumeId("sr_acme_sys_base".into()),
+                MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig1.clone(),
+                },
+            ));
+            let (fs_ok, _, enc) = open_remote_cowfs_with_host_pinned_root(
+                store1,
+                vault.clone(),
+                sig1,
+                VolumeId("sr_acme_sys_base".into()),
+                None,
+                None,
+                &opts,
+                true,
+                Some(expected),
+                make_remote_cfg,
+            )
+            .await
+            .unwrap();
+            assert!(!enc);
+            assert!(fs_ok.is_read_only());
+            assert_eq!(fs_ok.current_head().root, expected);
+            fs_ok.close_clean().await.unwrap();
+
+            // Mismatched expected root fails closed with EACCES.
+            let sig2 = RekeySignal::new();
+            let store2 = Rc::new(RemoteVolumeStore::new(
+                VolumeId("sr_acme_sys_base".into()),
+                MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig2.clone(),
+                },
+            ));
+            assert_eq!(
+                open_remote_cowfs_with_host_pinned_root(
+                    store2,
+                    vault.clone(),
+                    sig2,
+                    VolumeId("sr_acme_sys_base".into()),
+                    None,
+                    None,
+                    &opts,
+                    true,
+                    Some(wrong),
+                    make_remote_cfg,
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+
+            // Live head mutated to another valid root between `ReadHead` and `PinRo` fails closed
+            // with EACCES!
+            let (alt_head, alt_nodes) = CowFs::<
+                RemoteVolumeStore<MockRemoteTransport>,
+                RemoteVolumeStore<MockRemoteTransport>,
+            >::build_initial_volume_nodes_with_crypto(
+                VolumeId("sr_acme_sys_base".into()),
+                0,
+                0,
+                0o755,
+                abi::fs::Timespec { sec: 2, nsec: 0 },
+                Some("tampered-head"),
+                Some(&VolumeCryptoContext::public_unencrypted()),
+            )
+            .unwrap();
+            assert_ne!(alt_head.root, expected);
+            {
+                let mut s = srv.borrow_mut();
+                for (d, b) in alt_nodes {
+                    s.nodes.insert(d, b);
+                }
+                s.mutate_root_on_pin_ro = Some(alt_head.root);
+            }
+            let sig3 = RekeySignal::new();
+            let store3 = Rc::new(RemoteVolumeStore::new(
+                VolumeId("sr_acme_sys_base".into()),
+                MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig3.clone(),
+                },
+            ));
+            assert_eq!(
+                open_remote_cowfs_with_host_pinned_root(
+                    store3,
+                    vault,
+                    sig3,
+                    VolumeId("sr_acme_sys_base".into()),
+                    None,
+                    None,
+                    &opts,
+                    true,
+                    Some(expected),
+                    make_remote_cfg,
+                )
+                .await
+                .err(),
+                Some(Errno::EACCES)
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn forked_child_with_ancestor_wrap_initializes_fresh_write_epoch_without_stranding_history() {
+        vfs::now_or_never(async {
+            let alice = make_test_identity("u_alice", 0xa1);
+            let parent_lineage = LineageId([0x11; 16]);
+            let child_lineage = LineageId([0x22; 16]);
+            let parent_dek = VolumeDek::from_bytes([0x33; 32]);
+            let mut pkr = LineageKeyring::new();
+            pkr.insert(parent_lineage, 1, parent_dek.clone()).unwrap();
+            let p_sealed = pkr.seal_keyring(parent_lineage, 1, &parent_dek).unwrap();
+            let p_ctx =
+                VolumeCryptoContext::encrypted_rw(parent_lineage, 1, Arc::new(pkr)).unwrap();
+            let (mut head, nodes) = CowFs::<
+                RemoteVolumeStore<MockRemoteTransport>,
+                RemoteVolumeStore<MockRemoteTransport>,
+            >::build_initial_volume_nodes_with_crypto(
+                VolumeId("vol_fork_child".into()),
+                0,
+                0,
+                0o755,
+                abi::fs::Timespec { sec: 50, nsec: 0 },
+                None,
+                Some(&p_ctx),
+            )
+            .unwrap();
+            // Matches `#898` H5: fresh child `origin_lineage_id`, parent in `ancestor_lineages`,
+            // `key_epoch = 1`, `min_write_epoch = 2`, `rekey_required = true`, inherited parent wrap.
+            let mut meta = VolumeEncryptionMeta::encrypted(child_lineage, 1).unwrap();
+            meta.min_write_epoch = 2;
+            meta.rekey_required = true;
+            meta.ancestor_lineages = vec![parent_lineage];
+            head.encryption = Some(meta.clone());
+            let mut srv = MockServerState {
+                head: Some(head),
+                meta: Some(meta),
+                ..Default::default()
+            };
+            for (d, b) in nodes {
+                srv.nodes.insert(d, b);
+            }
+            srv.wraps
+                .push(make_mock_wrap(parent_lineage, 1, &parent_dek, &alice, &alice));
+            srv.sealed_keyrings.insert((parent_lineage, 1), p_sealed);
+            let srv = Rc::new(RefCell::new(srv));
+
+            let vault_st = Rc::new(RefCell::new(MockVaultState {
+                identity: Some(alice.clone()),
+                members: vec![member_from_identity(&alice, 1000)],
+                ..Default::default()
+            }));
+            let vault: Rc<dyn VolumeVaultHost> = Rc::new(MockVaultHost(vault_st));
+            let sig = RekeySignal::new();
+            let store = Rc::new(RemoteVolumeStore::new(
+                VolumeId("vol_fork_child".into()),
+                MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig.clone(),
+                },
+            ));
+            let opts = CowfsMountOptions::parse(None).unwrap();
+            let (fs, rekey, enc) = open_remote_cowfs_with_host(
+                store,
+                vault,
+                sig,
+                VolumeId("vol_fork_child".into()),
+                None,
+                None,
+                &opts,
+                false,
+                make_remote_cfg,
+            )
+            .await
+            .unwrap();
+            assert!(enc);
+            assert_eq!(srv.borrow().rotate_count, 1);
+            assert_eq!(srv.borrow().meta.as_ref().unwrap().key_epoch, 2);
+            assert!(!srv.borrow().meta.as_ref().unwrap().rekey_required);
+            let active_ctx = fs.crypto().unwrap();
+            assert_eq!(active_ctx.active_write, Some((child_lineage, 2)));
+            let kr = active_ctx.keyring.as_ref().unwrap();
+            assert!(kr.contains(&parent_lineage, 1));
+            assert!(kr.contains(&child_lineage, 2));
+            rekey.close_clean().await.unwrap();
         })
         .unwrap();
     }

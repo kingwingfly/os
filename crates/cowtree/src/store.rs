@@ -193,6 +193,13 @@ pub trait HeadStore {
         format!("cowfs:{}", volume.0)
     }
 
+    /// Returns `true` when the most recent failed store RPC or recovered aborted commit receipt
+    /// indicated Wave E `rekey_required: true` (the writer lease remains live and should rotate
+    /// its key epoch rather than permanently fencing).
+    fn last_rekey_required(&self) -> bool {
+        false
+    }
+
     /// Inspect stored schema version before parsing any records.
     /// Caller MUST refuse any `Some(v)` where `v != COWFS_FORMAT_VERSION` with `EPROTONOSUPPORT`
     /// without resetting or mutating user data (contract §2.12).

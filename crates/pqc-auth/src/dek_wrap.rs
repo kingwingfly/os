@@ -117,6 +117,20 @@ pub fn volume_key_id_hex(pubkey: &[u8]) -> String {
     encode_hex_lower(&sha384(pubkey))
 }
 
+/// Reserved all-zero lineage ID (rejected consistently across `os-abi`, `os-cowtree`, `os-cowfs`,
+/// and `pqc-auth`).
+const ZERO_LINEAGE_ID: [u8; VOLUME_LINEAGE_ID_LEN] = [0u8; VOLUME_LINEAGE_ID_LEN];
+
+fn reject_zero_lineage_id(
+    lineage_id: &[u8; VOLUME_LINEAGE_ID_LEN],
+    label: &str,
+) -> Result<(), String> {
+    if bool::from(lineage_id.ct_eq(&ZERO_LINEAGE_ID)) {
+        return Err(format!("{label} must not be all-zero"));
+    }
+    Ok(())
+}
+
 /// Compute the 48-byte key-committing MAC over `(origin_lineage_id, key_epoch)` under `dek`:
 /// `HMAC-SHA-384(dek, encode_fields(&[b"os.vol-dek-commit.v2", &lineage_id, &key_epoch.to_be_bytes()]))`.
 pub fn compute_volume_dek_commit_v2(
@@ -127,6 +141,7 @@ pub fn compute_volume_dek_commit_v2(
     if key_epoch == 0 {
         return Err("volume key_epoch must be >= 1".to_string());
     }
+    reject_zero_lineage_id(origin_lineage_id, "origin_lineage_id")?;
     let msg = pqc_common::encode_fields(&[
         DOMAIN_VOL_DEK_COMMIT_V2,
         origin_lineage_id.as_slice(),
@@ -233,6 +248,7 @@ fn parse_dek_wrap_v2(wrap: &DekWrapV2) -> Result<ParsedDekWrapV2, String> {
     }
     let lineage_id =
         decode_hex_lower_exact::<VOLUME_LINEAGE_ID_LEN>(&wrap.origin_lineage_id_hex, "origin_lineage_id_hex")?;
+    reject_zero_lineage_id(&lineage_id, "DekWrapV2 origin_lineage_id_hex")?;
     let recipient_kid =
         decode_hex_lower_exact::<SHA384_LEN>(&wrap.recipient_kid_hex, "recipient_kid_hex")?;
     let granter_kid =
@@ -319,6 +335,7 @@ pub fn wrap_volume_dek_v2(
     if key_epoch == 0 {
         return Err("volume key_epoch must be >= 1".to_string());
     }
+    reject_zero_lineage_id(origin_lineage_id, "origin_lineage_id")?;
     if recipient_ek.len() != ML_KEM_1024_PUBLIC_KEY_LEN {
         return Err(format!(
             "invalid recipient_ek length: expected {ML_KEM_1024_PUBLIC_KEY_LEN} bytes, got {}",
@@ -437,6 +454,7 @@ where
     if expected_key_epoch == 0 {
         return Err("expected_key_epoch must be >= 1".to_string());
     }
+    reject_zero_lineage_id(expected_origin_lineage_id, "expected_origin_lineage_id")?;
     if recipient_ek.len() != ML_KEM_1024_PUBLIC_KEY_LEN {
         return Err(format!(
             "invalid recipient_ek length: expected {ML_KEM_1024_PUBLIC_KEY_LEN} bytes, got {}",
@@ -962,5 +980,50 @@ mod tests {
         let mut bad_ver = wrap;
         bad_ver.version = 1;
         assert!(verify_volume_dek_wrap_v2_signature(&bad_ver, &granter_vk).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_lineage_id_in_commit_wrap_verify_and_unwrap() {
+        let (recipient_kem_seed, recipient_ek, granter_dsa_seed, granter_vk) = test_keys();
+        let zero_lineage = [0u8; VOLUME_LINEAGE_ID_LEN];
+        let valid_lineage = [0x17u8; VOLUME_LINEAGE_ID_LEN];
+        let epoch = 1u32;
+        let dek = [0x29u8; VOLUME_DEK_LEN];
+
+        assert!(compute_volume_dek_commit_v2(&dek, &zero_lineage, epoch).is_err());
+        assert!(
+            wrap_volume_dek_v2(&zero_lineage, epoch, &dek, &recipient_ek, &granter_dsa_seed)
+                .is_err()
+        );
+
+        let valid_wrap =
+            wrap_volume_dek_v2(&valid_lineage, epoch, &dek, &recipient_ek, &granter_dsa_seed)
+                .expect("wrap with non-zero lineage");
+        let mut zero_wrap = valid_wrap.clone();
+        zero_wrap.origin_lineage_id_hex = "00".repeat(VOLUME_LINEAGE_ID_LEN);
+        assert!(parse_dek_wrap_v2(&zero_wrap).is_err());
+        assert!(verify_volume_dek_wrap_v2_signature(&zero_wrap, &granter_vk).is_err());
+        assert!(
+            unwrap_volume_dek_v2(
+                &zero_wrap,
+                &zero_lineage,
+                epoch,
+                &recipient_kem_seed,
+                &recipient_ek,
+                &granter_vk,
+            )
+            .is_err()
+        );
+        assert!(
+            unwrap_volume_dek_v2(
+                &valid_wrap,
+                &zero_lineage,
+                epoch,
+                &recipient_kem_seed,
+                &recipient_ek,
+                &granter_vk,
+            )
+            .is_err()
+        );
     }
 }

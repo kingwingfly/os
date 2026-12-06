@@ -120,3 +120,8 @@ pub fn oci_sha256(bytes: &[u8]) -> OciSha256 {
     digest.copy_from_slice(&out);
     OciSha256(digest)
 }
+
+/// Scrub sensitive plaintext bytes in place using `zeroize` (volatile-barrier clear).
+pub fn zeroize_bytes(bytes: &mut [u8]) {
+    zeroize::Zeroize::zeroize(bytes);
+}
