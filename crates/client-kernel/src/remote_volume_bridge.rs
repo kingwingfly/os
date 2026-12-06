@@ -1023,25 +1023,15 @@ fn validate_and_collect_recipients(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn wrap_dek_for_members(
+async fn wrap_dek_for_validated_recipients(
     vault: &dyn VolumeVaultHost,
-    volume: &str,
     identity: &PublicVolumeIdentity,
     origin_lineage_id: LineageId,
     key_epoch: KeyEpoch,
     dek: &VolumeDek,
+    recipients: Vec<(String, String)>,
     start_key_epoch: u64,
-    allow_self_when_empty: bool,
 ) -> vfs::Result<Vec<StoredDekWrap>> {
-    if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
-        return Err(Errno::EINVAL);
-    }
-    let members_resp = vault.members_keys(volume).await?;
-    if current_volume_key_epoch() != start_key_epoch {
-        return Err(Errno::EACCES);
-    }
-    let recipients =
-        validate_and_collect_recipients(volume, identity, &members_resp, allow_self_when_empty)?;
     let lineage_hex = origin_lineage_id.to_hex();
     let mut wraps = Vec::with_capacity(recipients.len());
     let mut expected_commit: Option<String> = None;
@@ -1079,6 +1069,37 @@ async fn wrap_dek_for_members(
         wraps.push(wrap);
     }
     Ok(wraps)
+}
+
+async fn wrap_dek_for_members(
+    vault: &dyn VolumeVaultHost,
+    volume: &str,
+    identity: &PublicVolumeIdentity,
+    origin_lineage_id: LineageId,
+    key_epoch: KeyEpoch,
+    dek: &VolumeDek,
+    start_key_epoch: u64,
+    allow_self_when_empty: bool,
+) -> vfs::Result<Vec<StoredDekWrap>> {
+    if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
+        return Err(Errno::EINVAL);
+    }
+    let members_resp = vault.members_keys(volume).await?;
+    if current_volume_key_epoch() != start_key_epoch {
+        return Err(Errno::EACCES);
+    }
+    let recipients =
+        validate_and_collect_recipients(volume, identity, &members_resp, allow_self_when_empty)?;
+    wrap_dek_for_validated_recipients(
+        vault,
+        identity,
+        origin_lineage_id,
+        key_epoch,
+        dek,
+        recipients,
+        start_key_epoch,
+    )
+    .await
 }
 
 async fn resolve_granter_vk_b64(
@@ -1718,12 +1739,15 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
         let _pause = self.signal.pause_intercept();
         let start_key_epoch = current_volume_key_epoch();
 
-        let cur_ctx = self.fs.crypto().ok_or(Errno::EACCES)?;
-        if !cur_ctx.is_encrypted() {
-            return Err(Errno::EACCES);
-        }
-        let (cur_lineage, cur_epoch) = cur_ctx.active_write.ok_or(Errno::EACCES)?;
-        let cur_keyring = cur_ctx.keyring.as_deref().ok_or(Errno::EACCES)?;
+        // H1 invariant: read ONLY non-secret `(cur_lineage, cur_epoch)` before any network `.await`
+        // so NO `Arc<LineageKeyring>` or cloned `LineageKeyring` is ever held alive across I/O.
+        let (cur_lineage, cur_epoch) = {
+            let cur_ctx = self.fs.crypto().ok_or(Errno::EACCES)?;
+            if !cur_ctx.is_encrypted() || cur_ctx.keyring.is_none() {
+                return Err(Errno::EACCES);
+            }
+            cur_ctx.active_write.ok_or(Errno::EACCES)?
+        };
 
         // Another task on this exact mount already rotated while we waited for `rotate_lock`.
         if observed_epoch_before.is_some_and(|before| cur_epoch > before) {
@@ -1734,23 +1758,20 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
         identity.validate()?;
 
         let meta = self.store.get_encryption_meta().await?;
-        if current_volume_key_epoch() != start_key_epoch {
-            return Err(Errno::EACCES);
-        }
+        self.check_vault_epoch(start_key_epoch)?;
         meta.validate().map_err(|_| Errno::EIO)?;
         if meta.mode != VolumeEncryptionMode::Encrypted || meta.origin_lineage_id != cur_lineage {
             return Err(Errno::ESTALE);
         }
 
         if !meta.rekey_required && meta.key_epoch > cur_epoch {
-            // Epoch already rotated; fetch wrap + sealed keyring and merge without losing keys.
+            // Epoch already rotated; fetch wrap + sealed keyring first, then borrow & merge the
+            // live keyring strictly synchronously AFTER all network/vault I/O completes.
             let (fresh_meta, wraps, sealed_keyring) = self
                 .store
                 .get_dek_wraps(&identity.recipient_kid_hex, Some(meta.key_epoch))
                 .await?;
-            if current_volume_key_epoch() != start_key_epoch {
-                return Err(Errno::EACCES);
-            }
+            self.check_vault_epoch(start_key_epoch)?;
             fresh_meta.validate().map_err(|_| Errno::EIO)?;
             if fresh_meta.mode != VolumeEncryptionMode::Encrypted
                 || fresh_meta.origin_lineage_id != cur_lineage
@@ -1775,16 +1796,29 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
                 start_key_epoch,
             )
             .await?;
-            let mut merged = cur_keyring.clone();
-            if let Some(sealed) = sealed_keyring.as_deref().filter(|b| !b.is_empty()) {
-                let opened =
-                    LineageKeyring::open_keyring(sealed, cur_lineage, meta.key_epoch, &new_dek)?;
-                merged.merge(&opened)?;
-            }
-            insert_keyring_checked(&mut merged, cur_lineage, meta.key_epoch, new_dek)?;
-            if current_volume_key_epoch() != start_key_epoch {
-                return Err(Errno::EACCES);
-            }
+            self.check_vault_epoch(start_key_epoch)?;
+            let merged = {
+                let live_ctx = self.fs.crypto().ok_or(Errno::EACCES)?;
+                if !live_ctx.is_encrypted()
+                    || live_ctx.active_write.map(|(l, _)| l) != Some(cur_lineage)
+                {
+                    return Err(Errno::EACCES);
+                }
+                let live_keyring = live_ctx.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let mut merged = live_keyring.clone();
+                if let Some(sealed) = sealed_keyring.as_deref().filter(|b| !b.is_empty()) {
+                    let opened = LineageKeyring::open_keyring(
+                        sealed,
+                        cur_lineage,
+                        meta.key_epoch,
+                        &new_dek,
+                    )?;
+                    merged.merge(&opened)?;
+                }
+                insert_keyring_checked(&mut merged, cur_lineage, meta.key_epoch, new_dek)?;
+                merged
+            };
+            self.check_vault_epoch(start_key_epoch)?;
             let next_ctx =
                 VolumeCryptoContext::encrypted_rw(cur_lineage, meta.key_epoch, Arc::new(merged))?;
             self.fs.set_crypto(next_ctx.clone());
@@ -1798,38 +1832,61 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
 
         let incremented = meta.key_epoch.checked_add(1).ok_or(Errno::EINVAL)?;
         let new_key_epoch = incremented.max(meta.min_write_epoch);
-        let new_dek = VolumeDek::generate()?;
-        let mut next_keyring = cur_keyring.clone();
-        insert_keyring_checked(
-            &mut next_keyring,
-            cur_lineage,
-            new_key_epoch,
-            new_dek.clone(),
-        )?;
-        let sealed_keyring = next_keyring.seal_keyring(cur_lineage, new_key_epoch, &new_dek)?;
-        let wraps = wrap_dek_for_members(
-            &*self.vault,
-            &self.volume.0,
-            &identity,
-            cur_lineage,
-            new_key_epoch,
-            &new_dek,
-            start_key_epoch,
-            false,
-        )
-        .await?;
-        let update = KeyEpochUpdate {
-            origin_lineage_id: cur_lineage,
-            new_key_epoch,
-            wraps,
-            sealed_keyring,
+        // Fetch member directory BEFORE generating `new_dek` or borrowing the live keyring.
+        let members_resp = self.vault.members_keys(&self.volume.0).await?;
+        self.check_vault_epoch(start_key_epoch)?;
+        let recipients =
+            validate_and_collect_recipients(&self.volume.0, &identity, &members_resp, false)?;
+        let (update, self_wrap) = {
+            let new_dek = VolumeDek::generate()?;
+            let wraps = wrap_dek_for_validated_recipients(
+                &*self.vault,
+                &identity,
+                cur_lineage,
+                new_key_epoch,
+                &new_dek,
+                recipients,
+                start_key_epoch,
+            )
+            .await?;
+            self.check_vault_epoch(start_key_epoch)?;
+            let self_wrap = wraps
+                .iter()
+                .find(|w| w.recipient_kid_hex == identity.recipient_kid_hex)
+                .cloned()
+                .ok_or(Errno::EACCES)?;
+            // Seal synchronously from the live keyring and drop the temporary clone + `Arc`
+            // (as well as `new_dek`) immediately before `rotate_key_epoch` network I/O.
+            let sealed_keyring = {
+                let live_ctx = self.fs.crypto().ok_or(Errno::EACCES)?;
+                if !live_ctx.is_encrypted()
+                    || live_ctx.active_write.map(|(l, _)| l) != Some(cur_lineage)
+                {
+                    return Err(Errno::EACCES);
+                }
+                let live_keyring = live_ctx.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let mut tmp_keyring = live_keyring.clone();
+                insert_keyring_checked(
+                    &mut tmp_keyring,
+                    cur_lineage,
+                    new_key_epoch,
+                    new_dek.clone(),
+                )?;
+                tmp_keyring.seal_keyring(cur_lineage, new_key_epoch, &new_dek)?
+            };
+            let update = KeyEpochUpdate {
+                origin_lineage_id: cur_lineage,
+                new_key_epoch,
+                wraps,
+                sealed_keyring,
+            };
+            update.validate()?;
+            (update, self_wrap)
         };
-        update.validate()?;
-        if current_volume_key_epoch() != start_key_epoch {
-            return Err(Errno::EACCES);
-        }
+        self.check_vault_epoch(start_key_epoch)?;
         let lease = Fence::from(&self.fs.current_head());
         let updated_meta = self.store.rotate_key_epoch(lease, update).await?;
+        self.check_vault_epoch(start_key_epoch)?;
         updated_meta.validate().map_err(|_| Errno::EIO)?;
         if updated_meta.mode != VolumeEncryptionMode::Encrypted
             || updated_meta.origin_lineage_id != cur_lineage
@@ -1838,9 +1895,32 @@ impl<T: RemoteVolumeTransport + 'static> RekeyController<T> {
         {
             return Err(Errno::EIO);
         }
-        if current_volume_key_epoch() != start_key_epoch {
-            return Err(Errno::EACCES);
-        }
+        // Recover our freshly accepted epoch DEK strictly from our verified self-wrap after the
+        // network rotation call completes, then borrow and update the live keyring synchronously.
+        let lineage_hex = cur_lineage.to_hex();
+        let rotated_dek = self
+            .vault
+            .unwrap_dek(
+                &self_wrap.wrap_json,
+                &identity.ml_dsa_87_pk_b64,
+                &lineage_hex,
+                new_key_epoch,
+            )
+            .await?;
+        self.check_vault_epoch(start_key_epoch)?;
+        let next_keyring = {
+            let live_ctx = self.fs.crypto().ok_or(Errno::EACCES)?;
+            if !live_ctx.is_encrypted()
+                || live_ctx.active_write.map(|(l, _)| l) != Some(cur_lineage)
+            {
+                return Err(Errno::EACCES);
+            }
+            let live_keyring = live_ctx.keyring.as_deref().ok_or(Errno::EACCES)?;
+            let mut next = live_keyring.clone();
+            insert_keyring_checked(&mut next, cur_lineage, new_key_epoch, rotated_dek)?;
+            next
+        };
+        self.check_vault_epoch(start_key_epoch)?;
         let next_ctx =
             VolumeCryptoContext::encrypted_rw(cur_lineage, new_key_epoch, Arc::new(next_keyring))?;
         self.fs.set_crypto(next_ctx.clone());
@@ -5483,5 +5563,196 @@ mod tests {
             rekey.close_clean().await.unwrap();
         })
         .unwrap();
+    }
+
+    #[test]
+    fn rotate_or_refresh_epoch_drops_keyring_across_network_io_and_rejects_after_lock() {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll, Waker};
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum GateOp {
+            GetEncryptionMeta,
+            GetDekWraps,
+            RotateKeyEpoch,
+        }
+        struct GatedTransport {
+            inner: MockRemoteTransport,
+            gate_op: Rc<Cell<Option<GateOp>>>,
+            gate: Rc<Cell<bool>>,
+        }
+        struct WaitReply {
+            gate: Rc<Cell<bool>>,
+            reply: Option<vfs::Result<RemoteHttpReply>>,
+        }
+        impl Future for WaitReply {
+            type Output = vfs::Result<RemoteHttpReply>;
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.gate.get() {
+                    Poll::Ready(self.reply.take().unwrap())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl RemoteVolumeTransport for GatedTransport {
+            fn monotonic_seconds(&self) -> u64 {
+                self.inner.monotonic_seconds()
+            }
+
+            fn fetch<'a>(
+                &'a self,
+                method: &'a str,
+                path: &'a str,
+                headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, RemoteHttpReply> {
+                let parsed_op = serde_json::from_slice::<RpcRequest>(body)
+                    .ok()
+                    .map(|r| r.call);
+                let should_gate = match (self.gate_op.get(), parsed_op.as_ref()) {
+                    (Some(GateOp::GetEncryptionMeta), Some(Op::GetEncryptionMeta {})) => true,
+                    (Some(GateOp::GetDekWraps), Some(Op::GetDekWraps { .. })) => true,
+                    (Some(GateOp::RotateKeyEpoch), Some(Op::RotateKeyEpoch { .. })) => true,
+                    _ => false,
+                };
+                let fut = self.inner.fetch(method, path, headers, body);
+                let gate = self.gate.clone();
+                Box::pin(async move {
+                    let res = fut.await;
+                    if should_gate {
+                        WaitReply {
+                            gate,
+                            reply: Some(res),
+                        }
+                        .await
+                    } else {
+                        res
+                    }
+                })
+            }
+        }
+
+        // Case 1: Suspended during `get_encryption_meta` network `.await`.
+        // Case 2: Refresh branch suspended during `get_dek_wraps` network `.await`.
+        // Case 3: Rotate branch suspended during `rotate_key_epoch` network `.await`.
+        for (vol_name, trigger_rekey, target_op) in [
+            ("vol_h1_meta_gate", false, GateOp::GetEncryptionMeta),
+            ("vol_h1_refresh_gate", false, GateOp::GetDekWraps),
+            ("vol_h1_rotate_gate", true, GateOp::RotateKeyEpoch),
+        ] {
+            clear_volume_key_material();
+            let alice = make_test_identity("u_alice_h1", 0x91);
+            let srv = Rc::new(RefCell::new(MockServerState::default()));
+            let vault_st = Rc::new(RefCell::new(MockVaultState {
+                identity: Some(alice.clone()),
+                members: vec![member_from_identity(&alice, 1000)],
+                granters: vec![VolumeGranterKey {
+                    uid: Some(1000),
+                    user_id: Some("u_alice_h1".into()),
+                    principal_kind: Some("user".into()),
+                    ml_dsa_87_pk_b64: alice.ml_dsa_87_pk_b64.clone(),
+                    dsa_kid_hex: alice.granter_kid_hex.clone(),
+                    active: Some(true),
+                }],
+                ..Default::default()
+            }));
+            let vault: Rc<dyn VolumeVaultHost> = Rc::new(MockVaultHost(vault_st.clone()));
+            let sig = RekeySignal::new();
+            let gate_op = Rc::new(Cell::new(None::<GateOp>));
+            let gate = Rc::new(Cell::new(true));
+            let transport = GatedTransport {
+                inner: MockRemoteTransport {
+                    server: srv.clone(),
+                    signal: sig.clone(),
+                },
+                gate_op: gate_op.clone(),
+                gate: gate.clone(),
+            };
+            let store = Rc::new(RemoteVolumeStore::new(
+                VolumeId(vol_name.into()),
+                transport,
+            ));
+            vfs::now_or_never(format_remote_cowfs_with_host(
+                &store,
+                &*vault,
+                VolumeId(vol_name.into()),
+                &CowfsMkfsReq::default(),
+            ))
+            .unwrap()
+            .unwrap();
+            let opts = CowfsMountOptions::parse(None).unwrap();
+            let (fs, rekey, enc) = vfs::now_or_never(open_remote_cowfs_with_host(
+                store.clone(),
+                vault.clone(),
+                sig.clone(),
+                VolumeId(vol_name.into()),
+                None,
+                None,
+                &opts,
+                false,
+                make_remote_cfg,
+            ))
+            .unwrap()
+            .unwrap();
+            assert!(enc);
+
+            let (lin, _) = fs.crypto().unwrap().active_write.unwrap();
+            if trigger_rekey {
+                let mut s = srv.borrow_mut();
+                let meta = s.meta.as_mut().unwrap();
+                meta.rekey_required = true;
+                meta.min_write_epoch = 2;
+            } else {
+                let dek2 = VolumeDek::from_bytes([0x66; 32]);
+                let wrap2 = vfs::now_or_never(vault.wrap_dek(
+                    &dek2,
+                    &lin.to_hex(),
+                    2,
+                    &alice.ml_kem_1024_pk_b64,
+                ))
+                .unwrap()
+                .unwrap();
+                let mut s = srv.borrow_mut();
+                let meta = s.meta.as_mut().unwrap();
+                meta.key_epoch = 2;
+                meta.min_write_epoch = 2;
+                meta.rekey_required = false;
+                s.wraps.push(wrap2);
+            }
+
+            let weak_keyring = Arc::downgrade(&fs.crypto().unwrap().keyring.unwrap());
+            gate_op.set(Some(target_op));
+            gate.set(false);
+
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut fut = Box::pin(rekey.rotate_or_refresh_epoch());
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "{vol_name}: expected suspension at gated RPC"
+            );
+
+            // Lock vault mid-network-I/O: `Arc<LineageKeyring>` MUST drop to strong_count == 0
+            // immediately (zero cloned/retained keyrings inside the suspended future!).
+            clear_volume_key_material();
+            assert_eq!(
+                weak_keyring.strong_count(),
+                0,
+                "{vol_name}: LineageKeyring Arc remained live across network .await"
+            );
+            assert!(fs.crypto_is_locked());
+
+            gate.set(true);
+            assert_eq!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(Err(Errno::EACCES)),
+                "{vol_name}: locked epoch refresh/rotate must fail closed with EACCES"
+            );
+            assert!(fs.crypto_is_locked());
+            assert!(VOLUME_CRYPTO_CACHE.with(|c| !c.borrow().contains_key(vol_name)));
+            vfs::now_or_never(fs.close_clean()).unwrap().unwrap();
+        }
     }
 }

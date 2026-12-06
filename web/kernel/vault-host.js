@@ -34,6 +34,7 @@ export const COWK_HKDF_SALT = 'os.cowfs.keyring-key.v2';
 export const COWK_HKDF_INFO = 'os.cowfs.keyring-enc.v2';
 export const COWK_AAD_DOMAIN = 'os.cowfs.keyring.v2';
 export const MAX_ROTATION_VOLUME_HANDOFFS = 256;
+export const MAX_ROTATION_VOLUME_INVENTORY = 16384;
 export const VAULT_IDB_NAME = 'os-pqc-vault-v3';
 export const VAULT_IDB_STORE = 'vault';
 export const RELOAD_WRAP_DOMAIN = 'os.reload-wrap.v3';
@@ -758,6 +759,17 @@ async function deriveReloadWrappingKey(localShareKey, unlockShareBytes, userId, 
 export function createVaultHost(options = {}) {
   const getIdb = () => options.idbFactory ?? globalThis.indexedDB ?? null;
   const getFetch = () => options.fetchFn ?? globalThis.fetch;
+  // Security invariant (Wave E Round-3): in production browser Workers, authoritative
+  // same-origin directory fetches MUST always invoke `globalThis.fetch.bind(globalThis)`
+  // directly (injection via `options.api.fetch` / `options.fetchFn` is Node-test-only).
+  const getAuthoritativeFetch = () => {
+    if (isNodeRuntime()) {
+      if (typeof options.api?.fetch === 'function') return options.api.fetch;
+      if (typeof options.fetchFn === 'function') return options.fetchFn;
+      if (typeof options.cryptoApi?.fetch === 'function') return options.cryptoApi.fetch;
+    }
+    return typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : null;
+  };
   const getCryptoApi = () => getCrypto(options.cryptoApi);
   const getKernelCloudIdentity = typeof options.getKernelCloudIdentity === 'function'
     ? options.getKernelCloudIdentity
@@ -1819,24 +1831,42 @@ export function createVaultHost(options = {}) {
         return curStage;
       };
 
+      if (!args || typeof args !== 'object' || Array.isArray(args)) {
+        throw makeVaultError('invalid_argument', 'vault_prepare_volume_handoffs requires an arguments object.', { errno: 'EINVAL' });
+      }
+      const allowedHandoffArgs = new Set(['stageId', 'expectedEpoch', 'expectedNewKemPkB64']);
+      for (const key of Object.keys(args)) {
+        if (args[key] !== undefined && !allowedHandoffArgs.has(key)) {
+          throw makeVaultError(
+            'invalid_argument',
+            `vault_prepare_volume_handoffs refuses untrusted caller-supplied parameter '${key}'; volume directory and replacement key are sourced strictly inside the vault Worker.`,
+            { errno: 'EINVAL' },
+          );
+        }
+      }
+
       const stageId = typeof args.stageId === 'string' ? args.stageId.trim() : '';
       if (!stageId) {
         throw makeVaultError('invalid_argument', 'vault_prepare_volume_handoffs requires stageId.', { errno: 'EINVAL' });
       }
-      if (typeof args.expectedEpoch === 'number' && args.expectedEpoch !== startEpoch) {
+      if (args.expectedEpoch !== undefined && (!Number.isInteger(args.expectedEpoch) || args.expectedEpoch !== startEpoch)) {
         throw makeVaultError('stale_epoch', 'Vault custody epoch changed before preparing volume handoffs.', { errno: 'ESTALE' });
       }
       const stagedEntry = assertActiveRotationState(stageId);
+      // Derive replacement ML-KEM-1024 public key strictly from the vault's own active staged
+      // rotation state (`stageId`). Optional `expectedNewKemPkB64` is verified only, never authority.
       const newKemPkB64 = typeof stagedEntry.mlKem1024PkB64 === 'string' ? stagedEntry.mlKem1024PkB64 : '';
-      const expectedNewKem = typeof (args.expectedNewKemPkB64 ?? args.newMlKem1024PkB64) === 'string'
-        ? String(args.expectedNewKemPkB64 ?? args.newMlKem1024PkB64).trim()
-        : '';
-      if (expectedNewKem && expectedNewKem !== newKemPkB64) {
-        throw makeVaultError(
-          'invalid_argument',
-          'expectedNewKemPkB64 does not match staged replacement identity ML-KEM-1024 public key.',
-          { errno: 'EINVAL' },
-        );
+      if (args.expectedNewKemPkB64 !== undefined) {
+        const expectedNewKem = typeof args.expectedNewKemPkB64 === 'string'
+          ? args.expectedNewKemPkB64.trim()
+          : '';
+        if (!expectedNewKem || expectedNewKem !== newKemPkB64) {
+          throw makeVaultError(
+            'invalid_argument',
+            'expectedNewKemPkB64 does not match staged replacement identity ML-KEM-1024 public key.',
+            { errno: 'EINVAL' },
+          );
+        }
       }
       let newKemBytes;
       try {
@@ -1857,17 +1887,6 @@ export function createVaultHost(options = {}) {
       if (!oldKemKidHex || !oldGranterKidHex || !oldDsaPkB64) {
         throw makeVaultError('vault_locked', 'Active vault custody lacks verified volume key identifiers.', { errno: 'EACCES' });
       }
-      const volumes = args.volumes;
-      if (!Array.isArray(volumes)) {
-        throw makeVaultError('invalid_argument', 'vault_prepare_volume_handoffs requires a volumes array.', { errno: 'EINVAL' });
-      }
-      if (volumes.length > MAX_ROTATION_VOLUME_HANDOFFS) {
-        throw makeVaultError(
-          'invalid_argument',
-          `Too many volumes for identity rotation handoff (max ${MAX_ROTATION_VOLUME_HANDOFFS}).`,
-          { errno: 'EINVAL' },
-        );
-      }
       const api = getCryptoApi();
       const newKemKidHex = await sha384Hex(newKemBytes, api);
       assertActiveRotationState(stageId);
@@ -1875,6 +1894,68 @@ export function createVaultHost(options = {}) {
         throw makeVaultError(
           'invalid_argument',
           'Replacement ML-KEM-1024 public key must differ from rotated-out ML-KEM-1024 key.',
+          { errno: 'EINVAL' },
+        );
+      }
+
+      // Fetch the authoritative volume & recipient directory DIRECTLY from the Worker via
+      // same-origin GET (never trusting page-supplied `volumes`, `members`, `wraps`, or `granters`).
+      const authFetch = getAuthoritativeFetch();
+      if (typeof authFetch !== 'function') {
+        throw makeVaultError(
+          'fetch_unavailable',
+          'Same-origin fetch is unavailable inside vault Worker for /api/cloud-auth/rotation-volumes.',
+          { errno: 'EIO' },
+        );
+      }
+      let dirRes;
+      try {
+        dirRes = await authFetch('/api/cloud-auth/rotation-volumes', {
+          method: 'GET',
+          credentials: 'same-origin',
+          headers: { Accept: 'application/json' },
+          cache: 'no-store',
+        });
+      } catch (err) {
+        assertActiveRotationState(stageId);
+        throw makeVaultError(
+          'rotation_volumes_fetch_failed',
+          `Failed to fetch authoritative /api/cloud-auth/rotation-volumes: ${String(err?.message ?? err)}`,
+          { errno: 'EIO' },
+        );
+      }
+      assertActiveRotationState(stageId);
+      if (!dirRes || dirRes.status !== 200 || dirRes.ok !== true) {
+        const status = typeof dirRes?.status === 'number' ? dirRes.status : 0;
+        throw makeVaultError(
+          'rotation_volumes_fetch_failed',
+          `Authoritative /api/cloud-auth/rotation-volumes returned HTTP ${status || 'error'}.`,
+          { errno: status === 401 || status === 403 ? 'EACCES' : 'EIO', status },
+        );
+      }
+      let data;
+      try {
+        data = await dirRes.json();
+      } catch {
+        throw makeVaultError(
+          'rotation_volumes_invalid',
+          'Authoritative /api/cloud-auth/rotation-volumes response is not valid JSON.',
+          { errno: 'EIO' },
+        );
+      }
+      assertActiveRotationState(stageId);
+      if (!data || typeof data !== 'object' || data.ok !== true || !Array.isArray(data.volumes)) {
+        throw makeVaultError(
+          'rotation_volumes_invalid',
+          'Authoritative /api/cloud-auth/rotation-volumes response must be { ok: true, volumes: [...] }.',
+          { errno: 'EIO' },
+        );
+      }
+      const volumes = data.volumes;
+      if (volumes.length > MAX_ROTATION_VOLUME_INVENTORY) {
+        throw makeVaultError(
+          'invalid_argument',
+          `Too many volumes for identity rotation handoff (max ${MAX_ROTATION_VOLUME_INVENTORY}).`,
           { errno: 'EINVAL' },
         );
       }
@@ -1894,11 +1975,9 @@ export function createVaultHost(options = {}) {
           continue;
         }
         const tenant = typeof vol.tenant === 'string' ? vol.tenant.trim() : '';
-        const volumeId = typeof (vol.volume_id ?? vol.volumeId) === 'string'
-          ? String(vol.volume_id ?? vol.volumeId).trim()
-          : '';
-        if (!volumeId) {
-          throw makeVaultError('invalid_argument', 'Volume rotation handoff entry requires non-empty volume_id.', { errno: 'EINVAL' });
+        const volumeId = typeof vol.volume_id === 'string' ? vol.volume_id.trim() : '';
+        if (!tenant || !volumeId) {
+          throw makeVaultError('invalid_argument', 'Volume rotation handoff entry requires non-empty tenant and volume_id.', { errno: 'EINVAL' });
         }
         const targetKey = `${tenant}\0${volumeId}`;
         if (seenTargets.has(targetKey)) {
@@ -1941,26 +2020,11 @@ export function createVaultHost(options = {}) {
           throw makeVaultError('invalid_argument', `Volume '${volumeId}' new_key_epoch overflow.`, { errno: 'ENOSPC' });
         }
 
-        // Collect candidate stored wraps (supports full `wraps[]` from `/rotation-volumes` AND
-        // single-wrap shorthand `wrap_json` for direct callers/tests).
-        const rawWraps = [];
-        if (Array.isArray(vol.wraps)) {
-          for (const w of vol.wraps) rawWraps.push(w);
-        } else if (typeof vol.wrap_json === 'string' && vol.wrap_json.length > 0) {
-          let parsedSingle;
-          try {
-            parsedSingle = JSON.parse(vol.wrap_json);
-          } catch {
-            throw makeVaultError('invalid_argument', `Volume '${volumeId}' wrap_json is not valid JSON.`, { errno: 'EINVAL' });
-          }
-          rawWraps.push({
-            recipient_kid_hex: parsedSingle?.recipient_kid_hex,
-            granter_kid_hex: parsedSingle?.granter_kid_hex,
-            origin_lineage_id: parsedSingle?.origin_lineage_id_hex ?? originLineageHex,
-            key_epoch: Number(parsedSingle?.key_epoch ?? curKeyEpoch),
-            wrap_json: vol.wrap_json,
-          });
+        // Require canonical `wraps[]` from the Worker-fetched `/api/cloud-auth/rotation-volumes` response.
+        if (!Array.isArray(vol.wraps)) {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' is missing authoritative wraps array.`, { errno: 'EINVAL' });
         }
+        const rawWraps = vol.wraps;
         const myWraps = [];
         for (const w of rawWraps) {
           if (!w || typeof w !== 'object') {
@@ -1998,10 +2062,21 @@ export function createVaultHost(options = {}) {
           );
         }
 
-        // Build verified `dsa_kid_hex -> ml_dsa_87_pk_b64` lookup map for wrap signature verification.
+        // Build verified `dsa_kid_hex -> ml_dsa_87_pk_b64` lookup map STRICTLY from `vol.granters`
+        // returned by the Worker-fetched `/api/cloud-auth/rotation-volumes` server directory.
+        if (!Array.isArray(vol.granters)) {
+          throw makeVaultError('invalid_argument', `Volume '${volumeId}' is missing authoritative granters directory.`, { errno: 'EINVAL' });
+        }
         const granterVkMap = new Map();
-        const registerGranterVk = async (vkB64, declaredKid = null) => {
-          if (typeof vkB64 !== 'string' || !vkB64) return;
+        for (const g of vol.granters) {
+          if (!g || typeof g !== 'object') {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains malformed granter entry.`, { errno: 'EINVAL' });
+          }
+          const declaredKid = g.dsa_kid_hex;
+          const vkB64 = g.ml_dsa_87_pk_b64;
+          if (typeof declaredKid !== 'string' || !HEX96.test(declaredKid) || typeof vkB64 !== 'string' || !vkB64) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains invalid granter entry metadata.`, { errno: 'EINVAL' });
+          }
           let vkBytes;
           try {
             vkBytes = decodeBase64Url(vkB64);
@@ -2012,29 +2087,16 @@ export function createVaultHost(options = {}) {
             throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains invalid-length granter ML-DSA-87 key.`, { errno: 'EINVAL' });
           }
           const actualKid = await sha384Hex(vkBytes, api);
-          if (declaredKid !== null && declaredKid !== undefined && declaredKid !== actualKid) {
+          assertActiveRotationState(stageId);
+          if (declaredKid !== actualKid) {
             throw makeVaultError('invalid_argument', `Volume '${volumeId}' granter dsa_kid_hex does not match ML-DSA-87 public key.`, { errno: 'EACCES' });
           }
-          if (!granterVkMap.has(actualKid)) {
+          const existingVk = granterVkMap.get(actualKid);
+          if (existingVk !== undefined && existingVk !== vkB64) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' has conflicting granter keys for ${actualKid.slice(0, 16)}....`, { errno: 'EACCES' });
+          }
+          if (existingVk === undefined) {
             granterVkMap.set(actualKid, vkB64);
-          }
-        };
-        granterVkMap.set(oldGranterKidHex, oldDsaPkB64);
-        if (typeof vol.expected_granter_vk_b64 === 'string' && vol.expected_granter_vk_b64) {
-          await registerGranterVk(vol.expected_granter_vk_b64, null);
-        }
-        if (Array.isArray(vol.granters)) {
-          for (const g of vol.granters) {
-            if (g && typeof g === 'object' && typeof g.ml_dsa_87_pk_b64 === 'string') {
-              await registerGranterVk(g.ml_dsa_87_pk_b64, g.dsa_kid_hex);
-            }
-          }
-        }
-        if (Array.isArray(vol.members)) {
-          for (const m of vol.members) {
-            if (m && typeof m === 'object' && typeof m.ml_dsa_87_pk_b64 === 'string') {
-              await registerGranterVk(m.ml_dsa_87_pk_b64, m.dsa_kid_hex);
-            }
           }
         }
         assertActiveRotationState(stageId);
@@ -2178,35 +2240,42 @@ export function createVaultHost(options = {}) {
           );
           assertActiveRotationState(stageId);
 
-          // Deduplicated active recipients: ALWAYS include `newKemPkB64`, NEVER `oldKemKidHex`!
+          // Deduplicated active recipients strictly from the vault's staged `newKemPkB64` plus
+          // non-revoked active members in the Worker-fetched server directory (NEVER `oldKemKidHex`!).
+          if (!Array.isArray(vol.members)) {
+            throw makeVaultError('invalid_argument', `Volume '${volumeId}' is missing authoritative members directory.`, { errno: 'EINVAL' });
+          }
           const recipients = new Map();
           recipients.set(newKemKidHex, newKemPkB64);
-          if (Array.isArray(vol.members)) {
-            for (const m of vol.members) {
-              if (!m || typeof m !== 'object') continue;
-              if (m.revoked === true || m.pending_rotation_handoff === true) continue;
-              const ekB64 = typeof m.ml_kem_1024_pk_b64 === 'string' ? m.ml_kem_1024_pk_b64 : '';
-              if (!ekB64) continue;
-              let ekBytes;
-              try {
-                ekBytes = decodeBase64Url(ekB64);
-              } catch {
-                throw makeVaultError('invalid_argument', `Volume '${volumeId}' member ML-KEM-1024 key is invalid base64url.`, { errno: 'EINVAL' });
-              }
-              if (ekBytes.byteLength !== ML_KEM_1024_PK_BYTES) {
-                throw makeVaultError('invalid_argument', `Volume '${volumeId}' member ML-KEM-1024 key has invalid length.`, { errno: 'EINVAL' });
-              }
-              const actualKid = await sha384Hex(ekBytes, api);
-              assertActiveRotationState(stageId);
-              if (typeof m.kem_kid_hex === 'string' && m.kem_kid_hex !== actualKid) {
-                throw makeVaultError('invalid_argument', `Volume '${volumeId}' member kem_kid_hex mismatch.`, { errno: 'EACCES' });
-              }
-              if (actualKid === oldKemKidHex) {
-                continue;
-              }
-              if (!recipients.has(actualKid)) {
-                recipients.set(actualKid, ekB64);
-              }
+          for (const m of vol.members) {
+            if (!m || typeof m !== 'object') {
+              throw makeVaultError('invalid_argument', `Volume '${volumeId}' contains malformed member entry.`, { errno: 'EINVAL' });
+            }
+            if (m.revoked === true || m.pending_rotation_handoff === true) continue;
+            const declaredKemKid = m.kem_kid_hex;
+            const ekB64 = typeof m.ml_kem_1024_pk_b64 === 'string' ? m.ml_kem_1024_pk_b64 : '';
+            if (typeof declaredKemKid !== 'string' || !HEX96.test(declaredKemKid) || !ekB64) {
+              throw makeVaultError('invalid_argument', `Volume '${volumeId}' member is missing valid kem_kid_hex or ml_kem_1024_pk_b64.`, { errno: 'EINVAL' });
+            }
+            let ekBytes;
+            try {
+              ekBytes = decodeBase64Url(ekB64);
+            } catch {
+              throw makeVaultError('invalid_argument', `Volume '${volumeId}' member ML-KEM-1024 key is invalid base64url.`, { errno: 'EINVAL' });
+            }
+            if (ekBytes.byteLength !== ML_KEM_1024_PK_BYTES) {
+              throw makeVaultError('invalid_argument', `Volume '${volumeId}' member ML-KEM-1024 key has invalid length.`, { errno: 'EINVAL' });
+            }
+            const actualKid = await sha384Hex(ekBytes, api);
+            assertActiveRotationState(stageId);
+            if (declaredKemKid !== actualKid) {
+              throw makeVaultError('invalid_argument', `Volume '${volumeId}' member kem_kid_hex mismatch.`, { errno: 'EACCES' });
+            }
+            if (actualKid === oldKemKidHex) {
+              continue;
+            }
+            if (!recipients.has(actualKid)) {
+              recipients.set(actualKid, ekB64);
             }
           }
 

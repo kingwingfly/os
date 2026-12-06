@@ -804,16 +804,31 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     );
   });
 
-  await t.test('B2 vault_prepare_volume_handoffs wraps fresh epoch DEK to new ML-KEM + active members (never old_kem_kid) with zero DEK leakage', async () => {
+  await t.test('B2 vault_prepare_volume_handoffs fetches authoritative directory directly, rejects caller-injected inputs, and wraps strictly to staged new ML-KEM + active server members', async () => {
     assert.equal(VAULT_HOST_RPCS.has('vault_prepare_volume_handoffs'), true);
-    const rotHost = createVaultHost({ cryptoApi, wasmModule: realWasm });
+    let nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, volumes: [] }),
+    });
+    const fetchCalls = [];
+    const mockAuthFetch = async (url, init) => {
+      fetchCalls.push({ url, init });
+      return nextDirectoryResp(url, init);
+    };
+    const rotHost = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      api: { fetch: mockAuthFetch },
+    });
     t.after(() => rotHost.close());
 
-    // Locked vault fails closed with EACCES.
+    // Locked vault fails closed with EACCES without calling fetch.
     await assert.rejects(
-      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: 'stg-missing', volumes: [] }),
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: 'stg-missing' }),
       err => err?.errno === 'EACCES' && err?.code === 'vault_locked',
     );
+    assert.equal(fetchCalls.length, 0);
 
     const { pub: enrolled } = await enrollAndUnlock(rotHost, 'u_rot_b2', 'Rot-Pass-1!');
     const oldId = rotHost.getPublicVolumeIdentity();
@@ -849,7 +864,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
       recipientEkB64: oldId.ml_kem_1024_pk_b64,
     });
 
-    // Wrong stage kind (enrollment stage) must be rejected.
+    // Wrong stage kind (enrollment stage) must be rejected before fetching.
     const wrongStage = await rotHost.handleRpc('vault_prepare_enrollment', {
       userId: 'u_other_kind',
       password: 'Other-Pass-1!',
@@ -857,7 +872,6 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     await assert.rejects(
       () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
         stageId: wrongStage.stageId,
-        volumes: [],
       }),
       err => err?.errno === 'ESTALE',
     );
@@ -877,14 +891,93 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     const newKemKidHex = await sha384Hex(b64urlDecode(newKemPkB64));
     assert.notEqual(newKemKidHex, oldId.recipient_kid_hex);
 
-    // Mismatched expectedNewKemPkB64 fails closed.
+    // Wave E Round-3 Blocker: MUST reject ANY caller-supplied untrusted volume/recipient fields with EINVAL!
+    const untrustedInjections = [
+      { volumes: [] },
+      { members: [{ ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex }] },
+      { wraps: [soloOldWrap] },
+      { sealed_keyring_b64: b64urlEncode(existingChildKeyring) },
+      { replacement_kem_ek_b64: bobId.ml_kem_1024_pk_b64 },
+      { newMlKem1024PkB64: newKemPkB64 },
+      { granters: [{ dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 }] },
+      { origin: 'https://evil.example' },
+    ];
+    for (const extra of untrustedInjections) {
+      await assert.rejects(
+        () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+          stageId: prep.stageId,
+          ...extra,
+        }),
+        err => err?.errno === 'EINVAL',
+        `must reject untrusted caller parameter(s): ${Object.keys(extra).join(',')}`,
+      );
+    }
+    assert.equal(fetchCalls.length, 0, 'untrusted caller args must be rejected before any fetch');
+
+    // Mismatched expectedNewKemPkB64 fails closed (never used as authority).
     await assert.rejects(
       () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
         stageId: prep.stageId,
         expectedNewKemPkB64: oldId.ml_kem_1024_pk_b64,
-        volumes: [],
       }),
       err => err?.errno === 'EINVAL',
+    );
+
+    // Non-200 HTTP response or malformed `{ ok: false }` server directory fails closed.
+    nextDirectoryResp = async () => ({ ok: false, status: 503, json: async () => ({ error: 'unavailable' }) });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EIO' && err?.code === 'rotation_volumes_fetch_failed',
+    );
+    nextDirectoryResp = async () => ({ ok: false, status: 401, json: async () => ({ error: 'unauth' }) });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EACCES' && err?.code === 'rotation_volumes_fetch_failed',
+    );
+    nextDirectoryResp = async () => ({ ok: true, status: 200, json: async () => ({ ok: false, volumes: [] }) });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EIO' && err?.code === 'rotation_volumes_invalid',
+    );
+
+    // Wrap granter MUST be in authoritative `vol.granters` (never implicitly trusted via `members` or `expected_granter_vk_b64`).
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'missing-granter',
+            populated: true,
+            meta: {
+              mode: 'encrypted',
+              origin_lineage_id: soloLin,
+              key_epoch: 1,
+              min_write_epoch: 1,
+              rekey_required: false,
+              ancestor_lineages: [],
+            },
+            wraps: [soloOldWrap],
+            expected_granter_vk_b64: oldId.ml_dsa_87_pk_b64,
+            sealed_keyring_b64: null,
+            members: [
+              {
+                ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64,
+                kem_kid_hex: oldId.recipient_kid_hex,
+                ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64,
+                dsa_kid_hex: oldId.granter_kid_hex,
+              },
+            ],
+            granters: [],
+          },
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EACCES' && err?.code === 'unknown_granter',
     );
 
     const revGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_revoked_b2', 'Rev-Pass-1!');
@@ -892,75 +985,152 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     const revokedMember = JSON.parse(revGen.public_json);
     const revokedKemKid = await sha384Hex(b64urlDecode(revokedMember.ml_kem_1024_pk_b64));
 
+    const pendGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_pending_b2', 'Pend-Pass-1!');
+    pendGen.bundle_bytes.fill(0);
+    const pendingMember = JSON.parse(pendGen.public_json);
+    const pendingKemKid = await sha384Hex(b64urlDecode(pendingMember.ml_kem_1024_pk_b64));
+
+    // Member kem_kid_hex mismatch rejected with EACCES.
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'bad-member-kid',
+            populated: true,
+            meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: [] },
+            wraps: [soloOldWrap],
+            sealed_keyring_b64: null,
+            members: [
+              { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: revokedKemKid },
+            ],
+            granters: [
+              { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+            ],
+          },
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EACCES',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
+
+    fetchCalls.length = 0;
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'home',
+            populated: true,
+            meta: {
+              mode: 'encrypted',
+              origin_lineage_id: soloLin,
+              key_epoch: 1,
+              min_write_epoch: 1,
+              rekey_required: false,
+              ancestor_lineages: [],
+            },
+            wraps: [soloOldWrap],
+            sealed_keyring_b64: null,
+            members: [
+              { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+            ],
+            granters: [
+              { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+            ],
+          },
+          {
+            tenant: 'org-shared',
+            volume_id: 'project-fork',
+            populated: true,
+            meta: {
+              mode: 'encrypted',
+              origin_lineage_id: childLin,
+              key_epoch: 1,
+              min_write_epoch: 2,
+              rekey_required: true,
+              ancestor_lineages: [parentLin],
+            },
+            wraps: [childOldWrap],
+            sealed_keyring_b64: b64urlEncode(existingChildKeyring),
+            members: [
+              { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+              { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex },
+              { ml_kem_1024_pk_b64: revokedMember.ml_kem_1024_pk_b64, kem_kid_hex: revokedKemKid, revoked: true },
+              { ml_kem_1024_pk_b64: pendingMember.ml_kem_1024_pk_b64, kem_kid_hex: pendingKemKid, pending_rotation_handoff: true },
+            ],
+            granters: [
+              { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+            ],
+          },
+          {
+            tenant: 'u42',
+            volume_id: 'empty-vol',
+            populated: false,
+            meta: { mode: 'encrypted', origin_lineage_id: 'd3'.repeat(16), key_epoch: 1, min_write_epoch: 1 },
+            wraps: [],
+            members: [],
+            granters: [],
+          },
+        ],
+      }),
+    });
+
     const resp = await rotHost.handleRpc('vault_prepare_volume_handoffs', {
       stageId: prep.stageId,
       expectedEpoch: prep.epoch,
       expectedNewKemPkB64: newKemPkB64,
-      volumes: [
-        {
-          tenant: 'u42',
-          volume_id: 'home',
-          populated: true,
-          meta: {
-            mode: 'encrypted',
-            origin_lineage_id: soloLin,
-            key_epoch: 1,
-            min_write_epoch: 1,
-            rekey_required: false,
-            ancestor_lineages: [],
-          },
-          wrap_json: soloOldWrap.wrap_json,
-          expected_granter_vk_b64: oldId.ml_dsa_87_pk_b64,
-          sealed_keyring: [],
-          members: [
-            { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
-          ],
-        },
-        {
-          tenant: 'org-shared',
-          volume_id: 'project-fork',
-          populated: true,
-          meta: {
-            mode: 'encrypted',
-            origin_lineage_id: childLin,
-            key_epoch: 1,
-            min_write_epoch: 2,
-            rekey_required: true,
-            ancestor_lineages: [parentLin],
-          },
-          wraps: [childOldWrap],
-          sealed_keyring_b64: b64urlEncode(existingChildKeyring),
-          members: [
-            { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
-            { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex },
-            { ml_kem_1024_pk_b64: revokedMember.ml_kem_1024_pk_b64, kem_kid_hex: revokedKemKid, revoked: true },
-          ],
-          granters: [
-            { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
-          ],
-        },
-        {
-          tenant: 'u42',
-          volume_id: 'empty-vol',
-          populated: false,
-          meta: { mode: 'encrypted', origin_lineage_id: 'd3'.repeat(16), key_epoch: 1, min_write_epoch: 1 },
-          wraps: [],
-        },
-      ],
     });
+
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/cloud-auth/rotation-volumes');
+    assert.equal(fetchCalls[0].init.method, 'GET');
+    assert.equal(fetchCalls[0].init.credentials, 'same-origin');
+    assert.equal(fetchCalls[0].init.cache, 'no-store');
+    assert.deepEqual(fetchCalls[0].init.headers, { Accept: 'application/json' });
 
     assert.equal(resp.workerAck, true);
     assert.equal(resp.volume_handoffs.length, 2);
     assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0, 'all raw DEK/seed buffers must be released and zeroized');
 
-    // Duplicate target rejection + zero leaked transient buffers.
+    // Duplicate target rejection from server response + zero leaked transient buffers.
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'home',
+            meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 },
+            wraps: [soloOldWrap],
+            members: [],
+            granters: [{ dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 }],
+          },
+          {
+            tenant: 'u42',
+            volume_id: 'home',
+            meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 },
+            wraps: [soloOldWrap],
+            members: [],
+            granters: [{ dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 }],
+          },
+        ],
+      }),
+    });
     await assert.rejects(
       () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
         stageId: prep.stageId,
-        volumes: [
-          { tenant: 'u42', volume_id: 'home', meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 }, wrap_json: soloOldWrap.wrap_json },
-          { tenant: 'u42', volume_id: 'home', meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 }, wrap_json: soloOldWrap.wrap_json },
-        ],
       }),
       err => err?.errno === 'EINVAL',
     );
@@ -1013,6 +1183,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     );
     assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === oldId.recipient_kid_hex), false);
     assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === revokedKemKid), false);
+    assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === pendingKemKid), false);
     const newOwnerWrap = forkH.update.wraps.find(w => w.recipient_kid_hex === newKemKidHex);
     const bobWrap = forkH.update.wraps.find(w => w.recipient_kid_hex === bobId.recipient_kid_hex);
     assert.equal(JSON.parse(newOwnerWrap.wrap_json).dek_commit_b64, JSON.parse(bobWrap.wrap_json).dek_commit_b64);

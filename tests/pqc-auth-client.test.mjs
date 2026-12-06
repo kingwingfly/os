@@ -24,6 +24,12 @@ import {
   pqcRecoverPassword,
   pqcChangePassword,
   pqcRotateIdentity,
+  pqcSubmitRotationHandoffs,
+  computeRotateVolumeHandoffsSha384,
+  computeRotateVolumeHandoffsSha384Hex,
+  computeBoundRotateIdentityPayloadSha384B64,
+  encodeRotateVolumeHandoffsPreimage,
+  MAX_ROTATION_HANDOFF_BATCH,
   pqcGenerateSaKeypair,
   pqcSignSaJwt,
   restoreVaultOnReload,
@@ -328,6 +334,10 @@ function createMockCloudAuthServer(wasmMod, {
   const rotationVolumesByUser = new Map();
   let rotationVolumesStatusOverride = null;
   let lastSubmittedVolumeHandoffs = null;
+  let lastRotateIdentitySubmission = null;
+  let rotateIdentityExtraResponse = {};
+  const preStagedHandoffBatches = [];
+  let rotationHandoffsHandler = null;
 
   const fetchFn = async (url, init = {}) => {
     const path = new URL(url, origin).pathname;
@@ -777,6 +787,20 @@ function createMockCloudAuthServer(wasmMod, {
       return makeResponse(200, { ok: true, volumes: structuredClone(vols) });
     }
 
+    if (method === 'POST' && path === '/api/cloud-auth/rotation-handoffs') {
+      if (!currentSession) return makeResponse(401, { error: 'not signed in' });
+      const handoffs = parsedBody?.handoffs;
+      if (!Array.isArray(handoffs) || handoffs.length > 256) {
+        return makeResponse(400, { error: 'invalid or oversized rotation handoffs batch (max 256)' });
+      }
+      if (typeof rotationHandoffsHandler === 'function') {
+        const custom = rotationHandoffsHandler(handoffs, preStagedHandoffBatches.length);
+        if (custom) return custom;
+      }
+      preStagedHandoffBatches.push(structuredClone(handoffs));
+      return makeResponse(200, { ok: true, applied: handoffs.length, skipped_handoffs: [] });
+    }
+
     if (method === 'POST' && path === '/api/cloud-auth/rotate-identity') {
       if (!currentSession) return makeResponse(401, { error: 'not signed in' });
       const ch = challenges.get(parsedBody.challenge_id);
@@ -792,6 +816,9 @@ function createMockCloudAuthServer(wasmMod, {
         'H2: rotate-identity MUST include recovery_sig_b64',
       );
       assert.equal(decodeBase64Url(parsedBody.recovery_sig_b64).byteLength, 4627);
+      if (Array.isArray(parsedBody.volume_handoffs) && parsedBody.volume_handoffs.length > 256) {
+        return makeResponse(400, { error: 'Too many volume_handoffs in identity rotation request' });
+      }
       const user = users.get(currentSession.username);
       user.key_version = parsedBody.new_key_version;
       user.ml_kem_1024_pk_b64 = parsedBody.ml_kem_1024_pk_b64;
@@ -799,6 +826,10 @@ function createMockCloudAuthServer(wasmMod, {
       user.pw_wrapped_keys = parsedBody.pw_wrapped_keys;
       user.recovery_wrapped_keys = parsedBody.recovery_wrapped_keys;
       lastSubmittedVolumeHandoffs = parsedBody.volume_handoffs ?? [];
+      lastRotateIdentitySubmission = {
+        challenge: structuredClone(ch),
+        body: structuredClone(parsedBody),
+      };
       // M4: rotate-identity rotates active session!
       const sess = mintSession(user);
       return makeResponse(200, applyEcho('rotate-identity', {
@@ -809,6 +840,7 @@ function createMockCloudAuthServer(wasmMod, {
         ml_dsa_87_pk_b64: user.ml_dsa_87_pk_b64,
         pw_wrapped_keys: user.pw_wrapped_keys,
         recovery_salt_b64: user.recovery_salt_b64,
+        ...rotateIdentityExtraResponse,
       }), { 'set-cookie': `os_session=${sess.session_id}; HttpOnly; Path=/` });
     }
 
@@ -851,6 +883,21 @@ function createMockCloudAuthServer(wasmMod, {
     },
     getLastVolumeHandoffs() {
       return lastSubmittedVolumeHandoffs;
+    },
+    getLastRotateIdentitySubmission() {
+      return lastRotateIdentitySubmission;
+    },
+    setRotateIdentityExtraResponse(extra) {
+      rotateIdentityExtraResponse = extra ?? {};
+    },
+    getPreStagedHandoffBatches() {
+      return preStagedHandoffBatches;
+    },
+    clearPreStagedHandoffBatches() {
+      preStagedHandoffBatches.length = 0;
+    },
+    setRotationHandoffsHandler(fn) {
+      rotationHandoffsHandler = fn;
     },
   };
 }
@@ -4939,6 +4986,30 @@ test('Wave E B2: pqcRotateIdentity builds & submits signed volume_handoffs and f
     });
     assert.equal(rotRes.new_key_version, 2);
     assert.equal(rotRes.vault.unlocked, true);
+    assert.equal(rotRes.prior_key_retained, false);
+    assert.deepEqual(rotRes.skipped_handoffs, []);
+
+    // Wave E Round-3 Blocker: page MUST NEVER send inline `volumes` or `members` over RPC!
+    const handoffRpcCalls = kernel.calls.filter(c => c.type === 'vault_prepare_volume_handoffs');
+    assert.equal(handoffRpcCalls.length, 1);
+    assert.equal('volumes' in handoffRpcCalls[0].args, false);
+    assert.equal('members' in handoffRpcCalls[0].args, false);
+    assert.equal('wraps' in handoffRpcCalls[0].args, false);
+    assert.equal('sealed_keyring_b64' in handoffRpcCalls[0].args, false);
+    assert.equal('replacement_kem_ek_b64' in handoffRpcCalls[0].args, false);
+
+    // Reject options.rotationVolumes (page may never inject untrusted volume list).
+    await assert.rejects(
+      () => pqcRotateIdentity('rot_owner', 'RotOwner-Pass-1!', reg.recovery_key_display, {
+        origin: server.origin,
+        fetchFn: server.fetchFn,
+        kernelPort: kernel,
+        storage,
+        idleLockMs: 0,
+        rotationVolumes: [],
+      }),
+      err => err?.errno === 'EINVAL',
+    );
 
     const newId = kernel.host.getPublicVolumeIdentity();
     const newSeeds = kernel.getBundleSnapshot();
@@ -4997,6 +5068,240 @@ test('Wave E B2: pqcRotateIdentity builds & submits signed volume_handoffs and f
     epoch1Dek.fill(0);
     epoch2Dek.fill(0);
     for (const item of recoveredKr) item.dekBytes.fill(0);
+  } finally {
+    kernel.close();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Wave E Round-3: Canonical volume_handoffs SHA-384 golden vector, PoP digest
+// binding against mutation/dropping, >256 volume batch pre-staging, abort on
+// failed batch, and surfacing prior_key_retained / skipped_handoffs.
+// ---------------------------------------------------------------------------
+test('Wave E Round-3: canonical handoffs SHA-384 golden vector, PoP binding, and >256 batch pre-staging', async () => {
+  const EMPTY_HANDOFFS_SHA384_HEX = '51a333404158bec0d9a9dd03b78443bdf43e9602db8225378203c46b09614195a2ecf18c35aa28b628448eb61610c050';
+  assert.equal(EMPTY_HANDOFFS_SHA384_HEX.length, 96);
+  const emptyPreimage = encodeRotateVolumeHandoffsPreimage([]);
+  assert.equal(emptyPreimage.byteLength, 30, '26-byte prefix + 4-byte u32 BE count 0');
+  assert.equal(await computeRotateVolumeHandoffsSha384Hex([]), EMPTY_HANDOFFS_SHA384_HEX);
+  assert.equal((await computeRotateVolumeHandoffsSha384([])).byteLength, 48);
+
+  const sampleHandoff = (idx = 0) => ({
+    tenant: 'u1001',
+    volume_id: `vol-${idx}`,
+    update: {
+      origin_lineage_id: '0123456789abcdef0123456789abcdef',
+      new_key_epoch: 2 + (idx % 5),
+      sealed_keyring: [0x43, 0x4f, 0x57, 0x4b, 2, idx & 0xff],
+      wraps: [
+        {
+          recipient_kid_hex: 'a'.repeat(96),
+          granter_kid_hex: 'b'.repeat(96),
+          origin_lineage_id: '0123456789abcdef0123456789abcdef',
+          key_epoch: 2 + (idx % 5),
+          wrap_json: JSON.stringify({ version: 2, idx }),
+        },
+      ],
+    },
+  });
+
+  const baseDigestB64 = encodeBase64Url(new Uint8Array(48).fill(0x42));
+  const h0 = sampleHandoff(0);
+  const h1 = sampleHandoff(1);
+  const boundEmpty = await computeBoundRotateIdentityPayloadSha384B64(baseDigestB64, []);
+  const boundOne = await computeBoundRotateIdentityPayloadSha384B64(baseDigestB64, [h0]);
+  const boundTwo = await computeBoundRotateIdentityPayloadSha384B64(baseDigestB64, [h0, h1]);
+  const boundSwapped = await computeBoundRotateIdentityPayloadSha384B64(baseDigestB64, [h1, h0]);
+  assert.equal(decodeBase64Url(boundEmpty).byteLength, 48);
+  assert.notEqual(boundEmpty, baseDigestB64, 'even empty handoffs uses rotate-payload-bound.v2');
+  assert.notEqual(boundOne, boundEmpty, 'dropping handoff must alter bound digest');
+  assert.notEqual(boundTwo, boundOne, 'dropping second handoff must alter bound digest');
+  assert.notEqual(boundTwo, boundSwapped, 'reordering handoffs must alter bound digest');
+
+  // Mutating every single covered field alters the bound payload digest!
+  const mutations = [
+    h => { h.tenant = 'u9999'; },
+    h => { h.volume_id = 'vol-tampered'; },
+    h => { h.update.origin_lineage_id = 'fedcba9876543210fedcba9876543210'; },
+    h => { h.update.new_key_epoch += 1; },
+    h => { h.update.sealed_keyring[5] ^= 0xff; },
+    h => { h.update.wraps[0].recipient_kid_hex = 'c'.repeat(96); },
+    h => { h.update.wraps[0].granter_kid_hex = 'd'.repeat(96); },
+    h => { h.update.wraps[0].origin_lineage_id = 'fedcba9876543210fedcba9876543210'; },
+    h => { h.update.wraps[0].key_epoch += 1; },
+    h => { h.update.wraps[0].wrap_json = '{"version":2,"idx":999}'; },
+  ];
+  for (let i = 0; i < mutations.length; i++) {
+    const mutated = structuredClone(h0);
+    mutations[i](mutated);
+    const d = await computeBoundRotateIdentityPayloadSha384B64(baseDigestB64, [mutated]);
+    assert.notEqual(d, boundOne, `mutation #${i} must change bound payload_sha384`);
+  }
+
+  // Verify `pqcRotateIdentity` binds BOTH PoP signatures to the exact inline `volume_handoffs`,
+  // pre-stages leading chunks of 256 via `POST /api/cloud-auth/rotation-handoffs`, aborts &
+  // discards staged identity on failed batch, and surfaces `prior_key_retained` / `skipped_handoffs`.
+  const mod = await loadPqcAuth();
+  const server = createMockCloudAuthServer(mod);
+  const storage = createMockStorage();
+  const kernel = createRealVaultKernelPort({
+    wasmModule: mod,
+    fetchFn: server.fetchFn,
+    idbFactory: createMockIdbFactory(),
+  });
+  try {
+    const reg = await pqcCloudRegister('batch_rot_user', 'BatchRot-Pass-1!', {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+    });
+    const userRec = server.users.get('batch_rot_user');
+    assert.equal(MAX_ROTATION_HANDOFF_BATCH, 256);
+
+    // Build 260 synthetic handoffs -> 1 pre-stage batch of 256 + 4 inline in rotate-identity.
+    const total260 = Array.from({ length: 260 }, (_, i) => sampleHandoff(i));
+
+    // (a) Failed pre-stage batch MUST abort BEFORE POST /rotate-identity AND discard staged identity!
+    server.setRotationHandoffsHandler(() => ({
+      ok: false,
+      status: 503,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ error: 'storage busy' }),
+      json: async () => ({ error: 'storage busy' }),
+    }));
+    const reqsBeforeFail = server.requests.length;
+    const callsBeforeFail = kernel.calls.length;
+    await assert.rejects(() => pqcRotateIdentity('batch_rot_user', 'BatchRot-Pass-1!', reg.recovery_key_display, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+      volumeHandoffs: total260,
+    }));
+    assert.equal(
+      server.requests.slice(reqsBeforeFail).some(r => r.path === '/api/cloud-auth/rotate-identity'),
+      false,
+      'must not POST rotate-identity when a pre-staging batch fails',
+    );
+    assert.equal(
+      kernel.calls.slice(callsBeforeFail).some(c => c.type === 'vault_discard_staged'),
+      true,
+      'must discard staged replacement identity when a pre-staging batch fails',
+    );
+    assert.equal(userRec.key_version, 1);
+
+    // (b) Batch with non-empty `skipped_handoffs` also aborts and discards staged identity.
+    server.setRotationHandoffsHandler(() => ({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'application/json' }),
+      text: async () => JSON.stringify({ ok: true, skipped_handoffs: [{ tenant: 'u1001', volume_id: 'vol-3' }] }),
+      json: async () => ({ ok: true, skipped_handoffs: [{ tenant: 'u1001', volume_id: 'vol-3' }] }),
+    }));
+    await assert.rejects(
+      () => pqcRotateIdentity('batch_rot_user', 'BatchRot-Pass-1!', reg.recovery_key_display, {
+        origin: server.origin,
+        fetchFn: server.fetchFn,
+        kernelPort: kernel,
+        storage,
+        idleLockMs: 0,
+        volumeHandoffs: total260,
+      }),
+      err => err?.code === 'handoff_batch_skipped' && err.skipped_handoffs.length === 1,
+    );
+    assert.equal(userRec.key_version, 1);
+
+    // (c) Successful >256 batched rotation: 256 pre-staged + 4 inline + bound PoP signatures!
+    server.setRotationHandoffsHandler(null);
+    server.clearPreStagedHandoffBatches();
+    const simulatedSkipped = [{ tenant: 'u1001', volume_id: 'vol-259', reason: 'stale_epoch' }];
+    server.setRotateIdentityExtraResponse({
+      prior_key_retained: true,
+      skipped_handoffs: simulatedSkipped,
+    });
+    const rotRes = await pqcRotateIdentity('batch_rot_user', 'BatchRot-Pass-1!', reg.recovery_key_display, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+      kernelPort: kernel,
+      storage,
+      idleLockMs: 0,
+      volumeHandoffs: total260,
+    });
+    assert.equal(rotRes.new_key_version, 2);
+    assert.equal(rotRes.pre_staged_handoff_batches, 1);
+    assert.equal(rotRes.prior_key_retained, true);
+    assert.deepEqual(rotRes.skipped_handoffs, simulatedSkipped);
+
+    const stagedBatches = server.getPreStagedHandoffBatches();
+    assert.equal(stagedBatches.length, 1);
+    assert.equal(stagedBatches[0].length, 256);
+    assert.equal(stagedBatches[0][0].volume_id, 'vol-0');
+    assert.equal(stagedBatches[0][255].volume_id, 'vol-255');
+
+    const inlineSubmitted = server.getLastVolumeHandoffs();
+    assert.equal(inlineSubmitted.length, 4);
+    assert.deepEqual(inlineSubmitted.map(h => h.volume_id), ['vol-256', 'vol-257', 'vol-258', 'vol-259']);
+
+    // Deterministic FIPS 204 ML-DSA-87 re-signing proves BOTH `signature_b64` AND
+    // `recovery_sig_b64` signed the bound digest over the inline 4 handoffs (NOT the unbound base!).
+    const sub = server.getLastRotateIdentitySubmission();
+    const baseSha = mod.wasm_rotate_identity_payload_sha384_b64(
+      sub.body.new_key_version,
+      sub.body.ml_kem_1024_pk_b64,
+      sub.body.ml_dsa_87_pk_b64,
+      JSON.stringify(sub.body.pw_wrapped_keys),
+      JSON.stringify(sub.body.recovery_wrapped_keys),
+    );
+    const expectedBoundSha = await computeBoundRotateIdentityPayloadSha384B64(baseSha, inlineSubmitted);
+    const expectedReauth = JSON.parse(mod.wasm_sign_reauth_challenge_digest(
+      'BatchRot-Pass-1!',
+      reg.user_id,
+      JSON.stringify(userRec.kdf),
+      server.origin,
+      'rotate_identity',
+      sub.body.challenge_id,
+      sub.challenge.nonce_b64,
+      expectedBoundSha,
+    ));
+    const expectedRecovery = JSON.parse(mod.wasm_sign_rotate_identity_recovery_proof(
+      reg.recovery_key_display,
+      reg.user_id,
+      userRec.recovery_salt_b64,
+      server.origin,
+      sub.body.challenge_id,
+      sub.challenge.nonce_b64,
+      expectedBoundSha,
+    ));
+    assert.equal(sub.body.signature_b64, expectedReauth.signature_b64, 'reauth signature must sign bound digest');
+    assert.equal(sub.body.recovery_sig_b64, expectedRecovery.signature_b64, 'recovery proof must sign bound digest');
+
+    const unboundReauth = JSON.parse(mod.wasm_sign_reauth_challenge_digest(
+      'BatchRot-Pass-1!',
+      reg.user_id,
+      JSON.stringify(userRec.kdf),
+      server.origin,
+      'rotate_identity',
+      sub.body.challenge_id,
+      sub.challenge.nonce_b64,
+      baseSha,
+    ));
+    assert.notEqual(sub.body.signature_b64, unboundReauth.signature_b64, 'must NOT sign unbound base digest');
+
+    const droppedOneSha = await computeBoundRotateIdentityPayloadSha384B64(baseSha, inlineSubmitted.slice(0, 3));
+    assert.notEqual(expectedBoundSha, droppedOneSha, 'dropping an inline handoff invalidates PoP digest');
+
+    // (d) pqcSubmitRotationHandoffs chunks >256 handoffs cleanly for retry flows.
+    server.clearPreStagedHandoffBatches();
+    const retryRes = await pqcSubmitRotationHandoffs(total260, {
+      origin: server.origin,
+      fetchFn: server.fetchFn,
+    });
+    assert.equal(retryRes.ok, true);
+    assert.equal(retryRes.batches.length, 2);
+    assert.deepEqual(server.getPreStagedHandoffBatches().map(b => b.length), [256, 4]);
   } finally {
     kernel.close();
   }

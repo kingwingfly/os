@@ -26,7 +26,11 @@ export const STRICT_VOLATILE_STORAGE_KEY = 'os-pqc-vault-strict-volatile';
 export const RELOAD_WRAP_DOMAIN = 'os.reload-wrap.v3';
 export const DEFAULT_IDLE_LOCK_MS = 30 * 60 * 1000;
 export const VAULT_SYNC_CHANNEL = 'os-vault-sync';
+export const MAX_ROTATION_HANDOFF_BATCH = 256;
+export const ROTATE_HANDOFFS_DIGEST_PREFIX = 'os.pqc.rotate-handoffs.v1\0';
+export const ROTATE_PAYLOAD_BOUND_PREFIX = 'os.pqc.rotate-payload-bound.v2\0';
 
+const HEX32_LOWER = /^[0-9a-f]{32}$/;
 const HEX96 = /^[a-f0-9]{96}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]*$/;
 const utf8 = new TextEncoder();
@@ -267,6 +271,196 @@ async function sha384Hex(bytes, cryptoApi) {
   const api = getCrypto(cryptoApi);
   const digest = await api.subtle.digest('SHA-384', bytes);
   return bytesToHex(new Uint8Array(digest));
+}
+
+function assertU32(value, label) {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0 || value > 0xffffffff) {
+    throw new Error(`${label} must be an unsigned 32-bit integer.`);
+  }
+  return value >>> 0;
+}
+
+function toValidatedByteArray(value, label) {
+  if (value instanceof Uint8Array) return value;
+  if (!Array.isArray(value)) {
+    throw new Error(`${label} must be a byte array or Uint8Array.`);
+  }
+  const out = new Uint8Array(value.length);
+  for (let i = 0; i < value.length; i++) {
+    const b = value[i];
+    if (typeof b !== 'number' || !Number.isInteger(b) || b < 0 || b > 255) {
+      throw new Error(`${label}[${i}] must be an integer byte in 0..=255.`);
+    }
+    out[i] = b;
+  }
+  return out;
+}
+
+/**
+ * Encode the canonical wire preimage for `rotate-identity` `volume_handoffs` SHA-384 binding
+ * (Wave E Round-3, shared byte-for-byte with `crates/worker/src/auth.rs` & `api.rs`).
+ */
+export function encodeRotateVolumeHandoffsPreimage(handoffs = []) {
+  if (!Array.isArray(handoffs)) {
+    throw new Error('handoffs must be an array.');
+  }
+  assertU32(handoffs.length, 'handoffs.length');
+  const parts = [];
+  let total = 0;
+  const pushRaw = bytes => {
+    parts.push(bytes);
+    total += bytes.byteLength;
+  };
+  const pushU32 = (n, label = 'u32') => {
+    const b = new Uint8Array(4);
+    new DataView(b.buffer).setUint32(0, assertU32(n, label), false);
+    pushRaw(b);
+  };
+  const pushLp = (bytes, label = 'bytes') => {
+    pushU32(bytes.byteLength, `${label}.length`);
+    pushRaw(bytes);
+  };
+  const pushLpUtf8 = (str, label) => {
+    if (typeof str !== 'string') {
+      throw new Error(`${label} must be a string.`);
+    }
+    pushLp(utf8.encode(str), label);
+  };
+
+  pushRaw(utf8.encode(ROTATE_HANDOFFS_DIGEST_PREFIX));
+  pushU32(handoffs.length, 'handoffs.length');
+  for (let i = 0; i < handoffs.length; i++) {
+    const h = handoffs[i];
+    if (!h || typeof h !== 'object') {
+      throw new Error(`handoffs[${i}] must be an object.`);
+    }
+    pushLpUtf8(h.tenant ?? '', `handoffs[${i}].tenant`);
+    pushLpUtf8(h.volume_id, `handoffs[${i}].volume_id`);
+    const u = h.update;
+    if (!u || typeof u !== 'object') {
+      throw new Error(`handoffs[${i}].update must be an object.`);
+    }
+    if (typeof u.origin_lineage_id !== 'string' || !HEX32_LOWER.test(u.origin_lineage_id)) {
+      throw new Error(`handoffs[${i}].update.origin_lineage_id must be a lowercase 32-hex string.`);
+    }
+    pushLpUtf8(u.origin_lineage_id, `handoffs[${i}].update.origin_lineage_id`);
+    pushU32(u.new_key_epoch, `handoffs[${i}].update.new_key_epoch`);
+    const sealed = toValidatedByteArray(u.sealed_keyring ?? [], `handoffs[${i}].update.sealed_keyring`);
+    pushLp(sealed, `handoffs[${i}].update.sealed_keyring`);
+    if (!Array.isArray(u.wraps)) {
+      throw new Error(`handoffs[${i}].update.wraps must be an array.`);
+    }
+    pushU32(u.wraps.length, `handoffs[${i}].update.wraps.length`);
+    for (let j = 0; j < u.wraps.length; j++) {
+      const w = u.wraps[j];
+      if (!w || typeof w !== 'object') {
+        throw new Error(`handoffs[${i}].update.wraps[${j}] must be an object.`);
+      }
+      pushLpUtf8(w.recipient_kid_hex, `handoffs[${i}].update.wraps[${j}].recipient_kid_hex`);
+      pushLpUtf8(w.granter_kid_hex, `handoffs[${i}].update.wraps[${j}].granter_kid_hex`);
+      if (typeof w.origin_lineage_id !== 'string' || !HEX32_LOWER.test(w.origin_lineage_id)) {
+        throw new Error(`handoffs[${i}].update.wraps[${j}].origin_lineage_id must be a lowercase 32-hex string.`);
+      }
+      pushLpUtf8(w.origin_lineage_id, `handoffs[${i}].update.wraps[${j}].origin_lineage_id`);
+      pushU32(w.key_epoch, `handoffs[${i}].update.wraps[${j}].key_epoch`);
+      pushLpUtf8(w.wrap_json, `handoffs[${i}].update.wraps[${j}].wrap_json`);
+    }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) {
+    out.set(p, off);
+    off += p.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Compute raw 48-byte `SHA-384` digest of the canonical `volume_handoffs` array.
+ */
+export async function computeRotateVolumeHandoffsSha384(handoffs = [], cryptoApi = undefined) {
+  const api = getCrypto(cryptoApi);
+  if (typeof api?.subtle?.digest !== 'function') {
+    throw new Error('WebCrypto SHA-384 digest is unavailable.');
+  }
+  const preimage = encodeRotateVolumeHandoffsPreimage(handoffs);
+  return new Uint8Array(await api.subtle.digest('SHA-384', preimage));
+}
+
+/**
+ * Compute lowercase 96-hex `SHA-384` digest of the canonical `volume_handoffs` array.
+ */
+export async function computeRotateVolumeHandoffsSha384Hex(handoffs = [], cryptoApi = undefined) {
+  return bytesToHex(await computeRotateVolumeHandoffsSha384(handoffs, cryptoApi));
+}
+
+/**
+ * Bind canonical `handoffs_sha384` into the base `rotate-identity` payload digest:
+ * `SHA-384("os.pqc.rotate-payload-bound.v2\0" || base_payload_sha384[48] || handoffs_sha384[48])`,
+ * encoded as unpadded base64url.
+ */
+export async function computeBoundRotateIdentityPayloadSha384B64(
+  basePayloadSha384B64,
+  handoffs = [],
+  cryptoApi = undefined,
+) {
+  const api = getCrypto(cryptoApi);
+  if (typeof api?.subtle?.digest !== 'function') {
+    throw new Error('WebCrypto SHA-384 digest is unavailable.');
+  }
+  const baseBytes = decodeBase64Url(basePayloadSha384B64);
+  if (baseBytes.byteLength !== 48) {
+    throw new Error(`base payload_sha384 must be 48 bytes, got ${baseBytes.byteLength}.`);
+  }
+  const handoffsSha384 = await computeRotateVolumeHandoffsSha384(handoffs, api);
+  const prefix = utf8.encode(ROTATE_PAYLOAD_BOUND_PREFIX);
+  const preimage = new Uint8Array(prefix.byteLength + 48 + 48);
+  preimage.set(prefix, 0);
+  preimage.set(baseBytes, prefix.byteLength);
+  preimage.set(handoffsSha384, prefix.byteLength + 48);
+  const bound = new Uint8Array(await api.subtle.digest('SHA-384', preimage));
+  return encodeBase64Url(bound);
+}
+
+/**
+ * Submit a batch (or chunked list of batches of <= 256) of signed volume rotation handoffs
+ * to `POST /api/cloud-auth/rotation-handoffs` (used for pre-staging > 256 volumes or retrying
+ * skipped handoffs under a retained prior key).
+ */
+export async function pqcSubmitRotationHandoffs(handoffs, options = {}) {
+  if (!Array.isArray(handoffs)) {
+    throw new Error('handoffs must be an array.');
+  }
+  const resolvedOrigin = resolveOrigin(options.origin);
+  const batches = [];
+  const skippedHandoffs = [];
+  let priorKeyRetained = false;
+  for (let offset = 0; offset < handoffs.length; offset += MAX_ROTATION_HANDOFF_BATCH) {
+    const chunk = handoffs.slice(offset, offset + MAX_ROTATION_HANDOFF_BATCH);
+    const { body } = await fetchJson('/api/cloud-auth/rotation-handoffs', {
+      method: 'POST',
+      body: { handoffs: chunk },
+      origin: resolvedOrigin,
+      fetchFn: options.fetchFn,
+      headers: options.headers,
+    });
+    if (body && body.ok === false) {
+      throw new Error(body.error || 'POST /api/cloud-auth/rotation-handoffs failed.');
+    }
+    if (Array.isArray(body?.skipped_handoffs)) {
+      skippedHandoffs.push(...body.skipped_handoffs);
+    }
+    if (body?.prior_key_retained === true) {
+      priorKeyRetained = true;
+    }
+    batches.push(body ?? { ok: true, count: chunk.length });
+  }
+  return {
+    ok: skippedHandoffs.length === 0,
+    batches,
+    prior_key_retained: priorKeyRetained,
+    skipped_handoffs: skippedHandoffs,
+  };
 }
 
 export function encodeBase64Url(bytes) {
@@ -2614,72 +2808,68 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
   const newKeyVersion = curKeyVersion + 1;
   const allowUnmigrated = options.allowUnmigratedPersonalVolumes === true;
 
-  // Wave E B2: Resolve populated encrypted personal (and sole-owner) volumes BEFORE consuming
+  // Wave E B2 + Round-3: Pre-flight populated encrypted volume count BEFORE consuming
   // the single-use reauth challenge so any fetch failure or locked-vault check fails closed
-  // cleanly without discarding a challenge!
+  // cleanly without discarding a challenge. The vault Worker ALWAYS performs its own
+  // authoritative same-origin `GET /api/cloud-auth/rotation-volumes` fetch when building wraps
+  // and NEVER accepts page-supplied `volumes` or `members`.
+  if (options.rotationVolumes !== undefined) {
+    throw Object.assign(
+      new Error('options.rotationVolumes is not permitted; the vault Worker fetches /api/cloud-auth/rotation-volumes directly.'),
+      { errno: 'EINVAL' },
+    );
+  }
   let callerVolumeHandoffs = null;
-  let pendingRotationVolumes = [];
+  let pendingRotationVolumeCount = 0;
   if (options.volumeHandoffs !== undefined) {
     if (!Array.isArray(options.volumeHandoffs)) {
       throw new Error('options.volumeHandoffs must be an array when supplied.');
     }
     callerVolumeHandoffs = options.volumeHandoffs;
   } else {
-    let rawVolumes;
-    if (options.rotationVolumes !== undefined) {
-      if (!Array.isArray(options.rotationVolumes)) {
-        throw new Error('options.rotationVolumes must be an array when supplied.');
-      }
-      rawVolumes = options.rotationVolumes;
-    } else {
-      const { body: rotVolsBody } = await fetchJson('/api/cloud-auth/rotation-volumes', {
-        method: 'GET',
-        origin: resolvedOrigin,
-        fetchFn: options.fetchFn,
-        headers: options.headers,
-      });
-      if (!rotVolsBody || !Array.isArray(rotVolsBody.volumes)) {
-        throw new Error('Failed to load encrypted rotation volumes from /api/cloud-auth/rotation-volumes; refusing identity rotation to protect volume access.');
-      }
-      rawVolumes = rotVolsBody.volumes;
+    const { body: rotVolsBody } = await fetchJson('/api/cloud-auth/rotation-volumes', {
+      method: 'GET',
+      origin: resolvedOrigin,
+      fetchFn: options.fetchFn,
+      headers: options.headers,
+    });
+    if (!rotVolsBody || rotVolsBody.ok !== true || !Array.isArray(rotVolsBody.volumes)) {
+      throw new Error('Failed to load encrypted rotation volumes from /api/cloud-auth/rotation-volumes; refusing identity rotation to protect volume access.');
     }
-    const defaultPersonalTenant = typeof status.uid === 'number' && Number.isInteger(status.uid) && status.uid >= 0
-      ? `u${status.uid}`
-      : '';
-    for (const v of rawVolumes) {
+    for (const v of rotVolsBody.volumes) {
       if (!v || typeof v !== 'object') {
         throw new Error('Malformed volume snapshot returned for identity rotation handoff.');
       }
       if (v.populated === false) continue;
       if (v.meta?.mode === 'public_unencrypted') continue;
-      const tenant = (typeof v.tenant === 'string' && v.tenant.trim()) || defaultPersonalTenant;
-      if (!tenant) {
-        throw new Error(`Encrypted volume '${String(v.volume_id ?? '')}' is missing tenant for identity rotation handoff.`);
-      }
-      pendingRotationVolumes.push({ ...v, tenant });
+      pendingRotationVolumeCount += 1;
     }
   }
 
   return withVaultWorkerPort(options, async (port, { ephemeral }) => {
     let skipHandoffsDueToLockedOptIn = false;
-    if (callerVolumeHandoffs === null && pendingRotationVolumes.length > 0) {
-      if (!port) {
-        if (!allowUnmigrated) {
-          throw Object.assign(
-            new Error(
-              `Cannot rotate identity: ${pendingRotationVolumes.length} populated encrypted personal volume(s) require key handoff, but no unlocked vault Worker is available. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
-            ),
-            { code: 'vault_locked', errno: 'EACCES' },
-          );
-        }
-        skipHandoffsDueToLockedOptIn = true;
-      } else {
+    let vaultUnlocked = false;
+    if (callerVolumeHandoffs === null) {
+      if (port) {
         const curVaultStatus = await port.request('vault_status', {});
-        if (curVaultStatus?.unlocked !== true) {
+        vaultUnlocked = curVaultStatus?.unlocked === true;
+      }
+      if (pendingRotationVolumeCount > 0) {
+        if (!port) {
           if (!allowUnmigrated) {
             throw Object.assign(
               new Error(
-                `Cannot rotate identity: vault is locked and ${pendingRotationVolumes.length} populated encrypted personal volume(s) require key handoff. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
+                `Cannot rotate identity: ${pendingRotationVolumeCount} populated encrypted personal volume(s) require key handoff, but no unlocked vault Worker is available. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
+              ),
+              { code: 'vault_locked', errno: 'EACCES' },
+            );
+          }
+          skipHandoffsDueToLockedOptIn = true;
+        } else if (!vaultUnlocked) {
+          if (!allowUnmigrated) {
+            throw Object.assign(
+              new Error(
+                `Cannot rotate identity: vault is locked and ${pendingRotationVolumeCount} populated encrypted personal volume(s) require key handoff. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
               ),
               { code: 'vault_locked', errno: 'EACCES' },
             );
@@ -2726,21 +2916,18 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     }
 
     let volumeHandoffs = callerVolumeHandoffs ?? [];
-    if (callerVolumeHandoffs === null && pendingRotationVolumes.length > 0 && !skipHandoffsDueToLockedOptIn) {
+    if (callerVolumeHandoffs === null && port && vaultUnlocked && !skipHandoffsDueToLockedOptIn) {
       try {
+        // Security invariant (Wave E Round-3): pass ONLY `stageId`, `expectedEpoch`, and optional
+        // `expectedNewKemPkB64` assertion. The vault Worker fetches `/api/cloud-auth/rotation-volumes`
+        // directly over same-origin GET and refuses any inline `volumes` / `members`!
         const handoffResp = await port.request('vault_prepare_volume_handoffs', {
           stageId,
           expectedEpoch: stagedEpoch,
           expectedNewKemPkB64: rotated.ml_kem_1024_pk_b64,
-          volumes: pendingRotationVolumes,
         });
         if (!handoffResp || !Array.isArray(handoffResp.volume_handoffs)) {
           throw new Error('vault_prepare_volume_handoffs returned an invalid response.');
-        }
-        if (handoffResp.volume_handoffs.length !== pendingRotationVolumes.length) {
-          throw new Error(
-            `Expected ${pendingRotationVolumes.length} volume rotation handoff(s), received ${handoffResp.volume_handoffs.length}.`,
-          );
         }
         volumeHandoffs = handoffResp.volume_handoffs;
       } catch (err) {
@@ -2755,16 +2942,67 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
       }
     }
 
-    const payloadSha384B64 = rotated.payload_sha384_b64
-      || mod.wasm_rotate_identity_payload_sha384_b64(
-        newKeyVersion,
-        rotated.ml_kem_1024_pk_b64,
-        rotated.ml_dsa_87_pk_b64,
-        JSON.stringify(rotated.pw_wrapped_keys),
-        JSON.stringify(rotated.recovery_wrapped_keys),
-      );
+    // Batched rotation for > 256 volumes: pre-stage leading chunks of 256 via
+    // `POST /api/cloud-auth/rotation-handoffs`, aborting and discarding the staged identity if
+    // any batch fails, and submit the final remaining <= 256 handoffs inline in `rotate-identity`.
+    const preStagedBatches = [];
+    let inlineHandoffs = volumeHandoffs;
+    if (volumeHandoffs.length > MAX_ROTATION_HANDOFF_BATCH) {
+      try {
+        let offset = 0;
+        while (volumeHandoffs.length - offset > MAX_ROTATION_HANDOFF_BATCH) {
+          const chunk = volumeHandoffs.slice(offset, offset + MAX_ROTATION_HANDOFF_BATCH);
+          const { body: batchBody } = await fetchJson('/api/cloud-auth/rotation-handoffs', {
+            method: 'POST',
+            body: { handoffs: chunk },
+            origin: resolvedOrigin,
+            fetchFn: options.fetchFn,
+            headers: options.headers,
+          });
+          if (batchBody && batchBody.ok === false) {
+            throw new Error(batchBody.error || 'Pre-staging volume rotation handoff batch failed.');
+          }
+          if (Array.isArray(batchBody?.skipped_handoffs) && batchBody.skipped_handoffs.length > 0) {
+            throw Object.assign(
+              new Error(`Pre-staging volume rotation handoff batch skipped ${batchBody.skipped_handoffs.length} volume(s); aborting identity rotation.`),
+              { code: 'handoff_batch_skipped', skipped_handoffs: batchBody.skipped_handoffs },
+            );
+          }
+          preStagedBatches.push(batchBody ?? { ok: true, count: chunk.length });
+          offset += chunk.length;
+        }
+        inlineHandoffs = volumeHandoffs.slice(offset);
+      } catch (err) {
+        if (port && stageId) {
+          await port.request('vault_discard_staged', { stageId }).catch(() => {});
+        }
+        throw err;
+      }
+    }
 
-    // Password reauth signature over canonical rotate-identity payload digest.
+    let boundPayloadSha384B64;
+    try {
+      const basePayloadSha384B64 = rotated.payload_sha384_b64
+        || mod.wasm_rotate_identity_payload_sha384_b64(
+          newKeyVersion,
+          rotated.ml_kem_1024_pk_b64,
+          rotated.ml_dsa_87_pk_b64,
+          JSON.stringify(rotated.pw_wrapped_keys),
+          JSON.stringify(rotated.recovery_wrapped_keys),
+        );
+      boundPayloadSha384B64 = await computeBoundRotateIdentityPayloadSha384B64(
+        basePayloadSha384B64,
+        inlineHandoffs,
+        options.cryptoApi,
+      );
+    } catch (err) {
+      if (port && stageId) {
+        await port.request('vault_discard_staged', { stageId }).catch(() => {});
+      }
+      throw err;
+    }
+
+    // Password reauth signature over canonical handoff-bound rotate-identity payload digest.
     const reauthSigned = JSON.parse(mod.wasm_sign_reauth_challenge_digest(
       password,
       userId,
@@ -2773,10 +3011,10 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
       'rotate_identity',
       challenge.challenge_id,
       challenge.nonce_b64,
-      payloadSha384B64,
+      boundPayloadSha384B64,
     ));
 
-    // Codex H2: Proof-of-possession signature using the enrolled recovery key!
+    // Codex H2 + Wave E Round-3: Proof-of-possession signature over the exact same bound digest!
     const recoveryProof = JSON.parse(mod.wasm_sign_rotate_identity_recovery_proof(
       recoveryKey,
       userId,
@@ -2784,7 +3022,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
       resolvedOrigin,
       challenge.challenge_id,
       challenge.nonce_b64,
-      payloadSha384B64,
+      boundPayloadSha384B64,
     ));
 
     let res;
@@ -2801,7 +3039,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
           ml_dsa_87_pk_b64: rotated.ml_dsa_87_pk_b64,
           pw_wrapped_keys: rotated.pw_wrapped_keys,
           recovery_wrapped_keys: rotated.recovery_wrapped_keys,
-          ...(volumeHandoffs.length > 0 ? { volume_handoffs: volumeHandoffs } : {}),
+          ...(inlineHandoffs.length > 0 ? { volume_handoffs: inlineHandoffs } : {}),
         },
         origin: resolvedOrigin,
         fetchFn: options.fetchFn,
@@ -2894,7 +3132,15 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     }
     if (primaryErr) throw primaryErr;
 
-    return { ...body, response: res, new_key_version: newKeyVersion, vault };
+    return {
+      ...body,
+      prior_key_retained: Boolean(body?.prior_key_retained),
+      skipped_handoffs: Array.isArray(body?.skipped_handoffs) ? body.skipped_handoffs : [],
+      ...(preStagedBatches.length > 0 ? { pre_staged_handoff_batches: preStagedBatches.length } : {}),
+      response: res,
+      new_key_version: newKeyVersion,
+      vault,
+    };
   });
 }
 

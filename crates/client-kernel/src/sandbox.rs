@@ -20,8 +20,9 @@ use os_oci::{
 };
 use cowfs::oci_snapshot::{
     COWFS_ENCRYPTION_MODE_ANNOTATION, COWFS_KEY_EPOCH_ANNOTATION,
-    COWFS_ORIGIN_LINEAGE_ID_ANNOTATION, ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OciPullOptions,
-    open_oci_snapshot_cowfs_with_options, pull_cowfs_snapshot_with_options,
+    COWFS_ORIGIN_LINEAGE_ID_ANNOTATION, ENCRYPTION_MODE_ENCRYPTED,
+    ENCRYPTION_MODE_PUBLIC_UNENCRYPTED, OciPullOptions, open_oci_snapshot_cowfs_with_options,
+    pull_cowfs_snapshot_with_options,
 };
 use cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciClient, OciHttpReply, OciPushOptions,
@@ -39,9 +40,12 @@ use kernel::proc_table::{LocalProcessTable, ReexecSpec};
 use os_core::permissions::Identity;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest as Sha2Digest, Sha384};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
+use zeroize::{Zeroize, Zeroizing};
 use vfs::devfs::DevTmpFs;
 use vfs::memfs::MemFs;
 use vfs::procfs::{EmptyProcProvider, ProcFs, ProcMetaSnapshot};
@@ -55,6 +59,12 @@ use wasm_bindgen_futures::JsFuture;
 
 const SANDBOX_HOST_LABEL: &str = "browser-sandbox";
 const MAX_SUMMARY_BYTES: usize = 4 * 1024;
+const DEK_WRAP_V2_KEM_CT_BYTES: usize = 1568;
+const DEK_WRAP_V2_NONCE_BYTES: usize = 12;
+const DEK_WRAP_V2_COMMIT_BYTES: usize = 48;
+const DEK_WRAP_V2_WRAPPED_DEK_BYTES: usize = 48;
+const DEK_WRAP_V2_ML_DSA_87_SIG_BYTES: usize = 4627;
+const DOMAIN_VOL_DEK_COMMIT_V2: &[u8] = b"os.vol-dek-commit.v2";
 
 struct EphemeralGuard;
 impl WriterLockGuard for EphemeralGuard {}
@@ -652,6 +662,557 @@ impl OciTransport for SandboxOciTransport {
     }
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxKeyEntryConfig {
+    origin_lineage_id: String,
+    key_epoch: u32,
+    /// Canonical unpadded base64url-encoded 32-byte `VolumeDek` (zeroized on drop).
+    dek_b64: String,
+}
+
+impl Drop for SandboxKeyEntryConfig {
+    fn drop(&mut self) {
+        self.dek_b64.zeroize();
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxInputCryptoConfig {
+    #[serde(default)]
+    keys: Vec<SandboxKeyEntryConfig>,
+    #[serde(default)]
+    origin_lineage_id: Option<String>,
+    #[serde(default)]
+    key_epoch: Option<u32>,
+    #[serde(default)]
+    dek_b64: Option<String>,
+    /// Optional canonical `COWK` v2 sealed keyring (unpadded base64url), opened with the primary
+    /// `(origin_lineage_id, key_epoch, dek_b64)` key to supply historical/ancestor epoch DEKs.
+    #[serde(default)]
+    sealed_keyring_b64: Option<String>,
+}
+
+impl Drop for SandboxInputCryptoConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.dek_b64 {
+            s.zeroize();
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SandboxOutputCryptoConfig {
+    origin_lineage_id: String,
+    key_epoch: u32,
+    /// Canonical unpadded base64url-encoded 32-byte `VolumeDek` (zeroized on drop; NEVER returned).
+    dek_b64: String,
+    /// Durable wrapped key custody manifest (`KeyEpochUpdate` JSON with verified `DekWrapV2`
+    /// recipient wraps whose `dek_commit_b64` matches `dek_b64`).
+    #[serde(default)]
+    initial_epoch_json: Option<String>,
+    /// Optional opaque external durable custody reference (only valid alongside verified wraps).
+    #[serde(default)]
+    custody_ref: Option<String>,
+}
+
+impl Drop for SandboxOutputCryptoConfig {
+    fn drop(&mut self) {
+        self.dek_b64.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+struct DekWrapV2CustodyView {
+    version: u8,
+    origin_lineage_id_hex: String,
+    key_epoch: u32,
+    recipient_kid_hex: String,
+    granter_kid_hex: String,
+    kem_ct_b64: String,
+    nonce_b64: String,
+    dek_commit_b64: String,
+    wrapped_dek_b64: String,
+    granter_sig_b64: String,
+}
+
+/// Strictly non-secret durable key custody metadata returned by `stage_output` for encrypted
+/// sandbox `/output` artifacts (NEVER holds or serializes any plaintext `VolumeDek`).
+#[derive(Clone, Debug)]
+struct SandboxOutputCustody {
+    origin_lineage_id: cowtree::LineageId,
+    key_epoch: cowtree::KeyEpoch,
+    dek_commit_b64: String,
+    recipient_kids: Vec<String>,
+    granter_kids: Vec<String>,
+    wrap_count: usize,
+    custody_ref: Option<String>,
+    initial_epoch: abi::remote_volume::KeyEpochUpdate,
+    initial_epoch_sha384: String,
+}
+
+struct ResolvedSandboxOutputKey {
+    ctx: cowtree::VolumeCryptoContext,
+    custody: SandboxOutputCustody,
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn encode_b64url_canonical(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity((input.len() * 4).div_ceil(3));
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        out.push(TABLE[(n & 63) as usize] as char);
+        i += 3;
+    }
+    match input.len() - i {
+        1 => {
+            let n = (input[i] as u32) << 16;
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        }
+        2 => {
+            let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+            out.push(TABLE[((n >> 18) & 63) as usize] as char);
+            out.push(TABLE[((n >> 12) & 63) as usize] as char);
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn b64url_val(b: u8) -> Option<u32> {
+    match b {
+        b'A'..=b'Z' => Some((b - b'A') as u32),
+        b'a'..=b'z' => Some((b - b'a' + 26) as u32),
+        b'0'..=b'9' => Some((b - b'0' + 52) as u32),
+        b'-' => Some(62),
+        b'_' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_b64url_canonical(s: &str) -> Result<Vec<u8>, Errno> {
+    let bytes = s.as_bytes();
+    if bytes.len() % 4 == 1 {
+        return Err(Errno::EINVAL);
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= bytes.len() {
+        let a = b64url_val(bytes[i]).ok_or(Errno::EINVAL)?;
+        let b = b64url_val(bytes[i + 1]).ok_or(Errno::EINVAL)?;
+        let c = b64url_val(bytes[i + 2]).ok_or(Errno::EINVAL)?;
+        let d = b64url_val(bytes[i + 3]).ok_or(Errno::EINVAL)?;
+        let n = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+        out.push((n & 0xff) as u8);
+        i += 4;
+    }
+    match bytes.len() - i {
+        2 => {
+            let a = b64url_val(bytes[i]).ok_or(Errno::EINVAL)?;
+            let b = b64url_val(bytes[i + 1]).ok_or(Errno::EINVAL)?;
+            if (b & 0x0f) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            out.push((((a << 2) | (b >> 4)) & 0xff) as u8);
+        }
+        3 => {
+            let a = b64url_val(bytes[i]).ok_or(Errno::EINVAL)?;
+            let b = b64url_val(bytes[i + 1]).ok_or(Errno::EINVAL)?;
+            let c = b64url_val(bytes[i + 2]).ok_or(Errno::EINVAL)?;
+            if (c & 0x03) != 0 {
+                return Err(Errno::EINVAL);
+            }
+            let n = (a << 12) | (b << 6) | c;
+            out.push(((n >> 10) & 0xff) as u8);
+            out.push(((n >> 2) & 0xff) as u8);
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+fn decode_volume_dek_b64(s: &str) -> Result<cowtree::VolumeDek, Errno> {
+    let raw = Zeroizing::new(decode_b64url_canonical(s)?);
+    if raw.len() != cowtree::VolumeDek::LEN {
+        return Err(Errno::EINVAL);
+    }
+    let mut arr = Zeroizing::new([0u8; cowtree::VolumeDek::LEN]);
+    arr.copy_from_slice(&raw);
+    Ok(cowtree::VolumeDek::from_zeroizing(arr))
+}
+
+fn parse_nonzero_lineage_hex(hex: &str) -> Result<cowtree::LineageId, Errno> {
+    let lin = cowtree::LineageId::from_hex(hex)?;
+    if lin.is_zero() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(lin)
+}
+
+/// Computes `HMAC-SHA-384(dek, encode_fields(&[b"os.vol-dek-commit.v2", lineage_id, epoch_be]))`
+/// matching `pqc_auth::compute_volume_dek_commit_v2` byte-for-byte.
+fn compute_dek_commit_v2(
+    dek: &cowtree::VolumeDek,
+    lineage: &cowtree::LineageId,
+    key_epoch: cowtree::KeyEpoch,
+) -> Result<[u8; DEK_WRAP_V2_COMMIT_BYTES], Errno> {
+    if lineage.is_zero() || key_epoch < cowtree::KEY_EPOCH_INITIAL {
+        return Err(Errno::EINVAL);
+    }
+    const BLOCK_LEN: usize = 128; // SHA-384 block size
+    let mut ipad = Zeroizing::new([0x36u8; BLOCK_LEN]);
+    let mut opad = Zeroizing::new([0x5cu8; BLOCK_LEN]);
+    for (i, &kb) in dek.as_bytes().iter().enumerate() {
+        ipad[i] ^= kb;
+        opad[i] ^= kb;
+    }
+    let epoch_be = key_epoch.to_be_bytes();
+    let fields: [&[u8]; 3] = [DOMAIN_VOL_DEK_COMMIT_V2, lineage.as_bytes(), &epoch_be];
+    let mut inner = Sha384::new();
+    inner.update(ipad.as_slice());
+    inner.update((fields.len() as u32).to_be_bytes());
+    for f in fields {
+        inner.update((f.len() as u32).to_be_bytes());
+        inner.update(f);
+    }
+    let inner_digest = Zeroizing::new(inner.finalize());
+    let mut outer = Sha384::new();
+    outer.update(opad.as_slice());
+    outer.update(inner_digest.as_slice());
+    let tag = outer.finalize();
+    let mut out = [0u8; DEK_WRAP_V2_COMMIT_BYTES];
+    out.copy_from_slice(&tag);
+    Ok(out)
+}
+
+fn sandbox_js_err(errno: Errno, detail: &str) -> JsValue {
+    let err = map_errno(errno);
+    if !detail.is_empty() && err.is_object() {
+        let _ = Reflect::set(&err, &"message".into(), &JsValue::from_str(detail));
+        let _ = Reflect::set(&err, &"detail".into(), &JsValue::from_str(detail));
+    }
+    err
+}
+
+fn build_input_crypto_context(
+    cfg: &SandboxInputCryptoConfig,
+) -> Result<cowtree::VolumeCryptoContext, Errno> {
+    let mut keyring = cowtree::LineageKeyring::new();
+    let insert_checked = |kr: &mut cowtree::LineageKeyring,
+                          lin: cowtree::LineageId,
+                          ep: cowtree::KeyEpoch,
+                          dek: cowtree::VolumeDek|
+     -> Result<(), Errno> {
+        if let Some(existing) = kr.get(&lin, ep) {
+            if !ct_eq_bytes(existing.as_bytes(), dek.as_bytes()) {
+                return Err(Errno::EINVAL);
+            }
+            return Ok(());
+        }
+        kr.insert(lin, ep, dek)?;
+        Ok(())
+    };
+    let has_primary = cfg.origin_lineage_id.is_some()
+        || cfg.key_epoch.is_some()
+        || cfg.dek_b64.is_some();
+    let mut primary_tuple = None;
+    if has_primary {
+        let lin_hex = cfg.origin_lineage_id.as_deref().ok_or(Errno::EINVAL)?;
+        let ep = cfg.key_epoch.ok_or(Errno::EINVAL)?;
+        let dek_b64 = cfg.dek_b64.as_deref().ok_or(Errno::EINVAL)?;
+        if ep < cowtree::KEY_EPOCH_INITIAL {
+            return Err(Errno::EINVAL);
+        }
+        let lin = parse_nonzero_lineage_hex(lin_hex)?;
+        let dek = decode_volume_dek_b64(dek_b64)?;
+        insert_checked(&mut keyring, lin, ep, dek.clone())?;
+        primary_tuple = Some((lin, ep, dek));
+    }
+    if let Some(ref sealed_b64) = cfg.sealed_keyring_b64
+        && !sealed_b64.is_empty()
+    {
+        let (p_lin, p_ep, p_dek) = primary_tuple.as_ref().ok_or(Errno::EINVAL)?;
+        let sealed = decode_b64url_canonical(sealed_b64)?;
+        let opened = cowtree::LineageKeyring::open_keyring(&sealed, *p_lin, *p_ep, p_dek)?;
+        keyring.merge(&opened)?;
+    }
+    for entry in &cfg.keys {
+        if entry.key_epoch < cowtree::KEY_EPOCH_INITIAL {
+            return Err(Errno::EINVAL);
+        }
+        let lin = parse_nonzero_lineage_hex(&entry.origin_lineage_id)?;
+        let dek = decode_volume_dek_b64(&entry.dek_b64)?;
+        insert_checked(&mut keyring, lin, entry.key_epoch, dek)?;
+    }
+    if keyring.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    Ok(cowtree::VolumeCryptoContext::encrypted_ro(Arc::new(
+        keyring,
+    )))
+}
+
+fn resolve_sandbox_input_crypto(
+    cfg: &SandboxBootConfig,
+    mount_name: Option<&str>,
+    raw_ref: &str,
+) -> Result<Option<cowtree::VolumeCryptoContext>, (Errno, &'static str)> {
+    let chosen = match mount_name {
+        None => {
+            let a = cfg.input_crypto.as_ref();
+            let b = cfg.input_cryptos.get("primary");
+            let c = cfg.input_cryptos.get(raw_ref);
+            let count = [a.is_some(), b.is_some(), c.is_some()]
+                .into_iter()
+                .filter(|&x| x)
+                .count();
+            if count > 1 {
+                return Err((
+                    Errno::EINVAL,
+                    "ambiguous sandbox primary input crypto configuration",
+                ));
+            }
+            a.or(b).or(c)
+        }
+        Some(name) => {
+            let by_name = cfg.input_cryptos.get(name);
+            let by_ref = cfg.input_cryptos.get(raw_ref);
+            if by_name.is_some() && by_ref.is_some() {
+                return Err((
+                    Errno::EINVAL,
+                    "ambiguous sandbox extra_inputs crypto configuration",
+                ));
+            }
+            by_name.or(by_ref)
+        }
+    };
+    match chosen {
+        Some(spec) => build_input_crypto_context(spec)
+            .map(Some)
+            .map_err(|e| (e, "invalid sandbox input crypto keyring specification")),
+        None => Ok(None),
+    }
+}
+
+fn resolve_sandbox_output_custody(
+    cfg: &SandboxBootConfig,
+    allow_unsigned_dev: bool,
+) -> Result<(bool, Option<ResolvedSandboxOutputKey>), (Errno, &'static str)> {
+    let has_output_cfg =
+        cfg.output_crypto.is_some() || cfg.output_initial_epoch_json.is_some();
+    if cfg.allow_public_output && has_output_cfg {
+        return Err((
+            Errno::EINVAL,
+            "allow_public_output cannot be combined with output_crypto or output_initial_epoch_json",
+        ));
+    }
+    if !has_output_cfg && (cfg.allow_public_output || allow_unsigned_dev) {
+        return Ok((true, None));
+    }
+    let Some(out_cfg) = cfg.output_crypto.as_ref() else {
+        return Err((
+            Errno::EACCES,
+            "encrypted sandbox /output requires durable key custody (output_crypto with verified DekWrapV2 wraps); refusing throwaway ephemeral DEK",
+        ));
+    };
+    let inline_epoch = out_cfg
+        .initial_epoch_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let top_epoch = cfg
+        .output_initial_epoch_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let epoch_json = match (inline_epoch, top_epoch) {
+        (Some(a), Some(b)) if a != b => {
+            return Err((
+                Errno::EINVAL,
+                "conflicting output_crypto.initial_epoch_json and output_initial_epoch_json",
+            ));
+        }
+        (Some(a), _) | (None, Some(a)) => a,
+        (None, None) => {
+            return Err((
+                Errno::EACCES,
+                "encrypted sandbox /output requires output_initial_epoch_json with verified DekWrapV2 recipient wraps; refusing unrecoverable output key",
+            ));
+        }
+    };
+    if out_cfg.key_epoch < cowtree::KEY_EPOCH_INITIAL {
+        return Err((Errno::EINVAL, "output_crypto.key_epoch must be >= 1"));
+    }
+    let lineage = parse_nonzero_lineage_hex(&out_cfg.origin_lineage_id)
+        .map_err(|e| (e, "invalid output_crypto.origin_lineage_id"))?;
+    let dek = decode_volume_dek_b64(&out_cfg.dek_b64)
+        .map_err(|e| (e, "invalid output_crypto.dek_b64"))?;
+    let update: abi::remote_volume::KeyEpochUpdate =
+        serde_json::from_str(epoch_json).map_err(|_| {
+            (
+                Errno::EINVAL,
+                "output_initial_epoch_json is not a valid KeyEpochUpdate JSON object",
+            )
+        })?;
+    update.validate().map_err(|e| {
+        (
+            e,
+            "output_initial_epoch_json failed KeyEpochUpdate validation",
+        )
+    })?;
+    if update.origin_lineage_id != lineage || update.new_key_epoch != out_cfg.key_epoch {
+        return Err((
+            Errno::EINVAL,
+            "output_initial_epoch_json lineage/epoch does not match output_crypto",
+        ));
+    }
+    let expected_commit = compute_dek_commit_v2(&dek, &lineage, out_cfg.key_epoch)
+        .map_err(|e| (e, "failed to compute DekWrapV2 dek_commit"))?;
+    let expected_commit_b64 = encode_b64url_canonical(&expected_commit);
+    let lineage_hex = lineage.to_hex();
+    let mut recipient_set = BTreeSet::new();
+    let mut granter_set = BTreeSet::new();
+    for stored in &update.wraps {
+        let parsed: DekWrapV2CustodyView =
+            serde_json::from_str(&stored.wrap_json).map_err(|_| {
+                (
+                    Errno::EINVAL,
+                    "output_initial_epoch_json contains malformed DekWrapV2 wrap_json",
+                )
+            })?;
+        if parsed.version != 2
+            || parsed.origin_lineage_id_hex != lineage_hex
+            || parsed.key_epoch != out_cfg.key_epoch
+            || parsed.recipient_kid_hex != stored.recipient_kid_hex
+            || parsed.granter_kid_hex != stored.granter_kid_hex
+        {
+            return Err((
+                Errno::EINVAL,
+                "output_initial_epoch_json DekWrapV2 metadata mismatch",
+            ));
+        }
+        let kem_ct_len = decode_b64url_canonical(&parsed.kem_ct_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 kem_ct_b64"))?
+            .len();
+        let nonce_len = decode_b64url_canonical(&parsed.nonce_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 nonce_b64"))?
+            .len();
+        let wrapped_len = decode_b64url_canonical(&parsed.wrapped_dek_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 wrapped_dek_b64"))?
+            .len();
+        let sig_len = decode_b64url_canonical(&parsed.granter_sig_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 granter_sig_b64"))?
+            .len();
+        let commit_bytes = decode_b64url_canonical(&parsed.dek_commit_b64)
+            .map_err(|e| (e, "invalid DekWrapV2 dek_commit_b64"))?;
+        if kem_ct_len != DEK_WRAP_V2_KEM_CT_BYTES
+            || nonce_len != DEK_WRAP_V2_NONCE_BYTES
+            || wrapped_len != DEK_WRAP_V2_WRAPPED_DEK_BYTES
+            || sig_len != DEK_WRAP_V2_ML_DSA_87_SIG_BYTES
+            || !ct_eq_bytes(&commit_bytes, &expected_commit)
+        {
+            return Err((
+                Errno::EACCES,
+                "output_initial_epoch_json DekWrapV2 failed length or dek_commit_b64 verification",
+            ));
+        }
+        recipient_set.insert(stored.recipient_kid_hex.clone());
+        granter_set.insert(stored.granter_kid_hex.clone());
+    }
+    let mut keyring = cowtree::LineageKeyring::new();
+    if !update.sealed_keyring.is_empty() {
+        let opened = cowtree::LineageKeyring::open_keyring(
+            &update.sealed_keyring,
+            lineage,
+            out_cfg.key_epoch,
+            &dek,
+        )
+        .map_err(|e| {
+            (
+                e,
+                "output_initial_epoch_json sealed_keyring failed decryption under output_crypto DEK",
+            )
+        })?;
+        let Some(entry_dek) = opened.get(&lineage, out_cfg.key_epoch) else {
+            return Err((
+                Errno::EINVAL,
+                "output_initial_epoch_json sealed_keyring omitted active output epoch DEK",
+            ));
+        };
+        if !ct_eq_bytes(entry_dek.as_bytes(), dek.as_bytes()) {
+            return Err((
+                Errno::EACCES,
+                "output_initial_epoch_json sealed_keyring active DEK mismatch",
+            ));
+        }
+        keyring
+            .merge(&opened)
+            .map_err(|e| (e, "failed to merge output sealed_keyring"))?;
+    } else {
+        keyring
+            .insert(lineage, out_cfg.key_epoch, dek)
+            .map_err(|e| (e, "failed to insert output DEK into keyring"))?;
+    }
+    let custody_ref = out_cfg
+        .custody_ref
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if custody_ref.as_deref().is_some_and(|s| s.len() > 512) {
+        return Err((Errno::EINVAL, "output_crypto.custody_ref exceeds 512 bytes"));
+    }
+    let canonical_update_bytes = serde_json::to_vec(&update)
+        .map_err(|_| (Errno::EIO, "failed to serialize output custody manifest"))?;
+    let initial_epoch_sha384 = encode_hex_lower(&Sha384::digest(&canonical_update_bytes));
+    let ctx =
+        cowtree::VolumeCryptoContext::encrypted_rw(lineage, out_cfg.key_epoch, Arc::new(keyring))
+            .map_err(|e| (e, "failed to build encrypted sandbox output crypto context"))?;
+    let custody = SandboxOutputCustody {
+        origin_lineage_id: lineage,
+        key_epoch: out_cfg.key_epoch,
+        dek_commit_b64: expected_commit_b64,
+        recipient_kids: recipient_set.into_iter().collect(),
+        granter_kids: granter_set.into_iter().collect(),
+        wrap_count: update.wraps.len(),
+        custody_ref,
+        initial_epoch: update,
+        initial_epoch_sha384,
+    };
+    Ok((false, Some(ResolvedSandboxOutputKey { ctx, custody })))
+}
+
 #[derive(Deserialize)]
 struct SandboxBootConfig {
     workload_id: String,
@@ -669,6 +1230,21 @@ struct SandboxBootConfig {
     input_ref: Option<String>,
     #[serde(default)]
     extra_inputs: BTreeMap<String, String>,
+    /// Optional read-only crypto keyring for primary `input_ref` (required when manifest is encrypted).
+    #[serde(default)]
+    input_crypto: Option<SandboxInputCryptoConfig>,
+    /// Optional per-input read-only crypto keyrings keyed by `extra_inputs` mount name (or `"primary"`)
+    /// or exact OCI snapshot reference.
+    #[serde(default)]
+    input_cryptos: BTreeMap<String, SandboxInputCryptoConfig>,
+    /// Explicit durable key custody for encrypted `/output` (required whenever `/output` is
+    /// encrypted; never falls back to a throwaway ephemeral DEK).
+    #[serde(default)]
+    output_crypto: Option<SandboxOutputCryptoConfig>,
+    /// Optional top-level `KeyEpochUpdate` JSON containing verified `DekWrapV2` recipient wraps
+    /// for `/output` (alias for `output_crypto.initial_epoch_json`).
+    #[serde(default)]
+    output_initial_epoch_json: Option<String>,
     base_url: String,
     storage_token: String,
     instance_id: String,
@@ -682,8 +1258,9 @@ struct SandboxBootConfig {
     allow_unsigned_dev: bool,
     /// Explicit opt-in to stage `/output` as a `public_unencrypted` artifact (still strictly
     /// annotated with `VolumeEncryptionMode::PublicUnencrypted`, never unannotated plaintext).
-    /// Defaults to `false`: production sandbox `/output` volumes are formatted as Option 2
-    /// encrypted volumes with a fresh per-attempt CSPRNG `VolumeDek` + `LineageId`.
+    /// Defaults to `false`: production encrypted `/output` requires durable wrapped key custody
+    /// (`output_crypto` + verified `DekWrapV2` `initial_epoch_json`) and fails closed with `EACCES`
+    /// if omitted.
     #[serde(default)]
     allow_public_output: bool,
 }
@@ -750,6 +1327,22 @@ fn manifest_declares_public_unencrypted(raw_manifest: &[u8]) -> bool {
         == Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED)
         && !ann.contains_key(COWFS_ORIGIN_LINEAGE_ID_ANNOTATION)
         && !ann.contains_key(COWFS_KEY_EPOCH_ANNOTATION)
+}
+
+/// Returns `true` when an OCI manifest declares `org.os.cowfs.encryption_mode == "encrypted"`
+/// (or carries encrypted lineage/epoch annotations).
+fn manifest_declares_encrypted(raw_manifest: &[u8]) -> bool {
+    let Ok(val) = image::parse::<Value>(raw_manifest) else {
+        return false;
+    };
+    let Some(ann) = val.get("annotations").and_then(Value::as_object) else {
+        return false;
+    };
+    ann.get(COWFS_ENCRYPTION_MODE_ANNOTATION)
+        .and_then(Value::as_str)
+        == Some(ENCRYPTION_MODE_ENCRYPTED)
+        || ann.contains_key(COWFS_ORIGIN_LINEAGE_ID_ANNOTATION)
+        || ann.contains_key(COWFS_KEY_EPOCH_ANNOTATION)
 }
 
 async fn pull_image_into_sandbox<T: OciTransport>(
@@ -879,6 +1472,11 @@ async fn mount_oci_ro_input<T: OciTransport + 'static>(
     } else {
         return Err(Errno::EACCES);
     };
+    // Wave E New High 3: Encrypted OCI input snapshots MUST fail closed with `Errno::EACCES`
+    // whenever no encrypted crypto context was provided (even in `allow_unsigned_dev` mode).
+    if manifest_declares_encrypted(&raw_manifest) && !explicit_encrypted {
+        return Err(Errno::EACCES);
+    }
     // Production jobs (`!allow_unsigned_dev`) allow `public_unencrypted` snapshots ONLY when the
     // Wave B ML-DSA-87 manifest signature verified AND the manifest explicitly carries
     // `org.os.cowfs.encryption_mode == "public_unencrypted"` (never unannotated plaintext!).
@@ -916,31 +1514,40 @@ async fn mount_oci_ro_input<T: OciTransport + 'static>(
 }
 
 /// Format and open a sandbox `/output` CowFS volume with explicit Wave E encryption metadata
-/// (never unannotated plaintext!).
+/// and mandatory durable key custody for encrypted outputs (never unannotated plaintext and NEVER
+/// a throwaway unrecoverable ephemeral DEK!).
 ///
-/// - When `public_unencrypted == false` (production default): generates a fresh CSPRNG `LineageId`
-///   and 32-byte `VolumeDek` and formats an Option 2 encrypted volume (`COWE` v2 + `COWP` v2).
+/// - When `public_unencrypted == false`: requires caller-supplied [`ResolvedSandboxOutputKey`]
+///   backed by verified `DekWrapV2` recipient wraps; fails closed with `Errno::EACCES` if `None`.
 /// - When `public_unencrypted == true` (explicit `allow_public_output` opt-in or local unsigned
-///   dev mode): formats with explicit `VolumeEncryptionMode::PublicUnencrypted` head metadata so
-///   staging still succeeds with `strict_encryption_policy = true`.
+///   dev mode with no output crypto): formats with explicit `VolumeEncryptionMode::PublicUnencrypted`
+///   head metadata so staging still succeeds with `strict_encryption_policy = true`.
 async fn format_and_open_sandbox_output(
     store: &Rc<SandboxCowStore>,
     output_vol: VolumeId,
     boot_ts: Timespec,
     public_unencrypted: bool,
-) -> Result<Rc<CowFs<SandboxCowStore, SandboxCowStore>>, Errno> {
-    let output_ctx = if public_unencrypted {
-        cowtree::VolumeCryptoContext::public_unencrypted()
+    output_key: Option<ResolvedSandboxOutputKey>,
+) -> Result<
+    (
+        Rc<CowFs<SandboxCowStore, SandboxCowStore>>,
+        Option<SandboxOutputCustody>,
+    ),
+    Errno,
+> {
+    let (output_ctx, custody) = if public_unencrypted {
+        if output_key.is_some() {
+            return Err(Errno::EINVAL);
+        }
+        (cowtree::VolumeCryptoContext::public_unencrypted(), None)
     } else {
-        let lineage = cowtree::generate_lineage_id()?;
-        let dek = cowtree::VolumeDek::generate()?;
-        let mut keyring = cowtree::LineageKeyring::new();
-        keyring.insert(lineage, cowtree::KEY_EPOCH_INITIAL, dek)?;
-        cowtree::VolumeCryptoContext::encrypted_rw(
-            lineage,
-            cowtree::KEY_EPOCH_INITIAL,
-            std::sync::Arc::new(keyring),
-        )?
+        let Some(resolved) = output_key else {
+            return Err(Errno::EACCES);
+        };
+        if !resolved.ctx.is_encrypted() || resolved.ctx.is_locked() {
+            return Err(Errno::EACCES);
+        }
+        (resolved.ctx, Some(resolved.custody))
     };
     CowFs::format_volume_with_crypto(
         &**store,
@@ -962,7 +1569,53 @@ async fn format_and_open_sandbox_output(
         sandbox_cowfs_cfg().with_crypto(output_ctx),
     )
     .await?;
-    Ok(Rc::new(fs))
+    Ok((Rc::new(fs), custody))
+}
+
+fn format_stage_output_response_json(
+    pushed: &abi::registry::CowfsOciPushResp,
+    staging_tag: &str,
+    output_public_unencrypted: bool,
+    output_custody: Option<&SandboxOutputCustody>,
+) -> Result<String, Errno> {
+    let payload = if output_public_unencrypted {
+        json!({
+            "repo": pushed.repo,
+            "staging_tag": staging_tag,
+            "manifest_digest": pushed.manifest_digest,
+            "media_type": pushed.media_type,
+            "output_ref": format!("oci:{}@{}", pushed.repo, pushed.manifest_digest),
+            "encryption_mode": ENCRYPTION_MODE_PUBLIC_UNENCRYPTED,
+        })
+    } else {
+        let custody = output_custody.ok_or(Errno::EACCES)?;
+        let lineage_hex = custody.origin_lineage_id.to_hex();
+        let mut key_custody = json!({
+            "origin_lineage_id": lineage_hex,
+            "key_epoch": custody.key_epoch,
+            "dek_commit_b64": custody.dek_commit_b64,
+            "recipient_kids": custody.recipient_kids,
+            "granter_kids": custody.granter_kids,
+            "wrap_count": custody.wrap_count,
+            "initial_epoch_sha384": custody.initial_epoch_sha384,
+            "initial_epoch": custody.initial_epoch,
+        });
+        if let Some(ref cref) = custody.custody_ref {
+            key_custody["custody_ref"] = json!(cref);
+        }
+        json!({
+            "repo": pushed.repo,
+            "staging_tag": staging_tag,
+            "manifest_digest": pushed.manifest_digest,
+            "media_type": pushed.media_type,
+            "output_ref": format!("oci:{}@{}", pushed.repo, pushed.manifest_digest),
+            "encryption_mode": ENCRYPTION_MODE_ENCRYPTED,
+            "origin_lineage_id": lineage_hex,
+            "key_epoch": custody.key_epoch,
+            "key_custody": key_custody,
+        })
+    };
+    serde_json::to_string(&payload).map_err(|_| Errno::EIO)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -975,8 +1628,22 @@ async fn stage_sandbox_output<T: OciTransport>(
     staging_tag: &str,
     attempt_annotation: &str,
     output_public_unencrypted: bool,
+    output_custody: Option<&SandboxOutputCustody>,
 ) -> Result<abi::registry::CowfsOciPushResp, Errno> {
+    if !output_public_unencrypted && output_custody.is_none() {
+        return Err(Errno::EACCES);
+    }
     output_fs.commit_tx_group().await?;
+    if let Some(custody) = output_custody {
+        let head = store.read_head(output_vol).await?;
+        let enc = head.encryption.as_ref().ok_or(Errno::EACCES)?;
+        if enc.mode != abi::remote_volume::VolumeEncryptionMode::Encrypted
+            || enc.origin_lineage_id != custody.origin_lineage_id
+            || enc.key_epoch != custody.key_epoch
+        {
+            return Err(Errno::EACCES);
+        }
+    }
     let mut opts = OciPushOptions::default();
     if output_public_unencrypted {
         // Explicit `PublicUnencrypted` head metadata is present, so `strict_encryption_policy`
@@ -1017,6 +1684,7 @@ pub struct SandboxKernel {
     output_vol: VolumeId,
     oci_client: OciClient<SandboxOciTransport>,
     output_public_unencrypted: bool,
+    output_custody: Option<SandboxOutputCustody>,
     wasm_bytes: Vec<u8>,
     argv: Vec<String>,
     env: Vec<String>,
@@ -1059,6 +1727,25 @@ impl SandboxKernel {
         }
         let (oci_trust, allow_unsigned_dev) =
             resolve_sandbox_trust(&cfg).map_err(map_errno)?;
+        // Validate durable `/output` key custody & `/input` keyrings fail-closed BEFORE pulling
+        // OCI layers or allocating sandbox filesystems.
+        let (output_public_unencrypted, output_key) =
+            resolve_sandbox_output_custody(&cfg, allow_unsigned_dev)
+                .map_err(|(e, msg)| sandbox_js_err(e, msg))?;
+        let primary_input_crypto = if let Some(ref inp) = cfg.input_ref {
+            resolve_sandbox_input_crypto(&cfg, None, inp)
+                .map_err(|(e, msg)| sandbox_js_err(e, msg))?
+        } else {
+            None
+        };
+        let mut extra_input_cryptos = BTreeMap::new();
+        for (name, extra_ref) in &cfg.extra_inputs {
+            if let Some(ctx) = resolve_sandbox_input_crypto(&cfg, Some(name), extra_ref)
+                .map_err(|(e, msg)| sandbox_js_err(e, msg))?
+            {
+                extra_input_cryptos.insert(name.clone(), ctx);
+            }
+        }
         let boot_ts = Timespec {
             sec: crate::now_secs(),
             nsec: 0,
@@ -1127,15 +1814,20 @@ impl SandboxKernel {
             }
         }
 
-        let output_public_unencrypted = cfg.allow_public_output || allow_unsigned_dev;
-        let output_fs = format_and_open_sandbox_output(
+        let (output_fs, output_custody) = format_and_open_sandbox_output(
             &store,
             output_vol.clone(),
             boot_ts,
             output_public_unencrypted,
+            output_key,
         )
         .await
-        .map_err(map_errno)?;
+        .map_err(|e| {
+            sandbox_js_err(
+                e,
+                "failed to open sandbox /output with verified encryption key custody",
+            )
+        })?;
 
         // 2. Isolated `LocalProcessTable` (PID 1 only, `memory.max` + `pids.max` on `/`).
         let sb_instance = format!(
@@ -1391,15 +2083,27 @@ impl SandboxKernel {
             | mount_flags::MS_NOEXEC;
         if cfg.extra_inputs.is_empty() {
             let backing = if let Some(ref inp) = cfg.input_ref {
+                let has_key = primary_input_crypto.is_some();
                 mount_oci_ro_input(
                     oci_client.clone(),
                     inp,
                     oci_trust.as_ref(),
                     allow_unsigned_dev,
-                    None,
+                    primary_input_crypto,
                 )
                 .await
-                .map_err(map_errno)?
+                .map_err(|e| {
+                    if e == Errno::EACCES && !has_key {
+                        sandbox_js_err(
+                            e,
+                            &format!(
+                                "failed to mount sandbox /input '{inp}': missing signature trust or encrypted input key context"
+                            ),
+                        )
+                    } else {
+                        map_errno(e)
+                    }
+                })?
             } else {
                 let empty = Rc::new(MemFs::new(
                     FsId("tmpfs:sandbox-input-empty".to_string()),
@@ -1469,15 +2173,27 @@ impl SandboxKernel {
             .await
             .map_err(map_errno)?;
             if let Some(ref inp) = cfg.input_ref {
+                let has_key = primary_input_crypto.is_some();
                 let b = mount_oci_ro_input(
                     oci_client.clone(),
                     inp,
                     oci_trust.as_ref(),
                     allow_unsigned_dev,
-                    None,
+                    primary_input_crypto,
                 )
                 .await
-                .map_err(map_errno)?;
+                .map_err(|e| {
+                    if e == Errno::EACCES && !has_key {
+                        sandbox_js_err(
+                            e,
+                            &format!(
+                                "failed to mount sandbox /input/primary '{inp}': missing signature trust or encrypted input key context"
+                            ),
+                        )
+                    } else {
+                        map_errno(e)
+                    }
+                })?;
                 vfs.mount_on_namespace(
                     &sys_ns,
                     &root_cred,
@@ -1493,15 +2209,28 @@ impl SandboxKernel {
                 .map_err(map_errno)?;
             }
             for (name, extra_ref) in &cfg.extra_inputs {
+                let extra_crypto = extra_input_cryptos.remove(name);
+                let has_key = extra_crypto.is_some();
                 let b = mount_oci_ro_input(
                     oci_client.clone(),
                     extra_ref,
                     oci_trust.as_ref(),
                     allow_unsigned_dev,
-                    None,
+                    extra_crypto,
                 )
                 .await
-                .map_err(map_errno)?;
+                .map_err(|e| {
+                    if e == Errno::EACCES && !has_key {
+                        sandbox_js_err(
+                            e,
+                            &format!(
+                                "failed to mount sandbox /input/{name} '{extra_ref}': missing signature trust or encrypted input key context"
+                            ),
+                        )
+                    } else {
+                        map_errno(e)
+                    }
+                })?;
                 vfs.mount_on_namespace(
                     &sys_ns,
                     &root_cred,
@@ -1583,6 +2312,7 @@ impl SandboxKernel {
             output_vol,
             oci_client,
             output_public_unencrypted,
+            output_custody,
             wasm_bytes: raw,
             argv: resolved.argv,
             env: env_vec,
@@ -2066,18 +2796,27 @@ impl SandboxKernel {
             staging_tag,
             attempt_annotation,
             self.output_public_unencrypted,
+            self.output_custody.as_ref(),
         )
         .await
-        .map_err(map_errno)?;
-        serde_json::to_string(&json!({
-            "repo": pushed.repo,
-            "staging_tag": staging_tag,
-            "manifest_digest": pushed.manifest_digest,
-            "media_type": pushed.media_type,
-            "output_ref": format!("oci:{}@{}", pushed.repo, pushed.manifest_digest),
-            "encryption_mode": if self.output_public_unencrypted { "public_unencrypted" } else { "encrypted" },
-        }))
-        .map_err(|_| map_errno(Errno::EIO))
+        .map_err(|e| {
+            if e == Errno::EACCES && !self.output_public_unencrypted && self.output_custody.is_none()
+            {
+                sandbox_js_err(
+                    e,
+                    "refusing to stage encrypted sandbox /output without durable wrapped key custody",
+                )
+            } else {
+                map_errno(e)
+            }
+        })?;
+        format_stage_output_response_json(
+            &pushed,
+            staging_tag,
+            self.output_public_unencrypted,
+            self.output_custody.as_ref(),
+        )
+        .map_err(map_errno)
     }
 
     /// Close open sandbox filesystems cleanly.
@@ -2456,6 +3195,10 @@ mod store_tests {
             env: BTreeMap::new(),
             input_ref: None,
             extra_inputs: BTreeMap::new(),
+            input_crypto: None,
+            input_cryptos: BTreeMap::new(),
+            output_crypto: None,
+            output_initial_epoch_json: None,
             base_url: "http://mock.invalid".into(),
             storage_token: "tok".into(),
             instance_id: "inst-1".into(),
@@ -2716,13 +3459,15 @@ mod store_tests {
         // 1. Build & push an explicitly annotated `public_unencrypted` input snapshot.
         let pub_store = Rc::new(SandboxCowStore::default());
         let pub_vol = VolumeId("pub-input".into());
-        let pub_fs = ready(format_and_open_sandbox_output(
+        let (pub_fs, pub_custody) = ready(format_and_open_sandbox_output(
             &pub_store,
             pub_vol.clone(),
             ts,
             true,
+            None,
         ))
         .unwrap();
+        assert!(pub_custody.is_none());
         let (_, pfh) = ready(pub_fs.create(&cred, &pub_fs.root(), "hello.txt", 0o644, &wopts)).unwrap();
         ready(pub_fs.write_at(&pfh, b"signed-public-dataset", vfs::WriteAt::Offset(0))).unwrap();
         ready(pub_fs.release(&pfh)).unwrap();
@@ -2738,6 +3483,7 @@ mod store_tests {
             "v1",
             "att-pub-1",
             true,
+            None,
         ))
         .unwrap();
         let (pub_dig, pub_mt, pub_bytes) = ready(client.get_manifest("org/pub-in", "v1")).unwrap();
@@ -2874,21 +3620,189 @@ mod store_tests {
         );
 
         // 2. Production `/output` staging (`output_public_unencrypted = false`):
-        //    formats Option 2 encrypted with fresh CSPRNG DEK + LineageId and pushes cleanly
-        //    under strict default `OciPushOptions`!
+        //    (a) MUST fail closed with EACCES when NO durable key custody is supplied (NEVER
+        //        silently generate a throwaway ephemeral DEK and lose it on close()!).
+        let no_custody_cfg = sample_boot_cfg(None, false);
+        assert_eq!(
+            resolve_sandbox_output_custody(&no_custody_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+        let unkeyed_store = Rc::new(SandboxCowStore::default());
+        assert_eq!(
+            ready(format_and_open_sandbox_output(
+                &unkeyed_store,
+                VolumeId("no-custody-out".into()),
+                ts,
+                false,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        //    (b) With verified `DekWrapV2` recipient custody, formats encrypted `/output`, pushes
+        //        cleanly under strict default `OciPushOptions`, returns durable custody metadata
+        //        (and ZERO raw plaintext DEK bytes!), and can be re-opened via `input_crypto`!
+        let out_lineage = cowtree::LineageId([0xab; 16]);
+        let out_dek = cowtree::VolumeDek::from_bytes([0xcd; 32]);
+        let out_dek_b64 = encode_b64url_canonical(out_dek.as_bytes());
+        let out_dek_hex = encode_hex_lower(out_dek.as_bytes());
+        let commit_bytes =
+            compute_dek_commit_v2(&out_dek, &out_lineage, cowtree::KEY_EPOCH_INITIAL).unwrap();
+        let commit_b64 = encode_b64url_canonical(&commit_bytes);
+        let recipient_kid = "1".repeat(96);
+        let granter_kid = "2".repeat(96);
+        let make_wrap_json = |commit: &str, sig_len: usize| {
+            serde_json::to_string(&json!({
+                "version": 2,
+                "origin_lineage_id_hex": out_lineage.to_hex(),
+                "key_epoch": 1,
+                "recipient_kid_hex": recipient_kid,
+                "granter_kid_hex": granter_kid,
+                "kem_ct_b64": encode_b64url_canonical(&vec![0x11u8; DEK_WRAP_V2_KEM_CT_BYTES]),
+                "nonce_b64": encode_b64url_canonical(&[0x22u8; DEK_WRAP_V2_NONCE_BYTES]),
+                "dek_commit_b64": commit,
+                "wrapped_dek_b64": encode_b64url_canonical(&[0x33u8; DEK_WRAP_V2_WRAPPED_DEK_BYTES]),
+                "granter_sig_b64": encode_b64url_canonical(&vec![0x44u8; sig_len]),
+            }))
+            .unwrap()
+        };
+        let make_initial_epoch_json = |wrap_json: String, sealed: Vec<u8>| {
+            serde_json::to_string(&abi::remote_volume::KeyEpochUpdate {
+                origin_lineage_id: out_lineage,
+                new_key_epoch: cowtree::KEY_EPOCH_INITIAL,
+                wraps: vec![abi::remote_volume::StoredDekWrap {
+                    recipient_kid_hex: recipient_kid.clone(),
+                    granter_kid_hex: granter_kid.clone(),
+                    origin_lineage_id: out_lineage,
+                    key_epoch: cowtree::KEY_EPOCH_INITIAL,
+                    wrap_json,
+                }],
+                sealed_keyring: sealed,
+            })
+            .unwrap()
+        };
+
+        // Missing initial_epoch_json fails closed with EACCES.
+        let mut missing_wrap_cfg = sample_boot_cfg(None, false);
+        missing_wrap_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: None,
+            custody_ref: Some("kms://orphan-ref-without-wrap".into()),
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&missing_wrap_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Wrong `dek_commit_b64` (wrap bound to a different DEK) fails closed with EACCES.
+        let wrong_commit_b64 = encode_b64url_canonical(&[0xffu8; DEK_WRAP_V2_COMMIT_BYTES]);
+        let mut bad_commit_cfg = sample_boot_cfg(None, false);
+        bad_commit_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(
+                make_wrap_json(&wrong_commit_b64, DEK_WRAP_V2_ML_DSA_87_SIG_BYTES),
+                vec![],
+            )),
+            custody_ref: None,
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&bad_commit_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Truncated ML-DSA-87 signature in wrap fails closed with EACCES.
+        let mut bad_sig_cfg = sample_boot_cfg(None, false);
+        bad_sig_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: Some(make_initial_epoch_json(
+                make_wrap_json(&commit_b64, 64),
+                vec![],
+            )),
+            custody_ref: None,
+        });
+        assert_eq!(
+            resolve_sandbox_output_custody(&bad_sig_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EACCES)
+        );
+
+        // Valid durable custody with sealed COWK v2 keyring succeeds!
+        let mut out_kr = cowtree::LineageKeyring::new();
+        out_kr.insert(out_lineage, 1, out_dek.clone()).unwrap();
+        let sealed_out_kr = out_kr.seal_keyring(out_lineage, 1, &out_dek).unwrap();
+        let valid_epoch_json = make_initial_epoch_json(
+            make_wrap_json(&commit_b64, DEK_WRAP_V2_ML_DSA_87_SIG_BYTES),
+            sealed_out_kr.clone(),
+        );
+        let mut valid_out_cfg = sample_boot_cfg(None, false);
+        valid_out_cfg.output_crypto = Some(SandboxOutputCryptoConfig {
+            origin_lineage_id: out_lineage.to_hex(),
+            key_epoch: 1,
+            dek_b64: out_dek_b64.clone(),
+            initial_epoch_json: None,
+            custody_ref: Some("vault://org/job-out/epoch-1".into()),
+        });
+        valid_out_cfg.output_initial_epoch_json = Some(valid_epoch_json);
+        let (is_pub, resolved_key) = resolve_sandbox_output_custody(&valid_out_cfg, false)
+            .expect("valid wrapped custody must resolve cleanly");
+        assert!(!is_pub);
+
+        // Conflicting `allow_public_output: true` + `output_crypto` rejected with EINVAL.
+        let mut conflict_cfg = sample_boot_cfg(None, false);
+        conflict_cfg.allow_public_output = true;
+        conflict_cfg.output_crypto = valid_out_cfg.output_crypto.clone();
+        assert_eq!(
+            resolve_sandbox_output_custody(&conflict_cfg, false)
+                .err()
+                .map(|(e, _)| e),
+            Some(Errno::EINVAL)
+        );
+
         let out_store = Rc::new(SandboxCowStore::default());
         let out_vol = VolumeId("prod-output".into());
-        let out_fs = ready(format_and_open_sandbox_output(
+        let (out_fs, out_custody) = ready(format_and_open_sandbox_output(
             &out_store,
             out_vol.clone(),
             ts,
             false,
+            resolved_key,
         ))
         .unwrap();
+        let out_custody = out_custody.expect("encrypted output must return durable custody");
         let (_, ofh) =
             ready(out_fs.create(&cred, &out_fs.root(), "result.bin", 0o600, &wopts)).unwrap();
         ready(out_fs.write_at(&ofh, b"confidential-job-result", vfs::WriteAt::Offset(0))).unwrap();
         ready(out_fs.release(&ofh)).unwrap();
+        // Defense-in-depth: staging encrypted output without custody fails closed with EACCES.
+        assert_eq!(
+            ready(stage_sandbox_output(
+                &out_store,
+                &out_fs,
+                &out_vol,
+                &client,
+                "org/job-out",
+                "attempt-1-no-custody",
+                "wl-1/1",
+                false,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
         let pushed = ready(stage_sandbox_output(
             &out_store,
             &out_fs,
@@ -2898,8 +3812,41 @@ mod store_tests {
             "attempt-1",
             "wl-1/1",
             false,
+            Some(&out_custody),
         ))
-        .expect("production encrypted sandbox /output staging must succeed");
+        .expect("production encrypted sandbox /output staging with custody must succeed");
+
+        let resp_json =
+            format_stage_output_response_json(&pushed, "attempt-1", false, Some(&out_custody))
+                .expect("stage_output response JSON must serialize");
+        // CRITICAL: ZERO raw plaintext DEK bytes may ever appear in stage_output JSON!
+        assert!(!resp_json.contains(&out_dek_b64));
+        assert!(!resp_json.contains(&out_dek_hex));
+        let resp_val: Value = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(resp_val["encryption_mode"], ENCRYPTION_MODE_ENCRYPTED);
+        assert_eq!(resp_val["origin_lineage_id"], out_lineage.to_hex());
+        assert_eq!(resp_val["key_epoch"], 1);
+        assert_eq!(resp_val["key_custody"]["dek_commit_b64"], commit_b64);
+        assert_eq!(resp_val["key_custody"]["wrap_count"], 1);
+        assert_eq!(
+            resp_val["key_custody"]["recipient_kids"],
+            json!([recipient_kid])
+        );
+        assert_eq!(resp_val["key_custody"]["granter_kids"], json!([granter_kid]));
+        assert_eq!(
+            resp_val["key_custody"]["custody_ref"],
+            "vault://org/job-out/epoch-1"
+        );
+        assert_eq!(
+            resp_val["key_custody"]["initial_epoch_sha384"]
+                .as_str()
+                .map(str::len),
+            Some(96)
+        );
+        assert_eq!(
+            resp_val["key_custody"]["initial_epoch"]["origin_lineage_id"],
+            out_lineage.to_hex()
+        );
 
         let out_head = ready(out_store.read_head(&out_vol)).unwrap();
         let out_enc = out_head
@@ -2910,10 +3857,13 @@ mod store_tests {
             out_enc.mode,
             abi::remote_volume::VolumeEncryptionMode::Encrypted
         );
+        assert_eq!(out_enc.origin_lineage_id, out_lineage);
         assert_eq!(out_enc.key_epoch, cowtree::KEY_EPOCH_INITIAL);
         assert!(cowtree::is_encrypted_envelope(
             &ready(out_store.get_node(&out_head.root)).unwrap()
         ));
+        // Close / zeroize sandbox output keys and confirm ciphertext remains reopenable via custody!
+        out_fs.lock_and_purge_plaintext_caches();
 
         let (_, _, staged_manifest_bytes) =
             ready(client.get_manifest("org/job-out", &pushed.manifest_digest)).unwrap();
@@ -2938,7 +3888,8 @@ mod store_tests {
             Some("wl-1/1")
         );
 
-        // And an unkeyed caller (`crypto = None`) MUST NOT mount the staged encrypted output!
+        // (c) Encrypted `/input` without key context MUST fail closed with EACCES in BOTH
+        //     production AND unsigned dev modes!
         let (out_dig, out_mt, out_mbytes) =
             ready(client.get_manifest("org/job-out", "attempt-1")).unwrap();
         let (out_trust, _, out_sig) = make_trust_and_sig(&[0x74u8; 32], &out_mbytes);
@@ -2953,7 +3904,7 @@ mod store_tests {
         .unwrap();
         assert_eq!(
             ready(mount_oci_ro_input(
-                client,
+                client.clone(),
                 "oci:org/job-out:attempt-1",
                 Some(&out_trust),
                 false,
@@ -2962,5 +3913,110 @@ mod store_tests {
             .err(),
             Some(Errno::EACCES)
         );
+        assert_eq!(
+            ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/job-out:attempt-1",
+                None,
+                true,
+                None,
+            ))
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // Providing `input_crypto` (including `sealed_keyring_b64`) or `input_cryptos` (for
+        // `extra_inputs`) decrypts and reads back the staged output artifact cleanly!
+        let mut inp_cfg = sample_boot_cfg(None, false);
+        inp_cfg.input_ref = Some("oci:org/job-out:attempt-1".into());
+        inp_cfg.input_crypto = Some(SandboxInputCryptoConfig {
+            keys: vec![],
+            origin_lineage_id: Some(out_lineage.to_hex()),
+            key_epoch: Some(1),
+            dek_b64: Some(out_dek_b64.clone()),
+            sealed_keyring_b64: Some(encode_b64url_canonical(&sealed_out_kr)),
+        });
+        inp_cfg.input_cryptos.insert(
+            "shard0".into(),
+            SandboxInputCryptoConfig {
+                keys: vec![SandboxKeyEntryConfig {
+                    origin_lineage_id: out_lineage.to_hex(),
+                    key_epoch: 1,
+                    dek_b64: out_dek_b64,
+                }],
+                origin_lineage_id: None,
+                key_epoch: None,
+                dek_b64: None,
+                sealed_keyring_b64: None,
+            },
+        );
+        let primary_ctx =
+            resolve_sandbox_input_crypto(&inp_cfg, None, "oci:org/job-out:attempt-1")
+                .unwrap()
+                .expect("primary input_crypto resolved");
+        let extra_ctx =
+            resolve_sandbox_input_crypto(&inp_cfg, Some("shard0"), "oci:org/job-out:attempt-1")
+                .unwrap()
+                .expect("extra input_cryptos resolved");
+        for ctx in [primary_ctx, extra_ctx] {
+            let enc_in = ready(mount_oci_ro_input(
+                client.clone(),
+                "oci:org/job-out:attempt-1",
+                Some(&out_trust),
+                false,
+                Some(ctx),
+            ))
+            .expect("encrypted OCI input with valid crypto context must mount");
+            let rent = ready(enc_in.fs.lookup(&cred, &enc_in.fs.root(), "result.bin")).unwrap();
+            let rfh = ready(enc_in.fs.open(&cred, &rent.handle, &ropts)).unwrap();
+            let mut rbuf = vec![0u8; 64];
+            let rn = ready(enc_in.fs.read_at(&rfh, &mut rbuf, 0)).unwrap();
+            assert_eq!(&rbuf[..rn], b"confidential-job-result");
+        }
+
+        // (d) Explicit `allow_public_output = true` and `allow_unsigned_dev = true` continue to
+        //     format and stage explicit `public_unencrypted` `/output` cleanly!
+        let mut pub_opt_cfg = sample_boot_cfg(None, false);
+        pub_opt_cfg.allow_public_output = true;
+        let (pub_flag, pub_key) = resolve_sandbox_output_custody(&pub_opt_cfg, false).unwrap();
+        assert!(pub_flag && pub_key.is_none());
+        let dev_cfg = sample_boot_cfg(None, true);
+        let (dev_pub_flag, dev_pub_key) = resolve_sandbox_output_custody(&dev_cfg, true).unwrap();
+        assert!(dev_pub_flag && dev_pub_key.is_none());
+
+        let pub_out_store = Rc::new(SandboxCowStore::default());
+        let pub_out_vol = VolumeId("pub-output".into());
+        let (pub_out_fs, pub_out_custody) = ready(format_and_open_sandbox_output(
+            &pub_out_store,
+            pub_out_vol.clone(),
+            ts,
+            true,
+            None,
+        ))
+        .unwrap();
+        assert!(pub_out_custody.is_none());
+        let (_, pfh) =
+            ready(pub_out_fs.create(&cred, &pub_out_fs.root(), "public.txt", 0o644, &wopts))
+                .unwrap();
+        ready(pub_out_fs.write_at(&pfh, b"open-dataset", vfs::WriteAt::Offset(0))).unwrap();
+        ready(pub_out_fs.release(&pfh)).unwrap();
+        let pub_pushed = ready(stage_sandbox_output(
+            &pub_out_store,
+            &pub_out_fs,
+            &pub_out_vol,
+            &client,
+            "org/pub-out",
+            "attempt-pub",
+            "wl-pub/1",
+            true,
+            None,
+        ))
+        .expect("explicit public_unencrypted /output staging must succeed");
+        let pub_resp: Value = serde_json::from_str(
+            &format_stage_output_response_json(&pub_pushed, "attempt-pub", true, None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(pub_resp["encryption_mode"], ENCRYPTION_MODE_PUBLIC_UNENCRYPTED);
+        assert!(pub_resp.get("key_custody").is_none());
     }
 }
