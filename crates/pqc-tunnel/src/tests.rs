@@ -1190,3 +1190,74 @@ fn open_data_and_piggybacked_client_finished_reject_rekey_init_without_mutating_
         ReceivedFrame::RekeyResponse { new_epoch: 1, .. }
     ));
 }
+
+#[test]
+fn h5_abandoned_rekey_response_rejected_by_ek_sha384_aad_binding() {
+    // Establish two identical Datagram pairs? Better: use a single pair where initiator starts
+    // rekey #1 (ek1), responder answers with resp1 (exact 1597 B), initiator cancels rekey #1
+    // after retry exhaustion, starts rekey #2 (ek2) in the SAME epoch 0, and then delayed resp1
+    // arrives. AEAD AAD binds `SHA-384(ek_new)` so resp1 MUST fail with AuthenticationFailed
+    // without touching pending_rekey (ek2) or rotating to a wrong shared secret!
+    let (mut si, mut sr, _) = establish_pair(FramingMode::Datagram, None, None, None);
+    let rk_init_1 = si.initiate_rekey().unwrap();
+    assert_eq!(rk_init_1.len(), REKEY_CONTROL_FRAME_LEN);
+    let resp_1 = match sr.open(&rk_init_1).unwrap() {
+        ReceivedFrame::RekeyResponse {
+            new_epoch: 1,
+            response_frame,
+        } => response_frame,
+        other => panic!("expected RekeyResponse for ek1, got {other:?}"),
+    };
+    assert_eq!(resp_1.len(), REKEY_CONTROL_FRAME_LEN);
+
+    // Initiator times out waiting for resp_1, cancels ek1, and starts fresh ek2 in epoch 0.
+    si.cancel_pending_rekey();
+    assert!(!si.has_pending_rekey());
+    // Delayed resp_1 while no rekey is pending is rejected with NoRekeyInProgress.
+    assert_eq!(si.open(&resp_1).unwrap_err(), TunnelError::NoRekeyInProgress);
+
+    let _rk_init_2 = si.initiate_rekey().unwrap();
+    assert!(si.has_pending_rekey());
+    assert_eq!(si.send_epoch(), 0);
+    // Delayed resp_1 from abandoned ek1 MUST fail AEAD verification against ek2's SHA-384 AAD!
+    assert_eq!(
+        si.open(&resp_1).unwrap_err(),
+        TunnelError::AuthenticationFailed
+    );
+    assert!(
+        si.has_pending_rekey(),
+        "abandoned RekeyResp must not consume or corrupt active ek2 pending_rekey"
+    );
+    assert_eq!(si.send_epoch(), 0, "must not rotate to wrong shared secret");
+
+    // And a normal same-epoch cancel -> fresh rekey #2 where responder actually receives ek2
+    // completes cleanly on both peers and keeps traffic keys synchronized!
+    let (mut si2, mut sr2, _) = establish_pair(FramingMode::Datagram, None, None, None);
+    let _lost_init_1 = si2.initiate_rekey().unwrap();
+    si2.cancel_pending_rekey();
+    let init_2 = si2.initiate_rekey().unwrap();
+    let resp_2 = match sr2.open(&init_2).unwrap() {
+        ReceivedFrame::RekeyResponse {
+            new_epoch: 1,
+            response_frame,
+        } => response_frame,
+        other => panic!("expected RekeyResponse for ek2, got {other:?}"),
+    };
+    assert_eq!(resp_2.len(), REKEY_CONTROL_FRAME_LEN);
+    assert_eq!(
+        si2.open(&resp_2).unwrap(),
+        ReceivedFrame::RekeyCompleted { new_epoch: 1 }
+    );
+    // Replaying init_2 is rejected as a replay, and epoch 1 traffic keys match on both sides!
+    assert_eq!(sr2.open(&init_2).unwrap_err(), TunnelError::ReplayDetected);
+    let ct = si2.seal(b"epoch-1-sync-ok").unwrap();
+    assert_eq!(
+        sr2.open(&ct).unwrap(),
+        ReceivedFrame::Data(b"epoch-1-sync-ok".to_vec())
+    );
+    let ct_back = sr2.seal(b"epoch-1-reply-ok").unwrap();
+    assert_eq!(
+        si2.open(&ct_back).unwrap(),
+        ReceivedFrame::Data(b"epoch-1-reply-ok".to_vec())
+    );
+}

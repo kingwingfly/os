@@ -109,6 +109,23 @@ function canonicalSubjectKey({ subjectUid = null, subjectSession = null, subject
   ]);
 }
 
+function parseCanonicalSubjectKey(value) {
+  if (typeof value !== 'string' || !value.startsWith('[') || !value.endsWith(']')) return null;
+  let parsed;
+  try { parsed = JSON.parse(value); } catch { return null; }
+  if (!Array.isArray(parsed) || parsed.length !== 3) return null;
+  const subjectUid = normalizeSubjectUid(parsed[0]);
+  const subjectSession = normalizeNonEmptyString(parsed[1]);
+  const subjectRoute = normalizeNonEmptyString(parsed[2]);
+  if (parsed[0] !== null && subjectUid === null) return null;
+  if (parsed[1] !== null && subjectSession === null) return null;
+  if (parsed[2] !== null && subjectRoute === null) return null;
+  const subject = { subjectUid, subjectSession, subjectRoute };
+  if (canonicalSubjectKey(subject) !== value) return null;
+  if (!hasAuthoritativeSubject(subject)) return null;
+  return subject;
+}
+
 function recordListenerDisplayTag(tagSet, listenerId) {
   if (typeof listenerId !== 'string' || !listenerId) return;
   if (tagSet.has(listenerId)) {
@@ -563,9 +580,31 @@ export function createHostMediaBroker({
   let ws = null;
   let wsRetry = 0;
   let wsControlSeq = 0;
+  const controlSeqSentAt = new Map();
   let wsReconnectTimer = null;
   let inotifyTimer = null;
   const outbox = [];
+
+  function issueControlSeq(type, targetPub = null) {
+    const seq = ++wsControlSeq;
+    const sentAt = Date.now();
+    controlSeqSentAt.set(seq, { type, sentAt });
+    while (controlSeqSentAt.size > 128) {
+      const oldest = controlSeqSentAt.keys().next().value;
+      if (oldest === undefined) break;
+      controlSeqSentAt.delete(oldest);
+    }
+    if (targetPub) {
+      targetPub.minSyncSeq = Math.max(targetPub.minSyncSeq, seq);
+    } else {
+      for (const pub of publishedStreams.values()) {
+        if (pub.active && !pub.superseded) {
+          pub.minSyncSeq = Math.max(pub.minSyncSeq, seq);
+        }
+      }
+    }
+    return seq;
+  }
 
   function allFollowedDevices() {
     const set = new Set(standaloneFollowed);
@@ -765,14 +804,31 @@ export function createHostMediaBroker({
     }
   }
 
-  function renewPublisherLease(pub) {
-    if (!pub?.active || pub.superseded) return;
+  function renewPublisherLease(pub, anchorSentAtMs = null) {
+    if (!pub?.active || pub.superseded) return false;
+    const now = Date.now();
+    let remainingMs = heartbeatLeaseMs;
+    if (anchorSentAtMs !== null) {
+      if (typeof anchorSentAtMs !== 'number' || !Number.isFinite(anchorSentAtMs)) {
+        return false;
+      }
+      const elapsedMs = Math.max(0, now - anchorSentAtMs);
+      remainingMs = heartbeatLeaseMs - elapsedMs;
+      if (remainingMs <= 0) {
+        // Delayed pong/sync whose probe was sent >= heartbeatLeaseMs ago MUST NOT
+        // renew the lease or resume expired-key transmission (Codex B2).
+        clearPublisherLeaseTimer(pub);
+        pub.leaseExpired = true;
+        void syncPublisherPause(pub, { force: true });
+        return false;
+      }
+    }
     clearPublisherLeaseTimer(pub);
     pub.leaseExpired = false;
-    pub.lastConfirmedAt = Date.now();
+    pub.lastConfirmedAt = anchorSentAtMs ?? now;
     // Dispatch FIFO into the SFrame Worker BEFORE any subsequent `setPausedForRekey(false)` RPC.
     if (pub.sframe?.renewLease) {
-      void pub.sframe.renewLease(heartbeatLeaseMs).catch(err => {
+      void pub.sframe.renewLease(remainingMs).catch(err => {
         if (!pub.active) return;
         pub.leaseExpired = true;
         void syncPublisherPause(pub, { force: true });
@@ -801,10 +857,11 @@ export function createHostMediaBroker({
       });
       if (ws?.readyState === WebSocket.OPEN) {
         try {
-          ws.send(JSON.stringify({ type: 'ping', seq: ++wsControlSeq }));
+          ws.send(JSON.stringify({ type: 'ping', seq: issueControlSeq('ping') }));
         } catch {}
       }
-    }, heartbeatLeaseMs);
+    }, remainingMs);
+    return true;
   }
 
   function markPublisherSuperseded(pub, reason, message) {
@@ -838,16 +895,31 @@ export function createHostMediaBroker({
 
   function reconcilePublisherFromServerEntries(entries, source, msgSeq = null) {
     if (!Array.isArray(entries)) return;
-    const hasSeq = typeof msgSeq === 'number' && Number.isSafeInteger(msgSeq) && msgSeq >= 0;
+    const isPong = source === 'pong';
+    const hasSeq = typeof msgSeq === 'number' && Number.isSafeInteger(msgSeq) && msgSeq > 0;
+    const sentMeta = hasSeq ? controlSeqSentAt.get(msgSeq) ?? null : null;
+    if (isPong && (!hasSeq || !sentMeta || sentMeta.type !== 'ping')) {
+      // Fail closed: reject unsolicited, seq-less, or unknown-seq `pong` frames.
+      return;
+    }
+    const validSyncMeta = !isPong && sentMeta && sentMeta.type === 'sframe_sync_req' ? sentMeta : null;
     for (const pub of publishedStreams.values()) {
       if (!pub.active) continue;
       if (pub.superseded) {
         void syncPublisherPause(pub);
         continue;
       }
-      if (hasSeq && pub.minSyncSeq > 0 && msgSeq < pub.minSyncSeq) {
-        // Ignore stale pre-publish ping/sync response that raced with SND_PUBLISH completion.
-        continue;
+      if (isPong) {
+        if (msgSeq < pub.minSyncSeq || msgSeq <= pub.lastProcessedPongSeq) {
+          // Reject stale, out-of-order, or duplicate `pong` (Codex B2).
+          continue;
+        }
+        pub.lastProcessedPongSeq = msgSeq;
+      } else if (hasSeq) {
+        if ((pub.minSyncSeq > 0 && msgSeq < pub.minSyncSeq) || msgSeq <= pub.lastProcessedSyncSeq) {
+          continue;
+        }
+        pub.lastProcessedSyncSeq = msgSeq;
       }
       if (pub.streamInstanceId !== null) {
         const exact = entries.find(
@@ -893,70 +965,42 @@ export function createHostMediaBroker({
         if (typeof exact.key_epoch === 'number' && Number.isSafeInteger(exact.key_epoch) && exact.key_epoch >= 0) {
           pub.confirmedEpoch = Math.max(pub.confirmedEpoch, exact.key_epoch);
         }
-        pub.awaitingSync = false;
-        renewPublisherLease(pub);
+        const anchorSentAt = isPong ? sentMeta.sentAt : validSyncMeta?.sentAt ?? null;
+        const renewed = anchorSentAt !== null ? renewPublisherLease(pub, anchorSentAt) : false;
+        if (renewed) {
+          pub.awaitingSync = false;
+        }
         const needsRekey = pub.epoch < pub.requiredKeyEpoch
           || pub.confirmedEpoch < pub.requiredKeyEpoch
           || pub.rekeyError !== null;
-        void syncPublisherPause(pub, needsRekey ? { force: true } : undefined);
+        void syncPublisherPause(pub, needsRekey || !renewed ? { force: true } : undefined);
         if (needsRekey) {
-          void reconcilePublisherEpoch(pub, source === 'pong' ? 'heartbeat_reconcile' : 'sync_reconcile');
+          void reconcilePublisherEpoch(pub, isPong ? 'heartbeat_reconcile' : 'sync_reconcile');
         }
         continue;
       }
 
-      // `pub.streamInstanceId === null` (only possible for surface `capture_mic_offer` before initial pin):
-      // NEVER match solely by `device`; require exact `stream_id` AND a valid 32-hex `stream_instance_id`.
-      const byStreamId = entries.find(s => s && s.stream_id === pub.streamId);
-      if (byStreamId) {
-        if (
-          !validStreamInstanceId(byStreamId.stream_instance_id)
-          || typeof byStreamId.required_key_epoch !== 'number'
-          || !Number.isSafeInteger(byStreamId.required_key_epoch)
-          || byStreamId.required_key_epoch < 0
-        ) {
-          pub.awaitingSync = true;
-          pub.leaseExpired = true;
-          void syncPublisherPause(pub, { force: true });
-          emitSFrameError({
-            streamId: pub.streamId,
-            device: pub.device,
-            surfaceId: pub.surfaceId,
-            reason: 'stream_instance_invalid',
-            error: new Error(`Server ${source} lacked valid stream_instance_id or required_key_epoch for ${pub.streamId}.`),
-          });
-          continue;
-        }
-        pub.streamInstanceId = byStreamId.stream_instance_id;
-        pub.publishedOnServer = true;
-        pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, byStreamId.required_key_epoch);
-        if (typeof byStreamId.key_epoch === 'number' && Number.isSafeInteger(byStreamId.key_epoch) && byStreamId.key_epoch >= 0) {
-          pub.confirmedEpoch = Math.max(pub.confirmedEpoch, byStreamId.key_epoch);
-        }
-        pub.awaitingSync = false;
-        renewPublisherLease(pub);
-        const needsRekey = pub.epoch < pub.requiredKeyEpoch
-          || pub.confirmedEpoch < pub.requiredKeyEpoch
-          || pub.rekeyError !== null;
-        void syncPublisherPause(pub, needsRekey ? { force: true } : undefined);
-        if (needsRekey) {
-          void reconcilePublisherEpoch(pub, source === 'pong' ? 'heartbeat_reconcile' : 'sync_reconcile');
-        }
+      // Codex B2: NEVER adopt an unpinned stream by `stream_id` alone on first sync!
+      // Both `SND_PUBLISH` and GUI `capture_mic_answer` MUST pin `stream_instance_id` directly.
+      const otherStreamOnDevice = entries.find(
+        s => s && s.device === pub.device && s.stream_id !== pub.streamId,
+      );
+      if (otherStreamOnDevice) {
+        markPublisherSuperseded(
+          pub,
+          'stream_instance_replaced',
+          `Server ${source} shows another stream occupying ${pub.device}; refusing to unpause ${pub.streamId}.`,
+        );
+      } else if (pub.publishedOnServer) {
+        markPublisherSuperseded(
+          pub,
+          'stream_instance_unpinned',
+          `Published stream ${pub.streamId} lacks a pinned stream_instance_id; refusing first-sync adoption.`,
+        );
       } else {
-        const deviceOccupied = entries.find(s => s && s.device === pub.device);
-        if (deviceOccupied) {
-          markPublisherSuperseded(
-            pub,
-            'stream_instance_replaced',
-            `Server ${source} shows another stream occupying ${pub.device}; refusing to unpause ${pub.streamId}.`,
-          );
-        } else if (pub.publishedOnServer) {
-          markPublisherSuperseded(
-            pub,
-            'sync_stream_missing',
-            `Server ${source} omitted published stream ${pub.streamId}; keeping audio permanently paused.`,
-          );
-        }
+        pub.awaitingSync = true;
+        pub.leaseExpired = true;
+        void syncPublisherPause(pub, { force: true });
       }
     }
   }
@@ -1230,6 +1274,8 @@ export function createHostMediaBroker({
       lastConfirmedAt: 0,
       leaseTimer: null,
       minSyncSeq: 0,
+      lastProcessedPongSeq: 0,
+      lastProcessedSyncSeq: 0,
       pausedForRekey: false,
       pauseSync: Promise.resolve(null),
       rekeyError: null,
@@ -1463,16 +1509,18 @@ export function createHostMediaBroker({
 
         const matched = [];
         if (typeof target === 'string' && target) {
+          // Codex H8: String revocation accepts ONLY a canonical server `subjectKey`
+          // (`JSON.stringify([subject_uid, subject_session, subject_route])` as returned by
+          // `getLiveSoundListeners()`). Client-chosen `listener_id` aliases and usernames
+          // are strictly rejected so alias eviction/collision can never revoke the wrong subject.
+          const parsedKey = parseCanonicalSubjectKey(target);
+          if (!parsedKey) {
+            throw new Error(
+              `Refusing non-authoritative listener alias "${target}"; pass an authoritative subject object ({ subject_uid, subject_session, subject_route }) or canonical subjectKey.`,
+            );
+          }
           for (const info of trackedEntries()) {
-            if (
-              info.listenerId === target
-              || info.listenerIds?.has(target)
-              || (info.user && info.user !== 'guest' && info.user === target)
-              || info.subjectSession === target
-              || info.subjectRoute === target
-            ) {
-              matched.push(info);
-            }
+            if (info.subjectKey === target) matched.push(info);
           }
           for (const info of matched) {
             stageAuthoritative({
@@ -1484,9 +1532,7 @@ export function createHostMediaBroker({
             });
           }
           if (stagedPayloads.length === 0) {
-            throw new Error(
-              `No active authoritative listener subject matched "${target}"; refusing ID-only revocation.`,
-            );
+            stageAuthoritative(parsedKey);
           }
         } else if (typeof target === 'number' && Number.isSafeInteger(target) && target >= 0) {
           if (target === FALLBACK_GUEST_UID) {
@@ -1512,17 +1558,19 @@ export function createHostMediaBroker({
         } else if (target && typeof target === 'object' && !Array.isArray(target)) {
           const tLid = normalizeNonEmptyString(target.listenerId ?? target.listener_id);
           const tUser = normalizeNonEmptyString(target.user);
-          const tUid = normalizeSubjectUid(target.subjectUid ?? target.subject_uid);
-          const tSess = normalizeNonEmptyString(target.subjectSession ?? target.subject_session);
-          const tRoute = normalizeNonEmptyString(target.subjectRoute ?? target.subject_route);
+          const keyFromObj = typeof (target.subjectKey ?? target.subject_key) === 'string'
+            ? parseCanonicalSubjectKey(target.subjectKey ?? target.subject_key)
+            : null;
+          const tUid = normalizeSubjectUid(target.subjectUid ?? target.subject_uid) ?? keyFromObj?.subjectUid ?? null;
+          const tSess = normalizeNonEmptyString(target.subjectSession ?? target.subject_session) ?? keyFromObj?.subjectSession ?? null;
+          const tRoute = normalizeNonEmptyString(target.subjectRoute ?? target.subject_route) ?? keyFromObj?.subjectRoute ?? null;
           const hasExplicitAuth = hasAuthoritativeSubject({
             subjectUid: tUid,
             subjectSession: tSess,
             subjectRoute: tRoute,
           });
           if (hasExplicitAuth) {
-            // When authoritative fields are supplied, match strictly on authoritative fields so a
-            // colliding display `listener_id` inside a subject handle can NEVER revoke an unrelated subject.
+            // Match strictly on authoritative server-stamped fields; never on client-chosen `listener_id`.
             for (const info of trackedEntries()) {
               if (
                 (tUid !== null && tUid !== FALLBACK_GUEST_UID && info.subjectUid === tUid)
@@ -1554,29 +1602,10 @@ export function createHostMediaBroker({
                 user: tUser,
               });
             }
-          } else {
-            // Display-only lookup object: resolve ALL matching authoritative subjects and fail closed if none.
-            for (const info of trackedEntries()) {
-              if (
-                (tLid !== null && (info.listenerId === tLid || info.listenerIds?.has(tLid)))
-                || (tUser !== null && tUser !== 'guest' && info.user === tUser)
-              ) {
-                matched.push(info);
-              }
-            }
-            for (const info of matched) {
-              stageAuthoritative({
-                subjectUid: info.subjectUid,
-                subjectSession: info.subjectSession,
-                subjectRoute: info.subjectRoute,
-                listenerId: info.listenerId,
-                user: info.user,
-              });
-            }
           }
           if (stagedPayloads.length === 0) {
             throw new Error(
-              'Cannot revoke listener without an authoritative subject identifier (subject_uid, subject_session, or subject_route).',
+              'Cannot revoke listener without an authoritative subject identifier (subject_uid, subject_session, subject_route, or subjectKey).',
             );
           }
         } else {
@@ -2006,8 +2035,7 @@ export function createHostMediaBroker({
         pub.awaitingSync = false;
         renewPublisherLease(pub);
         await syncPublisherPause(pub);
-        const seq = ++wsControlSeq;
-        pub.minSyncSeq = seq;
+        const seq = issueControlSeq('sframe_sync_req', pub);
         sendWs({ type: 'sframe_sync_req', seq });
         if (pub.epoch < pub.requiredKeyEpoch || pub.confirmedEpoch < pub.requiredKeyEpoch) {
           void reconcilePublisherEpoch(pub, 'initial_sync');
@@ -2079,6 +2107,7 @@ export function createHostMediaBroker({
     if (!force && !wantsSocket()) return;
     clearTimeout(wsReconnectTimer);
     wsReconnectTimer = null;
+    controlSeqSentAt.clear();
     if (ws && publishedStreams.size > 0) {
       pauseAllPublishersForDisconnect('socket_reopening');
     }
@@ -2096,7 +2125,7 @@ export function createHostMediaBroker({
       wsRetry = 0;
       ping = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
-          socket.send(JSON.stringify({ type: 'ping', seq: ++wsControlSeq }));
+          socket.send(JSON.stringify({ type: 'ping', seq: issueControlSeq('ping') }));
         }
       }, heartbeatIntervalMs);
       const devices = allFollowedDevices();
@@ -2118,7 +2147,7 @@ export function createHostMediaBroker({
         }
         // Request authoritative `sframe_sync` carrying every published stream's
         // `stream_instance_id` and `required_key_epoch`.
-        socket.send(JSON.stringify({ type: 'sframe_sync_req', seq: ++wsControlSeq }));
+        socket.send(JSON.stringify({ type: 'sframe_sync_req', seq: issueControlSeq('sframe_sync_req') }));
       }
       if (reconnected) {
         for (const st of listeningStreams.values()) {
@@ -2231,14 +2260,10 @@ export function createHostMediaBroker({
           pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, reqEpoch);
           void syncPublisherPause(pub, { force: true });
           if (pub.streamInstanceId === null) {
-            if (msgInst !== null && msg.stream_id === pub.streamId) {
-              pub.streamInstanceId = msgInst;
-              pub.publishedOnServer = true;
-              void reconcilePublisherEpoch(pub, 'acl_changed');
-            } else {
-              pub.awaitingSync = true;
-              sendWs({ type: 'sframe_sync_req', seq: ++wsControlSeq });
-            }
+            // Codex B2: Never adopt an unpinned `stream_instance_id` from an ACL event.
+            pub.awaitingSync = true;
+            pub.leaseExpired = true;
+            void syncPublisherPause(pub, { force: true });
           } else {
             void reconcilePublisherEpoch(pub, 'acl_changed');
           }
@@ -2917,14 +2942,11 @@ export function createHostMediaBroker({
           await pc.setLocalDescription({ type: 'offer', sdp: cleanOfferSdp });
           publishedStreams.set(pub.streamId, pub);
           ensureSocket(true);
-          if (ws?.readyState !== WebSocket.OPEN) {
-            pub.awaitingSync = true;
-            pub.leaseExpired = true;
-            await syncPublisherPause(pub, { force: true });
-          } else {
-            renewPublisherLease(pub);
-            await syncPublisherPause(pub);
-          }
+          // Keep outbound audio paused fail-closed until `capture_mic_answer` pins
+          // the server-minted 32-hex `stream_instance_id` (Codex B2).
+          pub.awaitingSync = true;
+          pub.leaseExpired = true;
+          await syncPublisherPause(pub, { force: true });
           captureStreams.set(streamId, { pc, mic, surfaceId, pub });
           mic.getAudioTracks()[0].addEventListener('ended', () => {
             if (captureStreams.has(streamId)) {
@@ -2953,32 +2975,27 @@ export function createHostMediaBroker({
         const cap = captureStreams.get(streamId);
         if (!cap) return;
         if (cap.pub) {
-          if (op.stream_instance_id !== undefined && op.stream_instance_id !== null) {
-            if (!validStreamInstanceId(op.stream_instance_id)) {
-              throw new Error('Invalid stream_instance_id in capture_mic_answer.');
-            }
-            if (cap.pub.streamInstanceId !== null && cap.pub.streamInstanceId !== op.stream_instance_id) {
-              markPublisherSuperseded(
-                cap.pub,
-                'stream_instance_replaced',
-                `capture_mic_answer stream_instance_id mismatch for ${cap.pub.streamId}.`,
-              );
-              throw new Error('stream_instance_id mismatch in capture_mic_answer.');
-            }
-            cap.pub.streamInstanceId = op.stream_instance_id;
+          if (!validStreamInstanceId(op.stream_instance_id)) {
+            cap.pub.awaitingSync = true;
+            cap.pub.leaseExpired = true;
+            await syncPublisherPause(cap.pub, { force: true });
+            throw new Error('capture_mic_answer missing valid 32-hex stream_instance_id.');
           }
+          if (cap.pub.streamInstanceId !== null && cap.pub.streamInstanceId !== op.stream_instance_id) {
+            markPublisherSuperseded(
+              cap.pub,
+              'stream_instance_replaced',
+              `capture_mic_answer stream_instance_id mismatch for ${cap.pub.streamId}.`,
+            );
+            throw new Error('stream_instance_id mismatch in capture_mic_answer.');
+          }
+          cap.pub.streamInstanceId = op.stream_instance_id;
           cap.pub.publishedOnServer = true;
           if (ws?.readyState === WebSocket.OPEN) {
-            const seq = ++wsControlSeq;
-            cap.pub.minSyncSeq = seq;
-            if (cap.pub.streamInstanceId === null) {
-              // Fail closed until authoritative `sframe_sync` pins our `stream_instance_id`.
-              cap.pub.awaitingSync = true;
-              await syncPublisherPause(cap.pub, { force: true });
-            } else {
-              renewPublisherLease(cap.pub);
-              await syncPublisherPause(cap.pub);
-            }
+            const seq = issueControlSeq('sframe_sync_req', cap.pub);
+            cap.pub.awaitingSync = false;
+            renewPublisherLease(cap.pub);
+            await syncPublisherPause(cap.pub);
             sendWs({ type: 'sframe_sync_req', seq });
           } else {
             cap.pub.awaitingSync = true;

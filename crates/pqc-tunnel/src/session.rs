@@ -208,6 +208,7 @@ struct PendingRekey {
     base_epoch: u32,
     dk_new: ml_kem::DecapsulationKey1024,
     ek_new: Zeroizing<Vec<u8>>,
+    ek_new_sha384: Zeroizing<[u8; SHA384_LEN]>,
 }
 
 /// Cached `Datagram`-mode responder `RekeyResp` ciphertext keyed by `(old_epoch, SHA-384(ek_new))`
@@ -229,6 +230,7 @@ struct CachedRekeyResponse {
 /// [`ReceivedFrame::RekeyIgnored`] without spurious errors.
 struct CompletedRekeyRecord {
     old_epoch: u32,
+    ek_new_sha384: Zeroizing<[u8; SHA384_LEN]>,
     ct_new_sha384: Zeroizing<[u8; SHA384_LEN]>,
 }
 
@@ -537,11 +539,13 @@ impl TunnelSession {
             return Err(TunnelError::RekeyEpochOverflow);
         }
         let (dk_new, ek_new) = kem_generate_dk()?;
+        let ek_new_sha384 = Zeroizing::new(sha384(&ek_new));
         let frame = self.seal_frame(FRAME_REKEY_INIT, &ek_new)?;
         self.pending_rekey = Some(PendingRekey {
             base_epoch,
             dk_new,
             ek_new: Zeroizing::new(ek_new.to_vec()),
+            ek_new_sha384,
         });
         Ok(frame)
     }
@@ -572,6 +576,7 @@ impl TunnelSession {
             send_dir,
             FRAME_REKEY_INIT,
             pending.ek_new.as_slice(),
+            None,
         )?;
         Ok(Some(frame))
     }
@@ -622,7 +627,35 @@ impl TunnelSession {
             return Err(TunnelError::EpochUnknown(epoch));
         }
 
-        let aad = build_frame_aad(&self.prologue, recv_dir, frame_type, epoch, seq);
+        // H5: Cryptographically bind `FRAME_REKEY_RESP` (`0x12`) AEAD AAD to `SHA-384(ek_new)`
+        // (zero wire-size change, 1597 B exact) so a delayed response from an abandoned ephemeral
+        // ML-KEM-1024 exchange in the same epoch fails AEAD verification against any newer `ek_new`.
+        let rekey_ek_sha384 = if frame_type == FRAME_REKEY_RESP {
+            if let Some(ref pending) = self.pending_rekey {
+                if pending.base_epoch != epoch {
+                    return Err(TunnelError::EpochUnknown(epoch));
+                }
+                Some(&*pending.ek_new_sha384)
+            } else if mode == FramingMode::Datagram
+                && let Some(ref completed) = self.last_completed_rekey
+                && completed.old_epoch == epoch
+            {
+                Some(&*completed.ek_new_sha384)
+            } else {
+                return Err(TunnelError::NoRekeyInProgress);
+            }
+        } else {
+            None
+        };
+
+        let aad = build_frame_aad(
+            &self.prologue,
+            recv_dir,
+            frame_type,
+            epoch,
+            seq,
+            rekey_ek_sha384,
+        );
 
         let decrypt_result = {
             let recv_state = if is_curr {
@@ -789,6 +822,7 @@ impl TunnelSession {
             send_dir,
             frame_type,
             plaintext,
+            None,
         )
     }
 
@@ -819,6 +853,7 @@ impl TunnelSession {
                         send_dir,
                         FRAME_REKEY_RESP,
                         cached.ct_new.as_slice(),
+                        Some(&*cached.ek_new_sha384),
                     )?;
                     return Ok(ReceivedFrame::RekeyResponse {
                         new_epoch: cached.new_epoch,
@@ -843,17 +878,27 @@ impl TunnelSession {
         let next_epoch = old_epoch
             .checked_add(1)
             .ok_or(TunnelError::RekeyEpochOverflow)?;
+        let ek_new_sha384 = Zeroizing::new(sha384(ek_new));
         let (ct_new, ss_new) = kem_encaps_raw(ek_new)?;
 
-        // Encrypt RekeyResp under the current epoch BEFORE rotating to next_epoch.
-        let response_frame = self.seal_frame(FRAME_REKEY_RESP, &ct_new)?;
+        // Encrypt RekeyResp under the current epoch BEFORE rotating to next_epoch,
+        // binding `SHA-384(ek_new)` into the AEAD AAD (H5, 1597 B wire unchanged).
+        let send_dir = self.send_dir();
+        let response_frame = seal_frame_with_state(
+            &mut self.send,
+            &self.prologue,
+            send_dir,
+            FRAME_REKEY_RESP,
+            &ct_new,
+            Some(&*ek_new_sha384),
+        )?;
 
         let old_send = self.rotate_to_epoch(next_epoch, &ss_new);
         if self.mode == FramingMode::Datagram {
             self.cached_rekey_resp = Some(CachedRekeyResponse {
                 old_epoch,
                 new_epoch: next_epoch,
-                ek_new_sha384: Zeroizing::new(sha384(ek_new)),
+                ek_new_sha384,
                 ct_new: Zeroizing::new(ct_new.to_vec()),
                 prev_send: old_send,
             });
@@ -896,12 +941,15 @@ impl TunnelSession {
             .take()
             .expect("checked pending_rekey.is_some()");
         let ss_new = kem_decaps_raw(&pending.dk_new, ct_new)?;
-        drop(pending); // Immediately zeroize ephemeral ML-KEM-1024 decapsulation key.
+        let ek_new_sha384 = pending.ek_new_sha384;
+        drop(pending.dk_new); // Immediately zeroize ephemeral ML-KEM-1024 decapsulation key.
+        drop(pending.ek_new);
 
         let _old_send = self.rotate_to_epoch(next_epoch, &ss_new);
         if self.mode == FramingMode::Datagram {
             self.last_completed_rekey = Some(CompletedRekeyRecord {
                 old_epoch,
+                ek_new_sha384,
                 ct_new_sha384: Zeroizing::new(sha384(ct_new)),
             });
         }
@@ -996,6 +1044,7 @@ fn seal_frame_with_state(
     send_dir: u8,
     frame_type: u8,
     plaintext: &[u8],
+    rekey_ek_sha384: Option<&[u8; SHA384_LEN]>,
 ) -> Result<Vec<u8>, TunnelError> {
     if frame_type == FRAME_DATA {
         if plaintext.len() > MAX_FRAME_PLAINTEXT_LEN {
@@ -1049,7 +1098,7 @@ fn seal_frame_with_state(
     let epoch = send.key.epoch;
     let seq = send.next_seq;
     let nonce = build_frame_nonce(&send.key.iv_prefix, seq);
-    let aad = build_frame_aad(prologue, send_dir, frame_type, epoch, seq);
+    let aad = build_frame_aad(prologue, send_dir, frame_type, epoch, seq, rekey_ek_sha384);
 
     let cipher = <Aes256Gcm as KeyInit>::new((&send.key.key).into());
     let ciphertext = cipher
@@ -1094,7 +1143,20 @@ fn build_frame_aad(
     frame_type: u8,
     epoch: u32,
     seq: u64,
+    rekey_ek_sha384: Option<&[u8; SHA384_LEN]>,
 ) -> Vec<u8> {
+    if frame_type == FRAME_REKEY_RESP
+        && let Some(ek_hash) = rekey_ek_sha384
+    {
+        return pqc_common::encode_fields(&[
+            prologue,
+            &[dir_u8],
+            &[frame_type],
+            &epoch.to_be_bytes(),
+            &seq.to_be_bytes(),
+            ek_hash,
+        ]);
+    }
     pqc_common::encode_fields(&[
         prologue,
         &[dir_u8],

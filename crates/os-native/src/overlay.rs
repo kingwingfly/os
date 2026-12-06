@@ -167,6 +167,7 @@ struct NativePeerPqcState {
     last_client_hello: Option<Vec<u8>>,
     last_server_hello: Option<Vec<u8>>,
     last_client_finished: Option<Vec<u8>>,
+    handshake_recovery_at: Option<Instant>,
 }
 
 /// Pure-PQC (`ML-KEM-1024` + `ML-DSA-87` + `HKDF-SHA-384` + `AES-256-GCM`) `Datagram` tunnel
@@ -284,7 +285,9 @@ impl NativeOverlayPqcManager {
             "pqc_hello" => st.initiator.is_some() && st.session.is_none(),
             "pqc_server_hello" => st.responder.is_some() && st.session.is_none(),
             "pqc_client_finished" => st.session.as_ref().is_some_and(TunnelSession::is_established),
-            "pqc_rehandshake" => st.role == Role::Responder && st.session.is_some(),
+            "pqc_rehandshake" => {
+                st.role == Role::Responder && (st.session.is_some() || st.responder.is_none())
+            }
             _ => true,
         }
     }
@@ -502,6 +505,7 @@ impl NativeOverlayPqcManager {
             last_client_hello: None,
             last_server_hello: None,
             last_client_finished: None,
+            handshake_recovery_at: None,
         };
 
         if local_is_init {
@@ -759,6 +763,7 @@ impl NativeOverlayPqcManager {
         now: Instant,
     ) {
         state.last_rehandshake_at = Some(now);
+        state.handshake_recovery_at = None;
         if state.role == Role::Initiator {
             Self::clear_peer_handshake_cache(
                 state,
@@ -806,6 +811,56 @@ impl NativeOverlayPqcManager {
                 to_endpoint_id: state.endpoint_id.clone(),
                 payload: serde_json::json!({ "type": "pqc_rehandshake" }),
             });
+        }
+    }
+
+    /// Codex M5: When a critical initial handshake flight (`pqc_hello`, `pqc_server_hello`,
+    /// or `pqc_client_finished`) exhausts `MAX_SIGNAL_RETRIES` under prolonged congestion,
+    /// clear the stuck pending handshake state (preserving `pending_tx`) and schedule a slow
+    /// recovery retry so queued traffic automatically initiates a fresh pinned handshake once
+    /// congestion clears.
+    pub(crate) fn on_handshake_signal_exhausted(
+        &mut self,
+        peer_id: &str,
+        kind: &str,
+        now: Instant,
+    ) {
+        if !matches!(
+            kind,
+            "pqc_hello" | "pqc_server_hello" | "pqc_client_finished"
+        ) {
+            return;
+        }
+        let Some(state) = self.peers.get_mut(peer_id) else {
+            return;
+        };
+        match kind {
+            "pqc_hello" if state.session.is_none() => {
+                state.initiator = None;
+                state.last_client_hello = None;
+            }
+            "pqc_server_hello" if state.session.is_none() => {
+                state.responder = None;
+                state.last_server_hello = None;
+            }
+            "pqc_client_finished" => {
+                if let Some(ref mut sess) = state.session {
+                    sess.close();
+                }
+                state.session = None;
+                state.initiator = None;
+                state.last_client_hello = None;
+                state.last_client_finished = None;
+            }
+            _ => return,
+        }
+        if state.session.is_none()
+            && state.initiator.is_none()
+            && state.responder.is_none()
+            && state.handshake_recovery_at.is_none()
+        {
+            state.handshake_recovery_at =
+                Some(now + Duration::from_millis(SIGNAL_RETRY_MAX_MS));
         }
     }
 
@@ -936,6 +991,22 @@ impl NativeOverlayPqcManager {
     pub fn poll_rekey_retransmits(&mut self, now: Instant) -> PqcOverlayActions {
         let mut actions = PqcOverlayActions::default();
         for (peer_id, state) in &mut self.peers {
+            if state.session.is_none()
+                && state.initiator.is_none()
+                && state.responder.is_none()
+                && let Some(due) = state.handshake_recovery_at
+                && now >= due
+            {
+                state.handshake_recovery_at = None;
+                Self::recover_peer_via_fresh_handshake(
+                    &self.identity,
+                    state,
+                    &mut self.stats,
+                    &mut actions,
+                    now,
+                );
+                continue;
+            }
             if let Some(due) = state.next_rekey_retry_at {
                 if now < due {
                     continue;
@@ -3151,6 +3222,7 @@ impl NativeSignalQueue {
         if next_attempts > MAX_SIGNAL_RETRIES {
             self.deferred_pqc.remove(&key);
             mgr.stats.signal_retries_exhausted += 1;
+            mgr.on_handshake_signal_exhausted(peer_id, kind, now);
             return;
         }
         let shift = next_attempts.saturating_sub(1).min(5);
@@ -3258,6 +3330,9 @@ impl NativeSignalQueue {
         item.attempts = item.attempts.saturating_add(1);
         if item.attempts > MAX_SIGNAL_RETRIES {
             mgr.stats.signal_retries_exhausted += 1;
+            if let Some(ref kind) = item.signal_kind {
+                mgr.on_handshake_signal_exhausted(&item.to_endpoint_id, kind, now);
+            }
             return;
         }
         let shift = item.attempts.saturating_sub(1).min(5);
@@ -3410,6 +3485,9 @@ impl NativeSignalQueue {
                     item.attempts = item.attempts.saturating_add(1);
                     if item.attempts > MAX_SIGNAL_RETRIES {
                         mgr.stats.signal_retries_exhausted += 1;
+                        if let Some(ref kind) = item.signal_kind {
+                            mgr.on_handshake_signal_exhausted(&item.to_endpoint_id, kind, now);
+                        }
                         continue;
                     }
                     let shift = item.attempts.saturating_sub(1).min(5);
@@ -4446,5 +4524,68 @@ mod pqc_overlay_tests {
         };
         assert_eq!(recovered["to_endpoint_id"], "ep_beta");
         assert_eq!(recovered["payload"]["type"], "pqc_hello");
+    }
+
+    #[test]
+    fn m5_initial_hello_exhaustion_clears_stuck_handshake_and_recovers_queued_tx() {
+        let (mut a, mut b, ip_a, ip_b, ip6_a, ip6_b, nonce_b64) = make_peer_pair();
+        let _ = b.on_peer_joined(peer_info_for("ep_alpha", ip_a, Some(ip6_a), &a, &nonce_b64));
+        let join_act = a.on_peer_joined(peer_info_for("ep_beta", ip_b, Some(ip6_b), &b, &nonce_b64));
+        assert_eq!(join_act.signals.len(), 1);
+
+        // Queue an outbound L3 packet while `pqc_hello` is blocked by a full channel.
+        let pkt = build_ipv4_packet(ip_a, ip_b, 17, 64, b"recover-after-exhaustion");
+        let seal_act = a.seal_outbound_l3(&pkt).unwrap();
+        assert!(seal_act.envelopes.is_empty());
+
+        let (ws_tx, mut ws_rx) = mpsc::channel(1);
+        ws_tx.try_send(RemoteWsOut::Text("fill".into())).unwrap();
+        let mut sq = NativeSignalQueue::new(16);
+        let mut now = Instant::now();
+        for sig in join_act.signals {
+            assert!(sq.enqueue(&mut a, sig, now));
+        }
+        // Exhaust MAX_SIGNAL_RETRIES while ws_tx remains completely full.
+        for _ in 0..=MAX_SIGNAL_RETRIES {
+            sq.drain(&mut a, &ws_tx, now);
+            now += Duration::from_millis(SIGNAL_RETRY_MAX_MS + 10);
+        }
+        assert_eq!(a.stats().signal_retries_exhausted, 1);
+        {
+            let st = a.peers.get("ep_beta").unwrap();
+            assert!(st.initiator.is_none(), "stuck initiator must be cleared on exhaustion");
+            assert!(st.last_client_hello.is_none());
+            assert_eq!(st.pending_tx.len(), 1, "pending_tx must be preserved across recovery");
+            assert!(st.handshake_recovery_at.is_some());
+        }
+
+        // Unblock channel and advance to the recovery deadline: fresh handshake initiates and flushes `pkt`!
+        let _ = ws_rx.try_recv();
+        let rec_act = a.poll_rekey_retransmits(now + Duration::from_millis(SIGNAL_RETRY_MAX_MS + 10));
+        assert_eq!(rec_act.signals.len(), 1);
+        let OverlayClientFrame::Signal { payload: p1, .. } = &rec_act.signals[0] else {
+            panic!("expected fresh pqc_hello signal");
+        };
+        assert_eq!(p1["type"], "pqc_hello");
+        let b_act = b.on_signal("ep_alpha", p1);
+        assert_eq!(b_act.signals.len(), 1);
+        let OverlayClientFrame::Signal { payload: p2, .. } = &b_act.signals[0] else {
+            panic!("expected pqc_server_hello signal");
+        };
+        let a_act = a.on_signal("ep_beta", p2);
+        assert!(a.is_peer_established("ep_beta"));
+        assert_eq!(a_act.signals.len(), 1);
+        let OverlayClientFrame::Signal { payload: p3, .. } = &a_act.signals[0] else {
+            panic!("expected pqc_client_finished signal");
+        };
+        let _ = b.on_signal("ep_alpha", p3);
+        assert!(b.is_peer_established("ep_alpha"));
+        assert_eq!(a_act.envelopes.len(), 1, "queued L3 packet must flush after recovery handshake");
+        let rx = b.open_inbound_datagram(
+            OverlayDatagramPath::RelayWebSocket,
+            None,
+            &a_act.envelopes[0].1,
+        );
+        assert_eq!(rx.inbound_l3.unwrap().packet, pkt);
     }
 }

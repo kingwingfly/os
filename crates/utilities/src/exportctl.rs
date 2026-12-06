@@ -302,7 +302,7 @@ fn exchange(stream: UnixStream, req: &ExportRequest) -> Result<ExportResponse, E
         }
     }
 }
-fn render(entry: &ExportEntry) {
+fn render_line(entry: &ExportEntry) -> String {
     let transports = entry
         .transports
         .iter()
@@ -313,10 +313,16 @@ fn render(entry: &ExportEntry) {
         })
         .collect::<Vec<_>>()
         .join(",");
-    println!(
-        "osfs:{}\t{}\t{}\t{}",
-        entry.id, entry.name, entry.source_path, transports
-    );
+    format!(
+        "{}\t{}\t{}\t{}",
+        entry.address(),
+        entry.name,
+        entry.source_path,
+        transports
+    )
+}
+fn render(entry: &ExportEntry) {
+    println!("{}", render_line(entry));
 }
 pub fn run(args: &[String]) -> i32 {
     if matches!(args,[s] if s=="--help"||s=="-h") {
@@ -464,5 +470,37 @@ mod tests {
             Err(Errno::E2BIG)
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn render_prints_pinned_address_when_exporter_key_id_present() {
+        let kid = "ab".repeat(48);
+        let remote = ExportEntry {
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            name: "docs".into(),
+            source_path: "/srv/docs".into(),
+            owner_uid: 1000,
+            rule: ExportRule {
+                writable: false,
+                execute: false,
+            },
+            password: false,
+            transports: vec![TransportKind::Ipc, TransportKind::Relay],
+            expires_at: 999_999,
+            exporter_key_id: Some(kid.clone()),
+        };
+        assert_eq!(
+            render_line(&remote),
+            format!("osfs:00000000-0000-4000-8000-000000000001.{kid}\tdocs\t/srv/docs\tipc,relay")
+        );
+        let ipc_only = ExportEntry {
+            transports: vec![TransportKind::Ipc],
+            exporter_key_id: None,
+            ..remote
+        };
+        assert_eq!(
+            render_line(&ipc_only),
+            "osfs:00000000-0000-4000-8000-000000000001\tdocs\t/srv/docs\tipc"
+        );
     }
 }

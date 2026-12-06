@@ -601,10 +601,18 @@ function clearPeerHandshakeRetryTimer(state) {
   }
 }
 
+function clearPeerHandshakeRecoveryTimer(state) {
+  if (state?.handshakeRecoveryTimer) {
+    clearTimeout(state.handshakeRecoveryTimer);
+    state.handshakeRecoveryTimer = null;
+  }
+}
+
 function disposePeerTunnel(state) {
   if (!state) return;
   clearPeerRekeyTimer(state);
   clearPeerHandshakeRetryTimer(state);
+  clearPeerHandshakeRecoveryTimer(state);
   if (state.pendingClientFinished) {
     state.pendingClientFinished.fill(0);
     state.pendingClientFinished = null;
@@ -678,7 +686,9 @@ function isSignalStillRelevant(ep, item) {
   if (item.pqcType === 'pqc_hello') return Boolean(st.initiator && !st.session);
   if (item.pqcType === 'pqc_server_hello') return Boolean(st.responder && !st.session);
   if (item.pqcType === 'pqc_client_finished') return Boolean(st.session && st.session.is_established());
-  if (item.pqcType === 'pqc_rehandshake') return Boolean(st.role === 'responder' && st.session);
+  if (item.pqcType === 'pqc_rehandshake') {
+    return Boolean(st.role === 'responder' && (st.session || !st.responder));
+  }
   return true;
 }
 
@@ -711,6 +721,62 @@ function materializeHandshakeBytes(state, pqcType) {
   return null;
 }
 
+function handleExhaustedHandshakeSignal(ep, peerEndpointId, pqcType) {
+  if (
+    pqcType !== 'pqc_hello' &&
+    pqcType !== 'pqc_server_hello' &&
+    pqcType !== 'pqc_client_finished'
+  ) {
+    return;
+  }
+  if (ep.closed || !peerEndpointId || !ep.peersById.has(peerEndpointId)) return;
+  const state = ep.pqcPeers.get(peerEndpointId);
+  if (!state) return;
+  clearPeerHandshakeRetryTimer(state);
+  clearPeerSignals(ep, peerEndpointId);
+  // Codex M5: Clear the stuck pending handshake state on retry exhaustion while
+  // preserving `state.pendingTx`, then schedule a slow recovery backoff so queued
+  // traffic automatically initiates a fresh pinned handshake once congestion clears.
+  if (pqcType === 'pqc_hello' && !state.session && state.initiator) {
+    try { state.initiator.free(); } catch {}
+    state.initiator = null;
+  } else if (pqcType === 'pqc_server_hello' && !state.session && state.responder) {
+    try { state.responder.free(); } catch {}
+    state.responder = null;
+  } else if (pqcType === 'pqc_client_finished') {
+    if (state.session) {
+      try { state.session.close(); } catch {}
+      try { state.session.free(); } catch {}
+      state.session = null;
+    }
+    if (state.pendingClientFinished) {
+      state.pendingClientFinished.fill(0);
+      state.pendingClientFinished = null;
+    }
+    if (state.initiator) {
+      try { state.initiator.free(); } catch {}
+      state.initiator = null;
+    }
+  }
+  if (state.session || state.initiator || state.responder || state.handshakeRecoveryTimer) {
+    return;
+  }
+  const delay = Math.min(MAX_SIGNAL_RETRY_MS, Math.max(10, ep.signalRetryBaseMs * 8));
+  state.handshakeRecoveryTimer = setTimeout(() => {
+    state.handshakeRecoveryTimer = null;
+    if (ep.closed || ep.pqcPeers.get(peerEndpointId) !== state || !ep.peersById.has(peerEndpointId)) {
+      return;
+    }
+    if (state.session || state.initiator || state.responder) return;
+    if (state.role === 'initiator') {
+      beginPeerInitiatorHandshake(ep, state);
+    } else {
+      enqueueSignal(ep, state.peerId, { type: 'pqc_rehandshake' }, 'pqc_rehandshake');
+    }
+  }, delay);
+  state.handshakeRecoveryTimer.unref?.();
+}
+
 function schedulePeerHandshakeRetry(ep, state, pqcType) {
   if (ep.closed || !state || ep.pqcPeers.get(state.peerId) !== state) return false;
   if (state.handshakeRetryKind === pqcType && state.handshakeRetryTimer) return true;
@@ -728,15 +794,7 @@ function schedulePeerHandshakeRetry(ep, state, pqcType) {
       to_endpoint_id: state.peerId,
       signal_kind: pqcType,
     });
-    if (pqcType === 'pqc_client_finished' && state.session) {
-      try { state.session.close(); } catch {}
-      try { state.session.free(); } catch {}
-      state.session = null;
-      if (state.pendingClientFinished) {
-        state.pendingClientFinished.fill(0);
-        state.pendingClientFinished = null;
-      }
-    }
+    handleExhaustedHandshakeSignal(ep, state.peerId, pqcType);
     return false;
   }
   const delay = Math.min(
@@ -823,6 +881,7 @@ function drainSignalQueue(ep) {
           to_endpoint_id: item.toEndpointId,
           ...(item.signalKind ? { signal_kind: item.signalKind } : {}),
         });
+        handleExhaustedHandshakeSignal(ep, item.toEndpointId, item.pqcType);
         continue;
       }
       const delay = Math.min(
@@ -861,6 +920,7 @@ function requeueSignalWithBackoff(ep, cand, now) {
   cand.attempts += 1;
   if (cand.attempts > MAX_SIGNAL_RETRIES) {
     ep.debug.signalRetriesExhausted += 1;
+    handleExhaustedHandshakeSignal(ep, cand.toEndpointId, cand.pqcType);
     return;
   }
   const delay = Math.min(
@@ -1067,6 +1127,7 @@ function beginPeerInitiatorHandshake(ep, state) {
   } finally {
     seedCopy.fill(0);
   }
+  clearPeerHandshakeRecoveryTimer(state);
   if (state.initiator) {
     try { state.initiator.free(); } catch {}
   }
@@ -1148,6 +1209,7 @@ function startPeerPqcState(ep, peer) {
     pendingTx: [],
     pendingClientFinished: null,
     handshakeRetryTimer: null,
+    handshakeRecoveryTimer: null,
     handshakeRetryKind: null,
     handshakeRetryAttempts: 0,
     rekeyTimer: null,

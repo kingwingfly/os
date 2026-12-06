@@ -1142,17 +1142,16 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
         }
       }
     };
-    // Deliver authoritative initial `sframe_sync` pinning `stream_instance_id`.
-    pubWs.deliver({
-      type: 'sframe_sync',
-      streams: [{
-        device: '/dev/snd/alice',
-        stream_id: micOffer.sframe.stream_id,
+    // Deliver `capture_mic_answer` pinning the server-minted `stream_instance_id` (Codex B2).
+    await pubBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 2,
+      control: {
+        action: 'capture_mic_answer',
+        stream_id: '/dev/snd/alice',
+        answer_sdp: fakeOfferSdp,
         stream_instance_id: serverInstanceId,
-        key_epoch: serverEpoch,
-        required_key_epoch: serverRequiredEpoch,
-        sframe_suite: '0x0005',
-      }],
+      },
     });
     // Deliver the initial queued sframe_key_req already sent by lstWs.
     for (const msg of lstWs.sent) {
@@ -1191,9 +1190,18 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
     assert.equal(rekeyedLst.rekeyCount, 1);
     assert.ok(seenNonces.size >= 2, 'rekey must send a fresh req_nonce_b64');
 
-    // Revoke `bob` -> publisher sends subject-bound sframe_revoke, rotates to epoch 2, and ignores bob's subsequent sframe_key_req!
+    // Revoke `bob`: client-chosen `listener_id` alias string MUST fail closed (Codex H8);
+    // canonical server `subjectKey` from `getLiveSoundListeners()` sends subject-bound sframe_revoke,
+    // rotates to epoch 2, and ignores bob's subsequent sframe_key_req!
     const grantsBefore = pubWs.sent.filter(m => m.type === 'sframe_key_grant').length;
-    const revInfo = await pubBroker.revokeLiveSoundListener('/dev/snd/alice', lastListenerId);
+    await assert.rejects(
+      () => pubBroker.revokeLiveSoundListener('/dev/snd/alice', lastListenerId),
+      /non-authoritative/i,
+    );
+    assert.equal(serverRevokes.length, 0, 'rejected alias revocation must not emit sframe_revoke');
+    const bobEntry = pubBroker.getLiveSoundListeners('/dev/snd/alice').find(x => x.subject_uid === 1002);
+    assert.ok(bobEntry?.subjectKey, 'expected canonical subjectKey for bob');
+    const revInfo = await pubBroker.revokeLiveSoundListener('/dev/snd/alice', bobEntry.subjectKey);
     assert.equal(revInfo.epoch, 2);
     assert.equal(revInfo.confirmed, true);
     assert.equal(serverRevokes.length, 1);
@@ -1252,7 +1260,13 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
       req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
     });
     await waitCond(async () => pubWs.sent.some(m => m.type === 'sframe_key_grant' && m.route_id === guestRouteA));
-    const afterGuestRev = await pubBroker.revokeLiveSoundListener('/dev/snd/alice', 'guest-a-1');
+    await assert.rejects(
+      () => pubBroker.revokeLiveSoundListener('/dev/snd/alice', 'guest-a-1'),
+      /non-authoritative/i,
+    );
+    const guestEntry = pubBroker.getLiveSoundListeners('/dev/snd/alice').find(x => x.subject_route === guestRouteA);
+    assert.ok(guestEntry?.subjectKey, 'expected canonical subjectKey for guest route A');
+    const afterGuestRev = await pubBroker.revokeLiveSoundListener('/dev/snd/alice', guestEntry.subjectKey);
     assert.equal(afterGuestRev.epoch, 3);
     const grantsAfterGuestRev = pubWs.sent.filter(m => m.type === 'sframe_key_grant').length;
     // Same guest socket renames listener_id -> BLOCKED.
@@ -1608,12 +1622,25 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
     });
     pubBroker.setCloudSignedIn(true);
     const pubWs1 = sockets[0];
+    const pubInstanceId = '22'.repeat(16);
     await pubBroker.handleMediaControl({
       surface_id: 1,
       request_id: 1,
       control: { action: 'capture_mic_offer', stream_id: '/dev/snd/alice' },
     });
     const offerEv = pubMediaEvs.find(e => e.event === 'mic_offer');
+    // Unpinned offer stays paused until `capture_mic_answer` pins `stream_instance_id`.
+    assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true);
+    await pubBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 2,
+      control: {
+        action: 'capture_mic_answer',
+        stream_id: '/dev/snd/alice',
+        answer_sdp: fakeSdp,
+        stream_instance_id: pubInstanceId,
+      },
+    });
     const pubTransform = createdTransforms[0];
     const pubWriter = pubTransform.inStream.writable.getWriter();
     const pubReader = pubTransform.outStream.readable.getReader();
@@ -1640,15 +1667,17 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
     await new Promise(r => setTimeout(r, 20));
     assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true);
 
-    // Server delivers `sframe_sync` with missed revocation (`required_key_epoch: 3`).
+    // Server delivers `sframe_sync` echoing the reconnect `sframe_sync_req` seq with missed revocation (`required_key_epoch: 3`).
     // Hold `sframe_rekey_ack` briefly to prove sender STAYS paused until server confirms!
-    const pubInstanceId = '22'.repeat(16);
     let sawRekey3 = null;
     pubWs2.onClientSend = msg => {
       if (msg.type === 'sframe_rekey') sawRekey3 = msg;
     };
+    const syncReqSeq = [...pubWs2.sent].reverse().find(m => m.type === 'sframe_sync_req')?.seq;
+    assert.ok(Number.isSafeInteger(syncReqSeq) && syncReqSeq > 0, 'reconnect must emit sequenced sframe_sync_req');
     pubWs2.deliver({
       type: 'sframe_sync',
+      seq: syncReqSeq,
       streams: [{
         device: '/dev/snd/alice',
         stream_id: offerEv.sframe.stream_id,
@@ -2184,6 +2213,52 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
     prePinBroker.setCloudSignedIn(false);
     prePinBroker.resetAll();
 
+    // B2 R2: `capture_mic_answer` omitting `stream_instance_id` MUST fail closed and NEVER
+    // allow first-sync `sframe_sync` matching only `stream_id` to adopt a replacement stream!
+    const missingInstEvs = [];
+    const missingInstBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => missingInstEvs.push(ev),
+      sendSessionEvent: () => {},
+      sframeWorkerFactory: () => new FakeWorker(),
+      pqcTunnelLoader: async () => pqc,
+    }));
+    missingInstBroker.setCloudSignedIn(true);
+    const miWs = sockets[sockets.length - 1];
+    await missingInstBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/unpinned' },
+    });
+    const miOffer = missingInstEvs.find(e => e.event === 'mic_offer');
+    await missingInstBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 2,
+      control: { action: 'capture_mic_answer', stream_id: '/dev/snd/unpinned', answer_sdp: fakeSdp },
+    });
+    assert.ok(
+      missingInstEvs.some(e => e.event === 'error' && /stream_instance_id/i.test(e.detail)),
+      'capture_mic_answer without stream_instance_id must emit fail-closed error',
+    );
+    miWs.deliver({
+      type: 'sframe_sync',
+      streams: [{
+        device: '/dev/snd/unpinned',
+        stream_id: miOffer.sframe.stream_id,
+        stream_instance_id: replacementInst,
+        key_epoch: 0,
+        required_key_epoch: 0,
+        sframe_suite: '0x0005',
+      }],
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(
+      (await missingInstBroker.getSFrameStats('/dev/snd/unpinned')).pausedForRekey,
+      true,
+      'unpinned capture_mic_offer must NEVER adopt a replacement stream by stream_id on first sync',
+    );
+    missingInstBroker.setCloudSignedIn(false);
+    missingInstBroker.resetAll();
+
     // --- B2.2: Dropped ACL push on open WebSocket recovered via periodic heartbeat `pong` + lease timeout ---
     const hbErrs = [];
     const hbEvs = [];
@@ -2269,13 +2344,52 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
     }, 'heartbeat pong epoch rotation');
     assert.equal(hbServerEpoch, 2);
 
-    // Stop answering pings (and send bare string "pong" + epoch-less JSON pong which MUST NOT renew lease!).
+    // Stop answering pings, capture an in-flight pre-revocation ping seq, and prove:
+    // (a) bare string / epoch-less pong do NOT renew lease,
+    // (b) a delayed pre-revocation `pong` arriving after lease expiry (pingSentAtMs + lease <= now,
+    //     or superseded by a newer ping's `minSyncSeq`) NEVER renews the lease or resumes audio!
     answerPings = false;
+    const heldPingSeqs = [];
+    const origHbOnSend = hbWs.onClientSend;
+    hbWs.onClientSend = msg => {
+      if (msg.type === 'ping' && !answerPings) {
+        heldPingSeqs.push(msg.seq);
+      }
+      return origHbOnSend(msg);
+    };
     hbWs.deliver('pong');
     hbWs.deliver({ type: 'pong' });
     await waitCond(() => hbErrs.some(e => e.reason === 'heartbeat_lease_expired'), 'heartbeat lease expiry');
+    assert.ok(heldPingSeqs.length >= 1, 'expected at least one held pre-expiry ping seq');
+    // Snapshot held ping seqs BEFORE sleeping past the 130ms lease so newer interval pings
+    // emitted during the sleep are not mistaken for the stale pre-expiry pings.
+    const firstHeldSeq = heldPingSeqs[0];
+    const staleLatestSeq = heldPingSeqs.at(-1);
+    await new Promise(r => setTimeout(r, 150));
+    hbWs.deliver({
+      type: 'pong',
+      seq: firstHeldSeq,
+      sframe_epochs: [{
+        stream_id: hbStreamId,
+        stream_instance_id: hbInst,
+        required_key_epoch: hbServerRequired,
+      }],
+    });
+    // Also deliver the last pre-sleep held ping seq sent >= heartbeatLeaseMs ago:
+    if (staleLatestSeq !== firstHeldSeq) {
+      hbWs.deliver({
+        type: 'pong',
+        seq: staleLatestSeq,
+        sframe_epochs: [{
+          stream_id: hbStreamId,
+          stream_instance_id: hbInst,
+          required_key_epoch: hbServerRequired,
+        }],
+      });
+    }
+    await new Promise(r => setTimeout(r, 20));
     const expiredStats = await hbBroker.getSFrameStats('/dev/snd/hb');
-    assert.equal(expiredStats.pausedForRekey, true, 'expired heartbeat lease must pause sender fail-closed');
+    assert.equal(expiredStats.pausedForRekey, true, 'delayed pre-revocation pong MUST NOT resume expired heartbeat lease');
     const encBeforeLeaseDrop = expiredStats.encryptedFrames;
     await hbWriter.write(makeFrame(enc.encode('dropped-during-expired-lease')));
     await new Promise(r => setTimeout(r, 25));
@@ -2283,12 +2397,64 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
     assert.equal(afterDropStats.encryptedFrames, encBeforeLeaseDrop);
     assert.ok(afterDropStats.droppedPausedForRekey >= 1);
 
-    // Resume heartbeat pongs -> publisher renews lease and resumes encrypting!
+    // Resume heartbeat pongs -> fresh ping/pong renews lease and resumes encrypting!
     answerPings = true;
     await waitCond(async () => (await hbBroker.getSFrameStats('/dev/snd/hb')).pausedForRekey === false, 'lease recovery');
     await hbWriter.write(makeFrame(enc.encode('resumed-after-pong')));
     const resumedFrame = await hbReader.read();
     assert.equal(resumedFrame.done, false);
+
+    // Explicit single-ping delayed-pong check with NO intervening newer ping (`seq === minSyncSeq`):
+    // lease expiry is anchored strictly to `pingSentAtMs`, NOT receipt time `Date.now()`.
+    const delayErrs = [];
+    const delayEvs = [];
+    const delayInst = 'ef'.repeat(16);
+    const delayBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => delayEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: d => delayErrs.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeHeartbeatIntervalMs: 5000,
+      sframeHeartbeatLeaseMs: 80,
+      pqcTunnelLoader: async () => pqc,
+    }));
+    delayBroker.setCloudSignedIn(true);
+    const delayWs = sockets[sockets.length - 1];
+    let delayPingSeq = null;
+    delayWs.onClientSend = msg => {
+      if (msg.type === 'ping') delayPingSeq = msg.seq;
+    };
+    await delayBroker.handleMediaControl({
+      surface_id: 3,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/delay' },
+    });
+    const delayStreamId = delayEvs.find(e => e.event === 'mic_offer').sframe.stream_id;
+    await delayBroker.handleMediaControl({
+      surface_id: 3,
+      request_id: 2,
+      control: { action: 'capture_mic_answer', stream_id: '/dev/snd/delay', answer_sdp: fakeSdp, stream_instance_id: delayInst },
+    });
+    await waitCond(() => delayErrs.some(e => e.reason === 'heartbeat_lease_expired') && delayPingSeq !== null, 'delay lease expired');
+    // Delay the response to that exact single ping past `heartbeatLeaseMs` (80ms).
+    await new Promise(r => setTimeout(r, 100));
+    delayWs.deliver({
+      type: 'pong',
+      seq: delayPingSeq,
+      sframe_epochs: [{
+        stream_id: delayStreamId,
+        stream_instance_id: delayInst,
+        required_key_epoch: 0,
+      }],
+    });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(
+      (await delayBroker.getSFrameStats('/dev/snd/delay')).pausedForRekey,
+      true,
+      'pong with seq === minSyncSeq delayed past heartbeatLeaseMs from pingSentAtMs MUST stay paused',
+    );
+    delayBroker.setCloudSignedIn(false);
+    delayBroker.resetAll();
 
     // Mismatched stream_instance_id on sframe_rekey_ack keeps publisher permanently paused!
     hbWs.deliver({
@@ -2464,25 +2630,42 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
     await new Promise(r => setTimeout(r, 25));
     assert.equal(h8Ws.sent.filter(m => m.type === 'sframe_key_grant').length, grantsBeforeMal);
 
-    // 5. Convenience string revocation fails closed on unknown / display-only / bare fallback guest (0 sframe_revoke sent!).
+    // 5. String revocation rejects client-chosen `listener_id` aliases, usernames, unknown strings,
+    //    display-only objects, and bare fallback guest UID (0 sframe_revoke sent!) — Codex H8!
     const revCountBeforeBad = h8Revokes.length;
-    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'does-not-exist'), /authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'does-not-exist'), /non-authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'shared-tab'), /non-authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'carol-1'), /non-authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'alice'), /non-authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', JSON.stringify([65534, null, null])), /non-authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { listener_id: 'shared-tab' }), /authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { user: 'alice' }), /authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { listener_id: 'does-not-exist' }), /authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { subject_uid: 65534 }), /authoritative/i);
     await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 65534), /65534/);
     assert.equal(h8Revokes.length, revCountBeforeBad, 'failed revocations must send ZERO sframe_revoke messages');
 
     // 6. Now Dave joins (slot freed after Mallory revoked) and collides with Alice's 'shared-tab';
-    //    string revocation of 'shared-tab' resolves & revokes BOTH Alice (1002) AND Dave (1005) atomically!
+    //    ambiguous 'shared-tab' alias is REJECTED, while canonical `subjectKey` revokes ONLY the exact subject!
     h8Ws.deliver(mkKeyReq({ listenerId: 'shared-tab', uid: 1005, session: sessDave, route: routeDave, user: 'dave' }));
     await waitCond(() => h8Broker.getLiveSoundListeners('/dev/snd/room').some(x => x.subject_uid === 1005), 'dave joined');
-    const revBoth = await h8Broker.revokeLiveSoundListener('/dev/snd/room', 'shared-tab');
-    assert.equal(revBoth.epoch, 3, 'two colliding revokes advance epoch from 1 to 3 cleanly in one shot');
-    const latestTwoUids = h8Revokes.slice(-2).map(r => r.subject_uid).sort((a, b) => a - b);
-    assert.deepEqual(latestTwoUids, [1002, 1005]);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'shared-tab'), /non-authoritative/i);
+    const aliceKey = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1002).subjectKey;
+    const daveKey = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1005).subjectKey;
+    const revAlice = await h8Broker.revokeLiveSoundListener('/dev/snd/room', aliceKey);
+    assert.equal(revAlice.epoch, 2);
+    assert.equal(h8Revokes.at(-1).subject_uid, 1002);
+    assert.ok(h8Broker.getLiveSoundListeners('/dev/snd/room').some(x => x.subject_uid === 1005), 'revoking Alice subjectKey must not touch Dave');
+    const revDave = await h8Broker.revokeLiveSoundListener('/dev/snd/room', { subject_uid: 1005, subject_session: sessDave, subject_route: routeDave });
+    assert.equal(revDave.epoch, 3);
+    assert.equal(h8Revokes.at(-1).subject_uid, 1005);
+    assert.ok(daveKey.includes(sessDave));
 
-    // 7. Carol (who renamed carol-1 -> carol-2) can still be revoked via earlier observed tag 'carol-1'!
-    const revCarol = await h8Broker.revokeLiveSoundListener('/dev/snd/room', 'carol-1');
+    // 7. Carol (who rotated carol-1 -> carol-2) cannot be revoked by alias 'carol-1' or 'carol-2',
+    //    only by her canonical server `subjectKey` / authoritative subject object!
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'carol-2'), /non-authoritative/i);
+    const carolKey = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1004).subjectKey;
+    const revCarol = await h8Broker.revokeLiveSoundListener('/dev/snd/room', carolKey);
     assert.equal(revCarol.epoch, 4);
     assert.equal(h8Revokes[h8Revokes.length - 1].subject_uid, 1004);
     assert.equal(h8Broker.getLiveSoundListeners('/dev/snd/room').length, 0);

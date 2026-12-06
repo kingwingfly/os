@@ -566,6 +566,7 @@ impl Kernel {
                     Some(kernel::accounts::hash_password(password, random_bytes()?))
                 };
                 let mut account = None;
+                let mut exporter_key_id = None;
                 if transports.iter().any(|t| *t != TransportKind::Ipc) {
                     let registration = json!({
                         "op": "publish", "publisher_pid": publisher_pid, "owner_uid": root.cred().identity.id, "id": id, "name": name, "expires_at": expires_at,
@@ -577,7 +578,15 @@ impl Kernel {
                         None => Err(Errno::ENOTCONN),
                     };
                     match registered {
-                        Ok(r) if r["id"] == id => account = Some(from_value(r["uid"].clone())?),
+                        Ok(r) if r["id"] == id => {
+                            let kid = r["exporter_key_id"]
+                                .as_str()
+                                .filter(|k| valid_key_id_hex(k))
+                                .ok_or(Errno::EACCES)?
+                                .to_owned();
+                            account = Some(from_value(r["uid"].clone())?);
+                            exporter_key_id = Some(kid);
+                        }
                         Err(Errno::EACCES | Errno::ENOTCONN | Errno::ENODEV | Errno::ETIMEDOUT)
                             if default_routes =>
                         {
@@ -620,7 +629,10 @@ impl Kernel {
                         password_sockets: RefCell::default(),
                     }),
                 );
-                value(transports)
+                value(abi::export_ctl::ExportPublishResult {
+                    transports,
+                    exporter_key_id,
+                })
             }
             ExportDirCall::AdmitLocal { id, socket_fd } => {
                 let e = bridge.binding(&id, unit, fd, &root)?;
@@ -725,6 +737,10 @@ pub struct AuthenticatedPeerBinding {
     pub expected_peer_user: Option<String>,
     pub peer_key_id_hex: String,
     pub auth_mode: PeerAuthMode,
+    /// Explicitly bound trusted cloud UID from the owner's pin configuration
+    /// (required when `auth_mode == PeerAuthMode::Pinned`; never sourced from an
+    /// unverified relay announcement).
+    pub pinned_uid: Option<u32>,
     pub sas_fingerprint: Option<String>,
     pub sas_confirmed_uid: Option<u32>,
 }
@@ -819,6 +835,11 @@ fn validate_authenticated_peer_binding(binding: &AuthenticatedPeerBinding) -> Re
     {
         return Err(Errno::EACCES);
     }
+    if binding.auth_mode == PeerAuthMode::Pinned
+        && binding.pinned_uid != Some(binding.expected_peer_uid)
+    {
+        return Err(Errno::EACCES);
+    }
     if binding.auth_mode == PeerAuthMode::Sas {
         if binding.sas_confirmed_uid != Some(binding.expected_peer_uid) {
             return Err(Errno::EACCES);
@@ -855,6 +876,11 @@ fn validate_remote_claim(
         || claim.password_auth != expected_password_auth
         || claim.peer_identity.uid >= kernel::accounts::RELAY_ID_BASE
         || claim.peer_identity.uid != authenticated_peer.expected_peer_uid
+    {
+        return Err(Errno::EACCES);
+    }
+    if authenticated_peer.auth_mode == PeerAuthMode::Pinned
+        && authenticated_peer.pinned_uid != Some(claim.peer_identity.uid)
     {
         return Err(Errno::EACCES);
     }
@@ -1762,6 +1788,7 @@ mod tests {
             expected_peer_user: None,
             peer_key_id_hex: valid_kid.clone(),
             auth_mode: PeerAuthMode::Pinned,
+            pinned_uid: Some(88),
             sas_fingerprint: None,
             sas_confirmed_uid: None,
         };
@@ -1850,6 +1877,38 @@ mod tests {
             ),
             Err(Errno::EACCES)
         );
+        // B1: Pinned mode without an explicit trusted `pinned_uid` (or with mismatched `pinned_uid`)
+        // MUST fail closed with EACCES so a key-only pin can never adopt a relay-announced UID.
+        let mut missing_pinned_uid = pinned_peer.clone();
+        missing_pinned_uid.pinned_uid = None;
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &missing_pinned_uid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        let mut wrong_pinned_uid = pinned_peer.clone();
+        wrong_pinned_uid.pinned_uid = Some(42);
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &wrong_pinned_uid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
         // B1: SAS-confirmed mounts must carry both fingerprint and matching confirmed UID.
         let sas_peer = AuthenticatedPeerBinding {
             expected_peer_uid: 88,
@@ -1857,6 +1916,7 @@ mod tests {
             expected_peer_user: Some("alice".into()),
             peer_key_id_hex: valid_kid,
             auth_mode: PeerAuthMode::Sas,
+            pinned_uid: None,
             sas_fingerprint: Some("ABCD-EF01-2345-6789-ABCD-EF01".into()),
             sas_confirmed_uid: Some(88),
         };

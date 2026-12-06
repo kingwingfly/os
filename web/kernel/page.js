@@ -44,12 +44,15 @@ function showNextMountSasPrompt() {
   dialog.setAttribute('aria-label', 'Confirm Remote Mount SAS Fingerprint');
   dialog.style.cssText = 'position:fixed;inset:0;margin:auto;z-index:2147483100;max-width:540px;width:calc(100vw - 40px);padding:18px 20px;border:1px solid #444;border-radius:10px;background:#181a1f;color:#f3f4f6;box-shadow:0 20px 50px rgba(0,0,0,0.6);font-family:system-ui,sans-serif;';
 
+  const isTarget = detail.role === 'target';
   const heading = document.createElement('h3');
-  heading.textContent = 'Confirm Remote Mount Connection';
+  heading.textContent = isTarget ? 'Confirm Remote Share SAS' : 'Confirm Remote Mount Connection';
   heading.style.cssText = 'margin:0 0 6px;font-size:16px;';
 
   const subtitle = document.createElement('p');
-  subtitle.textContent = 'An unpinned remote peer completed a post-quantum tunnel handshake. Verify the client identity and compare the Short Authentication String (SAS) out-of-band with the peer before allowing access.';
+  subtitle.textContent = isTarget
+    ? 'This share address does not pin the exporter ML-DSA-87 key. Compare the Short Authentication String (SAS) out-of-band with the share owner before mounting.'
+    : 'An unpinned remote peer completed a post-quantum tunnel handshake. Verify the client identity and compare the Short Authentication String (SAS) out-of-band with the peer before allowing access.';
   subtitle.style.cssText = 'margin:0 0 12px;font-size:12px;line-height:1.45;color:#b8c0cc;';
 
   const sasLabel = document.createElement('div');
@@ -102,7 +105,7 @@ function showNextMountSasPrompt() {
   const confirmBtn = document.createElement('button');
   confirmBtn.type = 'button';
   confirmBtn.dataset.mountSasConfirm = '1';
-  confirmBtn.textContent = 'Confirm & Allow';
+  confirmBtn.textContent = isTarget ? 'Confirm & Mount' : 'Confirm & Allow';
   confirmBtn.style.cssText = 'padding:7px 14px;border-radius:6px;border:1px solid #3b82f6;background:#2563eb;color:#ffffff;font-weight:600;cursor:pointer;';
 
   entry.dialog = dialog;
@@ -151,11 +154,11 @@ export function dismissMountSasDialogs(filter = null) {
 
 export function promptMountSasConfirmation(detail) {
   if (!detail || typeof detail !== 'object'
-    || detail.role !== 'owner'
+    || (detail.role !== 'owner' && detail.role !== 'target')
     || typeof detail.shareId !== 'string' || !detail.shareId
     || typeof detail.sasFingerprint !== 'string' || !detail.sasFingerprint
     || typeof detail.peerKeyIdHex !== 'string' || !KEY_ID_HEX_RE.test(detail.peerKeyIdHex)
-    || (!Number.isSafeInteger(detail.peerUid) && (typeof detail.mounterId !== 'string' || !detail.mounterId))
+    || (detail.role === 'owner' && !Number.isSafeInteger(detail.peerUid) && (typeof detail.mounterId !== 'string' || !detail.mounterId))
     || typeof document === 'undefined' || !document.body) {
     return Promise.resolve(false);
   }
@@ -208,7 +211,7 @@ export function confirmMountSasOnPage(detail) {
       return Promise.resolve(false);
     }
   }
-  if (detail.role === 'owner') {
+  if (detail.role === 'owner' || detail.role === 'target') {
     return promptMountSasConfirmation(detail);
   }
   return Promise.resolve(false);
@@ -226,7 +229,7 @@ export function installDefaultMountSasConfirm() {
     if (!event || event.defaultPrevented || event.detail?.claimed || typeof event.detail?.respond !== 'function') {
       return;
     }
-    if (event.detail.role !== 'owner') return;
+    if (event.detail.role !== 'owner' && event.detail.role !== 'target') return;
     event.detail.respond(promptMountSasConfirmation(event.detail));
   });
   window.addEventListener('os:mount-sas-dismiss', event => {
@@ -299,7 +302,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined' && typeof g
               p2p: p2p !== false,
               defaultConfirmSas: detail => (detail?.role === 'owner' ? promptMountSasConfirmation(detail) : null),
             })
-            : mountConnector({ p2p: p2p !== false });
+            : mountConnector({
+              p2p: p2p !== false,
+              defaultConfirmSas: detail => (detail?.role === 'target' ? promptMountSasConfirmation(detail) : null),
+            });
         void kport.request('gui_mount_transport_port', { id, port: handle.port }, [handle.port]).catch(() => {
           handle.close();
         });

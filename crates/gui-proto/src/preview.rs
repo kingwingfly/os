@@ -107,6 +107,8 @@ pub enum MediaControlOp {
     CaptureMicAnswer {
         stream_id: String,
         answer_sdp: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stream_instance_id: Option<String>,
     },
     StopCapture {
         stream_id: String,

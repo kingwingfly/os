@@ -112,6 +112,8 @@ impl Kernel {
             #[serde(default)]
             auth_mode: Option<export_bridge::PeerAuthMode>,
             #[serde(default)]
+            pinned_uid: Option<u32>,
+            #[serde(default)]
             sas_fingerprint: Option<String>,
             #[serde(default)]
             sas_confirmed_uid: Option<u32>,
@@ -125,6 +127,7 @@ impl Kernel {
             expected_peer_user: h.expected_peer_user,
             peer_key_id_hex: h.peer_key_id_hex.ok_or_else(|| map_errno(Errno::EACCES))?,
             auth_mode: h.auth_mode.ok_or_else(|| map_errno(Errno::EACCES))?,
+            pinned_uid: h.pinned_uid,
             sas_fingerprint: h.sas_fingerprint,
             sas_confirmed_uid: h.sas_confirmed_uid,
         };

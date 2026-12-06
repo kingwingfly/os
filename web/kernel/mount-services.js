@@ -41,7 +41,7 @@ function activeClientKeyResolver() {
 }
 
 async function requestHostMountSasConfirm(detail, { signal } = {}) {
-  if (!detail || detail.role !== 'owner' || signal?.aborted) return false;
+  if (!detail || (detail.role !== 'owner' && detail.role !== 'target') || signal?.aborted) return false;
   if (typeof globalThis.openWindowMountTransport !== 'function') return false;
   let bridgePort = null;
   try {
@@ -92,7 +92,9 @@ async function requestHostMountSasConfirm(detail, { signal } = {}) {
 
 function annotateExportGrant(entry) {
   if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') return entry;
-  const exporterKeyId = globalThis.exportRelayCall?.exporterKeyId?.(entry.id) ?? null;
+  const exporterKeyId = (typeof entry.exporter_key_id === 'string' && KEY_ID_HEX_RE.test(entry.exporter_key_id)
+    ? entry.exporter_key_id
+    : null) ?? globalThis.exportRelayCall?.exporterKeyId?.(entry.id) ?? null;
   if (!exporterKeyId) return entry;
   return {
     ...entry,
@@ -156,7 +158,9 @@ async function exportsFor(uid) {
     if (!exports) throw fail(errno);
     const { exports: routes } = await serviceCall(s, socket, fallback, { op: 'transports' });
     return exports.map(e => {
-      const exporterKeyId = globalThis.exportRelayCall?.exporterKeyId?.(e.id) ?? null;
+      const exporterKeyId = (typeof e.exporter_key_id === 'string' && KEY_ID_HEX_RE.test(e.exporter_key_id)
+        ? e.exporter_key_id
+        : null) ?? globalThis.exportRelayCall?.exporterKeyId?.(e.id) ?? null;
       return {
         id: e.id, name: e.name, address: formatShareAddress(e.id, exporterKeyId), source_path: e.source_path,
         owner_uid: e.owner_uid, writable: e.rule.writable, execute: e.rule.execute, password_protected: e.password,
@@ -193,13 +197,25 @@ async function connectShare(op, s) {
       throw fail('ENOTCONN', 'Not found in this tab. Sign in to Cloud with Shared-mount relay enabled to connect across tabs.');
     }
   }
-  const broker = supplied ?? (await globalThis.openWindowMountTransport?.('connector').catch(() => null)) ?? mountConnector().port;
-  const confirmSas = activeSasConfirmer();
+  let expectedLocalUid;
+  if (selected !== 'ipc') {
+    try {
+      const cloud = JSON.parse(globalThis.kernel.cloud_status());
+      if (cloud?.signed_in && cloud?.scope?.relay && Number.isSafeInteger(cloud.cloud_uid)
+        && cloud.cloud_uid >= 0 && cloud.cloud_uid < 0x80000000) {
+        expectedLocalUid = cloud.cloud_uid;
+      }
+    } catch { /* relayCredential check below enforces signed-in relay session */ }
+  }
+  const windowBroker = supplied ?? (await globalThis.openWindowMountTransport?.('connector').catch(() => null));
+  const broker = windowBroker ?? mountConnector().port;
+  const confirmSas = activeSasConfirmer() ?? (windowBroker ? null : requestHostMountSasConfirm);
   const client = await connectExportTransport(broker, {
     id,
     ...rule,
     password,
     transport: selected,
+    ...(expectedLocalUid !== undefined ? { expectedLocalUid } : {}),
     ...(expectedPeerKeyId ? { expectedPeerKeyId } : {}),
     ...(confirmSas ? { onConfirmSas: confirmSas } : {}),
   }, () => relayCredential(s));

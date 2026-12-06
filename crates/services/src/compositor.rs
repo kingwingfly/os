@@ -1559,7 +1559,16 @@ impl CompositorCore {
                             MediaControlOp::CaptureMicAnswer {
                                 stream_id,
                                 answer_sdp,
-                            } => valid_stream(stream_id) && valid_sdp(answer_sdp),
+                                stream_instance_id,
+                            } => {
+                                let valid_instance = stream_instance_id.as_deref().is_some_and(|id| {
+                                    id.len() == 32
+                                        && id
+                                            .bytes()
+                                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                                });
+                                valid_stream(stream_id) && valid_sdp(answer_sdp) && valid_instance
+                            }
                         };
                         if !ok_args {
                             return Err(Errno::EINVAL);

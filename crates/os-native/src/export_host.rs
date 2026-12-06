@@ -526,7 +526,10 @@ impl NativeExportBridge {
                         transports: transports.clone(),
                     }),
                 );
-                to_value(transports)
+                to_value(abi::export_ctl::ExportPublishResult {
+                    transports,
+                    exporter_key_id: None,
+                })
             }
             ExportDirCall::AdmitLocal { id, socket_fd } => {
                 let e = self.binding(&id, unit, kfd, &root)?;

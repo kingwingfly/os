@@ -135,6 +135,14 @@ pub enum ExportRequest {
     Transports {},
 }
 
+/// Validate a 96-char lowercase hex SHA-384 ML-DSA-87 exporter identity key ID.
+pub fn valid_exporter_key_id(value: &str) -> bool {
+    value.len() == 96
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportEntry {
@@ -147,6 +155,28 @@ pub struct ExportEntry {
     pub transports: Vec<TransportKind>,
     /// Unix time, in milliseconds.
     pub expires_at: u64,
+    /// Optional 96-hex SHA-384 ML-DSA-87 exporter key ID for remote (`relay`/`p2p`) shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exporter_key_id: Option<String>,
+}
+
+impl ExportEntry {
+    /// Format the canonical share address: pinned `osfs:<uuid>.<96hex>` when an
+    /// exporter ML-DSA-87 key ID is available, or bare `osfs:<uuid>` for IPC-only exports.
+    pub fn address(&self) -> String {
+        match self.exporter_key_id.as_deref() {
+            Some(kid) if valid_exporter_key_id(kid) => format!("osfs:{}.{}", self.id, kid),
+            _ => format!("osfs:{}", self.id),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExportPublishResult {
+    pub transports: Vec<TransportKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exporter_key_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

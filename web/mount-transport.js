@@ -50,6 +50,7 @@ const PSK_RATE_LIMIT_WINDOW_MS = 60_000;
 const PSK_RATE_LIMIT_PER_USER = 5;
 const PSK_RATE_LIMIT_TOTAL = 32;
 const RELAY_ID_BASE = 0x80000000;
+const SAS_CONFIRM_TIMEOUT_MS = 120_000;
 const SAFE_CLOSE_ERRNOS = new Set(['EACCES', 'EAGAIN', 'EPERM', 'ESTALE']);
 const OWNER_REJECT_CLOSE_DELAY_MS = 50;
 const EMPTY_U8 = new Uint8Array(0);
@@ -159,6 +160,45 @@ export function encodeCanonicalFields(fields) {
   return out;
 }
 
+function normalizeTrustedCloudUid(raw) {
+  let num = raw;
+  if (typeof raw === 'string' && /^(0|[1-9][0-9]*)$/.test(raw)) {
+    num = Number(raw);
+  }
+  if (typeof num !== 'number' || !Number.isSafeInteger(num) || num < 0) {
+    throw frameError('EACCES');
+  }
+  if (num < RELAY_ID_BASE) return num;
+  if (num < RELAY_ID_BASE * 2) return num - RELAY_ID_BASE;
+  throw frameError('EACCES');
+}
+
+function parseClientPinEntry(value, implicitUid = null) {
+  if (value === undefined || value === null) return null;
+  if (
+    typeof value === 'string'
+    || value instanceof Uint8Array
+    || value instanceof ArrayBuffer
+    || ArrayBuffer.isView(value)
+  ) {
+    return { keyId: parseKeyId(value), trustedUid: implicitUid };
+  }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const rawKey = value.keyIdHex ?? value.key_id_hex ?? value.keyId ?? value.key_id;
+    if (rawKey === undefined || rawKey === null) throw frameError('EACCES');
+    const keyId = parseKeyId(rawKey);
+    const rawUid = value.uid ?? value.expectedPeerUid ?? value.expected_peer_uid;
+    let trustedUid = implicitUid;
+    if (rawUid !== undefined && rawUid !== null) {
+      const explicitUid = normalizeTrustedCloudUid(rawUid);
+      if (trustedUid !== null && trustedUid !== explicitUid) throw frameError('EACCES');
+      trustedUid = explicitUid;
+    }
+    return { keyId, trustedUid };
+  }
+  throw frameError('EACCES');
+}
+
 function resolvePinnedIdentity(command, options, role) {
   const pkCandidates = [
     command.expectedPeerPublicKey,
@@ -186,13 +226,29 @@ function resolvePinnedIdentity(command, options, role) {
     kidCandidates.push(command.expectedClientKeyId, options.expectedClientKeyId);
   }
   let resolvedKid = null;
+  let resolvedPinnedUid = null;
+  const mergeUid = rawUid => {
+    if (rawUid === undefined || rawUid === null) return;
+    const uid = normalizeTrustedCloudUid(rawUid);
+    if (resolvedPinnedUid !== null && resolvedPinnedUid !== uid) throw frameError('EACCES');
+    resolvedPinnedUid = uid;
+  };
+  if (role === 'owner') {
+    mergeUid(command.expectedPinnedUid);
+    mergeUid(options.expectedPinnedUid);
+  }
   for (const candidate of kidCandidates) {
     if (candidate === undefined || candidate === null) continue;
-    const parsed = parseKeyId(candidate);
-    if (resolvedKid && !constantTimeEqualBytes(resolvedKid, parsed)) throw frameError('EACCES');
-    resolvedKid = parsed;
+    const parsed = role === 'owner'
+      ? parseClientPinEntry(candidate, null)
+      : { keyId: parseKeyId(candidate), trustedUid: null };
+    if (resolvedKid && !constantTimeEqualBytes(resolvedKid, parsed.keyId)) throw frameError('EACCES');
+    resolvedKid = parsed.keyId;
+    if (role === 'owner' && parsed.trustedUid !== null) {
+      mergeUid(parsed.trustedUid);
+    }
   }
-  return { peerPublicKey: resolvedPk, peerKeyId: resolvedKid };
+  return { peerPublicKey: resolvedPk, peerKeyId: resolvedKid, pinnedUid: resolvedPinnedUid };
 }
 
 export function parseMounterEndpointId(mounterId) {
@@ -273,6 +329,11 @@ export function validateAdmittedClaimPrincipal(claim, expected) {
   if (!Number.isSafeInteger(claimUid) || claimUid < 0 || claimUid >= RELAY_ID_BASE || claimUid !== expected.uid) {
     throw frameError('EACCES');
   }
+  if (expected.authMode === 'pinned') {
+    if (!Number.isSafeInteger(expected.pinnedUid) || expected.pinnedUid !== claimUid) {
+      throw frameError('EACCES');
+    }
+  }
   if (expected.authMode === 'sas') {
     if (expected.sasConfirmedUid !== claimUid
       || typeof expected.sasFingerprint !== 'string'
@@ -289,8 +350,8 @@ export function validateAdmittedClaimPrincipal(claim, expected) {
   }
 }
 
-function lookupClientKeyInTable(table, info) {
-  if (!table) return undefined;
+function lookupClientPinInTable(table, info) {
+  if (!table) return null;
   const peerUid = info.peerIdentity?.uid;
   const identUid = info.identity?.id;
   if (peerUid !== undefined && identUid !== undefined && peerUid !== identUid) {
@@ -307,15 +368,23 @@ function lookupClientKeyInTable(table, info) {
     throw frameError('EACCES');
   }
   const user = peerUser ?? identUser;
-  const keys = [];
-  if (typeof info.mounterId === 'string' && info.mounterId) keys.push(info.mounterId);
-  if (Number.isSafeInteger(uid)) {
-    keys.push(String(uid));
-    if (uid >= 0 && uid < RELAY_ID_BASE) keys.push(String(RELAY_ID_BASE + uid));
+  // Only canonical numeric UID / `mounter:<uid>:<principal>` table keys carry an
+  // implicit trusted UID binding. Username keys MUST NEVER produce a trusted UID
+  // unless the pin entry itself explicitly supplies `{ uid, keyIdHex }`.
+  const candidates = [];
+  if (parsedMounter && typeof info.mounterId === 'string' && info.mounterId) {
+    candidates.push({ key: info.mounterId, implicitUid: parsedMounter.uid });
   }
-  if (typeof user === 'string' && user) keys.push(user);
-  let resolved;
-  for (const key of keys) {
+  if (Number.isSafeInteger(uid) && uid >= 0 && uid < RELAY_ID_BASE) {
+    candidates.push({ key: String(uid), implicitUid: uid });
+    candidates.push({ key: String(RELAY_ID_BASE + uid), implicitUid: uid });
+  }
+  if (typeof user === 'string' && user) {
+    candidates.push({ key: user, implicitUid: null });
+  }
+  let resolvedKeyId = null;
+  let resolvedUid = null;
+  for (const { key, implicitUid } of candidates) {
     let val;
     if (table instanceof Map) {
       if (!table.has(key)) continue;
@@ -326,28 +395,46 @@ function lookupClientKeyInTable(table, info) {
       continue;
     }
     if (val === undefined || val === null) continue;
-    const parsed = parseKeyId(val);
-    if (resolved && !constantTimeEqualBytes(resolved, parsed)) throw frameError('EACCES');
-    resolved = parsed;
+    const entry = parseClientPinEntry(val, implicitUid);
+    if (!entry) continue;
+    if (resolvedKeyId && !constantTimeEqualBytes(resolvedKeyId, entry.keyId)) throw frameError('EACCES');
+    resolvedKeyId = entry.keyId;
+    if (entry.trustedUid !== null) {
+      if (resolvedUid !== null && resolvedUid !== entry.trustedUid) throw frameError('EACCES');
+      resolvedUid = entry.trustedUid;
+    }
   }
-  return resolved;
+  if (!resolvedKeyId) return null;
+  if (resolvedUid !== null && Number.isSafeInteger(uid) && resolvedUid !== uid) {
+    throw frameError('EACCES');
+  }
+  return { keyId: resolvedKeyId, trustedUid: resolvedUid };
 }
 
-function resolveExpectedClientKeyId(source, info) {
+function resolveExpectedClientPin(source, info) {
   if (!source) return null;
-  let resolved = null;
-  const merge = value => {
-    if (value === undefined || value === null) return;
-    const parsed = parseKeyId(value);
-    if (resolved && !constantTimeEqualBytes(resolved, parsed)) throw frameError('EACCES');
-    resolved = parsed;
+  const announcedUid = info?.peerIdentity?.uid ?? info?.identity?.id;
+  let resolvedKeyId = null;
+  let resolvedUid = null;
+  const mergeEntry = entry => {
+    if (!entry) return;
+    if (resolvedKeyId && !constantTimeEqualBytes(resolvedKeyId, entry.keyId)) throw frameError('EACCES');
+    resolvedKeyId = entry.keyId;
+    if (entry.trustedUid !== null) {
+      if (resolvedUid !== null && resolvedUid !== entry.trustedUid) throw frameError('EACCES');
+      resolvedUid = entry.trustedUid;
+    }
   };
   if (typeof source.getExpectedClientKeyId === 'function') {
-    merge(source.getExpectedClientKeyId(info));
+    mergeEntry(parseClientPinEntry(source.getExpectedClientKeyId(info), null));
   }
-  merge(lookupClientKeyInTable(source.expectedClientKeyIds, info));
-  merge(source.expectedClientKeyId);
-  return resolved;
+  mergeEntry(lookupClientPinInTable(source.expectedClientKeyIds, info));
+  mergeEntry(parseClientPinEntry(source.expectedClientKeyId, null));
+  if (!resolvedKeyId) return null;
+  if (resolvedUid !== null && Number.isSafeInteger(announcedUid) && resolvedUid !== announcedUid) {
+    throw frameError('EACCES');
+  }
+  return { keyId: resolvedKeyId, trustedUid: resolvedUid };
 }
 
 function wrapWireFrame(payload) {
@@ -404,7 +491,7 @@ export function mountTransport(options = {}) {
   let usePasswordAuth = false;
   let pskBytes = null, rawPassword = '';
   let pendingPskHmacKey = null, pendingPskAckInput = null;
-  let suppliedIdentitySeed = null, peerPublicKey = null, peerKeyId = null;
+  let suppliedIdentitySeed = null, peerPublicKey = null, peerKeyId = null, pinnedUid = null;
   let includeLocalPk = options.includeLocalPk;
   let piggybackClientFinished = Boolean(options.piggybackClientFinished);
   let deferAccept = false, accepted = true;
@@ -412,6 +499,7 @@ export function mountTransport(options = {}) {
   let sasRequestSeq = 0;
   let pendingSasDecision = null;
   let activeSasDismissDetail = null;
+  let sasEmitted = false;
   let pqcMod = null;
   let requirePeerPrincipal = Boolean(options.requirePeerPrincipal);
   let peerUid = null, peerRelayUid = null, peerUser = null, peerPrincipalId = null;
@@ -896,6 +984,16 @@ export function mountTransport(options = {}) {
     }
   };
 
+  const emitSasOnce = () => {
+    if (sasEmitted || typeof sasFingerprint !== 'string' || !sasFingerprint || !KEY_ID_HEX_RE.test(peerKeyIdHex)) {
+      return;
+    }
+    sasEmitted = true;
+    const detail = { shareId: exportId, role, sasFingerprint, peerKeyIdHex };
+    dispatchMountSas(detail, onSasFingerprint);
+    tell({ type: 'sas', ...detail, sessionId });
+  };
+
   const ensurePeerAuthenticated = async (activeSession, beforeAwaitSas = null) => {
     if (!activeSession || activeSession.is_established() !== true) {
       throw frameError('EACCES');
@@ -926,15 +1024,36 @@ export function mountTransport(options = {}) {
           throw frameError('EACCES');
         }
       }
-      authMode = 'pinned';
-      sasConfirmedUid = null;
-      if (typeof beforeAwaitSas === 'function') beforeAwaitSas();
-      return true;
+      if (role === 'owner' && requirePeerPrincipal) {
+        // B1: Under relay principal binding, a key-only or username-only pin WITHOUT
+        // an explicitly bound trusted numeric UID MUST NOT auto-authorize a relay-announced
+        // UID as `pinned`. Fall through to explicit SAS confirmation displaying `peerUid`!
+        if (pinnedUid !== null) {
+          if (pinnedUid !== peerUid) {
+            sendOwnerClosedNotice('EACCES');
+            throw frameError('EACCES');
+          }
+          authMode = 'pinned';
+          sasConfirmedUid = null;
+          emitSasOnce();
+          if (typeof beforeAwaitSas === 'function') beforeAwaitSas();
+          return true;
+        }
+      } else {
+        authMode = 'pinned';
+        sasConfirmedUid = null;
+        // New High 1: publish SAS immediately after ServerHello verification (BEFORE
+        // deriving/sending PSK_PROOF or awaiting PSK_ACK) so password-protected peers
+        // can compare SAS out-of-band before the owner releases PSK_ACK!
+        emitSasOnce();
+        if (typeof beforeAwaitSas === 'function') beforeAwaitSas();
+        return true;
+      }
     }
-    // Unpinned peer identity: MUST obtain explicit out-of-band SAS confirmation
-    // before emitting `ready`, deriving/sending PSK_PROOF, calling `/admit`, or
-    // unlocking any filesystem traffic. Fail closed (`EACCES`) BEFORE sending
-    // `ClientFinished` when no SAS confirmer is registered at all.
+    // Unpinned peer identity (or owner key-only pin without a trusted UID binding):
+    // MUST obtain explicit out-of-band SAS confirmation before emitting `ready`,
+    // deriving/sending PSK_PROOF, calling `/admit`, or unlocking any filesystem traffic.
+    // Fail closed (`EACCES`) BEFORE sending `ClientFinished` when no SAS confirmer exists.
     if (peerSocketClosed) {
       throw frameError('ENODEV');
     }
@@ -959,6 +1078,11 @@ export function mountTransport(options = {}) {
       throw frameError('EACCES');
     }
     activeSasDismissDetail = { shareId: exportId, sessionId, role };
+    clearTimeout(readyTimer);
+    readyTimer = setTimeout(
+      () => close('ETIMEDOUT'),
+      Math.max(1000, Math.min(SAS_CONFIRM_TIMEOUT_MS, expires - Date.now())),
+    );
     if (typeof beforeAwaitSas === 'function') beforeAwaitSas();
     let confirmed = false;
     try {
@@ -971,8 +1095,11 @@ export function mountTransport(options = {}) {
       sendOwnerClosedNotice('EACCES');
       throw frameError('EACCES');
     }
+    clearTimeout(readyTimer);
+    readyTimer = setTimeout(() => close('ETIMEDOUT'), 15000);
     authMode = 'sas';
     sasConfirmedUid = role === 'owner' ? peerUid : null;
+    emitSasOnce();
     return true;
   };
 
@@ -1079,7 +1206,7 @@ export function mountTransport(options = {}) {
     sentInEpoch = 0;
     tunnelState = 'established';
     clearTimeout(readyTimer);
-    dispatchMountSas({ shareId: exportId, role, sasFingerprint, peerKeyIdHex }, onSasFingerprint);
+    emitSasOnce();
     tell({
       type: 'ready',
       mode: frameRoute,
@@ -1094,6 +1221,7 @@ export function mountTransport(options = {}) {
         mounterId,
         peerUser,
         peerPrincipalId,
+        pinnedUid: authMode === 'pinned' ? pinnedUid : null,
         sasConfirmedUid,
       } : {}),
     });
@@ -1670,6 +1798,10 @@ export function mountTransport(options = {}) {
         const pinned = resolvePinnedIdentity(command, options, role);
         peerPublicKey = pinned.peerPublicKey;
         peerKeyId = pinned.peerKeyId;
+        pinnedUid = pinned.pinnedUid;
+        if (role === 'owner' && pinnedUid !== null && peerUid !== null && pinnedUid !== peerUid) {
+          throw frameError('EACCES');
+        }
         hasPortConfirmSas = Boolean(command.hasPortConfirmSas);
         if (command.includeLocalPk !== undefined) includeLocalPk = Boolean(command.includeLocalPk);
         if (command.piggybackClientFinished !== undefined) {
@@ -1762,7 +1894,9 @@ export function mountTransport(options = {}) {
 // identity keypair and bounded `WasmNonceReplayCache` across peer connections.
 export function mountListener(options = {}) {
   const {
+    expectedClientKeyId: _ignoredClientKeyId,
     expectedClientKeyIds: _ignoredClientKeyIds,
+    expectedPinnedUid: _ignoredPinnedUid,
     getExpectedClientKeyId: _ignoredClientKeyFn,
     identitySeed: _ignoredSeed,
     ...transportBaseOptions
@@ -1869,7 +2003,7 @@ export function mountListener(options = {}) {
         else if (message.type === 'client') {
           if (clients.size >= 16 || clients.has(message.session)) throw new Error('too many clients');
           let announcedPrincipal = null;
-          let resolvedClientKeyId = null;
+          let resolvedClientPin = null;
           const clientInfo = {
             exportId: listenExportId,
             session: message.session,
@@ -1879,14 +2013,15 @@ export function mountListener(options = {}) {
           };
           try {
             announcedPrincipal = resolveAnnouncedClientPrincipal(clientInfo);
-            resolvedClientKeyId = resolveExpectedClientKeyId(options, clientInfo);
+            resolvedClientPin = resolveExpectedClientPin(options, clientInfo);
           } catch {
             sendReject(message.session, 'EACCES');
             return;
           }
           const transport = mountTransport({
             ...transportBaseOptions,
-            ...(resolvedClientKeyId ? { expectedClientKeyId: resolvedClientKeyId } : {}),
+            ...(resolvedClientPin ? { expectedClientKeyId: resolvedClientPin.keyId } : {}),
+            ...(resolvedClientPin?.trustedUid != null ? { expectedPinnedUid: resolvedClientPin.trustedUid } : {}),
             expectedPeerPrincipal: announcedPrincipal,
             requirePeerPrincipal: true,
             onOwnerReject: errno => sendReject(message.session, errno),
@@ -1942,7 +2077,7 @@ export function attachPortTransport(port, initialMode, options = {}) {
   let next = 0, terminal, uncertain = false, partial = new Uint8Array(0), handshake;
   let mode = initialMode;
   let negotiated = false;
-  let sasFingerprint = null, peerKeyIdHex = null;
+  let sasFingerprint = null, peerKeyIdHex = null, sasNotified = false;
   let sendEpoch = 0, recvEpoch = 0;
   let activeConfirmSas = typeof (options.onConfirmSas ?? options.confirmSas) === 'function'
     ? (options.onConfirmSas ?? options.confirmSas)
@@ -1982,6 +2117,22 @@ export function attachPortTransport(port, initialMode, options = {}) {
     try {
       if (data.type === 'closed') { close(data.errno); return; }
       if (data.type === 'handshake-started' || data.type === 'psk-attempted') return;
+      if (data.type === 'sas') {
+        sasFingerprint = data.sasFingerprint ?? sasFingerprint;
+        peerKeyIdHex = data.peerKeyIdHex ?? peerKeyIdHex;
+        if (!sasNotified && sasFingerprint && typeof options.onSasFingerprint === 'function') {
+          sasNotified = true;
+          try {
+            options.onSasFingerprint({
+              shareId: data.shareId ?? null,
+              role: data.role ?? 'target',
+              sasFingerprint,
+              peerKeyIdHex,
+            });
+          } catch {}
+        }
+        return;
+      }
       if (data.type === 'confirm-sas') {
         const fn = activeConfirmSas;
         if (typeof fn !== 'function') {
@@ -2004,7 +2155,8 @@ export function attachPortTransport(port, initialMode, options = {}) {
         mode = data.mode;
         sasFingerprint = data.sasFingerprint ?? null;
         peerKeyIdHex = data.peerKeyIdHex ?? null;
-        if (sasFingerprint && typeof options.onSasFingerprint === 'function') {
+        if (!sasNotified && sasFingerprint && typeof options.onSasFingerprint === 'function') {
+          sasNotified = true;
           try { options.onSasFingerprint({ shareId: data.shareId ?? null, sasFingerprint, peerKeyIdHex }); } catch {}
         }
         handshake?.resolve({ mode, sasFingerprint, peerKeyIdHex });
@@ -2342,7 +2494,7 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
               return;
             }
             let announcedPrincipal = null;
-            let expectedClientKeyId = null;
+            let expectedClientPin = null;
             const clientInfo = {
               exportId: args.id,
               session: data.session,
@@ -2352,7 +2504,7 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
             };
             try {
               announcedPrincipal = resolveAnnouncedClientPrincipal(clientInfo);
-              expectedClientKeyId = resolveExpectedClientKeyId(options, clientInfo);
+              expectedClientPin = resolveExpectedClientPin(options, clientInfo);
             } catch {
               port.postMessage({ type: 'reject', session: data.session, errno: 'EACCES' });
               channel.postMessage({ type: 'close', errno: 'EACCES' });
@@ -2393,7 +2545,8 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
               exportSalt: currentSecret.exportSalt ?? null,
               deferAccept: true,
               hasPortConfirmSas: typeof confirmSasFn === 'function',
-              ...(expectedClientKeyId ? { expectedClientKeyId } : {}),
+              ...(expectedClientPin ? { expectedClientKeyId: expectedClientPin.keyId } : {}),
+              ...(expectedClientPin?.trustedUid != null ? { expectedPinnedUid: expectedClientPin.trustedUid } : {}),
             };
 
             // Unified deferred `/admit` for BOTH ACL-only and password-protected
@@ -2404,12 +2557,28 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
             let pskAttempted = false;
             let established = false;
             let portSasConfirmedUid = null;
+            let ownerSasNotified = false;
             let activeSasAbort = null;
             const sessionKey = `${args.id}:${data.session}`;
             const waitReady = new Promise((resReady, rejReady) => {
               channel.onmessage = ({ data: msg }) => {
                 if (msg.type === 'handshake-started') return;
                 if (msg.type === 'psk-attempted') { pskAttempted = true; return; }
+                if (msg.type === 'sas') {
+                  if (!ownerSasNotified && typeof options.onSasFingerprint === 'function' && msg.sasFingerprint) {
+                    ownerSasNotified = true;
+                    try {
+                      options.onSasFingerprint({
+                        shareId: args.id,
+                        session: data.session,
+                        role: 'owner',
+                        sasFingerprint: msg.sasFingerprint,
+                        peerKeyIdHex: msg.peerKeyIdHex,
+                      });
+                    } catch {}
+                  }
+                  return;
+                }
                 if (msg.type === 'confirm-sas') {
                   if (typeof confirmSasFn !== 'function'
                     || (msg.peerUid !== undefined && msg.peerUid !== announcedPrincipal.uid)
@@ -2475,13 +2644,34 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
                 || readyMsg.mounterId !== announcedPrincipal.mounterId) {
                 throw frameError('EACCES');
               }
-              if (expectedClientKeyId) {
-                if (mode !== 'pinned' || !constantTimeEqualBytes(parseKeyId(readyMsg.peerKeyIdHex), expectedClientKeyId)) {
+              if (expectedClientPin) {
+                if (!constantTimeEqualBytes(parseKeyId(readyMsg.peerKeyIdHex), expectedClientPin.keyId)) {
                   throw frameError('EACCES');
                 }
+                if (expectedClientPin.trustedUid !== null) {
+                  if (mode !== 'pinned' || readyMsg.pinnedUid !== expectedClientPin.trustedUid) {
+                    throw frameError('EACCES');
+                  }
+                }
               }
+              let resolvedPinnedUid = null;
               let confirmedUid = null;
-              if (mode === 'sas') {
+              let authorizedUid = null;
+              if (mode === 'pinned') {
+                // B1: Require an explicitly bound trusted UID from the pin configuration
+                // (never adopt an unpinned relay-announced UID from a bare key-only pin).
+                if (!Number.isSafeInteger(readyMsg.pinnedUid)
+                  || readyMsg.pinnedUid < 0
+                  || readyMsg.pinnedUid >= RELAY_ID_BASE
+                  || readyMsg.pinnedUid !== announcedPrincipal.uid) {
+                  throw frameError('EACCES');
+                }
+                if (expectedClientPin?.trustedUid != null && readyMsg.pinnedUid !== expectedClientPin.trustedUid) {
+                  throw frameError('EACCES');
+                }
+                resolvedPinnedUid = expectedClientPin?.trustedUid ?? readyMsg.pinnedUid;
+                authorizedUid = resolvedPinnedUid;
+              } else if (mode === 'sas') {
                 if (typeof readyMsg.sasFingerprint !== 'string' || !readyMsg.sasFingerprint
                   || readyMsg.sasConfirmedUid !== announcedPrincipal.uid) {
                   throw frameError('EACCES');
@@ -2489,9 +2679,11 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
                 if (typeof confirmSasFn === 'function' && portSasConfirmedUid !== announcedPrincipal.uid) {
                   throw frameError('EACCES');
                 }
-                confirmedUid = announcedPrincipal.uid;
+                confirmedUid = readyMsg.sasConfirmedUid;
+                authorizedUid = confirmedUid;
               }
-              if (typeof options.onSasFingerprint === 'function' && readyMsg.sasFingerprint) {
+              if (!ownerSasNotified && typeof options.onSasFingerprint === 'function' && readyMsg.sasFingerprint) {
+                ownerSasNotified = true;
                 try {
                   options.onSasFingerprint({
                     shareId: args.id,
@@ -2507,13 +2699,14 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
                 session: data.session,
                 transport: kind,
                 passwordProtected: isPw,
-                uid: announcedPrincipal.uid,
-                relayUid: announcedPrincipal.relayUid,
+                uid: authorizedUid,
+                relayUid: RELAY_ID_BASE + authorizedUid,
                 user: announcedPrincipal.user,
                 principalId: announcedPrincipal.principalId,
                 mounterId: announcedPrincipal.mounterId,
                 peerKeyIdHex: readyMsg.peerKeyIdHex,
                 authMode: mode,
+                pinnedUid: resolvedPinnedUid,
                 sasFingerprint: readyMsg.sasFingerprint ?? null,
                 sasConfirmedUid: confirmedUid,
               });
@@ -2525,11 +2718,12 @@ export function exportRelayAdapter(listenerFor, attachClient, options = {}) {
                   ticket: data.admission,
                   transport: kind,
                   port: channel,
-                  expected_peer_uid: announcedPrincipal.uid,
+                  expected_peer_uid: authorizedUid,
                   expected_mounter_id: announcedPrincipal.mounterId,
                   ...(announcedPrincipal.user ? { expected_peer_user: announcedPrincipal.user } : {}),
                   peer_key_id_hex: readyMsg.peerKeyIdHex,
                   auth_mode: mode,
+                  ...(mode === 'pinned' ? { pinned_uid: resolvedPinnedUid } : {}),
                   ...(mode === 'sas' ? {
                     sas_fingerprint: readyMsg.sasFingerprint,
                     sas_confirmed_uid: confirmedUid,
@@ -2620,6 +2814,8 @@ export async function connectExportTransport(
     peerPublicKey,
     expectedPeerKeyId,
     peerKeyId,
+    expectedLocalUid,
+    localUid,
     onConfirmSas,
     confirmSas,
     onSasFingerprint,
@@ -2641,6 +2837,9 @@ export async function connectExportTransport(
       {},
       'target',
     );
+    const callerLocalUid = (expectedLocalUid ?? localUid) !== undefined && (expectedLocalUid ?? localUid) !== null
+      ? normalizeTrustedCloudUid(expectedLocalUid ?? localUid)
+      : null;
     for (const kind of candidates) {
       // NEVER transmit the export password to `MountRelay`; only fetch public
       // `export_salt` + `relay_session_nonce` and authenticate end-to-end INSIDE
@@ -2659,6 +2858,20 @@ export async function connectExportTransport(
       if (typeof grant.relay_session_nonce !== 'string' || !grant.relay_session_nonce
         || typeof grant.exporter_id !== 'string' || !grant.exporter_id
         || typeof grant.mounter_id !== 'string' || !grant.mounter_id) {
+        throw frameError('EACCES');
+      }
+      // B1: Never accept an arbitrary relay-mislabeled `mounter_id` from `/connect`.
+      // Always validate canonical `mounter:<uid>:<principal>` format, consistency with
+      // `grant.uid`, and (when the caller supplies its authenticated local cloud UID)
+      // exact equality with the local account UID before signing `ClientHello`.
+      const parsedGrantMounter = parseMounterEndpointId(grant.mounter_id);
+      if (!parsedGrantMounter) throw frameError('EACCES');
+      if (grant.uid !== undefined && grant.uid !== null) {
+        if (!Number.isSafeInteger(grant.uid) || grant.uid !== parsedGrantMounter.uid) {
+          throw frameError('EACCES');
+        }
+      }
+      if (callerLocalUid !== null && parsedGrantMounter.uid !== callerLocalUid) {
         throw frameError('EACCES');
       }
       // NEVER trust a relay-supplied `exporter_key_id` as a pin! If the relay

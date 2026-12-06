@@ -1289,4 +1289,60 @@ test('Wave D R2: H3 family-stripped PeerInfo, H5 exhausted-rekey recovery, M5 ta
     detachAllOverlays();
     await flushOverlayDetaches();
   }
+
+  // 6. M5 R2: When initial `pqc_hello` exhausts MAX_SIGNAL_RETRIES under prolonged congestion,
+  //    the stuck pending initiator handshake MUST be cleared (preserving pendingTx) and a slow
+  //    recovery backoff MUST establish a fresh pinned tunnel and flush queued traffic once clear!
+  const m5Relay = createMockOverlayRelay({ outerMtu: 1420, advertiseWebTransport: false });
+  m5Relay.registerToken('ma', { endpoint_id: 'ep_alpha', ip: '10.64.11.2' });
+  m5Relay.registerToken('mb', { endpoint_id: 'ep_beta', ip: '10.64.11.3' });
+  let blockAllHellos = true;
+  m5Relay.setThrowOnLocalSignalSend((from, msg) => (
+    blockAllHellos && from === 'ep_alpha' && msg.payload?.type === 'pqc_hello'
+  ));
+  const m5RxB = [];
+  configureOverlayTransport({
+    kernel: {
+      tun_inject_rx(tunId, pkt) {
+        if (tunId === 402) m5RxB.push(new Uint8Array(pkt));
+        return true;
+      },
+      tun_record_drop() {},
+      tun_mark_hungup() {},
+    },
+    wake: () => {},
+    fetchFn: m5Relay.fetchFn,
+    WebSocketCtor: m5Relay.MockWebSocket,
+    signalRetryBaseMs: 5,
+  });
+  try {
+    await attachOverlay({ token: 'mb', instance_id: 'ib', network: 'default', ifname: 'tun0', mtu: 1420 });
+    bindTunId('ep_beta', 402);
+    await attachOverlay({ token: 'ma', instance_id: 'ia', network: 'default', ifname: 'tun0', mtu: 1420 });
+    bindTunId('ep_alpha', 401);
+    const queuedPkt = buildIpv4Packet('10.64.11.2', '10.64.11.3', 'AFTER_HELLO_EXHAUSTION_RECOVERY');
+    assert.equal(sendOverlayTx(401, queuedPkt), true);
+    // Wait until initial pqc_hello retry budget fully exhausts (5 + 10 + 20 + 40 + 80 + 160ms).
+    let exhausted = false;
+    for (let i = 0; i < 40; i++) {
+      await tick(25);
+      const dbg = getOverlayDebugState().endpoints.find(e => e.endpoint_id === 'ep_alpha');
+      if ((dbg?.signalRetriesExhausted ?? 0) >= 1) {
+        exhausted = true;
+        break;
+      }
+    }
+    assert.equal(exhausted, true, 'expected initial pqc_hello to exhaust MAX_SIGNAL_RETRIES under congestion');
+    assert.equal(m5RxB.length, 0, 'no plaintext/premature packet while hello blocked');
+    // Lift congestion: slow recovery timer MUST start a fresh handshake and flush `queuedPkt`!
+    blockAllHellos = false;
+    for (let i = 0; i < 40 && m5RxB.length === 0; i++) {
+      await tick(25);
+    }
+    assert.equal(m5RxB.length, 1, 'queued traffic must recover automatically via fresh handshake after hello exhaustion');
+    assert.deepEqual(m5RxB[0], queuedPkt);
+  } finally {
+    detachAllOverlays();
+    await flushOverlayDetaches();
+  }
 });

@@ -2436,14 +2436,41 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     setfacl_rx(&owner.page, receiver.relay_uid, "/mnt/local/source", false)?;
     setfacl_rx(&owner.page, receiver.relay_uid, "/mnt/local/source/text", false)?;
 
-    // Unpinned bare `osfs:<id>` attach WITHOUT explicit SAS confirmation MUST fail closed (EACCES).
-    let unpinned_err = receiver.page.evaluate_async(&format!(
-        "window.os.attachShared({{ address: {}, name: 'unpinned', cloud: false, transport: 'relay' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
+    // Unpinned bare `osfs:<id>` attach opens the default blocking mounter SAS dialog
+    // (never auto-accepts silently); rejecting returns EACCES, and suppressing via
+    // `os:mount-sas-confirm` `preventDefault()` without `respond()` fails closed with EACCES.
+    receiver.page.evaluate(&format!(
+        "window.__unpinnedTargetReject = window.os.attachShared({{ address: {}, name: 'unpinned', cloud: false, transport: 'relay' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e)); true;",
         json!(grant_addr)
     ))?;
+    receiver.page.wait_for(
+        READY,
+        POLL,
+        &format!(
+            "(() => {{ const d = document.querySelector('dialog[data-mount-sas-dialog][open]'); return Boolean(d && d.dataset.shareId === {} && d.dataset.role === 'target'); }})()",
+            json!(grant_id)
+        ),
+    )?;
+    receiver.page.evaluate("document.querySelector('dialog[data-mount-sas-dialog] button[data-mount-sas-reject]')?.click();")?;
+    let unpinned_err = receiver.page.evaluate_async("window.__unpinnedTargetReject")?;
     assert_true(
         unpinned_err.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
-        format!("expected EACCES for unpinned mount without SAS confirmation, got {unpinned_err}"),
+        format!("expected EACCES when mounter rejects default SAS dialog for unpinned mount, got {unpinned_err}"),
+    )?;
+    receiver.page.evaluate(
+        r#"(() => {
+            window.__suppressTargetMountSas = e => { e.preventDefault(); };
+            window.addEventListener('os:mount-sas-confirm', window.__suppressTargetMountSas);
+        })()"#,
+    )?;
+    let unpinned_suppressed_err = receiver.page.evaluate_async(&format!(
+        "window.os.attachShared({{ address: {}, name: 'unpinned-sup', cloud: false, transport: 'relay' }}, {{ p2p: false, identitySeed: window.__mountIdentitySeed.slice() }}).then(() => null, e => String(e?.message ?? e))",
+        json!(grant_addr)
+    ))?;
+    receiver.page.evaluate("window.removeEventListener('os:mount-sas-confirm', window.__suppressTargetMountSas);")?;
+    assert_true(
+        unpinned_suppressed_err.as_str().is_some_and(|s| s.contains("Permission denied") || s.contains("EACCES")),
+        format!("expected EACCES for unpinned mount with suppressed SAS confirmation, got {unpinned_suppressed_err}"),
     )?;
 
     // Substituted / mismatched exporter ML-DSA-87 pin (simulated MITM key) MUST fail closed (EACCES).
@@ -2872,18 +2899,31 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
     // displays shareId, role, client identity, sasFingerprint, and peerKeyIdHex, and rejecting
     // returns EACCES (never ENOTCONN).
     receiver.page.evaluate(&format!(
-        "window.__mountSas = window.__mountSas.filter(s => s?.shareId !== {}); window.__defaultRejectedAttach = window.os.attachShared({{ address: {}, name: 'nosas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e));",
+        "window.__mountSas = window.__mountSas.filter(s => s?.shareId !== {}); window.__defaultRejectedAttach = window.os.attachShared({{ address: {}, name: 'nosas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e)); true;",
         json!(ui_share_id),
         json!(ui_addr),
     ))?;
-    owner.page.wait_for(
+    if let Err(err) = owner.page.wait_for(
         READY,
         POLL,
         &format!(
             "(() => {{ const d = document.querySelector('dialog[data-mount-sas-dialog][open]'); return Boolean(d && d.dataset.shareId === {}); }})()",
             json!(ui_share_id)
         ),
-    )?;
+    ) {
+        let owner_diag = owner.page.evaluate(
+            r#"({
+                dialogs: [...document.querySelectorAll('dialog')].map(d => ({ open: d.open, ds: { ...d.dataset } })),
+                sas: (window.__mountSas || []).slice(-4),
+            })"#,
+        ).unwrap_or_else(|e| json!(format!("owner_diag_err: {e}")));
+        let recv_diag = receiver.page.evaluate_async(
+            "Promise.race([window.__defaultRejectedAttach.then(v => ({ settled: true, value: v })), new Promise(r => setTimeout(() => r({ settled: false, sas: (window.__mountSas || []).slice(-4) }), 250))])",
+        ).unwrap_or_else(|e| json!(format!("recv_diag_err: {e}")));
+        return Err(CdpError::Message(format!(
+            "{err}; owner_diag={owner_diag}; recv_diag={recv_diag}"
+        )));
+    }
     let default_dialog_info = owner.page.evaluate(
         r#"(() => {
             const d = document.querySelector('dialog[data-mount-sas-dialog][open]');
@@ -2973,7 +3013,7 @@ fn shared_mounts_webrtc(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // Rejecting SAS on owner aborts BEFORE ready and BEFORE /admit.
     receiver.page.evaluate(&format!(
-        "window.__rejectedSasAttach = window.os.attachShared({{ address: {}, name: 'rejsas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e));",
+        "window.__rejectedSasAttach = window.os.attachShared({{ address: {}, name: 'rejsas', cloud: false, transport: 'relay' }}, {{ p2p: false }}).then(() => null, e => String(e?.message ?? e)); true;",
         json!(ui_addr)
     ))?;
     owner.page.wait_for(
