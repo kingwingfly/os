@@ -634,6 +634,7 @@ export function createSFrameProcessor({
   streamId = 'default',
   cryptoApi,
   replayWindowSize = SFRAME_DEFAULT_REPLAY_WINDOW,
+  now = () => Date.now(),
 } = {}) {
   if (role !== 'encrypt' && role !== 'decrypt') {
     throw new Error(`Invalid SFrame transform role: ${String(role)}.`);
@@ -647,6 +648,7 @@ export function createSFrameProcessor({
   let activeEpoch = null;
   let activeKid = null;
   let pausedForRekey = false;
+  let leaseExpiresAtMs = null; // null = unmanaged; finite timestamp = fail closed once now() >= leaseExpiresAtMs
   let keyOpQueue = Promise.resolve();
 
   const counters = {
@@ -655,10 +657,15 @@ export function createSFrameProcessor({
     decryptFailures: 0,
     droppedBeforeKey: 0,
     droppedPausedForRekey: 0,
+    droppedLeaseExpired: 0,
     rekeyCount: 0,
     headerFailures: 0,
     replayRejects: 0,
   };
+
+  function isLeaseExpired() {
+    return role === 'encrypt' && leaseExpiresAtMs !== null && now() >= leaseExpiresAtMs;
+  }
 
   function zeroMaterial(material) {
     if (material?.salt) material.salt.fill(0);
@@ -680,6 +687,22 @@ export function createSFrameProcessor({
       throw new Error('Cannot set pausedForRekey on a decrypt processor.');
     }
     pausedForRekey = Boolean(paused);
+    return getStats();
+  }
+
+  function renewLease(ttlMs) {
+    if (role !== 'encrypt') {
+      throw new Error('Cannot set heartbeat lease on a decrypt processor.');
+    }
+    if (ttlMs === null || ttlMs === undefined) {
+      leaseExpiresAtMs = null;
+      return getStats();
+    }
+    if (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs < 0) {
+      throw new RangeError('Heartbeat lease ttlMs must be a finite non-negative number or null.');
+    }
+    const ts = now();
+    leaseExpiresAtMs = ttlMs === 0 ? ts : ts + ttlMs;
     return getStats();
   }
 
@@ -854,9 +877,12 @@ export function createSFrameProcessor({
       return;
     }
     if (role === 'encrypt') {
-      if (pausedForRekey) {
-        // Fail closed while control socket is disconnected, epoch < requiredKeyEpoch, or rekey failed.
+      const leaseExpiredBefore = isLeaseExpired();
+      if (pausedForRekey || leaseExpiredBefore) {
+        // Fail closed while control socket is disconnected, epoch < requiredKeyEpoch,
+        // heartbeat lease expired, or rekey failed.
         counters.droppedPausedForRekey += 1;
+        if (leaseExpiredBefore) counters.droppedLeaseExpired += 1;
         return;
       }
       const entry = encryptEntry;
@@ -876,9 +902,11 @@ export function createSFrameProcessor({
       try {
         const pt = new Uint8Array(encodedFrame.data);
         const sealed = await encryptSFrameFrame(entry.material, ctr, pt, { cryptoApi });
-        // Re-check fail-closed pause / key rotation mid-await so a stale-epoch frame never leaks.
-        if (pausedForRekey || encryptEntry !== entry) {
+        const leaseExpiredAfter = isLeaseExpired();
+        // Re-check fail-closed pause / lease expiry / key rotation mid-await so a stale-epoch frame never leaks.
+        if (pausedForRekey || leaseExpiredAfter || encryptEntry !== entry) {
           counters.droppedPausedForRekey += 1;
+          if (leaseExpiredAfter) counters.droppedLeaseExpired += 1;
           return;
         }
         encodedFrame.data = exactArrayBuffer(sealed);
@@ -939,6 +967,7 @@ export function createSFrameProcessor({
   }
 
   function getStats() {
+    const leaseExpired = isLeaseExpired();
     return {
       role,
       streamId,
@@ -947,12 +976,14 @@ export function createSFrameProcessor({
       retainedKeyCount: role === 'encrypt' ? (encryptEntry ? 1 : 0) : decryptKeys.size,
       activeEpoch,
       activeKid: activeKid !== null ? activeKid.toString() : null,
-      pausedForRekey: role === 'encrypt' ? pausedForRekey : false,
+      pausedForRekey: role === 'encrypt' ? (pausedForRekey || leaseExpired) : false,
+      leaseExpired,
       encryptedFrames: counters.encryptedFrames,
       decryptedFrames: counters.decryptedFrames,
       decryptFailures: counters.decryptFailures,
       droppedBeforeKey: counters.droppedBeforeKey,
       droppedPausedForRekey: counters.droppedPausedForRekey,
+      droppedLeaseExpired: counters.droppedLeaseExpired,
       rekeyCount: counters.rekeyCount,
       headerFailures: counters.headerFailures,
       replayRejects: counters.replayRejects,
@@ -965,6 +996,7 @@ export function createSFrameProcessor({
     setEncryptKey,
     setDecryptKey,
     setPausedForRekey,
+    renewLease,
     evictKeysBeforeEpoch,
     clearKeys,
     transformFrame,
@@ -976,7 +1008,7 @@ export function createSFrameProcessor({
  * Attach `onrtctransform` and `onmessage` handlers to a Dedicated Worker global scope
  * (or mock Worker scope in Node unit tests).
  */
-export function installSFrameWorkerHandlers(scope, { cryptoApi } = {}) {
+export function installSFrameWorkerHandlers(scope, { cryptoApi, now } = {}) {
   const processors = new Map(); // `${role}:${streamId}` -> processor
 
   function keyOf(role, streamId) {
@@ -988,7 +1020,7 @@ export function installSFrameWorkerHandlers(scope, { cryptoApi } = {}) {
     const mapKey = keyOf(role, id);
     let proc = processors.get(mapKey);
     if (!proc) {
-      proc = createSFrameProcessor({ role, streamId: id, cryptoApi, replayWindowSize });
+      proc = createSFrameProcessor({ role, streamId: id, cryptoApi, replayWindowSize, now });
       processors.set(mapKey, proc);
     }
     return proc;
@@ -1094,6 +1126,21 @@ export function installSFrameWorkerHandlers(scope, { cryptoApi } = {}) {
           msg.replayWindowSize ?? SFRAME_DEFAULT_REPLAY_WINDOW,
         );
         const stats = proc.setPausedForRekey(Boolean(msg.paused));
+        reply({ type: 'ack', ok: true, stats });
+        return;
+      }
+      if (msg.type === 'renew_lease') {
+        const role = msg.role ?? 'encrypt';
+        const streamId = typeof msg.streamId === 'string' && msg.streamId ? msg.streamId : 'default';
+        if (role !== 'encrypt') {
+          throw new Error(`Invalid role in renew_lease: ${String(role)}.`);
+        }
+        const proc = getOrCreateProcessor(
+          role,
+          streamId,
+          msg.replayWindowSize ?? SFRAME_DEFAULT_REPLAY_WINDOW,
+        );
+        const stats = proc.renewLease(msg.ttlMs);
         reply({ type: 'ack', ok: true, stats });
         return;
       }

@@ -1068,6 +1068,7 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
     };
     let serverEpoch = 0;
     let serverRequiredEpoch = 0;
+    const serverInstanceId = '11'.repeat(16);
     const serverRevokes = [];
     lstWs.onClientSend = msg => {
       if (msg.type === 'sframe_key_req') void relayReq(msg);
@@ -1076,12 +1077,26 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
       if (msg.type === 'sframe_sync_req') {
         pubWs.deliver({
           type: 'sframe_sync',
+          seq: msg.seq,
           streams: [{
             device: '/dev/snd/alice',
             stream_id: micOffer.sframe.stream_id,
+            stream_instance_id: serverInstanceId,
             key_epoch: serverEpoch,
             required_key_epoch: serverRequiredEpoch,
             sframe_suite: '0x0005',
+          }],
+        });
+      } else if (msg.type === 'ping') {
+        pubWs.deliver({
+          type: 'pong',
+          seq: msg.seq,
+          sframe_epochs: [{
+            device: '/dev/snd/alice',
+            stream_id: micOffer.sframe.stream_id,
+            stream_instance_id: serverInstanceId,
+            key_epoch: serverEpoch,
+            required_key_epoch: serverRequiredEpoch,
           }],
         });
       } else if (msg.type === 'sframe_revoke') {
@@ -1092,6 +1107,7 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
           ok: true,
           device: '/dev/snd/alice',
           stream_id: micOffer.sframe.stream_id,
+          stream_instance_id: serverInstanceId,
           key_epoch: serverEpoch,
           required_key_epoch: serverRequiredEpoch,
         });
@@ -1107,16 +1123,18 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
             ok: true,
             device: '/dev/snd/alice',
             stream_id: micOffer.sframe.stream_id,
+            stream_instance_id: serverInstanceId,
             key_epoch: serverEpoch,
             required_key_epoch: serverRequiredEpoch,
           });
-          lstWs.deliver({ ...msg, device: '/dev/snd/alice', required_key_epoch: serverRequiredEpoch });
+          lstWs.deliver({ ...msg, device: '/dev/snd/alice', stream_instance_id: serverInstanceId, required_key_epoch: serverRequiredEpoch });
         } else {
           pubWs.deliver({
             type: 'sframe_rekey_ack',
             ok: false,
             device: '/dev/snd/alice',
             stream_id: micOffer.sframe.stream_id,
+            stream_instance_id: serverInstanceId,
             key_epoch: serverEpoch,
             required_key_epoch: serverRequiredEpoch,
             error: 'stale epoch',
@@ -1124,6 +1142,18 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
         }
       }
     };
+    // Deliver authoritative initial `sframe_sync` pinning `stream_instance_id`.
+    pubWs.deliver({
+      type: 'sframe_sync',
+      streams: [{
+        device: '/dev/snd/alice',
+        stream_id: micOffer.sframe.stream_id,
+        stream_instance_id: serverInstanceId,
+        key_epoch: serverEpoch,
+        required_key_epoch: serverRequiredEpoch,
+        sframe_suite: '0x0005',
+      }],
+    });
     // Deliver the initial queued sframe_key_req already sent by lstWs.
     for (const msg of lstWs.sent) {
       if (msg.type === 'sframe_key_req') await relayReq(msg);
@@ -1150,6 +1180,7 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
       type: 'sframe_acl_changed',
       device: '/dev/snd/alice',
       stream_id: micOffer.sframe.stream_id,
+      stream_instance_id: serverInstanceId,
       key_epoch: 0,
       required_key_epoch: 1,
     });
@@ -1611,6 +1642,7 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
 
     // Server delivers `sframe_sync` with missed revocation (`required_key_epoch: 3`).
     // Hold `sframe_rekey_ack` briefly to prove sender STAYS paused until server confirms!
+    const pubInstanceId = '22'.repeat(16);
     let sawRekey3 = null;
     pubWs2.onClientSend = msg => {
       if (msg.type === 'sframe_rekey') sawRekey3 = msg;
@@ -1620,12 +1652,14 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
       streams: [{
         device: '/dev/snd/alice',
         stream_id: offerEv.sframe.stream_id,
+        stream_instance_id: pubInstanceId,
         key_epoch: 0,
         required_key_epoch: 3,
         sframe_suite: '0x0005',
       }],
     });
     await waitCond(() => sawRekey3 && sawRekey3.key_epoch === 3);
+    assert.equal(sawRekey3.stream_instance_id, pubInstanceId, 'outbound sframe_rekey must carry pinned stream_instance_id');
     assert.equal((await pubBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true, 'must stay paused before server sframe_rekey_ack');
     await pubWriter.write(makeFrame(enc.encode('must-drop-before-ack')));
     await new Promise(r => setTimeout(r, 20));
@@ -1637,6 +1671,7 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
       ok: true,
       device: '/dev/snd/alice',
       stream_id: offerEv.sframe.stream_id,
+      stream_instance_id: pubInstanceId,
       key_epoch: 3,
       required_key_epoch: 3,
     });
@@ -1653,6 +1688,7 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
       type: 'sframe_acl_changed',
       device: '/dev/snd/alice',
       stream_id: offerEv.sframe.stream_id,
+      stream_instance_id: pubInstanceId,
       key_epoch: 3,
       required_key_epoch: 4,
     });
@@ -1830,6 +1866,634 @@ test('B2, B3, and H7 in createHostMediaBroker: pause-on-disconnect/reconcile, pe
     assert.equal((await h7Broker.getSFrameStats('/dev/snd/b3')).retainedKeyCount, 1);
     h7Broker.resetAll();
   } finally {
+    restore();
+  }
+});
+
+test('B2 (processor): encrypt heartbeat lease fails closed on expiry and mid-await until renewed', async () => {
+  let fakeNow = 1000;
+  let releaseEncrypt = null;
+  const slowCrypto = {
+    getRandomValues: buf => globalThis.crypto.getRandomValues(buf),
+    subtle: {
+      importKey: (...a) => globalThis.crypto.subtle.importKey(...a),
+      deriveKey: (...a) => globalThis.crypto.subtle.deriveKey(...a),
+      deriveBits: (...a) => globalThis.crypto.subtle.deriveBits(...a),
+      encrypt: (...a) => new Promise((resolve, reject) => {
+        releaseEncrypt = () => globalThis.crypto.subtle.encrypt(...a).then(resolve, reject);
+      }),
+    },
+  };
+  const proc = createSFrameProcessor({
+    role: 'encrypt',
+    streamId: '/dev/snd/lease#1',
+    cryptoApi: slowCrypto,
+    now: () => fakeNow,
+  });
+  const k0 = generateSFrameEpochKey();
+  await proc.setEncryptKey({ baseKey: k0.baseKey, kid: k0.kid, epoch: 0 });
+  proc.renewLease(500); // expires at 1500
+  assert.equal(proc.getStats().leaseExpired, false);
+  assert.equal(proc.getStats().pausedForRekey, false);
+
+  // Frame started before expiry, lease expires mid-await -> MUST drop fail-closed!
+  const out = [];
+  const pMid = proc.transformFrame(makeFrame(enc.encode('mid-lease-expire')), { enqueue: f => out.push(f) });
+  await new Promise(r => setTimeout(r, 10));
+  fakeNow = 1500;
+  assert.equal(proc.getStats().leaseExpired, true);
+  assert.equal(proc.getStats().pausedForRekey, true);
+  releaseEncrypt();
+  await pMid;
+  assert.equal(out.length, 0);
+  assert.equal(proc.getStats().droppedLeaseExpired, 1);
+
+  // Frame submitted while lease is expired -> dropped immediately without invoking subtle.encrypt.
+  await proc.transformFrame(makeFrame(enc.encode('after-lease-expire')), { enqueue: f => out.push(f) });
+  assert.equal(out.length, 0);
+  assert.equal(proc.getStats().droppedLeaseExpired, 2);
+  assert.equal(proc.getStats().droppedPausedForRekey, 2);
+
+  // Renew lease -> outbound encryption resumes!
+  proc.renewLease(500);
+  assert.equal(proc.getStats().leaseExpired, false);
+  const pOk = proc.transformFrame(makeFrame(enc.encode('after-renew')), { enqueue: f => out.push(f) });
+  await new Promise(r => setTimeout(r, 10));
+  releaseEncrypt();
+  await pOk;
+  assert.equal(out.length, 1);
+  assert.equal(proc.getStats().encryptedFrames, 1);
+});
+
+test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recovery, lease timeout, and subject-keyed listeners', async () => {
+  resetPqcTunnelLoaderForTests();
+  const pqc = await loadPqcTunnel();
+  const { createHostMediaBroker } = await import('../web/gui/media-broker.js');
+
+  const savedGlobals = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    WebSocket: globalThis.WebSocket,
+    RTCPeerConnection: globalThis.RTCPeerConnection,
+    RTCRtpScriptTransform: globalThis.RTCRtpScriptTransform,
+    RTCRtpSender: globalThis.RTCRtpSender,
+    RTCRtpReceiver: globalThis.RTCRtpReceiver,
+    MediaStream: globalThis.MediaStream,
+    navigator: globalThis.navigator,
+    CustomEvent: globalThis.CustomEvent,
+  };
+  const restore = () => {
+    for (const [k, v] of Object.entries(savedGlobals)) {
+      if (v === undefined) delete globalThis[k];
+      else Object.defineProperty(globalThis, k, { value: v, configurable: true, writable: true });
+    }
+  };
+
+  const sockets = [];
+  const createdTransforms = [];
+  class FakeWebSocket {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSED = 3;
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      this.sent = [];
+      this.rawSent = [];
+      this.routeId = String(sockets.length + 1).padStart(32, '0');
+      sockets.push(this);
+      queueMicrotask(() => {
+        if (this.readyState === FakeWebSocket.OPEN) this.onopen?.();
+      });
+    }
+    send(data) {
+      this.rawSent.push(data);
+      const parsed = JSON.parse(data);
+      this.sent.push(parsed);
+      this.onClientSend?.(parsed);
+    }
+    deliver(obj) {
+      this.onmessage?.({ data: typeof obj === 'string' ? obj : JSON.stringify(obj) });
+    }
+    close() {
+      if (this.readyState === FakeWebSocket.CLOSED) return;
+      this.readyState = FakeWebSocket.CLOSED;
+      this.onclose?.();
+    }
+  }
+  class FakeWorker {
+    constructor() {
+      this.scope = {
+        postMessage: msg => queueMicrotask(() => this.onmessage?.({ data: msg })),
+      };
+      this.handlers = installSFrameWorkerHandlers(this.scope);
+    }
+    postMessage(msg) {
+      queueMicrotask(() => this.scope.onmessage?.({ data: msg }));
+    }
+    terminate() { this.terminated = true; }
+  }
+  class FakeRTCRtpScriptTransform {
+    constructor(worker, options) {
+      this.worker = worker;
+      this.options = options;
+      this.inStream = new TransformStream();
+      this.outStream = new TransformStream();
+      createdTransforms.push(this);
+      worker.scope.onrtctransform({
+        transformer: {
+          options,
+          readable: this.inStream.readable,
+          writable: this.outStream.writable,
+        },
+      });
+    }
+  }
+  const fakeSdp = 'v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\n';
+  class FakeRTCPeerConnection {
+    constructor() {
+      this.connectionState = 'connected';
+      this._transceivers = [];
+      this.localDescription = null;
+      this.remoteDescription = null;
+    }
+    addTransceiver(track) {
+      const tx = { mid: '0', sender: { track, transform: null }, receiver: { track: null, transform: null }, setCodecPreferences() {} };
+      this._transceivers.push(tx);
+      return tx;
+    }
+    getTransceivers() { return this._transceivers; }
+    async createOffer() { return { type: 'offer', sdp: fakeSdp }; }
+    async setLocalDescription(desc) { this.localDescription = desc; }
+    async setRemoteDescription(desc) { this.remoteDescription = desc; }
+    addEventListener() {}
+    close() { this.connectionState = 'closed'; }
+  }
+  const waitCond = async (fn, label = 'condition') => {
+    for (let i = 0; i < 100; i++) {
+      const v = await fn();
+      if (v) return v;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    throw new Error(`Timed out waiting for ${label}`);
+  };
+
+  const createdBrokers = [];
+  const trackBroker = b => { createdBrokers.push(b); return b; };
+  try {
+    Object.defineProperty(globalThis, 'CustomEvent', {
+      value: class { constructor(type, init) { this.type = type; this.detail = init?.detail; } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'window', { value: { dispatchEvent() {} }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'document', {
+      value: { getElementById: () => null, createElement: () => ({ play: async () => {}, remove() {}, srcObject: null }), body: { append() {} } },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(globalThis, 'location', { value: { protocol: 'https:', host: 'os.test', pathname: '/' }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'WebSocket', { value: FakeWebSocket, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCPeerConnection', { value: FakeRTCPeerConnection, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCRtpScriptTransform', { value: FakeRTCRtpScriptTransform, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'MediaStream', { value: class { constructor(tracks) { this.tracks = tracks; } }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCRtpSender', { value: { getCapabilities: () => ({ codecs: [{ mimeType: 'audio/opus' }] }) }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'RTCRtpReceiver', { value: { getCapabilities: () => ({ codecs: [{ mimeType: 'audio/opus' }] }) }, configurable: true, writable: true });
+    Object.defineProperty(globalThis, 'navigator', {
+      value: {
+        mediaDevices: {
+          getUserMedia: async () => ({
+            getAudioTracks: () => [{ kind: 'audio', addEventListener() {}, stop() {} }],
+            getTracks: () => [{ stop() {} }],
+          }),
+        },
+      },
+      configurable: true,
+      writable: true,
+    });
+
+    // --- B2.1: Replacement stream on the SAME /dev/snd/* device name can NEVER unpause old publisher ---
+    const b2Errors = [];
+    const b2Evs = [];
+    const oldBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => b2Evs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: d => b2Errors.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      pqcTunnelLoader: async () => pqc,
+    }));
+    const oldInst = 'aa'.repeat(16);
+    const replacementInst = 'bb'.repeat(16);
+    oldBroker.setCloudSignedIn(true);
+    const oldWs1 = sockets[sockets.length - 1];
+    await oldBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/alice' },
+    });
+    const oldOffer = b2Evs.find(e => e.event === 'mic_offer');
+    await oldBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 2,
+      control: {
+        action: 'capture_mic_answer',
+        stream_id: '/dev/snd/alice',
+        answer_sdp: fakeSdp,
+        stream_instance_id: oldInst,
+      },
+    });
+    const oldTx = createdTransforms[createdTransforms.length - 1];
+    const oldWriter = oldTx.inStream.writable.getWriter();
+
+    // Disconnect old publisher -> paused fail-closed.
+    oldWs1.close();
+    await waitCond(async () => (await oldBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey === true, 'old paused');
+
+    // Reconnect and deliver `sframe_sync` showing a replacement stream on the SAME device name (and even same stream_id)
+    // with a DIFFERENT `stream_instance_id`. Old publisher MUST stay permanently paused and zero its key!
+    oldBroker.reconnectIfCloudSignedIn();
+    const oldWs2 = sockets[sockets.length - 1];
+    oldWs2.deliver({
+      type: 'sframe_sync',
+      streams: [{
+        device: '/dev/snd/alice',
+        stream_id: oldOffer.sframe.stream_id,
+        stream_instance_id: replacementInst,
+        key_epoch: 0,
+        required_key_epoch: 0,
+        sframe_suite: '0x0005',
+      }],
+    });
+    await waitCond(() => b2Errors.some(e => e.reason === 'stream_instance_replaced'), 'replaced error');
+    // Even if a subsequent spoofed/late sync or pong with oldInst arrives, superseded publisher NEVER unpauses!
+    oldWs2.deliver({
+      type: 'pong',
+      sframe_epochs: [{
+        device: '/dev/snd/alice',
+        stream_id: oldOffer.sframe.stream_id,
+        stream_instance_id: oldInst,
+        key_epoch: 0,
+        required_key_epoch: 0,
+      }],
+    });
+    await oldWriter.write(makeFrame(enc.encode('must-stay-permanently-paused')));
+    await new Promise(r => setTimeout(r, 25));
+    const supStats = await oldBroker.getSFrameStats('/dev/snd/alice');
+    assert.equal(supStats.pausedForRekey, true);
+    assert.equal(supStats.hasKey, false, 'superseded publisher must clear encrypt key');
+    assert.equal(supStats.encryptedFrames, 0);
+    assert.ok(supStats.droppedPausedForRekey >= 1);
+    await assert.rejects(() => oldBroker.rekeyLiveSound('/dev/snd/alice'), /superseded/i);
+    oldBroker.setCloudSignedIn(false);
+    oldBroker.resetAll();
+
+    // Also verify replacement stream with a DIFFERENT stream_id on the SAME device name BEFORE initial pin fails closed!
+    const prePinErrs = [];
+    const prePinBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: () => {},
+      sendSessionEvent: () => {},
+      onSFrameError: d => prePinErrs.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      pqcTunnelLoader: async () => pqc,
+    }));
+    prePinBroker.setCloudSignedIn(true);
+    const ppWs1 = sockets[sockets.length - 1];
+    await prePinBroker.handleMediaControl({
+      surface_id: 1,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/alice' },
+    });
+    ppWs1.close();
+    await waitCond(async () => (await prePinBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey === true, 'prepin paused');
+    prePinBroker.reconnectIfCloudSignedIn();
+    const ppWs2 = sockets[sockets.length - 1];
+    ppWs2.deliver({
+      type: 'sframe_sync',
+      streams: [{
+        device: '/dev/snd/alice',
+        stream_id: '/dev/snd/alice#replacement999',
+        stream_instance_id: replacementInst,
+        key_epoch: 0,
+        required_key_epoch: 0,
+        sframe_suite: '0x0005',
+      }],
+    });
+    await waitCond(() => prePinErrs.some(e => e.reason === 'stream_instance_replaced'), 'prepin replaced');
+    assert.equal((await prePinBroker.getSFrameStats('/dev/snd/alice')).pausedForRekey, true);
+    prePinBroker.setCloudSignedIn(false);
+    prePinBroker.resetAll();
+
+    // --- B2.2: Dropped ACL push on open WebSocket recovered via periodic heartbeat `pong` + lease timeout ---
+    const hbErrs = [];
+    const hbEvs = [];
+    const hbInst = 'cc'.repeat(16);
+    let hbServerEpoch = 0;
+    let hbServerRequired = 0;
+    let answerPings = true;
+    const hbBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => hbEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: d => hbErrs.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeHeartbeatIntervalMs: 40,
+      sframeHeartbeatLeaseMs: 130,
+      pqcTunnelLoader: async () => pqc,
+    }));
+    hbBroker.setCloudSignedIn(true);
+    const hbWs = sockets[sockets.length - 1];
+    let hbStreamId = null;
+    hbWs.onClientSend = msg => {
+      if (msg.type === 'ping' && answerPings && hbStreamId) {
+        hbWs.deliver({
+          type: 'pong',
+          seq: msg.seq,
+          sframe_epochs: [{
+            stream_id: hbStreamId,
+            stream_instance_id: hbInst,
+            required_key_epoch: hbServerRequired,
+          }],
+        });
+      } else if (msg.type === 'sframe_sync_req' && hbStreamId) {
+        hbWs.deliver({
+          type: 'sframe_sync',
+          seq: msg.seq,
+          streams: [{
+            device: '/dev/snd/hb',
+            stream_id: hbStreamId,
+            stream_instance_id: hbInst,
+            key_epoch: hbServerEpoch,
+            required_key_epoch: hbServerRequired,
+            sframe_suite: '0x0005',
+          }],
+        });
+      } else if (msg.type === 'sframe_rekey' && msg.stream_instance_id === hbInst) {
+        hbServerEpoch = msg.key_epoch;
+        hbWs.deliver({
+          type: 'sframe_rekey_ack',
+          ok: true,
+          device: '/dev/snd/hb',
+          stream_id: hbStreamId,
+          stream_instance_id: hbInst,
+          key_epoch: hbServerEpoch,
+          required_key_epoch: hbServerRequired,
+        });
+      }
+    };
+    await hbBroker.handleMediaControl({
+      surface_id: 2,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/hb' },
+    });
+    hbStreamId = hbEvs.find(e => e.event === 'mic_offer').sframe.stream_id;
+    await hbBroker.handleMediaControl({
+      surface_id: 2,
+      request_id: 2,
+      control: { action: 'capture_mic_answer', stream_id: '/dev/snd/hb', answer_sdp: fakeSdp, stream_instance_id: hbInst },
+    });
+    const hbTx = createdTransforms[createdTransforms.length - 1];
+    const hbWriter = hbTx.inStream.writable.getWriter();
+    const hbReader = hbTx.outStream.readable.getReader();
+
+    // Stale pre-publish pong with seq = 0 and empty sframe_epochs MUST NOT supersede!
+    hbWs.deliver({ type: 'pong', seq: 0, sframe_epochs: [] });
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal((await hbBroker.getSFrameStats('/dev/snd/hb')).pausedForRekey, false);
+
+    // Simulate a DROPPED `sframe_acl_changed` push on the OPEN WebSocket: bump server required epoch silently!
+    hbServerRequired = 2;
+    // Next periodic heartbeat `pong` detects required_key_epoch=2 and auto-rotates to epoch 2!
+    await waitCond(async () => {
+      const st = await hbBroker.getSFrameStats('/dev/snd/hb');
+      return st?.activeEpoch === 2 && st.pausedForRekey === false ? st : null;
+    }, 'heartbeat pong epoch rotation');
+    assert.equal(hbServerEpoch, 2);
+
+    // Stop answering pings (and send bare string "pong" + epoch-less JSON pong which MUST NOT renew lease!).
+    answerPings = false;
+    hbWs.deliver('pong');
+    hbWs.deliver({ type: 'pong' });
+    await waitCond(() => hbErrs.some(e => e.reason === 'heartbeat_lease_expired'), 'heartbeat lease expiry');
+    const expiredStats = await hbBroker.getSFrameStats('/dev/snd/hb');
+    assert.equal(expiredStats.pausedForRekey, true, 'expired heartbeat lease must pause sender fail-closed');
+    const encBeforeLeaseDrop = expiredStats.encryptedFrames;
+    await hbWriter.write(makeFrame(enc.encode('dropped-during-expired-lease')));
+    await new Promise(r => setTimeout(r, 25));
+    const afterDropStats = await hbBroker.getSFrameStats('/dev/snd/hb');
+    assert.equal(afterDropStats.encryptedFrames, encBeforeLeaseDrop);
+    assert.ok(afterDropStats.droppedPausedForRekey >= 1);
+
+    // Resume heartbeat pongs -> publisher renews lease and resumes encrypting!
+    answerPings = true;
+    await waitCond(async () => (await hbBroker.getSFrameStats('/dev/snd/hb')).pausedForRekey === false, 'lease recovery');
+    await hbWriter.write(makeFrame(enc.encode('resumed-after-pong')));
+    const resumedFrame = await hbReader.read();
+    assert.equal(resumedFrame.done, false);
+
+    // Mismatched stream_instance_id on sframe_rekey_ack keeps publisher permanently paused!
+    hbWs.deliver({
+      type: 'sframe_rekey_ack',
+      ok: true,
+      device: '/dev/snd/hb',
+      stream_id: hbStreamId,
+      stream_instance_id: 'dd'.repeat(16),
+      key_epoch: 9,
+      required_key_epoch: 9,
+    });
+    await waitCond(() => hbErrs.some(e => e.reason === 'stream_instance_replaced'), 'rekey_ack mismatch');
+    assert.equal((await hbBroker.getSFrameStats('/dev/snd/hb')).pausedForRekey, true);
+    hbBroker.setCloudSignedIn(false);
+    hbBroker.resetAll();
+
+    // --- H8: Authoritative subject-keyed active listeners, collision safety, non-eviction, fail-closed revoke ---
+    const h8Errs = [];
+    const h8Evs = [];
+    const h8Inst = 'ee'.repeat(16);
+    let h8Epoch = 0;
+    let h8Required = 0;
+    const h8Revokes = [];
+    const h8Broker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => h8Evs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: d => h8Errs.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeMaxTrackedListeners: 3,
+      pqcTunnelLoader: async () => pqc,
+    }));
+    h8Broker.setCloudSignedIn(true);
+    const h8Ws = sockets[sockets.length - 1];
+    let h8StreamId = null;
+    h8Ws.onClientSend = msg => {
+      if (msg.type === 'sframe_sync_req' && h8StreamId) {
+        h8Ws.deliver({
+          type: 'sframe_sync',
+          seq: msg.seq,
+          streams: [{
+            device: '/dev/snd/room',
+            stream_id: h8StreamId,
+            stream_instance_id: h8Inst,
+            key_epoch: h8Epoch,
+            required_key_epoch: h8Required,
+            sframe_suite: '0x0005',
+          }],
+        });
+      } else if (msg.type === 'sframe_revoke') {
+        // Server enforces authoritative subject presence (no ID-only rules!).
+        const hasAuth = (typeof msg.subject_uid === 'number' && msg.subject_uid !== 65534)
+          || (typeof msg.subject_session === 'string' && msg.subject_session.length > 0)
+          || (typeof msg.subject_route === 'string' && msg.subject_route.length > 0);
+        assert.equal(hasAuth, true, 'client must NEVER send an ID-only sframe_revoke');
+        h8Revokes.push(msg);
+        h8Required = Math.max(h8Required, h8Epoch) + 1;
+        h8Ws.deliver({
+          type: 'sframe_revoke_ack',
+          ok: true,
+          device: '/dev/snd/room',
+          stream_id: h8StreamId,
+          stream_instance_id: h8Inst,
+          key_epoch: h8Epoch,
+          required_key_epoch: h8Required,
+        });
+      } else if (msg.type === 'sframe_rekey') {
+        assert.ok(msg.key_epoch >= h8Required, `rekey epoch ${msg.key_epoch} must be >= required ${h8Required}`);
+        h8Epoch = msg.key_epoch;
+        h8Ws.deliver({
+          type: 'sframe_rekey_ack',
+          ok: true,
+          device: '/dev/snd/room',
+          stream_id: h8StreamId,
+          stream_instance_id: h8Inst,
+          key_epoch: h8Epoch,
+          required_key_epoch: h8Required,
+        });
+      }
+    };
+    await h8Broker.handleMediaControl({
+      surface_id: 3,
+      request_id: 1,
+      control: { action: 'capture_mic_offer', stream_id: '/dev/snd/room' },
+    });
+    h8StreamId = h8Evs.find(e => e.event === 'mic_offer').sframe.stream_id;
+    await h8Broker.handleMediaControl({
+      surface_id: 3,
+      request_id: 2,
+      control: { action: 'capture_mic_answer', stream_id: '/dev/snd/room', answer_sdp: fakeSdp, stream_instance_id: h8Inst },
+    });
+    const kem = pqc.ml_kem_1024_generate_keypair();
+    const mkKeyReq = ({ listenerId, uid, session, route, user, isGuest = false, badPk = false }) => ({
+      type: 'sframe_key_req',
+      device: '/dev/snd/room',
+      stream_id: h8StreamId,
+      stream_instance_id: h8Inst,
+      listener_id: listenerId,
+      route_id: route,
+      subject_uid: uid,
+      subject_session: session,
+      subject_route: route,
+      requester_uid: uid,
+      requester_user: user,
+      is_guest: isGuest,
+      key_binding: isGuest ? 'guest_ephemeral' : 'session_ephemeral',
+      ml_kem_1024_pk_b64: badPk ? 'not-valid-base64!!!' : encodeBase64Url(kem.ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    });
+
+    const routeAlice = 'a1'.repeat(16);
+    const routeMallory = 'b2'.repeat(16);
+    const routeCarol = 'c3'.repeat(16);
+    const routeDave = 'd4'.repeat(16);
+    const sessAlice = '1a'.repeat(24);
+    const sessMallory = '2b'.repeat(24);
+    const sessCarol = '3c'.repeat(24);
+    const sessDave = '4d'.repeat(24);
+
+    // 1. Alice (1002) and Mallory (1003) submit the EXACT SAME colliding listener_id ('shared-tab')!
+    h8Ws.deliver(mkKeyReq({ listenerId: 'shared-tab', uid: 1002, session: sessAlice, route: routeAlice, user: 'alice' }));
+    h8Ws.deliver(mkKeyReq({ listenerId: 'shared-tab', uid: 1003, session: sessMallory, route: routeMallory, user: 'mallory' }));
+    await waitCond(() => h8Broker.getLiveSoundListeners('/dev/snd/room').length === 2, 'two colliding subjects');
+    const tracked = h8Broker.getLiveSoundListeners('/dev/snd/room');
+    assert.deepEqual(tracked.map(t => t.subject_uid).sort((a, b) => a - b), [1002, 1003]);
+
+    // 2. Malformed/unauthenticated spam NEVER evicts active granted subjects!
+    for (let i = 0; i < 20; i++) {
+      h8Ws.deliver(mkKeyReq({
+        listenerId: `spam-${i}`,
+        uid: 2000 + i,
+        session: null,
+        route: String(i + 100).padStart(32, 'f'),
+        user: `spam${i}`,
+        badPk: true,
+      }));
+    }
+    await new Promise(r => setTimeout(r, 20));
+    assert.equal(h8Broker.getLiveSoundListeners('/dev/snd/room').length, 2);
+
+    // 3. Capacity cap (3) allows Carol (1004), then FAILS CLOSED on Dave (1005) WITHOUT evicting Alice/Mallory/Carol!
+    h8Ws.deliver(mkKeyReq({ listenerId: 'carol-1', uid: 1004, session: sessCarol, route: routeCarol, user: 'carol' }));
+    await waitCond(() => h8Broker.getLiveSoundListeners('/dev/snd/room').length === 3, 'carol granted');
+    // Carol rotates display tag to 'carol-2' -> updates existing subject entry (does NOT consume a 4th slot!).
+    h8Ws.deliver(mkKeyReq({ listenerId: 'carol-2', uid: 1004, session: sessCarol, route: routeCarol, user: 'carol' }));
+    await waitCond(() => {
+      const c = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1004);
+      return c?.listener_ids.includes('carol-2');
+    }, 'carol second tag');
+    const grantsBeforeDave = h8Ws.sent.filter(m => m.type === 'sframe_key_grant').length;
+    h8Ws.deliver(mkKeyReq({ listenerId: 'dave-1', uid: 1005, session: sessDave, route: routeDave, user: 'dave' }));
+    await waitCond(() => h8Errs.some(e => e.reason === 'listener_capacity_exceeded'), 'dave denied at cap');
+    assert.equal(h8Ws.sent.filter(m => m.type === 'sframe_key_grant').length, grantsBeforeDave, '4th subject must not get grant');
+    assert.deepEqual(
+      h8Broker.getLiveSoundListeners('/dev/snd/room').map(t => t.subject_uid).sort((a, b) => a - b),
+      [1002, 1003, 1004],
+      'active granted subjects must NEVER be silently evicted',
+    );
+
+    // 4. Revoke Mallory by authoritative subject handle (even though handle includes colliding display listener_id 'shared-tab')!
+    const malloryHandle = h8Broker.getLiveSoundListeners('/dev/snd/room').find(x => x.subject_uid === 1003);
+    const revMallory = await h8Broker.revokeLiveSoundListener('/dev/snd/room', malloryHandle);
+    assert.equal(revMallory.epoch, 1);
+    assert.equal(h8Revokes.length, 1);
+    assert.equal(h8Revokes[0].subject_uid, 1003);
+    assert.equal(h8Revokes[0].stream_instance_id, h8Inst);
+
+    // Alice STILL receives epoch 1 grant using 'shared-tab' (no collateral DoS from colliding display ID)!
+    h8Ws.deliver(mkKeyReq({ listenerId: 'shared-tab', uid: 1002, session: sessAlice, route: routeAlice, user: 'alice' }));
+    await waitCond(() => h8Ws.sent.some(m => m.type === 'sframe_key_grant' && m.route_id === routeAlice && m.key_epoch === 1), 'alice allowed');
+    // Mallory with fresh listener_id is BLOCKED!
+    const grantsBeforeMal = h8Ws.sent.filter(m => m.type === 'sframe_key_grant').length;
+    h8Ws.deliver(mkKeyReq({ listenerId: 'mallory-fresh', uid: 1003, session: '99'.repeat(24), route: '99'.repeat(16), user: 'mallory' }));
+    await new Promise(r => setTimeout(r, 25));
+    assert.equal(h8Ws.sent.filter(m => m.type === 'sframe_key_grant').length, grantsBeforeMal);
+
+    // 5. Convenience string revocation fails closed on unknown / display-only / bare fallback guest (0 sframe_revoke sent!).
+    const revCountBeforeBad = h8Revokes.length;
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 'does-not-exist'), /authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { listener_id: 'does-not-exist' }), /authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', { subject_uid: 65534 }), /authoritative/i);
+    await assert.rejects(() => h8Broker.revokeLiveSoundListener('/dev/snd/room', 65534), /65534/);
+    assert.equal(h8Revokes.length, revCountBeforeBad, 'failed revocations must send ZERO sframe_revoke messages');
+
+    // 6. Now Dave joins (slot freed after Mallory revoked) and collides with Alice's 'shared-tab';
+    //    string revocation of 'shared-tab' resolves & revokes BOTH Alice (1002) AND Dave (1005) atomically!
+    h8Ws.deliver(mkKeyReq({ listenerId: 'shared-tab', uid: 1005, session: sessDave, route: routeDave, user: 'dave' }));
+    await waitCond(() => h8Broker.getLiveSoundListeners('/dev/snd/room').some(x => x.subject_uid === 1005), 'dave joined');
+    const revBoth = await h8Broker.revokeLiveSoundListener('/dev/snd/room', 'shared-tab');
+    assert.equal(revBoth.epoch, 3, 'two colliding revokes advance epoch from 1 to 3 cleanly in one shot');
+    const latestTwoUids = h8Revokes.slice(-2).map(r => r.subject_uid).sort((a, b) => a - b);
+    assert.deepEqual(latestTwoUids, [1002, 1005]);
+
+    // 7. Carol (who renamed carol-1 -> carol-2) can still be revoked via earlier observed tag 'carol-1'!
+    const revCarol = await h8Broker.revokeLiveSoundListener('/dev/snd/room', 'carol-1');
+    assert.equal(revCarol.epoch, 4);
+    assert.equal(h8Revokes[h8Revokes.length - 1].subject_uid, 1004);
+    assert.equal(h8Broker.getLiveSoundListeners('/dev/snd/room').length, 0);
+
+    h8Broker.setCloudSignedIn(false);
+    h8Broker.resetAll();
+  } finally {
+    for (const b of createdBrokers) {
+      try { b.setCloudSignedIn(false); } catch {}
+      try { b.resetAll(); } catch {}
+    }
     restore();
   }
 });

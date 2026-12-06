@@ -312,7 +312,7 @@ impl DurableObject for OsAuthority {
         let reply = api::handle(&mut req, &self.env, &self.state).await?;
         if maybe_fs_mut {
             let _ = transact(&self.state, |db| {
-                let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+                let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
                 ((), bumped)
             });
         }
@@ -476,7 +476,7 @@ impl OsAuthority {
         let (uid, sid, sync_streams) = transact(&self.state, {
             let key = key.clone();
             move |db| {
-                let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+                let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
                 let id = auth::identity_of(db, key.as_deref(), guest.as_deref()).id;
                 let sid = auth::sid(db, key.as_deref(), guest.as_deref());
                 let uid = Some(id).filter(|id| !is_guest_id(*id));
@@ -507,11 +507,9 @@ impl OsAuthority {
             .to_string(),
         );
         self.broadcast();
-        if self.state.get_websocket_auto_response().is_none()
-            && let Ok(ping) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
-        {
-            self.state.set_websocket_auto_response(&ping);
-        }
+        // Do NOT register a static ("ping", "pong") auto-response here: `/api/events` heartbeats
+        // must wake `heard()` so every `pong` reconciles `acl_fingerprint` and carries authoritative
+        // `sframe_epochs` for live published streams (`/api/ws/channels` answers `"ping"` inline).
         Response::from_websocket(pair.client)
     }
     /// Tell the listening pages what changed in the directories their sessions watch (inotify),
@@ -629,18 +627,27 @@ impl OsAuthority {
                 let theirs = match &whom {
                     db::Told::Namespace(ns) => line.ns.as_deref() == Some(ns.as_str()),
                 };
-                if theirs {
-                    let _ = ws.send_with_str(message.to_string());
+                if theirs && ws.send_with_str(message.to_string()).is_err()
+                    && message.get("type").and_then(serde_json::Value::as_str)
+                        == Some("sframe_acl_changed")
+                {
+                    let _ = ws.close(Some(1011), Some("sframe_acl_notify_failed"));
                 }
             }
         }
     }
     /// What a page says on its OS events line:
+    /// - `"ping"` or `{"type": "ping", "seq"?: u64}` to receive an authoritative `pong` with
+    ///   reconciled `sframe_epochs` for every live stream published by this socket.
     /// - `{"follow": ["/dev/snd/NAME", ...]}` to track live audio device lifecycle & SFrame metadata.
-    /// - `{"type": "sframe_key_req" | "sframe_key_grant" | "sframe_rekey", ...}` for authenticated
-    ///   ML-KEM-1024 / ML-DSA-87 RFC 9605 SFrame `0x0005` key distribution and epoch rotation.
+    /// - `{"type": "sframe_key_req" | "sframe_key_grant" | "sframe_rekey" | "sframe_revoke" | "sframe_sync_req", ...}`
+    ///   for authenticated ML-KEM-1024 / ML-DSA-87 RFC 9605 SFrame `0x0005` key distribution and epoch rotation.
     /// Application-level rooms/presentations use `/api/ws/channels`.
     fn heard(&self, from: &WebSocket, text: &str) {
+        if text == "ping" {
+            self.handle_heartbeat_ping(from, None);
+            return;
+        }
         if text.len() > dev::snd::SFRAME_EVENT_MAX_BYTES {
             return;
         }
@@ -657,12 +664,14 @@ impl OsAuthority {
             self.handle_follow(from, names);
             return;
         }
+        let seq = val.get("seq").and_then(serde_json::Value::as_u64);
         match val.get("type").and_then(serde_json::Value::as_str) {
+            Some("ping") => self.handle_heartbeat_ping(from, seq),
             Some("sframe_key_req") => self.handle_sframe_key_req(from, &val),
             Some("sframe_key_grant") => self.handle_sframe_key_grant(from, &val),
             Some("sframe_rekey") => self.handle_sframe_rekey(from, &val),
             Some("sframe_revoke") => self.handle_sframe_revoke(from, &val),
-            Some("sframe_sync_req") => self.handle_sframe_sync_req(from),
+            Some("sframe_sync_req") => self.handle_sframe_sync_req(from, seq),
             _ => {}
         }
     }
@@ -696,13 +705,32 @@ impl OsAuthority {
             }
         }
     }
-    fn handle_sframe_sync_req(&self, from: &WebSocket) {
+    fn handle_heartbeat_ping(&self, from: &WebSocket, seq: Option<u64>) {
+        let line = Line::of(from);
+        let sess = line.session.clone();
+        let sid = line.sid.clone();
+        let ns = line.ns.clone();
+        let epochs = transact(&self.state, move |db| {
+            let probe = Line {
+                session: sess,
+                sid: sid.clone(),
+                ..Line::default()
+            };
+            let who = Self::line_identity(db, &probe);
+            let uid = Some(who.id).filter(|id| !is_guest_id(*id));
+            dev::snd::reconcile_heartbeat_epochs(db, uid, sid.as_deref(), ns.as_deref())
+        });
+        if let Ok(epochs) = epochs {
+            let _ = from.send_with_str(dev::snd::build_heartbeat_pong(epochs, seq).to_string());
+        }
+    }
+    fn handle_sframe_sync_req(&self, from: &WebSocket, seq: Option<u64>) {
         let line = Line::of(from);
         let sess = line.session.clone();
         let sid = line.sid.clone();
         let ns = line.ns.clone();
         let streams = transact(&self.state, move |db| {
-            let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
             let probe = Line {
                 session: sess,
                 sid: sid.clone(),
@@ -715,13 +743,14 @@ impl OsAuthority {
             (streams, bumped)
         });
         if let Ok(streams) = streams {
-            let _ = from.send_with_str(
-                serde_json::json!({
-                    "type": "sframe_sync",
-                    "streams": streams,
-                })
-                .to_string(),
-            );
+            let mut reply = serde_json::json!({
+                "type": "sframe_sync",
+                "streams": streams,
+            });
+            if let Some(seq) = seq {
+                reply["seq"] = serde_json::json!(seq);
+            }
+            let _ = from.send_with_str(reply.to_string());
         }
     }
     fn event_sockets(&self) -> Vec<WebSocket> {
@@ -741,7 +770,7 @@ impl OsAuthority {
         let sid = line.sid.clone();
         let asked: Vec<String> = names.into_iter().take(FOLLOWS_MAX).collect();
         let followed = transact(&self.state, move |db| {
-            let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
             let probe = Line {
                 session: key,
                 sid,
@@ -809,7 +838,7 @@ impl OsAuthority {
         let line_sid = line.sid.clone();
         let route_for_tx = route_id.clone();
         let authorized = transact(&self.state, move |db| {
-            let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
             let probe = Line {
                 session: line_session,
                 sid: line_sid,
@@ -861,6 +890,7 @@ impl OsAuthority {
             StaleEpoch {
                 device: String,
                 meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
                 error: String,
             },
         }
@@ -869,13 +899,14 @@ impl OsAuthority {
         };
         let pub_line = Line::of(from);
         let stream_id = grant.stream_id.clone();
+        let req_instance_id = grant.stream_instance_id.clone();
         let grant_epoch = grant.key_epoch;
         let pub_session = pub_line.session.clone();
         let pub_uid = pub_line.uid;
         let pub_sid = pub_line.sid.clone();
         let pub_ns = pub_line.ns.clone();
         let verified = transact(&self.state, move |db| {
-            let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
             let probe = Line {
                 session: pub_session,
                 sid: pub_sid.clone(),
@@ -894,6 +925,12 @@ impl OsAuthority {
                 ) {
                     return None;
                 }
+                let instance_id = dev::snd::media_stream_instance_id(&device);
+                if let Some(ref want) = req_instance_id
+                    && instance_id.as_deref() != Some(want.as_str())
+                {
+                    return None;
+                }
                 let meta = dev::snd::sframe_meta(&device)?;
                 match dev::snd::validate_grant_epoch(&meta, grant_epoch) {
                     Ok(()) => Some(GrantCheck::Ok {
@@ -903,6 +940,7 @@ impl OsAuthority {
                     Err(err) => Some(GrantCheck::StaleEpoch {
                         device: device.name,
                         meta,
+                        instance_id,
                         error: err.to_string(),
                     }),
                 }
@@ -914,6 +952,7 @@ impl OsAuthority {
             Ok(Some(GrantCheck::StaleEpoch {
                 device,
                 meta,
+                instance_id,
                 error,
             })) => {
                 let _ = from.send_with_str(
@@ -921,6 +960,7 @@ impl OsAuthority {
                         "type": "sframe_acl_changed",
                         "device": device,
                         "stream_id": meta.stream_id,
+                        "stream_instance_id": instance_id,
                         "key_epoch": meta.key_epoch,
                         "required_key_epoch": meta.required_key_epoch,
                         "error": error,
@@ -1019,10 +1059,12 @@ impl OsAuthority {
             Updated {
                 device: db::Device,
                 meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
             },
             Rejected {
                 device: String,
                 meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
                 error: String,
             },
         }
@@ -1031,13 +1073,14 @@ impl OsAuthority {
         };
         let pub_line = Line::of(from);
         let stream_id = rekey.stream_id.clone();
+        let req_instance_id = rekey.stream_instance_id.clone();
         let new_epoch = rekey.key_epoch;
         let pub_session = pub_line.session.clone();
         let pub_uid = pub_line.uid;
         let pub_sid = pub_line.sid.clone();
         let pub_ns = pub_line.ns.clone();
         let rotated = transact(&self.state, move |db| {
-            let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
             let probe = Line {
                 session: pub_session,
                 sid: pub_sid.clone(),
@@ -1057,14 +1100,27 @@ impl OsAuthority {
                     return None;
                 }
                 let current = dev::snd::sframe_meta(&device)?;
+                let instance_id = dev::snd::media_stream_instance_id(&device);
+                if let Some(ref want) = req_instance_id
+                    && instance_id.as_deref() != Some(want.as_str())
+                {
+                    return Some(RekeyOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: "stream_instance_id mismatch: stream was replaced".into(),
+                    });
+                }
                 match dev::snd::update_key_epoch(db, &device.name, new_epoch) {
                     Ok(updated) => Some(RekeyOutcome::Updated {
                         device,
                         meta: updated,
+                        instance_id,
                     }),
                     Err(err) => Some(RekeyOutcome::Rejected {
                         device: device.name,
                         meta: current,
+                        instance_id,
                         error: err.to_string(),
                     }),
                 }
@@ -1072,11 +1128,16 @@ impl OsAuthority {
             let commit = bumped || matches!(res, Some(RekeyOutcome::Updated { .. }));
             (res, commit)
         });
-        let (pub_device, updated) = match rotated {
-            Ok(Some(RekeyOutcome::Updated { device, meta })) => (device, meta),
+        let (pub_device, updated, instance_id) = match rotated {
+            Ok(Some(RekeyOutcome::Updated {
+                device,
+                meta,
+                instance_id,
+            })) => (device, meta, instance_id),
             Ok(Some(RekeyOutcome::Rejected {
                 device,
                 meta,
+                instance_id,
                 error,
             })) => {
                 let _ = from.send_with_str(
@@ -1085,6 +1146,7 @@ impl OsAuthority {
                         "ok": false,
                         "device": device,
                         "stream_id": meta.stream_id,
+                        "stream_instance_id": instance_id,
                         "key_epoch": meta.key_epoch,
                         "required_key_epoch": meta.required_key_epoch,
                         "error": error,
@@ -1101,6 +1163,7 @@ impl OsAuthority {
             "ok": true,
             "device": dev_name,
             "stream_id": updated.stream_id,
+            "stream_instance_id": instance_id,
             "key_epoch": updated.key_epoch,
             "required_key_epoch": updated.required_key_epoch,
         })
@@ -1168,6 +1231,7 @@ impl OsAuthority {
             "type": "sframe_rekey",
             "device": dev_name,
             "stream_id": updated.stream_id,
+            "stream_instance_id": instance_id,
             "key_epoch": updated.key_epoch,
             "required_key_epoch": updated.required_key_epoch,
             "reason": rekey.reason,
@@ -1194,27 +1258,56 @@ impl OsAuthority {
         }
     }
     fn handle_sframe_revoke(&self, from: &WebSocket, val: &serde_json::Value) {
-        let Ok(revoke) = dev::snd::validate_sframe_revoke(val) else {
-            let _ = from.send_with_str(
-                serde_json::json!({
-                    "type": "sframe_revoke_ack",
-                    "ok": false,
-                    "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
-                    "error": "invalid sframe_revoke payload",
-                })
-                .to_string(),
-            );
-            return;
+        enum RevokeOutcome {
+            Saved {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+            },
+            Rejected {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+                error: String,
+            },
+        }
+        let revoke = match dev::snd::validate_sframe_revoke(val) {
+            Ok(revoke) if revoke.subject.has_authoritative_subject() => revoke,
+            Ok(_) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_revoke_ack",
+                        "ok": false,
+                        "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                        "error": "sframe_revoke requires an authoritative subject identifier (subject_uid, subject_session, or subject_route)",
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            Err(err) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_revoke_ack",
+                        "ok": false,
+                        "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                        "error": err.to_string(),
+                    })
+                    .to_string(),
+                );
+                return;
+            }
         };
         let pub_line = Line::of(from);
         let stream_id = revoke.stream_id.clone();
+        let req_instance_id = revoke.stream_instance_id.clone();
         let rule = revoke.subject.clone();
         let pub_session = pub_line.session.clone();
         let pub_uid = pub_line.uid;
         let pub_sid = pub_line.sid.clone();
         let pub_ns = pub_line.ns.clone();
         let saved = transact(&self.state, move |db| {
-            let bumped = !dev::snd::reconcile_acl_fingerprints(db).is_empty();
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
             let probe = Line {
                 session: pub_session,
                 sid: pub_sid.clone(),
@@ -1233,14 +1326,63 @@ impl OsAuthority {
                 ) {
                     return None;
                 }
-                let updated = dev::snd::revoke_subject(db, &device.name, rule.clone()).ok()?;
-                Some((device.name, updated))
+                let current = dev::snd::sframe_meta(&device)?;
+                let instance_id = dev::snd::media_stream_instance_id(&device);
+                if let Some(ref want) = req_instance_id
+                    && instance_id.as_deref() != Some(want.as_str())
+                {
+                    return Some(RevokeOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: "stream_instance_id mismatch: stream was replaced".into(),
+                    });
+                }
+                match dev::snd::revoke_subject(db, &device.name, rule.clone()) {
+                    Ok(updated) => Some(RevokeOutcome::Saved {
+                        device: device.name,
+                        meta: updated,
+                        instance_id,
+                    }),
+                    Err(err) => Some(RevokeOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: err.to_string(),
+                    }),
+                }
             });
-            let commit = bumped || out.is_some();
+            let commit = bumped || matches!(out, Some(RevokeOutcome::Saved { .. }));
             (out, commit)
         });
-        let Ok(Some((dev_name, updated))) = saved else {
-            return;
+        let (dev_name, updated, instance_id) = match saved {
+            Ok(Some(RevokeOutcome::Saved {
+                device,
+                meta,
+                instance_id,
+            })) => (device, meta, instance_id),
+            Ok(Some(RevokeOutcome::Rejected {
+                device,
+                meta,
+                instance_id,
+                error,
+            })) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_revoke_ack",
+                        "ok": false,
+                        "device": device,
+                        "stream_id": meta.stream_id,
+                        "stream_instance_id": instance_id,
+                        "key_epoch": meta.key_epoch,
+                        "required_key_epoch": meta.required_key_epoch,
+                        "error": error,
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            _ => return,
         };
         let _ = from.send_with_str(
             serde_json::json!({
@@ -1248,6 +1390,7 @@ impl OsAuthority {
                 "ok": true,
                 "device": dev_name,
                 "stream_id": updated.stream_id,
+                "stream_instance_id": instance_id,
                 "key_epoch": updated.key_epoch,
                 "required_key_epoch": updated.required_key_epoch,
             })

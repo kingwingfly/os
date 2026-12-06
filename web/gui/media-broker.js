@@ -47,11 +47,16 @@ const LISTEN_RETRY_MS = [1000, 2000, 5000, 10000, 20000];
 const SFRAME_KEY_RETRY_MS = [300, 700, 1500, 3000, 5000];
 const SFRAME_REKEY_RETRY_MS = [500, 1000, 2000, 5000];
 const SFRAME_REKEY_ACK_TIMEOUT_MS = 10_000;
+const SFRAME_HEARTBEAT_INTERVAL_MS = 30_000;
+const SFRAME_HEARTBEAT_LEASE_MS = 75_000;
 const SFRAME_OLD_KEY_GRACE_MS = 2000;
 const SFRAME_WORKER_RPC_TIMEOUT_MS = 10_000;
 const MAX_TRACKED_LISTENERS = 512;
+const MAX_PENDING_LISTENERS = 128;
+const MAX_LISTENER_IDS_PER_SUBJECT = 64;
 const MAX_PENDING_KEY_REQUESTS = 8;
 const FALLBACK_GUEST_UID = 65534;
+const STREAM_INSTANCE_ID_RE = /^[0-9a-f]{32}$/;
 const SFRAME_WORKER_V = typeof __OS_SFRAME_WORKER_V__ === 'string' && __OS_SFRAME_WORKER_V__
   ? `?v=${__OS_SFRAME_WORKER_V__}` : '';
 
@@ -75,6 +80,47 @@ function randomHex(byteLen) {
   let out = '';
   for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
   return out;
+}
+
+function validStreamInstanceId(value) {
+  return typeof value === 'string' && STREAM_INSTANCE_ID_RE.test(value);
+}
+
+function normalizeSubjectUid(raw) {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+}
+
+function normalizeNonEmptyString(raw) {
+  return typeof raw === 'string' && raw.length > 0 ? raw : null;
+}
+
+function hasAuthoritativeSubject({ subjectUid = null, subjectSession = null, subjectRoute = null }) {
+  const uid = normalizeSubjectUid(subjectUid);
+  return (uid !== null && uid !== FALLBACK_GUEST_UID)
+    || normalizeNonEmptyString(subjectSession) !== null
+    || normalizeNonEmptyString(subjectRoute) !== null;
+}
+
+function canonicalSubjectKey({ subjectUid = null, subjectSession = null, subjectRoute = null }) {
+  return JSON.stringify([
+    normalizeSubjectUid(subjectUid),
+    normalizeNonEmptyString(subjectSession),
+    normalizeNonEmptyString(subjectRoute),
+  ]);
+}
+
+function recordListenerDisplayTag(tagSet, listenerId) {
+  if (typeof listenerId !== 'string' || !listenerId) return;
+  if (tagSet.has(listenerId)) {
+    tagSet.delete(listenerId);
+  } else {
+    while (tagSet.size >= MAX_LISTENER_IDS_PER_SUBJECT) {
+      const oldest = tagSet.values().next().value;
+      if (oldest === undefined) break;
+      tagSet.delete(oldest);
+    }
+  }
+  tagSet.add(listenerId);
 }
 
 function decodeStdBase64Utf8(b64) {
@@ -238,6 +284,10 @@ function createSFrameWorkerHandle({ role, streamId, workerUrl, workerFactory }) 
     },
     async setPausedForRekey(paused) {
       const res = await request({ type: 'set_paused', role, streamId, paused: Boolean(paused) });
+      return res.stats ?? null;
+    },
+    async renewLease(ttlMs) {
+      const res = await request({ type: 'renew_lease', role, streamId, ttlMs });
       return res.stats ?? null;
     },
     async evictBeforeEpoch(minEpoch) {
@@ -454,10 +504,25 @@ export function createHostMediaBroker({
   sframeWorkerUrl,
   sframeWorkerFactory,
   sframeRekeyAckTimeoutMs = SFRAME_REKEY_ACK_TIMEOUT_MS,
+  sframeHeartbeatIntervalMs = SFRAME_HEARTBEAT_INTERVAL_MS,
+  sframeHeartbeatLeaseMs = SFRAME_HEARTBEAT_LEASE_MS,
+  sframeMaxTrackedListeners = MAX_TRACKED_LISTENERS,
   listenerKeyProvider,
   publisherKeyProvider,
   pqcTunnelLoader = loadPqcTunnel,
 }) {
+  const heartbeatIntervalMs = typeof sframeHeartbeatIntervalMs === 'number'
+    && Number.isFinite(sframeHeartbeatIntervalMs) && sframeHeartbeatIntervalMs >= 10
+    ? sframeHeartbeatIntervalMs
+    : SFRAME_HEARTBEAT_INTERVAL_MS;
+  const heartbeatLeaseMs = typeof sframeHeartbeatLeaseMs === 'number'
+    && Number.isFinite(sframeHeartbeatLeaseMs) && sframeHeartbeatLeaseMs >= 10
+    ? sframeHeartbeatLeaseMs
+    : SFRAME_HEARTBEAT_LEASE_MS;
+  const maxTrackedListeners = typeof sframeMaxTrackedListeners === 'number'
+    && Number.isInteger(sframeMaxTrackedListeners) && sframeMaxTrackedListeners >= 1
+    ? sframeMaxTrackedListeners
+    : MAX_TRACKED_LISTENERS;
   let cloudSignedIn = false;
   let speakerPopup = null; // { win, path }
   let muted = false;
@@ -497,6 +562,7 @@ export function createHostMediaBroker({
   // `/api/events` WebSocket pipe (strictly lazy; 0 connections offline).
   let ws = null;
   let wsRetry = 0;
+  let wsControlSeq = 0;
   let wsReconnectTimer = null;
   let inotifyTimer = null;
   const outbox = [];
@@ -521,7 +587,32 @@ export function createHostMediaBroker({
     const direct = publishedStreams.get(idOrDevice);
     if (direct) return direct;
     for (const pub of publishedStreams.values()) {
-      if (pub.device === idOrDevice || pub.streamId === idOrDevice) return pub;
+      if (pub.streamInstanceId === idOrDevice || pub.device === idOrDevice || pub.streamId === idOrDevice) {
+        return pub;
+      }
+    }
+    return null;
+  }
+
+  function findPublisherForEvent(msg) {
+    const inst = validStreamInstanceId(msg?.stream_instance_id) ? msg.stream_instance_id : null;
+    const sid = typeof msg?.stream_id === 'string' && msg.stream_id ? msg.stream_id : null;
+    if (inst) {
+      for (const pub of publishedStreams.values()) {
+        if (pub.streamInstanceId === inst && (!sid || pub.streamId === sid)) {
+          return pub;
+        }
+      }
+    }
+    if (sid) {
+      const direct = publishedStreams.get(sid);
+      if (direct) return direct;
+    }
+    const dev = typeof msg?.device === 'string' && msg.device ? msg.device : null;
+    if (dev) {
+      for (const pub of publishedStreams.values()) {
+        if (pub.device === dev) return pub;
+      }
     }
     return null;
   }
@@ -659,10 +750,215 @@ export function createHostMediaBroker({
     const wsOpen = ws?.readyState === WebSocket.OPEN;
     return !pub.active
       || !wsOpen
+      || pub.superseded
       || pub.awaitingSync
+      || pub.leaseExpired
       || pub.epoch < pub.requiredKeyEpoch
       || pub.confirmedEpoch < pub.requiredKeyEpoch
       || pub.rekeyError !== null;
+  }
+
+  function clearPublisherLeaseTimer(pub) {
+    if (pub.leaseTimer != null) {
+      clearTimeout(pub.leaseTimer);
+      pub.leaseTimer = null;
+    }
+  }
+
+  function renewPublisherLease(pub) {
+    if (!pub?.active || pub.superseded) return;
+    clearPublisherLeaseTimer(pub);
+    pub.leaseExpired = false;
+    pub.lastConfirmedAt = Date.now();
+    // Dispatch FIFO into the SFrame Worker BEFORE any subsequent `setPausedForRekey(false)` RPC.
+    if (pub.sframe?.renewLease) {
+      void pub.sframe.renewLease(heartbeatLeaseMs).catch(err => {
+        if (!pub.active) return;
+        pub.leaseExpired = true;
+        void syncPublisherPause(pub, { force: true });
+        emitSFrameError({
+          streamId: pub.streamId,
+          device: pub.device,
+          surfaceId: pub.surfaceId,
+          reason: 'lease_sync_failed',
+          error: err,
+        });
+      });
+    }
+    pub.leaseTimer = setTimeout(() => {
+      pub.leaseTimer = null;
+      if (!pub.active || pub.superseded) return;
+      pub.leaseExpired = true;
+      void syncPublisherPause(pub, { force: true });
+      emitSFrameError({
+        streamId: pub.streamId,
+        device: pub.device,
+        surfaceId: pub.surfaceId,
+        reason: 'heartbeat_lease_expired',
+        error: new Error(
+          `SFrame publisher heartbeat lease (${heartbeatLeaseMs}ms) expired without server sync/pong confirmation for ${pub.streamId}; pausing outbound audio.`,
+        ),
+      });
+      if (ws?.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping', seq: ++wsControlSeq }));
+        } catch {}
+      }
+    }, heartbeatLeaseMs);
+  }
+
+  function markPublisherSuperseded(pub, reason, message) {
+    if (!pub?.active) return;
+    const alreadySuperseded = pub.superseded;
+    pub.superseded = true;
+    pub.awaitingSync = true;
+    pub.leaseExpired = true;
+    pub.rekeyError = message;
+    clearPublisherLeaseTimer(pub);
+    if (pub.rekeyRetryTimer != null) {
+      clearTimeout(pub.rekeyRetryTimer);
+      pub.rekeyRetryTimer = null;
+    }
+    pub.pendingRevokes.length = 0;
+    try { pub.baseKey?.fill(0); } catch {}
+    const err = new Error(message);
+    failPendingRekeyAcks(pub, err);
+    void syncPublisherPause(pub, { force: true });
+    void pub.sframe?.clearKeys?.();
+    if (!alreadySuperseded) {
+      emitSFrameError({
+        streamId: pub.streamId,
+        device: pub.device,
+        surfaceId: pub.surfaceId,
+        reason,
+        error: err,
+      });
+    }
+  }
+
+  function reconcilePublisherFromServerEntries(entries, source, msgSeq = null) {
+    if (!Array.isArray(entries)) return;
+    const hasSeq = typeof msgSeq === 'number' && Number.isSafeInteger(msgSeq) && msgSeq >= 0;
+    for (const pub of publishedStreams.values()) {
+      if (!pub.active) continue;
+      if (pub.superseded) {
+        void syncPublisherPause(pub);
+        continue;
+      }
+      if (hasSeq && pub.minSyncSeq > 0 && msgSeq < pub.minSyncSeq) {
+        // Ignore stale pre-publish ping/sync response that raced with SND_PUBLISH completion.
+        continue;
+      }
+      if (pub.streamInstanceId !== null) {
+        const exact = entries.find(
+          s => s
+            && s.stream_id === pub.streamId
+            && validStreamInstanceId(s.stream_instance_id)
+            && s.stream_instance_id === pub.streamInstanceId,
+        );
+        if (!exact) {
+          const conflicting = entries.find(s => s && (s.stream_id === pub.streamId || s.device === pub.device));
+          const reason = conflicting
+            ? (validStreamInstanceId(conflicting.stream_instance_id)
+              ? 'stream_instance_replaced'
+              : 'stream_instance_invalid')
+            : 'sync_stream_missing';
+          const detail = reason === 'stream_instance_replaced'
+            ? `Server ${source} reported replacement stream_instance_id for ${pub.device}; keeping older publisher ${pub.streamId} (${pub.streamInstanceId}) permanently paused.`
+            : reason === 'stream_instance_invalid'
+              ? `Server ${source} omitted or sent invalid stream_instance_id for ${pub.streamId}; keeping publisher permanently paused.`
+              : `Server ${source} omitted published stream ${pub.streamId} (${pub.streamInstanceId}); keeping audio permanently paused.`;
+          markPublisherSuperseded(pub, reason, detail);
+          continue;
+        }
+        if (
+          typeof exact.required_key_epoch !== 'number'
+          || !Number.isSafeInteger(exact.required_key_epoch)
+          || exact.required_key_epoch < 0
+        ) {
+          pub.awaitingSync = true;
+          pub.leaseExpired = true;
+          void syncPublisherPause(pub, { force: true });
+          emitSFrameError({
+            streamId: pub.streamId,
+            device: pub.device,
+            surfaceId: pub.surfaceId,
+            reason: 'sync_invalid_epoch',
+            error: new Error(`Server ${source} returned invalid required_key_epoch for ${pub.streamId}.`),
+          });
+          continue;
+        }
+        pub.publishedOnServer = true;
+        pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, exact.required_key_epoch);
+        if (typeof exact.key_epoch === 'number' && Number.isSafeInteger(exact.key_epoch) && exact.key_epoch >= 0) {
+          pub.confirmedEpoch = Math.max(pub.confirmedEpoch, exact.key_epoch);
+        }
+        pub.awaitingSync = false;
+        renewPublisherLease(pub);
+        const needsRekey = pub.epoch < pub.requiredKeyEpoch
+          || pub.confirmedEpoch < pub.requiredKeyEpoch
+          || pub.rekeyError !== null;
+        void syncPublisherPause(pub, needsRekey ? { force: true } : undefined);
+        if (needsRekey) {
+          void reconcilePublisherEpoch(pub, source === 'pong' ? 'heartbeat_reconcile' : 'sync_reconcile');
+        }
+        continue;
+      }
+
+      // `pub.streamInstanceId === null` (only possible for surface `capture_mic_offer` before initial pin):
+      // NEVER match solely by `device`; require exact `stream_id` AND a valid 32-hex `stream_instance_id`.
+      const byStreamId = entries.find(s => s && s.stream_id === pub.streamId);
+      if (byStreamId) {
+        if (
+          !validStreamInstanceId(byStreamId.stream_instance_id)
+          || typeof byStreamId.required_key_epoch !== 'number'
+          || !Number.isSafeInteger(byStreamId.required_key_epoch)
+          || byStreamId.required_key_epoch < 0
+        ) {
+          pub.awaitingSync = true;
+          pub.leaseExpired = true;
+          void syncPublisherPause(pub, { force: true });
+          emitSFrameError({
+            streamId: pub.streamId,
+            device: pub.device,
+            surfaceId: pub.surfaceId,
+            reason: 'stream_instance_invalid',
+            error: new Error(`Server ${source} lacked valid stream_instance_id or required_key_epoch for ${pub.streamId}.`),
+          });
+          continue;
+        }
+        pub.streamInstanceId = byStreamId.stream_instance_id;
+        pub.publishedOnServer = true;
+        pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, byStreamId.required_key_epoch);
+        if (typeof byStreamId.key_epoch === 'number' && Number.isSafeInteger(byStreamId.key_epoch) && byStreamId.key_epoch >= 0) {
+          pub.confirmedEpoch = Math.max(pub.confirmedEpoch, byStreamId.key_epoch);
+        }
+        pub.awaitingSync = false;
+        renewPublisherLease(pub);
+        const needsRekey = pub.epoch < pub.requiredKeyEpoch
+          || pub.confirmedEpoch < pub.requiredKeyEpoch
+          || pub.rekeyError !== null;
+        void syncPublisherPause(pub, needsRekey ? { force: true } : undefined);
+        if (needsRekey) {
+          void reconcilePublisherEpoch(pub, source === 'pong' ? 'heartbeat_reconcile' : 'sync_reconcile');
+        }
+      } else {
+        const deviceOccupied = entries.find(s => s && s.device === pub.device);
+        if (deviceOccupied) {
+          markPublisherSuperseded(
+            pub,
+            'stream_instance_replaced',
+            `Server ${source} shows another stream occupying ${pub.device}; refusing to unpause ${pub.streamId}.`,
+          );
+        } else if (pub.publishedOnServer) {
+          markPublisherSuperseded(
+            pub,
+            'sync_stream_missing',
+            `Server ${source} omitted published stream ${pub.streamId}; keeping audio permanently paused.`,
+          );
+        }
+      }
+    }
   }
 
   function syncPublisherPause(pub, { force = false } = {}) {
@@ -709,6 +1005,35 @@ export function createHostMediaBroker({
   }
 
   function resolveRekeyAck(pub, msg) {
+    if (pub.superseded) {
+      void syncPublisherPause(pub, { force: true });
+      return;
+    }
+    const msgInst = validStreamInstanceId(msg.stream_instance_id) ? msg.stream_instance_id : null;
+    if (!msgInst || pub.streamInstanceId === null) {
+      const err = new Error(
+        `Server sframe_rekey_ack missing valid stream_instance_id for ${pub.streamId}; refusing to unpause.`,
+      );
+      pub.rekeyError = err.message;
+      failPendingRekeyAcks(pub, err);
+      void syncPublisherPause(pub, { force: true });
+      emitSFrameError({
+        streamId: pub.streamId,
+        device: pub.device,
+        surfaceId: pub.surfaceId,
+        reason: 'rekey_ack_invalid_instance_id',
+        error: err,
+      });
+      return;
+    }
+    if (msgInst !== pub.streamInstanceId || (typeof msg.stream_id === 'string' && msg.stream_id !== pub.streamId)) {
+      markPublisherSuperseded(
+        pub,
+        'stream_instance_replaced',
+        `Server sframe_rekey_ack carried mismatched stream_instance_id (${msgInst} !== ${pub.streamInstanceId}) for ${pub.device}; keeping older publisher permanently paused.`,
+      );
+      return;
+    }
     const ok = msg.ok === true;
     const keyEpoch = typeof msg.key_epoch === 'number' && Number.isSafeInteger(msg.key_epoch) && msg.key_epoch >= 0
       ? msg.key_epoch
@@ -721,6 +1046,7 @@ export function createHostMediaBroker({
     }
     if (ok && keyEpoch !== null) {
       pub.confirmedEpoch = Math.max(pub.confirmedEpoch, keyEpoch);
+      renewPublisherLease(pub);
       for (const [id, waiter] of [...pub.pendingRekeyAcks.entries()]) {
         if (keyEpoch >= waiter.targetEpoch) {
           clearTimeout(waiter.timer);
@@ -751,6 +1077,8 @@ export function createHostMediaBroker({
   function pauseAllPublishersForDisconnect(reason = 'ws_disconnected') {
     for (const pub of publishedStreams.values()) {
       pub.awaitingSync = true;
+      pub.leaseExpired = true;
+      clearPublisherLeaseTimer(pub);
       if (pub.rekeyRetryTimer != null) {
         clearTimeout(pub.rekeyRetryTimer);
         pub.rekeyRetryTimer = null;
@@ -766,7 +1094,7 @@ export function createHostMediaBroker({
   function flushPendingRevokes(socket) {
     if (!socket || socket.readyState !== WebSocket.OPEN) return;
     for (const pub of publishedStreams.values()) {
-      if (!pub.active || pub.pendingRevokes.length === 0) continue;
+      if (!pub.active || pub.superseded || pub.pendingRevokes.length === 0) continue;
       for (const payload of pub.pendingRevokes.splice(0)) {
         socket.send(JSON.stringify(payload));
       }
@@ -774,7 +1102,7 @@ export function createHostMediaBroker({
   }
 
   async function reconcilePublisherEpoch(pub, reason = 'acl_changed', attempt = 0) {
-    if (!pub?.active) return;
+    if (!pub?.active || pub.superseded) return;
     if (pub.reconciling) {
       pub.reconcileAgain = true;
       pub.reconcileReason = reason;
@@ -784,7 +1112,7 @@ export function createHostMediaBroker({
     let curReason = reason;
     let curAttempt = attempt;
     try {
-      while (pub.active) {
+      while (pub.active && !pub.superseded) {
         if (ws?.readyState !== WebSocket.OPEN || pub.awaitingSync) {
           void syncPublisherPause(pub);
           return;
@@ -803,7 +1131,7 @@ export function createHostMediaBroker({
           await pub.rekey(curReason, { minEpoch: pub.requiredKeyEpoch });
           curAttempt = 0;
         } catch (err) {
-          if (!pub.active) return;
+          if (!pub.active || pub.superseded) return;
           void syncPublisherPause(pub, { force: true });
           const serverRaised = typeof err?.requiredKeyEpoch === 'number'
             && err.requiredKeyEpoch > targetBefore;
@@ -840,8 +1168,7 @@ export function createHostMediaBroker({
     }
   }
 
-  function isReqRevoked(pub, { listenerId, reqUser, subjectUid, subjectSession, subjectRoute }) {
-    if (listenerId && pub.revokedListeners.has(listenerId)) return true;
+  function isReqRevoked(pub, { reqUser, subjectUid, subjectSession, subjectRoute }) {
     if (reqUser && reqUser !== 'guest' && pub.revokedUsers.has(reqUser)) return true;
     if (subjectUid !== null && subjectUid !== FALLBACK_GUEST_UID && pub.revokedUids.has(subjectUid)) {
       return true;
@@ -880,8 +1207,10 @@ export function createHostMediaBroker({
     const pkB64 = encodeBase64Url(identity.pk);
     const pub = {
       active: true,
+      superseded: false,
       device,
       streamId,
+      streamInstanceId: null,
       surfaceId,
       publishedOnServer: false,
       pqc,
@@ -897,6 +1226,10 @@ export function createHostMediaBroker({
       confirmedEpoch: 0,
       requiredKeyEpoch: 0,
       awaitingSync: false,
+      leaseExpired: false,
+      lastConfirmedAt: 0,
+      leaseTimer: null,
+      minSyncSeq: 0,
       pausedForRekey: false,
       pauseSync: Promise.resolve(null),
       rekeyError: null,
@@ -909,13 +1242,29 @@ export function createHostMediaBroker({
       pendingRevokes: [],
       allowGuests,
       requireEnrolledKey,
-      activeListeners: new Map(),
-      revokedListeners: new Set(),
+      // Keyed STRICTLY by canonical server-stamped subjectKey ([subject_uid, subject_session, subject_route]);
+      // granted subjects are tracked separately from in-flight pending subjects and are NEVER silently evicted.
+      grantedListeners: new Map(),
+      pendingListeners: new Map(),
       revokedUsers: new Set(),
       revokedUids: new Set(),
       revokedSessions: new Set(),
       revokedRoutes: new Set(),
       rekeying: Promise.resolve(),
+      listListeners() {
+        return [...pub.grantedListeners.values()].map(info => ({
+          subjectKey: info.subjectKey,
+          subject_uid: info.subjectUid,
+          subject_session: info.subjectSession,
+          subject_route: info.subjectRoute,
+          user: info.user,
+          is_guest: info.isGuest,
+          key_binding: info.keyBinding,
+          listener_id: info.listenerId,
+          listener_ids: [...info.listenerIds],
+          granted_epoch: info.grantedEpoch,
+        }));
+      },
       meta() {
         return {
           stream_id: pub.streamId,
@@ -928,7 +1277,13 @@ export function createHostMediaBroker({
       rekey(reason = 'manual', { minEpoch = null, revokePayloads = null } = {}) {
         const run = pub.rekeying.catch(() => {}).then(async () => {
           if (!pub.active) return null;
-          if (Array.isArray(revokePayloads) && revokePayloads.length > 0) {
+          if (pub.superseded) {
+            throw new Error(`Published SFrame stream ${pub.streamId} was superseded and remains permanently paused.`);
+          }
+          const revokeCount = Array.isArray(revokePayloads) ? revokePayloads.length : 0;
+          // Snapshot epoch floor BEFORE sending revokes so synchronous acks in tests never double-count.
+          const baseEpochBeforeRevokes = Math.max(pub.epoch, pub.requiredKeyEpoch);
+          if (revokeCount > 0) {
             if (ws?.readyState === WebSocket.OPEN) {
               for (const payload of revokePayloads) {
                 ws.send(JSON.stringify(payload));
@@ -937,9 +1292,13 @@ export function createHostMediaBroker({
               pub.pendingRevokes.push(...revokePayloads);
             }
           }
+          const expectedMinFromRevokes = revokeCount > 0
+            ? baseEpochBeforeRevokes + revokeCount
+            : 0;
           const nextEpoch = Math.max(
             pub.epoch + 1,
             pub.requiredKeyEpoch,
+            expectedMinFromRevokes,
             typeof minEpoch === 'number' && Number.isSafeInteger(minEpoch) ? minEpoch : 0,
           );
           pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, nextEpoch);
@@ -987,12 +1346,16 @@ export function createHostMediaBroker({
           }
           const ackPromise = waitForRekeyAck(pub, nextEpoch);
           try {
-            ws.send(JSON.stringify({
+            const rekeyPayload = {
               type: 'sframe_rekey',
               stream_id: pub.streamId,
               key_epoch: nextEpoch,
               reason: String(reason || 'rekey').slice(0, 64),
-            }));
+            };
+            if (pub.streamInstanceId) {
+              rekeyPayload.stream_instance_id = pub.streamInstanceId;
+            }
+            ws.send(JSON.stringify(rekeyPayload));
           } catch (err) {
             failPendingRekeyAcks(pub, err);
             pub.rekeyError = String(err?.message ?? err);
@@ -1044,45 +1407,66 @@ export function createHostMediaBroker({
         return run;
       },
       async revokeListener(target, reason = 'listener_revoked') {
+        if (!pub.active || pub.superseded) {
+          throw new Error(`Cannot revoke listener on inactive or superseded stream ${pub.streamId}.`);
+        }
         const cleanReason = String(reason || 'listener_revoked').slice(0, 64);
-        const revokePayloads = [];
-        const addPayload = ({ subjectUid = null, subjectSession = null, subjectRoute = null, listenerId = null }) => {
+        const trackedEntries = () => [...pub.grantedListeners.values(), ...pub.pendingListeners.values()];
+        const stagedPayloads = [];
+        const seenPayloadKeys = new Set();
+        const stagedUids = new Set();
+        const stagedSessions = new Set();
+        const stagedRoutes = new Set();
+        const stagedUsers = new Set();
+
+        const stageAuthoritative = ({
+          subjectUid = null,
+          subjectSession = null,
+          subjectRoute = null,
+          listenerId = null,
+          user = null,
+        }) => {
+          const normUidRaw = normalizeSubjectUid(subjectUid);
+          const normUid = normUidRaw !== null && normUidRaw !== FALLBACK_GUEST_UID ? normUidRaw : null;
+          const normSess = normalizeNonEmptyString(subjectSession);
+          const normRoute = normalizeNonEmptyString(subjectRoute);
+          // Fail closed: NEVER emit an ID-only revocation rule lacking an authoritative server subject.
+          if (normUid === null && normSess === null && normRoute === null) {
+            return false;
+          }
+          const dedupKey = JSON.stringify([normUid, normSess, normRoute]);
+          if (normUid !== null) {
+            stagedUids.add(normUid);
+            if (typeof user === 'string' && user && user !== 'guest') {
+              stagedUsers.add(user);
+            }
+          }
+          if (normSess !== null) stagedSessions.add(normSess);
+          if (normRoute !== null) stagedRoutes.add(normRoute);
+          if (seenPayloadKeys.has(dedupKey)) return true;
+          seenPayloadKeys.add(dedupKey);
           const payload = {
             type: 'sframe_revoke',
             stream_id: pub.streamId,
             reason: cleanReason,
           };
-          let hasField = false;
-          if (typeof subjectUid === 'number' && Number.isSafeInteger(subjectUid) && subjectUid >= 0 && subjectUid !== FALLBACK_GUEST_UID) {
-            payload.subject_uid = subjectUid;
-            pub.revokedUids.add(subjectUid);
-            hasField = true;
-          }
-          if (typeof subjectSession === 'string' && subjectSession) {
-            payload.subject_session = subjectSession;
-            pub.revokedSessions.add(subjectSession);
-            hasField = true;
-          }
-          if (typeof subjectRoute === 'string' && subjectRoute) {
-            payload.subject_route = subjectRoute;
-            pub.revokedRoutes.add(subjectRoute);
-            hasField = true;
-          }
-          if (typeof listenerId === 'string' && listenerId) {
-            payload.listener_id = listenerId;
-            pub.revokedListeners.add(listenerId);
-            hasField = true;
-          }
-          if (hasField) {
-            revokePayloads.push(payload);
-          }
+          if (pub.streamInstanceId) payload.stream_instance_id = pub.streamInstanceId;
+          if (normUid !== null) payload.subject_uid = normUid;
+          if (normSess !== null) payload.subject_session = normSess;
+          if (normRoute !== null) payload.subject_route = normRoute;
+          // Optional non-authoritative display tag only; server never matches or persists by listener_id.
+          const displayLid = normalizeNonEmptyString(listenerId);
+          if (displayLid !== null) payload.listener_id = displayLid;
+          stagedPayloads.push(payload);
+          return true;
         };
 
         const matched = [];
         if (typeof target === 'string' && target) {
-          for (const info of pub.activeListeners.values()) {
+          for (const info of trackedEntries()) {
             if (
               info.listenerId === target
+              || info.listenerIds?.has(target)
               || (info.user && info.user !== 'guest' && info.user === target)
               || info.subjectSession === target
               || info.subjectRoute === target
@@ -1090,81 +1474,142 @@ export function createHostMediaBroker({
               matched.push(info);
             }
           }
-          if (matched.length === 0) {
-            pub.revokedListeners.add(target);
-            if (target !== 'guest') pub.revokedUsers.add(target);
-            addPayload({ listenerId: target });
-          } else {
-            if (matched.some(m => m.listenerId === target)) pub.revokedListeners.add(target);
-            if (target !== 'guest' && matched.some(m => m.user === target)) pub.revokedUsers.add(target);
+          for (const info of matched) {
+            stageAuthoritative({
+              subjectUid: info.subjectUid,
+              subjectSession: info.subjectSession,
+              subjectRoute: info.subjectRoute,
+              listenerId: info.listenerId,
+              user: info.user,
+            });
+          }
+          if (stagedPayloads.length === 0) {
+            throw new Error(
+              `No active authoritative listener subject matched "${target}"; refusing ID-only revocation.`,
+            );
           }
         } else if (typeof target === 'number' && Number.isSafeInteger(target) && target >= 0) {
-          for (const info of pub.activeListeners.values()) {
+          if (target === FALLBACK_GUEST_UID) {
+            throw new Error(
+              'Cannot revoke shared fallback guest UID (65534) without subject_session or subject_route.',
+            );
+          }
+          for (const info of trackedEntries()) {
             if (info.subjectUid === target) matched.push(info);
           }
-          if (matched.length === 0) {
-            addPayload({ subjectUid: target });
+          for (const info of matched) {
+            stageAuthoritative({
+              subjectUid: info.subjectUid,
+              subjectSession: info.subjectSession,
+              subjectRoute: info.subjectRoute,
+              listenerId: info.listenerId,
+              user: info.user,
+            });
           }
-        } else if (target && typeof target === 'object') {
-          const tLid = typeof target.listenerId === 'string' ? target.listenerId : (typeof target.listener_id === 'string' ? target.listener_id : null);
-          const tUser = typeof target.user === 'string' ? target.user : null;
-          const tUidRaw = target.subjectUid ?? target.subject_uid;
-          const tUid = typeof tUidRaw === 'number' && Number.isSafeInteger(tUidRaw) && tUidRaw >= 0 ? tUidRaw : null;
-          const tSess = typeof target.subjectSession === 'string' ? target.subjectSession : (typeof target.subject_session === 'string' ? target.subject_session : null);
-          const tRoute = typeof target.subjectRoute === 'string' ? target.subjectRoute : (typeof target.subject_route === 'string' ? target.subject_route : null);
-          for (const info of pub.activeListeners.values()) {
-            if (
-              (tLid && info.listenerId === tLid)
-              || (tUser && tUser !== 'guest' && info.user === tUser)
-              || (tUid !== null && tUid !== FALLBACK_GUEST_UID && info.subjectUid === tUid)
-              || (tSess && info.subjectSession === tSess)
-              || (tRoute && info.subjectRoute === tRoute)
-            ) {
-              matched.push(info);
+          if (stagedPayloads.length === 0) {
+            stageAuthoritative({ subjectUid: target });
+          }
+        } else if (target && typeof target === 'object' && !Array.isArray(target)) {
+          const tLid = normalizeNonEmptyString(target.listenerId ?? target.listener_id);
+          const tUser = normalizeNonEmptyString(target.user);
+          const tUid = normalizeSubjectUid(target.subjectUid ?? target.subject_uid);
+          const tSess = normalizeNonEmptyString(target.subjectSession ?? target.subject_session);
+          const tRoute = normalizeNonEmptyString(target.subjectRoute ?? target.subject_route);
+          const hasExplicitAuth = hasAuthoritativeSubject({
+            subjectUid: tUid,
+            subjectSession: tSess,
+            subjectRoute: tRoute,
+          });
+          if (hasExplicitAuth) {
+            // When authoritative fields are supplied, match strictly on authoritative fields so a
+            // colliding display `listener_id` inside a subject handle can NEVER revoke an unrelated subject.
+            for (const info of trackedEntries()) {
+              if (
+                (tUid !== null && tUid !== FALLBACK_GUEST_UID && info.subjectUid === tUid)
+                || (tSess !== null && info.subjectSession === tSess)
+                || (tRoute !== null && info.subjectRoute === tRoute)
+              ) {
+                matched.push(info);
+              }
+            }
+            for (const info of matched) {
+              stageAuthoritative({
+                subjectUid: info.subjectUid,
+                subjectSession: info.subjectSession,
+                subjectRoute: info.subjectRoute,
+                listenerId: info.listenerId,
+                user: info.user,
+              });
+            }
+            const needsExtraExplicit = matched.length === 0
+              || (tUid !== null && tUid !== FALLBACK_GUEST_UID && !stagedUids.has(tUid))
+              || (tSess !== null && !stagedSessions.has(tSess))
+              || (tRoute !== null && !stagedRoutes.has(tRoute));
+            if (needsExtraExplicit) {
+              stageAuthoritative({
+                subjectUid: tUid,
+                subjectSession: tSess,
+                subjectRoute: tRoute,
+                listenerId: tLid,
+                user: tUser,
+              });
+            }
+          } else {
+            // Display-only lookup object: resolve ALL matching authoritative subjects and fail closed if none.
+            for (const info of trackedEntries()) {
+              if (
+                (tLid !== null && (info.listenerId === tLid || info.listenerIds?.has(tLid)))
+                || (tUser !== null && tUser !== 'guest' && info.user === tUser)
+              ) {
+                matched.push(info);
+              }
+            }
+            for (const info of matched) {
+              stageAuthoritative({
+                subjectUid: info.subjectUid,
+                subjectSession: info.subjectSession,
+                subjectRoute: info.subjectRoute,
+                listenerId: info.listenerId,
+                user: info.user,
+              });
             }
           }
-          if (tUser && tUser !== 'guest') pub.revokedUsers.add(tUser);
-          if (matched.length === 0) {
-            addPayload({ subjectUid: tUid, subjectSession: tSess, subjectRoute: tRoute, listenerId: tLid });
-          } else {
-            if (tUid !== null && tUid !== FALLBACK_GUEST_UID) pub.revokedUids.add(tUid);
-            if (tSess) pub.revokedSessions.add(tSess);
-            if (tRoute) pub.revokedRoutes.add(tRoute);
-            if (tLid) pub.revokedListeners.add(tLid);
+          if (stagedPayloads.length === 0) {
+            throw new Error(
+              'Cannot revoke listener without an authoritative subject identifier (subject_uid, subject_session, or subject_route).',
+            );
           }
+        } else {
+          throw new Error(
+            'Invalid revocation target; expected authoritative subject { subject_uid, subject_session, subject_route }.',
+          );
         }
 
-        const seenPayloadKeys = new Set();
-        for (const info of matched) {
-          if (info.user && info.user !== 'guest') pub.revokedUsers.add(info.user);
-          const dedupKey = `${info.subjectUid ?? ''}|${info.subjectSession ?? ''}|${info.subjectRoute ?? ''}|${info.listenerId ?? ''}`;
-          if (seenPayloadKeys.has(dedupKey)) continue;
-          seenPayloadKeys.add(dedupKey);
-          addPayload({
-            subjectUid: info.subjectUid,
-            subjectSession: info.subjectSession,
-            subjectRoute: info.subjectRoute,
-            listenerId: info.listenerId,
-          });
-        }
-        // Purge all activeListener entries belonging to any newly revoked authoritative subject.
-        for (const [lid, info] of [...pub.activeListeners.entries()]) {
-          if (isReqRevoked(pub, {
-            listenerId: lid,
-            reqUser: info.user,
-            subjectUid: info.subjectUid,
-            subjectSession: info.subjectSession,
-            subjectRoute: info.subjectRoute,
-          })) {
-            pub.activeListeners.delete(lid);
+        for (const uid of stagedUids) pub.revokedUids.add(uid);
+        for (const sess of stagedSessions) pub.revokedSessions.add(sess);
+        for (const route of stagedRoutes) pub.revokedRoutes.add(route);
+        for (const user of stagedUsers) pub.revokedUsers.add(user);
+
+        // Purge all granted & pending entries belonging to any newly revoked authoritative subject.
+        for (const map of [pub.grantedListeners, pub.pendingListeners]) {
+          for (const [subjectKey, info] of [...map.entries()]) {
+            if (isReqRevoked(pub, {
+              reqUser: info.user,
+              subjectUid: info.subjectUid,
+              subjectSession: info.subjectSession,
+              subjectRoute: info.subjectRoute,
+            })) {
+              map.delete(subjectKey);
+            }
           }
         }
-        return pub.rekey(cleanReason, { revokePayloads });
+        return pub.rekey(cleanReason, { revokePayloads: stagedPayloads });
       },
       destroy() {
         if (!pub.active) return;
         pub.active = false;
         publishedStreams.delete(pub.streamId);
+        clearPublisherLeaseTimer(pub);
         if (pub.rekeyRetryTimer != null) {
           clearTimeout(pub.rekeyRetryTimer);
           pub.rekeyRetryTimer = null;
@@ -1176,7 +1621,8 @@ export function createHostMediaBroker({
           try { pub.dsaSeed.fill(0); } catch {}
         }
         pub.dsaSeed = null;
-        pub.activeListeners.clear();
+        pub.grantedListeners.clear();
+        pub.pendingListeners.clear();
         pub.sframe?.terminate();
         if (!wantsSocket()) stopSocket();
       },
@@ -1185,9 +1631,17 @@ export function createHostMediaBroker({
   }
 
   async function handleIncomingKeyReq(msg) {
-    const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
-    if (!pub || !pub.active) return;
-    // Fail closed: never distribute a key grant while unreconciled, disconnected, or paused for rekey.
+    const pub = findPublisherForEvent(msg);
+    if (!pub || !pub.active || pub.superseded) return;
+    if (
+      pub.streamInstanceId !== null
+      && msg.stream_instance_id !== undefined
+      && msg.stream_instance_id !== null
+      && msg.stream_instance_id !== pub.streamInstanceId
+    ) {
+      return;
+    }
+    // Fail closed: never distribute a key grant while unreconciled, lease-expired, disconnected, or paused for rekey.
     if (shouldPausePublisher(pub)) return;
     const listenerId = typeof msg.listener_id === 'string' ? msg.listener_id : '';
     const subjectRoute = typeof msg.subject_route === 'string' && msg.subject_route
@@ -1195,14 +1649,12 @@ export function createHostMediaBroker({
       : (typeof msg.route_id === 'string' ? msg.route_id : '');
     if (!listenerId || !subjectRoute) return;
     const reqUser = typeof msg.requester_user === 'string' && msg.requester_user ? msg.requester_user : null;
-    const rawUid = msg.subject_uid ?? msg.requester_uid;
-    const subjectUid = typeof rawUid === 'number' && Number.isSafeInteger(rawUid) && rawUid >= 0
-      ? rawUid
-      : null;
-    const subjectSession = typeof msg.subject_session === 'string' && msg.subject_session
-      ? msg.subject_session
-      : null;
-    const subjectInfo = { listenerId, reqUser, subjectUid, subjectSession, subjectRoute };
+    const subjectUid = normalizeSubjectUid(msg.subject_uid ?? msg.requester_uid);
+    const subjectSession = normalizeNonEmptyString(msg.subject_session);
+    const subjectInfo = { reqUser, subjectUid, subjectSession, subjectRoute };
+    if (!hasAuthoritativeSubject(subjectInfo)) {
+      return;
+    }
     if (isReqRevoked(pub, subjectInfo)) {
       return;
     }
@@ -1220,6 +1672,48 @@ export function createHostMediaBroker({
     } catch {
       return;
     }
+    const subjectKey = canonicalSubjectKey(subjectInfo);
+    // NEVER silently evict an active granted subject when listener capacity is reached: fail closed!
+    if (!pub.grantedListeners.has(subjectKey) && pub.grantedListeners.size >= maxTrackedListeners) {
+      emitSFrameError({
+        streamId: pub.streamId,
+        device: pub.device,
+        surfaceId: pub.surfaceId,
+        reason: 'listener_capacity_exceeded',
+        error: new Error(
+          `Maximum tracked SFrame listener subjects (${maxTrackedListeners}) reached for ${pub.streamId}; refusing new grant without evicting active listeners.`,
+        ),
+      });
+      return;
+    }
+    // Track in-flight pending subjects separately from granted subjects so pending churn never evicts granted entries.
+    let pendingEntry = pub.pendingListeners.get(subjectKey);
+    if (!pendingEntry) {
+      while (pub.pendingListeners.size >= MAX_PENDING_LISTENERS) {
+        const oldestPending = pub.pendingListeners.keys().next().value;
+        if (oldestPending === undefined) break;
+        pub.pendingListeners.delete(oldestPending);
+      }
+      pendingEntry = {
+        subjectKey,
+        listenerId,
+        listenerIds: new Set(),
+        routeId: subjectRoute,
+        subjectUid,
+        subjectSession,
+        subjectRoute,
+        uid: subjectUid,
+        user: reqUser,
+        isGuest: Boolean(msg.is_guest),
+        keyBinding: msg.key_binding ?? 'unknown',
+        inflight: 0,
+      };
+      pub.pendingListeners.set(subjectKey, pendingEntry);
+    }
+    pendingEntry.listenerId = listenerId;
+    recordListenerDisplayTag(pendingEntry.listenerIds, listenerId);
+    pendingEntry.inflight += 1;
+
     // Snapshot current epoch key atomically before awaiting crypto work; zero slice in finally.
     const baseKeySnap = pub.baseKey.slice();
     const epochSnap = pub.epoch;
@@ -1237,32 +1731,61 @@ export function createHostMediaBroker({
         reqNonce,
         baseKey: baseKeySnap,
       });
-      if (!pub.active || shouldPausePublisher(pub)) return;
+      if (!pub.active || pub.superseded || shouldPausePublisher(pub)) return;
       if (pub.epoch !== epochSnap || epochSnap < pub.requiredKeyEpoch) return;
       if (isReqRevoked(pub, subjectInfo)) {
         return;
       }
-      if (pub.activeListeners.size >= MAX_TRACKED_LISTENERS && !pub.activeListeners.has(listenerId)) {
-        const oldest = pub.activeListeners.keys().next().value;
-        if (oldest !== undefined) pub.activeListeners.delete(oldest);
+      let existing = pub.grantedListeners.get(subjectKey);
+      if (!existing) {
+        if (pub.grantedListeners.size >= maxTrackedListeners) {
+          emitSFrameError({
+            streamId: pub.streamId,
+            device: pub.device,
+            surfaceId: pub.surfaceId,
+            reason: 'listener_capacity_exceeded',
+            error: new Error(
+              `Maximum tracked SFrame listener subjects (${maxTrackedListeners}) reached for ${pub.streamId}; refusing new grant without evicting active listeners.`,
+            ),
+          });
+          return;
+        }
+        existing = {
+          subjectKey,
+          listenerId,
+          listenerIds: new Set(),
+          routeId: subjectRoute,
+          subjectUid,
+          subjectSession,
+          subjectRoute,
+          uid: subjectUid,
+          user: reqUser,
+          isGuest: Boolean(msg.is_guest),
+          keyBinding: msg.key_binding ?? 'unknown',
+          grantedEpoch: epochSnap,
+        };
+        pub.grantedListeners.set(subjectKey, existing);
+      } else {
+        existing.listenerId = listenerId;
+        existing.user = reqUser ?? existing.user;
+        existing.keyBinding = msg.key_binding ?? existing.keyBinding;
+        existing.grantedEpoch = Math.max(existing.grantedEpoch, epochSnap);
       }
-      pub.activeListeners.set(listenerId, {
-        listenerId,
-        routeId: subjectRoute,
-        subjectUid,
-        subjectSession,
-        subjectRoute,
-        uid: subjectUid,
-        user: reqUser,
-        isGuest: Boolean(msg.is_guest),
-        keyBinding: msg.key_binding ?? 'unknown',
-        grantedEpoch: epochSnap,
-      });
-      sendWs({ ...grant, route_id: subjectRoute });
+      recordListenerDisplayTag(existing.listenerIds, listenerId);
+      const outGrant = { ...grant, route_id: subjectRoute };
+      if (pub.streamInstanceId) outGrant.stream_instance_id = pub.streamInstanceId;
+      sendWs(outGrant);
     } catch {
       // Fail closed on malformed/invalid listener encapsulation key.
     } finally {
       baseKeySnap.fill(0);
+      const curPending = pub.pendingListeners.get(subjectKey);
+      if (curPending) {
+        curPending.inflight -= 1;
+        if (curPending.inflight <= 0) {
+          pub.pendingListeners.delete(subjectKey);
+        }
+      }
     }
   }
 
@@ -1457,7 +1980,14 @@ export function createHostMediaBroker({
       endFd = keptServerFd(fd);
       const ans = await call('ioctl', { fd, request: SND_PUBLISH, arg: offer });
       device = ans.device ?? device;
+      const serverInstanceId = validStreamInstanceId(ans.stream_instance_id)
+        ? ans.stream_instance_id
+        : null;
+      if (!serverInstanceId) {
+        throw new Error('SND_PUBLISH response missing valid 32-hex stream_instance_id.');
+      }
       pub.device = device;
+      pub.streamInstanceId = serverInstanceId;
       pub.publishedOnServer = true;
       if (typeof ans.sframe?.key_epoch === 'number' && Number.isSafeInteger(ans.sframe.key_epoch)) {
         pub.confirmedEpoch = ans.sframe.key_epoch;
@@ -1470,11 +2000,15 @@ export function createHostMediaBroker({
       ensureSocket(true);
       if (ws?.readyState !== WebSocket.OPEN) {
         pub.awaitingSync = true;
+        pub.leaseExpired = true;
         await syncPublisherPause(pub, { force: true });
       } else {
         pub.awaitingSync = false;
+        renewPublisherLease(pub);
         await syncPublisherPause(pub);
-        sendWs({ type: 'sframe_sync_req' });
+        const seq = ++wsControlSeq;
+        pub.minSyncSeq = seq;
+        sendWs({ type: 'sframe_sync_req', seq });
         if (pub.epoch < pub.requiredKeyEpoch || pub.confirmedEpoch < pub.requiredKeyEpoch) {
           void reconcilePublisherEpoch(pub, 'initial_sync');
         }
@@ -1485,10 +2019,12 @@ export function createHostMediaBroker({
       return {
         device,
         streamId: pub.streamId,
+        streamInstanceId: pub.streamInstanceId,
         version,
         sframe: pub.meta(),
         rekey: reason => pub.rekey(reason),
         revokeListener: (who, reason) => pub.revokeListener(who, reason),
+        getListeners: () => pub.listListeners(),
         getStats: () => pub.sframe.getStats(),
         end,
       };
@@ -1559,8 +2095,10 @@ export function createHostMediaBroker({
       if (reconnected) onChanged?.();
       wsRetry = 0;
       ping = setInterval(() => {
-        if (socket.readyState === WebSocket.OPEN) socket.send('ping');
-      }, 30_000);
+        if (socket.readyState === WebSocket.OPEN) {
+          socket.send(JSON.stringify({ type: 'ping', seq: ++wsControlSeq }));
+        }
+      }, heartbeatIntervalMs);
       const devices = allFollowedDevices();
       if (devices.length > 0) {
         socket.send(JSON.stringify({ follow: devices }));
@@ -1573,11 +2111,14 @@ export function createHostMediaBroker({
         if (reconnected) {
           for (const pub of publishedStreams.values()) {
             pub.awaitingSync = true;
+            pub.leaseExpired = true;
+            clearPublisherLeaseTimer(pub);
             void syncPublisherPause(pub);
           }
         }
-        // Request authoritative `sframe_sync` carrying every published stream's `required_key_epoch`.
-        socket.send(JSON.stringify({ type: 'sframe_sync_req' }));
+        // Request authoritative `sframe_sync` carrying every published stream's
+        // `stream_instance_id` and `required_key_epoch`.
+        socket.send(JSON.stringify({ type: 'sframe_sync_req', seq: ++wsControlSeq }));
       }
       if (reconnected) {
         for (const st of listeningStreams.values()) {
@@ -1618,52 +2159,38 @@ export function createHostMediaBroker({
         void handleIncomingKeyGrant(msg);
         return;
       }
-      if (msg.type === 'sframe_sync') {
-        const streams = Array.isArray(msg.streams) ? msg.streams : [];
-        for (const pub of publishedStreams.values()) {
-          if (!pub.active) continue;
-          const entry = streams.find(s => s && (s.stream_id === pub.streamId || s.device === pub.device));
-          if (entry) {
-            pub.publishedOnServer = true;
-            if (typeof entry.required_key_epoch === 'number' && Number.isSafeInteger(entry.required_key_epoch) && entry.required_key_epoch >= 0) {
-              pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, entry.required_key_epoch);
-            }
-            if (typeof entry.key_epoch === 'number' && Number.isSafeInteger(entry.key_epoch) && entry.key_epoch >= 0) {
-              pub.confirmedEpoch = Math.max(pub.confirmedEpoch, entry.key_epoch);
-            }
-            pub.awaitingSync = false;
-            const needsRekey = pub.epoch < pub.requiredKeyEpoch
-              || pub.confirmedEpoch < pub.requiredKeyEpoch
-              || pub.rekeyError !== null;
-            void syncPublisherPause(pub);
-            if (needsRekey) {
-              void reconcilePublisherEpoch(pub, 'sync_reconcile');
-            }
-          } else if (pub.publishedOnServer) {
-            // Fail closed if the server no longer confirms a published stream on reconnect.
-            pub.awaitingSync = true;
-            void syncPublisherPause(pub, { force: true });
-            emitSFrameError({
-              streamId: pub.streamId,
-              device: pub.device,
-              surfaceId: pub.surfaceId,
-              reason: 'sync_stream_missing',
-              error: new Error(`Server sframe_sync omitted published stream ${pub.streamId}; keeping audio paused.`),
-            });
-          }
+      if (msg.type === 'pong') {
+        // Reconcile authoritative `sframe_epochs` attached to every periodic heartbeat `pong`.
+        // Bare/missing `sframe_epochs` intentionally do NOT renew publisher leases (fail closed).
+        if (Array.isArray(msg.sframe_epochs)) {
+          reconcilePublisherFromServerEntries(msg.sframe_epochs, 'pong', msg.seq);
         }
         return;
       }
+      if (msg.type === 'sframe_sync') {
+        const streams = Array.isArray(msg.streams) ? msg.streams : [];
+        reconcilePublisherFromServerEntries(streams, 'sframe_sync', msg.seq);
+        return;
+      }
       if (msg.type === 'sframe_rekey_ack') {
-        const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+        const pub = findPublisherForEvent(msg);
         if (pub?.active) {
           resolveRekeyAck(pub, msg);
         }
         return;
       }
       if (msg.type === 'sframe_revoke_ack') {
-        const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+        const pub = findPublisherForEvent(msg);
         if (pub?.active) {
+          const msgInst = validStreamInstanceId(msg.stream_instance_id) ? msg.stream_instance_id : null;
+          if (pub.streamInstanceId !== null && msgInst !== null && msgInst !== pub.streamInstanceId) {
+            markPublisherSuperseded(
+              pub,
+              'stream_instance_replaced',
+              `Server sframe_revoke_ack carried mismatched stream_instance_id (${msgInst} !== ${pub.streamInstanceId}) for ${pub.device}; keeping older publisher permanently paused.`,
+            );
+            return;
+          }
           if (typeof msg.required_key_epoch === 'number' && Number.isSafeInteger(msg.required_key_epoch) && msg.required_key_epoch >= 0) {
             pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, msg.required_key_epoch);
           }
@@ -1681,8 +2208,21 @@ export function createHostMediaBroker({
         return;
       }
       if (msg.type === 'sframe_acl_changed') {
-        const pub = findPublisher(msg.stream_id) ?? findPublisher(msg.device);
+        const pub = findPublisherForEvent(msg);
         if (pub?.active) {
+          if (pub.superseded) {
+            void syncPublisherPause(pub, { force: true });
+            return;
+          }
+          const msgInst = validStreamInstanceId(msg.stream_instance_id) ? msg.stream_instance_id : null;
+          if (pub.streamInstanceId !== null && msgInst !== null && msgInst !== pub.streamInstanceId) {
+            markPublisherSuperseded(
+              pub,
+              'stream_instance_replaced',
+              `Server sframe_acl_changed carried mismatched stream_instance_id (${msgInst} !== ${pub.streamInstanceId}) for ${pub.device}; keeping older publisher permanently paused.`,
+            );
+            return;
+          }
           const reqEpoch = typeof msg.required_key_epoch === 'number'
             && Number.isSafeInteger(msg.required_key_epoch)
             && msg.required_key_epoch >= 0
@@ -1690,7 +2230,18 @@ export function createHostMediaBroker({
             : Math.max(pub.epoch, pub.requiredKeyEpoch) + 1;
           pub.requiredKeyEpoch = Math.max(pub.requiredKeyEpoch, reqEpoch);
           void syncPublisherPause(pub, { force: true });
-          void reconcilePublisherEpoch(pub, 'acl_changed');
+          if (pub.streamInstanceId === null) {
+            if (msgInst !== null && msg.stream_id === pub.streamId) {
+              pub.streamInstanceId = msgInst;
+              pub.publishedOnServer = true;
+              void reconcilePublisherEpoch(pub, 'acl_changed');
+            } else {
+              pub.awaitingSync = true;
+              sendWs({ type: 'sframe_sync_req', seq: ++wsControlSeq });
+            }
+          } else {
+            void reconcilePublisherEpoch(pub, 'acl_changed');
+          }
         }
         return;
       }
@@ -2368,8 +2919,10 @@ export function createHostMediaBroker({
           ensureSocket(true);
           if (ws?.readyState !== WebSocket.OPEN) {
             pub.awaitingSync = true;
+            pub.leaseExpired = true;
             await syncPublisherPause(pub, { force: true });
           } else {
+            renewPublisherLease(pub);
             await syncPublisherPause(pub);
           }
           captureStreams.set(streamId, { pc, mic, surfaceId, pub });
@@ -2400,11 +2953,36 @@ export function createHostMediaBroker({
         const cap = captureStreams.get(streamId);
         if (!cap) return;
         if (cap.pub) {
+          if (op.stream_instance_id !== undefined && op.stream_instance_id !== null) {
+            if (!validStreamInstanceId(op.stream_instance_id)) {
+              throw new Error('Invalid stream_instance_id in capture_mic_answer.');
+            }
+            if (cap.pub.streamInstanceId !== null && cap.pub.streamInstanceId !== op.stream_instance_id) {
+              markPublisherSuperseded(
+                cap.pub,
+                'stream_instance_replaced',
+                `capture_mic_answer stream_instance_id mismatch for ${cap.pub.streamId}.`,
+              );
+              throw new Error('stream_instance_id mismatch in capture_mic_answer.');
+            }
+            cap.pub.streamInstanceId = op.stream_instance_id;
+          }
           cap.pub.publishedOnServer = true;
           if (ws?.readyState === WebSocket.OPEN) {
-            sendWs({ type: 'sframe_sync_req' });
+            const seq = ++wsControlSeq;
+            cap.pub.minSyncSeq = seq;
+            if (cap.pub.streamInstanceId === null) {
+              // Fail closed until authoritative `sframe_sync` pins our `stream_instance_id`.
+              cap.pub.awaitingSync = true;
+              await syncPublisherPause(cap.pub, { force: true });
+            } else {
+              renewPublisherLease(cap.pub);
+              await syncPublisherPause(cap.pub);
+            }
+            sendWs({ type: 'sframe_sync_req', seq });
           } else {
             cap.pub.awaitingSync = true;
+            cap.pub.leaseExpired = true;
             await syncPublisherPause(cap.pub, { force: true });
           }
         }
@@ -2554,10 +3132,16 @@ export function createHostMediaBroker({
     return pub.rekey(reason);
   }
 
-  async function revokeLiveSoundListener(deviceOrStreamId, listenerIdOrUser, reason = 'listener_revoked') {
+  async function revokeLiveSoundListener(deviceOrStreamId, listenerIdOrSubject, reason = 'listener_revoked') {
     const pub = findPublisher(deviceOrStreamId);
     if (!pub) throw new Error(`No active published sound matching ${String(deviceOrStreamId)}.`);
-    return pub.revokeListener(listenerIdOrUser, reason);
+    return pub.revokeListener(listenerIdOrSubject, reason);
+  }
+
+  function getLiveSoundListeners(deviceOrStreamId) {
+    const pub = findPublisher(deviceOrStreamId);
+    if (!pub) return [];
+    return pub.listListeners();
   }
 
   async function getSFrameStats(deviceOrStreamId = null) {
@@ -2590,6 +3174,7 @@ export function createHostMediaBroker({
     stopRecording,
     rekeyLiveSound,
     revokeLiveSoundListener,
+    getLiveSoundListeners,
     getSFrameStats,
   };
 }

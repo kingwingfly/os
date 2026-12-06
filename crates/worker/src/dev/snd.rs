@@ -35,6 +35,8 @@ pub const GRANT_WRAPPED_KEY_LEN: usize = 48; // 32B base_key + 16B AES-256-GCM t
 pub const GRANT_NONCE_MIN_LEN: usize = 16;
 pub const GRANT_NONCE_MAX_LEN: usize = 64;
 pub const ROUTE_ID_HEX_LEN: usize = 32;
+/// Length (in lowercase hex chars) of the server-minted per-publish `stream_instance_id` (128-bit CSPRNG).
+pub const STREAM_INSTANCE_ID_HEX_LEN: usize = 32;
 /// Opaque domain-separated SHA-384 tag length (in lowercase hex chars) for `subject_session` (192 bits).
 pub const SUBJECT_SESSION_HEX_LEN: usize = 48;
 /// Maximum persisted revoked listener subject entries per live sound stream.
@@ -61,6 +63,10 @@ pub struct SFrameSubject {
 }
 
 /// Persisted subject-bound revocation rule stored on an active live sound stream.
+///
+/// Only authoritative server-verified fields (`subject_uid != GUEST`, `subject_session`,
+/// `subject_route`) are enforced or persisted; `listener_id` is retained only as an optional
+/// non-authoritative display tag for inbound deserialization and client notices.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RevokedSubject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -73,10 +79,21 @@ pub struct RevokedSubject {
     pub listener_id: Option<String>,
 }
 
+impl RevokedSubject {
+    /// Whether this rule carries at least one authoritative server-verified subject identifier
+    /// (`subject_uid != GUEST`, `subject_session`, or `subject_route`).
+    pub fn has_authoritative_subject(&self) -> bool {
+        self.subject_uid.is_some_and(|uid| uid != GUEST)
+            || self.subject_session.is_some()
+            || self.subject_route.is_some()
+    }
+}
+
 /// Validated `sframe_revoke` event sent by a publisher over `/api/events`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SFrameRevoke {
     pub stream_id: String,
+    pub stream_instance_id: Option<String>,
     pub subject: RevokedSubject,
     pub reason: Option<String>,
 }
@@ -106,6 +123,7 @@ pub struct AuthorizedKeyReq {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SFrameKeyGrant {
     pub stream_id: String,
+    pub stream_instance_id: Option<String>,
     pub listener_id: String,
     pub route_id: String,
     pub key_epoch: u64,
@@ -121,6 +139,7 @@ pub struct SFrameKeyGrant {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SFrameRekey {
     pub stream_id: String,
+    pub stream_instance_id: Option<String>,
     pub key_epoch: u64,
     pub reason: Option<String>,
 }
@@ -189,6 +208,29 @@ fn valid_route_id(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Validate a 32-hex (128-bit) lowercase `stream_instance_id`.
+pub fn valid_stream_instance_id(value: &str) -> bool {
+    value.len() == STREAM_INSTANCE_ID_HEX_LEN
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn generate_stream_instance_id() -> String {
+    auth::random_token()[..STREAM_INSTANCE_ID_HEX_LEN].to_string()
+}
+
+fn parse_optional_stream_instance_id(msg: &Value, label: &str) -> Result<Option<String>> {
+    match msg.get("stream_instance_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_str()
+            .filter(|s| valid_stream_instance_id(s))
+            .map(|s| Some(s.to_string()))
+            .ok_or_else(|| Error::because(Errno::EINVAL, format!("invalid {label} stream_instance_id"))),
+    }
 }
 
 fn valid_subject_session(value: &str) -> bool {
@@ -354,6 +396,16 @@ pub fn sframe_meta(device: &Device) -> Option<SFrameMeta> {
     parse_sframe_object(obj, &device.name, true).ok()
 }
 
+/// Extract the unique 32-hex `stream_instance_id` persisted by `SND_PUBLISH` on a live `/dev/snd/*` `Device`.
+pub fn media_stream_instance_id(device: &Device) -> Option<String> {
+    let media: Value = serde_json::from_str(device.media.as_deref()?).ok()?;
+    media
+        .get("stream_instance_id")
+        .and_then(Value::as_str)
+        .filter(|s| valid_stream_instance_id(s))
+        .map(str::to_string)
+}
+
 /// Extract the publishing identity UID persisted by `SND_PUBLISH` on a live `/dev/snd/*` `Device`.
 pub fn media_publisher_uid(device: &Device) -> Option<u32> {
     let media: Value = serde_json::from_str(device.media.as_deref()?).ok()?;
@@ -400,8 +452,20 @@ pub fn is_publisher_socket(
         && media_ns.as_deref() == ns
 }
 
-/// Collect authoritative `sframe_sync` records for all live `/dev/snd/*` streams owned or
-/// published by the given `/api/events` socket attachment.
+fn is_relevant_publisher_socket(
+    device: &Device,
+    uid: Option<u32>,
+    sid: Option<&str>,
+    ns: Option<&str>,
+) -> bool {
+    let expected_uid = media_publisher_uid(device).unwrap_or(device.owner);
+    is_publisher_socket(device, uid, sid, ns)
+        || uid.is_some_and(|u| !is_guest_id(u) && u == expected_uid)
+}
+
+/// Collect authoritative `sframe_sync` records for all live `/dev/snd/*` streams published
+/// by the given `/api/events` socket attachment (including `stream_instance_id` so a replacement
+/// stream on the same device path can never unpause a superseded publisher).
 pub fn sync_streams_for_socket(
     db: &Db,
     uid: Option<u32>,
@@ -413,10 +477,7 @@ pub fn sync_streams_for_socket(
         if device.media.is_none() {
             continue;
         }
-        let pub_uid = media_publisher_uid(&device);
-        let relevant = is_publisher_socket(&device, uid, sid, ns)
-            || uid.is_some_and(|u| !is_guest_id(u) && (Some(u) == pub_uid || u == device.owner));
-        if !relevant {
+        if !is_relevant_publisher_socket(&device, uid, sid, ns) {
             continue;
         }
         let Some(meta) = sframe_meta(&device) else {
@@ -425,12 +486,55 @@ pub fn sync_streams_for_socket(
         out.push(json!({
             "device": device.name,
             "stream_id": meta.stream_id,
+            "stream_instance_id": media_stream_instance_id(&device),
             "key_epoch": meta.key_epoch,
             "required_key_epoch": meta.required_key_epoch,
             "sframe_suite": meta.sframe_suite,
         }));
     }
     out
+}
+
+/// Reconcile stored `acl_fingerprint`s across live `/dev/snd/*` streams and collect authoritative
+/// `sframe_epochs` entries for the `/api/events` socket's periodic heartbeat `pong` reply.
+/// Returns `(epochs, dirty)` where `dirty` is `true` if any device's `required_key_epoch` was bumped.
+pub fn reconcile_heartbeat_epochs(
+    db: &mut Db,
+    uid: Option<u32>,
+    sid: Option<&str>,
+    ns: Option<&str>,
+) -> (Vec<Value>, bool) {
+    let (_, dirty) = reconcile_acl_fingerprints_with_dirty(db);
+    let mut epochs = Vec::new();
+    for device in db.devices_in(super::SOUND) {
+        if device.media.is_none() || !is_relevant_publisher_socket(&device, uid, sid, ns) {
+            continue;
+        }
+        let Some(meta) = sframe_meta(&device) else {
+            continue;
+        };
+        epochs.push(json!({
+            "device": device.name,
+            "stream_id": meta.stream_id,
+            "stream_instance_id": media_stream_instance_id(&device),
+            "key_epoch": meta.key_epoch,
+            "required_key_epoch": meta.required_key_epoch,
+        }));
+    }
+    (epochs, dirty)
+}
+
+/// Build the authoritative `/api/events` WebSocket heartbeat `pong` JSON payload carrying
+/// `sframe_epochs` for deterministic detection of missed push notifications.
+pub fn build_heartbeat_pong(sframe_epochs: Vec<Value>, seq: Option<u64>) -> Value {
+    let mut payload = json!({
+        "type": "pong",
+        "sframe_epochs": sframe_epochs,
+    });
+    if let Some(seq) = seq {
+        payload["seq"] = json!(seq);
+    }
+    payload
 }
 
 /// Look up a live `/dev/snd/*` device by exact `device.name` or exact `sframe.stream_id`.
@@ -521,6 +625,7 @@ fn bump_device_required_epoch(db: &mut Db, mut device: Device) -> Option<(SFrame
             "type": "sframe_acl_changed",
             "device": device.name,
             "stream_id": current.stream_id,
+            "stream_instance_id": media_stream_instance_id(&device),
             "key_epoch": current.key_epoch,
             "required_key_epoch": current.required_key_epoch,
         });
@@ -567,9 +672,11 @@ pub fn notify_acl_changed_for_target(
 
 /// Reconcile stored `acl_fingerprint`s on all live `/dev/snd/*` streams against the current
 /// inode mode/owner/group/ACL along each device's canonical path (including ancestor dirs).
-/// Catches mutations made outside `sys.rs` (such as `/api/fs` v2 `Setattr`/`Setxattr`/`Removexattr`).
-pub fn reconcile_acl_fingerprints(db: &mut Db) -> Vec<(String, Value)> {
+/// Returns `(staged_notices, dirty)` where `dirty` is `true` whenever any live stream's
+/// `required_key_epoch` was bumped (even when no publisher namespace `ns` was attached).
+pub fn reconcile_acl_fingerprints_with_dirty(db: &mut Db) -> (Vec<(String, Value)>, bool) {
     let mut notices = Vec::new();
+    let mut dirty = false;
     for device in db.devices_in(super::SOUND) {
         let Some(raw) = device.media.as_deref() else {
             continue;
@@ -582,12 +689,22 @@ pub fn reconcile_acl_fingerprints(db: &mut Db) -> Vec<(String, Value)> {
         };
         let current_fp = acl_fingerprint(db, &device.name);
         if stored_fp != current_fp
-            && let Some((_, Some(notice))) = bump_device_required_epoch(db, device)
+            && let Some((_, maybe_notice)) = bump_device_required_epoch(db, device)
         {
-            notices.push(notice);
+            dirty = true;
+            if let Some(notice) = maybe_notice {
+                notices.push(notice);
+            }
         }
     }
-    notices
+    (notices, dirty)
+}
+
+/// Reconcile stored `acl_fingerprint`s on all live `/dev/snd/*` streams against the current
+/// inode mode/owner/group/ACL along each device's canonical path (including ancestor dirs).
+/// Catches mutations made outside `sys.rs` (such as `/api/fs` v2 `Setattr`/`Setxattr`/`Removexattr`).
+pub fn reconcile_acl_fingerprints(db: &mut Db) -> Vec<(String, Value)> {
+    reconcile_acl_fingerprints_with_dirty(db).0
 }
 
 /// Notify affected live sound publishers that permissions or ACLs changed on `path`
@@ -629,14 +746,15 @@ pub fn revoked_subjects(device: &Device) -> Vec<RevokedSubject> {
         .unwrap_or_default()
 }
 
-/// Whether `rule` matches the server-authenticated `subject` (or `listener_id`).
-/// Shared fallback `GUEST` (`65534`) is matched via `subject_session` / `subject_route` /
-/// `listener_id` rather than UID alone so revoking one cookieless guest does not ban others;
-/// authenticated accounts and per-browser guest UIDs (`1_000_000..=1_999_999`) match by UID.
+/// Whether `rule` matches the server-authenticated `subject`.
+/// Matches STRICTLY on authoritative server-verified identity fields (`subject_uid != GUEST`,
+/// `subject_session`, `subject_route`). Client-chosen `listener_id` is NEVER used for matching,
+/// so colliding display IDs can never cross-block unrelated listeners and legacy ID-only rules
+/// are never treated as authoritative.
 pub fn revocation_matches(
     rule: &RevokedSubject,
     subject: &SFrameSubject,
-    listener_id: Option<&str>,
+    _listener_id: Option<&str>,
 ) -> bool {
     if let Some(ruid) = rule.subject_uid
         && ruid != GUEST
@@ -652,11 +770,6 @@ pub fn revocation_matches(
     if let Some(rroute) = rule.subject_route.as_deref()
         && !subject.route.is_empty()
         && rroute == subject.route
-    {
-        return true;
-    }
-    if let (Some(rlid), Some(lid)) = (rule.listener_id.as_deref(), listener_id)
-        && rlid == lid
     {
         return true;
     }
@@ -684,6 +797,7 @@ pub fn validate_sframe_revoke(msg: &Value) -> Result<SFrameRevoke> {
         .and_then(Value::as_str)
         .filter(|s| valid_id(s, 256) && s.starts_with("/dev/snd/"))
         .ok_or_else(|| Error::because(Errno::EINVAL, "invalid sframe_revoke stream_id"))?;
+    let stream_instance_id = parse_optional_stream_instance_id(msg, "sframe_revoke")?;
     let subject_uid = match msg.get("subject_uid") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -693,7 +807,7 @@ pub fn validate_sframe_revoke(msg: &Value) -> Result<SFrameRevoke> {
             let uid = u32::try_from(raw).map_err(|_| {
                 Error::because(Errno::EINVAL, "invalid sframe_revoke subject_uid range")
             })?;
-            // Ignore bare generic fallback GUEST UID alone (require session/route/listener_id).
+            // Ignore bare generic fallback GUEST UID alone (require subject_session or subject_route).
             (uid != GUEST).then_some(uid)
         }
     };
@@ -733,14 +847,17 @@ pub fn validate_sframe_revoke(msg: &Value) -> Result<SFrameRevoke> {
             Some(s.to_string())
         }
     };
-    if subject_uid.is_none()
-        && subject_session.is_none()
-        && subject_route.is_none()
-        && listener_id.is_none()
-    {
+    let subject = RevokedSubject {
+        subject_uid,
+        subject_session,
+        subject_route,
+        listener_id,
+    };
+    // Reject ID-only revocation rules: client-chosen `listener_id` is NOT an authoritative subject.
+    if !subject.has_authoritative_subject() {
         return Err(Error::because(
             Errno::EINVAL,
-            "sframe_revoke requires at least one authoritative subject identifier",
+            "sframe_revoke requires at least one authoritative subject identifier (subject_uid, subject_session, or subject_route)",
         ));
     }
     let reason = match msg.get("reason") {
@@ -755,18 +872,17 @@ pub fn validate_sframe_revoke(msg: &Value) -> Result<SFrameRevoke> {
     };
     Ok(SFrameRevoke {
         stream_id: stream_id.to_string(),
-        subject: RevokedSubject {
-            subject_uid,
-            subject_session,
-            subject_route,
-            listener_id,
-        },
+        stream_instance_id,
+        subject,
         reason,
     })
 }
 
 /// Durably record a subject-bound revocation rule on a live `/dev/snd/*` device and advance
 /// `required_key_epoch` so the stream MUST rotate before issuing any further grants.
+/// Rejects rules lacking an authoritative server-verified subject identifier (`subject_uid != GUEST`,
+/// `subject_session`, or `subject_route`) and strips non-authoritative client `listener_id` tags
+/// before persisting.
 pub fn revoke_subject(
     db: &mut Db,
     device_name: &str,
@@ -775,14 +891,28 @@ pub fn revoke_subject(
     if rule.subject_uid == Some(GUEST) {
         rule.subject_uid = None;
     }
-    if rule.subject_uid.is_none()
-        && rule.subject_session.is_none()
-        && rule.subject_route.is_none()
-        && rule.listener_id.is_none()
+    if let Some(sess) = rule.subject_session.as_deref()
+        && !valid_subject_session(sess)
     {
         return Err(Error::because(
             Errno::EINVAL,
-            "revocation requires at least one specific subject identifier",
+            "invalid revocation subject_session",
+        ));
+    }
+    if let Some(route) = rule.subject_route.as_deref()
+        && !valid_route_id(route)
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "invalid revocation subject_route",
+        ));
+    }
+    // Strip non-authoritative client display tag before deduplication/persistence.
+    rule.listener_id = None;
+    if !rule.has_authoritative_subject() {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "revocation requires at least one authoritative subject identifier (subject_uid, subject_session, or subject_route)",
         ));
     }
     let mut device = db.device(device_name).ok_or(Errno::ENXIO)?;
@@ -826,6 +956,7 @@ pub fn build_relayed_key_req(
         "type": "sframe_key_req",
         "device": authz.device.name,
         "stream_id": authz.sframe.stream_id,
+        "stream_instance_id": media_stream_instance_id(&authz.device),
         "listener_id": req.listener_id,
         "route_id": subject.route,
         "ml_kem_1024_pk_b64": req.ml_kem_1024_pk_b64,
@@ -970,6 +1101,7 @@ pub fn validate_sframe_key_grant(msg: &Value) -> Result<SFrameKeyGrant> {
         .and_then(Value::as_str)
         .filter(|s| valid_id(s, 256) && s.starts_with("/dev/snd/"))
         .ok_or_else(|| Error::because(Errno::EINVAL, "invalid sframe_key_grant stream_id"))?;
+    let stream_instance_id = parse_optional_stream_instance_id(msg, "sframe_key_grant")?;
     let listener_id = msg
         .get("listener_id")
         .and_then(Value::as_str)
@@ -1021,6 +1153,7 @@ pub fn validate_sframe_key_grant(msg: &Value) -> Result<SFrameKeyGrant> {
     decode_b64url_exact_len(sig_b64, ML_DSA_87_SIG_LEN, "sig_b64")?;
     Ok(SFrameKeyGrant {
         stream_id: stream_id.to_string(),
+        stream_instance_id,
         listener_id: listener_id.to_string(),
         route_id: route_id.to_string(),
         key_epoch,
@@ -1043,6 +1176,7 @@ pub fn validate_sframe_rekey(msg: &Value) -> Result<SFrameRekey> {
         .and_then(Value::as_str)
         .filter(|s| valid_id(s, 256) && s.starts_with("/dev/snd/"))
         .ok_or_else(|| Error::because(Errno::EINVAL, "invalid sframe_rekey stream_id"))?;
+    let stream_instance_id = parse_optional_stream_instance_id(msg, "sframe_rekey")?;
     let key_epoch = msg
         .get("key_epoch")
         .and_then(Value::as_u64)
@@ -1059,6 +1193,7 @@ pub fn validate_sframe_rekey(msg: &Value) -> Result<SFrameRekey> {
     };
     Ok(SFrameRekey {
         stream_id: stream_id.to_string(),
+        stream_instance_id,
         key_epoch,
         reason,
     })
@@ -1077,6 +1212,7 @@ pub fn read(db: &Db, device: &Device) -> Value {
         "device": device.name,
         "owner": db.username(device.owner),
         "publisher_uid": media_publisher_uid(device),
+        "stream_instance_id": media_stream_instance_id(device),
         "live": device.media.is_some(),
         "presentation": media["for"],
         "speaker": media["speaker"],
@@ -1129,12 +1265,14 @@ pub fn published(
     }
     sframe.required_key_epoch = sframe.required_key_epoch.max(sframe.key_epoch);
     let fp = acl_fingerprint(db, &device.name);
+    let stream_instance_id = generate_stream_instance_id();
     let mut media = json!({
         "session": session,
         "track": realtime::TRACK,
         "sid": request.sid,
         "fd": request.fd,
         "publisher_uid": publisher_uid,
+        "stream_instance_id": stream_instance_id,
         "acl_fingerprint": fp,
         "sframe": &sframe,
     });
@@ -1148,6 +1286,7 @@ pub fn published(
     Ok(json!({
         "device": device.name,
         "publisher_uid": publisher_uid,
+        "stream_instance_id": stream_instance_id,
         "version": version(&device),
         "sframe": sframe,
     }))
@@ -1671,12 +1810,197 @@ mod tests {
             "unrelated cookieless guest on a different route must remain allowed"
         );
 
-        // Bare shared GUEST UID without route/session/listener_id is rejected by validator.
+        // Bare shared GUEST UID without route/session is rejected by validator.
         assert_eq!(
             validate_sframe_revoke(&json!({
                 "type": "sframe_revoke",
                 "stream_id": "/dev/snd/alice#sess01",
                 "subject_uid": GUEST,
+            }))
+            .unwrap_err()
+            .errno,
+            Errno::EINVAL
+        );
+
+        // H8: ID-only revocation rules (and GUEST + listener_id without session/route) MUST be rejected!
+        for bad_revoke in [
+            json!({
+                "type": "sframe_revoke",
+                "stream_id": "/dev/snd/alice#sess01",
+                "listener_id": "bob-id-only",
+            }),
+            json!({
+                "type": "sframe_revoke",
+                "stream_id": "/dev/snd/alice#sess01",
+                "subject_uid": GUEST,
+                "listener_id": "guest-id-only",
+            }),
+            json!({
+                "type": "sframe_revoke",
+                "stream_id": "/dev/snd/alice#sess01",
+            }),
+        ] {
+            assert_eq!(
+                validate_sframe_revoke(&bad_revoke).unwrap_err().errno,
+                Errno::EINVAL,
+                "expected rejection for non-authoritative revoke rule: {bad_revoke}"
+            );
+        }
+
+        // Direct revoke_subject rejects ID-only rule without mutating persisted rules or required_key_epoch!
+        let dev_before = db.device("/dev/snd/alice").unwrap();
+        let rules_before = revoked_subjects(&dev_before);
+        let epoch_before = sframe_meta(&dev_before).unwrap().required_key_epoch;
+        assert_eq!(
+            revoke_subject(
+                &mut db,
+                "/dev/snd/alice",
+                RevokedSubject {
+                    subject_uid: None,
+                    subject_session: None,
+                    subject_route: None,
+                    listener_id: Some("id-only".into()),
+                },
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EINVAL
+        );
+        let dev_after = db.device("/dev/snd/alice").unwrap();
+        assert_eq!(revoked_subjects(&dev_after), rules_before);
+        assert_eq!(sframe_meta(&dev_after).unwrap().required_key_epoch, epoch_before);
+        // Persisted rules must strip non-authoritative listener_id display tags.
+        assert!(rules_before.iter().all(|r| r.listener_id.is_none()));
+
+        // Colliding listener_id: innocent guest_b presenting revoked guest_a's old listener_id
+        // ("guest-a-1") MUST NOT be blocked by listener_id matching!
+        let colliding_req = validate_sframe_key_req(&json!({
+            "type": "sframe_key_req",
+            "stream_id": "/dev/snd/alice#sess01",
+            "listener_id": "guest-a-1",
+            "ml_kem_1024_pk_b64": ek,
+            "req_nonce_b64": nonce,
+        }))
+        .unwrap();
+        assert!(
+            authorize_key_req_for_subject(&db, &ident(GUEST), &colliding_req, Some(&guest_b))
+                .is_ok(),
+            "colliding client-chosen listener_id must never block an unrelated subject"
+        );
+        // Legacy ID-only rule cannot match any subject in revocation_matches.
+        let legacy_id_only = RevokedSubject {
+            subject_uid: None,
+            subject_session: None,
+            subject_route: None,
+            listener_id: Some("guest-a-1".into()),
+        };
+        assert!(!revocation_matches(&legacy_id_only, &guest_b, Some("guest-a-1")));
+    }
+
+    #[test]
+    fn b2_unique_stream_instance_id_and_heartbeat_pong_epoch_reconciliation() {
+        let (mut db, saved1, meta) = setup_sound(0o666);
+        let inst1 = media_stream_instance_id(&saved1).expect("SND_PUBLISH must mint stream_instance_id");
+        assert!(valid_stream_instance_id(&inst1));
+        assert_eq!(read(&db, &saved1)["stream_instance_id"], inst1);
+
+        // sync_streams_for_socket and sframe_acl_changed carry stream_instance_id.
+        let sync1 = sync_streams_for_socket(&db, Some(1001), Some("pub-sid-1"), Some("user:1001"));
+        assert_eq!(sync1.len(), 1);
+        assert_eq!(sync1[0]["stream_instance_id"], inst1);
+        let (_, acl_ev) = notify_acl_changed(&mut db, "/dev/snd/alice").expect("acl notice");
+        assert_eq!(acl_ev["stream_instance_id"], inst1);
+        assert_eq!(acl_ev["required_key_epoch"], 1);
+
+        // Direct ancestor ACL mutation (missed push notification) is caught & reconciled inside
+        // reconcile_heartbeat_epochs before emitting heartbeat `pong`!
+        let mut snd_dir = db.node("/dev/snd").unwrap();
+        snd_dir.mode = 0o711;
+        db.set_node("/dev/snd", &snd_dir);
+        let (epochs, dirty) =
+            reconcile_heartbeat_epochs(&mut db, Some(1001), Some("pub-sid-1"), Some("user:1001"));
+        assert!(dirty, "fingerprint drift must flag transaction dirty");
+        assert_eq!(epochs.len(), 1);
+        assert_eq!(epochs[0]["stream_id"], "/dev/snd/alice#sess01");
+        assert_eq!(epochs[0]["stream_instance_id"], inst1);
+        assert_eq!(epochs[0]["key_epoch"], 0);
+        assert_eq!(epochs[0]["required_key_epoch"], 2);
+        let pong = build_heartbeat_pong(epochs, Some(42));
+        assert_eq!(pong["type"], "pong");
+        assert_eq!(pong["seq"], 42);
+        assert_eq!(pong["sframe_epochs"][0]["stream_instance_id"], inst1);
+        assert_eq!(pong["sframe_epochs"][0]["required_key_epoch"], 2);
+
+        // Even with NO publisher `ns` in media, fingerprint drift still marks dirty = true!
+        let mut dev_no_ns = db.device("/dev/snd/alice").unwrap();
+        let mut media: Value = serde_json::from_str(dev_no_ns.media.as_deref().unwrap()).unwrap();
+        media.as_object_mut().unwrap().remove("ns");
+        dev_no_ns.media = Some(media.to_string());
+        db.set_device(&dev_no_ns, 150);
+        let mut leaf = db.node("/dev/snd/alice").unwrap();
+        leaf.mode = 0o600;
+        db.set_node("/dev/snd/alice", &leaf);
+        let (epochs_no_ns, dirty_no_ns) =
+            reconcile_heartbeat_epochs(&mut db, Some(1001), Some("pub-sid-1"), None);
+        assert!(dirty_no_ns, "drift without ns must still commit required_key_epoch bump");
+        assert_eq!(epochs_no_ns[0]["required_key_epoch"], 3);
+
+        // Subsequent heartbeat without further drift is clean (no double-bump).
+        let (epochs_clean, dirty_clean) =
+            reconcile_heartbeat_epochs(&mut db, Some(1001), Some("pub-sid-1"), None);
+        assert!(!dirty_clean);
+        assert_eq!(epochs_clean[0]["required_key_epoch"], 3);
+
+        // Hangup and republish a replacement stream on the exact same device AND exact same stream_id:
+        // MUST mint a distinct 32-hex CSPRNG stream_instance_id!
+        let mut cleared = db.device("/dev/snd/alice").unwrap();
+        cleared.media = None;
+        db.set_device(&cleared, 200);
+        let req2 = Request {
+            device: cleared,
+            node: db.node("/dev/snd/alice").unwrap(),
+            sid: "pub-sid-2".into(),
+            fd: 4,
+            flags: abi::O_WRONLY,
+            ns: "user:1001".into(),
+            credential: None,
+            fs_auth: None,
+        };
+        let out2 = published(&mut db, &req2, 1001, "cf-sess-2", meta).unwrap();
+        let inst2 = out2["stream_instance_id"]
+            .as_str()
+            .expect("republish must return stream_instance_id")
+            .to_string();
+        assert!(valid_stream_instance_id(&inst2));
+        assert_ne!(inst1, inst2, "replacement stream MUST receive a fresh unique stream_instance_id");
+
+        // Optional stream_instance_id validation rejects malformed values on rekey/revoke/grant.
+        assert_eq!(
+            validate_sframe_rekey(&json!({
+                "type": "sframe_rekey",
+                "stream_id": "/dev/snd/alice#sess01",
+                "stream_instance_id": "NOT-HEX",
+                "key_epoch": 1,
+            }))
+            .unwrap_err()
+            .errno,
+            Errno::EINVAL
+        );
+        assert!(
+            validate_sframe_rekey(&json!({
+                "type": "sframe_rekey",
+                "stream_id": "/dev/snd/alice#sess01",
+                "stream_instance_id": inst2,
+                "key_epoch": 1,
+            }))
+            .is_ok()
+        );
+        assert_eq!(
+            validate_sframe_revoke(&json!({
+                "type": "sframe_revoke",
+                "stream_id": "/dev/snd/alice#sess01",
+                "stream_instance_id": "short",
+                "subject_uid": 1002,
             }))
             .unwrap_err()
             .errno,
@@ -1774,6 +2098,9 @@ mod tests {
         let bob_sync = sync_streams_for_socket(&db, Some(1002), Some("bob-sid-1"), Some("user:1002"));
         assert_eq!(bob_sync.len(), 1);
         assert_eq!(bob_sync[0]["required_key_epoch"], 1);
+        assert_eq!(bob_sync[0]["stream_instance_id"], out["stream_instance_id"]);
+        // Device owner alice (1001) did NOT publish bob's stream, so alice's sync/heartbeat omits it.
+        assert!(sync_streams_for_socket(&db, Some(1001), Some("alice-sid-1"), Some("user:1001")).is_empty());
     }
 
     #[test]
