@@ -3977,9 +3977,11 @@ pub(crate) fn validate_pack_for_encryption_with_restore(
 /// a volume's encryption policy. Outside `allow_historical_restore` empty-volume receive, any
 /// supplied `origin_lineage_id` MUST match `meta.origin_lineage_id` (H5-remote).
 ///
-/// Note: `COWP` v2's 14-byte trailer (`crates/cowtree/src/pack.rs`) carries `key_epoch` and binds
-/// `origin_lineage_id` strictly inside AES-256-GCM AAD / HKDF, so `Action::Seal` also checks and
-/// records per-pack `origin_lineage_id` in `pack_epochs` to block cross-lineage pack re-admission.
+/// Note: `COWP` v2's 30-byte trailer header (`magic[4] || version[2] || key_epoch[4] ||
+/// origin_lineage_id[16] || count[4]`, `crates/cowtree/src/pack.rs`) carries both `key_epoch` and
+/// the authoritative `origin_lineage_id` (which is also bound inside AES-256-GCM AAD / HKDF), and
+/// `Action::Seal` requires & records per-pack `origin_lineage_id` in `pack_epochs` to block
+/// cross-lineage pack admission and re-sealing.
 pub(crate) fn validate_pack_for_encryption_with_lineage(
     meta: &VolumeEncryptionMeta,
     key_epoch: KeyEpoch,
@@ -7142,7 +7144,22 @@ fn seal(
     key_epoch: KeyEpoch,
     etag_entries: (String, Vec<PackIndexEntry>),
 ) -> VolResult<PackMeta> {
-    seal_with_lineage(db, g, v, lease, p, id, key_epoch, None, etag_entries)
+    let test_lineage = load_encryption_meta(db, v)
+        .ok()
+        .flatten()
+        .filter(|m| m.mode.is_encrypted())
+        .map(|m| m.origin_lineage_id);
+    seal_with_lineage(
+        db,
+        g,
+        v,
+        lease,
+        p,
+        id,
+        key_epoch,
+        test_lineage,
+        etag_entries,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7172,6 +7189,9 @@ fn seal_with_lineage(
     }
     let meta = ensure_volume_encryption(db, v)?;
     let allow_historical = initial_receive_historical_cap(db, v, &meta).is_some();
+    if meta.mode.is_encrypted() && origin_lineage_id.is_none() {
+        return Err(Errno::EINVAL.into());
+    }
     validate_pack_for_encryption_with_lineage(
         &meta,
         key_epoch,
@@ -7202,15 +7222,9 @@ fn seal_with_lineage(
     };
     let recorded_lineage_hex: Option<String> = match meta.mode {
         VolumeEncryptionMode::Encrypted => {
-            if let Some(existing_lin) = existing_pack_lineage {
-                Some(lineage_id_to_hex(&existing_lin))
-            } else if let Some(declared) = origin_lineage_id {
-                Some(lineage_id_to_hex(&declared))
-            } else if !allow_historical {
-                Some(lineage_id_to_hex(&meta.origin_lineage_id))
-            } else {
-                None
-            }
+            let declared = origin_lineage_id.ok_or(Errno::EINVAL)?;
+            let authoritative = existing_pack_lineage.unwrap_or(declared);
+            Some(lineage_id_to_hex(&authoritative))
         }
         VolumeEncryptionMode::PublicUnencrypted => None,
     };
@@ -15017,6 +15031,22 @@ mod security_tests {
                 &br.id,
                 1,
                 Some(LineageId::ZERO),
+                ("etag".into(), built.entries.clone()),
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EINVAL)
+        );
+        // Missing lineage (`None`) on encrypted pack seal -> EINVAL (never fall back to meta)!
+        assert_eq!(
+            seal_with_lineage(
+                &mut db,
+                &g,
+                &vol,
+                lease,
+                &built.pack_id,
+                &br.id,
+                1,
+                None,
                 ("etag".into(), built.entries.clone()),
             )
             .unwrap_err(),

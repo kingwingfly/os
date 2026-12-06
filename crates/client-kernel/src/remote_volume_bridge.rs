@@ -3345,9 +3345,8 @@ async fn open_remote_cowfs_with_host_pinned_root<T: RemoteVolumeTransport + 'sta
     } else {
         None
     };
-    let fs_fence_slot: Rc<
-        RefCell<Option<Weak<CowFs<RemoteVolumeStore<T>, RemoteVolumeStore<T>>>>>,
-    > = Rc::new(RefCell::new(None));
+    type RemoteCowFsWeak<U> = Weak<CowFs<RemoteVolumeStore<U>, RemoteVolumeStore<U>>>;
+    let fs_fence_slot: Rc<RefCell<Option<RemoteCowFsWeak<T>>>> = Rc::new(RefCell::new(None));
     if let Some(ref expected_user_id) = authorized_user_id {
         let write_epoch = Rc::clone(&authorized_key_epoch);
         let write_vault = Rc::clone(&vault);

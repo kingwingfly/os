@@ -643,10 +643,8 @@ async fn verified_trailer(
     let payload = footer.checked_sub(len).ok_or(Errno::EIO)?;
     let trailer =
         decode_pack_trailer_bytes(&range_bytes(bucket, key, payload, len).await?, sha, payload)?;
-    // H5-INTEGRATOR (1/2): once `PackTrailer::origin_lineage_id` from `wer4-native-oci` lands,
-    // replace `None` with:
-    // `let trailer_lineage = (!trailer.origin_lineage_id.is_zero()).then_some(trailer.origin_lineage_id);`
-    let trailer_lineage: Option<LineageId> = None;
+    let trailer_lineage =
+        (!trailer.origin_lineage_id.is_zero()).then_some(trailer.origin_lineage_id);
     Ok((payload, trailer.key_epoch, trailer_lineage, trailer.entries))
 }
 
@@ -685,10 +683,9 @@ pub(crate) fn reconcile_pack_origin_lineage(
             }
             Ok(Some(tl))
         }
-        // H5-INTEGRATOR (2/2): once `PackTrailer::origin_lineage_id` from `wer4-native-oci` lands
-        // and `verified_trailer` populates `trailer_lineage`, change `Ok(header_lineage)` to
-        // `Err(Errno::EINVAL.into())` so encrypted uploads NEVER trust optional header lineage.
-        None => Ok(header_lineage),
+        // Encrypted `COWP` v2 packs MUST carry a non-zero wire `PackTrailer::origin_lineage_id`;
+        // never trust an optional client `X-OS-Origin-Lineage` header on its own.
+        None => Err(Errno::EINVAL.into()),
     }
 }
 const PACK_ENC_HDR_BYTES: usize =
@@ -1008,6 +1005,15 @@ mod tests {
         );
         assert_eq!(
             reconcile_pack_origin_lineage(None, Some(LineageId::ZERO), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        // Missing wire trailer lineage on encrypted pack MUST fail closed even with header set.
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, None, true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_a), None, true),
             Err(VolErr::new(Errno::EINVAL))
         );
         // Unencrypted packs reject any lineage.
