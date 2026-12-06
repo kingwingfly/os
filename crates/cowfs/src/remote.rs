@@ -740,6 +740,21 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
     fn reserve_receive<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, Option<WriterLease>> {
         Box::pin(async move { self.attach(v, Op::BeginReceive {}).await.map(Some) })
     }
+    fn adopt_receive_initial_epoch<'a>(
+        &'a self,
+        v: &'a VolumeId,
+        update: &'a KeyEpochUpdate,
+    ) -> BoxFuture<'a, VolumeEncryptionMeta> {
+        Box::pin(async move {
+            self.check_write_fence()?;
+            let meta = self
+                .scoped(v)
+                .init_volume_mode(VolumeEncryptionMode::Encrypted, Some(update.clone()))
+                .await?;
+            self.check_write_fence()?;
+            Ok(meta)
+        })
+    }
     fn filesystem_identity(&self, v: &VolumeId) -> String {
         format!("cowfs:remote/{}/{}", self.tenant.borrow(), v.0)
     }
