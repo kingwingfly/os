@@ -16,6 +16,12 @@
 //   when `!strictVolatile`; reload restore calls strictly read-only `GET /api/cloud-auth/unlock-share`.
 
 export const VAULT_BUNDLE_BYTES = 96;
+export const VOLUME_DEK_BYTES = 32;
+export const ML_KEM_1024_SEED_BYTES = 64;
+export const ML_DSA_87_SEED_BYTES = 32;
+export const ML_KEM_1024_PK_BYTES = 1568;
+export const ML_DSA_87_PK_BYTES = 2592;
+export const MAX_DEK_WRAP_JSON_BYTES = 16 * 1024;
 export const VAULT_IDB_NAME = 'os-pqc-vault-v3';
 export const VAULT_IDB_STORE = 'vault';
 export const RELOAD_WRAP_DOMAIN = 'os.reload-wrap.v3';
@@ -197,6 +203,8 @@ export async function executeKernelCloudSignOut({
   return await cloudSignOut();
 }
 
+const HEX32 = /^[a-f0-9]{32}$/;
+const HEX32_ZERO = '00000000000000000000000000000000';
 const HEX96 = /^[a-f0-9]{96}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]*$/;
 const MAX_STAGED_BUNDLES = 8;
@@ -434,6 +442,9 @@ export function createVaultHost(options = {}) {
   const getKernelCloudIdentity = typeof options.getKernelCloudIdentity === 'function'
     ? options.getKernelCloudIdentity
     : null;
+  const onVaultLocked = typeof options.onVaultLocked === 'function'
+    ? options.onVaultLocked
+    : null;
   const resolveAsset = typeof options.asset === 'function'
     ? options.asset
     : (p => `${resolveWorkerAssetPrefix()}${p}`);
@@ -642,6 +653,41 @@ export function createVaultHost(options = {}) {
     } catch { /* ignore closed/unavailable channel */ }
   }
 
+  function notifyVaultLocked(reason) {
+    if (!onVaultLocked) return;
+    try {
+      onVaultLocked({
+        reason: reason ?? 'zeroize',
+        epoch: custodyEpoch,
+        lockEpoch,
+      });
+    } catch { /* never interrupt custody zeroization */ }
+  }
+
+  async function computeVolumeKeyIds(mlKem1024PkB64, mlDsa87PkB64) {
+    try {
+      const api = getCryptoApi();
+      if (typeof api?.subtle?.digest !== 'function') {
+        return { recipientKidHex: null, granterKidHex: null };
+      }
+      const ek = decodeBase64Url(mlKem1024PkB64);
+      const vk = decodeBase64Url(mlDsa87PkB64);
+      if (ek.byteLength !== ML_KEM_1024_PK_BYTES || vk.byteLength !== ML_DSA_87_PK_BYTES) {
+        return { recipientKidHex: null, granterKidHex: null };
+      }
+      const [recipientKidHex, granterKidHex] = await Promise.all([
+        sha384Hex(ek, api),
+        sha384Hex(vk, api),
+      ]);
+      if (!HEX96.test(recipientKidHex) || !HEX96.test(granterKidHex)) {
+        return { recipientKidHex: null, granterKidHex: null };
+      }
+      return { recipientKidHex, granterKidHex };
+    } catch {
+      return { recipientKidHex: null, granterKidHex: null };
+    }
+  }
+
   function zeroizeCustody({
     bumpEpoch = true,
     bumpLockEpoch = true,
@@ -677,6 +723,8 @@ export function createVaultHost(options = {}) {
     }
     // Codex H5: Synchronously wipe every in-flight transient plaintext buffer BEFORE returning!
     zeroizeAllTransientBuffers();
+    // Wave E: Synchronously drop/zeroize cached kernel volume DEKs & keyrings on every lock/logout/switch/poweroff!
+    notifyVaultLocked(broadcastType ?? 'zeroize');
     if (broadcastType) {
       postSync({ ...(broadcastMeta && typeof broadcastMeta === 'object' ? broadcastMeta : {}), type: broadcastType });
     }
@@ -1120,16 +1168,34 @@ export function createVaultHost(options = {}) {
     custodyEpoch += 1;
     const installedEpoch = custodyEpoch;
     detachTransientBuffer(ownedBytes);
+    const identityChanged = Boolean(
+      custody
+      && (
+        custody.userId !== meta.userId
+        || Number(custody.keyVersion) !== Number(meta.keyVersion)
+        || custody.mlKem1024PkB64 !== meta.mlKem1024PkB64
+        || custody.mlDsa87PkB64 !== meta.mlDsa87PkB64
+      ),
+    );
     zeroizeEntry(custody);
     custody = {
       userId: meta.userId,
       keyVersion: Number(meta.keyVersion),
       mlKem1024PkB64: meta.mlKem1024PkB64,
       mlDsa87PkB64: meta.mlDsa87PkB64,
+      recipientKidHex: typeof meta.recipientKidHex === 'string' && HEX96.test(meta.recipientKidHex)
+        ? meta.recipientKidHex
+        : null,
+      granterKidHex: typeof meta.granterKidHex === 'string' && HEX96.test(meta.granterKidHex)
+        ? meta.granterKidHex
+        : null,
       bundleBytes: ownedBytes,
       unlockedAt: getNow(),
       epoch: installedEpoch,
     };
+    if (identityChanged) {
+      notifyVaultLocked('identity_replaced');
+    }
     return installedEpoch;
   }
 
@@ -1607,7 +1673,10 @@ export function createVaultHost(options = {}) {
           zeroizeEntry(entry);
           return { unlocked: false, workerAck: false, reason: 'stale_epoch' };
         }
-        const mod = await loadPqcAuth();
+        const [mod, volumeKeyIds] = await Promise.all([
+          loadPqcAuth(),
+          computeVolumeKeyIds(entry.mlKem1024PkB64, entry.mlDsa87PkB64),
+        ]);
         try {
           // H3: Strictly verify server echo against locally generated metadata AND bundle-derived PKs.
           verifyServerEchoAgainstBundle(mod, entry.bundleBytes, entry, args.serverEcho);
@@ -1636,6 +1705,8 @@ export function createVaultHost(options = {}) {
           keyVersion: entry.keyVersion,
           mlKem1024PkB64: entry.mlKem1024PkB64,
           mlDsa87PkB64: entry.mlDsa87PkB64,
+          recipientKidHex: volumeKeyIds.recipientKidHex,
+          granterKidHex: volumeKeyIds.granterKidHex,
         };
 
         let reloadPersisted = false;
@@ -1724,7 +1795,10 @@ export function createVaultHost(options = {}) {
           return { unlocked: false, workerAck: false, reason: 'stale_epoch' };
         }
 
-        const mod = await loadPqcAuth();
+        const [mod, volumeKeyIds] = await Promise.all([
+          loadPqcAuth(),
+          computeVolumeKeyIds(expectedKemPkB64, expectedDsaPkB64),
+        ]);
         let raw;
         try {
           raw = mod.wasm_unwrap_and_verify_user_bundle_bytes(
@@ -1757,6 +1831,8 @@ export function createVaultHost(options = {}) {
           keyVersion,
           mlKem1024PkB64: expectedKemPkB64,
           mlDsa87PkB64: expectedDsaPkB64,
+          recipientKidHex: volumeKeyIds.recipientKidHex,
+          granterKidHex: volumeKeyIds.granterKidHex,
         };
 
         let reloadPersisted = false;
@@ -1999,9 +2075,12 @@ export function createVaultHost(options = {}) {
         let plainBytes = null;
         let owned = null;
         try {
-          // Codex H5: Pre-load `pqc-auth` WASM FIRST — BEFORE calling `crypto.subtle.decrypt` —
-          // so decrypted plaintext is NEVER held across an async WASM load!
-          const mod = await loadPqcAuth();
+          // Codex H5: Pre-load `pqc-auth` WASM and public-key SHA-384 KIDs FIRST — BEFORE calling
+          // `crypto.subtle.decrypt` — so decrypted plaintext is NEVER held across an async await!
+          const [mod, volumeKeyIds] = await Promise.all([
+            loadPqcAuth(),
+            computeVolumeKeyIds(wrapped.ml_kem_1024_pk_b64, wrapped.ml_dsa_87_pk_b64),
+          ]);
           if (opEpoch !== custodyEpoch || opPersistEpoch !== persistEpoch || strictVolatile || Boolean(args.strictVolatile)) {
             return { unlocked: false, workerAck: false, reason: (strictVolatile || Boolean(args.strictVolatile)) ? 'strict_volatile' : 'stale_epoch' };
           }
@@ -2078,6 +2157,8 @@ export function createVaultHost(options = {}) {
             keyVersion: Number(wrapped.key_version),
             mlKem1024PkB64: wrapped.ml_kem_1024_pk_b64,
             mlDsa87PkB64: wrapped.ml_dsa_87_pk_b64,
+            recipientKidHex: volumeKeyIds.recipientKidHex,
+            granterKidHex: volumeKeyIds.granterKidHex,
           };
           const installedEpoch = installOwnedBundle(owned, meta, opEpoch);
           if (installedEpoch === null || !custody || custody.epoch !== installedEpoch) {
@@ -2140,11 +2221,270 @@ export function createVaultHost(options = {}) {
     throw Object.assign(new Error(`Unsupported vault RPC: ${type}`), { errno: 'ENOSYS' });
   }
 
+  // ---------------------------------------------------------------------------
+  // Worker-local Wave E `DekWrapV2` API (STRICTLY internal to `web/kernel/client.js`;
+  // NEVER registered in `VAULT_HOST_RPCS` or callable from the main GUI page via `handleRpc`!).
+  // ---------------------------------------------------------------------------
+
+  function getPublicVolumeIdentity() {
+    if (
+      !custody
+      || !(custody.bundleBytes instanceof Uint8Array)
+      || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+      || typeof custody.recipientKidHex !== 'string'
+      || !HEX96.test(custody.recipientKidHex)
+      || typeof custody.granterKidHex !== 'string'
+      || !HEX96.test(custody.granterKidHex)
+    ) {
+      return null;
+    }
+    return {
+      recipient_kid_hex: custody.recipientKidHex,
+      granter_kid_hex: custody.granterKidHex,
+      ml_kem_1024_pk_b64: custody.mlKem1024PkB64,
+      ml_dsa_87_pk_b64: custody.mlDsa87PkB64,
+      user_id: custody.userId,
+      key_version: custody.keyVersion,
+    };
+  }
+
+  async function unwrapVolumeDek({
+    wrapJson,
+    expectedGranterVkB64,
+    expectedLineageIdHex,
+    expectedKeyEpoch,
+  } = {}) {
+    if (
+      !custody
+      || !(custody.bundleBytes instanceof Uint8Array)
+      || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+    ) {
+      throw makeVaultError('vault_locked', 'Vault is locked; cannot unwrap volume DEK.', { errno: 'EACCES' });
+    }
+    if (typeof wrapJson !== 'string' || !wrapJson || utf8.encode(wrapJson).byteLength > MAX_DEK_WRAP_JSON_BYTES) {
+      throw makeVaultError('invalid_argument', 'unwrapVolumeDek requires a valid wrapJson string (<= 16 KiB).', { errno: 'EINVAL' });
+    }
+    if (typeof expectedLineageIdHex !== 'string' || !HEX32.test(expectedLineageIdHex) || expectedLineageIdHex === HEX32_ZERO) {
+      throw makeVaultError('invalid_argument', 'unwrapVolumeDek requires a non-zero 32-hex expectedLineageIdHex.', { errno: 'EINVAL' });
+    }
+    if (!Number.isInteger(expectedKeyEpoch) || expectedKeyEpoch < 1 || expectedKeyEpoch > 0xffffffff) {
+      throw makeVaultError('invalid_argument', 'unwrapVolumeDek requires an integer expectedKeyEpoch >= 1.', { errno: 'EINVAL' });
+    }
+    let expectedGranterVk;
+    try {
+      expectedGranterVk = decodeBase64Url(expectedGranterVkB64);
+    } catch {
+      throw makeVaultError('invalid_argument', 'unwrapVolumeDek expectedGranterVkB64 must be canonical base64url.', { errno: 'EINVAL' });
+    }
+    if (expectedGranterVk.byteLength !== ML_DSA_87_PK_BYTES) {
+      throw makeVaultError('invalid_argument', `unwrapVolumeDek expectedGranterVk must be ${ML_DSA_87_PK_BYTES} bytes.`, { errno: 'EINVAL' });
+    }
+    let recipientEk;
+    try {
+      recipientEk = decodeBase64Url(custody.mlKem1024PkB64);
+    } catch {
+      throw makeVaultError('vault_locked', 'Active vault custody lacks a valid ML-KEM-1024 public key.', { errno: 'EACCES' });
+    }
+    if (recipientEk.byteLength !== ML_KEM_1024_PK_BYTES) {
+      throw makeVaultError('vault_locked', 'Active vault custody ML-KEM-1024 public key has invalid length.', { errno: 'EACCES' });
+    }
+
+    const startEpoch = custodyEpoch;
+    const startLockEpoch = lockEpoch;
+    // Pre-load `pqc-auth` WASM strictly BEFORE copying `ml_kem_1024_seed` from `custody.bundleBytes`.
+    const mod = await loadPqcAuth();
+    if (
+      !custody
+      || !(custody.bundleBytes instanceof Uint8Array)
+      || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+      || custodyEpoch !== startEpoch
+      || lockEpoch !== startLockEpoch
+    ) {
+      throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK unwrap.', { errno: 'EACCES' });
+    }
+    if (typeof mod?.wasm_unwrap_volume_dek_v2 !== 'function') {
+      throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_unwrap_volume_dek_v2.', { errno: 'ENOSYS' });
+    }
+
+    const kemSeed = trackTransientBuffer(new Uint8Array(ML_KEM_1024_SEED_BYTES));
+    kemSeed.set(custody.bundleBytes.subarray(0, ML_KEM_1024_SEED_BYTES));
+    let rawDek = null;
+    let outDek = null;
+    try {
+      let unwrapped;
+      try {
+        unwrapped = mod.wasm_unwrap_volume_dek_v2(
+          wrapJson,
+          expectedLineageIdHex,
+          expectedKeyEpoch,
+          kemSeed,
+          recipientEk,
+          expectedGranterVk,
+        );
+      } catch (err) {
+        if (!custody || custodyEpoch !== startEpoch || lockEpoch !== startLockEpoch) {
+          throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK unwrap.', { errno: 'EACCES' });
+        }
+        throw makeVaultError(
+          'dek_unwrap_failed',
+          `Volume DEK unwrap failed: ${String(err?.message ?? err)}`,
+          { errno: 'EACCES' },
+        );
+      }
+      if (unwrapped instanceof Uint8Array) {
+        rawDek = trackTransientBuffer(unwrapped);
+      }
+      if (!custody || custodyEpoch !== startEpoch || lockEpoch !== startLockEpoch) {
+        throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK unwrap.', { errno: 'EACCES' });
+      }
+      if (!rawDek || rawDek.byteLength !== VOLUME_DEK_BYTES) {
+        throw makeVaultError('dek_unwrap_failed', 'wasm_unwrap_volume_dek_v2 did not return exactly 32 bytes.', { errno: 'EIO' });
+      }
+      outDek = trackTransientBuffer(new Uint8Array(VOLUME_DEK_BYTES));
+      outDek.set(rawDek);
+      releaseTransientBuffer(rawDek);
+      rawDek = null;
+      if (!custody || custodyEpoch !== startEpoch || lockEpoch !== startLockEpoch) {
+        throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK unwrap.', { errno: 'EACCES' });
+      }
+      const result = detachTransientBuffer(outDek);
+      outDek = null;
+      return result;
+    } finally {
+      releaseTransientBuffer(kemSeed);
+      releaseTransientBuffer(rawDek);
+      releaseTransientBuffer(outDek);
+    }
+  }
+
+  async function wrapVolumeDek({
+    dekBytes,
+    originLineageIdHex,
+    keyEpoch,
+    recipientEkB64,
+  } = {}) {
+    if (
+      !custody
+      || !(custody.bundleBytes instanceof Uint8Array)
+      || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+    ) {
+      throw makeVaultError('vault_locked', 'Vault is locked; cannot wrap volume DEK.', { errno: 'EACCES' });
+    }
+    if (!(dekBytes instanceof Uint8Array) || dekBytes.byteLength !== VOLUME_DEK_BYTES) {
+      throw makeVaultError('invalid_argument', `wrapVolumeDek requires a ${VOLUME_DEK_BYTES}-byte Uint8Array dekBytes.`, { errno: 'EINVAL' });
+    }
+    if (typeof originLineageIdHex !== 'string' || !HEX32.test(originLineageIdHex) || originLineageIdHex === HEX32_ZERO) {
+      throw makeVaultError('invalid_argument', 'wrapVolumeDek requires a non-zero 32-hex originLineageIdHex.', { errno: 'EINVAL' });
+    }
+    if (!Number.isInteger(keyEpoch) || keyEpoch < 1 || keyEpoch > 0xffffffff) {
+      throw makeVaultError('invalid_argument', 'wrapVolumeDek requires an integer keyEpoch >= 1.', { errno: 'EINVAL' });
+    }
+    let recipientEk;
+    try {
+      recipientEk = decodeBase64Url(recipientEkB64);
+    } catch {
+      throw makeVaultError('invalid_argument', 'wrapVolumeDek recipientEkB64 must be canonical base64url.', { errno: 'EINVAL' });
+    }
+    if (recipientEk.byteLength !== ML_KEM_1024_PK_BYTES) {
+      throw makeVaultError('invalid_argument', `wrapVolumeDek recipientEk must be ${ML_KEM_1024_PK_BYTES} bytes.`, { errno: 'EINVAL' });
+    }
+
+    const startEpoch = custodyEpoch;
+    const startLockEpoch = lockEpoch;
+    // Snapshot and track `dekBytes` immediately so `zeroizeCustody()` wipes it synchronously if locked mid-await.
+    const dekCopy = trackTransientBuffer(new Uint8Array(VOLUME_DEK_BYTES));
+    dekCopy.set(dekBytes);
+    let dsaSeed = null;
+    try {
+      const api = getCryptoApi();
+      const [mod, expectedRecipientKid] = await Promise.all([
+        loadPqcAuth(),
+        typeof api?.subtle?.digest === 'function' ? sha384Hex(recipientEk, api) : Promise.resolve(null),
+      ]);
+      if (
+        !custody
+        || !(custody.bundleBytes instanceof Uint8Array)
+        || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+        || custodyEpoch !== startEpoch
+        || lockEpoch !== startLockEpoch
+      ) {
+        throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK wrap.', { errno: 'EACCES' });
+      }
+      if (typeof mod?.wasm_wrap_volume_dek_v2 !== 'function') {
+        throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_wrap_volume_dek_v2.', { errno: 'ENOSYS' });
+      }
+      const expectedGranterKid = custody.granterKidHex;
+      dsaSeed = trackTransientBuffer(new Uint8Array(ML_DSA_87_SEED_BYTES));
+      dsaSeed.set(custody.bundleBytes.subarray(ML_KEM_1024_SEED_BYTES, VAULT_BUNDLE_BYTES));
+
+      let wrapJson;
+      try {
+        wrapJson = mod.wasm_wrap_volume_dek_v2(
+          originLineageIdHex,
+          keyEpoch,
+          dekCopy,
+          recipientEk,
+          dsaSeed,
+        );
+      } catch (err) {
+        if (!custody || custodyEpoch !== startEpoch || lockEpoch !== startLockEpoch) {
+          throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK wrap.', { errno: 'EACCES' });
+        }
+        throw makeVaultError(
+          'dek_wrap_failed',
+          `Volume DEK wrap failed: ${String(err?.message ?? err)}`,
+          { errno: 'EIO' },
+        );
+      }
+      if (!custody || custodyEpoch !== startEpoch || lockEpoch !== startLockEpoch) {
+        throw makeVaultError('vault_locked', 'Vault locked or custody epoch changed during volume DEK wrap.', { errno: 'EACCES' });
+      }
+      if (typeof wrapJson !== 'string' || !wrapJson || utf8.encode(wrapJson).byteLength > MAX_DEK_WRAP_JSON_BYTES) {
+        throw makeVaultError('dek_wrap_failed', 'wasm_wrap_volume_dek_v2 returned invalid wrap JSON.', { errno: 'EIO' });
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(wrapJson);
+      } catch {
+        throw makeVaultError('dek_wrap_failed', 'wasm_wrap_volume_dek_v2 returned unparseable JSON.', { errno: 'EIO' });
+      }
+      if (
+        !parsed
+        || typeof parsed !== 'object'
+        || parsed.version !== 2
+        || parsed.origin_lineage_id_hex !== originLineageIdHex
+        || parsed.key_epoch !== keyEpoch
+        || typeof parsed.recipient_kid_hex !== 'string'
+        || !HEX96.test(parsed.recipient_kid_hex)
+        || typeof parsed.granter_kid_hex !== 'string'
+        || !HEX96.test(parsed.granter_kid_hex)
+        || (expectedRecipientKid && parsed.recipient_kid_hex !== expectedRecipientKid)
+        || (expectedGranterKid && parsed.granter_kid_hex !== expectedGranterKid)
+      ) {
+        throw makeVaultError('dek_wrap_failed', 'DekWrapV2 output failed canonical metadata verification.', { errno: 'EIO' });
+      }
+      return {
+        wrap_json: wrapJson,
+        recipient_kid_hex: parsed.recipient_kid_hex,
+        granter_kid_hex: parsed.granter_kid_hex,
+        origin_lineage_id: parsed.origin_lineage_id_hex,
+        key_epoch: parsed.key_epoch,
+      };
+    } finally {
+      releaseTransientBuffer(dsaSeed);
+      releaseTransientBuffer(dekCopy);
+    }
+  }
+
   return {
     instanceId,
     handleRpc,
     zeroizeCustody,
     publicStatus,
+    // Strictly Worker-local Wave E `DekWrapV2` API (NEVER exposed over `MessagePort` RPC).
+    unwrapVolumeDek,
+    wrapVolumeDek,
+    getPublicVolumeIdentity,
     getEpoch: () => custodyEpoch,
     getLockEpoch: () => lockEpoch,
     isStrictVolatile: () => strictVolatile,

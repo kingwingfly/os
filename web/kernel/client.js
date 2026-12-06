@@ -797,6 +797,7 @@ async function launchLocalInit({ stage1 = false } = {}) {
         }
         // Honor `service reboot` / `reboot` cleanly after durable root close (Codex Finding #21, #128).
         if (shutdownMode === 'reboot') {
+          clearKernelVolumeKeyMaterial();
           const bootMenu = Boolean(closed?.reboot_menu || pendingPowerAction?.bootMenu);
           if (pendingPowerAction) {
             const p = pendingPowerAction;
@@ -963,10 +964,20 @@ const handleRemoteVaultSync = createKernelRemoteSyncHandler({
   },
 });
 
+function clearKernelVolumeKeyMaterial() {
+  try { kernel?.clear_volume_key_material?.(); } catch {}
+  try { globalThis.wasm_bindgen?.clear_volume_key_material?.(); } catch {}
+}
+
 const vaultHost = createVaultHost({
   asset: releaseAsset,
   getKernelCloudIdentity: () => {
     try { return kernel ? JSON.parse(kernel.cloud_status()) : null; } catch { return null; }
+  },
+  onVaultLocked: () => {
+    // Wave E: Synchronously drop & zeroize cached remote volume DEKs and keyrings in client-kernel
+    // whenever the vault locks, logs out, switches users, rotates identity, or powers off.
+    clearKernelVolumeKeyMaterial();
   },
   onRemoteSync: msg => {
     // Codex New High 1 + `@tester` #800 + M4 + Additional High 3:
@@ -980,6 +991,91 @@ const vaultHost = createVaultHost({
 function zeroizeVaultCustody(opts = undefined) {
   vaultHost.zeroizeCustody(opts);
 }
+
+// Strictly Worker-local Wave E CowFS volume DEK host callbacks invoked exclusively by
+// `crates/client-kernel/src/remote_volume_bridge.rs` (NEVER exposed over `MessagePort` RPC!).
+self.volume_dek_identity = () => {
+  const id = vaultHost.getPublicVolumeIdentity();
+  return id ? JSON.stringify(id) : null;
+};
+
+self.volume_dek_unwrap = async (
+  wrapJson,
+  expectedGranterVkB64,
+  expectedLineageIdHex,
+  expectedKeyEpoch,
+) => await vaultHost.unwrapVolumeDek({
+  wrapJson,
+  expectedGranterVkB64,
+  expectedLineageIdHex,
+  expectedKeyEpoch: Number(expectedKeyEpoch),
+});
+
+self.volume_dek_wrap = async (
+  dekBytes,
+  originLineageIdHex,
+  keyEpoch,
+  recipientEkB64,
+) => {
+  try {
+    const wrapped = await vaultHost.wrapVolumeDek({
+      dekBytes,
+      originLineageIdHex,
+      keyEpoch: Number(keyEpoch),
+      recipientEkB64,
+    });
+    return JSON.stringify(wrapped);
+  } finally {
+    if (dekBytes instanceof Uint8Array) {
+      try { dekBytes.fill(0); } catch {}
+    }
+  }
+};
+
+self.volume_members_keys = async (volumeId, headers) => {
+  const vol = String(volumeId ?? '');
+  if (!vol) {
+    throw Object.assign(new Error('volume_members_keys requires non-empty volumeId'), { errno: 'EINVAL' });
+  }
+  const reqHeaders = new Headers(headers ?? {});
+  reqHeaders.set('X-OS-Volume', vol);
+  const path = `/api/volumes/members-keys?volume=${encodeURIComponent(vol)}`;
+  const response = await fetch(path, {
+    method: 'GET',
+    headers: reqHeaders,
+    credentials: 'same-origin',
+    redirect: 'error',
+    cache: 'no-store',
+  });
+  const limit = 4 * 1024 * 1024;
+  let body = new Uint8Array();
+  if (response.body) {
+    const reader = response.body.getReader();
+    const chunks = [];
+    let received = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        if (received > limit) {
+          await reader.cancel();
+          throw new RangeError('volume members-keys response exceeds the 4 MiB limit');
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    body = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      body.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  }
+  return { status: response.status, body };
+};
 
 function stage0CloudStatus() {
   try { return JSON.parse(kernel.cloud_status()); } catch { return null; }
@@ -1098,10 +1194,15 @@ async function prepareCloudForCmdline(cmdline, choice) {
     return { failure: { kind: 'not_bootable', message: 'Could not construct a valid Stage 0 Cloud boot scope.' } };
   }
   if (!alreadyScoped(scope)) {
+    const nextUser = String(ctx.username ?? 'user');
+    const nextUid = Number(ctx.uid);
+    if (current?.signed_in === true && (current.cloud_uid !== nextUid || current.cloud_user !== nextUser)) {
+      clearKernelVolumeKeyMaterial();
+    }
     try {
       await kernel.cloud_sign_in(
-        String(ctx.username ?? 'user'),
-        Number(ctx.uid),
+        nextUser,
+        nextUid,
         Number(ctx.gid ?? ctx.uid),
         JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
         JSON.stringify(scope),
@@ -4110,7 +4211,12 @@ async function dispatch(message, host, tab, internal = false) {
     case 'namespace': return kernel.namespace();
     case 'workspace_credentials': return JSON.parse(kernel.workspace_credentials());
     case 'sync_account': {
+      let prevUid = null;
+      try { prevUid = JSON.parse(kernel.workspace_credentials())?.uid ?? null; } catch {}
       const value = JSON.parse(kernel.sync_account(typeof args === 'string' ? args : JSON.stringify(args)));
+      if (prevUid !== null && typeof value?.uid === 'number' && value.uid !== prevUid) {
+        clearKernelVolumeKeyMaterial();
+      }
       await restoreSeatPolicyForAccount();
       return value;
     }
@@ -4227,6 +4333,8 @@ async function dispatch(message, host, tab, internal = false) {
         zeroizeVaultCustody({ broadcastType: 'vault-locked' });
         desktopActive = false;
         broadcast({ v: VERSION, type: 'event', event: 'system-poweroff', value: { clean: true } });
+      } else {
+        clearKernelVolumeKeyMaterial();
       }
       return { ok: true, action, bootMenu, clean: true, closed };
     }
@@ -4234,9 +4342,18 @@ async function dispatch(message, host, tab, internal = false) {
     case 'flush_pending_cloud_revocations': return JSON.parse(await kernel.flush_pending_cloud_revocations());
     case 'cloud_status': return JSON.parse(kernel.cloud_status());
     case 'cloud_sign_in': {
+      const prevCloud = stage0CloudStatus();
+      const nextCloudUser = String(args.cloudUser ?? '');
+      const nextCloudUid = Number(args.cloudUid ?? 0);
+      if (
+        prevCloud?.signed_in === true
+        && (prevCloud.cloud_uid !== nextCloudUid || prevCloud.cloud_user !== nextCloudUser)
+      ) {
+        clearKernelVolumeKeyMaterial();
+      }
       const res = JSON.parse(await kernel.cloud_sign_in(
-        String(args.cloudUser ?? ''),
-        Number(args.cloudUid ?? 0),
+        nextCloudUser,
+        nextCloudUid,
         Number(args.cloudGid ?? 0),
         JSON.stringify(args.cloudGroups ?? []),
         args.scope != null ? (typeof args.scope === 'string' ? args.scope : JSON.stringify(args.scope)) : undefined,

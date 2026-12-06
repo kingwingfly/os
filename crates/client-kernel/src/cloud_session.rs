@@ -1808,6 +1808,7 @@ impl Kernel {
                     remote: true,
                     takeover: false,
                     tenant: Some(tenant.clone()),
+                    public_unencrypted: false,
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();
@@ -2729,7 +2730,7 @@ impl Kernel {
                 slug,
                 subvol,
                 read_only,
-                ..
+                public_unencrypted,
             } => {
                 let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
                 let root_spec_str = format!("cowfs:{sr_id}");
@@ -2785,6 +2786,17 @@ impl Kernel {
                     }
                 };
                 let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
+                if *public_unencrypted && !mount_ro {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        format!(
+                            "Remote sysroot {org_slug}/{namespace_slug}/{slug} cannot mount public_unencrypted read-write."
+                        ),
+                        Some("rootflags=public_unencrypted requires read-only (ro)".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
                 if cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(&vol_id, !mount_ro) {
                     return Ok(fail_to_stage0(
                         abi::boot::Stage1FailureKind::CloudAccessDenied,
@@ -2809,6 +2821,7 @@ impl Kernel {
                     remote: true,
                     takeover: false,
                     tenant: Some(tenant),
+                    public_unencrypted: *public_unencrypted,
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();

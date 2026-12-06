@@ -102,7 +102,8 @@ pub fn is_non_block_tree_source(source: &str) -> bool {
     true
 }
 
-/// Validate `mount -t cowfs` options (`subvol=<name>`, `ro`, `excl`, `refresh`, contract §5).
+/// Validate `mount -t cowfs` options (`subvol=<name>`, `ro`, `excl`, `refresh`,
+/// `public_unencrypted`, contract §5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CowfsMountOptions {
     pub subvol: String,
@@ -112,6 +113,10 @@ pub struct CowfsMountOptions {
     pub remote: bool,
     pub takeover: bool,
     pub tenant: Option<String>,
+    /// Explicit Wave E opt-in allowing read-only mount of an immutable signed
+    /// `VolumeEncryptionMode::PublicUnencrypted` volume (e.g. `cowfs:sr` sysroot).
+    /// Rejected unless `ro` is also set.
+    pub public_unencrypted: bool,
 }
 
 impl CowfsMountOptions {
@@ -133,6 +138,7 @@ impl CowfsMountOptions {
                 "remote" => opts.remote = true,
                 "takeover" => opts.takeover = true,
                 "refresh" => opts.refresh = true,
+                "public_unencrypted" => opts.public_unencrypted = true,
                 other => {
                     let Some((key, val)) = other.split_once('=') else {
                         return Err(Errno::EINVAL);
@@ -154,6 +160,9 @@ impl CowfsMountOptions {
                     }
                 }
             }
+        }
+        if opts.public_unencrypted && !opts.ro {
+            return Err(Errno::EINVAL);
         }
         Ok(opts)
     }
