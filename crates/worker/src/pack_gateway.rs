@@ -564,7 +564,7 @@ async fn upload(
         if CasDigest(actual) != expected {
             return Err(Errno::EIO.into());
         }
-        let (key_epoch, entries) = verified_entries(
+        let (key_epoch, effective_lineage_id, entries) = verified_entries(
             &bucket,
             &key,
             size as u32,
@@ -583,7 +583,7 @@ async fn upload(
                 id: id.clone(),
                 lease,
                 key_epoch,
-                origin_lineage_id,
+                origin_lineage_id: effective_lineage_id,
                 entries,
                 etag: object.ok_or(Errno::EIO)?.etag(),
             },
@@ -634,7 +634,7 @@ async fn verified_trailer(
     bucket: &Bucket,
     key: &str,
     size: u32,
-) -> VResult<(u32, cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
+) -> VResult<(u32, cowtree::KeyEpoch, Option<LineageId>, Vec<PackIndexEntry>)> {
     let footer = size
         .checked_sub(PACK_FOOTER_BYTES as u32)
         .ok_or(Errno::EIO)?;
@@ -643,7 +643,53 @@ async fn verified_trailer(
     let payload = footer.checked_sub(len).ok_or(Errno::EIO)?;
     let trailer =
         decode_pack_trailer_bytes(&range_bytes(bucket, key, payload, len).await?, sha, payload)?;
-    Ok((payload, trailer.key_epoch, trailer.entries))
+    // H5-INTEGRATOR (1/2): once `PackTrailer::origin_lineage_id` from `wer4-native-oci` lands,
+    // replace `None` with:
+    // `let trailer_lineage = (!trailer.origin_lineage_id.is_zero()).then_some(trailer.origin_lineage_id);`
+    let trailer_lineage: Option<LineageId> = None;
+    Ok((payload, trailer.key_epoch, trailer_lineage, trailer.entries))
+}
+
+/// Reconcile optional client `X-OS-Origin-Lineage` header against the authoritative `COWP` v2 wire
+/// `PackTrailer::origin_lineage_id`. Always fails closed (`EINVAL`) when:
+/// - either lineage is `LineageId::ZERO`,
+/// - an unencrypted pack carries any lineage, or
+/// - `X-OS-Origin-Lineage` contradicts the wire trailer's `origin_lineage_id`.
+pub(crate) fn reconcile_pack_origin_lineage(
+    header_lineage: Option<LineageId>,
+    trailer_lineage: Option<LineageId>,
+    encrypted: bool,
+) -> VolResult<Option<LineageId>> {
+    if let Some(hl) = header_lineage
+        && hl.is_zero()
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    if let Some(tl) = trailer_lineage
+        && tl.is_zero()
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    if !encrypted {
+        if header_lineage.is_some() || trailer_lineage.is_some() {
+            return Err(Errno::EINVAL.into());
+        }
+        return Ok(None);
+    }
+    match trailer_lineage {
+        Some(tl) => {
+            if let Some(hl) = header_lineage
+                && hl != tl
+            {
+                return Err(Errno::EINVAL.into());
+            }
+            Ok(Some(tl))
+        }
+        // H5-INTEGRATOR (2/2): once `PackTrailer::origin_lineage_id` from `wer4-native-oci` lands
+        // and `verified_trailer` populates `trailer_lineage`, change `Ok(header_lineage)` to
+        // `Err(Errno::EINVAL.into())` so encrypted uploads NEVER trust optional header lineage.
+        None => Ok(header_lineage),
+    }
 }
 const PACK_ENC_HDR_BYTES: usize =
     PACK_ENC_SALT_BYTES as usize + PACK_ENC_ORDINAL_BYTES as usize;
@@ -728,17 +774,23 @@ async fn verified_entries(
     key: &str,
     size: u32,
     encryption: &VolumeEncryptionMeta,
-    origin_lineage_id: Option<LineageId>,
+    header_origin_lineage_id: Option<LineageId>,
     allow_historical_restore: bool,
-) -> VolResult<(cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
-    let (payload, key_epoch, entries) = verified_trailer(bucket, key, size).await?;
-    // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, declared
-    // `origin_lineage_id` (when supplied), and writer `key_epoch` BEFORE streaming the payload
-    // back from R2 (`Action::Seal` also re-checks under the authoritative DO SQLite lock).
+) -> VolResult<(cowtree::KeyEpoch, Option<LineageId>, Vec<PackIndexEntry>)> {
+    let (payload, key_epoch, trailer_lineage, entries) =
+        verified_trailer(bucket, key, size).await?;
+    let effective_lineage = reconcile_pack_origin_lineage(
+        header_origin_lineage_id,
+        trailer_lineage,
+        encryption.mode.is_encrypted(),
+    )?;
+    // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, authoritative
+    // `origin_lineage_id`, and writer `key_epoch` BEFORE streaming the payload back from R2
+    // (`Action::Seal` also re-checks under the authoritative DO SQLite lock).
     validate_pack_for_encryption_with_lineage(
         encryption,
         key_epoch,
-        origin_lineage_id,
+        effective_lineage,
         &entries,
         allow_historical_restore,
     )?;
@@ -764,7 +816,7 @@ async fn verified_entries(
         }
         verifier.finish()?;
     }
-    Ok((key_epoch, entries))
+    Ok((key_epoch, effective_lineage, entries))
 }
 async fn download(
     req: &Request,
@@ -929,5 +981,44 @@ mod tests {
             flags: 0,
         };
         assert_eq!(verify_chunked(&[pt_entry], pt, 4), Ok(()));
+    }
+
+    #[test]
+    fn wer4_h5_reconcile_pack_origin_lineage_fails_closed() {
+        let lin_a = lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let lin_b = lineage_id_from_hex("1112131415161718191a1b1c1d1e1f20").unwrap();
+        // Wire trailer lineage is authoritative when supplied; matching header succeeds.
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, Some(lin_a), true),
+            Ok(Some(lin_a))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_a), Some(lin_a), true),
+            Ok(Some(lin_a))
+        );
+        // Contradicting X-OS-Origin-Lineage header MUST fail closed with EINVAL.
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_b), Some(lin_a), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        // Zero lineage rejected in either position.
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(LineageId::ZERO), Some(lin_a), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, Some(LineageId::ZERO), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        // Unencrypted packs reject any lineage.
+        assert_eq!(reconcile_pack_origin_lineage(None, None, false), Ok(None));
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, Some(lin_a), false),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_a), None, false),
+            Err(VolErr::new(Errno::EINVAL))
+        );
     }
 }

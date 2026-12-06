@@ -1447,12 +1447,123 @@ fn ensure_pending_revocations_table(db: &mut Db) {
     db.run(crate::db::PENDING_VOLUME_REVOCATIONS_INDEX, vec![]);
 }
 
-/// Persist one or more chunked idempotent `RevokeMemberKeysCmd` outbox rows inside the caller's
-/// active SQLite transaction.
-pub(crate) fn enqueue_pending_revoke_cmd(
-    db: &mut Db,
+/// Maximum serialized JSON byte length permitted for a single `pending_volume_revocations`
+/// SQLite row (1 MiB safety budget well under Cloudflare Durable Objects SQL row limits).
+pub(crate) const MAX_PENDING_REVOCATION_ROW_BYTES: usize = 1_048_576;
+
+fn volume_writer_policy_for(
+    db: &Db,
+    tenant: &str,
+    volume_id: &str,
+    rotating_uid: u32,
+    replacement_kem_kid: &str,
+) -> crate::storage_do::VolumeWriterPolicy {
+    use std::collections::BTreeSet;
+    let caller_can_write =
+        principal_can_write_tenant_volume(db, tenant, volume_id, rotating_uid, None);
+    let mut kids = BTreeSet::new();
+    if caller_can_write && w::is_valid_key_id_hex(replacement_kem_kid) {
+        kids.insert(replacement_kem_kid.to_owned());
+    }
+    if let Some(dir) = list_volume_member_keys(db, tenant, volume_id) {
+        for m in dir.members {
+            let is_self = m.principal_kind == "user" && m.uid == rotating_uid;
+            if is_self {
+                continue;
+            }
+            let sa_principal =
+                (m.principal_kind == "service_account").then_some(m.user_id.as_str());
+            if principal_can_write_tenant_volume(db, tenant, volume_id, m.uid, sa_principal) {
+                kids.insert(m.kem_kid_hex);
+            }
+        }
+    }
+    crate::storage_do::VolumeWriterPolicy {
+        caller_can_write,
+        writer_recipient_kids: kids.into_iter().collect(),
+    }
+}
+
+/// Snapshot per-tenant active writer key IDs using `principal_can_write_tenant_volume` (matching
+/// `assemble_rotation_volumes_response`) so `IdentityRotation` stale/missing handoff fallback
+/// retains `pending_rotation_handoff = 1` whenever zero remaining active wraps belong to a writer.
+pub(crate) fn compute_rotation_writer_policy(
+    db: &Db,
+    tenant: &str,
+    rotating_uid: u32,
+    personal_tenant: &str,
+    replacement_kem_kid: &str,
+) -> crate::storage_do::RotationWriterPolicy {
+    use std::collections::{BTreeMap, BTreeSet};
+    if tenant == personal_tenant {
+        let mut kids = Vec::new();
+        if w::is_valid_key_id_hex(replacement_kem_kid) {
+            kids.push(replacement_kem_kid.to_owned());
+        }
+        return crate::storage_do::RotationWriterPolicy {
+            default_policy: crate::storage_do::VolumeWriterPolicy {
+                caller_can_write: true,
+                writer_recipient_kids: kids,
+            },
+            per_volume: BTreeMap::new(),
+        };
+    }
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return crate::storage_do::RotationWriterPolicy::default();
+    };
+    let Some(org) = get_org_by_slug(db, slug) else {
+        return crate::storage_do::RotationWriterPolicy::default();
+    };
+    let mut sr_vols = BTreeSet::new();
+    if has_table(db, "sysroots") {
+        for row in db.rows::<ConfigVal>(
+            "SELECT volume_id AS v FROM sysroots WHERE org_id = ? AND volume_id IS NOT NULL ORDER BY volume_id",
+            vec![text(&org.id)],
+        ) {
+            if abi::auth_v2::valid_id(&row.v) {
+                sr_vols.insert(row.v);
+            }
+        }
+    }
+    let mut probe = "generic".to_owned();
+    let mut suffix = 0u64;
+    while sr_vols.contains(&probe) {
+        suffix += 1;
+        probe = format!("generic-{suffix}");
+    }
+    let default_policy =
+        volume_writer_policy_for(db, tenant, &probe, rotating_uid, replacement_kem_kid);
+    let empty_policy = crate::storage_do::VolumeWriterPolicy::default();
+    let mut per_volume = BTreeMap::new();
+    for vid in sr_vols {
+        let p = volume_writer_policy_for(db, tenant, &vid, rotating_uid, replacement_kem_kid);
+        let needs_override = if vid.starts_with("sr_") {
+            p != empty_policy
+        } else {
+            p != default_policy
+        };
+        if needs_override {
+            per_volume.insert(vid, p);
+        }
+    }
+    crate::storage_do::RotationWriterPolicy {
+        default_policy,
+        per_volume,
+    }
+}
+
+/// Plan one or more serialized `RevokeMemberKeysCmd` JSON rows, strictly bounded to
+/// `<= MAX_PENDING_REVOCATION_ROW_BYTES` (1 MiB) each.
+///
+/// - If inline `cmd.handoffs` alone pushes the outbox row over 1 MiB, returns `Err` so
+///   `POST /api/cloud-auth/rotate-identity` responds with HTTP `413` instructing the client to
+///   pre-stage via `POST /api/cloud-auth/rotation-handoffs`.
+/// - If `cmd.expected_staged_handoffs` causes the row to exceed 1 MiB, splits it deterministically
+///   across leading `defer_tenant_sweep = true` rows followed by the final `defer_tenant_sweep = false`
+///   row so sibling chunks' staged rows are preserved until the final tenant sweep.
+pub(crate) fn plan_pending_revoke_cmd_rows(
     cmd: &crate::storage_do::RevokeMemberKeysCmd,
-) -> Vec<String> {
+) -> std::result::Result<Vec<String>, String> {
     use std::collections::HashSet;
     let mut dedup = Vec::with_capacity(cmd.revoked_recipient_kids.len());
     let mut seen = HashSet::with_capacity(cmd.revoked_recipient_kids.len());
@@ -1462,48 +1573,220 @@ pub(crate) fn enqueue_pending_revoke_cmd(
         }
     }
     if dedup.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    ensure_pending_revocations_table(db);
-    let now = auth::now();
-    let mut ids = Vec::new();
+    let mut out = Vec::new();
     for (idx, chunk) in dedup.chunks(w::MAX_REVOKED_RECIPIENT_KIDS).enumerate() {
-        let chunk_cmd = crate::storage_do::RevokeMemberKeysCmd {
+        if idx > 0 {
+            let tail_cmd = crate::storage_do::RevokeMemberKeysCmd {
+                tenant: cmd.tenant.clone(),
+                volume_id: cmd.volume_id.clone(),
+                exclude_volume_ids: cmd.exclude_volume_ids.clone(),
+                revoked_recipient_kids: chunk.to_vec(),
+                reason: cmd.reason,
+                replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
+                handoffs: Vec::new(),
+                handoff_granter_dsa_pks_b64: Vec::new(),
+                expected_staged_handoffs: Vec::new(),
+                sole_writer_volume_ids: Vec::new(),
+                writer_policy: None,
+                defer_tenant_sweep: false,
+            };
+            let payload_json = serde_json::to_string(&tail_cmd)
+                .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
+            if payload_json.len() > MAX_PENDING_REVOCATION_ROW_BYTES {
+                return Err(
+                    "Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string(),
+                );
+            }
+            out.push(payload_json);
+            continue;
+        }
+        let full_cmd = crate::storage_do::RevokeMemberKeysCmd {
             tenant: cmd.tenant.clone(),
             volume_id: cmd.volume_id.clone(),
             exclude_volume_ids: cmd.exclude_volume_ids.clone(),
             revoked_recipient_kids: chunk.to_vec(),
             reason: cmd.reason,
             replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
-            handoffs: if idx == 0 {
-                cmd.handoffs.clone()
-            } else {
-                Vec::new()
-            },
-            handoff_granter_dsa_pks_b64: if idx == 0 {
-                cmd.handoff_granter_dsa_pks_b64.clone()
-            } else {
-                Vec::new()
-            },
+            handoffs: cmd.handoffs.clone(),
+            handoff_granter_dsa_pks_b64: cmd.handoff_granter_dsa_pks_b64.clone(),
+            expected_staged_handoffs: cmd.expected_staged_handoffs.clone(),
+            sole_writer_volume_ids: cmd.sole_writer_volume_ids.clone(),
+            writer_policy: cmd.writer_policy.clone(),
+            defer_tenant_sweep: cmd.defer_tenant_sweep,
         };
-        let Ok(payload_json) = serde_json::to_string(&chunk_cmd) else {
+        let full_json = serde_json::to_string(&full_cmd)
+            .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
+        if full_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+            out.push(full_json);
             continue;
+        }
+        let mut final_base = full_cmd;
+        final_base.expected_staged_handoffs = Vec::new();
+        let final_base_json = serde_json::to_string(&final_base)
+            .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
+        if final_base_json.len() > MAX_PENDING_REVOCATION_ROW_BYTES {
+            if !cmd.handoffs.is_empty() {
+                return Err(
+                    "Inline volume_handoffs batch exceeds 1 MiB outbox row limit; pre-stage handoffs via POST /api/cloud-auth/rotation-handoffs"
+                        .to_string(),
+                );
+            }
+            return Err("Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string());
+        }
+        if cmd.expected_staged_handoffs.is_empty() {
+            return Err("Pending volume revocation row exceeds 1 MiB DO SQL limit".to_string());
+        }
+        let shell_base = crate::storage_do::RevokeMemberKeysCmd {
+            tenant: cmd.tenant.clone(),
+            volume_id: cmd.volume_id.clone(),
+            exclude_volume_ids: cmd.exclude_volume_ids.clone(),
+            revoked_recipient_kids: chunk.to_vec(),
+            reason: cmd.reason,
+            replacement_recipient_kid: cmd.replacement_recipient_kid.clone(),
+            handoffs: Vec::new(),
+            handoff_granter_dsa_pks_b64: cmd.handoff_granter_dsa_pks_b64.clone(),
+            expected_staged_handoffs: Vec::new(),
+            sole_writer_volume_ids: Vec::new(),
+            writer_policy: None,
+            defer_tenant_sweep: true,
         };
-        let id = format!("rev-{}", auth::random_token());
+        let shell_base_len = serde_json::to_string(&shell_base)
+            .map_err(|_| "Failed to serialize staged revocation chunk".to_string())?
+            .len();
+        // `,"expected_staged_handoffs":[]` adds 30 bytes when the Vec transitions from empty.
+        let staged_field_overhead = 32usize;
+        let shell_overhead = shell_base_len.saturating_add(staged_field_overhead);
+        let final_overhead = final_base_json.len().saturating_add(staged_field_overhead);
+        if shell_overhead >= MAX_PENDING_REVOCATION_ROW_BYTES {
+            return Err(
+                "Pending volume revocation envelope exceeds 1 MiB DO SQL limit".to_string(),
+            );
+        }
+        let mut item_lens = Vec::with_capacity(cmd.expected_staged_handoffs.len());
+        for d in &cmd.expected_staged_handoffs {
+            let len = serde_json::to_string(d)
+                .map_err(|_| "Failed to serialize staged handoff digest".to_string())?
+                .len();
+            item_lens.push(len);
+        }
+        let total = cmd.expected_staged_handoffs.len();
+        let mut start = 0usize;
+        let mut emitted_final = false;
+        while start < total {
+            let rem_bytes: usize = item_lens[start..].iter().map(|l| l + 1).sum();
+            if final_overhead.saturating_add(rem_bytes) <= MAX_PENDING_REVOCATION_ROW_BYTES {
+                let mut tail_final = final_base.clone();
+                tail_final.expected_staged_handoffs =
+                    cmd.expected_staged_handoffs[start..].to_vec();
+                let tail_json = serde_json::to_string(&tail_final)
+                    .map_err(|_| "Failed to serialize pending volume revocation".to_string())?;
+                if tail_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+                    out.push(tail_json);
+                    emitted_final = true;
+                    break;
+                }
+            }
+            let budget = MAX_PENDING_REVOCATION_ROW_BYTES - shell_overhead;
+            let mut end = start;
+            let mut acc = 0usize;
+            while end < total {
+                let add = item_lens[end] + usize::from(end > start);
+                if acc.saturating_add(add) > budget {
+                    break;
+                }
+                acc += add;
+                end += 1;
+            }
+            if end == start {
+                end = start + 1;
+            }
+            loop {
+                let mut part_cmd = shell_base.clone();
+                part_cmd.expected_staged_handoffs =
+                    cmd.expected_staged_handoffs[start..end].to_vec();
+                let part_json = serde_json::to_string(&part_cmd)
+                    .map_err(|_| "Failed to serialize staged revocation chunk".to_string())?;
+                if part_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES {
+                    out.push(part_json);
+                    break;
+                }
+                if end - start <= 1 {
+                    return Err(
+                        "Single staged handoff digest exceeds 1 MiB DO SQL limit".to_string(),
+                    );
+                }
+                end -= 1;
+            }
+            start = end;
+        }
+        if !emitted_final {
+            out.push(final_base_json);
+        }
+    }
+    Ok(out)
+}
+
+/// Insert pre-planned `<= 1 MiB` outbox rows inside the caller's active SQLite transaction with
+/// deterministic lexicographic IDs (`rev-<batch>-<seq:06>`) so leading `defer_tenant_sweep = true`
+/// chunks always drain strictly before the final tenant sweep row.
+pub(crate) fn insert_planned_pending_revocation_rows(
+    db: &mut Db,
+    tenant: &str,
+    volume_id: Option<&str>,
+    rows: &[String],
+) -> Vec<String> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    ensure_pending_revocations_table(db);
+    let now = auth::now();
+    let batch_tok = auth::random_token();
+    let mut ids = Vec::with_capacity(rows.len());
+    for (seq, payload_json) in rows.iter().enumerate() {
+        debug_assert!(payload_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES);
+        if payload_json.len() > MAX_PENDING_REVOCATION_ROW_BYTES {
+            continue;
+        }
+        let id = format!("rev-{batch_tok}-{seq:06}");
         db.run(
             "INSERT INTO pending_volume_revocations(id, tenant, volume_id, payload_json, created_at) \
              VALUES(?, ?, ?, ?, ?)",
             vec![
                 text(&id),
-                text(&chunk_cmd.tenant),
-                chunk_cmd.volume_id.as_ref().map(|v| v.0.as_str()).into(),
-                text(&payload_json),
+                text(tenant),
+                volume_id.into(),
+                text(payload_json),
                 int(now),
             ],
         );
         ids.push(id);
     }
     ids
+}
+
+/// Fallible variant of [`enqueue_pending_revoke_cmd`] enforcing the 1 MiB per-row DO SQL limit.
+pub(crate) fn try_enqueue_pending_revoke_cmd(
+    db: &mut Db,
+    cmd: &crate::storage_do::RevokeMemberKeysCmd,
+) -> std::result::Result<Vec<String>, String> {
+    let rows = plan_pending_revoke_cmd_rows(cmd)?;
+    Ok(insert_planned_pending_revocation_rows(
+        db,
+        &cmd.tenant,
+        cmd.volume_id.as_ref().map(|v| v.0.as_str()),
+        &rows,
+    ))
+}
+
+/// Persist one or more chunked idempotent `RevokeMemberKeysCmd` outbox rows inside the caller's
+/// active SQLite transaction (strictly `<= 1 MiB` per row).
+pub(crate) fn enqueue_pending_revoke_cmd(
+    db: &mut Db,
+    cmd: &crate::storage_do::RevokeMemberKeysCmd,
+) -> Vec<String> {
+    try_enqueue_pending_revoke_cmd(db, cmd).unwrap_or_default()
 }
 
 pub(crate) fn enqueue_member_removed_revocations(
@@ -1526,6 +1809,10 @@ pub(crate) fn enqueue_member_removed_revocations(
             replacement_recipient_kid: None,
             handoffs: Vec::new(),
             handoff_granter_dsa_pks_b64: Vec::new(),
+            expected_staged_handoffs: Vec::new(),
+            sole_writer_volume_ids: Vec::new(),
+            writer_policy: None,
+            defer_tenant_sweep: false,
         };
         ids.extend(enqueue_pending_revoke_cmd(db, &cmd));
     }
@@ -5417,5 +5704,159 @@ mod security_tests {
             serde_json::from_str(&rows[0].payload_json).unwrap();
         assert_eq!(cmd.volume_id.as_ref().map(|v| v.0.as_str()), Some("sr_default_default_secret"));
         assert_eq!(cmd.revoked_recipient_kids, vec![alice_kem]);
+    }
+
+    #[test]
+    fn wer4_outbox_1mib_limit_and_staged_digest_chunking() {
+        let mut db = Db::test_authority();
+        let old_kid = "a".repeat(96);
+        let new_kid = "b".repeat(96);
+
+        // 1. 8,000 staged handoff digests (~1.2 MiB) split cleanly into deterministic <= 1 MiB rows
+        //    with leading `defer_tenant_sweep = true` chunks before the final sweep row.
+        let expected: Vec<auth::StagedHandoffDigest> = (0..8_000usize)
+            .map(|i| auth::StagedHandoffDigest {
+                tenant: Some("u77".into()),
+                volume_id: format!("vol-{i:05}"),
+                handoff_sha384_hex: format!("{:096x}", i + 1),
+            })
+            .collect();
+        let staged_cmd = crate::storage_do::RevokeMemberKeysCmd {
+            tenant: "u77".into(),
+            volume_id: None,
+            exclude_volume_ids: Vec::new(),
+            revoked_recipient_kids: vec![old_kid.clone()],
+            reason: crate::storage_do::RevocationReason::IdentityRotation,
+            replacement_recipient_kid: Some(new_kid.clone()),
+            handoffs: Vec::new(),
+            handoff_granter_dsa_pks_b64: vec!["pk-b64".into()],
+            expected_staged_handoffs: expected.clone(),
+            sole_writer_volume_ids: Vec::new(),
+            writer_policy: Some(crate::storage_do::RotationWriterPolicy {
+                default_policy: crate::storage_do::VolumeWriterPolicy {
+                    caller_can_write: true,
+                    writer_recipient_kids: vec![new_kid.clone()],
+                },
+                per_volume: BTreeMap::new(),
+            }),
+            defer_tenant_sweep: false,
+        };
+        let ids = try_enqueue_pending_revoke_cmd(&mut db, &staged_cmd).unwrap();
+        assert!(ids.len() >= 2, "8,000 digests must span >= 2 outbox rows");
+        let rows = list_pending_volume_revocations(&db, "u77", None);
+        assert_eq!(rows.len(), ids.len());
+        let mut reassembled = Vec::new();
+        for (idx, row) in rows.iter().enumerate() {
+            assert!(
+                row.payload_json.len() <= MAX_PENDING_REVOCATION_ROW_BYTES,
+                "row {idx} len {} exceeded 1 MiB",
+                row.payload_json.len()
+            );
+            let parsed: crate::storage_do::RevokeMemberKeysCmd =
+                serde_json::from_str(&row.payload_json).unwrap();
+            let is_last = idx + 1 == rows.len();
+            assert_eq!(parsed.defer_tenant_sweep, !is_last);
+            assert_eq!(parsed.writer_policy.is_some(), is_last);
+            reassembled.extend(parsed.expected_staged_handoffs);
+        }
+        assert_eq!(reassembled, expected);
+
+        // 2. Oversized inline `volume_handoffs` (> 1 MiB) is rejected with pre-staging guidance!
+        let lin = cowtree::lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let big_handoffs: Vec<crate::storage_do::VolumeHandoffCmd> = (0..10usize)
+            .map(|i| crate::storage_do::VolumeHandoffCmd {
+                volume_id: VolumeId(format!("big-{i}")),
+                update: w::KeyEpochUpdate {
+                    origin_lineage_id: lin,
+                    new_key_epoch: 2,
+                    wraps: Vec::new(),
+                    sealed_keyring: vec![0x5Au8; 60_000],
+                },
+                raw_tenant: None,
+            })
+            .collect();
+        let big_cmd = crate::storage_do::RevokeMemberKeysCmd {
+            tenant: "u78".into(),
+            volume_id: None,
+            exclude_volume_ids: Vec::new(),
+            revoked_recipient_kids: vec![old_kid],
+            reason: crate::storage_do::RevocationReason::IdentityRotation,
+            replacement_recipient_kid: Some(new_kid),
+            handoffs: big_handoffs,
+            handoff_granter_dsa_pks_b64: Vec::new(),
+            expected_staged_handoffs: Vec::new(),
+            sole_writer_volume_ids: Vec::new(),
+            writer_policy: None,
+            defer_tenant_sweep: false,
+        };
+        let err = plan_pending_revoke_cmd_rows(&big_cmd).unwrap_err();
+        assert!(err.contains("/api/cloud-auth/rotation-handoffs"), "err={err}");
+        assert!(try_enqueue_pending_revoke_cmd(&mut db, &big_cmd).is_err());
+        assert!(list_pending_volume_revocations(&db, "u78", None).is_empty());
+    }
+
+    #[test]
+    fn wer4_compute_rotation_writer_policy_excludes_ro_viewers() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        let seed_user = |db: &mut Db, uid: u32, name: &str| -> String {
+            crate::test_sql::user(db, uid, name);
+            let kp = pqc_auth::generate_sa_keypair().unwrap();
+            db.set_user_pqc_keys(&crate::db::UserPqcKeys {
+                uid,
+                user_id: format!("u-{uid:032x}"),
+                key_version: 1,
+                kdf_json: None,
+                recovery_salt_b64: None,
+                auth_pk_b64: None,
+                recovery_pk_b64: None,
+                ml_kem_1024_pk_b64: Some(kp.kem_public_key_b64.clone()),
+                ml_dsa_87_pk_b64: Some(kp.public_jwk.pub_b64.clone()),
+                pw_wrapped_at_rest: None,
+                recovery_wrapped_at_rest: None,
+                keyless: false,
+                updated_at: now,
+            });
+            user_pqc_key_any_lock(db, uid).unwrap().kem_kid_hex
+        };
+        let _alice_old = seed_user(&mut db, 3001, "alice_wp");
+        let bob_ro = seed_user(&mut db, 3002, "bob_wp");
+        let carol_rw = seed_user(&mut db, 3003, "carol_wp");
+        let alice_new = "f".repeat(96);
+
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:acme-wp', 'acme-wp', 'Acme WP', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) \
+             VALUES('org:acme-wp', 3001, 'editor', ?), ('org:acme-wp', 3002, 'viewer', ?)",
+            vec![int(now), int(now)],
+        );
+        let pol_sole =
+            compute_rotation_writer_policy(&db, "org-acme-wp", 3001, "u3001", &alice_new);
+        assert!(pol_sole.default_policy.caller_can_write);
+        assert_eq!(
+            pol_sole.default_policy.writer_recipient_kids,
+            vec![alice_new.clone()]
+        );
+        assert!(!pol_sole.default_policy.writer_recipient_kids.contains(&bob_ro));
+
+        // Read-only viewer Bob rotating has `caller_can_write == false`.
+        let pol_viewer =
+            compute_rotation_writer_policy(&db, "org-acme-wp", 3002, "u3002", &"e".repeat(96));
+        assert!(!pol_viewer.default_policy.caller_can_write);
+
+        // Adding co-writer Carol includes Carol's key ID while still excluding viewer Bob.
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme-wp', 3003, 'editor', ?)",
+            vec![int(now)],
+        );
+        let pol_two =
+            compute_rotation_writer_policy(&db, "org-acme-wp", 3001, "u3001", &alice_new);
+        assert!(pol_two.default_policy.caller_can_write);
+        assert!(pol_two.default_policy.writer_recipient_kids.contains(&carol_rw));
+        assert!(pol_two.default_policy.writer_recipient_kids.contains(&alice_new));
+        assert!(!pol_two.default_policy.writer_recipient_kids.contains(&bob_ro));
     }
 }

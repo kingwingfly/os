@@ -3,6 +3,7 @@ use hmac::{Hmac, KeyInit, Mac};
 use os_core::permissions::{Identity, Session, Store, is_guest_id};
 #[cfg(test)]
 use os_core::permissions::User;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
 #[cfg(target_arch = "wasm32")]
@@ -182,11 +183,44 @@ pub fn rotate_identity_payload_sha384(
     )
 }
 
-/// Canonical domain prefix for `POST /api/cloud-auth/rotate-identity` `volume_handoffs` digest.
+/// Canonical domain prefix for a single pre-staged rotation handoff item digest (30 bytes).
+pub const ROTATE_HANDOFF_ITEM_DIGEST_PREFIX: &[u8] = b"os.pqc.rotate-handoff-item.v1\0";
+/// Canonical domain prefix for `POST /api/cloud-auth/rotate-identity` inline `volume_handoffs`
+/// digest (26 bytes, v1 wire format preserved unchanged).
 pub const ROTATE_HANDOFFS_DIGEST_PREFIX: &[u8] = b"os.pqc.rotate-handoffs.v1\0";
-/// Canonical domain prefix binding `base_payload_sha384` and `handoffs_sha384` into the signed
-/// `POST /api/cloud-auth/rotate-identity` proof-of-possession payload digest.
-pub const ROTATE_PAYLOAD_BOUND_V2_PREFIX: &[u8] = b"os.pqc.rotate-payload-bound.v2\0";
+/// Canonical domain prefix for `POST /api/cloud-auth/rotate-identity` `staged_handoff_digests`
+/// aggregate digest (32 bytes).
+pub const ROTATE_STAGED_DIGESTS_PREFIX: &[u8] = b"os.pqc.rotate-staged-digests.v1\0";
+/// Canonical domain prefix binding `base_payload_sha384`, `handoffs_sha384`, and
+/// `staged_digests_sha384` into the final `rotate-identity` PoP payload digest (31 bytes).
+pub const ROTATE_PAYLOAD_BOUND_V3_PREFIX: &[u8] = b"os.pqc.rotate-payload-bound.v3\0";
+
+/// Digest entry binding one pre-staged `POST /api/cloud-auth/rotation-handoffs` volume handoff
+/// into the signed `POST /api/cloud-auth/rotate-identity` proof-of-possession payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedHandoffDigest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    pub volume_id: String,
+    pub handoff_sha384_hex: String,
+}
+
+/// Return `true` iff `s` is an exact lowercase 96-character hex-encoded SHA-384 digest.
+pub fn is_valid_sha384_hex(s: &str) -> bool {
+    s.len() == pqc_auth::SHA384_LEN * 2
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Format a 48-byte SHA-384 digest as lowercase 96-character hex.
+pub fn sha384_to_hex(bytes: &[u8; pqc_auth::SHA384_LEN]) -> String {
+    let mut out = String::with_capacity(pqc_auth::SHA384_LEN * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
 
 /// Borrowed input for one `volume_handoffs` entry in exact JSON array order.
 pub struct RotateHandoffDigestItem<'a> {
@@ -203,6 +237,44 @@ fn update_sha384_lp(hasher: &mut Sha384, bytes: &[u8]) -> std::result::Result<()
     Ok(())
 }
 
+fn update_sha384_handoff_item(
+    hasher: &mut Sha384,
+    h: &RotateHandoffDigestItem<'_>,
+) -> std::result::Result<(), String> {
+    update_sha384_lp(hasher, h.tenant.unwrap_or("").as_bytes())?;
+    update_sha384_lp(hasher, h.volume_id.as_bytes())?;
+    let lineage_hex = cowtree::lineage_id_to_hex(&h.update.origin_lineage_id);
+    update_sha384_lp(hasher, lineage_hex.as_bytes())?;
+    hasher.update(h.update.new_key_epoch.to_be_bytes());
+    update_sha384_lp(hasher, &h.update.sealed_keyring)?;
+    let wraps_len = u32::try_from(h.update.wraps.len())
+        .map_err(|_| "volume_handoffs wraps length exceeds u32".to_string())?;
+    hasher.update(wraps_len.to_be_bytes());
+    for w in &h.update.wraps {
+        update_sha384_lp(hasher, w.recipient_kid_hex.as_bytes())?;
+        update_sha384_lp(hasher, w.granter_kid_hex.as_bytes())?;
+        let wrap_lineage_hex = cowtree::lineage_id_to_hex(&w.origin_lineage_id);
+        update_sha384_lp(hasher, wrap_lineage_hex.as_bytes())?;
+        hasher.update(w.key_epoch.to_be_bytes());
+        update_sha384_lp(hasher, w.wrap_json.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Compute canonical lowercase 96-hex SHA-384 digest over a single rotation handoff item:
+/// `SHA-384("os.pqc.rotate-handoff-item.v1\0" || lp(tenant_or_empty) || lp(volume_id) ||
+///  lp(origin_lineage_id) || u32_be(new_key_epoch) || lp(sealed_keyring) || u32_be(wraps.len()) ||
+///  wraps...)`.
+pub fn rotate_identity_handoff_item_sha384_hex(
+    h: &RotateHandoffDigestItem<'_>,
+) -> std::result::Result<String, String> {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_HANDOFF_ITEM_DIGEST_PREFIX);
+    update_sha384_handoff_item(&mut hasher, h)?;
+    let digest: [u8; pqc_auth::SHA384_LEN] = hasher.finalize().into();
+    Ok(sha384_to_hex(&digest))
+}
+
 /// Compute canonical `handoffs_sha384` over `volume_handoffs` in exact JSON array order:
 /// `SHA-384("os.pqc.rotate-handoffs.v1\0" || u32_be(len) || entries...)`.
 pub fn rotate_identity_handoffs_sha384(
@@ -214,38 +286,49 @@ pub fn rotate_identity_handoffs_sha384(
         .map_err(|_| "volume_handoffs length exceeds u32".to_string())?;
     hasher.update(count.to_be_bytes());
     for h in handoffs {
-        update_sha384_lp(&mut hasher, h.tenant.unwrap_or("").as_bytes())?;
-        update_sha384_lp(&mut hasher, h.volume_id.as_bytes())?;
-        let lineage_hex = cowtree::lineage_id_to_hex(&h.update.origin_lineage_id);
-        update_sha384_lp(&mut hasher, lineage_hex.as_bytes())?;
-        hasher.update(h.update.new_key_epoch.to_be_bytes());
-        update_sha384_lp(&mut hasher, &h.update.sealed_keyring)?;
-        let wraps_len = u32::try_from(h.update.wraps.len())
-            .map_err(|_| "volume_handoffs wraps length exceeds u32".to_string())?;
-        hasher.update(wraps_len.to_be_bytes());
-        for w in &h.update.wraps {
-            update_sha384_lp(&mut hasher, w.recipient_kid_hex.as_bytes())?;
-            update_sha384_lp(&mut hasher, w.granter_kid_hex.as_bytes())?;
-            let wrap_lineage_hex = cowtree::lineage_id_to_hex(&w.origin_lineage_id);
-            update_sha384_lp(&mut hasher, wrap_lineage_hex.as_bytes())?;
-            hasher.update(w.key_epoch.to_be_bytes());
-            update_sha384_lp(&mut hasher, w.wrap_json.as_bytes())?;
-        }
+        update_sha384_handoff_item(&mut hasher, h)?;
     }
     Ok(hasher.finalize().into())
 }
 
-/// Bind `base_payload_sha384` (from [`rotate_identity_payload_sha384`]) and `handoffs_sha384`
-/// (from [`rotate_identity_handoffs_sha384`]) into the final `rotate-identity` PoP digest:
-/// `SHA-384("os.pqc.rotate-payload-bound.v2\0" || base_payload_sha384[48] || handoffs_sha384[48])`.
+/// Compute canonical `staged_digests_sha384` over `staged_handoff_digests` in exact JSON array
+/// order:
+/// `SHA-384("os.pqc.rotate-staged-digests.v1\0" || u32_be(len) ||
+///  (lp(tenant_or_empty) || lp(volume_id) || lp(handoff_sha384_hex))...)`.
+pub fn rotate_identity_staged_digests_sha384(
+    digests: &[StagedHandoffDigest],
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_STAGED_DIGESTS_PREFIX);
+    let count = u32::try_from(digests.len())
+        .map_err(|_| "staged_handoff_digests length exceeds u32".to_string())?;
+    hasher.update(count.to_be_bytes());
+    for d in digests {
+        if !is_valid_sha384_hex(&d.handoff_sha384_hex) {
+            return Err("Invalid staged_handoff_digests handoff_sha384_hex".to_string());
+        }
+        update_sha384_lp(&mut hasher, d.tenant.as_deref().unwrap_or("").as_bytes())?;
+        update_sha384_lp(&mut hasher, d.volume_id.as_bytes())?;
+        update_sha384_lp(&mut hasher, d.handoff_sha384_hex.as_bytes())?;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Bind `base_payload_sha384` (from [`rotate_identity_payload_sha384`]), `handoffs_sha384`
+/// (from [`rotate_identity_handoffs_sha384`]), and `staged_digests_sha384`
+/// (from [`rotate_identity_staged_digests_sha384`]) into the final `rotate-identity` PoP digest:
+/// `SHA-384("os.pqc.rotate-payload-bound.v3\0" || base_payload_sha384[48] || handoffs_sha384[48] ||
+///  staged_digests_sha384[48])`.
 pub fn bind_rotate_identity_payload_sha384(
     base_payload_sha384: &[u8; pqc_auth::SHA384_LEN],
     handoffs_sha384: &[u8; pqc_auth::SHA384_LEN],
+    staged_digests_sha384: &[u8; pqc_auth::SHA384_LEN],
 ) -> [u8; pqc_auth::SHA384_LEN] {
     let mut hasher = Sha384::new();
-    hasher.update(ROTATE_PAYLOAD_BOUND_V2_PREFIX);
+    hasher.update(ROTATE_PAYLOAD_BOUND_V3_PREFIX);
     hasher.update(base_payload_sha384);
     hasher.update(handoffs_sha384);
+    hasher.update(staged_digests_sha384);
     hasher.finalize().into()
 }
 pub fn random_token() -> String {
@@ -767,10 +850,21 @@ mod tests {
             empty_hex,
             "51a333404158bec0d9a9dd03b78443bdf43e9602db8225378203c46b09614195a2ecf18c35aa28b628448eb61610c050"
         );
+        assert_eq!(ROTATE_HANDOFF_ITEM_DIGEST_PREFIX.len(), 30);
         assert_eq!(ROTATE_HANDOFFS_DIGEST_PREFIX.len(), 26);
+        assert_eq!(ROTATE_STAGED_DIGESTS_PREFIX.len(), 32);
+        assert_eq!(ROTATE_PAYLOAD_BOUND_V3_PREFIX.len(), 31);
+
+        let empty_staged = rotate_identity_staged_digests_sha384(&[]).unwrap();
+        let empty_staged_hex = to_hex(&empty_staged);
+        eprintln!("EMPTY_STAGED_DIGESTS_SHA384_HEX={empty_staged_hex}");
+        assert_eq!(
+            empty_staged_hex,
+            "9a3cb57e61f03f4eab5b553688ee286ec08e6940307b8ebb4b6fe5d26609ee5f94fe94c110efdb2964f81bd514d3f7c0"
+        );
 
         let base = [0x42u8; pqc_auth::SHA384_LEN];
-        let bound_empty = bind_rotate_identity_payload_sha384(&base, &empty_digest);
+        let bound_empty = bind_rotate_identity_payload_sha384(&base, &empty_digest, &empty_staged);
         assert_ne!(bound_empty, base);
 
         let lin1 = cowtree::lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
@@ -818,7 +912,7 @@ mod tests {
         .unwrap();
         assert_ne!(h_u10, h_none);
         assert_ne!(
-            bind_rotate_identity_payload_sha384(&base, &h_u10),
+            bind_rotate_identity_payload_sha384(&base, &h_u10, &empty_staged),
             bound_empty
         );
 
@@ -887,6 +981,83 @@ mod tests {
             .unwrap(),
             h_u10
         );
+
+        // Single-item staged handoff digest & staged_digests_sha384 sensitivity + validation.
+        let item_none = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: None,
+            volume_id: "home",
+            update: &upd,
+        })
+        .unwrap();
+        let item_empty = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: Some(""),
+            volume_id: "home",
+            update: &upd,
+        })
+        .unwrap();
+        assert!(is_valid_sha384_hex(&item_none));
+        assert_eq!(item_none, item_empty);
+        let item_u10 = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: Some("u10"),
+            volume_id: "home",
+            update: &upd,
+        })
+        .unwrap();
+        assert_ne!(item_u10, item_none);
+        assert_ne!(item_u10, to_hex(&h_u10), "distinct domain prefix from v1 array digest");
+        let item_kr = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: Some("u10"),
+            volume_id: "home",
+            update: &upd_kr,
+        })
+        .unwrap();
+        assert_ne!(item_kr, item_u10);
+
+        let d_none = StagedHandoffDigest {
+            tenant: None,
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_none.clone(),
+        };
+        let d_empty = StagedHandoffDigest {
+            tenant: Some(String::new()),
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_none.clone(),
+        };
+        assert_eq!(
+            rotate_identity_staged_digests_sha384(&[d_none.clone()]).unwrap(),
+            rotate_identity_staged_digests_sha384(&[d_empty]).unwrap(),
+        );
+        let d_u10 = StagedHandoffDigest {
+            tenant: Some("u10".into()),
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_u10.clone(),
+        };
+        let d_work = StagedHandoffDigest {
+            tenant: Some("u10".into()),
+            volume_id: "work".into(),
+            handoff_sha384_hex: item_kr,
+        };
+        let s_ab = rotate_identity_staged_digests_sha384(&[d_u10.clone(), d_work.clone()]).unwrap();
+        let s_ba = rotate_identity_staged_digests_sha384(&[d_work, d_u10]).unwrap();
+        assert_ne!(s_ab, empty_staged);
+        assert_ne!(s_ab, s_ba, "array order must affect staged_digests_sha384");
+        assert_ne!(
+            bind_rotate_identity_payload_sha384(&base, &empty_digest, &s_ab),
+            bound_empty,
+            "adding staged digests must alter v3 bound payload digest"
+        );
+        assert!(rotate_identity_staged_digests_sha384(&[StagedHandoffDigest {
+            tenant: None,
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_none.to_uppercase(),
+        }])
+        .is_err());
+        assert!(serde_json::from_value::<StagedHandoffDigest>(json!({
+            "volume_id": "home",
+            "handoff_sha384_hex": item_none,
+            "extra": true,
+        }))
+        .is_err());
     }
 }
 
