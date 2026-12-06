@@ -2797,7 +2797,7 @@ test('New High 1 & #800: two-tab production handlers have zero logout feedback l
 
   // Subtest A: Two open signed-in desktops — Tab A replaces session -> ZERO broadcast feedback loop!
   const tabA = createRealisticTab({ cloud_user: 'loop_a', cloud_uid: 1000 });
-  const tabB = createRealisticTab({ cloud_user: 'loop_a', cloud_uid: 1000 });
+  let tabB = null;
   try {
     const regA = await pqcCloudRegister('loop_a', 'LoopA-Pass-1!', {
       origin: server.origin,
@@ -2806,6 +2806,9 @@ test('New High 1 & #800: two-tab production handlers have zero logout feedback l
       storage,
       idleLockMs: 0,
     });
+    // Open Tab B after `loop_a` registers so it doesn't race Tab A's registration
+    // `vault-session-replaced` (sessionPreserved: false) teardown before reload restore.
+    tabB = createRealisticTab({ cloud_user: 'loop_a', cloud_uid: 1000 });
     const restB = await restoreVaultOnReload({
       origin: server.origin,
       fetchFn: server.fetchFn,
@@ -2864,7 +2867,7 @@ test('New High 1 & #800: two-tab production handlers have zero logout feedback l
     assert.equal(tabA.host.publicStatus().userId, regB.user_id);
   } finally {
     tabA.close();
-    tabB.close();
+    tabB?.close();
   }
 
   // Subtest B (@tester #800): Signed-out dedicated kernel receiving `vault-session-replaced`

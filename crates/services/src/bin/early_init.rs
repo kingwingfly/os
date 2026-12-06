@@ -670,8 +670,17 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 slug,
                 subvol,
                 read_only,
-                ..
+                public_unencrypted,
             } => {
+                if public_unencrypted && !read_only {
+                    return enter_recovery_outcome(
+                        backend,
+                        format!(
+                            "remote cowfs root sr:{org_slug}:{namespace_slug}:{slug} cannot mount public_unencrypted read-write"
+                        ),
+                        Some(Errno::EACCES),
+                    );
+                }
                 let vol_id = format!("sr_{org_slug}_{namespace_slug}_{slug}");
                 let src = format!("remote:volume:{vol_id}");
                 let mut opts = vec![
@@ -681,6 +690,9 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 ];
                 if read_only {
                     opts.push("ro".to_string());
+                }
+                if public_unencrypted {
+                    opts.push("public_unencrypted".to_string());
                 }
                 let data = opts.join(",");
                 let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };

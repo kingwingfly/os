@@ -346,6 +346,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             }
         };
 
+        if head
+            .encryption
+            .as_ref()
+            .is_some_and(|e| e.mode.is_encrypted())
+        {
+            Self::release_handles(&*head_store, lease, ro_pin).await;
+            return Err(Errno::EACCES);
+        }
         let raw_root = match head_store.get_node(&head.root).await {
             Ok(b) => b,
             Err(e) => {
@@ -353,6 +361,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
                 return Err(e);
             }
         };
+        if cowtree::is_encrypted_envelope(&raw_root) {
+            Self::release_handles(&*head_store, lease, ro_pin).await;
+            return Err(Errno::EACCES);
+        }
         let root_obj = match RootObject::decode_verified(&head.root, &raw_root) {
             Ok(r) => r,
             Err(e) => {

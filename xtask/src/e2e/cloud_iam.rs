@@ -4319,7 +4319,7 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_str()
         .ok_or_else(|| fail(format!("missing volume_id: {sr_cow}")))?
         .to_owned();
-    let fork_str = format!("sr_{org_slug}_prod_priv-fork");
+    let fork_str = format!("vol-e2ee-fork-{suffix}");
     let (st, _, txt) = api_json(
         &mut alice_cli,
         "POST",

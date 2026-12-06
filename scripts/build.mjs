@@ -188,7 +188,7 @@ if (webOnly) {
   }
   run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
   run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
-  run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
+  run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
   run('cargo', ['build', '--locked', '-p', 'pqc-verify', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
   run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_verify', join(target, 'wasm32-unknown-unknown/size/pqc_verify.wasm')]);
   const pqcVerifyWasmPath = join(out, 'pqc_verify_bg.wasm');
