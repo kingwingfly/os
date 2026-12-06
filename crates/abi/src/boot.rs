@@ -790,12 +790,17 @@ pub enum RootTarget {
         read_only: bool,
     },
     /// Remote `StorageVolume` `os-cowfs` sysroot (`root=cowfs:sr:<org>:<ns>:<slug>`).
+    ///
+    /// Defaults to mandatory client-side zero-knowledge encryption (`public_unencrypted == false`).
+    /// Immutable signed public sysroots may opt in via `ro rootflags=public_unencrypted`.
     RemoteCowfs {
         org_slug: String,
         namespace_slug: String,
         slug: String,
         subvol: String,
         read_only: bool,
+        #[serde(default)]
+        public_unencrypted: bool,
     },
     /// OCI-backed remote `os-cowfs` sysroot (`root=oci:sr:<org>:<ns>:<slug>`).
     Oci {
@@ -815,6 +820,18 @@ impl RootTarget {
             self,
             Self::CloudFs { .. } | Self::RemoteCowfs { .. } | Self::Oci { .. }
         )
+    }
+
+    /// Declared Wave E encryption policy for this root target (`Encrypted` by default;
+    /// `PublicUnencrypted` strictly when `cowfs:sr` opts in with `ro rootflags=public_unencrypted`).
+    pub const fn encryption_mode(&self) -> crate::VolumeEncryptionMode {
+        match self {
+            Self::RemoteCowfs {
+                public_unencrypted: true,
+                ..
+            } => crate::VolumeEncryptionMode::PublicUnencrypted,
+            _ => crate::VolumeEncryptionMode::Encrypted,
+        }
     }
 
     pub fn cloud_sysroot_coords(&self) -> Option<(&str, &str, &str)> {
@@ -920,6 +937,7 @@ pub fn parse_root_target_from_cmdline(cmdline: &str) -> Result<RootTarget, Strin
 
     let mut subvol = "@".to_string();
     let mut read_only = false;
+    let mut public_unencrypted = false;
     for tok in cmdline.split_whitespace() {
         match tok {
             "ro" => read_only = true,
@@ -937,6 +955,8 @@ pub fn parse_root_target_from_cmdline(cmdline: &str) -> Result<RootTarget, Strin
             read_only = true;
         } else if opt == "rw" {
             read_only = false;
+        } else if opt == "public_unencrypted" {
+            public_unencrypted = true;
         }
     }
 
@@ -989,6 +1009,12 @@ pub fn parse_root_target_from_cmdline(cmdline: &str) -> Result<RootTarget, Strin
     }
 
     if let Some(rest) = root_raw.strip_prefix("cowfs:sr:") {
+        if public_unencrypted && !read_only {
+            return Err(
+                "rootflags=public_unencrypted on cowfs:sr requires read-only (ro) immutable sysroot"
+                    .to_string(),
+            );
+        }
         let (org_slug, namespace_slug, slug) = parse_sr_triplet(rest)?;
         return Ok(RootTarget::RemoteCowfs {
             org_slug,
@@ -996,6 +1022,7 @@ pub fn parse_root_target_from_cmdline(cmdline: &str) -> Result<RootTarget, Strin
             slug,
             subvol,
             read_only,
+            public_unencrypted,
         });
     }
 
@@ -2101,7 +2128,23 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
                 slug: "box".into(),
                 subvol: "@snap".into(),
                 read_only: true,
+                public_unencrypted: false,
             }
+        );
+        let pub_sr = parse_root_target_from_cmdline(
+            "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted",
+        )
+        .unwrap();
+        assert_eq!(
+            pub_sr.encryption_mode(),
+            crate::VolumeEncryptionMode::PublicUnencrypted
+        );
+        // Writable public_unencrypted cowfs:sr sysroot MUST be rejected.
+        assert!(
+            parse_root_target_from_cmdline(
+                "root=cowfs:sr:acme:sys:base rw rootflags=public_unencrypted"
+            )
+            .is_err()
         );
         assert_eq!(
             parse_root_target_from_cmdline("root=oci:sr:acme:prod:img rw").unwrap(),

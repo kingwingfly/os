@@ -370,6 +370,7 @@ impl HeadStore for MemoryHeadStore {
                         ephemeral_if_unmodified: false,
                         modified: true,
                         updated_at: req.committed_at,
+                        encryption: cur.encryption,
                     }
                 }
                 None => {
@@ -388,6 +389,7 @@ impl HeadStore for MemoryHeadStore {
                         ephemeral_if_unmodified: false,
                         modified: true,
                         updated_at: req.committed_at,
+                        encryption: None,
                     }
                 }
             };
@@ -534,6 +536,7 @@ impl HeadStore for MemoryHeadStore {
                         ephemeral_if_unmodified: true,
                         modified: false,
                         updated_at: existing.updated_at,
+                        encryption: existing.encryption.clone(),
                     };
                     st.heads.insert(fork_vol.clone(), fork_head.clone());
                     let token = st.next_lock_token;
@@ -688,6 +691,7 @@ impl HeadStore for MemoryHeadStore {
                 ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                 modified: true,
                 updated_at: req.committed_at,
+                encryption: cur.encryption,
             };
             st.heads.insert(req.volume.clone(), next_head.clone());
             st.receipts.insert(
@@ -816,6 +820,10 @@ impl HeadStore for MemoryHeadStore {
                 ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                 modified: false,
                 updated_at: req.created_at,
+                encryption: st
+                    .heads
+                    .get(&req.source_volume)
+                    .and_then(|s| s.encryption.clone()),
             };
             st.heads.insert(req.new_volume.clone(), head.clone());
             Ok(head)

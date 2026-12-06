@@ -1091,6 +1091,7 @@ impl<T: OciTransport> OciSnapshotHeadStore<T> {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: Timespec { sec: 0, nsec: 0 },
+            encryption: None,
         }
     }
 }

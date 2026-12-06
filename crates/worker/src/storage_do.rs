@@ -125,6 +125,8 @@ pub(crate) enum Action {
         id: String,
         lease: w::Fence,
         etag: String,
+        #[serde(default)]
+        key_epoch: cowtree::KeyEpoch,
         entries: Vec<PackIndexEntry>,
     },
     Abandon {
@@ -236,7 +238,7 @@ pub(crate) fn error(errno: Errno) -> Result<Response> {
         Errno::EIO => 500,
         _ => 400,
     };
-    let mut resp = Response::from_json(&w::VolumeError { errno })?.with_status(status);
+    let mut resp = Response::from_json(&w::VolumeError::new(errno))?.with_status(status);
     resp.headers_mut()
         .set("X-OS-Errno", &format!("{errno:?}"))?;
     Ok(resp)
@@ -1186,6 +1188,7 @@ fn head(db: &Db, v: &VolumeId) -> VResult<VolumeHead> {
             sec: h.updated_at,
             nsec: 0,
         },
+        encryption: None,
     })
 }
 fn save(db: &mut Db, h: &VolumeHead) {
@@ -1282,6 +1285,7 @@ fn empty_head(v: &VolumeId, root: Digest, incarnation: u64) -> VolumeHead {
         ephemeral_if_unmodified: false,
         modified: false,
         updated_at: now(),
+        encryption: None,
     }
 }
 /// A receive reservation grants exclusive staging rights without publishing a volume.
@@ -1588,6 +1592,7 @@ fn dispatch(db: &mut Db, cmd: Command, quota: u64, retain: u64) -> VResult<serde
             pack_id,
             id,
             lease,
+            key_epoch: _key_epoch,
             entries,
             etag,
         } => serde_json::to_value(seal(db, &g, &v, lease, &pack_id, &id, (etag, entries))?),
@@ -1660,7 +1665,12 @@ fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VResult<Reply> {
             version: cowtree::COWFS_FORMAT_VERSION,
             tenant: g.tenant.clone(),
         }),
-        Op::CreateVolume { head: h, nodes } => {
+        Op::CreateVolume {
+            head: h,
+            nodes,
+            encryption_mode: _,
+            initial_epoch: _,
+        } => {
             if h.volume != *v {
                 return Err(Errno::EINVAL);
             }
@@ -1956,6 +1966,8 @@ fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VResult<Reply> {
             expected,
             head: new,
             nodes,
+            encryption_mode: _,
+            initial_epoch: _,
         } => {
             let h = head(db, v)?;
             compare(db, &h, &expected, g)?;
@@ -2002,6 +2014,11 @@ fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VResult<Reply> {
                 .collect(),
             ))
         }
+        Op::GetEncryptionMeta {}
+        | Op::GetDekWraps { .. }
+        | Op::RotateKeyEpoch { .. }
+        | Op::InitVolumeMode { .. }
+        | Op::RevokeMemberRequireRekey { .. } => Err(Errno::ENOSYS),
         Op::RunGc {} => Err(Errno::EACCES),
     }
 }

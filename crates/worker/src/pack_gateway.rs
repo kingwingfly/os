@@ -357,7 +357,7 @@ async fn upload(
         if CasDigest(actual) != expected {
             return Err(Errno::EIO);
         }
-        let entries = verified_entries(&bucket, &key, size as u32).await?;
+        let (key_epoch, entries) = verified_entries(&bucket, &key, size as u32).await?;
         storage(
             req,
             env,
@@ -367,6 +367,7 @@ async fn upload(
                 pack_id: p.clone(),
                 id: id.clone(),
                 lease,
+                key_epoch,
                 entries,
                 etag: object.ok_or(Errno::EIO)?.etag(),
             },
@@ -417,7 +418,7 @@ async fn verified_trailer(
     bucket: &Bucket,
     key: &str,
     size: u32,
-) -> VResult<(u32, Vec<PackIndexEntry>)> {
+) -> VResult<(u32, cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
     let footer = size
         .checked_sub(PACK_FOOTER_BYTES as u32)
         .ok_or(Errno::EIO)?;
@@ -426,10 +427,14 @@ async fn verified_trailer(
     let payload = footer.checked_sub(len).ok_or(Errno::EIO)?;
     let trailer =
         decode_pack_trailer_bytes(&range_bytes(bucket, key, payload, len).await?, sha, payload)?;
-    Ok((payload, trailer.entries))
+    Ok((payload, trailer.key_epoch, trailer.entries))
 }
-async fn verified_entries(bucket: &Bucket, key: &str, size: u32) -> VResult<Vec<PackIndexEntry>> {
-    let (payload, entries) = verified_trailer(bucket, key, size).await?;
+async fn verified_entries(
+    bucket: &Bucket,
+    key: &str,
+    size: u32,
+) -> VResult<(cowtree::KeyEpoch, Vec<PackIndexEntry>)> {
+    let (payload, key_epoch, entries) = verified_trailer(bucket, key, size).await?;
     // The index authenticates locations. Independently authenticate the actual block content
     // before admitting those locations. Read the payload in a single streaming R2 request.
     let mut offset = 0;
@@ -469,7 +474,7 @@ async fn verified_entries(bucket: &Bucket, key: &str, size: u32) -> VResult<Vec<
             return Err(Errno::EIO);
         }
     }
-    Ok(entries)
+    Ok((key_epoch, entries))
 }
 async fn download(
     req: &Request,

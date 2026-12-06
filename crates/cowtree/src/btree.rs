@@ -8,6 +8,10 @@
 
 use crate::NODE_MAX_BYTES;
 use crate::arena::Arena;
+use crate::crypto::{
+    ENVELOPE_INTERNAL_ENTRY_MAX_DELTA, ENVELOPE_LEAF_ENTRY_MAX_DELTA,
+    ENVELOPE_NODE_SPLIT_HEADER_BYTES, VolumeCryptoContext,
+};
 use crate::key::TreeKey;
 use crate::node::{InternalEntry, KEY_TAIL_MAX_BYTES, LeafEntry, NODE_HEADER_BYTES, Node};
 use crate::store::{Digest, HeadStore};
@@ -20,6 +24,20 @@ use vfs::Result;
 
 /// Target fill size when splitting oversized nodes so resulting siblings stay well below 16 KiB.
 const SPLIT_TARGET_BYTES: usize = (NODE_MAX_BYTES - NODE_HEADER_BYTES) * 3 / 4;
+const ENCRYPTED_SPLIT_TARGET_BYTES: usize =
+    (NODE_MAX_BYTES - ENVELOPE_NODE_SPLIT_HEADER_BYTES) * 3 / 4;
+
+fn node_budget(crypto: Option<&VolumeCryptoContext>) -> (usize, usize, bool) {
+    if crypto.is_some_and(VolumeCryptoContext::is_encrypted) {
+        (
+            ENVELOPE_NODE_SPLIT_HEADER_BYTES,
+            ENCRYPTED_SPLIT_TARGET_BYTES,
+            true,
+        )
+    } else {
+        (NODE_HEADER_BYTES, SPLIT_TARGET_BYTES, false)
+    }
+}
 
 /// In-memory staged mutations for the active transaction group.
 /// `Some(bytes)` = upsert, `None` = tombstone delete.
@@ -122,25 +140,49 @@ impl TreeOverlay {
     }
 }
 
-/// Stateless CoW B+tree engine borrowing a [`HeadStore`] and [`Arena`].
+/// Stateless CoW B+tree engine borrowing a [`HeadStore`], [`Arena`], and optional Wave E
+/// [`VolumeCryptoContext`].
 pub struct CowTree<'a, H: HeadStore> {
     store: &'a H,
     arena: &'a RefCell<Arena>,
+    crypto: Option<&'a VolumeCryptoContext>,
 }
 
 impl<'a, H: HeadStore> CowTree<'a, H> {
     pub fn new(store: &'a H, arena: &'a RefCell<Arena>) -> Self {
-        Self { store, arena }
+        Self {
+            store,
+            arena,
+            crypto: None,
+        }
     }
 
-    /// Load a node by digest from LRU cache or [`HeadStore`], verifying SHA-256 before decode.
+    /// Construct a `CowTree` configured with an optional Wave E [`VolumeCryptoContext`].
+    pub fn with_crypto(
+        store: &'a H,
+        arena: &'a RefCell<Arena>,
+        crypto: Option<&'a VolumeCryptoContext>,
+    ) -> Self {
+        Self {
+            store,
+            arena,
+            crypto,
+        }
+    }
+
+    /// Load a node by digest from LRU cache or [`HeadStore`], verifying SHA-384 (and decrypting +
+    /// validating Option 2 `COWE` v2 envelope when `crypto` is encrypted) before decode.
     pub async fn load_node(&self, digest: &Digest) -> Result<Rc<Node>> {
         if let Some(hit) = self.arena.borrow_mut().get_node(digest) {
             return Ok(hit);
         }
         let raw = self.store.get_node(digest).await?;
         let raw_len = raw.len();
-        let node = Rc::new(Node::decode_verified(digest, &raw)?);
+        let decoded = match self.crypto {
+            Some(ctx) => ctx.decode_node(digest, &raw)?,
+            None => Node::decode_verified(digest, &raw)?,
+        };
+        let node = Rc::new(decoded);
         self.arena
             .borrow_mut()
             .put_node(*digest, raw_len, Rc::clone(&node));
@@ -543,12 +585,19 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
             return Ok((*root, Vec::new()));
         }
         // Validate every key and value against B+tree leaf/internal size bounds before mutating.
+        let (hdr_bytes, _, encrypted) = node_budget(self.crypto);
+        let leaf_delta = if encrypted {
+            ENVELOPE_LEAF_ENTRY_MAX_DELTA
+        } else {
+            0
+        };
         for (k, v) in ops {
             if k.tail.len() > KEY_TAIL_MAX_BYTES {
                 return Err(Errno::E2BIG);
             }
             if let Some(val) = v
-                && NODE_HEADER_BYTES + Node::leaf_entry_encoded_size(k, val.len()) > NODE_MAX_BYTES
+                && hdr_bytes + Node::leaf_entry_encoded_size(k, val.len()) + leaf_delta
+                    > NODE_MAX_BYTES
             {
                 return Err(Errno::E2BIG);
             }
@@ -559,7 +608,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
         let mut children = self.apply_node(root, ops, &mut pending).await?;
 
         if children.is_empty() {
-            let d = insert_pending(Node::empty_leaf(), &mut pending)?;
+            let d = insert_pending(Node::empty_leaf(), self.crypto, &mut pending)?;
             let new_nodes = collect_reachable_pending(d, &pending);
             return Ok((d, new_nodes));
         }
@@ -589,7 +638,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                 .into_iter()
                 .map(|(key, child)| InternalEntry { key, child })
                 .collect();
-            let packed = pack_internal_nodes(level, entries, &mut pending)?;
+            let packed = pack_internal_nodes(level, entries, self.crypto, &mut pending)?;
             if packed.len() == 1 {
                 let root_dig = packed[0].1;
                 let new_nodes = collect_reachable_pending(root_dig, &pending);
@@ -628,7 +677,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                     if merged.is_empty() {
                         return Ok(Vec::new());
                     }
-                    pack_leaf_nodes(merged, pending)
+                    pack_leaf_nodes(merged, self.crypto, pending)
                 }
                 Node::Internal { level, entries } => {
                     let mut next_children: Vec<InternalEntry> = Vec::with_capacity(entries.len());
@@ -698,7 +747,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                                 let mut merged = Vec::with_capacity(e1.len() + e2.len());
                                 merged.extend(e1.iter().cloned());
                                 merged.extend(e2.iter().cloned());
-                                let repacked = pack_internal_nodes(*level - 1, merged, pending)?;
+                                let repacked = pack_internal_nodes(*level - 1, merged, self.crypto, pending)?;
                                 let repacked_entries: Vec<InternalEntry> = repacked
                                     .into_iter()
                                     .map(|(key, child)| InternalEntry { key, child })
@@ -713,7 +762,7 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
                     }
                     // Always emit nodes at `*level`; single-child root collapse happens only in
                     // `apply_batch` so parent/sibling heights remain strictly uniform.
-                    pack_internal_nodes(*level, next_children, pending)
+                    pack_internal_nodes(*level, next_children, self.crypto, pending)
                 }
             }
         })
@@ -722,8 +771,15 @@ impl<'a, H: HeadStore> CowTree<'a, H> {
 
 type PendingNodes = HashMap<Digest, (Rc<Node>, Vec<u8>)>;
 
-fn insert_pending(node: Node, pending: &mut PendingNodes) -> Result<Digest> {
-    let (digest, bytes) = node.encode()?;
+fn insert_pending(
+    node: Node,
+    crypto: Option<&VolumeCryptoContext>,
+    pending: &mut PendingNodes,
+) -> Result<Digest> {
+    let (digest, bytes) = match crypto {
+        Some(ctx) => ctx.encode_node(&node)?,
+        None => node.encode()?,
+    };
     pending.entry(digest).or_insert((Rc::new(node), bytes));
     Ok(digest)
 }
@@ -805,44 +861,52 @@ fn merge_leaf_entries(
 
 fn pack_leaf_nodes(
     entries: Vec<LeafEntry>,
+    crypto: Option<&VolumeCryptoContext>,
     pending: &mut PendingNodes,
 ) -> Result<Vec<(TreeKey, Digest)>> {
-    let total_size = NODE_HEADER_BYTES
+    let (hdr_bytes, split_target, encrypted) = node_budget(crypto);
+    let entry_delta = if encrypted {
+        ENVELOPE_LEAF_ENTRY_MAX_DELTA
+    } else {
+        0
+    };
+    let total_size = hdr_bytes
         + entries
             .iter()
-            .map(|e| Node::leaf_entry_encoded_size(&e.key, e.value.len()))
+            .map(|e| Node::leaf_entry_encoded_size(&e.key, e.value.len()) + entry_delta)
             .sum::<usize>();
     if total_size <= NODE_MAX_BYTES {
         let first_key = entries[0].key.clone();
-        let digest = insert_pending(Node::Leaf { entries }, pending)?;
+        let digest = insert_pending(Node::Leaf { entries }, crypto, pending)?;
         return Ok(vec![(first_key, digest)]);
     }
 
     let mut out = Vec::new();
     let mut chunk: Vec<LeafEntry> = Vec::new();
-    let mut chunk_bytes = NODE_HEADER_BYTES;
+    let mut chunk_bytes = hdr_bytes;
     for entry in entries {
-        let sz = Node::leaf_entry_encoded_size(&entry.key, entry.value.len());
+        let sz = Node::leaf_entry_encoded_size(&entry.key, entry.value.len()) + entry_delta;
         if !chunk.is_empty()
             && (chunk_bytes + sz > NODE_MAX_BYTES
-                || (chunk_bytes >= SPLIT_TARGET_BYTES && chunk_bytes + sz > SPLIT_TARGET_BYTES))
+                || (chunk_bytes >= split_target && chunk_bytes + sz > split_target))
         {
             let first_key = chunk[0].key.clone();
             let digest = insert_pending(
                 Node::Leaf {
                     entries: std::mem::take(&mut chunk),
                 },
+                crypto,
                 pending,
             )?;
             out.push((first_key, digest));
-            chunk_bytes = NODE_HEADER_BYTES;
+            chunk_bytes = hdr_bytes;
         }
         chunk_bytes += sz;
         chunk.push(entry);
     }
     if !chunk.is_empty() {
         let first_key = chunk[0].key.clone();
-        let digest = insert_pending(Node::Leaf { entries: chunk }, pending)?;
+        let digest = insert_pending(Node::Leaf { entries: chunk }, crypto, pending)?;
         out.push((first_key, digest));
     }
     Ok(out)
@@ -851,30 +915,37 @@ fn pack_leaf_nodes(
 fn pack_internal_nodes(
     level: u8,
     entries: Vec<InternalEntry>,
+    crypto: Option<&VolumeCryptoContext>,
     pending: &mut PendingNodes,
 ) -> Result<Vec<(TreeKey, Digest)>> {
-    let total_size = NODE_HEADER_BYTES
+    let (hdr_bytes, split_target, encrypted) = node_budget(crypto);
+    let entry_delta = if encrypted {
+        ENVELOPE_INTERNAL_ENTRY_MAX_DELTA
+    } else {
+        0
+    };
+    let total_size = hdr_bytes
         + entries
             .iter()
-            .map(|e| Node::internal_entry_encoded_size(&e.key))
+            .map(|e| Node::internal_entry_encoded_size(&e.key) + entry_delta)
             .sum::<usize>();
     if total_size <= NODE_MAX_BYTES {
         let first_key = entries[0].key.clone();
-        let digest = insert_pending(Node::Internal { level, entries }, pending)?;
+        let digest = insert_pending(Node::Internal { level, entries }, crypto, pending)?;
         return Ok(vec![(first_key, digest)]);
     }
 
     let mut chunks: Vec<Vec<InternalEntry>> = Vec::new();
     let mut chunk: Vec<InternalEntry> = Vec::new();
-    let mut chunk_bytes = NODE_HEADER_BYTES;
+    let mut chunk_bytes = hdr_bytes;
     for entry in entries {
-        let sz = Node::internal_entry_encoded_size(&entry.key);
+        let sz = Node::internal_entry_encoded_size(&entry.key) + entry_delta;
         if !chunk.is_empty()
             && (chunk_bytes + sz > NODE_MAX_BYTES
-                || (chunk_bytes >= SPLIT_TARGET_BYTES && chunk_bytes + sz > SPLIT_TARGET_BYTES))
+                || (chunk_bytes >= split_target && chunk_bytes + sz > split_target))
         {
             chunks.push(std::mem::take(&mut chunk));
-            chunk_bytes = NODE_HEADER_BYTES;
+            chunk_bytes = hdr_bytes;
         }
         chunk_bytes += sz;
         chunk.push(entry);
@@ -899,6 +970,7 @@ fn pack_internal_nodes(
                 level,
                 entries: chunk,
             },
+            crypto,
             pending,
         )?;
         out.push((first_key, digest));
@@ -943,6 +1015,7 @@ mod tests {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: Timespec { sec: 1, nsec: 0 },
+            encryption: None,
         };
         now_or_never(store.create_volume(&head, &[(empty_digest, empty_bytes)]))
             .unwrap()

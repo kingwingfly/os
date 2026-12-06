@@ -16,10 +16,11 @@ use cowtree::store::CommitOutcome;
 use cowtree::{
     Arena, ArenaConfig, ArenaStats, BLOCK_SIZE, COWFS_FORMAT_VERSION, CommitRequest, CowTree,
     Digest, ForkRequest, HeadStore, INLINE_MAX_BYTES, KIND_DIR_INDEX, KIND_DIR_ITEM,
-    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF, KIND_XATTR_ITEM, Node, PackBuilder,
-    PackMeta, PackStore, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RoPinGuard, RootObject,
-    SnapshotRecord, TreeKey, TreeOverlay, VolumeHead, VolumeId, WriterLease, WriterMode,
-    digest_to_hex, sha384, verify_block_digest,
+    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF, KIND_XATTR_ITEM, Node,
+    PACK_FLAG_ENC_AES256GCM, PackBuilder, PackMeta, PackStore, PackWriter,
+    ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RoPinGuard, RootObject, SnapshotRecord,
+    TreeKey, TreeOverlay, VolumeCryptoContext, VolumeEncryptionMeta, VolumeHead, VolumeId,
+    WriterLease, WriterMode, digest_to_hex, is_encrypted_envelope, sha384, verify_block_digest,
 };
 use os_core::acl::Entries;
 use os_core::inode;
@@ -83,6 +84,13 @@ pub struct CowFsConfig {
     /// can run `verify_head` on the exact acquired/forked head before any mutation, then call
     /// [`CowFs::reap_orphans`] once verification succeeds.
     pub defer_orphan_reap: bool,
+    /// Optional Wave E symmetric Option 2 encryption context (`mode`, active write
+    /// `(LineageId, KeyEpoch)`, and shared `Arc<LineageKeyring>`).
+    ///
+    /// When `None`, `CowFs` operates in unencrypted mode and refuses `COWE` v2 encrypted roots /
+    /// `PACK_FLAG_ENC_AES256GCM` blocks with `Errno::EACCES`. When `Some` with `Encrypted`,
+    /// `CowFs` fails closed against plaintext nodes or blocks (`Errno::EIO`).
+    pub crypto: Option<VolumeCryptoContext>,
 }
 
 impl CowFsConfig {
@@ -95,6 +103,7 @@ impl CowFsConfig {
             capacity_bytes: None,
             on_dirty: None,
             defer_orphan_reap: false,
+            crypto: None,
         }
     }
 
@@ -114,6 +123,7 @@ impl CowFsConfig {
             capacity_bytes: None,
             on_dirty: None,
             defer_orphan_reap: false,
+            crypto: None,
         }
     }
 
@@ -139,6 +149,13 @@ impl CowFsConfig {
 
     pub fn with_defer_orphan_reap(mut self, defer: bool) -> Self {
         self.defer_orphan_reap = defer;
+        self
+    }
+
+    /// Attach a Wave E [`VolumeCryptoContext`] for Option 2 encrypted (or explicitly
+    /// `PublicUnencrypted`) mounts.
+    pub fn with_crypto(mut self, crypto: VolumeCryptoContext) -> Self {
+        self.crypto = Some(crypto);
         self
     }
 }
@@ -559,6 +576,7 @@ pub struct CowFs<H: HeadStore + 'static, P: PackStore + 'static> {
     on_dirty: Option<Rc<dyn Fn()>>,
     head_store: Rc<H>,
     pack_store: Rc<P>,
+    crypto: RefCell<Option<VolumeCryptoContext>>,
     arena: RefCell<Arena>,
     state: RefCell<CowFsState>,
     /// Serializes mutating read-modify-stage windows (lock hierarchy: ALWAYS `op_lock` -> `commit_lock`).
@@ -578,22 +596,81 @@ struct EncodedAcls {
 }
 
 impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
-    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
-    /// `format_volume` and `mkfs --force` reformatting, with an optional volume label xattr
-    /// (`trusted.cowfs.label`).
-    pub fn build_initial_volume_nodes_with_label(
+    /// Return a cheap clone of this mount's active Wave E [`VolumeCryptoContext`], if configured.
+    pub fn crypto(&self) -> Option<VolumeCryptoContext> {
+        self.crypto.borrow().clone()
+    }
+
+    /// Update this mount's Wave E [`VolumeCryptoContext`] (e.g. after rotating to `key_epoch + 1`
+    /// via `RotateKeyEpoch` or merging newly unwrapped historical/parent lineage keys).
+    pub fn set_crypto(&self, crypto: VolumeCryptoContext) {
+        *self.crypto.borrow_mut() = Some(crypto);
+    }
+
+    fn decode_root_bytes(
+        crypto: Option<&VolumeCryptoContext>,
+        digest: &Digest,
+        raw: &[u8],
+    ) -> Result<RootObject> {
+        match crypto {
+            Some(ctx) => ctx.decode_root(digest, raw),
+            None => {
+                if is_encrypted_envelope(raw) {
+                    return Err(Errno::EACCES);
+                }
+                RootObject::decode_verified(digest, raw)
+            }
+        }
+    }
+
+    fn encode_root_bytes(
+        crypto: Option<&VolumeCryptoContext>,
+        root: &RootObject,
+    ) -> Result<(Digest, Vec<u8>)> {
+        match crypto {
+            Some(ctx) => ctx.encode_root(root),
+            None => root.encode(),
+        }
+    }
+
+    fn encode_node_bytes(
+        crypto: Option<&VolumeCryptoContext>,
+        node: &Node,
+    ) -> Result<(Digest, Vec<u8>)> {
+        match crypto {
+            Some(ctx) => ctx.encode_node(node),
+            None => node.encode(),
+        }
+    }
+
+    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) with an
+    /// optional volume label xattr (`trusted.cowfs.label`) and optional Wave E
+    /// [`VolumeCryptoContext`].
+    pub fn build_initial_volume_nodes_with_crypto(
         volume: VolumeId,
         root_uid: u32,
         root_gid: u32,
         root_mode: u16,
         now: Timespec,
         label: Option<&str>,
+        crypto: Option<&VolumeCryptoContext>,
     ) -> Result<(VolumeHead, InitialVolumeNodes)> {
         if let Some(lbl) = label
             && (lbl.contains('\0') || lbl.len() > 64)
         {
             return Err(Errno::EINVAL);
         }
+        let encryption = match crypto {
+            None => None,
+            Some(ctx) if !ctx.is_encrypted() => Some(VolumeEncryptionMeta::public_unencrypted()),
+            Some(ctx) => {
+                let pctx = ctx.active_pack_ctx()?.ok_or(Errno::EACCES)?;
+                Some(VolumeEncryptionMeta::encrypted(
+                    pctx.origin_lineage_id,
+                    pctx.key_epoch,
+                )?)
+            }
+        };
         let root_inode = InodeItem {
             file_type: FileType::Dir,
             mode: root_mode & 0o7777,
@@ -624,7 +701,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             });
         }
         let leaf = Node::Leaf { entries };
-        let (leaf_digest, leaf_bytes) = leaf.encode()?;
+        let (leaf_digest, leaf_bytes) = Self::encode_node_bytes(crypto, &leaf)?;
 
         let mut subvols = BTreeMap::new();
         subvols.insert(DEFAULT_SUBVOL.to_string(), leaf_digest);
@@ -639,7 +716,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             allocated_bytes: 0,
             inode_count: 1,
         };
-        let (root_digest, root_bytes) = root_obj.encode()?;
+        let (root_digest, root_bytes) = Self::encode_root_bytes(crypto, &root_obj)?;
 
         let head = VolumeHead {
             format_version: COWFS_FORMAT_VERSION,
@@ -652,11 +729,28 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: now,
+            encryption,
         };
         Ok((
             head,
             vec![(leaf_digest, leaf_bytes), (root_digest, root_bytes)],
         ))
+    }
+
+    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
+    /// `format_volume` and `mkfs --force` reformatting, with an optional volume label xattr
+    /// (`trusted.cowfs.label`).
+    pub fn build_initial_volume_nodes_with_label(
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+    ) -> Result<(VolumeHead, InitialVolumeNodes)> {
+        Self::build_initial_volume_nodes_with_crypto(
+            volume, root_uid, root_gid, root_mode, now, label, None,
+        )
     }
 
     /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
@@ -673,9 +767,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         )
     }
 
-    /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with optional label and root dir inode `1`.
+    /// Initialize a brand-new `os-cowfs` volume with optional label and Wave E
+    /// [`VolumeCryptoContext`].
     #[allow(clippy::too_many_arguments)]
-    pub async fn format_volume_with_label(
+    pub async fn format_volume_with_crypto(
         head_store: &H,
         _pack_store: &P,
         volume: VolumeId,
@@ -684,16 +779,35 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         root_mode: u16,
         now: Timespec,
         label: Option<&str>,
+        crypto: Option<&VolumeCryptoContext>,
     ) -> Result<VolumeHead> {
         if let Some(v) = head_store.format_version().await?
             && v != COWFS_FORMAT_VERSION
         {
             return Err(Errno::EPROTONOSUPPORT);
         }
-        let (head, nodes) = Self::build_initial_volume_nodes_with_label(
-            volume, root_uid, root_gid, root_mode, now, label,
+        let (head, nodes) = Self::build_initial_volume_nodes_with_crypto(
+            volume, root_uid, root_gid, root_mode, now, label, crypto,
         )?;
         head_store.create_volume(&head, &nodes).await
+    }
+
+    /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with optional label and root dir inode `1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn format_volume_with_label(
+        head_store: &H,
+        pack_store: &P,
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+    ) -> Result<VolumeHead> {
+        Self::format_volume_with_crypto(
+            head_store, pack_store, volume, root_uid, root_gid, root_mode, now, label, None,
+        )
+        .await
     }
 
     /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with root directory inode `1`.
@@ -877,7 +991,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 return Err(e);
             }
         };
-        let root_obj = match RootObject::decode_verified(&root_digest, &raw_root) {
+        let root_obj = match Self::decode_root_bytes(config.crypto.as_ref(), &root_digest, &raw_root) {
             Ok(r) => r,
             Err(e) => {
                 Self::release_open_handles(&*head_store, lease, ro_pin).await;
@@ -894,7 +1008,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         };
 
         let arena = RefCell::new(Arena::new(config.arena));
-        let tree = CowTree::new(&*head_store, &arena);
+        let tree = CowTree::with_crypto(&*head_store, &arena, config.crypto.as_ref());
         let root_raw = match tree.get(&subvol_root, &TreeKey::inode_item(ROOT_INO)).await {
             Ok(Some(b)) => b,
             Ok(None) => {
@@ -963,6 +1077,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             on_dirty: config.on_dirty,
             head_store,
             pack_store,
+            crypto: RefCell::new(config.crypto),
             arena,
             state: RefCell::new(CowFsState {
                 head,
@@ -1131,7 +1246,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             (st.head.clone(), ro, rem_root)
         };
 
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let (freed_bytes, freed_inodes) =
             Self::scan_subvol_accounting(&tree, &removed_root).await?;
         next_root_obj.allocated_bytes = next_root_obj
@@ -1159,7 +1275,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> Result<()> {
         let now = (self.clock)();
         next_root_obj.parent_root = Some(head_snap.root);
-        let (new_root_digest, root_bytes) = next_root_obj.encode()?;
+        let crypto = self.crypto();
+        let (new_root_digest, root_bytes) = Self::encode_root_bytes(crypto.as_ref(), &next_root_obj)?;
 
         let mut op_seed = Vec::with_capacity(16 + self.volume_id.0.len() + 64);
         op_seed.extend_from_slice(b"os-cowfs-op-v1\0");
@@ -1332,8 +1449,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         .await?;
         let digest = prepared.request.new_root;
         let raw_root = self.head_store.get_node(&digest).await?;
-        let root_obj = RootObject::decode_verified(&digest, &raw_root)?;
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let root_obj = Self::decode_root_bytes(crypto.as_ref(), &digest, &raw_root)?;
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let new_gens = self.root_generations(&tree, &root_obj).await?;
         let (allocated_bytes, inode_count) = if (root_obj.features & ROOT_FEATURE_ACCOUNTING) != 0 {
             (root_obj.allocated_bytes, root_obj.inode_count.max(1))
@@ -1472,7 +1590,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 value: root_inode.encode(),
             }],
         };
-        let (leaf_digest, leaf_bytes) = leaf.encode()?;
+        let crypto = self.crypto();
+        let (leaf_digest, leaf_bytes) = Self::encode_node_bytes(crypto.as_ref(), &leaf)?;
 
         next_root_obj.subvols.insert(name.to_string(), leaf_digest);
         let mut generations = self.state.borrow().subvol_root_generations.clone();
@@ -1787,14 +1906,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             if latest.format_version != COWFS_FORMAT_VERSION {
                 return Err(Errno::EPROTONOSUPPORT);
             }
-            let root = RootObject::decode_verified(
+            let crypto = self.crypto();
+            let root = Self::decode_root_bytes(
+                crypto.as_ref(),
                 &latest.root,
                 &self.head_store.get_node(&latest.root).await?,
             )?;
             if !root.subvols.contains_key(&self.subvol) {
                 return Err(Errno::ENOENT);
             }
-            let tree = CowTree::new(&*self.head_store, &self.arena);
+            let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
             let gens = self.root_generations(&tree, &root).await?;
             if !self.can_replace_trees(&self.state.borrow(), &root, &gens) {
                 return Err(Errno::EBUSY);
@@ -2090,8 +2211,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         }
         let head_snap = self.current_head();
         let raw_root = self.head_store.get_node(&new_root).await?;
-        let root_obj = RootObject::decode_verified(&new_root, &raw_root)?;
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let root_obj = Self::decode_root_bytes(crypto.as_ref(), &new_root, &raw_root)?;
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let new_gens = self.root_generations(&tree, &root_obj).await?;
         let (allocated_bytes, inode_count) = if (root_obj.features & ROOT_FEATURE_ACCOUNTING) != 0 {
             (root_obj.allocated_bytes, root_obj.inode_count.max(1))
@@ -2211,14 +2333,83 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         dirty_blocks_snap: &[(Digest, Rc<Vec<u8>>)],
         subvol_ops: &[SubvolOverlayOps],
     ) -> Result<PendingCommit> {
-        // 1. Pack & flush any new dirty data blocks (skipping intra-store dedupe hits).
-        let mut builder = PackBuilder::new();
-        for (digest, bytes) in dirty_blocks_snap {
-            if self.head_store.lookup_block(digest).await?.is_none() {
-                builder.push(*digest, bytes)?;
+        let crypto = self.crypto();
+        let pack_ctx = crypto
+            .as_ref()
+            .map(VolumeCryptoContext::active_pack_ctx)
+            .transpose()?
+            .flatten();
+
+        // 1. Pack & flush any new dirty data blocks.
+        //    - Unencrypted: deduplicate by plaintext SHA-384 via `lookup_block`.
+        //    - Encrypted (Wave E): true IND-CPA encryption with per-pack random 256-bit
+        //      `pack_salt`, sequential `block_ordinal`, `raw_len == 0`, rewriting staged extent
+        //      digests to stored ciphertext SHA-384 digests while preserving CoW pointer reuse for
+        //      previously committed extents.
+        let mut rewritten_subvol_ops: Option<Vec<SubvolOverlayOps>> = None;
+        let mut warm_cache: Vec<(Digest, Rc<Vec<u8>>)> = Vec::new();
+        let built_packs = if let Some(pctx) = pack_ctx.as_ref() {
+            let dirty_map: HashMap<Digest, Rc<Vec<u8>>> = dirty_blocks_snap
+                .iter()
+                .map(|(d, b)| (*d, Rc::clone(b)))
+                .collect();
+            let mut writer = PackWriter::new(Some(pctx))?;
+            let mut split_remap: HashMap<Digest, Digest> = HashMap::new();
+            let mut next_ops = Vec::with_capacity(subvol_ops.len());
+            for (sv_name, sorted_ops) in subvol_ops {
+                let mut sv_rewritten = Vec::with_capacity(sorted_ops.len());
+                for (key, opt_val) in sorted_ops {
+                    let new_val = if let Some(val) = opt_val
+                        && key.kind == KIND_EXTENT_DATA
+                    {
+                        match ExtentDataValue::decode(val)? {
+                            ExtentDataValue::Extent {
+                                len,
+                                digest,
+                                block_offset,
+                            } if dirty_map.contains_key(&digest) => {
+                                let pt = &dirty_map[&digest];
+                                let ct_digest = if block_offset == 0 && len as usize == pt.len() {
+                                    let d = writer.push_block(pt)?;
+                                    warm_cache.push((d, Rc::clone(pt)));
+                                    d
+                                } else if let Some(&mapped) = split_remap.get(&digest) {
+                                    mapped
+                                } else {
+                                    let d = writer.push_block(pt)?;
+                                    split_remap.insert(digest, d);
+                                    warm_cache.push((d, Rc::clone(pt)));
+                                    d
+                                };
+                                Some(
+                                    ExtentDataValue::Extent {
+                                        len,
+                                        digest: ct_digest,
+                                        block_offset,
+                                    }
+                                    .encode()?,
+                                )
+                            }
+                            _ => Some(val.clone()),
+                        }
+                    } else {
+                        opt_val.clone()
+                    };
+                    sv_rewritten.push((key.clone(), new_val));
+                }
+                next_ops.push((sv_name.clone(), sv_rewritten));
             }
-        }
-        let built_packs = builder.finish()?;
+            rewritten_subvol_ops = Some(next_ops);
+            writer.finish()?
+        } else {
+            let mut builder = PackBuilder::new();
+            for (digest, bytes) in dirty_blocks_snap {
+                if self.head_store.lookup_block(digest).await?.is_none() {
+                    builder.push(*digest, bytes)?;
+                }
+            }
+            builder.finish()?
+        };
         let now = (self.clock)();
         let mut put_packs: Vec<PackMeta> = Vec::with_capacity(built_packs.len());
         let mut put_blocks = Vec::new();
@@ -2231,11 +2422,18 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             put_packs.push(meta);
             put_blocks.extend(built.locations.iter().cloned());
         }
+        if !warm_cache.is_empty() {
+            let mut arena = self.arena.borrow_mut();
+            for (ct_digest, pt) in warm_cache {
+                arena.put_data(ct_digest, pt);
+            }
+        }
 
         // 2. Apply sorted mutations per dirty subvolume to their CoW B+trees in one atomic root.
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let effective_ops = rewritten_subvol_ops.as_deref().unwrap_or(subvol_ops);
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let mut put_nodes = Vec::new();
-        for (sv_name, sorted_ops) in subvol_ops {
+        for (sv_name, sorted_ops) in effective_ops {
             if sorted_ops.is_empty() {
                 continue;
             }
@@ -2246,7 +2444,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         }
 
         next_root_obj.parent_root = Some(head_snap.root);
-        let (new_root_digest, root_bytes) = next_root_obj.encode()?;
+        let (new_root_digest, root_bytes) =
+            Self::encode_root_bytes(crypto.as_ref(), &next_root_obj)?;
         put_nodes.push((new_root_digest, root_bytes));
 
         // 3. Derive a globally collision-free idempotency key from
@@ -2526,7 +2725,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let mut total_reaped = 0usize;
         let mut became_dirty = false;
         for (sv_name, sv_root) in subvols {
@@ -2593,7 +2793,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             }
             st.subvol_root(subvol)?
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         tree.get(&base_root, key).await
     }
 
@@ -2608,7 +2809,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             let st = self.state.borrow();
             (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         tree.scan_range_with_overlay(&base_root, &overlay_clone, start, end, limit)
             .await
     }
@@ -2623,7 +2825,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             let st = self.state.borrow();
             (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         tree.find_le_with_overlay(&base_root, &overlay_clone, min_key, max_key)
             .await
     }
@@ -2999,7 +3202,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 let st = self.state.borrow();
                 (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
             };
-            let tree = CowTree::new(&*self.head_store, &self.arena);
+            let crypto = self.crypto();
+            let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
             let plan =
                 orphan::collect_inode_reclaim_plan(&tree, &base_root, &read_overlay, ino).await?;
             let now = (self.clock)();
@@ -3060,17 +3264,27 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         if let Some(hit) = self.arena.borrow_mut().get_data(digest) {
             return Ok(hit);
         }
-        // 3. Fetch from PackStore and SHA-256 verify BEFORE caching or returning bytes!
+        // 3. Fetch from PackStore, verify SHA-384, and decrypt when encrypted BEFORE caching.
         let loc = self
             .head_store
             .lookup_block(digest)
             .await?
             .ok_or(Errno::EIO)?;
-        let bytes = self
+        let stored = self
             .pack_store
             .read_pack_range(&loc.pack_id, loc.offset, loc.len)
             .await?;
-        verify_block_digest(digest, &bytes)?;
+        let crypto = self.crypto();
+        let bytes = match crypto.as_ref() {
+            Some(ctx) => ctx.open_block(digest, &loc, &stored, None)?,
+            None => {
+                if loc.flags & PACK_FLAG_ENC_AES256GCM != 0 {
+                    return Err(Errno::EACCES);
+                }
+                verify_block_digest(digest, &stored)?;
+                stored
+            }
+        };
         let rc = Rc::new(bytes);
         self.arena.borrow_mut().put_data(*digest, Rc::clone(&rc));
         Ok(rc)
@@ -3180,7 +3394,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             let st = self.state.borrow();
             (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         loop {
             let batch = tree
                 .scan_range_with_overlay(&base_root, &read_overlay, &start, &end, 256)
@@ -5272,7 +5487,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         start: u64,
         end: u64,
     ) -> Result<Vec<(u64, ExtentDataValue)>> {
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let crypto = self.crypto();
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let mut result = Vec::new();
         let mut low = TreeKey::extent_data(ino, start);
         if let Some((key, value)) = tree
@@ -5437,7 +5653,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             }
         }
         let now = (self.clock)();
-        let mut packs = PackBuilder::new();
+        let crypto = self.crypto();
+        let pack_ctx = crypto
+            .as_ref()
+            .map(VolumeCryptoContext::active_pack_ctx)
+            .transpose()?
+            .flatten();
+        let mut packs = PackWriter::streaming(pack_ctx.as_ref())?;
         for blk in touched {
             let a = dest.max(blk);
             let b = end.min(blk + block);
@@ -5487,9 +5709,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                     bytes.truncate(item.size.max(end) as usize);
                     ExtentDataValue::Inline(bytes)
                 } else {
-                    let digest = sha384(&bytes);
-                    if self.head_store.lookup_block(&digest).await?.is_none() {
-                        packs.push(digest, &bytes)?;
+                    let digest = if packs.is_encrypted() {
+                        let d = packs.push_block(&bytes)?;
                         for built in packs.drain_finished() {
                             crate::send_recv::stage_pack(
                                 &*self.head_store,
@@ -5499,7 +5720,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                             )
                             .await?;
                         }
-                    }
+                        d
+                    } else {
+                        let d = sha384(&bytes);
+                        if self.head_store.lookup_block(&d).await?.is_none() {
+                            let _ = packs.push_block(&bytes)?;
+                            for built in packs.drain_finished() {
+                                crate::send_recv::stage_pack(
+                                    &*self.head_store,
+                                    &*self.pack_store,
+                                    built,
+                                    now,
+                                )
+                                .await?;
+                            }
+                        }
+                        d
+                    };
                     ExtentDataValue::Extent {
                         len: BLOCK_SIZE,
                         digest,
@@ -5523,7 +5760,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         item.mtime = now;
         item.apply_perm_node(&perm);
         ops.put(TreeKey::inode_item(ino), item.encode());
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
         let mut next = original;
         for page in ops.take_sorted_ops().chunks(128) {
             let (digest, nodes) = tree.apply_batch(&next, page).await?;
@@ -5589,7 +5826,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                     st.combined_read_overlay(ctx.subvol),
                 )
             };
-            let tree = CowTree::new(&*self.head_store, &self.arena);
+            let crypto = self.crypto();
+            let tree = CowTree::with_crypto(&*self.head_store, &self.arena, crypto.as_ref());
 
             let mut streaming = false;
             let mut src_extent_bytes = 0u64;

@@ -49,6 +49,7 @@ pub struct RemoteVolumeStore<T> {
     tenant: RefCell<String>,
     volume: RefCell<VolumeId>,
     writer: Cell<Option<(Fence, u64)>>,
+    last_rekey_required: Cell<bool>,
     reads: [AsyncMutex; 4],
     next_read: Cell<usize>,
 }
@@ -93,13 +94,24 @@ impl RoPinGuard for Pin {
     }
 }
 
-fn success(reply: RemoteHttpReply) -> Result<RemoteHttpReply> {
+fn success_flagged(
+    reply: RemoteHttpReply,
+    rekey_flag: &Cell<bool>,
+) -> Result<RemoteHttpReply> {
     if (200..300).contains(&reply.status) {
+        rekey_flag.set(false);
         return Ok(reply);
     }
-    Err(serde_json::from_slice::<wire::VolumeError>(&reply.body)
-        .map(|e| e.errno)
-        .unwrap_or(Errno::EIO))
+    match serde_json::from_slice::<wire::VolumeError>(&reply.body) {
+        Ok(err) => {
+            rekey_flag.set(err.rekey_required);
+            Err(err.errno)
+        }
+        Err(_) => {
+            rekey_flag.set(false);
+            Err(Errno::EIO)
+        }
+    }
 }
 
 impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
@@ -114,6 +126,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
             tenant: Default::default(),
             volume: RefCell::new(volume),
             writer: Cell::new(None),
+            last_rekey_required: Cell::new(false),
             reads: Default::default(),
             next_read: Cell::new(0),
         }
@@ -206,6 +219,187 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         }
         CommitOutcome::Committed(receipt.head)
     }
+    /// Returns `true` when the most recent failed RPC or pack gateway request returned
+    /// `VolumeError { errno: ESTALE, rekey_required: true }`.
+    pub fn last_rekey_required(&self) -> bool {
+        self.last_rekey_required.get()
+    }
+
+    /// Fetch authoritative Wave E [`VolumeEncryptionMeta`] for this volume.
+    pub async fn get_encryption_meta(&self) -> Result<VolumeEncryptionMeta> {
+        match self.rpc(&self.volume(), Op::GetEncryptionMeta {}).await? {
+            Reply::EncryptionMeta(meta) => Ok(meta),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    /// Fetch signed [`StoredDekWrap`] records for `recipient_kid_hex` (optionally filtered to one
+    /// `key_epoch`) and the optional sealed `LineageKeyring` blob.
+    pub async fn get_dek_wraps(
+        &self,
+        recipient_kid_hex: impl Into<String>,
+        key_epoch: Option<KeyEpoch>,
+    ) -> Result<(VolumeEncryptionMeta, Vec<StoredDekWrap>, Option<Vec<u8>>)> {
+        let recipient_kid_hex = recipient_kid_hex.into();
+        if !is_valid_key_id_hex(&recipient_kid_hex) {
+            return Err(Errno::EINVAL);
+        }
+        match self
+            .rpc(
+                &self.volume(),
+                Op::GetDekWraps {
+                    recipient_kid_hex,
+                    key_epoch,
+                },
+            )
+            .await?
+        {
+            Reply::DekWraps {
+                meta,
+                wraps,
+                sealed_keyring,
+            } => Ok((meta, wraps, sealed_keyring)),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    /// Initialize epoch `1` or atomically rotate to `current_epoch + 1` under a live writer fence.
+    pub async fn rotate_key_epoch(
+        &self,
+        lease: Fence,
+        update: KeyEpochUpdate,
+    ) -> Result<VolumeEncryptionMeta> {
+        update.validate()?;
+        match self
+            .rpc(&self.volume(), Op::RotateKeyEpoch { lease, update })
+            .await?
+        {
+            Reply::EncryptionMeta(meta) => Ok(meta),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    /// Explicitly initialize this volume's encryption mode (`Encrypted` or opt-in
+    /// `PublicUnencrypted` for immutable signed `cowfs:sr` sysroots).
+    pub async fn init_volume_mode(
+        &self,
+        mode: VolumeEncryptionMode,
+        initial_epoch: Option<KeyEpochUpdate>,
+    ) -> Result<VolumeEncryptionMeta> {
+        if let Some(ref upd) = initial_epoch {
+            if !mode.is_encrypted() {
+                return Err(Errno::EINVAL);
+            }
+            upd.validate()?;
+        }
+        match self
+            .rpc(
+                &self.volume(),
+                Op::InitVolumeMode {
+                    mode,
+                    initial_epoch,
+                },
+            )
+            .await?
+        {
+            Reply::EncryptionMeta(meta) => Ok(meta),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    /// Atomically revoke listed recipient key IDs and flag `rekey_required = true`.
+    pub async fn revoke_member_require_rekey(
+        &self,
+        revoked_recipient_kids: Vec<String>,
+    ) -> Result<VolumeEncryptionMeta> {
+        validate_revoked_recipient_kids(&revoked_recipient_kids)?;
+        match self
+            .rpc(
+                &self.volume(),
+                Op::RevokeMemberRequireRekey {
+                    revoked_recipient_kids,
+                },
+            )
+            .await?
+        {
+            Reply::EncryptionMeta(meta) => Ok(meta),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    /// Atomically create a volume with explicit Wave E `encryption_mode` and optional epoch `1`
+    /// DEK wraps + sealed keyring.
+    pub async fn create_volume_with_encryption(
+        &self,
+        head: &VolumeHead,
+        nodes: &[(Digest, Vec<u8>)],
+        encryption_mode: Option<VolumeEncryptionMode>,
+        initial_epoch: Option<KeyEpochUpdate>,
+    ) -> Result<VolumeHead> {
+        if let Some(ref upd) = initial_epoch {
+            if encryption_mode == Some(VolumeEncryptionMode::PublicUnencrypted) {
+                return Err(Errno::EINVAL);
+            }
+            upd.validate()?;
+        }
+        match self
+            .rpc(
+                &head.volume,
+                Op::CreateVolume {
+                    head: head.clone(),
+                    nodes: nodes.to_vec(),
+                    encryption_mode,
+                    initial_epoch,
+                },
+            )
+            .await?
+        {
+            Reply::Head(h) => Ok(h),
+            _ => Err(Errno::EIO),
+        }
+    }
+
+    /// Atomically reformat a leased volume with explicit Wave E `encryption_mode` and optional
+    /// fresh epoch `1` DEK wraps + sealed keyring.
+    pub async fn reformat_volume_with_encryption(
+        &self,
+        lease: WriterLease,
+        head: &VolumeHead,
+        nodes: &[(Digest, Vec<u8>)],
+        encryption_mode: Option<VolumeEncryptionMode>,
+        initial_epoch: Option<KeyEpochUpdate>,
+    ) -> Result<VolumeHead> {
+        if let Some(ref upd) = initial_epoch {
+            if encryption_mode == Some(VolumeEncryptionMode::PublicUnencrypted) {
+                let _ = self.release_writer(lease).await;
+                return Err(Errno::EINVAL);
+            }
+            if let Err(e) = upd.validate() {
+                let _ = self.release_writer(lease).await;
+                return Err(e);
+            }
+        }
+        let r = match self
+            .rpc(
+                &lease.volume,
+                Op::ReformatVolume {
+                    expected: lease.head.clone(),
+                    head: head.clone(),
+                    nodes: nodes.to_vec(),
+                    encryption_mode,
+                    initial_epoch,
+                },
+            )
+            .await
+        {
+            Ok(Reply::Head(h)) => Ok(h),
+            Ok(_) => Err(Errno::EIO),
+            Err(e) => Err(e),
+        };
+        let _ = self.release_writer(lease).await;
+        r
+    }
+
     async fn rpc(&self, volume: &VolumeId, call: Op) -> Result<Reply> {
         let raw = serde_json::to_vec(&wire::Request {
             version: wire::REMOTE_VOLUME_PROTOCOL,
@@ -216,10 +410,11 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
         if raw.len() > wire::CONTROL_BODY_MAX {
             return Err(Errno::EFBIG);
         }
-        let reply = success(
+        let reply = success_flagged(
             self.transport
                 .fetch("POST", "/api/volumes/rpc", &[], &raw)
                 .await?,
+            &self.last_rekey_required,
         )?;
         serde_json::from_slice(&reply.body).map_err(|_| Errno::EIO)
     }
@@ -374,7 +569,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
     ) -> Result<RemoteHttpReply> {
         digest_from_hex(&id.0)?;
         headers.push(("X-OS-Volume".into(), self.volume().0));
-        success(
+        success_flagged(
             self.transport
                 .fetch(
                     method,
@@ -383,6 +578,7 @@ impl<T: RemoteVolumeTransport> RemoteVolumeStore<T> {
                     body,
                 )
                 .await?,
+            &self.last_rekey_required,
         )
     }
 }
@@ -439,6 +635,8 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
                     Op::CreateVolume {
                         head: head.clone(),
                         nodes: nodes.to_vec(),
+                        encryption_mode: head.encryption.as_ref().map(|e| e.mode),
+                        initial_epoch: None,
                     },
                 )
                 .await?
@@ -880,6 +1078,8 @@ impl<T: RemoteVolumeTransport> HeadStore for RemoteVolumeStore<T> {
                         expected: l.head.clone(),
                         head: h.clone(),
                         nodes: n.to_vec(),
+                        encryption_mode: h.encryption.as_ref().map(|e| e.mode),
+                        initial_epoch: None,
                     },
                 )
                 .await

@@ -670,6 +670,7 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 slug,
                 subvol,
                 read_only,
+                ..
             } => {
                 let vol_id = format!("sr_{org_slug}_{namespace_slug}_{slug}");
                 let src = format!("remote:volume:{vol_id}");

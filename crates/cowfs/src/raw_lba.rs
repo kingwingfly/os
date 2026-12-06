@@ -254,6 +254,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: now,
+            encryption: None,
         };
         Ok((
             head,

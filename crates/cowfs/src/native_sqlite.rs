@@ -873,6 +873,7 @@ impl NativeSqliteHeadStore {
                 sec: stmt.col_u64(8),
                 nsec: stmt.col_u32(9),
             },
+            encryption: None,
         })
     }
 
@@ -985,6 +986,7 @@ impl HeadStore for NativeSqliteHeadStore {
                         sec: stmt.col_u64(9),
                         nsec: stmt.col_u32(10),
                     },
+                    encryption: None,
                 });
             }
             Ok(out)
@@ -1083,6 +1085,7 @@ impl HeadStore for NativeSqliteHeadStore {
                             ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                             modified: true,
                             updated_at: req.committed_at,
+                            encryption: None,
                         }
                     }
                     None => {
@@ -1100,6 +1103,7 @@ impl HeadStore for NativeSqliteHeadStore {
                             ephemeral_if_unmodified: false,
                             modified: true,
                             updated_at: req.committed_at,
+                            encryption: None,
                         }
                     }
                 };
@@ -1307,6 +1311,7 @@ impl HeadStore for NativeSqliteHeadStore {
                                     ephemeral_if_unmodified: true,
                                     modified: false,
                                     updated_at: latest.updated_at,
+                                    encryption: None,
                                 };
                                 let ins = self.db.prepare(
                                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, \
@@ -1536,6 +1541,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                     modified: true,
                     updated_at: req.committed_at,
+                    encryption: None,
                 };
                 let upd = self.db.prepare(
                     "UPDATE heads SET epoch = ?1, root = ?2, modified = 1, \
@@ -1714,6 +1720,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                     modified: false,
                     updated_at: req.created_at,
+                    encryption: None,
                 };
                 let ins = self.db.prepare(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
@@ -1824,6 +1831,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: false,
                     modified: false,
                     updated_at: new_head.updated_at,
+                    encryption: None,
                 };
                 let upd = self.db.prepare(
                     "UPDATE heads SET format_version = ?1, incarnation = ?2, fence = 1, \

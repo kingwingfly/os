@@ -2729,6 +2729,7 @@ impl Kernel {
                 slug,
                 subvol,
                 read_only,
+                ..
             } => {
                 let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
                 let root_spec_str = format!("cowfs:{sr_id}");

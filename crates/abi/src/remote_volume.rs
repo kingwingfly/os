@@ -46,6 +46,43 @@ pub type KeyEpoch = u32;
 pub const KEY_EPOCH_UNENCRYPTED: KeyEpoch = 0;
 /// Initial `KeyEpoch` value for newly created [`VolumeEncryptionMode::Encrypted`] volume lineages.
 pub const KEY_EPOCH_INITIAL: KeyEpoch = 1;
+/// Existing [`Errno`] returned (HTTP 412) when a volume requires key-epoch rotation before
+/// admitting new writes or pack seals; paired with [`VolumeError::rekey_required`].
+pub const ERRNO_REKEY_REQUIRED: Errno = Errno::ESTALE;
+/// Canonical lowercase hex length of a `SHA-384` `DekWrapV2` key identifier (`48B = 96 hex`).
+pub const KEY_ID_HEX_LEN: usize = 96;
+/// Maximum number of forked ancestor lineages tracked in [`VolumeEncryptionMeta`].
+pub const MAX_ANCESTOR_LINEAGES: usize = 256;
+/// Maximum number of per-recipient [`StoredDekWrap`] entries in one [`KeyEpochUpdate`].
+pub const MAX_DEK_WRAPS_PER_UPDATE: usize = 512;
+/// Maximum UTF-8 byte length of a serialized `DekWrapV2` JSON string (~8.8 KiB nominal).
+pub const MAX_DEK_WRAP_JSON_BYTES: usize = 16 * 1024;
+/// Maximum byte length of a sealed `COWK` v2 `LineageKeyring` blob (`<= 256 KiB`).
+pub const MAX_SEALED_KEYRING_BYTES: usize = 256 * 1024;
+/// Maximum number of recipient key IDs in one `RevokeMemberRequireRekey` call.
+pub const MAX_REVOKED_RECIPIENT_KIDS: usize = 512;
+
+/// Validate a strict 96-character lowercase hex `SHA-384` key identifier (`recipient_kid_hex` or
+/// `granter_kid_hex`).
+pub fn is_valid_key_id_hex(s: &str) -> bool {
+    s.len() == KEY_ID_HEX_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Validate a non-empty deduplicated list of revoked `recipient_kid_hex` identifiers.
+pub fn validate_revoked_recipient_kids(kids: &[String]) -> Result<(), Errno> {
+    if kids.is_empty() || kids.len() > MAX_REVOKED_RECIPIENT_KIDS {
+        return Err(Errno::EINVAL);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(kids.len());
+    for kid in kids {
+        if !is_valid_key_id_hex(kid) || !seen.insert(kid.as_str()) {
+            return Err(Errno::EINVAL);
+        }
+    }
+    Ok(())
+}
 
 /// Explicit per-volume encryption policy (Wave E locked policy).
 ///
@@ -631,6 +668,179 @@ pub fn lineage_id_from_hex(hex: &str) -> Result<LineageId, Errno> {
     LineageId::from_hex(hex)
 }
 
+/// Authoritative per-volume encryption policy and epoch state tracked by `StorageVolume` DO and
+/// exposed on [`VolumeHead`], `GetEncryptionMeta`, `GetDekWraps`, and `RotateKeyEpoch`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeEncryptionMeta {
+    #[serde(default)]
+    pub mode: VolumeEncryptionMode,
+    #[serde(default)]
+    pub origin_lineage_id: LineageId,
+    #[serde(default)]
+    pub key_epoch: KeyEpoch,
+    #[serde(default)]
+    pub min_write_epoch: KeyEpoch,
+    #[serde(default)]
+    pub rekey_required: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_lineages: Vec<LineageId>,
+}
+
+impl VolumeEncryptionMeta {
+    /// Canonical metadata for an opt-in immutable signed `PublicUnencrypted` volume/sysroot.
+    pub const fn public_unencrypted() -> Self {
+        Self {
+            mode: VolumeEncryptionMode::PublicUnencrypted,
+            origin_lineage_id: LineageId::ZERO,
+            key_epoch: KEY_EPOCH_UNENCRYPTED,
+            min_write_epoch: KEY_EPOCH_UNENCRYPTED,
+            rekey_required: false,
+            ancestor_lineages: Vec::new(),
+        }
+    }
+
+    /// Canonical metadata for an active `Encrypted` volume at `(origin_lineage_id, key_epoch >= 1)`.
+    pub fn encrypted(origin_lineage_id: LineageId, key_epoch: KeyEpoch) -> Result<Self, Errno> {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self {
+            mode: VolumeEncryptionMode::Encrypted,
+            origin_lineage_id,
+            key_epoch,
+            min_write_epoch: key_epoch,
+            rekey_required: false,
+            ancestor_lineages: Vec::new(),
+        })
+    }
+
+    /// Validate structural invariants of this encryption metadata.
+    pub fn validate(&self) -> Result<(), Errno> {
+        if self.ancestor_lineages.len() > MAX_ANCESTOR_LINEAGES {
+            return Err(Errno::EINVAL);
+        }
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => {
+                if !self.origin_lineage_id.is_zero()
+                    || self.key_epoch != KEY_EPOCH_UNENCRYPTED
+                    || self.min_write_epoch != KEY_EPOCH_UNENCRYPTED
+                    || self.rekey_required
+                    || !self.ancestor_lineages.is_empty()
+                {
+                    return Err(Errno::EINVAL);
+                }
+            }
+            VolumeEncryptionMode::Encrypted => {
+                if self.origin_lineage_id.is_zero()
+                    || self.key_epoch < KEY_EPOCH_INITIAL
+                    || self.min_write_epoch < KEY_EPOCH_INITIAL
+                {
+                    return Err(Errno::EINVAL);
+                }
+                if self.rekey_required {
+                    if self.min_write_epoch <= self.key_epoch {
+                        return Err(Errno::EINVAL);
+                    }
+                } else if self.min_write_epoch > self.key_epoch {
+                    return Err(Errno::EINVAL);
+                }
+                let mut seen = std::collections::HashSet::with_capacity(self.ancestor_lineages.len());
+                for &anc in &self.ancestor_lineages {
+                    if anc.is_zero() || anc == self.origin_lineage_id || !seen.insert(anc) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a new write / pack `Seal` tagged with `epoch` may be admitted right now.
+    pub const fn allows_write_epoch(&self, epoch: KeyEpoch) -> bool {
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => epoch == KEY_EPOCH_UNENCRYPTED,
+            VolumeEncryptionMode::Encrypted => {
+                !self.rekey_required && epoch >= self.min_write_epoch && epoch == self.key_epoch
+            }
+        }
+    }
+
+    /// Whether an existing node/block tagged with `lineage` belongs to this volume's lineage
+    /// chain (`origin_lineage_id` or a recorded forked ancestor).
+    pub fn allows_lineage(&self, lineage: &LineageId) -> bool {
+        self.mode == VolumeEncryptionMode::Encrypted
+            && !lineage.is_zero()
+            && (*lineage == self.origin_lineage_id || self.ancestor_lineages.contains(lineage))
+    }
+}
+
+/// Opaque wire carrier for a canonical JSON-encoded signed `pqc_auth::DekWrapV2`.
+///
+/// Kept string-typed in `os-abi` so `os-abi` and `os-client-kernel` never depend on `ml-kem`,
+/// `ml-dsa`, or `pqc-auth`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoredDekWrap {
+    pub recipient_kid_hex: String,
+    pub granter_kid_hex: String,
+    pub origin_lineage_id: LineageId,
+    pub key_epoch: KeyEpoch,
+    pub wrap_json: String,
+}
+
+impl StoredDekWrap {
+    pub fn validate(&self) -> Result<(), Errno> {
+        if !is_valid_key_id_hex(&self.recipient_kid_hex)
+            || !is_valid_key_id_hex(&self.granter_kid_hex)
+            || self.origin_lineage_id.is_zero()
+            || self.key_epoch < KEY_EPOCH_INITIAL
+            || self.wrap_json.is_empty()
+            || self.wrap_json.len() > MAX_DEK_WRAP_JSON_BYTES
+        {
+            return Err(Errno::EINVAL);
+        }
+        Ok(())
+    }
+}
+
+/// Atomic key-epoch initialization or rotation payload submitted to `StorageVolume` DO.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyEpochUpdate {
+    pub origin_lineage_id: LineageId,
+    pub new_key_epoch: KeyEpoch,
+    pub wraps: Vec<StoredDekWrap>,
+    /// Optional canonical `COWK` v2 sealed `LineageKeyring` carrying historical rotated epochs and
+    /// forked ancestor lineage DEKs, wrapped under `(origin_lineage_id, new_key_epoch)`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sealed_keyring: Vec<u8>,
+}
+
+impl KeyEpochUpdate {
+    pub fn validate(&self) -> Result<(), Errno> {
+        if self.origin_lineage_id.is_zero()
+            || self.new_key_epoch < KEY_EPOCH_INITIAL
+            || self.wraps.is_empty()
+            || self.wraps.len() > MAX_DEK_WRAPS_PER_UPDATE
+            || self.sealed_keyring.len() > MAX_SEALED_KEYRING_BYTES
+        {
+            return Err(Errno::EINVAL);
+        }
+        let mut recipients = std::collections::HashSet::with_capacity(self.wraps.len());
+        for w in &self.wraps {
+            w.validate()?;
+            if w.origin_lineage_id != self.origin_lineage_id
+                || w.key_epoch != self.new_key_epoch
+                || !recipients.insert(w.recipient_kid_hex.as_str())
+            {
+                return Err(Errno::EINVAL);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// 48-byte SHA-384 content address for CoW B+tree nodes and 64 KiB data blocks/extents.
 pub type Digest = CasDigest;
 
@@ -715,6 +925,10 @@ pub struct VolumeHead {
     pub modified: bool,
     #[serde(deserialize_with = "timestamp")]
     pub updated_at: Timespec,
+    /// Optional Wave E encryption policy & epoch state exposed authoritatively on `Head`,
+    /// `Attached`, `Pinned`, `Receipt`, and `Fork` responses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption: Option<VolumeEncryptionMeta>,
 }
 
 impl VolumeHead {
@@ -900,6 +1114,14 @@ pub enum Operation {
     CreateVolume {
         head: VolumeHead,
         nodes: Vec<(Digest, Vec<u8>)>,
+        /// Optional explicit encryption policy (`None` defaults to `Encrypted` for private remote
+        /// volumes; `PublicUnencrypted` is strictly opt-in for immutable signed `cowfs:sr`
+        /// sysroots and explicit public OCI exports).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encryption_mode: Option<VolumeEncryptionMode>,
+        /// Optional initial epoch `1` DEK wraps + sealed keyring for atomic encrypted creation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_epoch: Option<KeyEpochUpdate>,
     },
     ReadHead {},
     ListVolumes {},
@@ -971,6 +1193,37 @@ pub enum Operation {
         expected: VolumeHead,
         head: VolumeHead,
         nodes: Vec<(Digest, Vec<u8>)>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        encryption_mode: Option<VolumeEncryptionMode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_epoch: Option<KeyEpochUpdate>,
+    },
+    /// Fetch authoritative [`VolumeEncryptionMeta`] for this volume.
+    GetEncryptionMeta {},
+    /// Fetch signed [`StoredDekWrap`] records for `recipient_kid_hex` (optionally filtered to one
+    /// `key_epoch`) plus the latest sealed `LineageKeyring` if stored.
+    GetDekWraps {
+        recipient_kid_hex: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_epoch: Option<KeyEpoch>,
+    },
+    /// Initialize epoch `1` on an encrypted volume or atomically rotate to `current_epoch + 1`
+    /// (`>= min_write_epoch`), clearing `rekey_required` under a live writer fence.
+    RotateKeyEpoch {
+        lease: Fence,
+        update: KeyEpochUpdate,
+    },
+    /// Explicitly initialize a volume's encryption mode (`Encrypted` with optional epoch `1`
+    /// update, or opt-in `PublicUnencrypted` for immutable signed `cowfs:sr` sysroots).
+    InitVolumeMode {
+        mode: VolumeEncryptionMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_epoch: Option<KeyEpochUpdate>,
+    },
+    /// Atomically revoke listed recipient DEK wraps and set `rekey_required = true` (bumping
+    /// `min_write_epoch = key_epoch + 1` so stale-epoch pack seals/commits fail with `ESTALE`).
+    RevokeMemberRequireRekey {
+        revoked_recipient_kids: Vec<String>,
     },
     RotateIncarnation {},
     ListPacks {},
@@ -995,6 +1248,8 @@ impl Operation {
                 | Self::ListSnapshots {}
                 | Self::CheckNoReaders {}
                 | Self::ListPacks {}
+                | Self::GetEncryptionMeta {}
+                | Self::GetDekWraps { .. }
         )
     }
 }
@@ -1047,11 +1302,38 @@ pub enum Response {
     Packs(Vec<PackId>),
     Deleted(bool),
     Gc(CowfsGcResp),
+    EncryptionMeta(VolumeEncryptionMeta),
+    DekWraps {
+        meta: VolumeEncryptionMeta,
+        wraps: Vec<StoredDekWrap>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sealed_keyring: Option<Vec<u8>>,
+    },
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeError {
     pub errno: Errno,
+    /// `true` when `errno == ERRNO_REKEY_REQUIRED` (`ESTALE`) specifically because the volume's
+    /// writer epoch is stale after a member revocation and requires `RotateKeyEpoch`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rekey_required: bool,
+}
+
+impl VolumeError {
+    pub const fn new(errno: Errno) -> Self {
+        Self {
+            errno,
+            rekey_required: false,
+        }
+    }
+
+    pub const fn rekey_required() -> Self {
+        Self {
+            errno: ERRNO_REKEY_REQUIRED,
+            rekey_required: true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1375,6 +1657,131 @@ mod tests {
                 &raw.replace("\"version\":2", "\"version\":2,\"tenant\":0")
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn wave_e_encryption_meta_wraps_and_epoch_update_validation() {
+        let pub_meta = VolumeEncryptionMeta::public_unencrypted();
+        assert!(pub_meta.validate().is_ok());
+        assert!(pub_meta.allows_write_epoch(0));
+        assert!(!pub_meta.allows_write_epoch(1));
+
+        let lin = LineageId([0x11; 16]);
+        let anc = LineageId([0x22; 16]);
+        let mut enc_meta = VolumeEncryptionMeta::encrypted(lin, 2).unwrap();
+        enc_meta.ancestor_lineages.push(anc);
+        assert!(enc_meta.validate().is_ok());
+        assert!(enc_meta.allows_write_epoch(2));
+        assert!(!enc_meta.allows_write_epoch(1));
+        assert!(enc_meta.allows_lineage(&lin));
+        assert!(enc_meta.allows_lineage(&anc));
+        assert!(!enc_meta.allows_lineage(&LineageId([0x33; 16])));
+
+        // rekey_required requires min_write_epoch > key_epoch and blocks writes at old epoch.
+        let mut rekey = enc_meta.clone();
+        rekey.rekey_required = true;
+        assert_eq!(rekey.validate(), Err(Errno::EINVAL));
+        rekey.min_write_epoch = 3;
+        assert!(rekey.validate().is_ok());
+        assert!(!rekey.allows_write_epoch(2));
+        assert!(!rekey.allows_write_epoch(3));
+
+        // Duplicate or self ancestor rejected.
+        let mut dup_anc = enc_meta.clone();
+        dup_anc.ancestor_lineages.push(anc);
+        assert_eq!(dup_anc.validate(), Err(Errno::EINVAL));
+        let mut self_anc = enc_meta.clone();
+        self_anc.ancestor_lineages.push(lin);
+        assert_eq!(self_anc.validate(), Err(Errno::EINVAL));
+
+        // StoredDekWrap and KeyEpochUpdate bounds & duplicate recipient checks.
+        let r1 = "ab".repeat(48);
+        let r2 = "cd".repeat(48);
+        let g = "ef".repeat(48);
+        let w1 = StoredDekWrap {
+            recipient_kid_hex: r1.clone(),
+            granter_kid_hex: g.clone(),
+            origin_lineage_id: lin,
+            key_epoch: 3,
+            wrap_json: "{\"version\":2}".to_string(),
+        };
+        assert!(w1.validate().is_ok());
+        let upd = KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 3,
+            wraps: vec![w1.clone()],
+            sealed_keyring: vec![1, 2, 3],
+        };
+        assert!(upd.validate().is_ok());
+        let dup_upd = KeyEpochUpdate {
+            wraps: vec![w1.clone(), w1],
+            ..upd.clone()
+        };
+        assert_eq!(dup_upd.validate(), Err(Errno::EINVAL));
+        let bad_kid = StoredDekWrap {
+            recipient_kid_hex: "AB".repeat(48),
+            granter_kid_hex: g,
+            origin_lineage_id: lin,
+            key_epoch: 3,
+            wrap_json: "{}".to_string(),
+        };
+        assert_eq!(bad_kid.validate(), Err(Errno::EINVAL));
+        assert!(validate_revoked_recipient_kids(&[r1.clone(), r2]).is_ok());
+        assert_eq!(
+            validate_revoked_recipient_kids(&[r1.clone(), r1]),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(validate_revoked_recipient_kids(&[]), Err(Errno::EINVAL));
+
+        // Read vs write classification of new operations.
+        assert!(!Operation::GetEncryptionMeta {}.writes());
+        assert!(
+            !Operation::GetDekWraps {
+                recipient_kid_hex: "aa".repeat(48),
+                key_epoch: None,
+            }
+            .writes()
+        );
+        assert!(
+            Operation::RotateKeyEpoch {
+                lease: Fence {
+                    incarnation: 1,
+                    fence: 1,
+                },
+                update: upd,
+            }
+            .writes()
+        );
+        assert!(
+            Operation::InitVolumeMode {
+                mode: VolumeEncryptionMode::PublicUnencrypted,
+                initial_epoch: None,
+            }
+            .writes()
+        );
+        assert!(
+            Operation::RevokeMemberRequireRekey {
+                revoked_recipient_kids: vec!["aa".repeat(48)],
+            }
+            .writes()
+        );
+
+        // VolumeError roundtrip with and without rekey_required flag.
+        let plain_err = VolumeError::new(Errno::ESTALE);
+        assert_eq!(
+            serde_json::to_string(&plain_err).unwrap(),
+            r#"{"errno":"ESTALE"}"#
+        );
+        let rekey_err = VolumeError::rekey_required();
+        let rekey_json = serde_json::to_string(&rekey_err).unwrap();
+        assert_eq!(
+            rekey_json,
+            r#"{"errno":"ESTALE","rekey_required":true}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<VolumeError>(&rekey_json).unwrap(),
+            rekey_err
         );
     }
 }

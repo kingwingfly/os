@@ -1862,6 +1862,7 @@ fn f1_26_f1_27_cowtree_invariants_and_fsck_extent_bounds() {
         ephemeral_if_unmodified: false,
         modified: false,
         updated_at: Timespec { sec: 1, nsec: 0 },
+        encryption: None,
     };
     run(hs.create_volume(&head, &[(leaf_dig, leaf_bytes)])).unwrap();
 
@@ -2083,6 +2084,7 @@ fn f1_26_f1_27_cowtree_invariants_and_fsck_extent_bounds() {
         ephemeral_if_unmodified: false,
         modified: true,
         updated_at: now,
+        encryption: None,
     };
     run(hs.create_volume(&oob_head, &[(bl_dig, bl_bytes), (br_dig, br_bytes)])).unwrap();
     // Register the backing pack & block index via a commit so `lookup_block` succeeds.

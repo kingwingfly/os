@@ -16,9 +16,9 @@ use crate::node::{
     ROOT_FEATURE_RAW_BLOCK, RootObject,
 };
 use crate::store::{
-    CasDigest, KEY_EPOCH_INITIAL, KeyEpoch, LineageId, PACK_ENC_FRAMING_BYTES,
+    BlockLoc, CasDigest, KEY_EPOCH_INITIAL, KeyEpoch, LineageId, PACK_ENC_FRAMING_BYTES,
     PACK_ENC_HEADER_BYTES, PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_ENC_TAG_BYTES,
-    PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM, PACK_KNOWN_FLAGS,
+    PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM, PACK_KNOWN_FLAGS, VolumeEncryptionMode,
 };
 use crate::{COWFS_FORMAT_VERSION, EXTENT_MAX_BYTES, INLINE_MAX_BYTES, NODE_MAX_BYTES, sha384};
 use abi::Errno;
@@ -28,6 +28,7 @@ use aes_gcm::{
 };
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use subtle::ConstantTimeEq;
 use vfs::Result;
 use zeroize::{ZeroizeOnDrop, Zeroizing};
@@ -484,6 +485,281 @@ pub fn open_encrypted_pack_block_verified(
     };
     open_encrypted_pack_block(ctx, ord, flags, raw_len, stored_payload)
 }
+
+/// Verify `SHA-384(stored_payload) == expected_digest` ONCE, then decrypt an encrypted `COWP` v2
+/// block against `keyring` (supporting active epoch, historical rotated epochs, and forked
+/// ancestor lineages).
+///
+/// Tries `preferred` `(LineageId, KeyEpoch)` first as an O(1) fast path, then scans remaining
+/// entries matching `known_epoch` (when `Some`) in reverse `(lineage, epoch)` order.
+/// Returns `Errno::EACCES` if no candidate key exists in `keyring`, or `Errno::EIO` on digest,
+/// metadata, ordinal, or AEAD failure.
+#[allow(clippy::too_many_arguments)]
+pub fn open_encrypted_pack_block_with_keyring(
+    keyring: &LineageKeyring,
+    preferred: Option<(LineageId, KeyEpoch)>,
+    known_epoch: Option<KeyEpoch>,
+    expected_digest: &CasDigest,
+    expected_ordinal: Option<u64>,
+    flags: u16,
+    raw_len: u32,
+    stored_payload: &[u8],
+) -> Result<Vec<u8>> {
+    if flags & !PACK_KNOWN_FLAGS != 0
+        || flags & PACK_FLAG_COMPRESSED != 0
+        || flags & PACK_FLAG_ENC_AES256GCM == 0
+        || raw_len != 0
+    {
+        return Err(Errno::EIO);
+    }
+    let min_len = PACK_ENC_FRAMING_BYTES as usize + 1;
+    let max_len = EXTENT_MAX_BYTES as usize + PACK_ENC_FRAMING_BYTES as usize;
+    if stored_payload.len() < min_len || stored_payload.len() > max_len {
+        return Err(Errno::EIO);
+    }
+    if &sha384(stored_payload) != expected_digest {
+        return Err(Errno::EIO);
+    }
+    let salt_len = PACK_ENC_SALT_BYTES as usize;
+    let ord_end = salt_len + PACK_ENC_ORDINAL_BYTES as usize;
+    let pack_salt: [u8; PACK_ENC_SALT_BYTES as usize] = stored_payload[..salt_len]
+        .try_into()
+        .map_err(|_| Errno::EIO)?;
+    let stored_ordinal = u64::from_be_bytes(
+        stored_payload[salt_len..ord_end]
+            .try_into()
+            .map_err(|_| Errno::EIO)?,
+    );
+    if let Some(exp) = expected_ordinal
+        && stored_ordinal != exp
+    {
+        return Err(Errno::EIO);
+    }
+    let nonce = Nonce::from(pack_block_nonce(stored_ordinal));
+    let ct = &stored_payload[ord_end..];
+    let try_one = |lineage: LineageId, epoch: KeyEpoch, dek: &VolumeDek| -> Option<Vec<u8>> {
+        let k_pack = derive_pack_key(dek, lineage, epoch, &pack_salt).ok()?;
+        let aad = pack_block_aad(lineage, epoch, &pack_salt, stored_ordinal, flags);
+        let cipher = <Aes256Gcm as KeyInit>::new((&*k_pack).into());
+        let pt = cipher
+            .decrypt(&nonce, Payload { msg: ct, aad: &aad })
+            .ok()?;
+        if pt.is_empty() || pt.len() > EXTENT_MAX_BYTES as usize {
+            return None;
+        }
+        Some(pt)
+    };
+
+    let mut tried = false;
+    if let Some((pref_lin, pref_ep)) = preferred
+        && known_epoch.is_none_or(|ke| ke == pref_ep)
+        && let Some(dek) = keyring.get(&pref_lin, pref_ep)
+    {
+        tried = true;
+        if let Some(pt) = try_one(pref_lin, pref_ep, dek) {
+            return Ok(pt);
+        }
+    }
+    for (&(lin, ep), dek) in keyring.entries.iter().rev() {
+        if preferred == Some((lin, ep)) || known_epoch.is_some_and(|ke| ke != ep) {
+            continue;
+        }
+        tried = true;
+        if let Some(pt) = try_one(lin, ep, dek) {
+            return Ok(pt);
+        }
+    }
+    if !tried {
+        Err(Errno::EACCES)
+    } else {
+        Err(Errno::EIO)
+    }
+}
+
+/// Shared symmetric Option 2 encryption hook for `CowTree` and `CowFs` mounts.
+///
+/// Wraps `Option<Arc<LineageKeyring>>`, an active `(LineageId, KeyEpoch)` write/fast-path-read
+/// epoch, and explicit [`VolumeEncryptionMode`]. Fails closed against plaintext downgrade whenever
+/// `mode == VolumeEncryptionMode::Encrypted`.
+#[derive(Clone, Debug)]
+pub struct VolumeCryptoContext {
+    pub mode: VolumeEncryptionMode,
+    /// Active `(origin_lineage_id, key_epoch)` used when sealing newly written nodes, roots,
+    /// and `COWP` v2 packs (`None` strictly for `PublicUnencrypted` or key-agnostic RO mounts).
+    pub active_write: Option<(LineageId, KeyEpoch)>,
+    /// Shared read/write keyring covering active epoch, historical rotated epochs, and forked
+    /// ancestor lineages (`None` strictly for `PublicUnencrypted`).
+    pub keyring: Option<Arc<LineageKeyring>>,
+}
+
+impl VolumeCryptoContext {
+    /// Explicit opt-in unencrypted context (immutable signed `cowfs:sr` sysroots / public OCI).
+    pub const fn public_unencrypted() -> Self {
+        Self {
+            mode: VolumeEncryptionMode::PublicUnencrypted,
+            active_write: None,
+            keyring: None,
+        }
+    }
+
+    /// Encrypted read-write context validating `origin_lineage_id != 0`, `key_epoch >= 1`, and
+    /// that `keyring` holds the active write DEK.
+    pub fn encrypted_rw(
+        origin_lineage_id: LineageId,
+        key_epoch: KeyEpoch,
+        keyring: Arc<LineageKeyring>,
+    ) -> Result<Self> {
+        if origin_lineage_id.is_zero() || key_epoch < KEY_EPOCH_INITIAL {
+            return Err(Errno::EINVAL);
+        }
+        if !keyring.contains(&origin_lineage_id, key_epoch) {
+            return Err(Errno::EACCES);
+        }
+        Ok(Self {
+            mode: VolumeEncryptionMode::Encrypted,
+            active_write: Some((origin_lineage_id, key_epoch)),
+            keyring: Some(keyring),
+        })
+    }
+
+    /// Encrypted read-only context able to decrypt any `(lineage, epoch)` present in `keyring`.
+    /// Rejects all write sealing with `Errno::EACCES`.
+    pub fn encrypted_ro(keyring: Arc<LineageKeyring>) -> Self {
+        Self {
+            mode: VolumeEncryptionMode::Encrypted,
+            active_write: None,
+            keyring: Some(keyring),
+        }
+    }
+
+    /// Encrypted read-only context with a preferred `(origin_lineage_id, key_epoch)` fast-path
+    /// hint for block decryption.
+    pub fn encrypted_ro_with_hint(
+        origin_lineage_id: LineageId,
+        key_epoch: KeyEpoch,
+        keyring: Arc<LineageKeyring>,
+    ) -> Result<Self> {
+        Self::encrypted_rw(origin_lineage_id, key_epoch, keyring)
+    }
+
+    pub const fn is_encrypted(&self) -> bool {
+        self.mode.is_encrypted()
+    }
+
+    /// Return the active [`PackEncryptionCtx`] for sealing new nodes/roots/packs, or `Ok(None)`
+    /// for `PublicUnencrypted`. Fails closed with `Errno::EACCES` if `Encrypted` lacks a key.
+    pub fn active_pack_ctx(&self) -> Result<Option<PackEncryptionCtx>> {
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => Ok(None),
+            VolumeEncryptionMode::Encrypted => {
+                let (lineage, epoch) = self.active_write.ok_or(Errno::EACCES)?;
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let ctx = kr.pack_encryption_ctx(lineage, epoch).ok_or(Errno::EACCES)?;
+                Ok(Some(ctx))
+            }
+        }
+    }
+
+    /// Encode a B+tree [`Node`] according to `self.mode`.
+    pub fn encode_node(&self, node: &Node) -> Result<(CasDigest, Vec<u8>)> {
+        match self.active_pack_ctx()? {
+            None => node.encode(),
+            Some(ctx) => ctx.seal_node(node),
+        }
+    }
+
+    /// Verify and decode a B+tree [`Node`], strictly failing closed against plaintext/encrypted
+    /// mode mismatch.
+    pub fn decode_node(&self, expected: &CasDigest, bytes: &[u8]) -> Result<Node> {
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => Node::decode_verified(expected, bytes),
+            VolumeEncryptionMode::Encrypted => {
+                if !is_encrypted_envelope(bytes) {
+                    return Err(Errno::EIO);
+                }
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let (node, _) = EncryptedNodeEnvelope::open_node_with_keyring(expected, bytes, kr)?;
+                Ok(node)
+            }
+        }
+    }
+
+    /// Encode a volume [`RootObject`] according to `self.mode`.
+    pub fn encode_root(&self, root: &RootObject) -> Result<(CasDigest, Vec<u8>)> {
+        match self.active_pack_ctx()? {
+            None => root.encode(),
+            Some(ctx) => ctx.seal_root(root),
+        }
+    }
+
+    /// Verify and decode a volume [`RootObject`], strictly failing closed against
+    /// plaintext/encrypted mode mismatch.
+    pub fn decode_root(&self, expected: &CasDigest, bytes: &[u8]) -> Result<RootObject> {
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => RootObject::decode_verified(expected, bytes),
+            VolumeEncryptionMode::Encrypted => {
+                if !is_encrypted_envelope(bytes) {
+                    return Err(Errno::EIO);
+                }
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                let (root, _) = EncryptedRootEnvelope::open_root_with_keyring(expected, bytes, kr)?;
+                Ok(root)
+            }
+        }
+    }
+
+    /// Verify `SHA-384` and optionally decrypt a stored `COWP` v2 block payload fetched via `loc`.
+    /// Fails closed on plaintext blocks when `self.mode == Encrypted`, and on encrypted blocks
+    /// when `self.mode == PublicUnencrypted`.
+    pub fn open_block(
+        &self,
+        expected_digest: &CasDigest,
+        loc: &BlockLoc,
+        stored_payload: &[u8],
+        known_epoch: Option<KeyEpoch>,
+    ) -> Result<Vec<u8>> {
+        loc.validate()?;
+        if stored_payload.len() != loc.len as usize {
+            return Err(Errno::EIO);
+        }
+        match self.mode {
+            VolumeEncryptionMode::PublicUnencrypted => {
+                if loc.flags & PACK_FLAG_ENC_AES256GCM != 0 {
+                    return Err(Errno::EIO);
+                }
+                if &sha384(stored_payload) != expected_digest {
+                    return Err(Errno::EIO);
+                }
+                Ok(stored_payload.to_vec())
+            }
+            VolumeEncryptionMode::Encrypted => {
+                if loc.flags & PACK_FLAG_ENC_AES256GCM == 0 || loc.raw_len != 0 {
+                    return Err(Errno::EIO);
+                }
+                let kr = self.keyring.as_deref().ok_or(Errno::EACCES)?;
+                open_encrypted_pack_block_with_keyring(
+                    kr,
+                    self.active_write,
+                    known_epoch,
+                    expected_digest,
+                    None,
+                    loc.flags,
+                    loc.raw_len,
+                    stored_payload,
+                )
+            }
+        }
+    }
+}
+
+/// Conservative fixed outer-envelope byte overhead used by `CowTree` node splitting when
+/// `VolumeCryptoContext::is_encrypted()` is `true` (`47 + 16 + 6 = 69`).
+pub const ENVELOPE_NODE_SPLIT_HEADER_BYTES: usize =
+    ENVELOPE_FIXED_HEADER_BYTES + ENVELOPE_TAG_BYTES + INNER_NODE_HEADER_BYTES;
+/// Worst-case per-entry byte delta for an outline `LeafEntry` inside a `COWE` v2 envelope (`+2B`).
+pub const ENVELOPE_LEAF_ENTRY_MAX_DELTA: usize = 2;
+/// Worst-case per-entry byte delta for an `InternalEntry` inside a `COWE` v2 envelope (`+3B`).
+pub const ENVELOPE_INTERNAL_ENTRY_MAX_DELTA: usize = 3;
 
 // ---------------------------------------------------------------------------
 // LineageKeyring

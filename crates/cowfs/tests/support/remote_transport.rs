@@ -201,7 +201,7 @@ impl Transport {
                 version: cowtree::COWFS_FORMAT_VERSION,
                 tenant: "u1000".into(),
             },
-            Op::CreateVolume { head, nodes } => Reply::Head(h.create_volume(&head, &nodes).await?),
+            Op::CreateVolume { head, nodes, .. } => Reply::Head(h.create_volume(&head, &nodes).await?),
             Op::ReadHead {} => Reply::Head(h.read_head(v).await?),
             Op::AttachRw { mode } => {
                 let l = h.acquire_writer(v, mode).await?;

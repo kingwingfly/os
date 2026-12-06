@@ -140,6 +140,7 @@ impl HeadStore for SandboxCowStore {
                     ephemeral_if_unmodified: false,
                     modified: true,
                     updated_at: req.committed_at,
+                    encryption: None,
                 }
             } else {
                 VolumeHead {
@@ -153,6 +154,7 @@ impl HeadStore for SandboxCowStore {
                     ephemeral_if_unmodified: false,
                     modified: true,
                     updated_at: req.committed_at,
+                    encryption: None,
                 }
             };
             st.volumes.insert(req.volume.clone(), next_head.clone());
@@ -395,6 +397,7 @@ impl HeadStore for SandboxCowStore {
                 ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                 modified: false,
                 updated_at: req.created_at,
+                encryption: None,
             };
             st.volumes.insert(req.new_volume.clone(), head.clone());
             Ok(head)
@@ -1952,6 +1955,7 @@ mod store_tests {
             ephemeral_if_unmodified: ephemeral,
             modified: false,
             updated_at: (1, 0).into(),
+            encryption: None,
         };
         ready(store.create_volume(&head, &[])).unwrap()
     }
