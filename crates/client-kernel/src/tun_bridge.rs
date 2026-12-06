@@ -7,7 +7,10 @@
 use crate::vfs_engine::{json_to_js, map_errno};
 use crate::{Kernel, ServiceMintKind, mint_for_service};
 use abi::Errno;
-use abi::overlay::{DropReason, IpCidr, Ipv4Cidr, OverlayAttachReply, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU, TUN_RDEV, tun_ioctl};
+use abi::overlay::{
+    DropReason, IpCidr, Ipv4Cidr, OverlayAttachReply, TUN_DEFAULT_MTU, TUN_MAX_MTU, TUN_MIN_MTU,
+    TUN_RDEV, effective_pqc_inner_mtu, tun_ioctl,
+};
 use js_sys::{Function, Promise, Reflect, Uint8Array};
 use serde_json::{Value, json};
 use std::net::Ipv4Addr;
@@ -309,11 +312,10 @@ impl Kernel {
                 .ok()
                 .or_else(|| cidr_v4.gateway_addr())
                 .ok_or(Errno::EIO)?;
-            let eff_mtu = reply
-                .mtu
-                .min(overlay_scope.max_mtu)
-                .clamp(TUN_MIN_MTU, TUN_MAX_MTU);
-            let max_mtu = overlay_scope.max_mtu.clamp(eff_mtu, TUN_MAX_MTU);
+            let pqc_max_mtu =
+                effective_pqc_inner_mtu(overlay_scope.max_mtu, reply.endpoint_id.len());
+            let eff_mtu = reply.mtu.min(pqc_max_mtu).clamp(TUN_MIN_MTU, TUN_MAX_MTU);
+            let max_mtu = eff_mtu;
 
             let ipv6 = reply.ipv6.as_deref().and_then(|s| s.parse().ok());
             let cidr_v6 = ipv6.map(|_| os_net_policy::overlay::derive_tenant_v6_cidr(&reply.tenant));

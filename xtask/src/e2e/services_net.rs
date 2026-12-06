@@ -22,6 +22,7 @@ use crate::cdp::{
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{
@@ -39,8 +40,6 @@ const ACCEL_CANCEL: u32 = 0x5457_0104;
 const ACCEL_ATTACH: u32 = 0x5457_0106;
 const ACCEL_POLICY: u32 = 0x5457_0107;
 const ACCEL_CONFIGURE: u32 = 0x5457_0108;
-
-const OVERLAY_FRAME_L3_PACKET: u8 = 0x01;
 
 const AF_UNIX: i32 = 1;
 const SOCK_STREAM: i32 = 1;
@@ -1837,19 +1836,65 @@ impl OverlayPeer {
                 ("X-Process-Token", &token),
             ],
         )?;
-        ws.send_text(r#"{"kind":"hello","versions":[1]}"#)?;
+        let identity = pqc_tunnel::IdentityKeypair::generate().map_err(|e| {
+            CdpError::Message(format!("generate overlay ML-DSA-87 identity: {e}"))
+        })?;
+        let hello = abi::overlay::OverlayClientFrame::Hello {
+            versions: vec![abi::overlay::OVERLAY_VERSION],
+            ml_dsa_87_pk_b64: Some(pqc_tunnel::encode_base64url(identity.public_key())),
+        };
+        ws.send_text(&serde_json::to_string(&hello).unwrap())?;
         let welcome_deadline = Instant::now() + Duration::from_secs(10);
         let state = Arc::new(Mutex::new(PeerState::default()));
-        loop {
+        let mut pre_welcome_frames: Vec<abi::overlay::OverlayServerFrame> = Vec::new();
+        let (local_id, tenant, network, relay_session_nonce_b64, relay_session_nonce, initial_peers) = loop {
             let remaining = welcome_deadline.saturating_duration_since(Instant::now());
             ensure(!remaining.is_zero(), "timed out waiting for overlay welcome")?;
             match ws.recv_frame(remaining)? {
                 WsFrame::Text(txt) => {
                     if let Ok(msg) = serde_json::from_str::<Value>(&txt) {
                         match msg["kind"].as_str() {
-                            Some("welcome") => break,
                             Some("signal") => state.lock().unwrap().signals.push(msg),
                             Some("error") => state.lock().unwrap().errors.push(msg),
+                            _ => {}
+                        }
+                    }
+                    if let Ok(frame) = serde_json::from_str::<abi::overlay::OverlayServerFrame>(&txt)
+                    {
+                        match frame {
+                            abi::overlay::OverlayServerFrame::Welcome {
+                                tenant,
+                                network,
+                                endpoint_id,
+                                relay_session_nonce,
+                                peers,
+                                ..
+                            } => {
+                                let nonce_b64 = relay_session_nonce.ok_or_else(|| {
+                                    CdpError::Message(
+                                        "overlay welcome missing relay_session_nonce".into(),
+                                    )
+                                })?;
+                                let nonce_bytes = pqc_tunnel::decode_base64url(&nonce_b64)
+                                    .map_err(|e| {
+                                        CdpError::Message(format!(
+                                            "invalid overlay relay_session_nonce: {e}"
+                                        ))
+                                    })?;
+                                break (
+                                    endpoint_id,
+                                    tenant,
+                                    network,
+                                    nonce_b64,
+                                    nonce_bytes,
+                                    peers,
+                                );
+                            }
+                            other @ (abi::overlay::OverlayServerFrame::PeerJoined(_)
+                            | abi::overlay::OverlayServerFrame::PeerLeft { .. }
+                            | abi::overlay::OverlayServerFrame::Signal { .. }) => {
+                                pre_welcome_frames.push(other);
+                            }
                             _ => {}
                         }
                     }
@@ -1861,6 +1906,15 @@ impl OverlayPeer {
                 }
                 _ => {}
             }
+        };
+
+        struct E2ePeerTunnel {
+            peer_auth: pqc_tunnel::PeerAuth,
+            include_local_pk: bool,
+            prologue: Vec<u8>,
+            initiator: Option<pqc_tunnel::TunnelInitiator>,
+            responder: Option<pqc_tunnel::TunnelResponder>,
+            session: Option<pqc_tunnel::TunnelSession>,
         }
 
         let (outbound, rx) = mpsc::channel::<String>();
@@ -1870,6 +1924,236 @@ impl OverlayPeer {
         let worker = thread::Builder::new()
             .name("e2e-overlay-peer".into())
             .spawn(move || {
+                let send_signal = |ws: &mut WsClient, to: &str, kind: &str, data: &[u8]| -> bool {
+                    let frame = abi::overlay::OverlayClientFrame::Signal {
+                        to_endpoint_id: to.to_owned(),
+                        payload: json!({
+                            "type": kind,
+                            "data": pqc_tunnel::encode_base64url(data),
+                        }),
+                    };
+                    ws.send_text(&serde_json::to_string(&frame).unwrap()).is_ok()
+                };
+
+                let register_peer = |peers: &mut HashMap<String, E2ePeerTunnel>,
+                                     ws: &mut WsClient,
+                                     peer: abi::overlay::PeerInfo|
+                 -> bool {
+                    if peer.endpoint_id.is_empty() || peer.endpoint_id == local_id {
+                        return true;
+                    }
+                    if let Some(ref peer_nonce) = peer.relay_session_nonce
+                        && peer_nonce != &relay_session_nonce_b64
+                    {
+                        return true;
+                    }
+                    let Some(kid_hex) = peer.key_id_hex.as_deref() else {
+                        return true;
+                    };
+                    let Ok(expected_kid) = pqc_tunnel::parse_key_id_hex(kid_hex) else {
+                        return true;
+                    };
+                    let (peer_auth, include_local_pk) = if let Some(pk_b64) =
+                        peer.ml_dsa_87_pk_b64.as_deref().filter(|s| !s.is_empty())
+                    {
+                        let Ok(pk) = pqc_tunnel::decode_base64url_bounded(
+                            pk_b64,
+                            abi::overlay::OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN,
+                        ) else {
+                            return true;
+                        };
+                        if pk.len() != abi::overlay::OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN
+                            || pqc_tunnel::key_id(&pk) != expected_kid
+                        {
+                            return true;
+                        }
+                        (pqc_tunnel::PeerAuth::PinnedPublicKey(pk), false)
+                    } else {
+                        (pqc_tunnel::PeerAuth::PinnedKeyId(expected_kid), true)
+                    };
+                    let Ok(local_is_init) = pqc_tunnel::is_initiator(&local_id, &peer.endpoint_id)
+                    else {
+                        return true;
+                    };
+                    let (init_id, resp_id) = if local_is_init {
+                        (local_id.as_str(), peer.endpoint_id.as_str())
+                    } else {
+                        (peer.endpoint_id.as_str(), local_id.as_str())
+                    };
+                    let channel_id = abi::overlay::overlay_channel_id(&tenant, &network);
+                    let prologue = pqc_tunnel::build_prologue(
+                        abi::overlay::OVERLAY_PROLOGUE_CHANNEL_KIND,
+                        &channel_id,
+                        &relay_session_nonce,
+                        init_id,
+                        resp_id,
+                    );
+                    let mut initiator = None;
+                    if local_is_init {
+                        let cfg = pqc_tunnel::TunnelConfig {
+                            prologue: prologue.clone(),
+                            mode: pqc_tunnel::FramingMode::Datagram,
+                            peer_auth: peer_auth.clone(),
+                            include_local_pk,
+                            psk: None,
+                        };
+                        if let Ok((init, msg1)) = pqc_tunnel::TunnelInitiator::start(&identity, cfg)
+                        {
+                            if !send_signal(ws, &peer.endpoint_id, "pqc_hello", &msg1) {
+                                return false;
+                            }
+                            initiator = Some(init);
+                        }
+                    }
+                    if let Some(mut prev) = peers.remove(&peer.endpoint_id)
+                        && let Some(ref mut sess) = prev.session
+                    {
+                        sess.close();
+                    }
+                    peers.insert(
+                        peer.endpoint_id,
+                        E2ePeerTunnel {
+                            peer_auth,
+                            include_local_pk,
+                            prologue,
+                            initiator,
+                            responder: None,
+                            session: None,
+                        },
+                    );
+                    true
+                };
+
+                let mut peers: HashMap<String, E2ePeerTunnel> = HashMap::new();
+                let mut nonce_cache =
+                    pqc_tunnel::NonceReplayCache::new(pqc_tunnel::DEFAULT_NONCE_CACHE_CAPACITY);
+
+                let handle_signal = |peers: &mut HashMap<String, E2ePeerTunnel>,
+                                     nonce_cache: &mut pqc_tunnel::NonceReplayCache,
+                                     ws: &mut WsClient,
+                                     from_id: &str,
+                                     payload: &Value|
+                 -> bool {
+                    let Some(kind) = payload.get("type").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    let Some(data_b64) = payload.get("data").and_then(Value::as_str) else {
+                        return true;
+                    };
+                    match kind {
+                        "pqc_hello" => {
+                            if pqc_tunnel::is_initiator(from_id, &local_id) != Ok(true) {
+                                return true;
+                            }
+                            let Ok(msg1) = pqc_tunnel::decode_base64url_bounded(
+                                data_b64,
+                                pqc_tunnel::CLIENT_HELLO_MAX_LEN,
+                            ) else {
+                                return true;
+                            };
+                            let Some(entry) = peers.get_mut(from_id) else {
+                                return true;
+                            };
+                            let cfg = pqc_tunnel::TunnelConfig {
+                                prologue: entry.prologue.clone(),
+                                mode: pqc_tunnel::FramingMode::Datagram,
+                                peer_auth: entry.peer_auth.clone(),
+                                include_local_pk: entry.include_local_pk,
+                                psk: None,
+                            };
+                            if let Ok((resp, msg2)) =
+                                pqc_tunnel::TunnelResponder::accept(&identity, cfg, &msg1, nonce_cache)
+                            {
+                                if let Some(ref mut prev) = entry.session {
+                                    prev.close();
+                                }
+                                entry.session = None;
+                                entry.responder = Some(resp);
+                                return send_signal(ws, from_id, "pqc_server_hello", &msg2);
+                            }
+                        }
+                        "pqc_server_hello" => {
+                            let Ok(msg2) = pqc_tunnel::decode_base64url_bounded(
+                                data_b64,
+                                pqc_tunnel::SERVER_HELLO_MAX_LEN,
+                            ) else {
+                                return true;
+                            };
+                            let Some(entry) = peers.get_mut(from_id) else {
+                                return true;
+                            };
+                            let Some(init) = entry.initiator.take() else {
+                                return true;
+                            };
+                            if let Ok((mut sess, cf)) = init.finish(&msg2) {
+                                let _ = sess.take_client_finished();
+                                if !send_signal(ws, from_id, "pqc_client_finished", &cf) {
+                                    sess.close();
+                                    return false;
+                                }
+                                entry.session = Some(sess);
+                            }
+                        }
+                        "pqc_client_finished" => {
+                            let Ok(cf) = pqc_tunnel::decode_base64url_bounded(
+                                data_b64,
+                                pqc_tunnel::CLIENT_FINISHED_LEN,
+                            ) else {
+                                return true;
+                            };
+                            let Some(entry) = peers.get_mut(from_id) else {
+                                return true;
+                            };
+                            if let Some(ref mut resp) = entry.responder
+                                && let Ok(sess) = resp.finish(&cf)
+                            {
+                                entry.responder = None;
+                                entry.session = Some(sess);
+                            }
+                        }
+                        _ => {}
+                    }
+                    true
+                };
+
+                let apply_server_frame = |peers: &mut HashMap<String, E2ePeerTunnel>,
+                                          nonce_cache: &mut pqc_tunnel::NonceReplayCache,
+                                          ws: &mut WsClient,
+                                          frame: abi::overlay::OverlayServerFrame|
+                 -> bool {
+                    match frame {
+                        abi::overlay::OverlayServerFrame::PeerJoined(peer) => {
+                            register_peer(peers, ws, peer)
+                        }
+                        abi::overlay::OverlayServerFrame::PeerLeft { endpoint_id, .. } => {
+                            if let Some(mut prev) = peers.remove(&endpoint_id)
+                                && let Some(ref mut sess) = prev.session
+                            {
+                                sess.close();
+                            }
+                            true
+                        }
+                        abi::overlay::OverlayServerFrame::Signal {
+                            from_endpoint_id,
+                            payload,
+                        } => handle_signal(peers, nonce_cache, ws, &from_endpoint_id, &payload),
+                        _ => true,
+                    }
+                };
+
+                for peer in initial_peers {
+                    if !register_peer(&mut peers, &mut ws, peer) {
+                        let _ = ws.close();
+                        return;
+                    }
+                }
+                for frame in pre_welcome_frames {
+                    if !apply_server_frame(&mut peers, &mut nonce_cache, &mut ws, frame) {
+                        let _ = ws.close();
+                        return;
+                    }
+                }
+
                 while !stop_bg.load(Ordering::Relaxed) {
                     while let Ok(text) = rx.try_recv() {
                         if ws.send_text(&text).is_err() {
@@ -1886,25 +2170,89 @@ impl OverlayPeer {
                                     _ => {}
                                 }
                             }
+                            if let Ok(frame) =
+                                serde_json::from_str::<abi::overlay::OverlayServerFrame>(&txt)
+                                && !apply_server_frame(&mut peers, &mut nonce_cache, &mut ws, frame)
+                            {
+                                break;
+                            }
                         }
                         Ok(WsFrame::Binary(buf)) => {
-                            if buf.len() > 1 && buf[0] == OVERLAY_FRAME_L3_PACKET {
-                                let pkt = &buf[1..];
-                                state_bg.lock().unwrap().l3_count += 1;
-                                if echo && let Some(reply) = flip_echo_reply(pkt) {
-                                    let mut frame = Vec::with_capacity(1 + reply.len());
-                                    frame.push(OVERLAY_FRAME_L3_PACKET);
-                                    frame.extend_from_slice(&reply);
-                                    if ws.send_binary(&frame).is_err() {
-                                        break;
+                            let Ok(env) = abi::overlay::decode_overlay_pqc_envelope(&buf) else {
+                                continue;
+                            };
+                            if env.dst_id != local_id {
+                                continue;
+                            }
+                            let src_id = env.src_id.to_owned();
+                            let Some(entry) = peers.get_mut(&src_id) else {
+                                continue;
+                            };
+                            let pkt = if let Some(ref mut sess) = entry.session {
+                                match sess.open(env.payload) {
+                                    Ok(pqc_tunnel::ReceivedFrame::Data(pt)) => pt,
+                                    Ok(pqc_tunnel::ReceivedFrame::RekeyResponse {
+                                        response_frame,
+                                        ..
+                                    }) => {
+                                        if let Ok(wire) = abi::overlay::encode_overlay_pqc_envelope(
+                                            &local_id,
+                                            &src_id,
+                                            &response_frame,
+                                        ) && ws.send_binary(&wire).is_err()
+                                        {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    Ok(
+                                        pqc_tunnel::ReceivedFrame::RekeyCompleted { .. }
+                                        | pqc_tunnel::ReceivedFrame::RekeyIgnored,
+                                    ) => continue,
+                                    Err(_) => {
+                                        if !sess.is_established() {
+                                            entry.session = None;
+                                        }
+                                        continue;
                                     }
                                 }
+                            } else if let Some(ref mut resp) = entry.responder
+                                && env.payload.first() == Some(&pqc_tunnel::MSG_CLIENT_FINISHED)
+                            {
+                                match resp.open_after_client_finished(env.payload) {
+                                    Ok((sess, pt)) => {
+                                        entry.responder = None;
+                                        entry.session = Some(sess);
+                                        pt
+                                    }
+                                    Err(_) => continue,
+                                }
+                            } else {
+                                continue;
+                            };
+
+                            state_bg.lock().unwrap().l3_count += 1;
+                            if echo
+                                && let Some(reply) = flip_echo_reply(&pkt)
+                                && let Some(ref mut sess) = entry.session
+                                && let Ok(ct) = sess.seal(&reply)
+                                && let Ok(wire) = abi::overlay::encode_overlay_pqc_envelope(
+                                    &local_id, &src_id, &ct,
+                                )
+                                && ws.send_binary(&wire).is_err()
+                            {
+                                break;
                             }
                         }
                         Ok(WsFrame::Close { .. }) => break,
                         Ok(_) => {}
                         Err(CdpError::Timeout(_)) => {}
                         Err(_) => break,
+                    }
+                }
+                for (_, mut entry) in peers {
+                    if let Some(ref mut sess) = entry.session {
+                        sess.close();
                     }
                 }
                 let _ = ws.close();

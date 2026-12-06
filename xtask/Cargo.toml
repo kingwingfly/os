@@ -19,4 +19,5 @@ sha2 = "0.11"
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 pqc-common = { path = "../crates/pqc-common" }
 pqc-auth = { path = "../crates/pqc-auth", default-features = false }
+pqc-tunnel.workspace = true
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }
