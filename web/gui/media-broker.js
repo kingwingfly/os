@@ -1059,30 +1059,36 @@ export function createHostMediaBroker({
   }
 
   function failPendingRevokeAcks(pub, err) {
-    for (const waiter of pub.pendingRevokeAcks.splice(0)) {
+    for (const waiter of pub.pendingRevokeAcks.values()) {
       clearTimeout(waiter.timer);
       waiter.reject(err);
     }
+    pub.pendingRevokeAcks.clear();
   }
 
-  function waitForRevokeAck(pub) {
+  function waitForRevokeAck(pub, reqId) {
     return new Promise((resolve, reject) => {
-      const waiter = { resolve, reject, timer: null };
-      waiter.timer = setTimeout(() => {
-        const idx = pub.pendingRevokeAcks.indexOf(waiter);
-        if (idx >= 0) pub.pendingRevokeAcks.splice(idx, 1);
-        reject(new Error(`Timed out waiting for server sframe_revoke_ack on ${pub.streamId}.`));
+      const timer = setTimeout(() => {
+        pub.pendingRevokeAcks.delete(reqId);
+        reject(new Error(`Timed out waiting for server sframe_revoke_ack (req_id=${reqId}) on ${pub.streamId}.`));
       }, sframeRekeyAckTimeoutMs);
-      pub.pendingRevokeAcks.push(waiter);
+      pub.pendingRevokeAcks.set(reqId, { reqId, resolve, reject, timer });
     });
   }
 
   function resolveRevokeAck(pub, msg) {
-    const waiter = pub.pendingRevokeAcks.shift();
+    // Strictly correlate by unique monotonic `req_id` so a late ACK from a timed-out
+    // revoke can NEVER satisfy a subsequent waiter (Codex H8).
+    const reqId = typeof msg.req_id === 'number' && Number.isSafeInteger(msg.req_id) && msg.req_id > 0
+      ? msg.req_id
+      : null;
+    if (reqId === null) return;
+    const waiter = pub.pendingRevokeAcks.get(reqId);
     if (!waiter) return;
+    pub.pendingRevokeAcks.delete(reqId);
     clearTimeout(waiter.timer);
     if (msg.ok === true) {
-      waiter.resolve({ ok: true, requiredKeyEpoch: pub.requiredKeyEpoch });
+      waiter.resolve({ ok: true, reqId, requiredKeyEpoch: pub.requiredKeyEpoch });
     } else {
       waiter.reject(new Error(String(msg.error || 'Server rejected sframe_revoke.')));
     }
@@ -1359,9 +1365,10 @@ export function createHostMediaBroker({
       reconcileReason: null,
       rekeyRetryTimer: null,
       nextRekeyWaitId: 0,
+      nextRevokeReqId: 0,
       pendingRekeyAcks: new Map(),
       rekeySentAtByEpoch: new Map(),
-      pendingRevokeAcks: [],
+      pendingRevokeAcks: new Map(),
       pendingRevokes: [],
       allowGuests,
       requireEnrolledKey,
@@ -1408,19 +1415,22 @@ export function createHostMediaBroker({
           const baseEpochBeforeRevokes = Math.max(pub.epoch, pub.requiredKeyEpoch);
           const revokeAckSettled = [];
           if (revokeCount > 0) {
-            if (ws?.readyState === WebSocket.OPEN) {
-              for (const payload of revokePayloads) {
-                // Register waiter BEFORE `ws.send` so synchronous test mocks resolve cleanly,
-                // and capture rejections without unhandled-rejection noise until both acks settle.
-                const p = waitForRevokeAck(pub).then(
-                  value => ({ ok: true, value }),
-                  error => ({ ok: false, error }),
-                );
-                revokeAckSettled.push(p);
-                ws.send(JSON.stringify(payload));
+            for (const payload of revokePayloads) {
+              // Always attach a unique monotonic `req_id` and register its ACK waiter even when
+              // queued while disconnected, so a reconnect during `setKey()` can NEVER resolve
+              // `revokeConfirmed: true` from `sframe_rekey_ack` alone without matching `req_id` ACKs.
+              const reqId = ++pub.nextRevokeReqId;
+              const wirePayload = { ...payload, req_id: reqId };
+              const p = waitForRevokeAck(pub, reqId).then(
+                value => ({ ok: true, value }),
+                error => ({ ok: false, error }),
+              );
+              revokeAckSettled.push(p);
+              if (ws?.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify(wirePayload));
+              } else {
+                pub.pendingRevokes.push(wirePayload);
               }
-            } else {
-              pub.pendingRevokes.push(...revokePayloads);
             }
           }
           const expectedMinFromRevokes = revokeCount > 0
@@ -1516,10 +1526,12 @@ export function createHostMediaBroker({
               }
             }
             const failedRevoke = revokeResults.find(r => !r.ok);
-            if (failedRevoke) {
-              // Codex H8: NEVER return `confirmed: true` when ANY `sframe_revoke_ack` failed!
+            if (failedRevoke || revokeResults.length !== revokeCount) {
+              // Codex H8: NEVER return `confirmed: true` / `revokeConfirmed: true` unless every
+              // `sframe_revoke` payload received its own matching `req_id` `ok: true` ACK!
               await syncPublisherPause(pub);
-              throw failedRevoke.error;
+              throw failedRevoke?.error
+                ?? new Error('Missing server sframe_revoke_ack confirmation for one or more revocation rules.');
             }
             await syncPublisherPause(pub);
             return {
@@ -1666,8 +1678,16 @@ export function createHostMediaBroker({
           const keyFromObj = typeof rawKeyFromObj === 'string'
             ? parseCanonicalSubjectKey(rawKeyFromObj)
             : null;
-          if (rawKeyFromObj !== undefined && rawKeyFromObj !== null && !keyFromObj) {
-            throw new Error('Invalid canonical subjectKey in revocation target.');
+          if (rawKeyFromObj !== undefined && rawKeyFromObj !== null) {
+            if (!keyFromObj) {
+              throw new Error('Invalid canonical subjectKey in revocation target.');
+            }
+            const keyMatched = trackedEntries().some(info => info.subjectKey === rawKeyFromObj);
+            if (!keyMatched) {
+              throw new Error(
+                `No active tracked authoritative listener matched subjectKey "${rawKeyFromObj}"; refusing untracked revocation.`,
+              );
+            }
           }
           const rawUid = target.subjectUid ?? target.subject_uid;
           const rawSess = target.subjectSession ?? target.subject_session;
@@ -2246,6 +2266,7 @@ export function createHostMediaBroker({
       const reconnected = wsRetry > 0;
       if (reconnected) onChanged?.();
       wsRetry = 0;
+      clearInterval(ping);
       ping = setInterval(() => {
         if (socket.readyState === WebSocket.OPEN) {
           socket.send(JSON.stringify({ type: 'ping', seq: issueControlSeq('ping') }));

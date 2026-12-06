@@ -1271,30 +1271,34 @@ impl OsAuthority {
                 error: String,
             },
         }
+        let req_id = val
+            .get("req_id")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&id| id > 0 && id <= (1u64 << 53) - 1);
+        let send_ack = |mut payload: serde_json::Value| {
+            if let Some(id) = req_id {
+                payload["req_id"] = serde_json::json!(id);
+            }
+            let _ = from.send_with_str(payload.to_string());
+        };
         let revoke = match dev::snd::validate_sframe_revoke(val) {
             Ok(revoke) if revoke.subject.has_authoritative_subject() => revoke,
             Ok(_) => {
-                let _ = from.send_with_str(
-                    serde_json::json!({
-                        "type": "sframe_revoke_ack",
-                        "ok": false,
-                        "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
-                        "error": "sframe_revoke requires an authoritative subject identifier (subject_uid, subject_session, or subject_route)",
-                    })
-                    .to_string(),
-                );
+                send_ack(serde_json::json!({
+                    "type": "sframe_revoke_ack",
+                    "ok": false,
+                    "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                    "error": "sframe_revoke requires an authoritative subject identifier (subject_uid, subject_session, or subject_route)",
+                }));
                 return;
             }
             Err(err) => {
-                let _ = from.send_with_str(
-                    serde_json::json!({
-                        "type": "sframe_revoke_ack",
-                        "ok": false,
-                        "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
-                        "error": err.to_string(),
-                    })
-                    .to_string(),
-                );
+                send_ack(serde_json::json!({
+                    "type": "sframe_revoke_ack",
+                    "ok": false,
+                    "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                    "error": err.to_string(),
+                }));
                 return;
             }
         };
@@ -1367,35 +1371,29 @@ impl OsAuthority {
                 instance_id,
                 error,
             })) => {
-                let _ = from.send_with_str(
-                    serde_json::json!({
-                        "type": "sframe_revoke_ack",
-                        "ok": false,
-                        "device": device,
-                        "stream_id": meta.stream_id,
-                        "stream_instance_id": instance_id,
-                        "key_epoch": meta.key_epoch,
-                        "required_key_epoch": meta.required_key_epoch,
-                        "error": error,
-                    })
-                    .to_string(),
-                );
+                send_ack(serde_json::json!({
+                    "type": "sframe_revoke_ack",
+                    "ok": false,
+                    "device": device,
+                    "stream_id": meta.stream_id,
+                    "stream_instance_id": instance_id,
+                    "key_epoch": meta.key_epoch,
+                    "required_key_epoch": meta.required_key_epoch,
+                    "error": error,
+                }));
                 return;
             }
             _ => return,
         };
-        let _ = from.send_with_str(
-            serde_json::json!({
-                "type": "sframe_revoke_ack",
-                "ok": true,
-                "device": dev_name,
-                "stream_id": updated.stream_id,
-                "stream_instance_id": instance_id,
-                "key_epoch": updated.key_epoch,
-                "required_key_epoch": updated.required_key_epoch,
-            })
-            .to_string(),
-        );
+        send_ack(serde_json::json!({
+            "type": "sframe_revoke_ack",
+            "ok": true,
+            "device": dev_name,
+            "stream_id": updated.stream_id,
+            "stream_instance_id": instance_id,
+            "key_epoch": updated.key_epoch,
+            "required_key_epoch": updated.required_key_epoch,
+        }));
         let sockets: Vec<(WebSocket, Line)> = self
             .event_sockets()
             .into_iter()

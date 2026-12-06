@@ -1104,6 +1104,7 @@ test('createHostMediaBroker fails closed without RTCRtpScriptTransform and handl
         serverRequiredEpoch = Math.max(serverRequiredEpoch, serverEpoch) + 1;
         pubWs.deliver({
           type: 'sframe_revoke_ack',
+          req_id: msg.req_id,
           ok: true,
           device: '/dev/snd/alice',
           stream_id: micOffer.sframe.stream_id,
@@ -2513,6 +2514,7 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
         h8Required = Math.max(h8Required, h8Epoch) + 1;
         h8Ws.deliver({
           type: 'sframe_revoke_ack',
+          req_id: msg.req_id,
           ok: true,
           device: '/dev/snd/room',
           stream_id: h8StreamId,
@@ -2652,6 +2654,10 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
       /untracked/i,
     );
     await assert.rejects(
+      () => h8Broker.revokeLiveSoundListener('/dev/snd/room', { subjectKey: JSON.stringify([1099, 'fe'.repeat(24), 'dc'.repeat(16)]) }),
+      /untracked/i,
+    );
+    await assert.rejects(
       () => h8Broker.revokeLiveSoundListener('/dev/snd/room', { subject_session: 'bad-session' }),
       /48 lowercase hex/i,
     );
@@ -2705,6 +2711,7 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
         h8Revokes.push(msg);
         h8Ws.deliver({
           type: 'sframe_revoke_ack',
+          req_id: msg.req_id,
           ok: false,
           device: '/dev/snd/room',
           stream_id: h8StreamId,
@@ -2719,6 +2726,107 @@ test('B2 & H8 (rereview): stream_instance_id fencing, heartbeat pong epoch recov
       () => h8Broker.revokeLiveSoundListener('/dev/snd/room', eveKey),
       /revocation storage full/i,
     );
+
+    // 8b. H8 signoff: A late `sframe_revoke_ack` for a timed-out `req_id` MUST NOT satisfy the next waiter!
+    const lateErrs = [];
+    const lateEvs = [];
+    const lateInst = 'f2'.repeat(16);
+    let lateEpoch = 0;
+    const lateBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => lateEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: d => lateErrs.push(d),
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeRekeyAckTimeoutMs: 70,
+      pqcTunnelLoader: async () => pqc,
+    }));
+    lateBroker.setCloudSignedIn(true);
+    const lateWs = sockets[sockets.length - 1];
+    const sentRevReqIds = [];
+    let holdFirstRevAck = true;
+    lateWs.onClientSend = msg => {
+      if (msg.type === 'sframe_revoke') {
+        assert.ok(Number.isSafeInteger(msg.req_id) && msg.req_id > 0, 'sframe_revoke must carry positive req_id');
+        sentRevReqIds.push(msg.req_id);
+        if (holdFirstRevAck) return; // Let req #1 time out without an ACK.
+        // Deliver LATE `ok: true` ACK for timed-out req #1, followed by `ok: false` for req #2!
+        lateWs.deliver({ type: 'sframe_revoke_ack', req_id: sentRevReqIds[0], ok: true, stream_id: msg.stream_id, stream_instance_id: lateInst });
+        lateWs.deliver({ type: 'sframe_revoke_ack', req_id: msg.req_id, ok: false, stream_id: msg.stream_id, stream_instance_id: lateInst, error: 'req2 rejected' });
+      } else if (msg.type === 'sframe_rekey') {
+        lateEpoch = msg.key_epoch;
+        lateWs.deliver({ type: 'sframe_rekey_ack', ok: true, stream_id: msg.stream_id, stream_instance_id: lateInst, key_epoch: lateEpoch, required_key_epoch: lateEpoch });
+      }
+    };
+    await lateBroker.handleMediaControl({ surface_id: 5, request_id: 1, control: { action: 'capture_mic_offer', stream_id: '/dev/snd/late' } });
+    const lateStreamId = lateEvs.find(e => e.event === 'mic_offer').sframe.stream_id;
+    await lateBroker.handleMediaControl({ surface_id: 5, request_id: 2, control: { action: 'capture_mic_answer', stream_id: '/dev/snd/late', answer_sdp: fakeSdp, stream_instance_id: lateInst } });
+    const mkLateReq = (uid, hex2) => ({
+      type: 'sframe_key_req', device: '/dev/snd/late', stream_id: lateStreamId,
+      listener_id: `u-${uid}`, route_id: hex2.repeat(16), subject_uid: uid,
+      subject_session: hex2.repeat(24), subject_route: hex2.repeat(16),
+      requester_uid: uid, requester_user: `user${uid}`, is_guest: false, key_binding: 'session_ephemeral',
+      ml_kem_1024_pk_b64: encodeBase64Url(pqc.ml_kem_1024_generate_keypair().ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    lateWs.deliver(mkLateReq(2001, '61'));
+    lateWs.deliver(mkLateReq(2002, '62'));
+    await waitCond(() => lateBroker.getLiveSoundListeners('/dev/snd/late').length === 2, 'late listeners granted');
+    const k1 = lateBroker.getLiveSoundListeners('/dev/snd/late').find(x => x.subject_uid === 2001).subjectKey;
+    const k2 = lateBroker.getLiveSoundListeners('/dev/snd/late').find(x => x.subject_uid === 2002).subjectKey;
+    await assert.rejects(() => lateBroker.revokeLiveSoundListener('/dev/snd/late', k1), /timed out.*sframe_revoke_ack/i);
+    holdFirstRevAck = false;
+    await assert.rejects(() => lateBroker.revokeLiveSoundListener('/dev/snd/late', k2), /req2 rejected/i);
+
+    // 8c. H8 signoff: Revoke queued while socket is CONNECTING/disconnected, then `onopen` fires mid-`setKey()`:
+    //     waiter is registered with `req_id` even while queued, so rejected flush FAILS even if rekey ACK is ok!
+    const qEvs = [];
+    const qInst = 'f3'.repeat(16);
+    let qEpoch = 0;
+    const qBroker = trackBroker(createHostMediaBroker({
+      sendMediaEvent: (_sid, ev) => qEvs.push(ev),
+      sendSessionEvent: () => {},
+      onSFrameError: () => {},
+      sframeWorkerFactory: () => new FakeWorker(),
+      sframeRekeyAckTimeoutMs: 250,
+      pqcTunnelLoader: async () => pqc,
+    }));
+    qBroker.setCloudSignedIn(true);
+    const qWs = sockets[sockets.length - 1];
+    await qBroker.handleMediaControl({ surface_id: 6, request_id: 1, control: { action: 'capture_mic_offer', stream_id: '/dev/snd/qrev' } });
+    const qStreamId = qEvs.find(e => e.event === 'mic_offer').sframe.stream_id;
+    await qBroker.handleMediaControl({ surface_id: 6, request_id: 2, control: { action: 'capture_mic_answer', stream_id: '/dev/snd/qrev', answer_sdp: fakeSdp, stream_instance_id: qInst } });
+    qWs.deliver({
+      type: 'sframe_key_req', device: '/dev/snd/qrev', stream_id: qStreamId,
+      listener_id: 'u-2003', route_id: '63'.repeat(16), subject_uid: 2003,
+      subject_session: '63'.repeat(24), subject_route: '63'.repeat(16),
+      requester_uid: 2003, requester_user: 'user2003', is_guest: false, key_binding: 'session_ephemeral',
+      ml_kem_1024_pk_b64: encodeBase64Url(pqc.ml_kem_1024_generate_keypair().ek),
+      req_nonce_b64: encodeBase64Url(crypto.getRandomValues(new Uint8Array(32))),
+    });
+    await waitCond(() => qBroker.getLiveSoundListeners('/dev/snd/qrev').some(x => x.subject_uid === 2003), 'u2003 granted');
+    const k3 = qBroker.getLiveSoundListeners('/dev/snd/qrev').find(x => x.subject_uid === 2003).subjectKey;
+    // Simulate socket transiently CONNECTING (0) when revoke starts, then `onopen` flushes during `setKey()`:
+    qWs.readyState = 0;
+    let flushedReqId = null;
+    qWs.onClientSend = msg => {
+      if (msg.type === 'sframe_revoke') {
+        flushedReqId = msg.req_id;
+        qWs.deliver({ type: 'sframe_revoke_ack', req_id: msg.req_id, ok: false, stream_id: qStreamId, stream_instance_id: qInst, error: 'queued revoke denied' });
+      } else if (msg.type === 'sframe_rekey') {
+        qEpoch = msg.key_epoch;
+        qWs.deliver({ type: 'sframe_rekey_ack', ok: true, stream_id: qStreamId, stream_instance_id: qInst, key_epoch: qEpoch, required_key_epoch: qEpoch });
+      }
+    };
+    const queuedRevPromise = qBroker.revokeLiveSoundListener('/dev/snd/qrev', k3);
+    // Socket transitions to OPEN during the async `setKey()` step and flushes `pendingRevokes`:
+    qWs.readyState = 1;
+    qWs.onopen();
+    await assert.rejects(() => queuedRevPromise, /queued revoke denied/i);
+    assert.ok(Number.isSafeInteger(flushedReqId) && flushedReqId > 0, 'queued sframe_revoke must flush with req_id');
+    qBroker.setCloudSignedIn(false);
+    qBroker.resetAll();
+    lateBroker.setCloudSignedIn(false);
+    lateBroker.resetAll();
 
     // 9. B2 final: absolute `setLeaseDeadline` prevents Worker message-queue delay from extending
     //    encryption past `pingSentAtMs + leaseMs`, and delayed `sframe_rekey_ack` cannot renew a full
