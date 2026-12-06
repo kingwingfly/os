@@ -259,6 +259,99 @@ pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, String> {
         .map_err(|_| format!("invalid DNS server name {host:?}"))
 }
 
+const PEM_BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END_CERT: &str = "-----END CERTIFICATE-----";
+
+fn validate_strict_cert_pem(pem: &[u8]) -> Result<usize, String> {
+    if !pem.is_ascii() {
+        return Err("malformed PEM in CA bundle: contains non-ASCII bytes".into());
+    }
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| "malformed PEM in CA bundle: invalid UTF-8".to_string())?;
+    let mut in_block = false;
+    let mut body_has_bytes = false;
+    let mut saw_padding = false;
+    let mut blocks = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.contains('\r') {
+            return Err("malformed PEM in CA bundle: unexpected carriage return".into());
+        }
+        if !in_block {
+            if line.bytes().all(|b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            if line == PEM_BEGIN_CERT {
+                in_block = true;
+                body_has_bytes = false;
+                saw_padding = false;
+            } else if line == PEM_END_CERT || line.starts_with("-----END ") {
+                return Err(format!(
+                    "malformed PEM in CA bundle: stray end marker {line:?} outside CERTIFICATE block"
+                ));
+            } else if line.starts_with("-----BEGIN ") {
+                return Err(format!(
+                    "malformed PEM in CA bundle: unexpected non-CERTIFICATE PEM block {line:?}"
+                ));
+            } else {
+                return Err(
+                    "malformed PEM in CA bundle: unexpected non-whitespace data outside CERTIFICATE block"
+                        .into(),
+                );
+            }
+        } else if line == PEM_END_CERT {
+            if !body_has_bytes {
+                return Err("malformed PEM in CA bundle: empty CERTIFICATE block".into());
+            }
+            in_block = false;
+            blocks += 1;
+        } else if line == PEM_BEGIN_CERT || line.starts_with("-----BEGIN ") {
+            return Err(
+                "malformed PEM in CA bundle: consecutive/nested BEGIN marker without matching END"
+                    .into(),
+            );
+        } else if line.starts_with("-----END ") {
+            return Err(format!(
+                "malformed PEM in CA bundle: mismatched end marker {line:?}"
+            ));
+        } else {
+            if line.is_empty() {
+                return Err(
+                    "malformed PEM in CA bundle: unexpected blank line inside CERTIFICATE block"
+                        .into(),
+                );
+            }
+            for b in line.bytes() {
+                if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
+                    if saw_padding {
+                        return Err(
+                            "malformed PEM in CA bundle: base64 data after '=' padding".into(),
+                        );
+                    }
+                    body_has_bytes = true;
+                } else if b == b'=' {
+                    saw_padding = true;
+                    body_has_bytes = true;
+                } else {
+                    return Err(
+                        "malformed PEM in CA bundle: invalid base64 character inside CERTIFICATE block"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    if in_block {
+        return Err("malformed PEM in CA bundle: unclosed CERTIFICATE block".into());
+    }
+    if blocks == 0 {
+        return Err("CA PEM bundle contains zero valid CERTIFICATE blocks".into());
+    }
+    Ok(blocks)
+}
+
 fn add_pem_certs_to_store(roots: &mut RootCertStore, pem: &[u8]) -> Result<usize, String> {
     if pem.is_empty() {
         return Err("CA PEM bundle is empty".into());
@@ -268,6 +361,7 @@ fn add_pem_certs_to_store(roots: &mut RootCertStore, pem: &[u8]) -> Result<usize
             "CA PEM bundle exceeds maximum size of {MAX_CA_PEM_BYTES} bytes"
         ));
     }
+    let expected_blocks = validate_strict_cert_pem(pem)?;
     let mut added = 0usize;
     for item in CertificateDer::pem_slice_iter(pem) {
         let cert = item.map_err(|e| format!("malformed PEM in CA bundle: {e}"))?;
@@ -276,8 +370,10 @@ fn add_pem_certs_to_store(roots: &mut RootCertStore, pem: &[u8]) -> Result<usize
             .map_err(|e| format!("invalid X.509 certificate in CA bundle: {e}"))?;
         added += 1;
     }
-    if added == 0 {
-        return Err("CA PEM bundle contains zero valid CERTIFICATE blocks".into());
+    if added == 0 || added != expected_blocks {
+        return Err(format!(
+            "malformed PEM in CA bundle: expected {expected_blocks} CERTIFICATE block(s), parsed {added}"
+        ));
     }
     Ok(added)
 }
@@ -1003,5 +1099,79 @@ mod tests {
         assert!(parse_cli_tls_config(Some("third-party"), Some(&ca_path)).unwrap().is_some());
         assert!(parse_cli_tls_config(None, Some(&ca_path)).unwrap().is_some());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn strict_pem_rejects_duplicate_begin_unclosed_stray_end_and_garbage() {
+        let mldsa = loopback_ml_dsa_87_bundle();
+        let valid_str = std::str::from_utf8(&mldsa.ca_cert_pem).unwrap();
+
+        // Consecutive duplicate BEGIN markers followed by one valid body and one END marker.
+        let dup_begin = format!("-----BEGIN CERTIFICATE-----\n{valid_str}");
+        assert!(
+            load_root_store_from_pem(dup_begin.as_bytes()).is_err(),
+            "must reject consecutive BEGIN CERTIFICATE markers"
+        );
+
+        // Unclosed trailing BEGIN marker.
+        let unclosed = format!("{valid_str}-----BEGIN CERTIFICATE-----\n");
+        assert!(load_root_store_from_pem(unclosed.as_bytes()).is_err());
+
+        // Stray END marker before and after valid cert.
+        let stray_before = format!("-----END CERTIFICATE-----\n{valid_str}");
+        let stray_after = format!("{valid_str}-----END CERTIFICATE-----\n");
+        assert!(load_root_store_from_pem(stray_before.as_bytes()).is_err());
+        assert!(load_root_store_from_pem(stray_after.as_bytes()).is_err());
+
+        // Unexpected non-CERTIFICATE PEM block.
+        let non_cert = format!(
+            "{valid_str}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+        );
+        assert!(load_root_store_from_pem(non_cert.as_bytes()).is_err());
+
+        // Mismatched END marker.
+        let mismatched_end = valid_str.replace(
+            "-----END CERTIFICATE-----",
+            "-----END PRIVATE KEY-----",
+        );
+        assert!(load_root_store_from_pem(mismatched_end.as_bytes()).is_err());
+
+        // Leading and trailing non-whitespace garbage.
+        let leading_garbage = format!("comment garbage\n{valid_str}");
+        let trailing_garbage = format!("{valid_str}trailing garbage\n");
+        assert!(load_root_store_from_pem(leading_garbage.as_bytes()).is_err());
+        assert!(load_root_store_from_pem(trailing_garbage.as_bytes()).is_err());
+
+        // Empty CERTIFICATE block and blank line inside block.
+        assert!(
+            load_root_store_from_pem(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n")
+                .is_err()
+        );
+        let blank_inside = valid_str.replacen(
+            "-----BEGIN CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n\n",
+            1,
+        );
+        assert!(load_root_store_from_pem(blank_inside.as_bytes()).is_err());
+
+        // Trailing data on BEGIN/END line and non-ASCII bytes.
+        let bad_begin = valid_str.replacen(
+            "-----BEGIN CERTIFICATE-----",
+            "-----BEGIN CERTIFICATE-----extra",
+            1,
+        );
+        assert!(load_root_store_from_pem(bad_begin.as_bytes()).is_err());
+        let non_ascii = format!("{valid_str}\u{00e9}\n");
+        assert!(load_root_store_from_pem(non_ascii.as_bytes()).is_err());
+
+        // Positive case: multi-cert bundle with CRLF line endings and blank lines between blocks.
+        let other = loopback_ml_dsa_87_bundle();
+        let other_str = std::str::from_utf8(&other.ca_cert_pem).unwrap();
+        let multi_crlf = format!("\r\n{valid_str}\r\n  \t \r\n{other_str}")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        let store = load_root_store_from_pem(multi_crlf.as_bytes())
+            .expect("valid CRLF multi-cert bundle must load");
+        assert_eq!(store.len(), 2);
     }
 }

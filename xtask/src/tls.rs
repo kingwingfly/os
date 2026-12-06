@@ -14,7 +14,7 @@ use rustls::{ClientConfig, RootCertStore, SignatureScheme};
 use rustls_pki_types::pem::PemObject as _;
 use rustls_pki_types::{CertificateDer, DnsName, ServerName};
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::Read as _;
 use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
@@ -268,13 +268,86 @@ pub fn load_root_store_from_path(path: &Path) -> Result<RootCertStore, String> {
         .map_err(|e| format!("failed to parse CA cert bundle '{}': {e}", path.display()))
 }
 
+const PEM_BEGIN_CERT: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END_CERT: &str = "-----END CERTIFICATE-----";
+
+#[cfg(unix)]
+const UNIX_O_NONBLOCK: i32 = {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        0x0004
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6"
+        )
+    ))]
+    {
+        0x0080
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        0x4000
+    }
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "mips",
+            target_arch = "mips32r6",
+            target_arch = "mips64",
+            target_arch = "mips64r6",
+            target_arch = "sparc",
+            target_arch = "sparc64"
+        ))
+    ))]
+    {
+        0o4000
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+        target_os = "linux",
+        target_os = "android"
+    )))]
+    {
+        0x0080
+    }
+};
+
 fn read_bounded_pem_file(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path)
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Avoid blocking on FIFOs/special files before checking `metadata().is_file()`.
+        opts.custom_flags(UNIX_O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
         .map_err(|e| format!("failed to open CA cert file '{}': {e}", path.display()))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("failed to stat CA cert file '{}': {e}", path.display()))?;
-    if !meta.is_file() {
+    if !meta.file_type().is_file() {
         return Err(format!(
             "CA cert path '{}' must be a regular file",
             path.display()
@@ -302,7 +375,100 @@ fn read_bounded_pem_file(path: &Path) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
+fn validate_strict_cert_pem(pem: &[u8]) -> Result<usize, String> {
+    if !pem.is_ascii() {
+        return Err("malformed PEM in CA bundle: contains non-ASCII bytes".into());
+    }
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| "malformed PEM in CA bundle: invalid UTF-8".to_string())?;
+    let mut in_block = false;
+    let mut body_has_bytes = false;
+    let mut saw_padding = false;
+    let mut blocks = 0usize;
+
+    for raw_line in text.split('\n') {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.contains('\r') {
+            return Err("malformed PEM in CA bundle: unexpected carriage return".into());
+        }
+        if !in_block {
+            if line.bytes().all(|b| b == b' ' || b == b'\t') {
+                continue;
+            }
+            if line == PEM_BEGIN_CERT {
+                in_block = true;
+                body_has_bytes = false;
+                saw_padding = false;
+            } else if line == PEM_END_CERT || line.starts_with("-----END ") {
+                return Err(format!(
+                    "malformed PEM in CA bundle: stray end marker {line:?} outside CERTIFICATE block"
+                ));
+            } else if line.starts_with("-----BEGIN ") {
+                return Err(format!(
+                    "malformed PEM in CA bundle: unexpected non-CERTIFICATE PEM block {line:?}"
+                ));
+            } else {
+                return Err(
+                    "malformed PEM in CA bundle: unexpected non-whitespace data outside CERTIFICATE block"
+                        .into(),
+                );
+            }
+        } else if line == PEM_END_CERT {
+            if !body_has_bytes {
+                return Err("malformed PEM in CA bundle: empty CERTIFICATE block".into());
+            }
+            in_block = false;
+            blocks += 1;
+        } else if line == PEM_BEGIN_CERT || line.starts_with("-----BEGIN ") {
+            return Err(
+                "malformed PEM in CA bundle: consecutive/nested BEGIN marker without matching END"
+                    .into(),
+            );
+        } else if line.starts_with("-----END ") {
+            return Err(format!(
+                "malformed PEM in CA bundle: mismatched end marker {line:?}"
+            ));
+        } else {
+            if line.is_empty() {
+                return Err(
+                    "malformed PEM in CA bundle: unexpected blank line inside CERTIFICATE block"
+                        .into(),
+                );
+            }
+            for b in line.bytes() {
+                if b.is_ascii_alphanumeric() || b == b'+' || b == b'/' {
+                    if saw_padding {
+                        return Err(
+                            "malformed PEM in CA bundle: base64 data after '=' padding".into(),
+                        );
+                    }
+                    body_has_bytes = true;
+                } else if b == b'=' {
+                    saw_padding = true;
+                    body_has_bytes = true;
+                } else {
+                    return Err(
+                        "malformed PEM in CA bundle: invalid base64 character inside CERTIFICATE block"
+                            .into(),
+                    );
+                }
+            }
+        }
+    }
+
+    if in_block {
+        return Err("malformed PEM in CA bundle: unclosed CERTIFICATE block".into());
+    }
+    if blocks == 0 {
+        return Err("CA PEM bundle contains no valid certificates".into());
+    }
+    Ok(blocks)
+}
+
 fn append_pem_certs(roots: &mut RootCertStore, pem: &[u8]) -> Result<usize, String> {
+    if pem.is_empty() {
+        return Err("CA PEM bundle is empty".into());
+    }
     if pem.len() > MAX_CA_PEM_BYTES {
         return Err(format!(
             "CA PEM bundle ({} bytes) exceeds maximum allowed size ({} bytes)",
@@ -310,6 +476,7 @@ fn append_pem_certs(roots: &mut RootCertStore, pem: &[u8]) -> Result<usize, Stri
             MAX_CA_PEM_BYTES
         ));
     }
+    let expected_blocks = validate_strict_cert_pem(pem)?;
     let mut added = 0usize;
     for item in CertificateDer::pem_slice_iter(pem) {
         let cert = item.map_err(|e| format!("malformed PEM in CA bundle: {e}"))?;
@@ -318,8 +485,10 @@ fn append_pem_certs(roots: &mut RootCertStore, pem: &[u8]) -> Result<usize, Stri
             .map_err(|e| format!("invalid X.509 certificate in CA bundle: {e}"))?;
         added += 1;
     }
-    if added == 0 {
-        return Err("CA PEM bundle contains no valid certificates".into());
+    if added == 0 || added != expected_blocks {
+        return Err(format!(
+            "malformed PEM in CA bundle: expected {expected_blocks} CERTIFICATE block(s), parsed {added}"
+        ));
     }
     Ok(added)
 }
@@ -934,5 +1103,95 @@ mod tests {
 
         let missing_ca = client_config_for_profile(TlsProfile::OsStrict, None).unwrap_err();
         assert!(missing_ca.contains("--ca-cert"), "{missing_ca}");
+    }
+
+    #[test]
+    fn strict_pem_rejects_duplicate_begin_unclosed_stray_end_and_garbage() {
+        let bundle = generate_mldsa87_self_signed("localhost", &["localhost"], &[]);
+        let valid_str = std::str::from_utf8(&bundle.cert_pem).unwrap();
+
+        let dup_begin = format!("-----BEGIN CERTIFICATE-----\n{valid_str}");
+        assert!(
+            load_root_store_from_pem(dup_begin.as_bytes()).is_err(),
+            "must reject consecutive BEGIN CERTIFICATE markers"
+        );
+
+        let unclosed = format!("{valid_str}-----BEGIN CERTIFICATE-----\n");
+        assert!(load_root_store_from_pem(unclosed.as_bytes()).is_err());
+
+        let stray_before = format!("-----END CERTIFICATE-----\n{valid_str}");
+        let stray_after = format!("{valid_str}-----END CERTIFICATE-----\n");
+        assert!(load_root_store_from_pem(stray_before.as_bytes()).is_err());
+        assert!(load_root_store_from_pem(stray_after.as_bytes()).is_err());
+
+        let non_cert = format!(
+            "{valid_str}-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n"
+        );
+        assert!(load_root_store_from_pem(non_cert.as_bytes()).is_err());
+
+        let mismatched_end = valid_str.replace(
+            "-----END CERTIFICATE-----",
+            "-----END PRIVATE KEY-----",
+        );
+        assert!(load_root_store_from_pem(mismatched_end.as_bytes()).is_err());
+
+        let leading_garbage = format!("leading garbage\n{valid_str}");
+        let trailing_garbage = format!("{valid_str}trailing garbage\n");
+        assert!(load_root_store_from_pem(leading_garbage.as_bytes()).is_err());
+        assert!(load_root_store_from_pem(trailing_garbage.as_bytes()).is_err());
+
+        assert!(
+            load_root_store_from_pem(b"-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n")
+                .is_err()
+        );
+        let blank_inside = valid_str.replacen(
+            "-----BEGIN CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\n\n",
+            1,
+        );
+        assert!(load_root_store_from_pem(blank_inside.as_bytes()).is_err());
+
+        let non_ascii = format!("{valid_str}\u{00e9}\n");
+        assert!(load_root_store_from_pem(non_ascii.as_bytes()).is_err());
+
+        // Positive case: multi-cert bundle with CRLF line endings and blank lines between blocks.
+        let other = generate_mldsa87_self_signed("other", &["other.local"], &[]);
+        let other_str = std::str::from_utf8(&other.cert_pem).unwrap();
+        let multi_crlf = format!("\r\n{valid_str}\r\n \t \r\n{other_str}")
+            .replace("\r\n", "\n")
+            .replace('\n', "\r\n");
+        let store = load_root_store_from_pem(multi_crlf.as_bytes())
+            .expect("valid CRLF multi-cert bundle must load");
+        assert_eq!(store.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_root_store_from_path_rejects_fifo_without_blocking() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let fifo_path = std::env::temp_dir().join(format!(
+            "xtask-tls-fifo-{}-{stamp}.pem",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed with {status}");
+
+        let path_clone = fifo_path.clone();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        thread::spawn(move || {
+            let _ = tx.send(load_root_store_from_path(&path_clone));
+        });
+        let res = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("opening FIFO CA cert must not block");
+        let _ = std::fs::remove_file(&fifo_path);
+        let err = res.expect_err("FIFO CA cert must be rejected");
+        assert!(err.contains("must be a regular file"), "{err}");
     }
 }

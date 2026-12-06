@@ -24,11 +24,11 @@ use rustls::ClientConfig;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, Shutdown, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vfs::{BoxFuture, Cred, Filesystem};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -90,6 +90,13 @@ const MAX_HEADER_LINE_BYTES: usize = 64 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 512;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const IO_TIMEOUT: Duration = Duration::from_secs(60);
+const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
+const MIRROR_ONLY_TLS_FLAGS: [&str; 4] = [
+    "--src-tls-profile",
+    "--src-ca-cert",
+    "--dst-tls-profile",
+    "--dst-ca-cert",
+];
 
 impl NativeOciTransport {
     pub fn new(base_url: &str, auth: NativeAuth) -> Result<Self> {
@@ -155,6 +162,7 @@ impl NativeOciTransport {
         let same_origin = scheme == self.base_scheme
             && hosts_match(&host, &self.base_host)
             && port == self.base_port;
+        let mut has_auth_header = false;
         for (k, v) in headers {
             if !is_valid_header_name(k)
                 || k.eq_ignore_ascii_case("host")
@@ -165,8 +173,11 @@ impl NativeOciTransport {
             if !same_origin && is_cross_origin_restricted_header(k) {
                 return Err(Errno::EACCES);
             }
-            if scheme == Scheme::Http && !is_loopback_host(&host) && is_sensitive_auth_header(k) {
-                return Err(Errno::EACCES);
+            if is_sensitive_auth_header(k) {
+                has_auth_header = true;
+                if scheme == Scheme::Http && !is_loopback_host(&host) {
+                    return Err(Errno::EACCES);
+                }
             }
         }
 
@@ -191,10 +202,20 @@ impl NativeOciTransport {
 
         match scheme {
             Scheme::Http => {
-                let mut stream = connect_tcp(&host, port)?;
-                let reply = round_trip_http(&mut stream, method, req.as_bytes(), body)?;
+                let require_loopback = is_loopback_host(&host)
+                    || has_auth_header
+                    || (same_origin && self.auth.has_credentials());
+                let deadline = Instant::now() + CONNECT_TIMEOUT;
+                let mut stream = connect_tcp_with_deadline(
+                    &host,
+                    port,
+                    deadline,
+                    require_loopback,
+                    Some(IO_TIMEOUT),
+                )?;
+                let reply = round_trip_http(&mut stream, method, req.as_bytes(), body);
                 let _ = stream.shutdown(Shutdown::Both);
-                Ok(reply)
+                reply
             }
             Scheme::Https => {
                 let tls_cfg = match &self.tls_config {
@@ -202,50 +223,229 @@ impl NativeOciTransport {
                     None => tls::third_party_tls_config(None).map_err(|_| Errno::EIO)?,
                 };
                 let server_name = tls::parse_server_name(&host).map_err(|_| Errno::EINVAL)?;
-                let tcp = connect_tcp(&host, port)?;
+                let deadline = Instant::now() + CONNECT_TIMEOUT;
+                let tcp = connect_tcp_with_deadline(&host, port, deadline, false, None)?;
                 let conn =
                     rustls::ClientConnection::new(tls_cfg, server_name).map_err(|_| Errno::EIO)?;
                 let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
-                while tls_stream.conn.is_handshaking() {
-                    tls_stream
-                        .conn
-                        .complete_io(&mut tls_stream.sock)
-                        .map_err(|e| {
-                            if e.kind() == ErrorKind::InvalidData {
-                                Errno::EACCES
-                            } else {
-                                Errno::ENOTCONN
-                            }
-                        })?;
-                }
-                let reply = round_trip_http(&mut tls_stream, method, req.as_bytes(), body)?;
-                // Graceful TLS shutdown: emit close_notify without blocking on peer EOF.
-                tls_stream.conn.send_close_notify();
-                while tls_stream.conn.wants_write() {
-                    if tls_stream.conn.write_tls(&mut tls_stream.sock).is_err() {
-                        break;
-                    }
-                }
-                let _ = tls_stream.sock.flush();
-                let _ = tls_stream.sock.shutdown(Shutdown::Both);
-                Ok(reply)
+                complete_tls_handshake_with_deadline(&mut tls_stream, deadline)?;
+                let reply = round_trip_http(&mut tls_stream, method, req.as_bytes(), body);
+                // Always emit best-effort close_notify even if HTTP parsing failed on a healthy
+                // TLS stream, so peers reading to EOF do not observe unexpected truncation.
+                shutdown_tls_stream(&mut tls_stream);
+                reply
             }
         }
     }
 }
 
-fn connect_tcp(host: &str, port: u16) -> vfs::Result<TcpStream> {
-    let addrs = (host, port)
-        .to_socket_addrs()
-        .map_err(|_| Errno::ENOTCONN)?;
+fn remaining_until(deadline: Instant) -> Option<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+}
+
+fn resolve_socket_addrs_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> vfs::Result<Vec<SocketAddr>> {
+    let rem = remaining_until(deadline).ok_or(Errno::ETIMEDOUT)?;
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let host_owned = host.to_string();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let res = (host_owned.as_str(), port)
+            .to_socket_addrs()
+            .map(Iterator::collect::<Vec<_>>);
+        let _ = tx.send(res);
+    });
+    match rx.recv_timeout(rem) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(_)) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(Errno::ENOTCONN),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(Errno::ETIMEDOUT),
+    }
+}
+
+fn verify_loopback_peer_addr(peer: std::io::Result<SocketAddr>) -> vfs::Result<()> {
+    let addr = peer.map_err(|_| Errno::EACCES)?;
+    if !is_loopback_ip(addr.ip()) {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
+fn connect_tcp_addrs_with_deadline(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    require_loopback: bool,
+    post_connect_timeout: Option<Duration>,
+) -> vfs::Result<TcpStream> {
+    if addrs.is_empty() {
+        return Err(Errno::ENOTCONN);
+    }
+    if require_loopback && addrs.iter().any(|a| !is_loopback_ip(a.ip())) {
+        return Err(Errno::EACCES);
+    }
+    let mut timed_out = false;
     for addr in addrs {
-        if let Ok(stream) = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
-            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
-            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            return Ok(stream);
+        let rem = remaining_until(deadline).ok_or(Errno::ETIMEDOUT)?;
+        match TcpStream::connect_timeout(addr, rem) {
+            Ok(stream) => {
+                if require_loopback {
+                    verify_loopback_peer_addr(stream.peer_addr())?;
+                }
+                if let Some(io_timeout) = post_connect_timeout {
+                    stream
+                        .set_read_timeout(Some(io_timeout))
+                        .map_err(|_| Errno::EIO)?;
+                    stream
+                        .set_write_timeout(Some(io_timeout))
+                        .map_err(|_| Errno::EIO)?;
+                }
+                return Ok(stream);
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                timed_out = true;
+            }
+            Err(_) => {}
         }
     }
-    Err(Errno::ENOTCONN)
+    if timed_out || remaining_until(deadline).is_none() {
+        Err(Errno::ETIMEDOUT)
+    } else {
+        Err(Errno::ENOTCONN)
+    }
+}
+
+fn connect_tcp_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    require_loopback: bool,
+    post_connect_timeout: Option<Duration>,
+) -> vfs::Result<TcpStream> {
+    let addrs = resolve_socket_addrs_with_deadline(host, port, deadline)?;
+    connect_tcp_addrs_with_deadline(&addrs, deadline, require_loopback, post_connect_timeout)
+}
+
+fn complete_tls_handshake_with_deadline(
+    tls_stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    deadline: Instant,
+) -> vfs::Result<()> {
+    // Drive write_tls / read_tls one syscall per iteration instead of `complete_io`'s internal
+    // loop so intermittent slow-drip progress cannot keep resetting socket timeouts past `deadline`.
+    while tls_stream.conn.is_handshaking() {
+        let rem = remaining_until(deadline).ok_or(Errno::ETIMEDOUT)?;
+        let sock_timeout = rem.max(Duration::from_micros(1));
+        if tls_stream.conn.wants_write() {
+            tls_stream
+                .sock
+                .set_write_timeout(Some(sock_timeout))
+                .map_err(|_| Errno::EIO)?;
+            match tls_stream.conn.write_tls(&mut tls_stream.sock) {
+                Ok(0) => return Err(Errno::ENOTCONN),
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                    if remaining_until(deadline).is_none() {
+                        return Err(Errno::ETIMEDOUT);
+                    }
+                }
+                Err(_) => return Err(Errno::ENOTCONN),
+            }
+            continue;
+        }
+        if !tls_stream.conn.wants_read() {
+            break;
+        }
+        tls_stream
+            .sock
+            .set_read_timeout(Some(sock_timeout))
+            .map_err(|_| Errno::EIO)?;
+        match tls_stream.conn.read_tls(&mut tls_stream.sock) {
+            Ok(0) => return Err(Errno::ENOTCONN),
+            Ok(_) => {
+                if tls_stream.conn.process_new_packets().is_err() {
+                    if let Some(alert_rem) = remaining_until(deadline) {
+                        let alert_to = alert_rem
+                            .min(TLS_SHUTDOWN_TIMEOUT)
+                            .max(Duration::from_micros(1));
+                        let _ = tls_stream.sock.set_write_timeout(Some(alert_to));
+                        while tls_stream.conn.wants_write() {
+                            match tls_stream.conn.write_tls(&mut tls_stream.sock) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                    }
+                    return Err(Errno::EACCES);
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if remaining_until(deadline).is_none() {
+                    return Err(Errno::ETIMEDOUT);
+                }
+            }
+            Err(_) => return Err(Errno::ENOTCONN),
+        }
+    }
+    // Flush any remaining client handshake flight (e.g. TLS 1.3 Finished) under the same deadline.
+    while tls_stream.conn.wants_write() {
+        let rem = remaining_until(deadline).ok_or(Errno::ETIMEDOUT)?;
+        let sock_timeout = rem.max(Duration::from_micros(1));
+        tls_stream
+            .sock
+            .set_write_timeout(Some(sock_timeout))
+            .map_err(|_| Errno::EIO)?;
+        match tls_stream.conn.write_tls(&mut tls_stream.sock) {
+            Ok(0) => return Err(Errno::ENOTCONN),
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {
+                if remaining_until(deadline).is_none() {
+                    return Err(Errno::ETIMEDOUT);
+                }
+            }
+            Err(_) => return Err(Errno::ENOTCONN),
+        }
+    }
+    // Restore normal HTTP I/O timeouts once the TLS handshake completes.
+    tls_stream
+        .sock
+        .set_read_timeout(Some(IO_TIMEOUT))
+        .map_err(|_| Errno::EIO)?;
+    tls_stream
+        .sock
+        .set_write_timeout(Some(IO_TIMEOUT))
+        .map_err(|_| Errno::EIO)?;
+    Ok(())
+}
+
+fn shutdown_tls_stream(
+    tls_stream: &mut rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+) {
+    let _ = tls_stream
+        .sock
+        .set_write_timeout(Some(TLS_SHUTDOWN_TIMEOUT));
+    tls_stream.conn.send_close_notify();
+    while tls_stream.conn.wants_write() {
+        match tls_stream.conn.write_tls(&mut tls_stream.sock) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    let _ = tls_stream.sock.flush();
+    let _ = tls_stream.sock.shutdown(Shutdown::Write);
 }
 
 fn round_trip_http<S: Read + Write>(
@@ -395,6 +595,7 @@ fn is_sensitive_auth_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("authorization")
         || name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case("x-process-token")
+        || name.eq_ignore_ascii_case("cookie")
 }
 
 fn is_cross_origin_restricted_header(name: &str) -> bool {
@@ -405,6 +606,15 @@ fn hosts_match(a: &str, b: &str) -> bool {
     let na = a.strip_suffix('.').unwrap_or(a);
     let nb = b.strip_suffix('.').unwrap_or(b);
     na.eq_ignore_ascii_case(nb)
+}
+
+fn is_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback(),
+        IpAddr::V6(v6) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+    }
 }
 
 /// Returns `true` only for loopback hosts (`localhost`, `127.0.0.0/8`, `::1`,
@@ -421,13 +631,7 @@ fn is_loopback_host(host: &str) -> bool {
     {
         return true;
     }
-    match trimmed.parse::<IpAddr>() {
-        Ok(IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
-    }
+    trimmed.parse::<IpAddr>().is_ok_and(is_loopback_ip)
 }
 
 fn format_host_header(scheme: Scheme, host: &str, port: u16) -> String {
@@ -443,9 +647,18 @@ fn format_host_header(scheme: Scheme, host: &str, port: u16) -> String {
     }
 }
 
+fn strip_ascii_scheme_prefix<'a>(url: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    let head = url.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix) {
+        url.get(prefix.len()..)
+    } else {
+        None
+    }
+}
+
 fn has_http_or_https_scheme(url: &str) -> bool {
-    (url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://"))
-        || (url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://"))
+    strip_ascii_scheme_prefix(url, b"http://").is_some()
+        || strip_ascii_scheme_prefix(url, b"https://").is_some()
 }
 
 impl OciTransport for NativeOciTransport {
@@ -478,12 +691,15 @@ fn parse_http_url(url: &str) -> Result<(Scheme, String, u16, String)> {
     if url.is_empty() || url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'#') {
         return Err(format!("invalid characters in URL {url:?}").into());
     }
-    let (scheme, rest) = if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        (Scheme::Https, &url[8..])
-    } else if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        (Scheme::Http, &url[7..])
+    let (scheme, rest) = if let Some(rest) = strip_ascii_scheme_prefix(url, b"https://") {
+        (Scheme::Https, rest)
+    } else if let Some(rest) = strip_ascii_scheme_prefix(url, b"http://") {
+        (Scheme::Http, rest)
     } else {
-        return Err(format!("only http:// and https:// URLs are supported by xtask oci (got {url})").into());
+        return Err(
+            format!("only http:// and https:// URLs are supported by xtask oci (got {url})")
+                .into(),
+        );
     };
     let (authority, path) = match rest.find(['/', '?']) {
         Some(idx) if rest.as_bytes()[idx] == b'/' => (&rest[..idx], rest[idx..].to_string()),
@@ -735,10 +951,38 @@ fn get_unique_opt<'a>(
     Ok(vals.first().map(String::as_str))
 }
 
+fn reject_mirror_only_tls_flags(
+    subcommand: &str,
+    opts: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    if subcommand == "mirror" {
+        return Ok(());
+    }
+    for flag in MIRROR_ONLY_TLS_FLAGS {
+        if opts.contains_key(flag) {
+            return Err(format!(
+                "option {flag} is only valid for 'oci mirror', not 'oci {subcommand}' (use --tls-profile / --ca-cert)"
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
 fn parse_tls_options(
     opts: &BTreeMap<String, Vec<String>>,
     prefix: &str,
 ) -> Result<(TlsProfile, Option<PathBuf>)> {
+    if prefix.is_empty() {
+        for flag in MIRROR_ONLY_TLS_FLAGS {
+            if opts.contains_key(flag) {
+                return Err(format!(
+                    "option {flag} is only valid for 'oci mirror' (use --tls-profile / --ca-cert)"
+                )
+                .into());
+            }
+        }
+    }
     let profile_flag = format!("--{prefix}tls-profile");
     let ca_flag = format!("--{prefix}ca-cert");
     let raw_profile = match get_unique_opt(opts, &profile_flag)? {
@@ -797,6 +1041,18 @@ pub fn run(args: Vec<String>) -> Result<()> {
     }
 
     let opts = parse_cli_opts(rest)?;
+    if matches!(
+        sub.as_str(),
+        "push-snapshot"
+            | "pull-snapshot"
+            | "import-tar"
+            | "export-tar"
+            | "push-tar"
+            | "sign"
+            | "verify"
+    ) {
+        reject_mirror_only_tls_flags(sub, &opts)?;
+    }
 
     let get = |k: &str| opts.get(k).and_then(|v| v.first()).map(String::as_str);
     let req = |k: &str| get(k).ok_or_else(|| format!("missing required option {k}"));
@@ -1646,5 +1902,262 @@ mod tests {
         );
         let _ = fs::remove_file(&ca_path);
         assert!(cli_transport.is_ok(), "expected os-strict --ca-cert build to succeed");
+    }
+
+    #[test]
+    fn cleartext_loopback_peer_addr_and_resolved_addrs_verified() {
+        for good in ["127.0.0.1", "127.200.1.2", "::1", "::ffff:127.0.0.1"] {
+            let ip: IpAddr = good.parse().unwrap();
+            assert!(is_loopback_ip(ip), "expected loopback for {good}");
+            assert!(verify_loopback_peer_addr(Ok(SocketAddr::new(ip, 5000))).is_ok());
+        }
+        for bad in [
+            "0.0.0.0",
+            "10.0.0.1",
+            "93.184.216.34",
+            "::",
+            "2001:db8::1",
+            "::ffff:10.0.0.1",
+            "::127.0.0.1",
+        ] {
+            let ip: IpAddr = bad.parse().unwrap();
+            assert!(!is_loopback_ip(ip), "expected non-loopback for {bad}");
+            assert_eq!(
+                verify_loopback_peer_addr(Ok(SocketAddr::new(ip, 5000))).unwrap_err(),
+                Errno::EACCES
+            );
+        }
+        assert_eq!(
+            verify_loopback_peer_addr(Err(std::io::Error::other("no peer"))).unwrap_err(),
+            Errno::EACCES
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let lo_addr = listener.local_addr().unwrap();
+        let remote_addr: SocketAddr = "93.184.216.34:5000".parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert_eq!(
+            connect_tcp_addrs_with_deadline(&[lo_addr, remote_addr], deadline, true, None)
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        let accept = std::thread::spawn(move || listener.accept().unwrap());
+        let sock = connect_tcp_addrs_with_deadline(
+            &[lo_addr],
+            deadline,
+            true,
+            Some(IO_TIMEOUT),
+        )
+        .expect("pure loopback connect must succeed");
+        assert!(is_loopback_ip(sock.peer_addr().unwrap().ip()));
+        assert_eq!(sock.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        assert_eq!(sock.write_timeout().unwrap(), Some(IO_TIMEOUT));
+        drop(sock);
+        let _ = accept.join().unwrap();
+    }
+
+    #[test]
+    fn connection_and_tls_handshake_enforce_single_overall_deadline() {
+        let expired = Instant::now() - Duration::from_millis(1);
+        let addrs: Vec<SocketAddr> = vec![
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        ];
+        assert_eq!(
+            connect_tcp_addrs_with_deadline(&addrs, expired, false, None).unwrap_err(),
+            Errno::ETIMEDOUT
+        );
+        assert_eq!(
+            resolve_socket_addrs_with_deadline("127.0.0.1", 443, expired).unwrap_err(),
+            Errno::ETIMEDOUT
+        );
+
+        // Slow-drip server sending 1 byte of a TLS record header/body periodically must NOT
+        // keep `complete_tls_handshake_with_deadline` alive past the single overall deadline.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+            let mut sink = [0u8; 2048];
+            let _ = sock.read(&mut sink);
+            // Valid TLS record header advertising 512 bytes of handshake payload, then drip 1 byte
+            // every 15ms so individual reads keep making progress while handshake never finishes.
+            let header = [0x16u8, 0x03, 0x03, 0x02, 0x00];
+            if sock.write_all(&header).is_err() {
+                return;
+            }
+            let _ = sock.flush();
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(15));
+                if sock.write_all(&[0x00]).is_err() {
+                    break;
+                }
+                let _ = sock.flush();
+            }
+        });
+
+        let tcp = TcpStream::connect(addr).unwrap();
+        let client_tls = tls::third_party_tls_config(None).unwrap();
+        let server_name = tls::parse_server_name("127.0.0.1").unwrap();
+        let conn = rustls::ClientConnection::new(client_tls, server_name).unwrap();
+        let mut tls_stream = rustls::StreamOwned::new(conn, tcp);
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(120);
+        let err = complete_tls_handshake_with_deadline(&mut tls_stream, deadline).unwrap_err();
+        let elapsed = start.elapsed();
+        drop(tls_stream);
+        let _ = server.join();
+        assert_eq!(err, Errno::ETIMEDOUT, "expected ETIMEDOUT on slow-drip TLS handshake");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "handshake exceeded overall deadline despite slow-drip peer: {elapsed:?}"
+        );
+
+        // Positive case: successful handshake restores normal IO_TIMEOUT on the socket.
+        let bundle = tls::test_certs::generate_mldsa87_self_signed(
+            "localhost",
+            &["localhost"],
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        );
+        let srv_cfg =
+            tls::os_strict_server_config(vec![bundle.cert_der.clone()], bundle.key_der).unwrap();
+        let ok_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let ok_addr = ok_listener.local_addr().unwrap();
+        let ok_srv = std::thread::spawn(move || {
+            let (tcp, _) = ok_listener.accept().unwrap();
+            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            while tls.conn.is_handshaking() {
+                let _ = tls.conn.complete_io(&mut tls.sock);
+            }
+            let mut buf = [0u8; 8];
+            let _ = tls.read(&mut buf);
+        });
+        let ok_tcp = TcpStream::connect(ok_addr).unwrap();
+        let ok_cli = tls::os_strict_tls_config_from_pem(&bundle.cert_pem).unwrap();
+        let ok_conn =
+            rustls::ClientConnection::new(ok_cli, tls::parse_server_name("127.0.0.1").unwrap())
+                .unwrap();
+        let mut ok_stream = rustls::StreamOwned::new(ok_conn, ok_tcp);
+        complete_tls_handshake_with_deadline(&mut ok_stream, Instant::now() + Duration::from_secs(5))
+            .expect("loopback TLS handshake should succeed");
+        assert_eq!(ok_stream.sock.read_timeout().unwrap(), Some(IO_TIMEOUT));
+        assert_eq!(ok_stream.sock.write_timeout().unwrap(), Some(IO_TIMEOUT));
+        shutdown_tls_stream(&mut ok_stream);
+        let _ = ok_srv.join();
+    }
+
+    #[test]
+    fn https_sends_close_notify_even_on_http_parse_error() {
+        let bundle = tls::test_certs::generate_mldsa87_self_signed(
+            "localhost",
+            &["localhost"],
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+        );
+        let srv_cfg =
+            tls::os_strict_server_config(vec![bundle.cert_der.clone()], bundle.key_der).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+            let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            let mut tls = rustls::StreamOwned::new(conn, tcp);
+            while tls.conn.is_handshaking() {
+                tls.conn.complete_io(&mut tls.sock).unwrap();
+            }
+            let mut reader = BufReader::new(&mut tls);
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).unwrap();
+                if n == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            drop(reader);
+            // Send invalid HTTP status line over an otherwise healthy TLS 1.3 connection.
+            tls.write_all(b"NOT_HTTP_RESPONSE\r\n").unwrap();
+            tls.flush().unwrap();
+            let mut eof_buf = [0u8; 8];
+            let eof_res = tls.read(&mut eof_buf);
+            tls.conn.send_close_notify();
+            let _ = tls.conn.complete_io(&mut tls.sock);
+            eof_res
+        });
+
+        let client_tls = tls::os_strict_tls_config_from_pem(&bundle.cert_pem).unwrap();
+        let transport = NativeOciTransport::new(
+            &format!("https://127.0.0.1:{port}"),
+            NativeAuth::default(),
+        )
+        .unwrap()
+        .with_tls_config(client_tls);
+        let err = transport.execute("GET", "/v2/", &[], &[]).unwrap_err();
+        assert_eq!(err, Errno::EIO);
+
+        let eof_res = server.join().unwrap();
+        assert_eq!(
+            eof_res.expect("peer must receive clean TLS close_notify instead of UnexpectedEof"),
+            0
+        );
+    }
+
+    #[test]
+    fn rejects_misplaced_mirror_tls_flags_on_single_registry_commands() {
+        for sub in [
+            "push-snapshot",
+            "pull-snapshot",
+            "import-tar",
+            "export-tar",
+            "push-tar",
+            "sign",
+            "verify",
+        ] {
+            for flag in MIRROR_ONLY_TLS_FLAGS {
+                let err = run(sv(&[sub, flag, "os-strict"])).unwrap_err().to_string();
+                assert!(
+                    err.contains(flag) && err.contains("oci mirror"),
+                    "sub={sub} flag={flag}: unexpected err={err}"
+                );
+                let eq_err = run(sv(&[sub, &format!("{flag}=os-strict")]))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    eq_err.contains(flag) && eq_err.contains("oci mirror"),
+                    "sub={sub} flag={flag}=...: unexpected err={eq_err}"
+                );
+            }
+        }
+        for flag in MIRROR_ONLY_TLS_FLAGS {
+            let opts = parse_cli_opts(&sv(&[flag, "os-strict"])).unwrap();
+            assert!(
+                parse_tls_options(&opts, "").is_err(),
+                "parse_tls_options with empty prefix must reject {flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn scheme_parsing_handles_multibyte_utf8_without_panicking() {
+        for weird in [
+            "éééé://example.com/v2/",
+            "https:é/example.com/v2/",
+            "http:/é/example.com/v2/",
+            "🦀🦀🦀://example.com/v2/",
+            "aééééé",
+            "http://é",
+        ] {
+            let has = has_http_or_https_scheme(weird);
+            if weird == "http://é" {
+                assert!(has);
+                let (scheme, host, port, path) = parse_http_url(weird).unwrap();
+                assert_eq!((scheme, host.as_str(), port, path.as_str()), (Scheme::Http, "é", 80, "/"));
+            } else {
+                assert!(!has, "expected false for {weird:?}");
+                assert!(parse_http_url(weird).is_err(), "expected Err for {weird:?}");
+            }
+        }
     }
 }

@@ -1197,7 +1197,7 @@ async fn run_native_tcp_stream(
     tls_config: Option<Arc<rustls::ClientConfig>>,
     connect_timeout_ms: u64,
     quota: NetQuota,
-    mut cmd_rx: mpsc::UnboundedReceiver<TcpCmd>,
+    cmd_rx: mpsc::UnboundedReceiver<TcpCmd>,
     evt_tx: mpsc::UnboundedSender<TcpEvent>,
     notify: Arc<Notify>,
 ) {
@@ -1392,6 +1392,18 @@ async fn run_native_tcp_stream(
     // 3. Full-duplex credit-gated TCP/TLS pump with multiplexed non-blocking reads, writes,
     //    ciphertext flushing, half-close, rate-pacing, idle timeout, lifetime cap, and combined
     //    TX+RX byte cap!
+    run_stream_pump(io_stream, is_tls, quota, cmd_rx, send_evt).await;
+}
+
+async fn run_stream_pump<S>(
+    io_stream: S,
+    is_tls: bool,
+    quota: NetQuota,
+    mut cmd_rx: mpsc::UnboundedReceiver<TcpCmd>,
+    send_evt: impl Fn(TcpEvent),
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let (mut tcp_read, mut tcp_write) = tokio::io::split(io_stream);
     let mut client_rx_credit: u32 = NET_INITIAL_WINDOW_BYTES;
     let mut bytes_sent: u64 = 0;
@@ -1517,6 +1529,10 @@ async fn run_native_tcp_stream(
                     }
                     Ok(StreamWriteStep::Flushed) => {
                         flush_pending = false;
+                        if tx_queue.is_empty() && pending_client_half_close && !client_eof {
+                            pending_client_half_close = false;
+                            shutdown_pending = true;
+                        }
                     }
                     Ok(StreamWriteStep::Wrote(0)) => {
                         close_info = StreamClosed {
@@ -1555,15 +1571,21 @@ async fn run_native_tcp_stream(
                             n as u64,
                         );
                         if tx_queue.is_empty() && pending_client_half_close && !client_eof {
-                            pending_client_half_close = false;
-                            flush_pending = false;
-                            shutdown_pending = true;
+                            if is_tls {
+                                // Drain buffered TLS ciphertext (including any left pending after
+                                // WouldBlock) before issuing close_notify / SHUT_WR.
+                                flush_pending = true;
+                            } else {
+                                pending_client_half_close = false;
+                                flush_pending = false;
+                                shutdown_pending = true;
+                            }
                         } else if tx_queue.is_empty() && is_tls {
                             flush_pending = true;
                         }
                     }
                     Err(e) => {
-                        if shutdown_pending {
+                        if shutdown_pending && !is_tls {
                             shutdown_pending = false;
                             flush_pending = false;
                             client_eof = true;
@@ -1620,8 +1642,7 @@ async fn run_native_tcp_stream(
                     }
                     Some(TcpCmd::HalfClose) => {
                         if !client_eof && !pending_client_half_close && !shutdown_pending {
-                            if tx_queue.is_empty() {
-                                flush_pending = false;
+                            if tx_queue.is_empty() && !flush_pending {
                                 shutdown_pending = true;
                             } else {
                                 pending_client_half_close = true;
@@ -1933,5 +1954,133 @@ mod tests {
             ),
             "expected EOPNOTSUPP/Unsupported for StartTls, got {resp:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn tls_half_close_drain_error_reports_stream_reset_not_clean_close() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        #[derive(Clone, Copy)]
+        enum FailStage {
+            Flush,
+            Shutdown,
+            None,
+        }
+
+        struct MockTlsDrainStream {
+            stage: FailStage,
+            peer_eof_sent: bool,
+            flush_polls: u8,
+            shutdown_polls: u8,
+        }
+
+        impl AsyncRead for MockTlsDrainStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.peer_eof_sent {
+                    self.peer_eof_sent = true;
+                    // Deliver peer EOF cleanly to verify a failed TLS drain is NEVER masked
+                    // as a clean close once `tcp_eof` arrives.
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for MockTlsDrainStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                // Simulate rustls accepting plaintext into its internal buffer while TCP hit
+                // WouldBlock before flushing ciphertext.
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flush_polls += 1;
+                if matches!(self.stage, FailStage::Flush) {
+                    if self.flush_polls == 1 || !self.peer_eof_sent {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TLS ciphertext flush drain failed",
+                    )));
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.shutdown_polls += 1;
+                if matches!(self.stage, FailStage::Shutdown) {
+                    if self.shutdown_polls == 1 || !self.peer_eof_sent {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TLS close_notify shutdown drain failed",
+                    )));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for (stage, expect_err) in [
+            (FailStage::Flush, true),
+            (FailStage::Shutdown, true),
+            (FailStage::None, false),
+        ] {
+            let mock = MockTlsDrainStream {
+                stage,
+                peer_eof_sent: false,
+                flush_polls: 0,
+                shutdown_polls: 0,
+            };
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+            cmd_tx.send(TcpCmd::Write(b"buffered-tls-payload".to_vec())).unwrap();
+            cmd_tx.send(TcpCmd::HalfClose).unwrap();
+
+            let task = tokio::spawn(run_stream_pump(
+                mock,
+                true,
+                NetQuota::default().clamped().unwrap(),
+                cmd_rx,
+                move |e| {
+                    let _ = evt_tx.send(e);
+                },
+            ));
+
+            let mut closed = None;
+            while let Some(evt) = evt_rx.recv().await {
+                if let TcpEvent::Closed(info) = evt {
+                    closed = Some(info);
+                    break;
+                }
+            }
+            drop(cmd_tx);
+            task.await.unwrap();
+            let info = closed.expect("must emit TcpEvent::Closed");
+            if expect_err {
+                assert_eq!(info.errno, Some(Errno::ECONNRESET), "{info:?}");
+                assert_eq!(info.error, Some(NetErrorKind::StreamReset), "{info:?}");
+                assert!(info.message.is_some(), "{info:?}");
+            } else {
+                assert!(info.error.is_none(), "expected clean close, got {info:?}");
+            }
+        }
     }
 }

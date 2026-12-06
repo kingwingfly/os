@@ -4,6 +4,7 @@
 //! - `NativeOciTransport` (`impl os_cowfs::OciTransport` over `/v2/*`)
 //! - `NativeVolumeTransport` (`impl os_cowfs::RemoteVolumeTransport` over `/api/volumes/*`)
 
+pub(crate) use crate::http_client::is_loopback_host;
 use crate::http_client::{HttpClient, ParsedHttpUrl, WsClientConn};
 use abi::Errno;
 use abi::auth_v2::{
@@ -35,29 +36,13 @@ pub struct DerivedAttemptCred {
     pub monotonic_deadline: Instant,
 }
 
-/// Returns `true` ONLY when `host` identifies a strictly local loopback interface
-/// (`localhost`, `127.0.0.0/8`, `::1`, or IPv4-mapped loopback `::ffff:127.x.x.x`).
-///
 /// Reusable bootstrap tokens, host proofs, and `X-Process-Token` credentials MUST NEVER be
 /// transmitted over cleartext HTTP/WS to a non-loopback host (`BOOT-R2-P1-15`). Remote control
 /// planes MUST use `https://` / `wss://` (native TLS 1.3) or terminate TLS at a local loopback
-/// proxy.
-pub(crate) fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .trim_end_matches('.');
-    if trimmed.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    match trimmed.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
-        Ok(std::net::IpAddr::V6(v6)) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-        Err(_) => false,
-    }
+/// proxy. Connected socket `peer_addr().ip()` is additionally verified in [`HttpClient`] before
+/// sending any cleartext bytes.
+fn is_non_loopback_err(err: &str) -> bool {
+    err.contains("non-loopback") || err.contains("verified loopback peer_addr")
 }
 
 /// Persisted node enrollment state stored at `$STATE/kubelet/enrollment.json` (`0600`).
@@ -174,7 +159,7 @@ pub struct NativeServiceAuthClient {
 impl NativeServiceAuthClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         Self {
-            http: HttpClient::default(),
+            http: HttpClient::default().with_loopback_only_cleartext(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
         }
     }
@@ -436,6 +421,7 @@ impl HttpClusterClient {
                 timeout: Duration::from_secs(20),
                 max_body_bytes: 8 * 1024 * 1024,
                 tls_config: None,
+                require_loopback_cleartext: true,
             },
             base_url: base_url.into().trim_end_matches('/').to_string(),
             cluster: cluster.into(),
@@ -551,7 +537,14 @@ impl ClusterStore for HttpClusterClient {
                 .http
                 .request("POST", &url, &hdrs, &body)
                 .await
-                .map_err(|e| ClusterError::because(Errno::EIO, e))?;
+                .map_err(|e| {
+                    let errno = if is_non_loopback_err(&e) {
+                        Errno::EACCES
+                    } else {
+                        Errno::EIO
+                    };
+                    ClusterError::because(errno, e)
+                })?;
 
             if (200..300).contains(&resp.status) {
                 serde_json::from_slice::<ClusterReply>(&resp.body)
@@ -613,7 +606,7 @@ impl NativeOciTransport {
         instance_id: impl Into<String>,
     ) -> Self {
         Self {
-            http: HttpClient::default(),
+            http: HttpClient::default().with_loopback_only_cleartext(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
             instance_id: instance_id.into(),
@@ -676,7 +669,13 @@ impl OciTransport for NativeOciTransport {
             let resp = http
                 .request(&method_s, &full_url, &hdrs, &body_v)
                 .await
-                .map_err(|_| Errno::EIO)?;
+                .map_err(|e| {
+                    if is_non_loopback_err(&e) {
+                        Errno::EACCES
+                    } else {
+                        Errno::EIO
+                    }
+                })?;
             Ok(OciHttpReply {
                 status: resp.status,
                 headers: resp.headers,
@@ -712,7 +711,7 @@ impl NativeVolumeTransport {
         instance_id: impl Into<String>,
     ) -> Self {
         Self {
-            http: HttpClient::default(),
+            http: HttpClient::default().with_loopback_only_cleartext(),
             base_url: base_url.into().trim_end_matches('/').to_string(),
             token: token.into(),
             instance_id: instance_id.into(),
@@ -782,7 +781,13 @@ impl RemoteVolumeTransport for NativeVolumeTransport {
             let resp = http
                 .request(&method_s, &full_url, &hdrs, &body_v)
                 .await
-                .map_err(|_| Errno::EIO)?;
+                .map_err(|e| {
+                    if is_non_loopback_err(&e) {
+                        Errno::EACCES
+                    } else {
+                        Errno::EIO
+                    }
+                })?;
             let content_length = resp
                 .header("Content-Length")
                 .and_then(|s| s.parse::<u64>().ok());
@@ -1395,9 +1400,18 @@ mod tests {
         ws.close().await;
 
         // Smoke-check builders on OCI and volume transports compile & set tls_config.
-        let _oci = NativeOciTransport::new(&base_url, "tok", "inst")
+        let oci = NativeOciTransport::new(&base_url, "tok", "inst")
             .with_tls_config(Arc::clone(&cli_cfg));
-        let _vol = NativeVolumeTransport::new(&base_url, "tok", "inst").with_tls_config(cli_cfg);
+        let vol = NativeVolumeTransport::new(&base_url, "tok", "inst").with_tls_config(cli_cfg);
+        assert!(auth.http.require_loopback_cleartext);
+        assert!(cluster.http.require_loopback_cleartext);
+        assert!(oci.http.require_loopback_cleartext);
+        assert!(vol.http.require_loopback_cleartext);
+        assert!(!is_loopback_host("localhost.."));
+        assert!(!is_loopback_host("[::1"));
+        assert!(!is_loopback_host("::ffff:10.0.0.1"));
+        assert!(is_loopback_host("localhost."));
+        assert!(is_loopback_host("[::ffff:127.0.0.1]"));
 
         srv.await.unwrap();
     }
