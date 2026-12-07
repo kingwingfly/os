@@ -8457,7 +8457,7 @@ impl Kernel {
                 let _ = resolved.file.close().await;
                 drain_releases(&vfs);
                 // Execute-only (`0o111`) remote CloudFs probe stub cannot be executed as snapshot local bytes.
-                if fs_id == *cloud_mount.id()
+                if resolved.pin.fstype() == vfs::FsType::Cloud
                     && cloud_mount.is_cloud_signed_in()
                     && bytes.as_slice() == WASM_HEADER_STUB
                 {
@@ -10924,7 +10924,10 @@ impl Kernel {
                     return Err(Errno::EISDIR.into());
                 }
             }
-            if pin.fstype() == vfs::FsType::Cloud && cloud_mount.is_cloud_signed_in() {
+            if pin.fstype() == vfs::FsType::Cloud
+                && pin.fs().id() == cloud_mount.id()
+                && cloud_mount.is_cloud_signed_in()
+            {
                 use vfs::cloud_http::PageTarget;
                 let canonical = cloud_mount
                     .canonical_cloud_path(node)
@@ -11016,7 +11019,10 @@ impl Kernel {
             {
                 return Err(Errno::EINVAL.into());
             }
-            if pin.fstype() == vfs::FsType::Cloud && cloud_mount.is_cloud_signed_in() {
+            if pin.fstype() == vfs::FsType::Cloud
+                && pin.fs().id() == cloud_mount.id()
+                && cloud_mount.is_cloud_signed_in()
+            {
                 let canonical = cloud_mount
                     .canonical_cloud_path(node)
                     .ok_or(Errno::ESTALE)?;
