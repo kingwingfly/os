@@ -19,6 +19,55 @@ pub fn error_response(message: &str, status: u16) -> Result<Response> {
     Ok(Response::from_json(&json!({"error":message}))?.with_status(status))
 }
 
+#[derive(Clone)]
+struct SecondaryReadAuth {
+    do_name: String,
+    sysroot_id: String,
+    claim_generation: u64,
+    auth_raw: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn secondary_read_grant(
+    env: &Env,
+    sec: &SecondaryReadAuth,
+    cookie: Option<&str>,
+    proc: Option<&str>,
+    instance: Option<&str>,
+    release: Option<&str>,
+    path_and_query: &str,
+) -> Result<Response> {
+    let headers = Headers::new();
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
+    }
+    if let Some(proc) = proc {
+        headers.set("X-Process-Token", proc)?;
+    }
+    if let Some(instance) = instance {
+        headers.set("X-OS-Instance", instance)?;
+    }
+    if let Some(release) = release {
+        headers.set("X-OS-Release", release)?;
+    }
+    headers.set("X-OS-Sysroot", &sec.sysroot_id)?;
+    headers.set(crate::tenancy::HDR_INTERNAL_SYSROOT, &sec.sysroot_id)?;
+    headers.set(
+        crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+        &sec.claim_generation.to_string(),
+    )?;
+    headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &sec.auth_raw)?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Get);
+    init.with_headers(headers);
+    let url = format!("https://authority{path_and_query}");
+    env.durable_object("AUTHORITY")?
+        .id_from_name(&sec.do_name)?
+        .get_stub()?
+        .fetch_with_request(Request::new_with_init(&url, &init)?)
+        .await
+}
+
 /// Ask the authority, as the client whose session cookie is `cookie`, for the process whose
 /// token is `proc`, if a process's request it is.
 #[allow(clippy::too_many_arguments)]
@@ -270,15 +319,62 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
     }
     let token = param(&req, "token")?;
     let query = format!("path={}", encode(&param(&req, "path")?));
+    let mut secondary_auth: Option<SecondaryReadAuth> = None;
     let grant: serde_json::Value = if token.is_empty() {
-        let mut grant = authority(
-            env,
-            &req,
-            Method::Get,
-            &format!("/internal/read?{query}"),
-            None,
-        )
-        .await?;
+        let mut grant = if let Some(raw_sr) = req
+            .headers()
+            .get("X-OS-Sysroot")?
+            .filter(|s| !s.trim().is_empty())
+        {
+            let sysroot_id = match crate::cloudfs_claims::validate_explicit_sysroot(Some(&raw_sr)) {
+                Ok(id) => id.to_owned(),
+                Err(err) => return crate::cloudfs_claims::header_error_response(err),
+            };
+            let expected_gen = match crate::requested_sysroot_generation(&req)? {
+                Ok(g) => g,
+                Err(resp) => return Ok(resp),
+            };
+            let proc_tok = req.headers().get("X-Process-Token")?;
+            let (auth, auth_raw, verified_gen) = match crate::authorize_sysroot_edge(
+                env,
+                &req,
+                &sysroot_id,
+                expected_gen,
+                proc_tok.as_deref(),
+            )
+            .await?
+            {
+                Ok(ok) => ok,
+                Err(resp) => return Ok(resp),
+            };
+            let sec = SecondaryReadAuth {
+                do_name: auth.do_name,
+                sysroot_id: auth.sysroot_id,
+                claim_generation: verified_gen,
+                auth_raw,
+            };
+            let resp = secondary_read_grant(
+                env,
+                &sec,
+                req.headers().get("Cookie")?.as_deref(),
+                proc_tok.as_deref(),
+                req.headers().get("X-OS-Instance")?.as_deref(),
+                req.headers().get("X-OS-Release")?.as_deref(),
+                &format!("/internal/read?{query}"),
+            )
+            .await?;
+            secondary_auth = Some(sec);
+            resp
+        } else {
+            authority(
+                env,
+                &req,
+                Method::Get,
+                &format!("/internal/read?{query}"),
+                None,
+            )
+            .await?
+        };
         if grant.status_code() >= 400 {
             return Ok(grant);
         }
@@ -367,6 +463,7 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
             complete: true,
             chunks: grant.chunks.iter().cloned().collect(),
             file: grant.file.clone(),
+            secondary: secondary_auth,
         };
         let bytes = Response::from_body(ResponseBody::Stream(if grant.chunk_size == 0 {
             crate::cloud_data::extent_stream(env, grant.extents, 0, grant.size)?
@@ -419,6 +516,7 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
         complete: grant.state == "complete",
         chunks: grant.chunks.iter().cloned().collect(),
         file: grant.file.clone(),
+        secondary: secondary_auth,
     };
     if let Err(e) = crate::resources::request_io(env, &req, false, length).await {
         return crate::resources::refused(e);
@@ -446,6 +544,7 @@ struct Reader {
     complete: bool,
     /// Committed chunks: index to R2 key.
     chunks: HashMap<u64, String>,
+    secondary: Option<SecondaryReadAuth>,
 }
 impl Reader {
     /// Bytes `start..=end`, read chunk by chunk as the client consumes them, as a stream of
@@ -513,17 +612,30 @@ impl Reader {
     }
     /// Ask the authority again which chunks are committed.
     async fn refresh(&mut self) -> Result<()> {
-        let mut grant = authority_as(
-            &self.env,
-            self.cookie.as_deref(),
-            self.proc.as_deref(),
-            self.instance.as_deref(),
-            None,
-            Method::Get,
-            &format!("/internal/read?{}", self.query),
-            None,
-        )
-        .await?;
+        let mut grant = if let Some(ref sec) = self.secondary {
+            secondary_read_grant(
+                &self.env,
+                sec,
+                self.cookie.as_deref(),
+                self.proc.as_deref(),
+                self.instance.as_deref(),
+                None,
+                &format!("/internal/read?{}", self.query),
+            )
+            .await?
+        } else {
+            authority_as(
+                &self.env,
+                self.cookie.as_deref(),
+                self.proc.as_deref(),
+                self.instance.as_deref(),
+                None,
+                Method::Get,
+                &format!("/internal/read?{}", self.query),
+                None,
+            )
+            .await?
+        };
         if grant.status_code() >= 400 {
             return Err(Error::RustError(
                 "File was removed while it was read".into(),

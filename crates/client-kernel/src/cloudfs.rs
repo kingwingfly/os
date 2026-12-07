@@ -560,11 +560,12 @@ impl CloudMountDriver {
         active_pid: Rc<Cell<Option<u32>>>,
         page_sudo: Rc<Cell<bool>>,
     ) -> Self {
+        let root_gen = connector.claim_generation().unwrap_or(1).max(1);
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
                 ino: 1,
-                generation: 1,
+                generation: root_gen,
             },
             "/".to_string(),
         );
@@ -588,11 +589,12 @@ impl CloudMountDriver {
         sysroot_id: String,
         claim_generation: u64,
     ) -> Rc<Self> {
+        let root_gen = claim_generation.max(1);
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
                 ino: 1,
-                generation: 1,
+                generation: root_gen,
             },
             "/".to_string(),
         );
@@ -664,12 +666,13 @@ impl CloudMountDriver {
 
     pub(crate) fn clear_cached_state(&self) {
         self.opens.borrow_mut().clear();
+        let root_gen = self.connector.claim_generation().unwrap_or(1).max(1);
         let mut paths = self.paths.borrow_mut();
         paths.clear();
         paths.insert(
             NodeId {
                 ino: 1,
-                generation: 1,
+                generation: root_gen,
             },
             "/".to_string(),
         );
@@ -1071,7 +1074,7 @@ impl Filesystem for CloudMountDriver {
             fs: self.fs_id.clone(),
             node: NodeId {
                 ino: 1,
-                generation: 1,
+                generation: self.connector.claim_generation().unwrap_or(1).max(1),
             },
             proof: String::new(),
         }
@@ -1516,10 +1519,23 @@ impl Filesystem for CloudMountDriver {
 }
 
 impl Kernel {
+    fn all_cloud_connectors(&self) -> Vec<Connector> {
+        let mut list = vec![self.cloud.clone()];
+        let rt = self.vfs_rt.borrow();
+        for driver in rt.extra_cloud_mounts.values() {
+            list.push(driver.connector().clone());
+        }
+        list
+    }
+
     /// Close `pid`'s VFS descriptors and drain deferred `CloudFs` releases upon process exit.
     pub(crate) async fn cloud_exited(&self, pid: u32, token: Option<String>) {
         self.vfs_process_exit_cleanup(pid, token.clone()).await;
-        let clouds = self.cloud.all();
+        let clouds: Vec<Rc<Cloud>> = self
+            .all_cloud_connectors()
+            .into_iter()
+            .flat_map(|conn| conn.all())
+            .collect();
         if clouds.is_empty() {
             return;
         }
@@ -1545,7 +1561,15 @@ impl Kernel {
         if self.state.borrow().remote_attached {
             let _ = self.renew_instance().await;
         }
-        let clouds = self.cloud.all();
+        let clouds: Vec<(Connector, Rc<Cloud>)> = self
+            .all_cloud_connectors()
+            .into_iter()
+            .flat_map(|conn| {
+                conn.all()
+                    .into_iter()
+                    .map(move |cloud| (conn.clone(), cloud))
+            })
+            .collect();
         if clouds.is_empty() {
             return Ok(());
         }
@@ -1561,7 +1585,7 @@ impl Kernel {
             actor: Actor::None,
             future: async {
                 let mut final_res: vfs::Result<()> = Ok(());
-                for cloud in clouds {
+                for (conn, cloud) in clouds {
                     let mut result = Err(Errno::EACCES);
                     for token in &tokens {
                         let cred = Cred {
@@ -1576,11 +1600,11 @@ impl Kernel {
                     }
                     if let Err(err) = result {
                         if err == Errno::ENOTCONN {
-                            self.cloud.drop_if_same(&cloud);
+                            conn.drop_if_same(&cloud);
                         } else if cloud.live_opens.get() == 0
                             && cloud.fs.pending_cancellations() == 0
                         {
-                            self.cloud.drop_if_same(&cloud);
+                            conn.drop_if_same(&cloud);
                             continue;
                         }
                         final_res = Err(err);

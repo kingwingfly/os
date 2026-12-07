@@ -2213,6 +2213,7 @@ fn attach_sysroot_via_cloud_ctl(
             volume_id,
             read_only,
             mountpoint: None,
+            claim_generation,
         },
         claim_generation,
     )
@@ -2456,13 +2457,14 @@ mod tests {
             volume_id: None,
             read_only: true,
             mountpoint: None,
+            claim_generation: 0,
         };
         let with_gen = build_cloud_attach_ioctl_arg(&req, 4).expect("attach arg with generation");
         assert_eq!(with_gen["claim_generation"], 4);
         assert_eq!(with_gen["sysroot_id"], "sr:acme:default:shared");
 
         let zero_gen = build_cloud_attach_ioctl_arg(&req, 0).expect("attach arg without generation");
-        assert!(zero_gen.get("claim_generation").is_none());
+        assert_eq!(zero_gen["claim_generation"], 0);
 
         let msg = format_cloud_ctl_attach_error(
             Some(Errno::EACCES),

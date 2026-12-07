@@ -716,15 +716,27 @@ pub(crate) fn error(errno: Errno) -> Result<Response> {
 pub(crate) async fn deliver_revoke_member_keys_cmd(
     env: &Env,
     cmd: &RevokeMemberKeysCmd,
+    iam_allowed_kids_by_volume: Option<&std::collections::BTreeMap<String, Vec<String>>>,
 ) -> Result<RevokeMemberKeysOutcome> {
+    #[derive(Serialize)]
+    struct Wire<'a> {
+        #[serde(flatten)]
+        cmd: &'a RevokeMemberKeysCmd,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iam_allowed_kids_by_volume: Option<&'a std::collections::BTreeMap<String, Vec<String>>>,
+    }
     let ns = env.durable_object("STORAGE")?;
     let stub = ns.get_by_name(&format!("tenant:{}", cmd.tenant))?;
     let headers = Headers::new();
     headers.set("Content-Type", "application/json")?;
+    let body = serde_json::to_string(&Wire {
+        cmd,
+        iam_allowed_kids_by_volume,
+    })?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
-        .with_body(Some(serde_json::to_string(cmd)?.into()));
+        .with_body(Some(body.into()));
     let req = Request::new_with_init("https://storage/internal/revoke-member-keys", &init)?;
     let mut resp = stub.fetch_with_request(req).await?;
     if resp.status_code() != 200 {
@@ -796,7 +808,15 @@ pub(crate) async fn fetch_pending_rotation_handoffs(
 pub(crate) async fn deliver_rotation_handoffs_cmd(
     env: &Env,
     cmd: &RotationHandoffsCmd,
+    iam_allowed_kids_by_volume: Option<&std::collections::BTreeMap<String, Vec<String>>>,
 ) -> std::result::Result<RotationHandoffsOutcome, (u16, String)> {
+    #[derive(Serialize)]
+    struct Wire<'a> {
+        #[serde(flatten)]
+        cmd: &'a RotationHandoffsCmd,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        iam_allowed_kids_by_volume: Option<&'a std::collections::BTreeMap<String, Vec<String>>>,
+    }
     let ns = env
         .durable_object("STORAGE")
         .map_err(|e| (503, format!("storage binding unavailable: {e}")))?;
@@ -807,7 +827,11 @@ pub(crate) async fn deliver_rotation_handoffs_cmd(
     headers
         .set("Content-Type", "application/json")
         .map_err(|e| (500, format!("header error: {e}")))?;
-    let body = serde_json::to_string(cmd).map_err(|e| (500, format!("serialize error: {e}")))?;
+    let body = serde_json::to_string(&Wire {
+        cmd,
+        iam_allowed_kids_by_volume,
+    })
+    .map_err(|e| (500, format!("serialize error: {e}")))?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
@@ -3828,18 +3852,28 @@ fn validate_rotation_handoff_for_volume(
     let mut staged_new_count = 0usize;
     for stored in &update.wraps {
         let kid = stored.recipient_kid_hex.as_str();
-        if let Some(ref iam) = iam_set
-            && !iam.contains(kid)
-        {
-            return Err(Errno::EACCES);
-        }
         if existing_approved.contains(kid) {
+            if let Some(ref iam) = iam_set
+                && !iam.contains(kid)
+            {
+                return Err(Errno::EACCES);
+            }
             continue;
         }
         match replacement_kid {
-            Some(repl) if repl == kid => {}
+            Some(repl) if repl == kid => {
+                if let Some(ref iam) = iam_set
+                    && !iam.contains(kid)
+                {
+                    return Err(Errno::EACCES);
+                }
+            }
             Some(_) => return Err(Errno::EACCES),
             None => {
+                // During pre-rotation `Stage`, the rotating user's future replacement key is not
+                // yet committed to `user_pqc_keys` (so it is absent from `iam_set`); allow at most
+                // one such staged key and verify it matches `replacement_kid` (and `iam_set`) on
+                // final `Apply`.
                 staged_new_count += 1;
                 if staged_new_count > 1 {
                     return Err(Errno::EACCES);

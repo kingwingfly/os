@@ -173,6 +173,8 @@ fn in_srv(path: &str) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(test), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
 fn read_path(
     db: &mut Db,
     path: &str,
@@ -183,8 +185,28 @@ fn read_path(
     guest: Option<&str>,
     release: Option<&str>,
 ) -> Reply {
-    let public = in_srv(path);
-    let device = token.and_then(|_| crate::creds::Credential::remote_device_driver(path));
+    read_path_with_auth(db, path, sysroot_id, None, token, instance, key, guest, release)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_path_with_auth(
+    db: &mut Db,
+    path: &str,
+    sysroot_id: Option<&str>,
+    external_auth: Option<crate::tenancy::AuthorizedSysroot>,
+    token: Option<&str>,
+    instance: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+    release: Option<&str>,
+) -> Reply {
+    let is_external = external_auth.is_some();
+    let public = !is_external && in_srv(path);
+    let device = if is_external {
+        None
+    } else {
+        token.and_then(|_| crate::creds::Credential::remote_device_driver(path))
+    };
     let (row, who) = if public || device.is_some() {
         let resolved = if let Some(raw) = token
             && key.is_none()
@@ -213,16 +235,25 @@ fn read_path(
         else {
             return errno_reply(&abi::Errno::EACCES.into());
         };
-        let grant = match crate::tenancy::authorize_sysroot(
-            db,
-            explicit_sr,
-            token,
-            instance,
-            key,
-            guest,
-        ) {
-            Ok(g) => g,
-            Err(e) => return errno_reply(&e.into()),
+        let grant = if let Some(ext) = external_auth {
+            if ext.sysroot_id != explicit_sr
+                || db.meta("sysroot_id").as_deref() != Some(explicit_sr)
+            {
+                return errno_reply(&abi::Errno::EACCES.into());
+            }
+            ext
+        } else {
+            match crate::tenancy::authorize_sysroot(
+                db,
+                explicit_sr,
+                token,
+                instance,
+                key,
+                guest,
+            ) {
+                Ok(g) => g,
+                Err(e) => return errno_reply(&e.into()),
+            }
         };
         let selected = grant
             .credential
@@ -866,7 +897,22 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                         503,
                     ));
                 }
-                match crate::storage_do::deliver_rotation_handoffs_cmd(env, cmd).await {
+                let tenant_for_iam = cmd.tenant.clone();
+                let vols_for_iam: Vec<String> =
+                    cmd.handoffs.iter().map(|h| h.volume_id.0.clone()).collect();
+                let iam_map = transact(state, move |db| {
+                    (
+                        crate::tenancy::volume_iam_allowed_kids_map(
+                            db,
+                            &tenant_for_iam,
+                            vols_for_iam,
+                        ),
+                        false,
+                    )
+                })?;
+                match crate::storage_do::deliver_rotation_handoffs_cmd(env, cmd, Some(&iam_map))
+                    .await
+                {
                     Ok(outcome) => {
                         applied += outcome.applied;
                         already_done += outcome.already_done;
@@ -1142,11 +1188,13 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
             let sysroot_id = req.headers().get("X-OS-Sysroot")?;
+            let external_auth = crate::cloudfs::parse_external_auth(req)?;
             run(state, move |db| {
-                read_path(
+                read_path_with_auth(
                     db,
                     &path,
                     sysroot_id.as_deref(),
+                    external_auth,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),

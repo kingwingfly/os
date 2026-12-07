@@ -2108,4 +2108,181 @@ mod tests {
             1
         );
     }
+
+    #[test]
+    fn cross_crate_pqc_auth_publisher_key_wrap_roundtrip_and_tamper_reject() {
+        let mut db = Db::test_authority();
+        let (alice_dsa_seed, alice_dsa_kid, _) = enroll_user(&mut db, 301, "alice", 11);
+        let (_, _, _) = enroll_user(&mut db, 302, "bob", 12);
+        let alice_kem_seed = [11u8.wrapping_add(100); 64];
+        let bob_kem_seed = [12u8.wrapping_add(100); 64];
+        let alice_kem_pk = pqc_auth::ml_kem_1024_public_from_seed(&alice_kem_seed);
+        let bob_kem_pk = pqc_auth::ml_kem_1024_public_from_seed(&bob_kem_seed);
+        let alice_dsa_pk = pqc_auth::ml_dsa_87_public_from_seed(&alice_dsa_seed);
+
+        let alice = caller(301, "alice");
+        let bob = caller(302, "bob");
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "xorg".into(),
+                    display_name: "Cross Crate Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "xorg",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Owner,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+
+        // Generate a real 128-byte dual ML-DSA-87 + SLH-DSA-SHA2-256s bundle via `pqc_auth`.
+        let bundle = pqc_auth::publisher_key::PublisherKeyBundle {
+            ml_dsa_87_seed: [0x41; 32],
+            slh_dsa_sk_seed: [0x42; 32],
+            slh_dsa_sk_prf: [0x43; 32],
+            slh_dsa_pk_seed: [0x44; 32],
+        };
+        let pubkeys = bundle.public_keys();
+        assert_eq!(
+            pubkeys.dsa_kid_hex,
+            pqc_verify::key_id_hex("ml-dsa-87", &pubkeys.ml_dsa_87_pk)
+        );
+        assert_eq!(
+            pubkeys.slh_kid_hex,
+            pqc_verify::key_id_hex("slh-dsa-sha2-256s", &pubkeys.slh_dsa_sha2_256s_pk)
+        );
+        let key_id = "pk:xorg:prod";
+        let owner_id = "org:xorg";
+        let raw_alice = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            key_id,
+            owner_id,
+            1,
+            &bundle,
+            &alice_kem_pk,
+            &alice_dsa_seed,
+        )
+        .expect("wrap for alice");
+        let raw_bob = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            key_id,
+            owner_id,
+            1,
+            &bundle,
+            &bob_kem_pk,
+            &alice_dsa_seed,
+        )
+        .expect("wrap for bob");
+        assert_eq!(raw_alice.granter_dsa_kid_hex, alice_dsa_kid);
+        assert_eq!(raw_alice.bundle_commit_b64, raw_bob.bundle_commit_b64);
+
+        // Round-trip over serde JSON into the Worker's strict `#[serde(deny_unknown_fields)]` type.
+        let w_alice: PublisherKeyWrapV1 =
+            serde_json::from_str(&serde_json::to_string(&raw_alice).unwrap()).unwrap();
+        let w_bob: PublisherKeyWrapV1 =
+            serde_json::from_str(&serde_json::to_string(&raw_bob).unwrap()).unwrap();
+        let dsa_b64 = URL_SAFE_NO_PAD.encode(&pubkeys.ml_dsa_87_pk);
+        let slh_b64 = URL_SAFE_NO_PAD.encode(&pubkeys.slh_dsa_sha2_256s_pk);
+
+        // Tampered ciphertext, nonce, wrapped bundle, commit, or signature must all be rejected.
+        for mutate in [
+            |w: &mut PublisherKeyWrapV1| {
+                let mut b = URL_SAFE_NO_PAD.decode(&w.kem_ct_b64).unwrap();
+                b[0] ^= 0x01;
+                w.kem_ct_b64 = URL_SAFE_NO_PAD.encode(b);
+            },
+            |w: &mut PublisherKeyWrapV1| {
+                let mut b = URL_SAFE_NO_PAD.decode(&w.wrapped_bundle_b64).unwrap();
+                b[0] ^= 0x02;
+                w.wrapped_bundle_b64 = URL_SAFE_NO_PAD.encode(b);
+            },
+            |w: &mut PublisherKeyWrapV1| {
+                let mut b = URL_SAFE_NO_PAD.decode(&w.bundle_commit_b64).unwrap();
+                b[0] ^= 0x04;
+                w.bundle_commit_b64 = URL_SAFE_NO_PAD.encode(b);
+            },
+            |w: &mut PublisherKeyWrapV1| {
+                let mut b = URL_SAFE_NO_PAD.decode(&w.sig_b64).unwrap();
+                b[0] ^= 0x08;
+                w.sig_b64 = URL_SAFE_NO_PAD.encode(b);
+            },
+            |w: &mut PublisherKeyWrapV1| {
+                w.key_version = 2;
+            },
+        ] {
+            let mut tampered = w_alice.clone();
+            mutate(&mut tampered);
+            let res = create_publisher_key_db(
+                &mut db,
+                &alice,
+                "xorg",
+                CreatePublisherKeyReq {
+                    publisher_key_id: Some(key_id.into()),
+                    slug: "prod".into(),
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: dsa_b64.clone(),
+                    slh_dsa_sha2_256s_pk_b64: slh_b64.clone(),
+                    dsa_kid_hex: Some(pubkeys.dsa_kid_hex.clone()),
+                    slh_kid_hex: Some(pubkeys.slh_kid_hex.clone()),
+                    key_version: Some(1),
+                    wraps: vec![tampered],
+                },
+            );
+            assert_eq!(res.status, 400, "tampered wrap must fail: {:?}", res.body);
+        }
+
+        // Valid cross-crate dual-owner batch is accepted by Worker verification.
+        let created = create_publisher_key_db(
+            &mut db,
+            &alice,
+            "xorg",
+            CreatePublisherKeyReq {
+                publisher_key_id: Some(key_id.into()),
+                slug: "prod".into(),
+                custody_mode: "wrapped".into(),
+                ml_dsa_87_pk_b64: dsa_b64,
+                slh_dsa_sha2_256s_pk_b64: slh_b64,
+                dsa_kid_hex: Some(pubkeys.dsa_kid_hex.clone()),
+                slh_kid_hex: Some(pubkeys.slh_kid_hex.clone()),
+                key_version: Some(1),
+                wraps: vec![w_alice, w_bob],
+            },
+        );
+        assert_eq!(created.status, 201, "valid batch failed: {:?}", created.body);
+
+        // Bob fetches his stored wrap from the server and unwraps the exact 128-byte dual bundle.
+        let listed = list_publisher_keys_db(&db, &bob, "xorg");
+        assert_eq!(listed.status, 200);
+        let stored_bob: pqc_auth::publisher_key::PublisherKeyWrapV1 = serde_json::from_value(
+            listed.body["publisher_keys"][0]["my_wrap"].clone(),
+        )
+        .expect("bob my_wrap deserializes into pqc_auth::PublisherKeyWrapV1");
+        let unwrapped = pqc_auth::publisher_key::unwrap_publisher_key_v1(
+            &stored_bob,
+            key_id,
+            owner_id,
+            1,
+            &bob_kem_seed,
+            &bob_kem_pk,
+            &alice_dsa_pk,
+        )
+        .expect("bob unwraps real dual bundle");
+        assert_eq!(unwrapped.ml_dsa_87_seed, bundle.ml_dsa_87_seed);
+        assert_eq!(unwrapped.slh_dsa_sk_seed, bundle.slh_dsa_sk_seed);
+        assert_eq!(unwrapped.slh_dsa_sk_prf, bundle.slh_dsa_sk_prf);
+        assert_eq!(unwrapped.slh_dsa_pk_seed, bundle.slh_dsa_pk_seed);
+    }
 }

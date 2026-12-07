@@ -2085,6 +2085,26 @@ pub(crate) fn delete_pending_volume_revocation(db: &mut Db, id: &str) {
     );
 }
 
+/// Snapshot live IAM-allowed active `ML-KEM-1024` key IDs per volume in `tenant` so server-side
+/// `StorageVolume` DO handoff delivery enforces `(approved − revoked) ∩ IAM-allowed`.
+pub(crate) fn volume_iam_allowed_kids_map(
+    db: &Db,
+    tenant: &str,
+    volume_ids: impl IntoIterator<Item = String>,
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut map = std::collections::BTreeMap::new();
+    for vol in volume_ids {
+        if map.contains_key(&vol) {
+            continue;
+        }
+        let kids = list_volume_member_keys(db, tenant, &vol)
+            .map(|dir| dir.members.into_iter().map(|m| m.kem_kid_hex).collect())
+            .unwrap_or_default();
+        map.insert(vol, kids);
+    }
+    map
+}
+
 /// Replay and drain every pending revocation outbox row for `(tenant, volume_id)` to the tenant's
 /// `StorageVolume` DO, deleting each row **strictly** after a confirmed HTTP `200`, and returning
 /// every per-volume [`crate::storage_do::SkippedRotationHandoff`] reported by the DO. Fails closed
@@ -2107,7 +2127,28 @@ pub(crate) async fn drain_pending_volume_revocations_with_outcome(
     for row in rows {
         let cmd: crate::storage_do::RevokeMemberKeysCmd = serde_json::from_str(&row.payload_json)
             .map_err(|e| Error::RustError(format!("corrupt pending revocation {}: {e}", row.id)))?;
-        let outcome = crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd).await?;
+        let iam_map = if cmd.reason == crate::storage_do::RevocationReason::IdentityRotation
+            && (!cmd.handoffs.is_empty() || !cmd.expected_staged_handoffs.is_empty())
+        {
+            let tenant_for_iam = cmd.tenant.clone();
+            let vols: Vec<String> = cmd
+                .handoffs
+                .iter()
+                .map(|h| h.volume_id.0.clone())
+                .chain(
+                    cmd.expected_staged_handoffs
+                        .iter()
+                        .map(|s| s.volume_id.clone()),
+                )
+                .collect();
+            Some(crate::db::transact(state, move |db| {
+                (volume_iam_allowed_kids_map(db, &tenant_for_iam, vols), false)
+            })?)
+        } else {
+            None
+        };
+        let outcome =
+            crate::storage_do::deliver_revoke_member_keys_cmd(env, &cmd, iam_map.as_ref()).await?;
         skipped.extend(outcome.skipped_handoffs);
         let id_owned = row.id;
         crate::db::transact(state, move |db| {
@@ -2298,27 +2339,13 @@ pub(crate) fn get_org_by_slug(db: &Db, slug: &str) -> Option<OrgRecord> {
 }
 
 /// Resolve the monotonic `claim_generation` (`0` for `cowfs`, `>= 1` for `cloudfs`).
-/// When `cloudfs_claims` is wired by `p2-integrator`, reads the active row's monotonic integer.
 pub(crate) fn sysroot_claim_generation(db: &Db, sr: &SysrootRecord) -> u64 {
     if sr.backing != SysrootBacking::Cloudfs {
         return 0;
     }
-    if has_table(db, "cloudfs_claims") {
-        #[derive(Deserialize)]
-        struct GenRow {
-            generation: u64,
-        }
-        if let Some(row) = db
-            .rows::<GenRow>(
-                "SELECT generation FROM cloudfs_claims WHERE id = ? AND state = 'active'",
-                vec![text(&sr.id)],
-            )
-            .pop()
-        {
-            return row.generation.max(1);
-        }
-    }
-    1
+    crate::cloudfs_claims::lookup_active_claim(db, &sr.id)
+        .map(|c| c.generation.max(1))
+        .unwrap_or(1)
 }
 
 pub(crate) fn sysroot_claim_view(db: &Db, sr: SysrootRecord) -> SysrootClaimView {
@@ -2934,7 +2961,7 @@ pub(crate) fn authorize_sysroot(
 
 async fn storage_fork(
     env: &Env,
-    command: crate::storage_do::CatalogFork,
+    command: crate::storage_do::CatalogForkRequest,
 ) -> std::result::Result<Option<w::VolumeHead>, Errno> {
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_body(Some(
@@ -2946,7 +2973,7 @@ async fn storage_fork(
         .map_err(|_| Errno::EIO)?;
     let mut resp = env
         .durable_object("STORAGE")
-        .and_then(|ns| ns.get_by_name(&format!("tenant:{}", command.tenant)))
+        .and_then(|ns| ns.get_by_name(&format!("tenant:{}", command.fork.tenant)))
         .map_err(|_| Errno::EIO)?
         .fetch_with_request(req)
         .await
@@ -2976,6 +3003,8 @@ pub(crate) struct CatalogDelete {
     pub tenant: Option<String>,
     pub volume_id: Option<String>,
     pub do_name: Option<String>,
+    #[serde(default)]
+    pub claim_generation: Option<u64>,
 }
 
 fn clear_sysroot_policy(db: &mut Db, id: &str) {
@@ -3007,12 +3036,16 @@ fn begin_sysroot_delete(
         clear_sysroot_policy(db, &sr.id);
         crate::iam::bump_policy_epoch(db, &sr.org_id);
     }
+    let claim_generation = sr.do_name.as_ref().and_then(|_| {
+        crate::cloudfs_claims::lookup_active_claim(db, &sr.id).map(|c| c.generation)
+    });
     Ok(CatalogDelete {
         id: sr.id.clone(),
         generation,
         tenant: sr.tenant.clone(),
         volume_id: sr.volume_id.clone(),
         do_name: sr.do_name.clone(),
+        claim_generation,
     })
 }
 
@@ -3021,8 +3054,9 @@ fn finish_sysroot_delete(db: &mut Db, plan: &CatalogDelete) {
         "DELETE FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
         vec![text(&plan.id), text(&plan.generation)],
     );
-    // TODO(p2-integrator): call `crate::cloudfs_claims::retire_claim(db, &plan.id, auth::now())`
-    // here for deleted `cloudfs` sysroots (preserving retired rows for monotonic generation).
+    if plan.do_name.is_some() {
+        let _ = crate::cloudfs_claims::retire_claim(db, &plan.id, auth::now());
+    }
 }
 
 /// Purge all catalog, IAM, identity, invite, and publisher-key rows belonging to a non-personal org
@@ -3889,9 +3923,30 @@ pub(crate) fn create_sysroot_db(
     }
     let now = auth::now();
     let labels_json = serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
-    // TODO(p2-integrator): for `SysrootBacking::Cloudfs`, call
-    // `crate::cloudfs_claims::allocate_or_recreate_claim(db, &org.id, &ns.id, &body.slug, do_name.as_deref().unwrap(), caller.uid)`
-    // so `sysroot_claim_view` reports the live monotonic `claim_generation` (`1 -> 2 -> 3`).
+    if body.backing == SysrootBacking::Cloudfs {
+        let Some(claim_do_name) = do_name.as_deref() else {
+            return Reply::error("Missing cloudfs DO name", 500);
+        };
+        if let Err(errno) = crate::cloudfs_claims::allocate_or_recreate_claim(
+            db,
+            &org.id,
+            &ns.id,
+            &body.slug,
+            claim_do_name,
+            caller.uid,
+        ) {
+            let status = match errno {
+                Errno::EEXIST => 409,
+                Errno::EACCES => 403,
+                Errno::ENOSPC => 507,
+                _ => 400,
+            };
+            return Reply::error(
+                &format!("Failed to allocate cloudfs claim: {errno:?}"),
+                status,
+            );
+        }
+    }
     db.run(
         "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) \
          VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))",
@@ -3938,6 +3993,12 @@ async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
     let headers = Headers::new();
     let (binding, name, url) = if let Some(name) = &plan.do_name {
         headers.set(HDR_INTERNAL_SYSROOT, &plan.id)?;
+        if let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) {
+            headers.set(
+                crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+                &cg.to_string(),
+            )?;
+        }
         (
             "AUTHORITY",
             name.clone(),
@@ -3998,7 +4059,7 @@ async fn fork_error(
     actor: String,
     error: Errno,
 ) -> Result<Reply> {
-    if matches!(error, Errno::ESTALE | Errno::EEXIST) {
+    if matches!(error, Errno::ESTALE | Errno::EEXIST | Errno::ENOENT | Errno::EINVAL) {
         let cleanup = crate::db::transact(state, move |db| {
             let reserved = db
                 .rows::<ConfigVal>(
@@ -5481,11 +5542,14 @@ pub async fn handle(
                 None => {
                     let observed = match storage_fork(
                         env,
-                        crate::storage_do::CatalogFork {
-                            tenant: plan.tenant.clone(),
-                            source: plan.source.clone(),
-                            source_generation: plan.source_generation.clone(),
-                            commit: None,
+                        crate::storage_do::CatalogForkRequest {
+                            fork: crate::storage_do::CatalogFork {
+                                tenant: plan.tenant.clone(),
+                                source: plan.source.clone(),
+                                source_generation: plan.source_generation.clone(),
+                                commit: None,
+                            },
+                            source_snapshot: source_snapshot.clone(),
                         },
                     )
                     .await
@@ -5512,16 +5576,19 @@ pub async fn handle(
             let revision_json = serde_json::to_string(&revision)?;
             let op = plan.reservation.fork_op;
             let target_generation = plan.target_generation.clone();
-            let command = crate::storage_do::CatalogFork {
-                tenant: plan.tenant,
-                source: plan.source,
-                source_generation: plan.source_generation.clone(),
-                commit: Some(crate::storage_do::ForkReservation {
-                    op: op.clone(),
-                    target: plan.target,
-                    target_generation: target_generation.clone(),
-                    source_head: revision.clone(),
-                }),
+            let command = crate::storage_do::CatalogForkRequest {
+                fork: crate::storage_do::CatalogFork {
+                    tenant: plan.tenant,
+                    source: plan.source,
+                    source_generation: plan.source_generation.clone(),
+                    commit: Some(crate::storage_do::ForkReservation {
+                        op: op.clone(),
+                        target: plan.target,
+                        target_generation: target_generation.clone(),
+                        source_head: revision.clone(),
+                    }),
+                },
+                source_snapshot: source_snapshot.clone(),
             };
             match storage_fork(env, command).await {
                 Ok(confirmed) if confirmed == revision => (),
@@ -5580,8 +5647,6 @@ pub async fn handle(
                 let Some(record) = finish_fork(db, &plan.id, &op, &revision_json) else {
                     return abort(db, Reply::error("Fork reservation lost", 409));
                 };
-                // TODO(p2-integrator): forward `source_snapshot: source_snapshot.clone()` into
-                // both `storage_do::CatalogFork` struct literals above once merged with `p2-worker-b`.
                 let mut payload = json!({
                     "sysroot": sysroot_claim_view(db, record),
                     "forked_from": source,
@@ -7560,6 +7625,31 @@ mod security_tests {
             .unwrap_err(),
             Errno::EACCES
         );
+
+        // Deleting and recreating the same named `cloudfs` claim monotonically bumps `claim_generation` (`1 -> 2`).
+        let nfs_sr = get_sysroot_by_id(&db, "sr:team-a:default:nfs").expect("nfs sysroot");
+        let del_plan = begin_sysroot_delete(&mut db, &nfs_sr, "user:502")
+            .ok()
+            .expect("begin delete");
+        finish_sysroot_delete(&mut db, &del_plan);
+        assert!(crate::cloudfs_claims::lookup_active_claim(&db, "sr:team-a:default:nfs").is_none());
+        assert_eq!(crate::cloudfs_claims::max_generation_for_claim(&db, "sr:team-a:default:nfs"), 1);
+        let cfs_recreated = create_sysroot_db(
+            &mut db,
+            &bob,
+            "team-a",
+            "default",
+            CreateSysrootReq {
+                slug: "nfs".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Cloudfs,
+                image_ref: None,
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(cfs_recreated.status, 201);
+        assert_eq!(cfs_recreated.body["sysroot"]["claim_generation"], json!(2));
 
         // `delete_org_records_db` purges org records cleanly and frees quota slot.
         delete_org_records_db(&mut db, "org:team-b", "team-b");

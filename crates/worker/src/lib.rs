@@ -150,16 +150,6 @@ pub(crate) async fn authorize_sysroot_edge(
     Ok(Ok((auth, raw, verified_gen)))
 }
 
-/// Legacy test seam retained solely for unedited `tenancy.rs` tests in parallel Slice A/B
-/// worktrees; remove once `p2-integrator` merges `p2-worker-a`'s updated `tenancy.rs`.
-#[cfg(all(test, unix))]
-#[allow(dead_code)]
-fn canonical_sysroot(value: Option<&str>) -> &str {
-    value
-        .filter(|s| !s.is_empty())
-        .unwrap_or(abi::sysroot::DEFAULT_SYSROOT_ID)
-}
-
 /// Require an explicit, non-default `X-OS-Sysroot` header (`400` if missing, `403` if retired
 /// `sr:default:default:default`).
 pub(crate) fn requested_sysroot(req: &Request) -> Result<std::result::Result<String, Response>> {

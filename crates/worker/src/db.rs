@@ -266,6 +266,8 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::tenancy::schema(sql)?;
     crate::tenancy::org_invites::schema(sql)?;
     crate::tenancy::publisher_keys::schema(sql)?;
+    crate::cloudfs_claims::schema(sql)?;
+    crate::dek_requests::schema(sql)?;
     crate::iam::schema(sql)?;
     crate::identity::schema(sql)?;
     crate::ws_channels::schema(sql)?;
@@ -658,6 +660,8 @@ impl Db {
             crate::tenancy::SCHEMA,
             crate::tenancy::org_invites::SCHEMA,
             crate::tenancy::publisher_keys::SCHEMA,
+            crate::cloudfs_claims::SCHEMA,
+            crate::dek_requests::SCHEMA,
             crate::iam::SCHEMA,
             crate::identity::SCHEMA,
         ]);

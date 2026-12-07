@@ -72,8 +72,13 @@ pub async fn handle(
         Ok(target) => target,
         Err(_) => return Ok(Reply::error("Invalid filesystem target", 400)),
     };
+    let sysroot_id = req
+        .headers()
+        .get("X-OS-Sysroot")?
+        .filter(|s| !s.is_empty());
     let session = Rc::new(Session {
         page_target,
+        sysroot_id,
         fd_epoch: req.headers().get("X-Fd-Epoch")?.or_else(|| {
             req.url()
                 .ok()?
@@ -335,6 +340,7 @@ fn resolve(call: &mut Call, results: &[Return]) -> std::result::Result<(), Error
 /// The process a batch runs as, before a transaction finds its account.
 pub struct Session {
     page_target: Option<os_vfs::cloud_http::PageTarget>,
+    pub sysroot_id: Option<String>,
     fd_epoch: Option<String>,
     pub key: Option<String>,
     pub guest: Option<String>,
@@ -443,14 +449,19 @@ impl Session {
                 )?;
                 let mut read_only = false;
                 // CloudFS-delegated page batches (`X-Fs-Target`, used for streaming recordings
-                // and chunked uploads on `/mnt/cloud`) target the default CloudFS sysroot where
-                // user homes and files are owned by canonical OS Login POSIX UIDs/GIDs.
-                // Resolve the caller's sysroot POSIX identity so `kernel::namei` and `fds::open`
-                // enforce the exact same OS Login ownership and RBAC as `/api/fs` and `/api/file`.
+                // and chunked uploads on named `cloudfs` claims) require an explicit non-default
+                // `X-OS-Sysroot` claim where user homes/files are owned by canonical OS Login
+                // POSIX UIDs/GIDs. Resolve the caller's sysroot POSIX identity so `kernel::namei`
+                // and `fds::open` enforce the exact same OS Login ownership and RBAC as `/api/fs`.
                 if self.page_target.is_some() && !self.sudo {
+                    let sysroot_id = self
+                        .sysroot_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty() && *s != abi::sysroot::DEFAULT_SYSROOT_ID)
+                        .ok_or_else(|| Error::new(Errno::EACCES))?;
                     let grant = crate::tenancy::authorize_sysroot(
                         db,
-                        abi::sysroot::DEFAULT_SYSROOT_ID,
+                        sysroot_id,
                         None,
                         self.instance_id.as_deref(),
                         self.key.as_deref(),
@@ -1721,6 +1732,7 @@ mod tests {
             fs_session: Some("fs-sid".into()),
             fs_secret: None,
             page_target: None,
+            sysroot_id: None,
             fd_epoch: None,
         };
         assert_eq!(s.fs_auth(), None);
@@ -1801,9 +1813,45 @@ mod tests {
             &Node::directory(profile.posix_uid, profile.posix_gid, 0o700),
         );
         let (_, token) = auth::issue(&mut db, None, 1077);
+        let sr_id = "sr:personal-1077:default:voice";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(sr_id);
+        crate::cloudfs_claims::allocate_or_recreate_claim(
+            &mut db,
+            "org:personal-1077",
+            "ns:personal-1077:default",
+            "voice",
+            &do_name,
+            1077,
+        )
+        .expect("allocate named cloudfs claim");
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, do_name, labels_json, created_by, created_at, generation, state) \
+             VALUES(?, 'org:personal-1077', 'ns:personal-1077:default', 'voice', 'Voice', 'cloudfs', ?, '{}', 1077, 1, '0123456789abcdef0123456789abcdef', 'ready')",
+            vec![crate::db::text(sr_id), crate::db::text(&do_name)],
+        );
         let home_ino = db.node("/guest/voiceuser").expect("home dir").ino;
+        // Missing or retired default `X-OS-Sysroot` must fail closed (`EACCES`).
+        for bad_sr in [None, Some(abi::sysroot::DEFAULT_SYSROOT_ID.to_owned())] {
+            let denied = Session {
+                page_target: Some(os_vfs::cloud_http::PageTarget::MissingIn(home_ino)),
+                sysroot_id: bad_sr,
+                fd_epoch: None,
+                key: Some(auth::token_hash(&token)),
+                guest: None,
+                sudo: false,
+                umask: Some(0o022),
+                pid: None,
+                token: None,
+                instance_id: None,
+                release: None,
+                fs_session: None,
+                fs_secret: None,
+            };
+            assert_eq!(denied.of(&mut db).err().map(|e| e.errno), Some(Errno::EACCES));
+        }
         let session = Session {
             page_target: Some(os_vfs::cloud_http::PageTarget::MissingIn(home_ino)),
+            sysroot_id: Some(sr_id.into()),
             fd_epoch: None,
             key: Some(auth::token_hash(&token)),
             guest: None,
@@ -1874,6 +1922,7 @@ mod tests {
         let (_, root_tok) = auth::issue(&mut db, None, 0);
         let mk_session = |tok: &str| Session {
             page_target: None,
+            sysroot_id: None,
             fd_epoch: None,
             key: Some(auth::token_hash(tok)),
             guest: None,
