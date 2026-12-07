@@ -2396,14 +2396,29 @@ pub(crate) async fn drain_secondary_cred_fanout(
     sysroot_id: Option<&str>,
 ) -> worker::Result<bool> {
     const MAX_BATCH: usize = 64;
+    const FANOUT_LEASE_SECS: u64 = 30;
+    let lease_owner = auth::random_token();
+    let claim_now = auth::now();
     let sr_owned = sysroot_id.map(str::to_owned);
-    let rows = transact(state, move |db| {
-        (
-            crate::cloudfs_claims::list_pending_fanout(db, sr_owned.as_deref(), MAX_BATCH),
-            false,
-        )
+    let owner_claim = lease_owner.clone();
+    let (rows, has_any_pending) = transact(state, move |db| {
+        let claimed = crate::cloudfs_claims::claim_pending_fanout(
+            db,
+            sr_owned.as_deref(),
+            MAX_BATCH,
+            &owner_claim,
+            claim_now,
+            FANOUT_LEASE_SECS,
+        );
+        let commit = !claimed.is_empty();
+        let pending = commit || crate::cloudfs_claims::has_pending_fanout(db, sr_owned.as_deref());
+        ((claimed, pending), commit)
     })?;
     if rows.is_empty() {
+        if has_any_pending {
+            let _ = state.storage().set_alarm(5_000).await;
+            return Ok(false);
+        }
         return Ok(true);
     }
     let mut failed_dos: BTreeSet<String> = BTreeSet::new();
@@ -2423,6 +2438,7 @@ pub(crate) async fn drain_secondary_cred_fanout(
                     "new_hash": row.new_hash,
                     "revoke_old": row.revoke_old != 0,
                     "claim_generation": row.claim_generation,
+                    "event_seq": row.event_seq,
                 }),
             )
         } else {
@@ -2433,6 +2449,7 @@ pub(crate) async fn drain_secondary_cred_fanout(
                     "hashes": [row.old_hash],
                     "ns": row.ns,
                     "claim_generation": row.claim_generation,
+                    "event_seq": row.event_seq,
                 }),
             )
         };
@@ -2446,14 +2463,18 @@ pub(crate) async fn drain_secondary_cred_fanout(
             }
             Err(err) => {
                 worker::console_error!(
-                    "secondary cloudfs sync {path} -> {} (id={}) failed: {err}",
+                    "secondary cloudfs sync {path} -> {} (id={}, seq={}) failed: {err}",
                     row.do_name,
-                    row.id
+                    row.id,
+                    row.event_seq
                 );
                 let id = row.id;
                 let now = auth::now();
+                let owner_fail = lease_owner.clone();
+                let do_fail = row.do_name.clone();
                 transact(state, move |db| {
                     crate::cloudfs_claims::record_fanout_failure(db, id, &err, now);
+                    crate::cloudfs_claims::release_fanout_lease(db, &owner_fail, Some(&do_fail));
                     ((), true)
                 })?;
                 failed_dos.insert(row.do_name);
@@ -2462,10 +2483,12 @@ pub(crate) async fn drain_secondary_cred_fanout(
         }
     }
     let sr_check = sysroot_id.map(str::to_owned);
+    let owner_release = lease_owner;
     let more_remaining = transact(state, move |db| {
+        crate::cloudfs_claims::release_fanout_lease(db, &owner_release, None);
         (
             crate::cloudfs_claims::has_pending_fanout(db, sr_check.as_deref()),
-            false,
+            true,
         )
     })?;
     if !all_ok || more_remaining {

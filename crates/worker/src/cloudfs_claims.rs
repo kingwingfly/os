@@ -64,7 +64,14 @@ pub(crate) const SCHEMA: &[&str] = &[
         revoke_old INTEGER NOT NULL DEFAULT 0, \
         created_at INTEGER NOT NULL, \
         attempts INTEGER NOT NULL DEFAULT 0, \
-        last_error TEXT\
+        last_error TEXT, \
+        event_seq INTEGER NOT NULL DEFAULT 0, \
+        lease_owner TEXT, \
+        lease_until INTEGER NOT NULL DEFAULT 0\
+    )",
+    "CREATE TABLE IF NOT EXISTS cloudfs_cred_fanout_seq(\
+        do_name TEXT PRIMARY KEY, \
+        last_seq INTEGER NOT NULL DEFAULT 0\
     )",
     "CREATE INDEX IF NOT EXISTS cloudfs_cred_fanout_sysroot \
         ON cloudfs_cred_fanout_pending(sysroot_id, id)",
@@ -97,6 +104,32 @@ pub(crate) fn schema(sql: &SqlStorage) -> worker::Result<()> {
             None,
         );
     }
+    let fcols: Vec<Col> = sql
+        .exec("PRAGMA table_info(cloudfs_cred_fanout_pending)", None)?
+        .to_array()
+        .unwrap_or_default();
+    if !fcols.iter().any(|c| c.name == "event_seq") {
+        let _ = sql.exec(
+            "ALTER TABLE cloudfs_cred_fanout_pending ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0",
+            None,
+        );
+    }
+    if !fcols.iter().any(|c| c.name == "lease_owner") {
+        let _ = sql.exec(
+            "ALTER TABLE cloudfs_cred_fanout_pending ADD COLUMN lease_owner TEXT",
+            None,
+        );
+    }
+    if !fcols.iter().any(|c| c.name == "lease_until") {
+        let _ = sql.exec(
+            "ALTER TABLE cloudfs_cred_fanout_pending ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
+            None,
+        );
+    }
+    let _ = sql.exec(
+        "UPDATE cloudfs_cred_fanout_pending SET event_seq = id WHERE event_seq = 0",
+        None,
+    );
     Ok(())
 }
 
@@ -123,6 +156,29 @@ pub(crate) fn ensure_schema(db: &mut Db) {
             vec![],
         );
     }
+    let fcols = db.rows::<Col>("PRAGMA table_info(cloudfs_cred_fanout_pending)", vec![]);
+    if !fcols.iter().any(|c| c.name == "event_seq") {
+        db.run(
+            "ALTER TABLE cloudfs_cred_fanout_pending ADD COLUMN event_seq INTEGER NOT NULL DEFAULT 0",
+            vec![],
+        );
+    }
+    if !fcols.iter().any(|c| c.name == "lease_owner") {
+        db.run(
+            "ALTER TABLE cloudfs_cred_fanout_pending ADD COLUMN lease_owner TEXT",
+            vec![],
+        );
+    }
+    if !fcols.iter().any(|c| c.name == "lease_until") {
+        db.run(
+            "ALTER TABLE cloudfs_cred_fanout_pending ADD COLUMN lease_until INTEGER NOT NULL DEFAULT 0",
+            vec![],
+        );
+    }
+    db.run(
+        "UPDATE cloudfs_cred_fanout_pending SET event_seq = id WHERE event_seq = 0",
+        vec![],
+    );
 }
 
 fn has_fanout_table(db: &Db) -> bool {
@@ -131,6 +187,49 @@ fn has_fanout_table(db: &Db) -> bool {
         vec![],
     )
     .is_empty()
+}
+
+fn has_fanout_seq_table(db: &Db) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudfs_cred_fanout_seq' LIMIT 1",
+        vec![],
+    )
+    .is_empty()
+}
+
+fn ensure_fanout_ready(db: &mut Db) {
+    if !has_fanout_table(db) || !has_fanout_seq_table(db) {
+        ensure_schema(db);
+    }
+}
+
+fn next_fanout_event_seq(db: &mut Db, do_name: &str) -> u64 {
+    #[derive(Deserialize)]
+    struct SeqRow {
+        #[serde(deserialize_with = "crate::db::exact_u64")]
+        seq: u64,
+    }
+    let floor = db
+        .rows::<SeqRow>(
+            "SELECT CAST(COALESCE(MAX(event_seq), 0) AS TEXT) AS seq \
+             FROM cloudfs_cred_fanout_pending WHERE do_name = ?",
+            vec![text(do_name)],
+        )
+        .pop()
+        .map(|r| r.seq)
+        .unwrap_or(0);
+    db.run(
+        "INSERT INTO cloudfs_cred_fanout_seq(do_name, last_seq) VALUES(?1, ?2) \
+         ON CONFLICT(do_name) DO UPDATE SET last_seq = MAX(last_seq, ?3) + 1",
+        vec![text(do_name), int(floor.saturating_add(1)), int(floor)],
+    );
+    db.rows::<SeqRow>(
+        "SELECT CAST(last_seq AS TEXT) AS seq FROM cloudfs_cred_fanout_seq WHERE do_name = ?",
+        vec![text(do_name)],
+    )
+    .pop()
+    .map(|r| r.seq)
+    .unwrap_or_else(|| floor.saturating_add(1))
 }
 
 fn has_sysroots_table(db: &Db) -> bool {
@@ -301,6 +400,8 @@ pub(crate) struct PendingCredFanout {
     pub revoke_old: u8,
     #[serde(deserialize_with = "crate::db::exact_u64")]
     pub attempts: u64,
+    #[serde(default, deserialize_with = "crate::db::exact_u64")]
+    pub event_seq: u64,
 }
 
 pub(crate) const FANOUT_EXPIRY_KIND: &str = "cloudfs_fanout";
@@ -329,13 +430,12 @@ pub(crate) fn enqueue_fanout_inherit(
     {
         return;
     }
-    if !has_fanout_table(db) {
-        ensure_schema(db);
-    }
+    ensure_fanout_ready(db);
+    let event_seq = next_fanout_event_seq(db, do_name);
     db.run(
         "INSERT INTO cloudfs_cred_fanout_pending(\
-            sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at\
-         ) VALUES(?, ?, ?, 'inherit', ?, ?, ?, ?, ?)",
+            sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at, event_seq\
+         ) VALUES(?, ?, ?, 'inherit', ?, ?, ?, ?, ?, ?)",
         vec![
             text(sysroot_id),
             text(do_name),
@@ -345,6 +445,7 @@ pub(crate) fn enqueue_fanout_inherit(
             text(new_hash),
             int(u8::from(revoke_old)),
             int(now),
+            int(event_seq),
         ],
     );
     db.set_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID, now.saturating_add(1));
@@ -369,13 +470,12 @@ pub(crate) fn enqueue_fanout_revoke(
     {
         return;
     }
-    if !has_fanout_table(db) {
-        ensure_schema(db);
-    }
+    ensure_fanout_ready(db);
+    let event_seq = next_fanout_event_seq(db, do_name);
     db.run(
         "INSERT INTO cloudfs_cred_fanout_pending(\
-            sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at\
-         ) VALUES(?, ?, ?, 'revoke', ?, ?, '', 0, ?)",
+            sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at, event_seq\
+         ) VALUES(?, ?, ?, 'revoke', ?, ?, '', 0, ?, ?)",
         vec![
             text(sysroot_id),
             text(do_name),
@@ -383,12 +483,14 @@ pub(crate) fn enqueue_fanout_revoke(
             text(ns),
             text(hash),
             int(now),
+            int(event_seq),
         ],
     );
     db.set_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID, now.saturating_add(1));
 }
 
 /// List oldest pending outbox rows (optionally restricted to one `sysroot_id`) in strict FIFO order.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn list_pending_fanout(
     db: &Db,
     sysroot_id: Option<&str>,
@@ -397,22 +499,120 @@ pub(crate) fn list_pending_fanout(
     if limit == 0 || !has_fanout_table(db) {
         return Vec::new();
     }
+    let has_seq = has_fanout_seq_table(db);
+    let seq_expr = if has_seq {
+        "CAST(CASE WHEN event_seq > 0 THEN event_seq ELSE id END AS TEXT) AS event_seq"
+    } else {
+        "CAST(id AS TEXT) AS event_seq"
+    };
     match sysroot_id {
         Some(sr) => db.rows::<PendingCredFanout>(
-            "SELECT CAST(id AS TEXT) AS id, sysroot_id, do_name, \
-                    CAST(claim_generation AS TEXT) AS claim_generation, \
-                    op, ns, old_hash, new_hash, revoke_old, CAST(attempts AS TEXT) AS attempts \
-             FROM cloudfs_cred_fanout_pending \
-             WHERE sysroot_id = ? ORDER BY id ASC LIMIT ?",
+            &format!(
+                "SELECT CAST(id AS TEXT) AS id, sysroot_id, do_name, \
+                        CAST(claim_generation AS TEXT) AS claim_generation, \
+                        op, ns, old_hash, new_hash, revoke_old, CAST(attempts AS TEXT) AS attempts, \
+                        {seq_expr} \
+                 FROM cloudfs_cred_fanout_pending \
+                 WHERE sysroot_id = ? ORDER BY id ASC LIMIT ?"
+            ),
             vec![text(sr), int(limit as u64)],
         ),
         None => db.rows::<PendingCredFanout>(
-            "SELECT CAST(id AS TEXT) AS id, sysroot_id, do_name, \
-                    CAST(claim_generation AS TEXT) AS claim_generation, \
-                    op, ns, old_hash, new_hash, revoke_old, CAST(attempts AS TEXT) AS attempts \
-             FROM cloudfs_cred_fanout_pending \
-             ORDER BY id ASC LIMIT ?",
+            &format!(
+                "SELECT CAST(id AS TEXT) AS id, sysroot_id, do_name, \
+                        CAST(claim_generation AS TEXT) AS claim_generation, \
+                        op, ns, old_hash, new_hash, revoke_old, CAST(attempts AS TEXT) AS attempts, \
+                        {seq_expr} \
+                 FROM cloudfs_cred_fanout_pending \
+                 ORDER BY id ASC LIMIT ?"
+            ),
             vec![int(limit as u64)],
+        ),
+    }
+}
+
+/// Atomically claim up to `limit` pending fan-out rows under a per-`do_name` drain lease (H6).
+/// Excludes ANY `do_name` that currently has an active lease owned by another drain so concurrent
+/// drains never dispatch two events to the same secondary DO out of FIFO `event_seq` order.
+pub(crate) fn claim_pending_fanout(
+    db: &mut Db,
+    sysroot_id: Option<&str>,
+    limit: usize,
+    lease_owner: &str,
+    now: u64,
+    lease_secs: u64,
+) -> Vec<PendingCredFanout> {
+    if limit == 0 || lease_owner.is_empty() || !has_fanout_table(db) {
+        return Vec::new();
+    }
+    ensure_fanout_ready(db);
+    let lease_until = now.saturating_add(lease_secs.max(1));
+    let rows = match sysroot_id {
+        Some(sr) => db.rows::<PendingCredFanout>(
+            "SELECT CAST(p.id AS TEXT) AS id, p.sysroot_id, p.do_name, \
+                    CAST(p.claim_generation AS TEXT) AS claim_generation, \
+                    p.op, p.ns, p.old_hash, p.new_hash, p.revoke_old, \
+                    CAST(p.attempts AS TEXT) AS attempts, \
+                    CAST(CASE WHEN p.event_seq > 0 THEN p.event_seq ELSE p.id END AS TEXT) AS event_seq \
+             FROM cloudfs_cred_fanout_pending p \
+             WHERE p.sysroot_id = ?1 \
+               AND NOT EXISTS (\
+                   SELECT 1 FROM cloudfs_cred_fanout_pending p2 \
+                   WHERE p2.do_name = p.do_name \
+                     AND p2.lease_until > ?2 \
+                     AND p2.lease_owner IS NOT NULL \
+                     AND p2.lease_owner != '' \
+                     AND p2.lease_owner != ?3\
+               ) \
+             ORDER BY p.event_seq ASC, p.id ASC LIMIT ?4",
+            vec![text(sr), int(now), text(lease_owner), int(limit as u64)],
+        ),
+        None => db.rows::<PendingCredFanout>(
+            "SELECT CAST(p.id AS TEXT) AS id, p.sysroot_id, p.do_name, \
+                    CAST(p.claim_generation AS TEXT) AS claim_generation, \
+                    p.op, p.ns, p.old_hash, p.new_hash, p.revoke_old, \
+                    CAST(p.attempts AS TEXT) AS attempts, \
+                    CAST(CASE WHEN p.event_seq > 0 THEN p.event_seq ELSE p.id END AS TEXT) AS event_seq \
+             FROM cloudfs_cred_fanout_pending p \
+             WHERE NOT EXISTS (\
+                   SELECT 1 FROM cloudfs_cred_fanout_pending p2 \
+                   WHERE p2.do_name = p.do_name \
+                     AND p2.lease_until > ?1 \
+                     AND p2.lease_owner IS NOT NULL \
+                     AND p2.lease_owner != '' \
+                     AND p2.lease_owner != ?2\
+               ) \
+             ORDER BY p.event_seq ASC, p.id ASC LIMIT ?3",
+            vec![int(now), text(lease_owner), int(limit as u64)],
+        ),
+    };
+    for row in &rows {
+        db.run(
+            "UPDATE cloudfs_cred_fanout_pending \
+             SET lease_owner = ?1, lease_until = ?2 WHERE id = ?3",
+            vec![text(lease_owner), int(lease_until), int(row.id)],
+        );
+    }
+    rows
+}
+
+/// Release any in-flight drain leases held by `lease_owner` (optionally scoped to one `do_name`).
+pub(crate) fn release_fanout_lease(db: &mut Db, lease_owner: &str, do_name: Option<&str>) {
+    if lease_owner.is_empty() || !has_fanout_table(db) || !has_fanout_seq_table(db) {
+        return;
+    }
+    match do_name {
+        Some(target) => db.run(
+            "UPDATE cloudfs_cred_fanout_pending \
+             SET lease_owner = NULL, lease_until = 0 \
+             WHERE lease_owner = ?1 AND do_name = ?2",
+            vec![text(lease_owner), text(target)],
+        ),
+        None => db.run(
+            "UPDATE cloudfs_cred_fanout_pending \
+             SET lease_owner = NULL, lease_until = 0 \
+             WHERE lease_owner = ?1",
+            vec![text(lease_owner)],
         ),
     }
 }
@@ -465,17 +665,27 @@ pub(crate) fn complete_pending_fanout(db: &mut Db, id: u64) {
     }
 }
 
-/// Record a failed fan-out delivery attempt, retaining the row and scheduling an alarm retry.
+/// Record a failed fan-out delivery attempt, retaining the row, releasing its drain lease, and
+/// scheduling an alarm retry.
 pub(crate) fn record_fanout_failure(db: &mut Db, id: u64, error: &str, now: u64) {
     if !has_fanout_table(db) {
         return;
     }
     let trimmed: String = error.chars().take(256).collect();
-    db.run(
-        "UPDATE cloudfs_cred_fanout_pending \
-         SET attempts = attempts + 1, last_error = ? WHERE id = ?",
-        vec![text(&trimmed), int(id)],
-    );
+    if has_fanout_seq_table(db) {
+        db.run(
+            "UPDATE cloudfs_cred_fanout_pending \
+             SET attempts = attempts + 1, last_error = ?, lease_owner = NULL, lease_until = 0 \
+             WHERE id = ?",
+            vec![text(&trimmed), int(id)],
+        );
+    } else {
+        db.run(
+            "UPDATE cloudfs_cred_fanout_pending \
+             SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+            vec![text(&trimmed), int(id)],
+        );
+    }
     db.set_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID, now.saturating_add(5));
 }
 
@@ -1294,5 +1504,56 @@ mod tests {
         assert_eq!(lt.state, "deleted");
         let lr = allocate_or_recreate_claim(&mut db, "org:acme", "ns:acme:prod", "oldshare", &legacy_do, 1001).unwrap();
         assert_eq!(lr.generation, 2);
+    }
+
+    #[test]
+    fn h6_fanout_monotonic_event_seq_and_per_do_drain_lease() {
+        let mut db = Db::test_authority();
+        ensure_schema(&mut db);
+        let sr_a = "sr:acme:prod:alpha";
+        let do_a = os_cloud_iam::tenancy::cloudfs_do_name(sr_a);
+        let sr_b = "sr:acme:prod:beta";
+        let do_b = os_cloud_iam::tenancy::cloudfs_do_name(sr_b);
+
+        enqueue_fanout_inherit(&mut db, sr_a, &do_a, 1, "session.a", "p", "c1", false, 100);
+        enqueue_fanout_revoke(&mut db, sr_a, &do_a, 1, "session.a", "c1", 101);
+        enqueue_fanout_revoke(&mut db, sr_b, &do_b, 1, "session.b", "x", 102);
+
+        // Drain 1 claims both events for `do_a` (strict seq 1, 2) and `do_b` (seq 1).
+        let d1 = claim_pending_fanout(&mut db, Some(sr_a), 16, "drain-1", 105, 30);
+        assert_eq!(d1.len(), 2);
+        assert_eq!((d1[0].event_seq, d1[1].event_seq), (1, 2));
+
+        // Enqueue a third event for `do_a` while drain-1 holds the lease -> seq 3, MUST NOT be
+        // claimed by concurrent drain-2 so ordering past seq 1/2 is impossible.
+        enqueue_fanout_revoke(&mut db, sr_a, &do_a, 1, "session.a", "p", 106);
+        let d2_a = claim_pending_fanout(&mut db, Some(sr_a), 16, "drain-2", 110, 30);
+        assert!(d2_a.is_empty(), "concurrent drain must not bypass active DO lease");
+
+        // Unrelated `do_b` remains claimable by drain-2 immediately.
+        let d2_b = claim_pending_fanout(&mut db, None, 16, "drain-2", 110, 30);
+        assert_eq!(d2_b.len(), 1);
+        assert_eq!(d2_b[0].do_name, do_b);
+        assert_eq!(d2_b[0].event_seq, 1);
+
+        // Complete drain-1's rows and enqueue after empty queue -> monotonic seq never resets.
+        complete_pending_fanout(&mut db, d1[0].id);
+        complete_pending_fanout(&mut db, d1[1].id);
+        let d3 = claim_pending_fanout(&mut db, Some(sr_a), 16, "drain-3", 112, 30);
+        assert_eq!(d3.len(), 1);
+        assert_eq!(d3[0].event_seq, 3);
+        complete_pending_fanout(&mut db, d3[0].id);
+        enqueue_fanout_revoke(&mut db, sr_a, &do_a, 1, "session.a", "z", 120);
+        let d4 = list_pending_fanout(&db, Some(sr_a), 16);
+        assert_eq!(d4.len(), 1);
+        assert_eq!(d4[0].event_seq, 4);
+
+        // Expired lease lets another drain take over cleanly.
+        let _ = claim_pending_fanout(&mut db, Some(sr_a), 16, "stalled", 120, 10);
+        assert!(claim_pending_fanout(&mut db, Some(sr_a), 16, "rescue", 129, 10).is_empty());
+        let rescued = claim_pending_fanout(&mut db, Some(sr_a), 16, "rescue", 130, 10);
+        assert_eq!(rescued.len(), 1);
+        release_fanout_lease(&mut db, "rescue", Some(&do_a));
+        assert_eq!(claim_pending_fanout(&mut db, Some(sr_a), 16, "next", 131, 10).len(), 1);
     }
 }

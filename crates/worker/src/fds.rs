@@ -67,7 +67,26 @@ pub fn call_in_namespace(
     fs_auth: Option<(&str, &str)>,
     call: Call,
 ) -> Result<Value> {
+    call_in_namespace_with_access(db, sid, ns, process, caller, credential, fs_auth, false, call)
+}
+
+/// Variant of [`call_in_namespace`] carrying an explicit `read_only` grant flag (H2) so read-only
+/// sessions/claims reject `FICLONE` and mutating descriptor calls with `EROFS` and release
+/// unfinished writable descriptors on `Close` without publishing staged/growing/recording files.
+#[allow(clippy::too_many_arguments)]
+pub fn call_in_namespace_with_access(
+    db: &mut Db,
+    sid: Option<&str>,
+    ns: &str,
+    process: &Process,
+    caller: Option<&str>,
+    credential: Option<&crate::creds::Credential>,
+    fs_auth: Option<(&str, &str)>,
+    read_only: bool,
+    call: Call,
+) -> Result<Value> {
     let sid = sid.ok_or_else(|| Error::because(Errno::EBADF, "no session to keep descriptors"))?;
+    let read_only = read_only || credential.is_some_and(|c| c.scope().is_some_and(|s| s.sysroot_ro));
     match call {
         Call::Open {
             path,
@@ -77,7 +96,9 @@ pub fn call_in_namespace(
             sha256,
             version,
         } => {
-            let opened = open(db, sid, process, &path, flags, mode, size, sha256, version)?;
+            let opened = open(
+                db, sid, process, &path, flags, mode, size, sha256, version, read_only,
+            )?;
             // What it reads and writes later, apart from this call (the Worker's streams), it
             // does as it was opened: with its opener's credentials (root under sudo).
             db.set_fd_cred(sid, opened.fd, &process.cred);
@@ -88,9 +109,20 @@ pub fn call_in_namespace(
             }
             Ok(json!(opened))
         }
-        Call::Close { fd } => close(db, sid, &process.cred, fd.number(), caller).map(|c| json!(c)),
-        Call::Discard { fd } => discard(db, sid, &process.cred, fd.number(), caller),
+        Call::Close { fd } => {
+            close_with_access(db, sid, &process.cred, fd.number(), caller, read_only)
+                .map(|c| json!(c))
+        }
+        Call::Discard { fd } => {
+            if read_only {
+                return Err(Errno::EROFS.into());
+            }
+            discard(db, sid, &process.cred, fd.number(), caller)
+        }
         Call::Fchmod { fd, mode } => {
+            if read_only {
+                return Err(Errno::EROFS.into());
+            }
             let found = db.fd(sid, fd.number()).ok_or(Errno::EBADF)?;
             owned(&found, caller)?;
             if found.flags & abi::O_PATH != 0 {
@@ -134,6 +166,7 @@ pub fn call_in_namespace(
                 device,
                 request,
                 arg,
+                read_only,
             )
         }
         _ => Err(Errno::ENOSYS.into()),
@@ -152,10 +185,14 @@ fn ioctl(
     device: Option<crate::dev::Request>,
     request: u32,
     arg: Value,
+    read_only: bool,
 ) -> Result<Value> {
     match device {
         Some(device) => crate::dev::ioctl(db, process, device, request, arg),
         None if request == FICLONE => {
+            if read_only {
+                return Err(Errno::EROFS.into());
+            }
             if credential.is_some_and(|c| c.job().is_none()) {
                 return Err(Errno::EPERM.into());
             }
@@ -166,6 +203,7 @@ fn ioctl(
                 fd,
                 arg.as_u64().unwrap_or(u64::MAX),
                 caller,
+                read_only,
             )
             .map(|()| Value::Null)
         }
@@ -233,6 +271,52 @@ fn unfinished(db: &Db, file: &str) -> Result<File> {
         })
 }
 
+fn validate_sha384_hex(sha256: Option<&str>) -> Result<()> {
+    if sha256.is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "a file digest must be 96 hexadecimal digits (SHA-384)",
+        ));
+    }
+    Ok(())
+}
+
+fn cancel_scoped(db: &mut Db, file: &File) {
+    if let Some(prefix) = secondary_chunk_prefix(db) {
+        db.discard(&format!("{prefix}chunks/{}/", file.id));
+    }
+    crate::api::cancel(db, file);
+}
+
+/// Verify a digest-only (`size: None`, `sha256: Some`) growing upload against its expected
+/// whole-file SHA-384 before publishing (H12). Accepts 0-byte empties matching SHA-384("") and
+/// single-chunk uploads whose R2-verified `chunks.sha256` matches; fails closed (`EIO`) on
+/// mismatch, missing chunk digest, or unverified multi-chunk growing payloads.
+fn verify_growing_digest(db: &Db, file: &File, expected_hex: &str) -> Result<()> {
+    let chunks = db.chunks(&file.id);
+    if file.size == 0 && chunks.is_empty() {
+        if expected_hex.eq_ignore_ascii_case(&os_image::digest(b"")) {
+            return Ok(());
+        }
+        return Err(Error::because(
+            Errno::EIO,
+            "file digest does not match expected SHA-384",
+        ));
+    }
+    if chunks.len() == 1
+        && chunks[0].idx == 0
+        && file.size > 0
+        && let Some(Some(actual)) = db.committed_hash(&file.id, 0)
+        && actual.eq_ignore_ascii_case(expected_hex)
+    {
+        return Ok(());
+    }
+    Err(Error::because(
+        Errno::EIO,
+        "file digest does not match expected SHA-384",
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open(
     db: &mut Db,
@@ -244,6 +328,7 @@ fn open(
     size: Option<u64>,
     sha256: Option<String>,
     version: Option<String>,
+    read_only: bool,
 ) -> Result<Opened> {
     let cred = &process.cred;
     let now = auth::now();
@@ -253,6 +338,12 @@ fn open(
         && node.is_device()
     {
         return crate::dev::open(db, sid, path, flags);
+    }
+    if read_only
+        && flags & abi::O_PATH == 0
+        && (flags & O_ACCMODE != O_RDONLY || flags & (abi::O_CREAT | O_TRUNC) != 0)
+    {
+        return Err(Errno::EROFS.into());
     }
     // A directory opens to be read with getdents, or named from (/proc/self/fd/N/NAME).
     if let Opening::Existing { path, node } = &opening
@@ -265,13 +356,56 @@ fn open(
         });
     }
     if flags & O_ACCMODE == O_RDONLY {
-        let (path, node) = match opening {
-            Opening::Existing { path, node } => (path, node),
-            // O_CREAT for reading makes an empty file, as on Linux.
-            Opening::New { path, mut node } => {
-                node.file = Some(db.empty(cred.id, &path));
-                db.set_node(&path, &node);
-                (path, node)
+        let truncates = flags & abi::O_PATH == 0 && flags & O_TRUNC != 0;
+        let (path, node) = if truncates {
+            // H12: `O_RDONLY | O_TRUNC` must verify write permission, version, size, and SHA-384
+            // against the 0-byte truncated result BEFORE mutating the existing file.
+            validate_sha384_hex(sha256.as_deref())?;
+            match &opening {
+                Opening::New { .. } if version.is_some() => return Err(Errno::ESTALE.into()),
+                Opening::Existing { node, .. } => {
+                    if !kernel::permission(cred, node, WRITE) {
+                        return Err(Errno::EACCES.into());
+                    }
+                    if version.as_deref().is_some_and(|v| {
+                        Some(v) != node.file.as_deref().map(crate::db::etag).as_deref()
+                    }) {
+                        return Err(Errno::ESTALE.into());
+                    }
+                }
+                Opening::New { .. } => {}
+            }
+            if size.is_some_and(|s| s != 0) {
+                return Err(Error::because(
+                    Errno::EIO,
+                    "truncated read-only open does not match expected size",
+                ));
+            }
+            if sha256
+                .as_deref()
+                .is_some_and(|h| !h.eq_ignore_ascii_case(&os_image::digest(b"")))
+            {
+                return Err(Error::because(
+                    Errno::EIO,
+                    "truncated read-only open does not match expected SHA-384",
+                ));
+            }
+            let (path, mut node) = match opening {
+                Opening::Existing { path, node } | Opening::New { path, node } => (path, node),
+            };
+            node.file = Some(db.empty(cred.id, &path));
+            node.size = 0;
+            db.set_node(&path, &node);
+            (path, node)
+        } else {
+            match opening {
+                Opening::Existing { path, node } => (path, node),
+                // O_CREAT for reading makes an empty file, as on Linux.
+                Opening::New { path, mut node } => {
+                    node.file = Some(db.empty(cred.id, &path));
+                    db.set_node(&path, &node);
+                    (path, node)
+                }
             }
         };
         let file = match node.file {
@@ -301,15 +435,7 @@ fn open(
     if size > MAX_FILE {
         return Err(Errno::EFBIG.into());
     }
-    if sha256
-        .as_ref()
-        .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(Error::because(
-            Errno::EINVAL,
-            "a file digest must be 96 hexadecimal digits (SHA-384)",
-        ));
-    }
+    validate_sha384_hex(sha256.as_deref())?;
     let (path, node, base) = match opening {
         Opening::New { .. } if version.is_some() => return Err(Errno::ESTALE.into()),
         Opening::New { path, node } => (path, node, None),
@@ -346,8 +472,9 @@ fn open(
                 return Err(Errno::EEXIST.into());
             }
             // Truncated as it opens, as O_TRUNC does on Linux: its new content shows as it is
-            // written, at every name of it.
-            if growing {
+            // written, at every name of it. When a digest (`sha256`) is supplied (H12), keep the
+            // prior content intact and stage the growing replacement until `close` verifies it.
+            if growing && sha256.is_none() {
                 let id = db.create_file(0, CHUNK_SIZE, None, cred.id, &path, None, now);
                 db.grow_in_order(&id);
                 db.set_node(
@@ -366,7 +493,19 @@ fn open(
                     ..Opened::default()
                 });
             }
-            let base = node.file.clone();
+            let base = if node.file.is_some() {
+                node.file.clone()
+            } else {
+                let empty = db.empty(cred.id, &path);
+                db.set_node(
+                    &path,
+                    &Node {
+                        file: Some(empty.clone()),
+                        ..node.clone()
+                    },
+                );
+                Some(empty)
+            };
             (path, node, Some(base))
         }
     };
@@ -522,17 +661,25 @@ fn discard(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>
         return close(db, sid, who, fd, caller).map(|closed| json!(closed));
     };
     release(db, sid, fd);
-    if let Some(prefix) = secondary_chunk_prefix(db) {
-        db.discard(&format!("{prefix}chunks/{}/", file.id));
-    }
-    crate::api::cancel(db, &file);
+    cancel_scoped(db, &file);
     Ok(json!({ "path": found.path, "discarded": true }))
 }
 
 /// close(2). A writer's file is complete once every chunk is there; if one is missing, the
 /// descriptor goes all the same, with EIO, and the file waits for a writer to go on with it. A
 /// recording is complete with what arrived.
-fn close(db: &mut Db, sid: &str, _who: &Identity, fd: u32, caller: Option<&str>) -> Result<Closed> {
+fn close(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>) -> Result<Closed> {
+    close_with_access(db, sid, who, fd, caller, false)
+}
+
+fn close_with_access(
+    db: &mut Db,
+    sid: &str,
+    _who: &Identity,
+    fd: u32,
+    caller: Option<&str>,
+    read_only: bool,
+) -> Result<Closed> {
     let found = db.fd(sid, fd).ok_or(Errno::EBADF)?;
     owned(&found, caller)?;
     if found.file.is_none() {
@@ -555,11 +702,12 @@ fn close(db: &mut Db, sid: &str, _who: &Identity, fd: u32, caller: Option<&str>)
     }
     // Resolve the close result while the descriptor still pins its immutable content.
     // Releasing an unlinked file's last descriptor may collect that content immediately.
-    let closed = closing(db, &acting(&found)?, &found);
+    let closed = closing(db, &acting(&found)?, &found, read_only);
     release(db, sid, fd);
     // A new file removed while it was written goes with its last descriptor, as an unlinked
-    // file does on Linux.
-    if let Some(file) = found.file.as_deref().and_then(|id| db.file(id))
+    // file does on Linux. Under a read-only grant (H2), skip mutating/dropping file rows.
+    if !read_only
+        && let Some(file) = found.file.as_deref().and_then(|id| db.file(id))
         && found.writes()
         && !file.complete()
         && file.base.is_none()
@@ -578,7 +726,7 @@ pub fn release(db: &mut Db, sid: &str, fd: u32) {
     }
     db.close_fd(sid, fd);
 }
-fn closing(db: &mut Db, who: &Identity, found: &crate::db::Fd) -> Result<Closed> {
+fn closing(db: &mut Db, who: &Identity, found: &crate::db::Fd, read_only: bool) -> Result<Closed> {
     let file = found
         .file
         .clone()
@@ -607,7 +755,33 @@ fn closing(db: &mut Db, who: &Identity, found: &crate::db::Fd) -> Result<Closed>
     if !found.writes() || file.complete() {
         return Ok(closed(found.path.clone(), &file));
     }
+    // H2: Under a read-only grant, NEVER publish or finalize staged, growing, or recording files;
+    // the caller releases the descriptor safely without altering committed data.
+    if read_only {
+        return Err(Errno::EROFS.into());
+    }
     if file.growing() {
+        if file.sha256.is_some() || file.base.is_some() {
+            let (path, node) = writable(db, who, &file)?;
+            if let Some(expected) = file.sha256.as_deref()
+                && let Err(err) = verify_growing_digest(db, &file, expected)
+            {
+                cancel_scoped(db, &file);
+                return Err(err);
+            }
+            if file.base.is_some() {
+                db.set_node(
+                    &path,
+                    &Node {
+                        file: Some(file.id.clone()),
+                        size: file.size,
+                        ..node
+                    },
+                );
+            }
+            db.finish_file(&file.id);
+            return Ok(closed(path, &file));
+        }
         let path = db.showing(&file.id).pop().unwrap_or(found.path.clone());
         db.finish_file(&file.id);
         return Ok(closed(path, &file));
@@ -671,7 +845,11 @@ fn clone(
     fd: u32,
     source: u64,
     caller: Option<&str>,
+    read_only: bool,
 ) -> Result<()> {
+    if read_only {
+        return Err(Errno::EROFS.into());
+    }
     let source = u32::try_from(source).map_err(|_| Errno::EBADF)?;
     // What the kernel makes as it is read (/etc/passwd, /proc, a device's state) has no content
     // to share: a copy reads it, as cp does where it cannot clone.
@@ -710,7 +888,7 @@ fn clone(
         }
     };
     let target = unfinished(db, &target)?;
-    if target.recording() || !db.chunks(&target.id).is_empty() {
+    if target.recording() || target.sha256.is_some() || !db.chunks(&target.id).is_empty() {
         return Err(Errno::EINVAL.into());
     }
     let (path, node) = writable(db, who, &target)?;
@@ -1094,5 +1272,457 @@ mod chunk_scope_tests {
         assert!(sec_key.starts_with(&format!("vfs/{sr}/{sr_gen}/chunks/file-1/")));
         assert!(scoped_chunk_of(&db, &sec_key, "file-1", 3));
         assert!(!scoped_chunk_of(&db, &primary_key, "file-1", 3));
+    }
+
+    fn test_process(uid: u32) -> Process {
+        Process {
+            cred: Identity {
+                id: uid,
+                group: uid,
+                groups: [uid].into_iter().collect(),
+            },
+            umask: 0o022,
+        }
+    }
+
+    fn seed_complete_file(db: &mut Db, path: &str, uid: u32, mode: u16, size: u64) -> String {
+        let now = auth::now();
+        let fid = db.create_file(size, CHUNK_SIZE, None, uid, path, None, now);
+        if size > 0 {
+            let key = scoped_chunk_key(db, &fid, 0);
+            db.add_chunk(&fid, 0, &key, Some(&os_image::digest(b"prior")), now);
+        }
+        db.finish_file(&fid);
+        let node = Node::file(uid, uid, mode, fid.clone(), size);
+        db.set_node(path, &node);
+        fid
+    }
+
+    #[test]
+    fn h2_read_only_grant_blocks_ficlone_and_close_publish_while_releasing_fd() {
+        let mut db = Db::test_authority();
+        db.set_node("/", &Node::directory(0, 0, 0o777));
+        let proc = test_process(1001);
+        let sid = "sess-h2";
+        let prior = seed_complete_file(&mut db, "/doc.txt", 1001, 0o644, 5);
+        let src_id = seed_complete_file(&mut db, "/src.txt", 1001, 0o644, 5);
+
+        // 1. Staged overwrite (`file.base.is_some()`, all chunks present): RO Close returns EROFS,
+        //    releases descriptor, and keeps prior committed content intact.
+        let opened: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/doc.txt".into(),
+                    flags: abi::O_WRONLY | O_TRUNC,
+                    mode: 0o644,
+                    size: Some(4),
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let staged_file = db.fd(sid, opened.fd).unwrap().file.unwrap();
+        let (key, _) = pwrite(&mut db, sid, &proc.cred, opened.fd, 0, 4, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, opened.fd, 0, &key, None, 4, None).unwrap();
+
+        let err = call_in_namespace_with_access(
+            &mut db,
+            Some(sid),
+            "",
+            &proc,
+            None,
+            None,
+            None,
+            true,
+            Call::Close {
+                fd: abi::FdRef::Fd(opened.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EROFS);
+        assert!(db.fd(sid, opened.fd).is_none(), "RO close must release fd");
+        assert_eq!(db.node("/doc.txt").unwrap().file.as_deref(), Some(prior.as_str()));
+        assert!(!db.file(&staged_file).unwrap().complete());
+
+        // 2. Growing file: RO Close returns EROFS, releases fd, and does NOT finalize.
+        let growing: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/grow.txt".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: None,
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let grow_id = db.fd(sid, growing.fd).unwrap().file.unwrap();
+        let err = call_in_namespace_with_access(
+            &mut db,
+            Some(sid),
+            "",
+            &proc,
+            None,
+            None,
+            None,
+            true,
+            Call::Close {
+                fd: abi::FdRef::Fd(growing.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EROFS);
+        assert!(db.fd(sid, growing.fd).is_none());
+        assert!(!db.file(&grow_id).unwrap().complete());
+
+        // 3. Recording file (`O_APPEND`): RO Close returns EROFS, releases fd, does NOT finalize.
+        let rec: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/rec.webm".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT | O_APPEND,
+                    mode: 0o644,
+                    size: None,
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rec_id = db.fd(sid, rec.fd).unwrap().file.unwrap();
+        let err = call_in_namespace_with_access(
+            &mut db,
+            Some(sid),
+            "",
+            &proc,
+            None,
+            None,
+            None,
+            true,
+            Call::Close {
+                fd: abi::FdRef::Fd(rec.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EROFS);
+        assert!(db.fd(sid, rec.fd).is_none());
+        assert!(db.file(&rec_id).unwrap().recording());
+
+        // 4. `FICLONE` rejected with EROFS under read-only grant; prior destination unchanged.
+        let rd: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/src.txt".into(),
+                    flags: O_RDONLY,
+                    mode: 0,
+                    size: None,
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let dst: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/clone.txt".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: Some(5),
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let err = call_in_namespace_with_access(
+            &mut db,
+            Some(sid),
+            "",
+            &proc,
+            None,
+            None,
+            None,
+            true,
+            Call::Ioctl {
+                fd: abi::FdRef::Fd(dst.fd),
+                request: FICLONE,
+                arg: json!(rd.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EROFS);
+        assert_ne!(db.node("/clone.txt").unwrap().file.as_deref(), Some(src_id.as_str()));
+
+        // 5. Read-only Close on a plain read descriptor succeeds cleanly.
+        call_in_namespace_with_access(
+            &mut db,
+            Some(sid),
+            "",
+            &proc,
+            None,
+            None,
+            None,
+            true,
+            Call::Close {
+                fd: abi::FdRef::Fd(rd.fd),
+            },
+        )
+        .unwrap();
+        assert!(db.fd(sid, rd.fd).is_none());
+    }
+
+    #[test]
+    fn h12_digest_only_growing_and_rdonly_trunc_preserve_prior_on_mismatch() {
+        let mut db = Db::test_authority();
+        db.set_node("/", &Node::directory(0, 0, 0o777));
+        let proc = test_process(1001);
+        let reader = test_process(2002);
+        let sid = "sess-h12";
+        let prior = seed_complete_file(&mut db, "/cfg.json", 1001, 0o644, 12);
+        let good_digest = os_image::digest(b"new-payload");
+        let wrong_digest = os_image::digest(b"wrong-bytes");
+        let empty_digest = os_image::digest(b"");
+
+        // 1. Digest-only writer (`size: None`, `sha256: Some`) MUST NOT truncate immediately on open.
+        let opened: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/cfg.json".into(),
+                    flags: abi::O_WRONLY | O_TRUNC,
+                    mode: 0o644,
+                    size: None,
+                    sha256: Some(good_digest.clone()),
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let node_mid = db.node("/cfg.json").unwrap();
+        assert_eq!(node_mid.file.as_deref(), Some(prior.as_str()));
+        assert_eq!(node_mid.size, 12);
+        let staged_id = db.fd(sid, opened.fd).unwrap().file.unwrap();
+        assert_eq!(
+            db.file(&staged_id).unwrap().sha256.as_deref(),
+            Some(good_digest.as_str())
+        );
+
+        // Write mismatched chunk -> live node still shows prior; Close rejects with EIO & keeps prior.
+        let (key_bad, _) = pwrite(&mut db, sid, &proc.cred, opened.fd, 0, 11, None)
+            .unwrap()
+            .unwrap();
+        written(
+            &mut db,
+            sid,
+            &proc.cred,
+            opened.fd,
+            0,
+            &key_bad,
+            Some(&wrong_digest),
+            11,
+            None,
+        )
+        .unwrap();
+        assert_eq!(db.node("/cfg.json").unwrap().file.as_deref(), Some(prior.as_str()));
+        assert_eq!(db.node("/cfg.json").unwrap().size, 12);
+        let err = call(
+            &mut db,
+            Some(sid),
+            &proc,
+            None,
+            Call::Close {
+                fd: abi::FdRef::Fd(opened.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EIO);
+        assert_eq!(db.node("/cfg.json").unwrap().file.as_deref(), Some(prior.as_str()));
+        assert_eq!(db.node("/cfg.json").unwrap().size, 12);
+        assert!(db.file(&staged_id).is_none(), "failed staged upload must be dropped");
+
+        // 2. Unhashed chunk (`sha256: None`) on digest-only open also fails closed with EIO.
+        let unhashed: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/cfg.json".into(),
+                    flags: abi::O_WRONLY | O_TRUNC,
+                    mode: 0o644,
+                    size: None,
+                    sha256: Some(good_digest.clone()),
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (key_none, _) = pwrite(&mut db, sid, &proc.cred, unhashed.fd, 0, 11, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, unhashed.fd, 0, &key_none, None, 11, None).unwrap();
+        let err = call(
+            &mut db,
+            Some(sid),
+            &proc,
+            None,
+            Call::Close {
+                fd: abi::FdRef::Fd(unhashed.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::EIO);
+        assert_eq!(db.node("/cfg.json").unwrap().file.as_deref(), Some(prior.as_str()));
+
+        // 3. Matching chunk digest commits atomically on Close.
+        let ok_open: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/cfg.json".into(),
+                    flags: abi::O_WRONLY | O_TRUNC,
+                    mode: 0o644,
+                    size: None,
+                    sha256: Some(good_digest.clone()),
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ok_id = db.fd(sid, ok_open.fd).unwrap().file.unwrap();
+        let (key_ok, _) = pwrite(&mut db, sid, &proc.cred, ok_open.fd, 0, 11, None)
+            .unwrap()
+            .unwrap();
+        written(
+            &mut db,
+            sid,
+            &proc.cred,
+            ok_open.fd,
+            0,
+            &key_ok,
+            Some(&good_digest),
+            11,
+            None,
+        )
+        .unwrap();
+        let closed: Closed = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Close {
+                    fd: abi::FdRef::Fd(ok_open.fd),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(closed.size, 11);
+        assert_eq!(db.node("/cfg.json").unwrap().file.as_deref(), Some(ok_id.as_str()));
+        assert_eq!(db.node("/cfg.json").unwrap().size, 11);
+
+        // 4. `O_RDONLY | O_TRUNC`: enforces WRITE perm, version, size=0, and SHA-384("").
+        assert_eq!(
+            call(
+                &mut db,
+                Some(sid),
+                &reader,
+                None,
+                Call::Open {
+                    path: "/cfg.json".into(),
+                    flags: O_RDONLY | O_TRUNC,
+                    mode: 0,
+                    size: None,
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/cfg.json".into(),
+                    flags: O_RDONLY | O_TRUNC,
+                    mode: 0,
+                    size: None,
+                    sha256: Some(good_digest),
+                    version: None,
+                },
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EIO
+        );
+        assert_eq!(db.node("/cfg.json").unwrap().file.as_deref(), Some(ok_id.as_str()));
+        let ro_trunc: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/cfg.json".into(),
+                    flags: O_RDONLY | O_TRUNC,
+                    mode: 0,
+                    size: Some(0),
+                    sha256: Some(empty_digest),
+                    version: Some(crate::db::etag(&ok_id)),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ro_trunc.size, 0);
+        assert_eq!(db.node("/cfg.json").unwrap().size, 0);
+        assert!(!db.fd(sid, ro_trunc.fd).unwrap().writes());
     }
 }
