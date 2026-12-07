@@ -206,8 +206,8 @@ impl Db {
                 vec![text(id)],
             )
             .is_empty();
-        if deleted {
-            self.discard(&self.cloud_extent_key(id));
+        if deleted && let Some(key) = self.cloud_extent_key(id) {
+            self.discard(&key);
         }
         self.clear_expiry("vfs_upload", id);
     }
@@ -327,8 +327,9 @@ fn prepare(
             let expires = auth::now() + wire::LEASE_SECONDS;
             db.run("INSERT INTO vfs_uploads(id,session,open,credential,operation,expires) VALUES(?,?,?,?,?,?)",vec![text(&id),text(&request.session.id),int(request.open.id),text(&auth::token_hash(&request.credential)),text(&json!(request.operation).to_string()),int(expires)]);
             db.set_expiry("vfs_upload", &id, expires);
+            let key = db.cloud_extent_key(&id).ok_or(Errno::ESTALE)?;
             Ok(
-                json!({"id":id,"key":db.cloud_extent_key(&id),"io":c.io(&request.credential,request.pid,true,length)?}),
+                json!({"id":id,"key":key,"io":c.io(&request.credential,request.pid,true,length)?}),
             )
         }
     }
@@ -338,32 +339,18 @@ fn commit(
     request: &DataRequest,
     id: &str,
     instance_id: Option<&str>,
-    key: Option<&str>,
-    guest: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
 ) -> FsResult<Value> {
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
-    // The default sysroot shares the Authority database. Check its current policy in
-    // the same transaction that publishes the extent.
-    let current;
-    if ext_auth.is_none_or(|e| e.read_only) {
-        return Err(Errno::EROFS);
+    // Phase 2 (#133): implicit default sysroot is retired; binary I/O commits run strictly inside
+    // named secondary `cloudfs` DOs with verified external authorization.
+    if db.meta("sysroot_id").is_none()
+        || ext_auth.is_none_or(|e| e.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID)
+    {
+        return Err(Errno::EACCES);
     }
-    let ext_auth = if db.meta("sysroot_id").is_none() {
-        current = crate::tenancy::authorize_sysroot(
-            db,
-            abi::sysroot::DEFAULT_SYSROOT_ID,
-            Some(&request.credential),
-            instance_id,
-            key,
-            guest,
-        )?;
-        Some(&current)
-    } else {
-        ext_auth
-    };
     if ext_auth.is_none_or(|e| e.read_only) {
         return Err(Errno::EROFS);
     }
@@ -433,10 +420,11 @@ fn commit(
             });
         }
     }
+    let extent_obj_key = db.cloud_extent_key(id).ok_or(Errno::ESTALE)?;
     extents.push(Extent {
         start: offset,
         length: written,
-        key: db.cloud_extent_key(id),
+        key: extent_obj_key,
         offset: 0,
         source: None,
     });
@@ -463,13 +451,12 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
         return Ok(api::errno_reply(&Errno::EINVAL.into()));
     };
     let path = req.path();
-    let key = auth::token_key(req);
-    let guest = auth::guest_key(req);
     let instance_id = req
         .headers()
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
     let mut ext_auth = cloudfs::parse_external_auth(req)?;
+    let claim_gen = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
     crate::db::transact(state, |db| {
         db.sweep_cloud();
         ((), true)
@@ -478,29 +465,47 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
         let Some(prior) = ext_auth.as_ref() else {
             return Ok(api::errno_reply(&Errno::EACCES.into()));
         };
-        if prior.sysroot_id != abi::sysroot::DEFAULT_SYSROOT_ID {
-            match crate::authorize_sysroot_edge(
-                env,
-                req,
-                &prior.sysroot_id,
-                Some(&asked.request.credential),
-            )
-            .await?
+        if prior.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID {
+            return Ok(api::errno_reply(&Errno::EACCES.into()));
+        }
+        let Some(prior_claim_gen) = claim_gen else {
+            return Ok(api::errno_reply(&Errno::ESTALE.into()));
+        };
+        match crate::authorize_sysroot_edge(
+            env,
+            req,
+            &prior.sysroot_id,
+            prior_claim_gen,
+            Some(&asked.request.credential),
+        )
+        .await?
+        {
+            Ok((fresh, _, fresh_claim_gen))
+                if fresh.sysroot_id == prior.sysroot_id
+                    && fresh.do_name == prior.do_name
+                    && fresh.generation == prior.generation
+                    && fresh_claim_gen == prior_claim_gen =>
             {
-                Ok((fresh, _))
-                    if fresh.sysroot_id == prior.sysroot_id
-                        && fresh.do_name == prior.do_name
-                        && fresh.generation == prior.generation =>
-                {
-                    ext_auth = Some(fresh)
-                }
-                Ok(_) => return Ok(api::errno_reply(&Errno::ESTALE.into())),
-                Err(_) => return Ok(api::errno_reply(&Errno::EACCES.into())),
+                ext_auth = Some(fresh)
             }
+            Ok(_) => return Ok(api::errno_reply(&Errno::ESTALE.into())),
+            Err(resp) if resp.status_code() == 409 => {
+                return Ok(api::errno_reply(&Errno::ESTALE.into()));
+            }
+            Err(_) => return Ok(api::errno_reply(&Errno::EACCES.into())),
         }
     }
     api::run(state, move |db| {
-        if let Err(e) = crate::store::current_generation(db, ext_auth.as_ref()) {
+        if db.meta("sysroot_id").is_none()
+            || ext_auth
+                .as_ref()
+                .is_none_or(|e| e.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID)
+        {
+            return api::errno_reply(&Errno::EACCES.into());
+        }
+        if let Err(e) =
+            crate::store::current_generation_with_claim(db, ext_auth.as_ref(), claim_gen)
+        {
             return api::errno_reply(&e.into());
         }
         cloudfs::reply(match path.as_str() {
@@ -512,22 +517,25 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
                 &asked.request,
                 asked.id.as_deref().unwrap_or(""),
                 instance_id.as_deref(),
-                key.as_deref(),
-                guest.as_deref(),
                 ext_auth.as_ref(),
             ),
             "/internal/fs/abandon" => {
                 let id = asked.id.as_deref().unwrap_or("");
-                if db
-                    .rows::<Value>(
-                        "SELECT file FROM vfs_extents WHERE key = ? LIMIT 1",
-                        vec![text(&db.cloud_extent_key(id))],
-                    )
-                    .is_empty()
-                {
-                    db.expire_cloud_upload(id);
+                match db.cloud_extent_key(id) {
+                    Some(key) => {
+                        if db
+                            .rows::<Value>(
+                                "SELECT file FROM vfs_extents WHERE key = ? LIMIT 1",
+                                vec![text(&key)],
+                            )
+                            .is_empty()
+                        {
+                            db.expire_cloud_upload(id);
+                        }
+                        Ok(Value::Null)
+                    }
+                    None => Err(Errno::ESTALE),
                 }
-                Ok(Value::Null)
             }
             "/internal/fs/read-done" => {
                 // The read id is a random service capability delivered only to the gateway.
@@ -539,24 +547,20 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
     })
 }
 fn extent_key(sysroot: &str, generation: &str, upload: &str) -> String {
-    if sysroot == abi::sysroot::DEFAULT_SYSROOT_ID {
-        format!("vfs/{sysroot}/{upload}")
-    } else {
-        format!("vfs/{sysroot}/{generation}/{upload}")
-    }
+    format!("vfs/{sysroot}/{generation}/{upload}")
 }
 
 impl Db {
-    fn cloud_extent_key(&self, upload: &str) -> String {
-        extent_key(
-            self.meta("sysroot_id")
-                .as_deref()
-                .unwrap_or(abi::sysroot::DEFAULT_SYSROOT_ID),
-            self.meta("sysroot_generation")
-                .as_deref()
-                .unwrap_or_default(),
-            upload,
-        )
+    fn cloud_extent_key(&self, upload: &str) -> Option<String> {
+        let sysroot = self.meta("sysroot_id")?;
+        if sysroot.is_empty() || sysroot == abi::sysroot::DEFAULT_SYSROOT_ID {
+            return None;
+        }
+        let generation = self.meta("sysroot_generation")?;
+        if generation.is_empty() {
+            return None;
+        }
+        Some(extent_key(&sysroot, &generation, upload))
     }
 }
 
@@ -564,16 +568,29 @@ impl Db {
 struct SysrootTarget {
     auth: crate::tenancy::AuthorizedSysroot,
     caller_json: String,
+    claim_generation: u64,
 }
 async fn authorize_target(
     env: &Env,
     req: &Request,
     credential: &str,
 ) -> Result<std::result::Result<SysrootTarget, Response>> {
+    let sysroot_id = match crate::requested_sysroot(req)? {
+        Ok(id) => id,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    let expected_gen = match crate::requested_sysroot_generation(req)? {
+        Ok(g) => g,
+        Err(resp) => return Ok(Err(resp)),
+    };
     Ok(
-        crate::authorize_sysroot_edge(env, req, &crate::requested_sysroot(req)?, Some(credential))
+        crate::authorize_sysroot_edge(env, req, &sysroot_id, expected_gen, Some(credential))
             .await?
-            .map(|(auth, caller_json)| SysrootTarget { auth, caller_json }),
+            .map(|(auth, caller_json, claim_generation)| SysrootTarget {
+                auth,
+                caller_json,
+                claim_generation,
+            }),
     )
 }
 async fn ask(
@@ -597,6 +614,10 @@ async fn ask(
         &target.auth.sysroot_id,
     )?;
     headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &target.caller_json)?;
+    headers.set(
+        crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+        &target.claim_generation.to_string(),
+    )?;
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
@@ -871,25 +892,21 @@ extern "C" {
 mod isolation_tests {
     use super::*;
     #[test]
-    fn revoked_writer_cannot_commit_an_already_staged_extent() {
-        use abi::sysroot::{DEFAULT_ORG_ID, DEFAULT_SYSROOT_ID};
+    fn commit_rejects_default_sysroot_primary_do_and_stale_claim_generation() {
         let mut db = Db::test_authority();
-        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:acme', 'acme', 'Acme', 100)",
+            vec![],
+        );
         let mut scope = abi::auth_v2::RemoteScope::full();
-        scope.org_id = Some(DEFAULT_ORG_ID.into());
+        scope.org_id = Some("org:acme".into());
         crate::iam::stamp_epoch(&db, &mut scope).unwrap();
-        crate::test_sql::browser(&mut db, 0, &scope);
-        let grant = crate::tenancy::authorize_sysroot(
-            &db,
-            DEFAULT_SYSROOT_ID,
-            Some("secret"),
-            Some("inst"),
-            None,
-            None,
-        )
-        .unwrap();
-        assert!(!grant.read_only);
-        let request = DataRequest {
+        crate::test_sql::browser(&mut db, 1001, &scope);
+        let cred = db
+            .credential_of(&auth::token_hash("secret"), "session.sid")
+            .unwrap();
+        let make_req = |gen_val: u64| DataRequest {
             version: wire::VERSION,
             credential: "secret".into(),
             pid: Some(1),
@@ -902,7 +919,7 @@ mod isolation_tests {
                 id: 1,
                 node: NodeId {
                     ino: 1,
-                    generation: 1,
+                    generation: gen_val,
                 },
                 access: Access::Write,
             },
@@ -911,48 +928,98 @@ mod isolation_tests {
                 length: 1,
             },
         };
+        let default_grant = crate::tenancy::AuthorizedSysroot {
+            sysroot_id: abi::sysroot::DEFAULT_SYSROOT_ID.into(),
+            generation: "a".repeat(32),
+            do_name: "filesystem".into(),
+            read_only: false,
+            root_squashed: false,
+            credential: Some(cred.clone()),
+            uid: 1001,
+            gid: 1001,
+            groups: vec![],
+            ns: cred.ns.clone(),
+        };
+        // Primary DO (`sysroot_id` unset) and retired DEFAULT_SYSROOT_ID both reject EACCES.
         assert_eq!(
-            commit(
-                &mut db,
-                &request,
-                "upload",
-                Some("inst"),
-                Some("wrong-sid"),
-                None,
-                Some(&grant),
-            )
-            .unwrap_err(),
+            commit(&mut db, &make_req(1), "upload", Some("inst"), Some(&default_grant))
+                .unwrap_err(),
             Errno::EACCES
         );
-        crate::iam::bump_policy_epoch(&mut db, DEFAULT_ORG_ID);
+
+        // Named secondary DO at claim_generation = 2 rejects stale gen-1 session/open with ESTALE!
+        let sr_id = "sr:acme:ns:shared";
+        let gen_hex = "b".repeat(32);
+        db.set_meta("sysroot_id", sr_id);
+        db.set_meta("sysroot_generation", &gen_hex);
+        db.set_meta("sysroot_claim_generation", "2");
+        db.set_meta(cloudfs::FS_ID_KEY, "cloud");
+        db.run(
+            "INSERT INTO vfs_sessions(id, secret, ns, expires, claim_generation) VALUES('session', ?, ?, ?, 1)",
+            vec![text(&auth::token_hash("key")), text(&cred.ns), int(auth::now() + 3600)],
+        );
+        let named_grant = crate::tenancy::AuthorizedSysroot {
+            sysroot_id: sr_id.into(),
+            generation: gen_hex,
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+            read_only: false,
+            root_squashed: false,
+            credential: Some(cred),
+            uid: 1001,
+            gid: 1001,
+            groups: vec![],
+            ns: default_grant.ns,
+        };
+        // Stale session (gen 1 vs active gen 2) -> ESTALE on both prepare and commit.
         assert_eq!(
-            commit(
-                &mut db,
-                &request,
-                "upload",
-                Some("inst"),
-                Some("sid"),
-                None,
-                Some(&grant),
-            )
-            .unwrap_err(),
-            Errno::EACCES
+            prepare(&mut db, &make_req(2), Some("inst"), Some(&named_grant)).unwrap_err(),
+            Errno::ESTALE
+        );
+        assert_eq!(
+            commit(&mut db, &make_req(2), "upload", Some("inst"), Some(&named_grant)).unwrap_err(),
+            Errno::ESTALE
+        );
+        // Update session to gen 2; stale OpenRef (gen 1) still fails ESTALE!
+        db.run(
+            "UPDATE vfs_sessions SET claim_generation = 2 WHERE id = 'session'",
+            vec![],
+        );
+        assert_eq!(
+            prepare(&mut db, &make_req(1), Some("inst"), Some(&named_grant)).unwrap_err(),
+            Errno::ESTALE
+        );
+        assert_eq!(
+            commit(&mut db, &make_req(1), "upload", Some("inst"), Some(&named_grant)).unwrap_err(),
+            Errno::ESTALE
+        );
+        // Read-only grant fails EROFS on commit.
+        let ro_grant = crate::tenancy::AuthorizedSysroot {
+            read_only: true,
+            ..named_grant
+        };
+        assert_eq!(
+            commit(&mut db, &make_req(2), "upload", Some("inst"), Some(&ro_grant)).unwrap_err(),
+            Errno::EROFS
         );
     }
     #[test]
     fn data_and_garbage_collection_use_the_same_sysroot_specific_extent_keys() {
         let mut db = Db::test_authority();
-        let default = db.cloud_extent_key("upload");
+        // Primary authority (no sysroot_id) and retired DEFAULT_SYSROOT_ID return None.
+        assert_eq!(db.cloud_extent_key("upload"), None);
+        db.set_meta("sysroot_id", abi::sysroot::DEFAULT_SYSROOT_ID);
+        db.set_meta("sysroot_generation", "gen");
+        assert_eq!(db.cloud_extent_key("upload"), None);
+
         db.set_meta("sysroot_id", "sr:acme:ns:other");
         db.set_meta("sysroot_generation", "gen");
         assert_eq!(
-            db.cloud_extent_key("upload"),
-            "vfs/sr:acme:ns:other/gen/upload"
+            db.cloud_extent_key("upload").as_deref(),
+            Some("vfs/sr:acme:ns:other/gen/upload")
         );
-        assert_ne!(db.cloud_extent_key("upload"), default);
         assert_eq!(
-            default,
-            extent_key(abi::sysroot::DEFAULT_SYSROOT_ID, "", "upload")
+            extent_key("sr:acme:ns:other", "gen", "upload"),
+            "vfs/sr:acme:ns:other/gen/upload"
         );
     }
 }

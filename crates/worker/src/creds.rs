@@ -784,9 +784,6 @@ pub async fn internal(
                     {
                         return None;
                     }
-                    let allow_other = scope.registry_pull
-                        && scope.registry_push
-                        && scope.registry_repos.is_empty();
                     let sa_p = cred.sa_principal();
                     let tg = crate::tenancy::authorize_tenant(
                         db,
@@ -796,7 +793,7 @@ pub async fn internal(
                         &mut scope,
                         cred.ns.strip_prefix("session."),
                         asked_tenant.as_deref(),
-                        allow_other,
+                        false,
                         crate::tenancy::TenantService::Registry,
                     )?;
                     if tg.force_ro {
@@ -889,6 +886,11 @@ pub async fn internal(
                 .get("X-OS-Storage-Revalidate")?
                 .as_deref()
                 == Some("1");
+            let include_iam_kids = req
+                .headers()
+                .get("X-OS-Include-Iam-Kids")?
+                .as_deref()
+                == Some("1");
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
             let asked_volume_for_drain = asked_volume.clone();
@@ -904,7 +906,8 @@ pub async fn internal(
                         {
                             return None;
                         }
-                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let unrestricted_volume_scope =
+                            !scope.volumes_ro && scope.volume_ids.is_empty();
                         let sa_p = cred.sa_principal();
                         let tg = crate::tenancy::authorize_tenant(
                             db,
@@ -914,7 +917,7 @@ pub async fn internal(
                             &mut scope,
                             cred.ns.strip_prefix("session."),
                             asked_tenant.as_deref(),
-                            allow_other,
+                            false,
                             crate::tenancy::TenantService::Volume {
                                 volume_id: asked_volume.as_deref(),
                             },
@@ -922,7 +925,7 @@ pub async fn internal(
                         if tg.force_ro {
                             scope.volumes_ro = true;
                         }
-                        let tenant_admin = allow_other
+                        let tenant_admin = unrestricted_volume_scope
                             && !scope.sysroot_ro
                             && scope.namespace_id.is_none()
                             && scope.sysroot_id.is_none()
@@ -944,6 +947,20 @@ pub async fn internal(
                             });
                         let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
                             crate::tenancy::resolve_caller_pqc_keys(db, &cred);
+                        let iam_allowed_kids = if include_iam_kids && tg.volume_write {
+                            asked_volume.as_deref().map(|vol| {
+                                crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol)
+                                    .map(|dir| {
+                                        dir.members
+                                            .into_iter()
+                                            .map(|m| m.kem_kid_hex)
+                                            .collect::<Vec<_>>()
+                                    })
+                                    .unwrap_or_default()
+                            })
+                        } else {
+                            None
+                        };
                         // Strictly allow `PublicUnencrypted` ONLY for registered immutable catalog
                         // sysroots (`cowfs`/`oci` catalog entries) — never arbitrary name prefixes.
                         let allow_public_unencrypted = tg.is_sysroot;
@@ -953,23 +970,26 @@ pub async fn internal(
                             asked_volume.as_deref(),
                         )
                         .is_empty();
-                        let grant = crate::storage_do::Grant {
-                            tenant_admin,
-                            can_read: tg.volume_read,
-                            can_write: tg.volume_write,
-                            volume_generation: tg.volume_generation,
-                            fork_generation: None,
-                            fork_destination: None,
-                            tenant: tg.tenant,
-                            ns: cred.ns,
-                            owner: cred.token,
-                            scope,
-                            admin: tg.admin,
-                            kem_kid_hex,
-                            dsa_kid_hex,
-                            ml_dsa_87_pk_b64,
-                            caller_keys,
-                            allow_public_unencrypted,
+                        let grant = crate::storage_do::VerifiedVolumeGrant {
+                            grant: crate::storage_do::Grant {
+                                tenant_admin,
+                                can_read: tg.volume_read,
+                                can_write: tg.volume_write,
+                                volume_generation: tg.volume_generation,
+                                fork_generation: None,
+                                fork_destination: None,
+                                tenant: tg.tenant,
+                                ns: cred.ns,
+                                owner: cred.token,
+                                scope,
+                                admin: tg.admin,
+                                kem_kid_hex,
+                                dsa_kid_hex,
+                                ml_dsa_87_pk_b64,
+                                caller_keys,
+                                allow_public_unencrypted,
+                            },
+                            iam_allowed_kids,
                         };
                         Some((grant, has_pending))
                     });
@@ -988,14 +1008,14 @@ pub async fn internal(
                     if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
                         env,
                         state,
-                        &grant.tenant,
+                        &grant.grant.tenant,
                         asked_volume_for_drain.as_deref(),
                     )
                     .await
                     {
                         worker::console_error!(
                             "verify-volume failed to drain pending revocations for tenant={}: {err}",
-                            grant.tenant
+                            grant.grant.tenant
                         );
                         crate::api::errno_reply(&Errno::EIO.into())
                     } else {
@@ -1033,7 +1053,6 @@ pub async fn internal(
                         {
                             return None;
                         }
-                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
                         let sa_p = cred.sa_principal();
                         let tg = crate::tenancy::authorize_tenant(
                             db,
@@ -1043,7 +1062,7 @@ pub async fn internal(
                             &mut scope,
                             cred.ns.strip_prefix("session."),
                             asked_tenant.as_deref(),
-                            allow_other,
+                            false,
                             crate::tenancy::TenantService::Volume {
                                 volume_id: Some(&vol_owned),
                             },
@@ -1114,12 +1133,6 @@ pub async fn internal(
                     {
                         return None;
                     }
-                    let allow_other = scope.cluster_read
-                        && scope.cluster_write
-                        && scope.cluster_watch
-                        && scope.cluster_lease
-                        && scope.cluster_prefixes.is_empty()
-                        && scope.cluster_node_id.is_none();
                     let sa_p = cred.sa_principal();
                     let tg = crate::tenancy::authorize_tenant(
                         db,
@@ -1129,7 +1142,7 @@ pub async fn internal(
                         &mut scope,
                         cred.ns.strip_prefix("session."),
                         asked_tenant.as_deref(),
-                        allow_other,
+                        false,
                         crate::tenancy::TenantService::Cluster,
                     )?;
                     if tg.force_ro {
@@ -1211,12 +1224,6 @@ pub async fn internal(
                                 {
                                     return None;
                                 }
-                                let allow_other = scope.cluster_read
-                                    && scope.cluster_write
-                                    && scope.cluster_watch
-                                    && scope.cluster_lease
-                                    && scope.cluster_prefixes.is_empty()
-                                    && scope.cluster_node_id.is_none();
                                 let sa_p = cred.sa_principal();
                                 crate::tenancy::authorize_tenant(
                                     db,
@@ -1226,7 +1233,7 @@ pub async fn internal(
                                     &mut scope,
                                     cred.ns.strip_prefix("session."),
                                     Some(&item.tenant),
-                                    allow_other,
+                                    false,
                                     crate::tenancy::TenantService::Cluster,
                                 )?;
                                 scope.cluster_watch.then_some(())
@@ -1938,10 +1945,7 @@ pub async fn internal(
                 let mut namespaces: BTreeSet<String> = BTreeSet::new();
                 let mut clusters: BTreeSet<String> = BTreeSet::new();
                 for row in rows {
-                    if caller.id != 0
-                        && row.uid != caller.id
-                        && db.controller(&row.owner()) != Some(caller.id)
-                    {
+                    if !can_revoke_node_cred(db, caller.id, &row) {
                         continue;
                     }
                     if row.node_id().as_deref() != Some(asked.node_id.as_str()) {
@@ -2381,8 +2385,6 @@ pub(crate) fn verify_registry_basic_db(
         if !scope.registry_pull && !scope.registry_push {
             return Reply::error("denied", 403);
         }
-        let allow_other =
-            scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
         let Some(tg) = crate::tenancy::authorize_tenant(
             db,
             u.id,
@@ -2391,7 +2393,7 @@ pub(crate) fn verify_registry_basic_db(
             &mut scope,
             None,
             asked_tenant,
-            allow_other,
+            false,
             crate::tenancy::TenantService::Registry,
         ) else {
             return Reply::error("denied", 403);
@@ -2441,8 +2443,6 @@ pub(crate) fn verify_registry_basic_db(
         if !scope.registry_pull && !scope.registry_push {
             return Reply::error("denied", 403);
         }
-        let allow_other =
-            scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
         let Some(tg) = crate::tenancy::authorize_tenant(
             db,
             cred.uid,
@@ -2451,7 +2451,7 @@ pub(crate) fn verify_registry_basic_db(
             &mut scope,
             None,
             asked_tenant,
-            allow_other,
+            false,
             crate::tenancy::TenantService::Registry,
         ) else {
             return Reply::error("denied", 403);
@@ -2510,8 +2510,6 @@ pub(crate) fn verify_registry_bearer_db(
             let Ok(mut scope) = serde_json::from_str::<RemoteScope>(&pat.scope_json) else {
                 return Reply::error("unauthorized", 401);
             };
-            let allow_other =
-                scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
             let Some(tg) = crate::tenancy::authorize_tenant(
                 db,
                 u.id,
@@ -2520,7 +2518,7 @@ pub(crate) fn verify_registry_bearer_db(
                 &mut scope,
                 None,
                 Some(tenant),
-                allow_other,
+                false,
                 crate::tenancy::TenantService::Registry,
             ) else {
                 return Reply::error("denied", 403);
@@ -2578,8 +2576,6 @@ pub(crate) fn verify_registry_bearer_db(
             let Some(mut scope) = cred.scope() else {
                 return Reply::error("unauthorized", 401);
             };
-            let allow_other =
-                scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
             let sa_p = cred.sa_principal();
             let Some(tg) = crate::tenancy::authorize_tenant(
                 db,
@@ -2589,7 +2585,7 @@ pub(crate) fn verify_registry_bearer_db(
                 &mut scope,
                 cred.ns.strip_prefix("session."),
                 Some(tenant),
-                allow_other,
+                false,
                 crate::tenancy::TenantService::Registry,
             ) else {
                 return Reply::error("denied", 403);
@@ -2633,11 +2629,37 @@ pub(crate) fn verify_registry_bearer_db(
     }
 }
 
+/// Phase 2 (#133): authorize `revoke-node` strictly for the credential owner, its controller, or
+/// an explicit org `cluster.admin` IAM grant when the node credential is scoped to an org.
+/// No implicit `uid == 0` cross-user bypass.
+fn can_revoke_node_cred(db: &Db, caller_uid: u32, row: &Credential) -> bool {
+    if row.uid == caller_uid || db.controller(&row.owner()) == Some(caller_uid) {
+        return true;
+    }
+    if let Some(org_id) = row.scope().and_then(|s| s.org_id)
+        && let Some(slug) = org_id.strip_prefix("org:")
+    {
+        return crate::iam::check_tenant_permission(
+            db,
+            &org_id,
+            slug,
+            &org_id,
+            Some("org"),
+            None,
+            caller_uid,
+            None,
+            "cluster.admin",
+        )
+        .allowed;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn cred_with_scope(scope: RemoteScope, cloud_access: u8, started: u64) -> Credential {
+    pub(super) fn cred_with_scope(scope: RemoteScope, cloud_access: u8, started: u64) -> Credential {
         Credential {
             token: "hash-1".into(),
             ns: "guest.abc".into(),
@@ -3228,5 +3250,40 @@ mod persisted_tests {
             .status,
             401
         );
+    }
+
+    #[test]
+    fn revoke_node_blocks_uid0_cross_user_without_explicit_org_iam() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:acme', 'acme', 'Acme', 100)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 1001, 'owner', 100)",
+            vec![],
+        );
+        // Personal node credential owned by alice (no org scope).
+        let mut personal_cred = super::tests::cred_with_scope(RemoteScope::full(), 0, 100);
+        personal_cred.uid = 1001;
+        assert!(can_revoke_node_cred(&db, 1001, &personal_cred));
+        assert!(!can_revoke_node_cred(&db, 0, &personal_cred));
+
+        // Org-scoped node credential owned by alice: root is denied without org membership/IAM.
+        let mut org_scope = RemoteScope::full();
+        org_scope.org_id = Some("org:acme".into());
+        let mut org_cred = super::tests::cred_with_scope(org_scope, 0, 100);
+        org_cred.uid = 1001;
+        assert!(!can_revoke_node_cred(&db, 0, &org_cred));
+
+        // Granting explicit org admin role to root allows revoking the org-scoped node (not personal!).
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 0, 'admin', 100)",
+            vec![],
+        );
+        assert!(can_revoke_node_cred(&db, 0, &org_cred));
+        assert!(!can_revoke_node_cred(&db, 0, &personal_cred));
     }
 }

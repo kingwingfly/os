@@ -3,7 +3,8 @@
 use crate::{
     resources::{self, IoRequest},
     storage_do::{
-        self, Action, BeginReply, Command, Grant, VResult, VolErr, VolResult, pack_key,
+        self, Action, ActiveWrapHoldersReply, BeginReply, Command, Grant, VResult,
+        VerifiedVolumeGrant, VolErr, VolResult, pack_key,
         validate_pack_for_encryption_with_lineage,
     },
 };
@@ -68,8 +69,17 @@ pub(crate) async fn verify_with_volume(
     env: &Env,
     volume_override: Option<&str>,
 ) -> VResult<Grant> {
-    verify_volume_inner(req, env, volume_override, false)
+    verify_with_volume_opts(req, env, volume_override, false).await
+}
+pub(crate) async fn verify_with_volume_opts(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    include_iam_kids: bool,
+) -> VResult<Grant> {
+    verify_volume_inner(req, env, volume_override, false, include_iam_kids)
         .await
+        .map(|vg| vg.grant)
         .map_err(|e| match e {
             RevalidateErr::DrainRequired => Errno::EIO,
             RevalidateErr::Errno(err) => err,
@@ -80,14 +90,25 @@ pub(crate) async fn verify_for_storage_revalidate(
     env: &Env,
     volume_override: Option<&str>,
 ) -> std::result::Result<Grant, RevalidateErr> {
-    verify_volume_inner(req, env, volume_override, true).await
+    verify_volume_inner(req, env, volume_override, true, false)
+        .await
+        .map(|vg| vg.grant)
+}
+pub(crate) async fn verify_for_storage_revalidate_opts(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    include_iam_kids: bool,
+) -> std::result::Result<VerifiedVolumeGrant, RevalidateErr> {
+    verify_volume_inner(req, env, volume_override, true, include_iam_kids).await
 }
 async fn verify_volume_inner(
     req: &Request,
     env: &Env,
     volume_override: Option<&str>,
     no_drain: bool,
-) -> std::result::Result<Grant, RevalidateErr> {
+    include_iam_kids: bool,
+) -> std::result::Result<VerifiedVolumeGrant, RevalidateErr> {
     let mut sub = internal(
         req,
         "https://authority/internal/service-auth/verify-volume",
@@ -99,6 +120,12 @@ async fn verify_volume_inner(
         sub.headers_mut()
             .map_err(|e| RevalidateErr::Errno(io(e)))?
             .set("X-OS-Storage-Revalidate", "1")
+            .map_err(|e| RevalidateErr::Errno(io(e)))?;
+    }
+    if include_iam_kids {
+        sub.headers_mut()
+            .map_err(|e| RevalidateErr::Errno(io(e)))?
+            .set("X-OS-Include-Iam-Kids", "1")
             .map_err(|e| RevalidateErr::Errno(io(e)))?;
     }
     let mut resp = env
@@ -128,12 +155,12 @@ async fn verify_volume_inner(
     if resp.status_code() != 200 {
         return Err(RevalidateErr::Errno(Errno::EIO));
     }
-    let grant: Grant = resp.json().await.map_err(|e| RevalidateErr::Errno(io(e)))?;
+    let verified: VerifiedVolumeGrant = resp.json().await.map_err(|e| RevalidateErr::Errno(io(e)))?;
     resources::checked_io(
         env,
         IoRequest {
             batch_id: None,
-            ns: grant.ns.clone(),
+            ns: verified.grant.ns.clone(),
             token: header(req, "X-Process-Token")
                 .map_err(RevalidateErr::Errno)?
                 .ok_or(RevalidateErr::Errno(Errno::EACCES))?,
@@ -153,7 +180,7 @@ async fn verify_volume_inner(
             e.errno
         })
     })?;
-    Ok(grant)
+    Ok(verified)
 }
 async fn storage(
     req: &Request,
@@ -287,6 +314,46 @@ pub(crate) fn filter_revoked_member_keys(
     payload
 }
 
+/// Phase 2 (#133) approved-only DEK recipient filter:
+/// - Strips revoked & outgoing pending-rotation keys (preserving signing-only `granters` history).
+/// - When `holders.wrap_count == 0` (genesis): returns **caller-only** recipient key(s).
+/// - When `holders.wrap_count > 0`: intersects IAM-allowed members strictly with
+///   `(active non-revoked wrap holders ∪ pending handoff replacement kids)`.
+pub(crate) fn filter_approved_member_keys(
+    payload: VolumeMembersKeysResponse,
+    holders: &ActiveWrapHoldersReply,
+    caller_kem_kids: &[String],
+) -> VolumeMembersKeysResponse {
+    let mut filtered = filter_revoked_member_keys(payload, &holders.revoked_kids);
+    let approved: HashSet<&str> = if holders.wrap_count == 0 {
+        caller_kem_kids.iter().map(String::as_str).collect()
+    } else {
+        holders
+            .active_kids
+            .iter()
+            .chain(holders.pending_replacement_kids.iter())
+            .map(String::as_str)
+            .collect()
+    };
+    filtered
+        .members
+        .retain(|m| approved.contains(m.kem_kid_hex.as_str()));
+    filtered
+}
+
+fn grant_caller_kem_kids(grant: &Grant) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(ref k) = grant.kem_kid_hex {
+        out.push(k.clone());
+    }
+    for ck in &grant.caller_keys {
+        if !out.contains(&ck.kem_kid_hex) {
+            out.push(ck.kem_kid_hex.clone());
+        }
+    }
+    out
+}
+
 async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
     let url = req.url().map_err(io)?;
     let volume = url
@@ -300,6 +367,30 @@ async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
         && hdr_vol != volume
     {
         return Err(Errno::EINVAL.into());
+    }
+    let has_proc_token = header(req, "X-Process-Token")?.is_some_and(|t| !t.is_empty());
+    if !has_proc_token {
+        let mut target = format!(
+            "https://authority/internal/volumes/members-keys-cookie?volume={}",
+            volume
+        );
+        if let Some(tenant) = url
+            .query_pairs()
+            .find_map(|(k, v)| (k == "tenant" && !v.is_empty()).then(|| v.into_owned()))
+        {
+            target.push_str("&tenant=");
+            target.push_str(&tenant);
+        }
+        let sub = internal(req, &target, None, Some(&volume))?;
+        let resp = env
+            .durable_object("AUTHORITY")
+            .map_err(io)?
+            .get_by_name("filesystem")
+            .map_err(io)?
+            .fetch_with_request(sub)
+            .await
+            .map_err(io)?;
+        return Ok(resp);
     }
     let grant = verify_with_volume(req, env, Some(&volume)).await?;
     if (!grant.can_read && !grant.can_write) || !grant.scope.allows_volume(&volume, false) {
@@ -329,15 +420,16 @@ async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
         return Err(Errno::EIO.into());
     }
     let directory: VolumeMembersKeysResponse = resp.json().await.map_err(io)?;
-    let revoked_kids: Vec<String> = meta(
+    let holders: ActiveWrapHoldersReply = meta(
         req,
         env,
         &grant,
         &VolumeId(volume),
-        Action::RevokedKids,
+        Action::ActiveWrapHolders,
     )
     .await?;
-    let filtered = filter_revoked_member_keys(directory, &revoked_kids);
+    let caller_kids = grant_caller_kem_kids(&grant);
+    let filtered = filter_approved_member_keys(directory, &holders, &caller_kids);
     Response::from_json(&filtered).map_err(|e| VolErr::new(io(e)))
 }
 const IO_SLICE: u64 = 64 * 1024;
@@ -411,10 +503,89 @@ async fn paced_stream(
 }
 
 pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
+    let path = req.path();
+    if crate::dek_requests::matches_public_path(&path) {
+        return forward_dek_request(req, env).await;
+    }
     match route(&mut req, env).await {
         Ok(r) => Ok(r),
         Err(e) => storage_do::volume_error(e.0),
     }
+}
+
+async fn forward_dek_request(mut req: Request, env: &Env) -> Result<Response> {
+    let url = req.url()?;
+    let path = url.path();
+    let suffix = path.strip_prefix("/api/volumes/").unwrap_or("");
+    let mut internal_url = format!("https://authority/internal/volumes/dek-requests/{suffix}");
+    if let Some(q) = url.query()
+        && !q.is_empty()
+    {
+        internal_url.push('?');
+        internal_url.push_str(q);
+    }
+    let headers = Headers::new();
+    for name in [
+        "Cookie",
+        "X-Process-Token",
+        "X-OS-Instance",
+        "X-OS-Tenant",
+        "Content-Type",
+    ] {
+        if let Some(v) = req.headers().get(name)? {
+            headers.set(name, &v)?;
+        }
+    }
+    let method = req.method();
+    let body = if matches!(method, Method::Get | Method::Head) {
+        None
+    } else {
+        const DEK_REQ_BODY_MAX: usize = 64 * 1024;
+        if req
+            .headers()
+            .get("Content-Length")?
+            .and_then(|s| s.parse::<usize>().ok())
+            .is_some_and(|n| n > DEK_REQ_BODY_MAX)
+        {
+            return Ok(Response::from_json(&serde_json::json!({
+                "error": "request_body_too_large",
+            }))?
+            .with_status(413));
+        }
+        let mut buf = Vec::new();
+        if let Ok(mut stream) = req.stream() {
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk?;
+                if buf.len() + chunk.len() > DEK_REQ_BODY_MAX {
+                    return Ok(Response::from_json(&serde_json::json!({
+                        "error": "request_body_too_large",
+                    }))?
+                    .with_status(413));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+        }
+        let Ok(text) = String::from_utf8(buf) else {
+            return Ok(Response::from_json(&serde_json::json!({
+                "error": "invalid_utf8_body",
+            }))?
+            .with_status(400));
+        };
+        if text.is_empty() {
+            None
+        } else {
+            Some(wasm_bindgen::JsValue::from_str(&text))
+        }
+    };
+    let mut init = RequestInit::new();
+    init.with_method(method)
+        .with_headers(headers)
+        .with_body(body);
+    let sub = Request::new_with_init(&internal_url, &init)?;
+    env.durable_object("AUTHORITY")?
+        .get_by_name("filesystem")?
+        .fetch_with_request(sub)
+        .await
 }
 async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
     let path = req.path();
@@ -441,7 +612,24 @@ async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
             buf.extend(chunk);
         }
         let rpc = w::Request::decode(&buf)?;
-        let mut grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
+        let needs_iam_kids = matches!(
+            &rpc.call,
+            w::Operation::RotateKeyEpoch { .. }
+                | w::Operation::CreateVolume {
+                    initial_epoch: Some(_),
+                    ..
+                }
+                | w::Operation::InitVolumeMode {
+                    initial_epoch: Some(_),
+                    ..
+                }
+                | w::Operation::ReformatVolume {
+                    initial_epoch: Some(_),
+                    ..
+                }
+        );
+        let mut grant =
+            verify_with_volume_opts(req, env, Some(&rpc.volume.0), needs_iam_kids).await?;
         let destination = match &rpc.call {
             w::Operation::Fork { .. } if !grant.can_read || !grant.can_write => {
                 return Err(Errno::EACCES.into());
@@ -1026,5 +1214,80 @@ mod tests {
             reconcile_pack_origin_lineage(Some(lin_a), None, false),
             Err(VolErr::new(Errno::EINVAL))
         );
+    }
+
+    #[test]
+    fn filter_approved_member_keys_enforces_genesis_caller_only_and_approved_intersection() {
+        let mk_member = |uid: u32, name: &str, kem: &str, dsa: &str| VolumeMemberKey {
+            uid,
+            user_id: format!("usr-{name}"),
+            principal_kind: "user".into(),
+            key_version: 1,
+            ml_kem_1024_pk_b64: format!("kem-{name}"),
+            kem_kid_hex: kem.into(),
+            ml_dsa_87_pk_b64: format!("dsa-{name}"),
+            dsa_kid_hex: dsa.into(),
+            sa_kid: None,
+        };
+        let mk_granter = |uid: u32, name: &str, dsa: &str| VolumeGranterKey {
+            uid: Some(uid),
+            user_id: format!("usr-{name}"),
+            principal_kind: "user".into(),
+            ml_dsa_87_pk_b64: format!("dsa-{name}"),
+            dsa_kid_hex: dsa.into(),
+            active: true,
+        };
+        let directory = VolumeMembersKeysResponse {
+            volume: "vol-shared".into(),
+            tenant: "org-acme".into(),
+            members: vec![
+                mk_member(1001, "alice", "kem_alice", "dsa_alice"),
+                mk_member(1002, "bob_new", "kem_bob_new", "dsa_bob_new"),
+                mk_member(1003, "carol", "kem_carol", "dsa_carol"),
+                mk_member(1004, "dave_rev", "kem_dave", "dsa_dave"),
+            ],
+            granters: vec![
+                mk_granter(1001, "alice", "dsa_alice"),
+                mk_granter(1002, "bob_new", "dsa_bob_new"),
+                mk_granter(1003, "carol", "dsa_carol"),
+                mk_granter(1004, "dave_rev", "dsa_dave"),
+            ],
+        };
+
+        // 1. Genesis (`wrap_count == 0`): caller-only (Alice), excluding Bob, Carol, Dave.
+        let genesis = ActiveWrapHoldersReply::default();
+        let g_out =
+            filter_approved_member_keys(directory.clone(), &genesis, &["kem_alice".to_owned()]);
+        let g_kids: Vec<&str> = g_out
+            .members
+            .iter()
+            .map(|m| m.kem_kid_hex.as_str())
+            .collect();
+        assert_eq!(g_kids, vec!["kem_alice"]);
+
+        // 2. Existing volume (`wrap_count > 0`): intersect strictly with
+        //    `active_kids ∪ pending_replacement_kids`, stripping revoked Dave AND unapproved Carol!
+        let existing = ActiveWrapHoldersReply {
+            wrap_count: 2,
+            active_kids: vec!["kem_alice".into()],
+            pending_replacement_kids: vec!["kem_bob_new".into()],
+            revoked_kids: vec!["kem_dave".into()],
+            rekey_required: true,
+            origin_lineage_id_hex: Some("11".repeat(16)),
+            key_epoch: 1,
+            caller_active_wrap: None,
+        };
+        let e_out = filter_approved_member_keys(directory, &existing, &["kem_alice".to_owned()]);
+        let e_kids: Vec<&str> = e_out
+            .members
+            .iter()
+            .map(|m| m.kem_kid_hex.as_str())
+            .collect();
+        assert_eq!(e_kids, vec!["kem_alice", "kem_bob_new"]);
+        // Signing-only `granters` history still retains Dave (marked inactive) for wrap verification.
+        assert!(e_out
+            .granters
+            .iter()
+            .any(|g| g.dsa_kid_hex == "dsa_dave" && !g.active));
     }
 }

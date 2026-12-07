@@ -204,10 +204,50 @@ fn initialize_secondary_tree(db: &mut db::Db) {
     }
 }
 
+fn read_max_retired_generation(db: &db::Db) -> u64 {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[serde(deserialize_with = "db::exact_u64")]
+        n: u64,
+    }
+    db.rows::<Row>(
+        "SELECT CAST(max_retired_generation AS TEXT) n FROM sysroot_generation_fence WHERE singleton = 1",
+        vec![],
+    )
+    .pop()
+    .map(|r| r.n)
+    .unwrap_or(0)
+}
+
+fn ensure_generation_fence_table(db: &mut db::Db) {
+    db.run(
+        "CREATE TABLE IF NOT EXISTS sysroot_generation_fence(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), max_retired_generation INTEGER NOT NULL DEFAULT 0)",
+        vec![],
+    );
+}
+
+fn save_max_retired_generation(db: &mut db::Db, retired: u64) {
+    ensure_generation_fence_table(db);
+    db.run(
+        "INSERT INTO sysroot_generation_fence(singleton, max_retired_generation) VALUES(1, ?1) \
+         ON CONFLICT(singleton) DO UPDATE SET max_retired_generation = MAX(max_retired_generation, excluded.max_retired_generation)",
+        vec![db::int(retired)],
+    );
+}
+
+/// Active monotonic `cloudfs` claim generation stored inside the secondary DO (`1` if unset).
+pub(crate) fn active_claim_generation(db: &db::Db) -> u64 {
+    db.meta("sysroot_claim_generation")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&g| g >= 1)
+        .unwrap_or(1)
+}
+
 fn fence_secondary(
     db: &mut db::Db,
     id: &str,
     generation: &str,
+    claim_generation: Option<u64>,
     deleting: bool,
 ) -> std::result::Result<(), abi::Errno> {
     if id == abi::sysroot::DEFAULT_SYSROOT_ID
@@ -215,6 +255,28 @@ fn fence_secondary(
         || !crate::tenancy::valid_generation(generation)
     {
         return Err(abi::Errno::ESTALE);
+    }
+    ensure_generation_fence_table(db);
+    let max_retired = read_max_retired_generation(db);
+    let prev_claim_gen = db
+        .meta("sysroot_claim_generation")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&g| g >= 1);
+    let previous = db.meta("sysroot_generation");
+    let effective_claim_gen = match claim_generation {
+        Some(0) => return Err(abi::Errno::ESTALE),
+        Some(g) => Some(g),
+        None if deleting => prev_claim_gen,
+        None => return Err(abi::Errno::ESTALE),
+    };
+    if let Some(cg) = effective_claim_gen
+        && cg <= max_retired
+    {
+        return if deleting {
+            Ok(())
+        } else {
+            Err(abi::Errno::ESTALE)
+        };
     }
     if !db
         .rows::<serde_json::Value>(
@@ -229,16 +291,46 @@ fn fence_secondary(
             Err(abi::Errno::ESTALE)
         };
     }
-    let previous = db.meta("sysroot_generation");
-    if previous.as_deref() == Some(generation) && !deleting {
-        return Ok(());
+    if let (Some(prev_cg), Some(cg)) = (prev_claim_gen, effective_claim_gen)
+        && cg < prev_cg
+    {
+        return Err(abi::Errno::ESTALE);
     }
-    if deleting && previous.as_deref().is_some_and(|p| p != generation) {
+    if previous.as_deref() == Some(generation) && !deleting {
+        if let Some(cg) = effective_claim_gen {
+            match prev_claim_gen {
+                Some(prev_cg) if prev_cg == cg => return Ok(()),
+                None => {
+                    db.set_meta("sysroot_claim_generation", &cg.to_string());
+                    return Ok(());
+                }
+                Some(_) => {
+                    // Same hex token presented with a strictly higher numeric generation:
+                    // fall through to wipe and advance cleanly.
+                }
+            }
+        } else {
+            return Ok(());
+        }
+    }
+    // Different hex token claiming the exact same numeric generation cannot replace live state.
+    if !deleting
+        && previous.as_deref().is_some_and(|p| p != generation)
+        && let (Some(prev_cg), Some(cg)) = (prev_claim_gen, effective_claim_gen)
+        && cg == prev_cg
+    {
+        return Err(abi::Errno::ESTALE);
+    }
+    if deleting
+        && (previous.as_deref().is_some_and(|p| p != generation)
+            || (claim_generation.is_some()
+                && prev_claim_gen.is_some_and(|p| claim_generation != Some(p))))
+    {
         return Err(abi::Errno::ESTALE);
     }
     if deleting || previous.is_some() || !generation.starts_with("legacy-") {
         // A secondary authority has its own SQLite database. Keep only the GC queue,
-        // retired generations and SQLite's monotonic row-id allocator.
+        // retired generation tombstones, monotonic generation fence, and SQLite's row-id allocator.
         db.run(
             "INSERT OR IGNORE INTO garbage SELECT key FROM vfs_extents",
             vec![],
@@ -249,7 +341,7 @@ fn fence_secondary(
         );
         let tables = crate::storage_do::strings(
             db,
-            "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones')",
+            "SELECT name v FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' AND name NOT GLOB '__miniflare_*' AND name NOT IN ('garbage','sysroot_tombstones','sysroot_generation_fence')",
             vec![],
         );
         for table in tables {
@@ -269,8 +361,20 @@ fn fence_secondary(
         );
         db.discard(&format!("vfs/{id}/{retired}/"));
     }
-    if !deleting {
+    if deleting {
+        if let Some(retired_cg) = prev_claim_gen.or(effective_claim_gen) {
+            save_max_retired_generation(db, retired_cg);
+        }
+    } else {
+        let cg = effective_claim_gen.ok_or(abi::Errno::ESTALE)?;
+        let retired_floor = prev_claim_gen
+            .unwrap_or(0)
+            .max(cg.saturating_sub(1));
+        if retired_floor > 0 {
+            save_max_retired_generation(db, retired_floor);
+        }
         db.set_meta("sysroot_generation", generation);
+        db.set_meta("sysroot_claim_generation", &cg.to_string());
         initialize_secondary_tree(db);
     }
     Ok(())
@@ -290,18 +394,31 @@ fn queue_purge_page(db: &mut db::Db, prefix: &str, keys: &[String]) {
     }
 }
 
-/// Check again inside the filesystem transaction, after request-body or network awaits.
-pub(crate) fn current_generation(
+/// Check again inside the filesystem transaction, after request-body or network awaits,
+/// validating both the random generation token and the monotonic numeric claim generation.
+pub(crate) fn current_generation_with_claim(
     db: &db::Db,
     grant: Option<&crate::tenancy::AuthorizedSysroot>,
+    expected_claim_gen: Option<u64>,
 ) -> std::result::Result<(), abi::Errno> {
-    if let Some(id) = db.meta("sysroot_id")
-        && !grant.is_some_and(|g| {
-            g.sysroot_id == id
-                && Some(g.generation.as_str()) == db.meta("sysroot_generation").as_deref()
-        })
-    {
-        return Err(abi::Errno::ESTALE);
+    if let Some(id) = db.meta("sysroot_id") {
+        if id == abi::sysroot::DEFAULT_SYSROOT_ID
+            || !grant.is_some_and(|g| {
+                g.sysroot_id == id
+                    && Some(g.generation.as_str()) == db.meta("sysroot_generation").as_deref()
+            })
+        {
+            return Err(abi::Errno::ESTALE);
+        }
+        let stored_cg = db
+            .meta("sysroot_claim_generation")
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&g| g >= 1);
+        match (stored_cg, expected_claim_gen) {
+            (Some(s), Some(e)) if s == e => {}
+            (None, Some(1)) => {}
+            _ => return Err(abi::Errno::ESTALE),
+        }
     }
     Ok(())
 }
@@ -324,10 +441,14 @@ impl DurableObject for OsAuthority {
         }
     }
     async fn fetch(&self, mut req: Request) -> Result<Response> {
-        let secondary_sysroot = req
+        let raw_sysroot = req
             .headers()
             .get(crate::tenancy::HDR_INTERNAL_SYSROOT)?
-            .filter(|s| !s.is_empty() && s != abi::sysroot::DEFAULT_SYSROOT_ID);
+            .filter(|s| !s.is_empty());
+        if raw_sysroot.as_deref() == Some(abi::sysroot::DEFAULT_SYSROOT_ID) {
+            return api::errno_reply(&abi::Errno::EACCES.into()).response();
+        }
+        let secondary_sysroot = raw_sysroot;
         if let Some(id) = &secondary_sysroot
             && self
                 .env
@@ -340,19 +461,23 @@ impl DurableObject for OsAuthority {
         self.ready(secondary_sysroot.as_deref()).await?;
         if let Some(id) = secondary_sysroot {
             let deleting = req.path() == "/internal/sysroot-purge" && req.method() == Method::Post;
-            let generation = if deleting {
+            let header_claim_gen = crate::cloudfs_claims::parse_internal_claim_generation(&req)?;
+            let (generation, claim_gen) = if deleting {
                 let plan: crate::tenancy::CatalogDelete = req.json().await?;
                 if plan.id != id {
                     return api::errno_reply(&abi::Errno::EACCES.into()).response();
                 }
-                plan.generation
+                (plan.generation, header_claim_gen)
             } else {
                 let Some(grant) =
                     crate::cloudfs::parse_external_auth(&req)?.filter(|g| g.sysroot_id == id)
                 else {
                     return api::errno_reply(&abi::Errno::EACCES.into()).response();
                 };
-                grant.generation
+                let Some(cg) = header_claim_gen else {
+                    return api::errno_reply(&abi::Errno::ESTALE.into()).response();
+                };
+                (grant.generation, Some(cg))
             };
             let prefix = format!("vfs/{id}/");
             let upload_cleanup = matches!(
@@ -360,7 +485,7 @@ impl DurableObject for OsAuthority {
                 "/internal/fs/abandon" | "/internal/fs/commit"
             );
             let (result, cleanup) = transact(&self.state, move |db| {
-                let result = fence_secondary(db, &id, &generation, deleting);
+                let result = fence_secondary(db, &id, &generation, claim_gen, deleting);
                 // An already authorized R2 PUT can finish after the purge alarm drained its prefix.
                 let cleanup = upload_cleanup
                     && result == Err(abi::Errno::ESTALE)
@@ -417,6 +542,15 @@ impl DurableObject for OsAuthority {
                 self.state.storage().set_alarm(1000).await?;
                 return Response::ok("");
             }
+        }
+        if req.path() == "/internal/cloud/authorize-sysroot" && req.method() == Method::Post {
+            return crate::cloudfs_claims::handle_internal_authorize_sysroot(&mut req, &self.state)
+                .await;
+        }
+        if req.path() == "/internal/volumes/members-keys-cookie"
+            || req.path().starts_with("/internal/volumes/dek-requests")
+        {
+            return crate::dek_requests::handle_internal(&mut req, &self.env, &self.state).await;
         }
         if req.path() == "/api/events" {
             return self.listen(&req);
@@ -760,6 +894,7 @@ impl OsAuthority {
     /// - `{"follow": ["/dev/snd/NAME", ...]}` to track live audio device lifecycle & SFrame metadata.
     /// - `{"type": "sframe_key_req" | "sframe_key_grant" | "sframe_rekey" | "sframe_revoke" | "sframe_sync_req", ...}`
     ///   for authenticated ML-KEM-1024 / ML-DSA-87 RFC 9605 SFrame `0x0005` key distribution and epoch rotation.
+    ///
     /// Application-level rooms/presentations use `/api/ws/channels`.
     fn heard(&self, from: &WebSocket, text: &str) {
         if text == "ping" {
@@ -1392,7 +1527,7 @@ impl OsAuthority {
         let req_id = val
             .get("req_id")
             .and_then(serde_json::Value::as_u64)
-            .filter(|&id| id > 0 && id <= (1u64 << 53) - 1);
+            .filter(|&id| id > 0 && id < (1u64 << 53));
         let send_ack = |mut payload: serde_json::Value| {
             if let Some(id) = req_id {
                 payload["req_id"] = serde_json::json!(id);
@@ -1590,7 +1725,10 @@ impl OsAuthority {
             return Ok(());
         }
         crate::system::configure(&self.env).await?;
-        db::create(&self.state.storage().sql())?;
+        let sql = self.state.storage().sql();
+        db::create(&sql)?;
+        crate::cloudfs_claims::schema(&sql)?;
+        crate::dek_requests::schema(&sql)?;
         let is_secondary = secondary_sysroot.is_some()
             || transact(&self.state, |db| (db.meta("sysroot_id").is_some(), false))?;
         if is_secondary {
@@ -1773,15 +1911,32 @@ mod generation_tests {
         let id = "sr:test:ns:root";
         let old = "1".repeat(32);
         let new = "2".repeat(32);
+        let unseen = "9".repeat(32);
         db.set_meta("sysroot_id", id);
-        fence_secondary(&mut db, id, &old, false).unwrap();
+        // Zero / missing numeric generation rejected on non-delete requests.
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, None, false),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_secondary(&mut db, id, &old, Some(0), false),
+            Err(abi::Errno::ESTALE)
+        );
+        fence_secondary(&mut db, id, &old, Some(1), false).unwrap();
+        assert_eq!(active_claim_generation(&db), 1);
+        // Same numeric generation with a DIFFERENT hex token is rejected.
+        assert_eq!(
+            fence_secondary(&mut db, id, &unseen, Some(1), false),
+            Err(abi::Errno::ESTALE)
+        );
         let fs = db.meta(crate::cloudfs::FS_ID_KEY).unwrap();
         db.set_node("/secret", &Node::directory(7, 7, 0o700));
         db.run(
-            "INSERT INTO vfs_sessions VALUES('session','secret','ns',1000)",
+            "INSERT INTO vfs_sessions(id,secret,ns,expires,claim_generation) VALUES('session','secret','ns',1000,1)",
             vec![],
         );
-        fence_secondary(&mut db, id, &old, true).unwrap();
+        fence_secondary(&mut db, id, &old, Some(1), true).unwrap();
+        assert_eq!(read_max_retired_generation(&db), 1);
         assert_ne!(db.meta(crate::cloudfs::FS_ID_KEY).as_ref(), Some(&fs));
         assert!(db.node("/secret").is_none());
         assert!(
@@ -1790,15 +1945,21 @@ mod generation_tests {
         );
         assert!(db.garbage(10).contains(&format!("vfs/{id}/{old}/")));
         assert_eq!(
-            fence_secondary(&mut db, id, &old, false),
+            fence_secondary(&mut db, id, &old, Some(1), false),
             Err(abi::Errno::ESTALE)
         );
-        fence_secondary(&mut db, id, &new, false).unwrap();
+        // Even a brand-new unseen hex token CANNOT replay retired numeric generation 1!
+        assert_eq!(
+            fence_secondary(&mut db, id, &unseen, Some(1), false),
+            Err(abi::Errno::ESTALE)
+        );
+        fence_secondary(&mut db, id, &new, Some(2), false).unwrap();
+        assert_eq!(active_claim_generation(&db), 2);
         db.set_node("/new", &Node::directory(7, 7, 0o700));
-        fence_secondary(&mut db, id, &old, true).unwrap();
+        fence_secondary(&mut db, id, &old, Some(1), true).unwrap();
         assert!(db.node("/new").is_some() && db.node("/secret").is_none());
         assert_eq!(
-            fence_secondary(&mut db, id, &old, false),
+            fence_secondary(&mut db, id, &old, Some(1), false),
             Err(abi::Errno::ESTALE)
         );
         let prefix = format!("vfs/{id}/");
@@ -1811,11 +1972,19 @@ mod generation_tests {
         let garbage = db.garbage(10);
         assert!(garbage.contains(&keys[0]) && garbage.contains(&keys[1]));
         assert!(!garbage.contains(&keys[2]));
-        let successor = "3".repeat(32);
-        fence_secondary(&mut db, id, &successor, false).unwrap();
+        // Skipping directly to generation 4 retires generations 2 and 3 so rollback to 3 fails!
+        let successor = "4".repeat(32);
+        let skipped = "3".repeat(32);
+        fence_secondary(&mut db, id, &successor, Some(4), false).unwrap();
+        assert_eq!(read_max_retired_generation(&db), 3);
+        assert_eq!(active_claim_generation(&db), 4);
         assert!(db.node("/new").is_none());
         assert_eq!(
-            fence_secondary(&mut db, id, &new, false),
+            fence_secondary(&mut db, id, &new, Some(2), false),
+            Err(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            fence_secondary(&mut db, id, &skipped, Some(3), false),
             Err(abi::Errno::ESTALE)
         );
     }

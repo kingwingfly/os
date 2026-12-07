@@ -27,8 +27,9 @@ type Result<T> = std::result::Result<T, Errno>;
 
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS sysroot_tombstones(generation TEXT PRIMARY KEY)",
-    "CREATE TABLE IF NOT EXISTS vfs_sessions(id TEXT PRIMARY KEY, secret TEXT NOT NULL, ns TEXT NOT NULL, expires INTEGER NOT NULL)",
-    "CREATE TABLE IF NOT EXISTS vfs_opens(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, ino INTEGER NOT NULL, access TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS sysroot_generation_fence(singleton INTEGER PRIMARY KEY CHECK(singleton = 1), max_retired_generation INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS vfs_sessions(id TEXT PRIMARY KEY, secret TEXT NOT NULL, ns TEXT NOT NULL, expires INTEGER NOT NULL, claim_generation INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS vfs_opens(id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL, ino INTEGER NOT NULL, access TEXT NOT NULL, revoked INTEGER NOT NULL DEFAULT 0, claim_generation INTEGER NOT NULL DEFAULT 1)",
     "CREATE INDEX IF NOT EXISTS vfs_opens_inode ON vfs_opens(ino, revoked)",
     "CREATE INDEX IF NOT EXISTS vfs_opens_session ON vfs_opens(session)",
     "CREATE TABLE IF NOT EXISTS vfs_open_grants(open INTEGER NOT NULL, credential TEXT NOT NULL, PRIMARY KEY(open, credential))",
@@ -47,6 +48,18 @@ pub fn schema(sql: &SqlStorage) -> worker::Result<()> {
     for &statement in SCHEMA {
         sql.exec(statement, None)?;
     }
+    crate::db::ensure_column(
+        sql,
+        "vfs_sessions",
+        "claim_generation",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    crate::db::ensure_column(
+        sql,
+        "vfs_opens",
+        "claim_generation",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
     // The filesystem's identity exists before any call reports it: v1 stat's `dev` and the
     // v2 handles' `fs` must agree from the first request.
     sql.exec(
@@ -61,12 +74,17 @@ pub fn schema(sql: &SqlStorage) -> worker::Result<()> {
 pub const FS_ID_KEY: &str = "vfs_id";
 const HANDLE_KEY_META: &str = "vfs_handle_key_v2";
 
+fn default_claim_generation() -> u64 {
+    1
+}
 #[derive(Deserialize)]
 struct SessionRow {
     id: String,
     secret: String,
     ns: String,
     expires: u64,
+    #[serde(default = "default_claim_generation")]
+    claim_generation: u64,
 }
 #[derive(Deserialize)]
 struct OpenRow {
@@ -75,12 +93,15 @@ struct OpenRow {
     ino: u64,
     access: String,
     revoked: u8,
+    #[serde(default = "default_claim_generation")]
+    claim_generation: u64,
 }
 pub(super) struct Caller {
     session: SessionRow,
     credential: Credential,
     fs: FsId,
     key: [u8; 48],
+    claim_generation: u64,
 }
 
 pub(crate) fn parse_external_auth(
@@ -132,6 +153,7 @@ pub async fn handle(req: &mut Request, state: &State, env: &Env) -> worker::Resu
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
     let ext_auth = parse_external_auth(req)?;
+    let claim_gen = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
     // Expiry cleanup has its own committed transaction, including when the ensuing call fails.
     crate::db::transact(state, |db| {
         db.sweep_cloud();
@@ -139,12 +161,13 @@ pub async fn handle(req: &mut Request, state: &State, env: &Env) -> worker::Resu
     })?;
     api::run(state, move |db| {
         let mut detail = None;
-        let result = dispatch(
+        let result = dispatch_with_claim_gen(
             db,
             &request,
             &ns,
             instance_id.as_deref(),
             ext_auth.as_ref(),
+            claim_gen,
             &mut detail,
         );
         let conversion = matches!(
@@ -226,15 +249,25 @@ fn identity(db: &mut Db) -> (FsId, [u8; 48]) {
         });
     (fs, key)
 }
-fn proof_mac(key: &[u8; 48], fs: &FsId, session_id: &str, node: NodeId) -> Hmac<Sha384> {
+fn proof_mac(
+    key: &[u8; 48],
+    fs: &FsId,
+    claim_generation: u64,
+    session_id: &str,
+    node: NodeId,
+) -> Hmac<Sha384> {
     let mut mac = Hmac::<Sha384>::new_from_slice(key).expect("HMAC-SHA384 accepts a 48-byte key");
-    mac.update(&serde_json::to_vec(&(fs, session_id, node)).expect("serializable handle"));
+    mac.update(
+        &serde_json::to_vec(&(fs, claim_generation, session_id, node))
+            .expect("serializable handle"),
+    );
     mac
 }
 fn check_fs_session_row(
     session: Option<SessionRow>,
     ns: &str,
     fs_auth: Option<(&str, &str)>,
+    expected_claim_gen: u64,
     now: u64,
 ) -> Result<SessionRow> {
     let Some((_, fs_sec)) = fs_auth else {
@@ -244,58 +277,74 @@ fn check_fs_session_row(
     if session.ns != ns || session.secret != auth::token_hash(fs_sec) {
         return Err(Errno::EACCES);
     }
+    if session.claim_generation != expected_claim_gen {
+        return Err(Errno::ESTALE);
+    }
     if session.expires <= now {
         return Err(Errno::ENOTCONN);
     }
     Ok(session)
 }
 
-fn authenticate_fs_session(db: &Db, ns: &str, fs_auth: Option<(&str, &str)>) -> Result<SessionRow> {
+fn authenticate_fs_session(
+    db: &Db,
+    ns: &str,
+    fs_auth: Option<(&str, &str)>,
+    expected_claim_gen: u64,
+) -> Result<SessionRow> {
     let Some((fs_sid, _)) = fs_auth else {
         return Err(Errno::EACCES);
     };
     let row = db
         .rows::<SessionRow>(
-            "SELECT id, secret, ns, expires FROM vfs_sessions WHERE id = ?",
+            "SELECT id, secret, ns, expires, claim_generation FROM vfs_sessions WHERE id = ?",
             vec![text(fs_sid)],
         )
         .pop();
-    check_fs_session_row(row, ns, fs_auth, auth::now())
+    check_fs_session_row(row, ns, fs_auth, expected_claim_gen, auth::now())
 }
 
 fn verify_handle_proof_for_session(
     key: &[u8; 48],
     fs: &FsId,
+    expected_claim_gen: u64,
     session_id: &str,
     handle: &Handle,
 ) -> Result<()> {
     let tag = URL_SAFE_NO_PAD
         .decode(&handle.proof)
         .map_err(|_| Errno::EACCES)?;
-    if tag.len() != 48
-        || &handle.fs != fs
-        || proof_mac(key, fs, session_id, handle.node)
+    if tag.len() != 48 {
+        return Err(Errno::EACCES);
+    }
+    if handle.node.generation != expected_claim_gen {
+        return Err(Errno::ESTALE);
+    }
+    if &handle.fs != fs
+        || proof_mac(key, fs, expected_claim_gen, session_id, handle.node)
             .verify_slice(&tag)
             .is_err()
     {
         return Err(Errno::EACCES);
-    }
-    if handle.node.generation != 1 {
-        return Err(Errno::ESTALE);
     }
     Ok(())
 }
 
 fn check_open_row_for_session(
     fs: &FsId,
+    expected_claim_gen: u64,
     session_id: &str,
     open_row: &OpenRow,
     open: &OpenRef,
 ) -> Result<()> {
+    if open_row.claim_generation != expected_claim_gen
+        || open.node.generation != expected_claim_gen
+    {
+        return Err(Errno::ESTALE);
+    }
     if open_row.session != session_id
         || &open.fs != fs
         || open_row.ino != open.node.ino
-        || open.node.generation != 1
         || open_row.access != serde_json::to_string(&open.access).map_err(|_| Errno::EIO)?
         || open_row.revoked != 0
     {
@@ -317,7 +366,11 @@ pub(crate) fn opened_in_namespace(
             return Err(Errno::EACCES);
         }
     }
-    let session = authenticate_fs_session(db, ns, fs_auth)?;
+    let claim_generation = crate::store::active_claim_generation(db);
+    let session = authenticate_fs_session(db, ns, fs_auth, claim_generation)?;
+    if open.node.generation != claim_generation {
+        return Err(Errno::ESTALE);
+    }
     let open_row = db
         .rows::<OpenRow>("SELECT * FROM vfs_opens WHERE id = ?", vec![int(open.id)])
         .pop()
@@ -329,10 +382,11 @@ pub(crate) fn opened_in_namespace(
             credential: cred.clone(),
             fs,
             key,
+            claim_generation,
         };
         return caller.opened(db, open);
     }
-    check_open_row_for_session(&fs, &session.id, &open_row, open)?;
+    check_open_row_for_session(&fs, claim_generation, &session.id, &open_row, open)?;
     if !db.cloud_granted(open.id, &session.ns) {
         return Err(Errno::EACCES);
     }
@@ -351,9 +405,10 @@ pub(crate) fn verify_handle(
             return Err(Errno::EACCES);
         }
     }
-    let session = authenticate_fs_session(db, ns, fs_auth)?;
+    let claim_generation = crate::store::active_claim_generation(db);
+    let session = authenticate_fs_session(db, ns, fs_auth, claim_generation)?;
     let (fs, key) = stored_identity(db).ok_or(Errno::EACCES)?;
-    verify_handle_proof_for_session(&key, &fs, &session.id, handle)?;
+    verify_handle_proof_for_session(&key, &fs, claim_generation, &session.id, handle)?;
     db.inode(handle.node.ino).ok_or(Errno::ESTALE)
 }
 fn authorize(credential: &Credential) -> Result<()> {
@@ -372,15 +427,19 @@ pub(super) fn caller(
     instance_id: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
 ) -> Result<Caller> {
+    let claim_generation = crate::store::active_claim_generation(db);
     let row = db
         .rows::<SessionRow>(
-            "SELECT id, secret, ns, expires FROM vfs_sessions WHERE id = ?",
+            "SELECT id, secret, ns, expires, claim_generation FROM vfs_sessions WHERE id = ?",
             vec![text(&session.id)],
         )
         .pop()
         .ok_or(Errno::ENOTCONN)?;
     if row.secret != auth::token_hash(&session.secret) {
         return Err(Errno::EACCES);
+    }
+    if row.claim_generation != claim_generation {
+        return Err(Errno::ESTALE);
     }
     if row.expires <= auth::now() {
         return Err(Errno::ENOTCONN);
@@ -408,6 +467,7 @@ pub(super) fn caller(
         credential,
         fs,
         key,
+        claim_generation,
     })
 }
 impl Caller {
@@ -435,10 +495,13 @@ impl Caller {
         })
     }
     fn proof(&self, node: NodeId) -> Hmac<Sha384> {
-        proof_mac(&self.key, &self.fs, &self.session.id, node)
+        proof_mac(&self.key, &self.fs, self.claim_generation, &self.session.id, node)
     }
     fn handle(&self, ino: u64) -> Handle {
-        let node = NodeId { ino, generation: 1 };
+        let node = NodeId {
+            ino,
+            generation: self.claim_generation,
+        };
         Handle {
             fs: self.fs.clone(),
             node,
@@ -446,18 +509,13 @@ impl Caller {
         }
     }
     fn node(&self, db: &Db, handle: &Handle) -> Result<Node> {
-        let tag = URL_SAFE_NO_PAD
-            .decode(&handle.proof)
-            .map_err(|_| Errno::EACCES)?;
-        if tag.len() != 48
-            || handle.fs != self.fs
-            || self.proof(handle.node).verify_slice(&tag).is_err()
-        {
-            return Err(Errno::EACCES);
-        }
-        if handle.node.generation != 1 {
-            return Err(Errno::ESTALE);
-        }
+        verify_handle_proof_for_session(
+            &self.key,
+            &self.fs,
+            self.claim_generation,
+            &self.session.id,
+            handle,
+        )?;
         db.inode(handle.node.ino).ok_or(Errno::ESTALE)
     }
     fn dir(&self, db: &Db, handle: &Handle, mask: u16) -> Result<(Node, String)> {
@@ -522,11 +580,12 @@ impl Caller {
         }
         let id = db
             .rows::<Id>(
-                "INSERT INTO vfs_opens(session, ino, access) VALUES(?, ?, ?) RETURNING id",
+                "INSERT INTO vfs_opens(session, ino, access, claim_generation) VALUES(?, ?, ?, ?) RETURNING id",
                 vec![
                     text(&self.session.id),
                     int(node.ino),
                     text(&serde_json::to_string(&access).map_err(|_| Errno::EIO)?),
+                    int(self.claim_generation),
                 ],
             )
             .pop()
@@ -541,21 +600,26 @@ impl Caller {
             id,
             node: NodeId {
                 ino: node.ino,
-                generation: 1,
+                generation: self.claim_generation,
             },
             access,
         })
     }
     fn open_row(&self, db: &Db, open: &OpenRef) -> Result<OpenRow> {
+        if open.node.generation != self.claim_generation {
+            return Err(Errno::ESTALE);
+        }
         let row = db
             .rows::<OpenRow>("SELECT * FROM vfs_opens WHERE id = ?", vec![int(open.id)])
             .pop()
             .ok_or(Errno::EBADF)?;
+        if row.claim_generation != self.claim_generation {
+            return Err(Errno::ESTALE);
+        }
         if row.session != self.session.id || open.fs != self.fs {
             return Err(Errno::EACCES);
         }
         if row.ino != open.node.ino
-            || open.node.generation != 1
             || row.access != serde_json::to_string(&open.access).map_err(|_| Errno::EIO)?
         {
             return Err(Errno::EACCES);
@@ -681,12 +745,11 @@ fn file_type(node: &Node) -> FileType {
     }
 }
 fn check_home(db: &Db, uid: u32, path: &str, detail: &mut Option<String>) -> Result<()> {
-    // An absent home belongs to its account (raw UID or mapped OS Login POSIX UID) or root.
-    if uid != 0
-        && db.home_of(path).is_some_and(|owner| {
-            owner != uid && os_cloud_iam::iam::checked_oslogin_posix_uid(owner) != Some(uid)
-        })
-    {
+    // Phase 2 (#133): an absent home belongs strictly to its account (raw UID or mapped OS Login
+    // POSIX UID); no implicit `uid == 0` cross-account home bypass.
+    if db.home_of(path).is_some_and(|owner| {
+        owner != uid && os_cloud_iam::iam::checked_oslogin_posix_uid(owner) != Some(uid)
+    }) {
         *detail = Some(format!("{path} is another account's home"));
         return Err(Errno::EACCES);
     }
@@ -745,18 +808,25 @@ fn call_mutates(call: &Call) -> Result<bool> {
     })
 }
 
-fn dispatch(
+fn dispatch_with_claim_gen(
     db: &mut Db,
     request: &wire::Request,
     _ns: &str,
     instance_id: Option<&str>,
     ext_auth: Option<&crate::tenancy::AuthorizedSysroot>,
+    expected_claim_gen: Option<u64>,
     detail: &mut Option<String>,
 ) -> Result<Value> {
-    crate::store::current_generation(db, ext_auth)?;
+    if db.meta("sysroot_id").is_none()
+        || ext_auth.is_some_and(|e| e.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID)
+    {
+        return Err(Errno::EACCES);
+    }
+    crate::store::current_generation_with_claim(db, ext_auth, expected_claim_gen)?;
     if request.version != wire::VERSION {
         return Err(Errno::EPROTONOSUPPORT);
     }
+    let claim_generation = crate::store::active_claim_generation(db);
     if matches!(request.call, Call::Connect) {
         if request.session.is_some() {
             return Err(Errno::EINVAL);
@@ -780,12 +850,13 @@ fn dispatch(
         };
         let expires = auth::now() + wire::LEASE_SECONDS;
         db.run(
-            "INSERT INTO vfs_sessions(id, secret, ns, expires) VALUES(?, ?, ?, ?)",
+            "INSERT INTO vfs_sessions(id, secret, ns, expires, claim_generation) VALUES(?, ?, ?, ?, ?)",
             vec![
                 text(&session.id),
                 text(&auth::token_hash(&session.secret)),
                 text(&credential.ns),
                 int(expires),
+                int(claim_generation),
             ],
         );
         db.set_expiry("vfs_session", &session.id, expires);
@@ -945,7 +1016,7 @@ fn dispatch(
                         name: child_path.rsplit('/').next().unwrap_or("").into(),
                         node: NodeId {
                             ino: node.ino,
-                            generation: 1,
+                            generation: c.claim_generation,
                         },
                         file_type: file_type(&node),
                     })
@@ -968,7 +1039,7 @@ fn dispatch(
                     name: child.path.rsplit('/').next().unwrap_or("").into(),
                     node: NodeId {
                         ino: child.ino,
-                        generation: 1,
+                        generation: c.claim_generation,
                     },
                     file_type: child.file_type,
                 })
@@ -1307,8 +1378,9 @@ fn dispatch(
                 .pop()
                 .and_then(|r| r.open)
             {
-                let allowed = c.credential.uid == 0
-                    || db.cloud_caller_granted(id, &c.credential.token)
+                // Phase 2 (#133): strictly require caller's own open grant (or ungranted orphan);
+                // no implicit `uid == 0` cross-caller FD release bypass.
+                let allowed = db.cloud_caller_granted(id, &c.credential.token)
                     || !db.cloud_granted(id, &c.session.ns);
                 if !allowed {
                     return Err(Errno::EACCES);
@@ -1833,18 +1905,26 @@ impl Db {
 mod tests {
     use super::*;
 
-    fn make_session_row(id: &str, raw_secret: &str, ns: &str, expires: u64) -> SessionRow {
+    fn make_session_row(
+        id: &str,
+        raw_secret: &str,
+        ns: &str,
+        expires: u64,
+        claim_generation: u64,
+    ) -> SessionRow {
         SessionRow {
             id: id.to_string(),
             secret: auth::token_hash(raw_secret),
             ns: ns.to_string(),
             expires,
+            claim_generation,
         }
     }
 
     fn make_handle(
         key: &[u8; 48],
         fs: &FsId,
+        claim_generation: u64,
         session_id: &str,
         ino: u64,
         generation: u64,
@@ -1853,54 +1933,68 @@ mod tests {
         Handle {
             fs: fs.clone(),
             node,
-            proof: URL_SAFE_NO_PAD
-                .encode(proof_mac(key, fs, session_id, node).finalize().into_bytes()),
+            proof: URL_SAFE_NO_PAD.encode(
+                proof_mac(key, fs, claim_generation, session_id, node)
+                    .finalize()
+                    .into_bytes(),
+            ),
         }
     }
 
     #[test]
     fn check_fs_session_row_enforces_secret_namespace_and_expiry() {
         let now = 1_700_000_000;
-        let row = make_session_row("sess-a", "sec-a", "user:1001", now + 3600);
+        let row = make_session_row("sess-a", "sec-a", "user:1001", now + 3600, 1);
 
         // Missing X-Fs-Session / X-Fs-Secret -> EACCES.
         assert_eq!(
-            check_fs_session_row(Some(row), "user:1001", None, now).err(),
+            check_fs_session_row(Some(row), "user:1001", None, 1, now).err(),
             Some(Errno::EACCES)
         );
 
         // Non-existent session row -> ENOTCONN.
         assert_eq!(
-            check_fs_session_row(None, "user:1001", Some(("sess-a", "sec-a")), now).err(),
+            check_fs_session_row(None, "user:1001", Some(("sess-a", "sec-a")), 1, now).err(),
             Some(Errno::ENOTCONN)
         );
 
         // Wrong secret -> EACCES.
-        let row = make_session_row("sess-a", "sec-a", "user:1001", now + 3600);
+        let row = make_session_row("sess-a", "sec-a", "user:1001", now + 3600, 1);
         assert_eq!(
-            check_fs_session_row(Some(row), "user:1001", Some(("sess-a", "wrong")), now).err(),
+            check_fs_session_row(Some(row), "user:1001", Some(("sess-a", "wrong")), 1, now).err(),
             Some(Errno::EACCES)
         );
 
         // Cross-namespace session -> EACCES.
-        let row = make_session_row("sess-a", "sec-a", "user:1002", now + 3600);
+        let row = make_session_row("sess-a", "sec-a", "user:1002", now + 3600, 1);
         assert_eq!(
-            check_fs_session_row(Some(row), "user:1001", Some(("sess-a", "sec-a")), now).err(),
+            check_fs_session_row(Some(row), "user:1001", Some(("sess-a", "sec-a")), 1, now).err(),
             Some(Errno::EACCES)
         );
 
-        // Expired session (`expires <= now`) -> ENOTCONN.
-        let expired = make_session_row("sess-a", "sec-a", "user:1001", now);
+        // Stale claim_generation -> ESTALE!
+        let stale_gen = make_session_row("sess-a", "sec-a", "user:1001", now + 3600, 1);
         assert_eq!(
-            check_fs_session_row(Some(expired), "user:1001", Some(("sess-a", "sec-a")), now).err(),
+            check_fs_session_row(Some(stale_gen), "user:1001", Some(("sess-a", "sec-a")), 2, now)
+                .err(),
+            Some(Errno::ESTALE)
+        );
+
+        // Expired session (`expires <= now`) -> ENOTCONN.
+        let expired = make_session_row("sess-a", "sec-a", "user:1001", now, 1);
+        assert_eq!(
+            check_fs_session_row(Some(expired), "user:1001", Some(("sess-a", "sec-a")), 1, now)
+                .err(),
             Some(Errno::ENOTCONN)
         );
 
-        // Matching session, namespace, secret, and future expiry -> Ok.
-        let valid = make_session_row("sess-a", "sec-a", "user:1001", now + 60);
+        // Matching session, namespace, secret, generation, and future expiry -> Ok.
+        let valid = make_session_row("sess-a", "sec-a", "user:1001", now + 60, 3);
         let checked =
-            check_fs_session_row(Some(valid), "user:1001", Some(("sess-a", "sec-a")), now).unwrap();
+            check_fs_session_row(Some(valid), "user:1001", Some(("sess-a", "sec-a")), 3, now)
+                .unwrap();
         assert_eq!(checked.id, "sess-a");
+        assert_eq!(checked.claim_generation, 3);
     }
 
     #[test]
@@ -1908,24 +2002,36 @@ mod tests {
         let key = [0x5au8; 48];
         let fs = FsId("cloud:test".to_string());
 
-        let handle_a = make_handle(&key, &fs, "sess-a", 42, 1);
+        let handle_a = make_handle(&key, &fs, 1, "sess-a", 42, 1);
         // HMAC-SHA384 produces a 48-byte tag -> 64-char unpadded base64url string.
         assert_eq!(handle_a.proof.len(), 64);
         assert_eq!(URL_SAFE_NO_PAD.decode(&handle_a.proof).unwrap().len(), 48);
         assert_eq!(
-            verify_handle_proof_for_session(&key, &fs, "sess-a", &handle_a),
+            verify_handle_proof_for_session(&key, &fs, 1, "sess-a", &handle_a),
             Ok(())
+        );
+        // Non-1 monotonic generation (e.g. gen 3 after delete+recreate) works when bound properly!
+        let handle_gen3 = make_handle(&key, &fs, 3, "sess-a", 42, 3);
+        assert_eq!(
+            verify_handle_proof_for_session(&key, &fs, 3, "sess-a", &handle_gen3),
+            Ok(())
+        );
+        // Handle with tampered proof computed under gen 1 but node.generation=3 -> EACCES.
+        let mismatched_mac = make_handle(&key, &fs, 1, "sess-a", 42, 3);
+        assert_eq!(
+            verify_handle_proof_for_session(&key, &fs, 3, "sess-a", &mismatched_mac),
+            Err(Errno::EACCES)
         );
         // Truncated 32-byte legacy HMAC-SHA256-sized tag is rejected.
         let mut short_handle = handle_a.clone();
         short_handle.proof = URL_SAFE_NO_PAD.encode([0u8; 32]);
         assert_eq!(
-            verify_handle_proof_for_session(&key, &fs, "sess-a", &short_handle),
+            verify_handle_proof_for_session(&key, &fs, 1, "sess-a", &short_handle),
             Err(Errno::EACCES)
         );
         // Handle minted for `sess-a` rejected when presented under `sess-b` in the same namespace!
         assert_eq!(
-            verify_handle_proof_for_session(&key, &fs, "sess-b", &handle_a),
+            verify_handle_proof_for_session(&key, &fs, 1, "sess-b", &handle_a),
             Err(Errno::EACCES)
         );
         // Wrong FsId -> EACCES.
@@ -1933,25 +2039,31 @@ mod tests {
             verify_handle_proof_for_session(
                 &key,
                 &FsId("cloud:other".into()),
+                1,
                 "sess-a",
                 &handle_a
             ),
             Err(Errno::EACCES)
         );
-        // Stale generation -> ESTALE (when HMAC matches that generation).
-        let stale_handle = make_handle(&key, &fs, "sess-a", 42, 2);
+        // Stale generation -> ESTALE!
+        let stale_handle = make_handle(&key, &fs, 2, "sess-a", 42, 2);
         assert_eq!(
-            verify_handle_proof_for_session(&key, &fs, "sess-a", &stale_handle),
+            verify_handle_proof_for_session(&key, &fs, 1, "sess-a", &stale_handle),
+            Err(Errno::ESTALE)
+        );
+        assert_eq!(
+            verify_handle_proof_for_session(&key, &fs, 3, "sess-a", &stale_handle),
             Err(Errno::ESTALE)
         );
 
-        // OpenRef bound to `sess-a` succeeds for `sess-a` and fails `EACCES` for `sess-b` or revoked.
+        // OpenRef bound to `sess-a` and generation 2 succeeds for gen 2, fails ESTALE on gen 3,
+        // and fails `EACCES` for `sess-b` or revoked.
         let open = OpenRef {
             fs: fs.clone(),
             id: 7,
             node: NodeId {
                 ino: 42,
-                generation: 1,
+                generation: 2,
             },
             access: Access::Path,
         };
@@ -1961,14 +2073,30 @@ mod tests {
             ino: 42,
             access: serde_json::to_string(&Access::Path).unwrap(),
             revoked: 0,
+            claim_generation: 2,
         };
         assert_eq!(open_row.id, 7);
         assert_eq!(
-            check_open_row_for_session(&fs, "sess-a", &open_row, &open),
+            check_open_row_for_session(&fs, 2, "sess-a", &open_row, &open),
             Ok(())
         );
         assert_eq!(
-            check_open_row_for_session(&fs, "sess-b", &open_row, &open),
+            check_open_row_for_session(&fs, 3, "sess-a", &open_row, &open),
+            Err(Errno::ESTALE)
+        );
+        let stale_open_ref = OpenRef {
+            node: NodeId {
+                ino: 42,
+                generation: 1,
+            },
+            ..open.clone()
+        };
+        assert_eq!(
+            check_open_row_for_session(&fs, 2, "sess-a", &open_row, &stale_open_ref),
+            Err(Errno::ESTALE)
+        );
+        assert_eq!(
+            check_open_row_for_session(&fs, 2, "sess-b", &open_row, &open),
             Err(Errno::EACCES)
         );
         let revoked_row = OpenRow {
@@ -1976,8 +2104,176 @@ mod tests {
             ..open_row
         };
         assert_eq!(
-            check_open_row_for_session(&fs, "sess-a", &revoked_row, &open),
+            check_open_row_for_session(&fs, 2, "sess-a", &revoked_row, &open),
             Err(Errno::EACCES)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn phase2_strips_uid0_home_and_cancel_open_bypasses_and_enforces_claim_gen() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+
+        // check_home rejects uid == 0 creating inside another account's home.
+        let mut detail = None;
+        assert_eq!(
+            check_home(&db, 0, "/home/alice", &mut detail),
+            Err(Errno::EACCES)
+        );
+        assert!(detail.as_deref().is_some_and(|d| d.contains("another account's home")));
+        // Owner can still create own home.
+        let mut own_detail = None;
+        assert_eq!(check_home(&db, 1001, "/home/alice", &mut own_detail), Ok(()));
+
+        // Secondary DO bound to claim generation 2 rejects primary/default/stale generations.
+        let sr_id = "sr:acme:prod:shared";
+        let gen_hex = "a".repeat(32);
+        db.set_meta("sysroot_id", sr_id);
+        db.set_meta("sysroot_generation", &gen_hex);
+        db.set_meta("sysroot_claim_generation", "2");
+        db.set_node("/", &Node::directory(0, crate::tenancy::ORG_WRITER_GID, 0o775));
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at) VALUES('org:acme', 'acme', 'Acme', 100)",
+            vec![],
+        );
+        let mut scope = abi::auth_v2::RemoteScope::full();
+        scope.org_id = Some("org:acme".into());
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
+        crate::test_sql::browser(&mut db, 1001, &scope);
+        let mut alice_cred = db
+            .credential_of(&auth::token_hash("secret"), "session.sid")
+            .unwrap();
+        alice_cred.groups = format!("[{}]", crate::tenancy::ORG_WRITER_GID);
+        let alice_auth = crate::tenancy::AuthorizedSysroot {
+            sysroot_id: sr_id.into(),
+            generation: gen_hex.clone(),
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+            read_only: false,
+            root_squashed: false,
+            credential: Some(alice_cred.clone()),
+            uid: 1001,
+            gid: 1001,
+            groups: vec![crate::tenancy::ORG_WRITER_GID],
+            ns: alice_cred.ns.clone(),
+        };
+        let connect_req = wire::Request {
+            version: wire::VERSION,
+            credential: "secret".into(),
+            session: None,
+            call: Call::Connect,
+        };
+        // Stale claim generation 1 -> ESTALE on Connect!
+        let mut d = None;
+        assert_eq!(
+            dispatch_with_claim_gen(
+                &mut db,
+                &connect_req,
+                &alice_cred.ns,
+                Some("inst"),
+                Some(&alice_auth),
+                Some(1),
+                &mut d,
+            ),
+            Err(Errno::ESTALE)
+        );
+        // Matching claim generation 2 -> Connected with root handle generation == 2!
+        let connected: wire::Connected = serde_json::from_value(
+            dispatch_with_claim_gen(
+                &mut db,
+                &connect_req,
+                &alice_cred.ns,
+                Some("inst"),
+                Some(&alice_auth),
+                Some(2),
+                &mut d,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(connected.root.node.generation, 2);
+
+        // Alice creates & opens a file under ticket "t1".
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        let create_req = wire::Request {
+            version: wire::VERSION,
+            credential: "secret".into(),
+            session: Some(connected.session.clone()),
+            call: Call::Create {
+                dir: connected.root.clone(),
+                name: "hello.txt".into(),
+                mode: 0o644,
+                umask: 0o022,
+                options: opts,
+                ticket: "t1".into(),
+            },
+        };
+        let created_val = dispatch_with_claim_gen(
+            &mut db,
+            &create_req,
+            &alice_cred.ns,
+            Some("inst"),
+            Some(&alice_auth),
+            Some(2),
+            &mut d,
+        )
+        .unwrap();
+        let open_ref: OpenRef = serde_json::from_value(created_val[1].clone()).unwrap();
+        assert_eq!(open_ref.node.generation, 2);
+
+        // Call::CancelOpen presented by uid == 0 with a DIFFERENT credential token MUST fail EACCES!
+        let mut root_cred = alice_cred.clone();
+        root_cred.uid = 0;
+        root_cred.token = auth::token_hash("root-other-secret");
+        let root_auth = crate::tenancy::AuthorizedSysroot {
+            uid: 0,
+            credential: Some(root_cred),
+            ..alice_auth.clone()
+        };
+        let cancel_req = wire::Request {
+            version: wire::VERSION,
+            credential: "root-other-secret".into(),
+            session: Some(connected.session.clone()),
+            call: Call::CancelOpen {
+                ticket: "t1".into(),
+            },
+        };
+        assert_eq!(
+            dispatch_with_claim_gen(
+                &mut db,
+                &cancel_req,
+                &alice_cred.ns,
+                Some("inst"),
+                Some(&root_auth),
+                Some(2),
+                &mut d,
+            ),
+            Err(Errno::EACCES)
+        );
+
+        // Advancing DO claim generation to 3 causes stale session, handle, and open to fail ESTALE!
+        db.set_meta("sysroot_claim_generation", "3");
+        let meta_req = wire::Request {
+            version: wire::VERSION,
+            credential: "secret".into(),
+            session: Some(connected.session.clone()),
+            call: Call::Metadata {
+                handle: connected.root.clone(),
+            },
+        };
+        assert_eq!(
+            dispatch_with_claim_gen(
+                &mut db,
+                &meta_req,
+                &alice_cred.ns,
+                Some("inst"),
+                Some(&alice_auth),
+                Some(3),
+                &mut d,
+            ),
+            Err(Errno::ESTALE)
         );
     }
 
