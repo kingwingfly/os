@@ -43,6 +43,13 @@ pub(crate) const SCHEMA: &[&str] = &[
         UNIQUE(namespace_id, slug)\
     )",
     "CREATE INDEX IF NOT EXISTS cloudfs_claims_org ON cloudfs_claims(org_id, state)",
+    "CREATE TABLE IF NOT EXISTS cloudfs_cred_claims(\
+        credential TEXT NOT NULL, \
+        sysroot_id TEXT NOT NULL, \
+        do_name TEXT NOT NULL, \
+        PRIMARY KEY(credential, do_name)\
+    )",
+    "CREATE INDEX IF NOT EXISTS cloudfs_cred_claims_sysroot ON cloudfs_cred_claims(sysroot_id)",
 ];
 
 /// Idempotently create `cloudfs_claims` tables (matches `db::create(sql)` style).
@@ -67,6 +74,130 @@ fn has_claims_table(db: &Db) -> bool {
         vec![],
     )
     .is_empty()
+}
+
+fn has_cred_claims_table(db: &Db) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudfs_cred_claims' LIMIT 1",
+        vec![],
+    )
+    .is_empty()
+}
+
+/// Record that `credential_hash` was authorized on secondary `cloudfs` DO `(sysroot_id, do_name)`
+/// so token rotation (`derive`) and revocation can fan out `vfs_open_grants` updates. Returns
+/// `true` strictly when a new tracking row was inserted (keeping repeat calls read-only).
+pub(crate) fn record_cred_claim(
+    db: &mut Db,
+    credential_hash: &str,
+    sysroot_id: &str,
+    do_name: &str,
+) -> bool {
+    if credential_hash.is_empty()
+        || sysroot_id.is_empty()
+        || sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+        || do_name.is_empty()
+        || do_name == "filesystem"
+    {
+        return false;
+    }
+    if !has_cred_claims_table(db) {
+        ensure_schema(db);
+    } else if !db
+        .rows::<Value>(
+            "SELECT 1 FROM cloudfs_cred_claims WHERE credential = ? AND do_name = ? LIMIT 1",
+            vec![text(credential_hash), text(do_name)],
+        )
+        .is_empty()
+    {
+        return false;
+    }
+    db.run(
+        "INSERT OR IGNORE INTO cloudfs_cred_claims(credential, sysroot_id, do_name) VALUES(?, ?, ?)",
+        vec![text(credential_hash), text(sysroot_id), text(do_name)],
+    );
+    true
+}
+
+/// Secondary `cloudfs` DO target tracked for a service credential hash.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+pub(crate) struct CredClaimTarget {
+    pub sysroot_id: String,
+    pub do_name: String,
+}
+
+/// Return all secondary `cloudfs` DOs previously authorized for `credential_hash`.
+pub(crate) fn list_cred_claims(db: &Db, credential_hash: &str) -> Vec<CredClaimTarget> {
+    if credential_hash.is_empty() || !has_cred_claims_table(db) {
+        return Vec::new();
+    }
+    db.rows::<CredClaimTarget>(
+        "SELECT sysroot_id, do_name FROM cloudfs_cred_claims WHERE credential = ? ORDER BY do_name",
+        vec![text(credential_hash)],
+    )
+}
+
+/// Remove secondary `cloudfs` DO tracking rows for a revoked/expired `credential_hash`.
+pub(crate) fn delete_cred_claims(db: &mut Db, credential_hash: &str) {
+    if credential_hash.is_empty() || !has_cred_claims_table(db) {
+        return;
+    }
+    db.run(
+        "DELETE FROM cloudfs_cred_claims WHERE credential = ?",
+        vec![text(credential_hash)],
+    );
+}
+
+/// Return whether a `RemoteScope` permits continuing to access `sysroot_id` (`sr:<org>:<ns>:<slug>`).
+pub(crate) fn scope_allows_sysroot_id(scope: &abi::auth_v2::RemoteScope, sysroot_id: &str) -> bool {
+    if !scope.cloud_fs {
+        return false;
+    }
+    if let Some(ref only_sr) = scope.sysroot_id
+        && only_sr != sysroot_id
+    {
+        return false;
+    }
+    if let Ok((org_id, ns_id, _, _)) = parse_claim_id(sysroot_id) {
+        if let Some(ref only_org) = scope.org_id
+            && only_org != &org_id
+        {
+            return false;
+        }
+        if let Some(ref only_ns) = scope.namespace_id
+            && only_ns != &ns_id
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_claim_id(id: &str) -> std::result::Result<(String, String, String, String), Errno> {
+    if id == abi::sysroot::DEFAULT_SYSROOT_ID {
+        return Err(Errno::EACCES);
+    }
+    let rest = id.strip_prefix("sr:").ok_or(Errno::EINVAL)?;
+    let mut parts = rest.split(':');
+    let org_slug = parts.next().ok_or(Errno::EINVAL)?;
+    let ns_slug = parts.next().ok_or(Errno::EINVAL)?;
+    let slug = parts.next().ok_or(Errno::EINVAL)?;
+    if parts.next().is_some()
+        || !abi::sysroot::valid_slug(org_slug)
+        || !abi::sysroot::valid_slug(ns_slug)
+        || !abi::sysroot::valid_slug(slug)
+    {
+        return Err(Errno::EINVAL);
+    }
+    if os_cloud_iam::tenancy::sysroot_id_for(org_slug, ns_slug, slug) != id {
+        return Err(Errno::EINVAL);
+    }
+    Ok((
+        format!("org:{org_slug}"),
+        format!("ns:{org_slug}:{ns_slug}"),
+        slug.to_owned(),
+        os_cloud_iam::tenancy::cloudfs_do_name(id),
+    ))
 }
 
 /// Persisted named `cloudfs` claim record (`state` is `'active'` or `'deleted'`).
@@ -191,8 +322,11 @@ pub(crate) fn allocate_or_recreate_claim(
 }
 
 /// Mark a `cloudfs` claim `'deleted'` while preserving its row and highest `generation` so any
-/// subsequent recreation increments monotonically (`1 -> 2 -> 3`). Idempotent on already-retired
-/// claims; returns `Ok(None)` if no row exists for `id`.
+/// subsequent recreation increments monotonically (`1 -> 2 -> 3`). For legacy pre-Phase-2 named
+/// `cloudfs` sysroots that have no `cloudfs_claims` row yet (implicitly served at `generation = 1`),
+/// inserts a retired tombstone row (`generation = 1`, `state = 'deleted'`) so recreating
+/// `(namespace_id, slug)` allocates `generation = 2` and never reuses `1`. Idempotent on
+/// already-retired claims.
 ///
 /// Integration seam hooked into `tenancy.rs` sysroot deletion by `p2-integrator`.
 #[allow(dead_code)]
@@ -205,6 +339,10 @@ pub(crate) fn retire_claim(
         return Err(Errno::EACCES);
     }
     ensure_schema(db);
+    db.run(
+        "DELETE FROM cloudfs_cred_claims WHERE sysroot_id = ?",
+        vec![text(id)],
+    );
     let Some(existing) = db
         .rows::<CloudfsClaim>(
             "SELECT id, org_id, namespace_id, slug, do_name, CAST(generation AS TEXT) AS generation, \
@@ -214,7 +352,29 @@ pub(crate) fn retire_claim(
         )
         .pop()
     else {
-        return Ok(None);
+        let (org_id, namespace_id, slug, do_name) = parse_claim_id(id)?;
+        db.run(
+            "INSERT OR IGNORE INTO cloudfs_claims(\
+                id, org_id, namespace_id, slug, do_name, generation, state, created_by, created_at, deleted_at\
+             ) VALUES(?, ?, ?, ?, ?, 1, 'deleted', 0, ?, ?)",
+            vec![
+                text(id),
+                text(&org_id),
+                text(&namespace_id),
+                text(&slug),
+                text(&do_name),
+                int(now),
+                int(now),
+            ],
+        );
+        return Ok(db
+            .rows::<CloudfsClaim>(
+                "SELECT id, org_id, namespace_id, slug, do_name, CAST(generation AS TEXT) AS generation, \
+                        state, created_by, CAST(created_at AS TEXT) AS created_at, deleted_at \
+                 FROM cloudfs_claims WHERE id = ?",
+                vec![text(id)],
+            )
+            .pop());
     };
     if existing.state == "deleted" {
         return Ok(Some(existing));
@@ -377,7 +537,10 @@ pub(crate) async fn handle_internal_authorize_sysroot(
         #[serde(default)]
         expected_generation: Option<u64>,
     }
-    let Ok(asked) = req.json::<AuthReq>().await else {
+    // Parse text directly rather than `req.json()` to preserve full 64-bit generation precision
+    // above JS `Number.MAX_SAFE_INTEGER` (`2^53 - 1`).
+    let raw_body = req.text().await?;
+    let Ok(asked) = serde_json::from_str::<AuthReq>(&raw_body) else {
         return api::errno_reply(&Errno::EINVAL.into()).response();
     };
     if let Err(err) = validate_explicit_sysroot(Some(&asked.sysroot_id)) {
@@ -409,7 +572,12 @@ pub(crate) async fn handle_internal_authorize_sysroot(
         };
         let expected = active_generation_for_authorized_sysroot(db, &auth.sysroot_id);
         match check_claim_generation(expected, received_gen) {
-            Ok(gen_val) => (Ok((auth, gen_val)), false),
+            Ok(gen_val) => {
+                let recorded = auth.credential.as_ref().is_some_and(|cred| {
+                    record_cred_claim(db, &cred.token, &auth.sysroot_id, &auth.do_name)
+                });
+                (Ok((auth, gen_val)), recorded)
+            }
             Err(body) => (Err(AuthOutcomeErr::Stale(body)), false),
         }
     })?;
@@ -572,5 +740,65 @@ mod tests {
             parse_generation_header(Some("9223372036854775807")),
             Ok(i64::MAX as u64)
         );
+    }
+
+    #[test]
+    fn retire_legacy_claim_without_row_inserts_gen1_tombstone_and_recreate_allocates_gen2() {
+        let mut db = Db::test_authority();
+        ensure_schema(&mut db);
+        let org = "org:legacy";
+        let ns = "ns:legacy:prod";
+        let slug = "share";
+        let id = "sr:legacy:prod:share";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(id);
+
+        // Pre-Phase-2 legacy sysroot has no row in `cloudfs_claims` and serves as gen 1.
+        assert_eq!(max_generation_for_claim(&db, id), 0);
+        assert_eq!(active_generation_for_authorized_sysroot(&db, id), Some(1));
+        assert!(record_cred_claim(&mut db, "cred-hash-1", id, &do_name));
+        assert!(!record_cred_claim(&mut db, "cred-hash-1", id, &do_name));
+        assert_eq!(list_cred_claims(&db, "cred-hash-1").len(), 1);
+
+        // Retiring the legacy sysroot MUST insert a `generation = 1, state = 'deleted'` tombstone
+        // and clean up its credential tracking rows.
+        let tomb = retire_claim(&mut db, id, 1_700_000_010).unwrap().unwrap();
+        assert_eq!(tomb.id, id);
+        assert_eq!(tomb.org_id, org);
+        assert_eq!(tomb.namespace_id, ns);
+        assert_eq!(tomb.slug, slug);
+        assert_eq!(tomb.do_name, do_name);
+        assert_eq!(tomb.generation, 1);
+        assert_eq!(tomb.state, "deleted");
+        assert_eq!(tomb.deleted_at, Some(1_700_000_010));
+        assert_eq!(active_generation_for_authorized_sysroot(&db, id), None);
+        assert_eq!(max_generation_for_claim(&db, id), 1);
+        assert!(list_cred_claims(&db, "cred-hash-1").is_empty());
+
+        // Idempotent second retire preserves the original tombstone.
+        let tomb_again = retire_claim(&mut db, id, 1_700_000_099).unwrap().unwrap();
+        assert_eq!(tomb_again.generation, 1);
+        assert_eq!(tomb_again.deleted_at, Some(1_700_000_010));
+
+        // Recreating `(namespace_id, slug)` allocates generation 2 (never reuses generation 1!).
+        let recreated = allocate_or_recreate_claim(&mut db, org, ns, slug, &do_name, 1001).unwrap();
+        assert_eq!(recreated.generation, 2);
+        assert_eq!(recreated.state, "active");
+        assert_eq!(active_generation_for_authorized_sysroot(&db, id), Some(2));
+        assert!(check_claim_generation(Some(recreated.generation), 1).is_err());
+
+        // Scope filter helper respects `cloud_fs`, `org_id`, `namespace_id`, and `sysroot_id`.
+        let mut sc = abi::auth_v2::RemoteScope::full();
+        assert!(scope_allows_sysroot_id(&sc, id));
+        sc.sysroot_id = Some("sr:legacy:prod:other".into());
+        assert!(!scope_allows_sysroot_id(&sc, id));
+        sc.sysroot_id = None;
+        sc.namespace_id = Some("ns:legacy:other".into());
+        assert!(!scope_allows_sysroot_id(&sc, id));
+        sc.namespace_id = None;
+        sc.org_id = Some("org:other".into());
+        assert!(!scope_allows_sysroot_id(&sc, id));
+        sc.org_id = None;
+        sc.cloud_fs = false;
+        assert!(!scope_allows_sysroot_id(&sc, id));
     }
 }

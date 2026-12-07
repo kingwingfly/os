@@ -202,6 +202,7 @@ fn initialize_secondary_tree(db: &mut db::Db) {
             db.set_node(path, &Node::directory(0, gid, mode));
         }
     }
+    dev::ensure(db);
 }
 
 fn read_max_retired_generation(db: &db::Db) -> u64 {
@@ -441,6 +442,14 @@ impl DurableObject for OsAuthority {
         }
     }
     async fn fetch(&self, mut req: Request) -> Result<Response> {
+        if req.method() == Method::Post
+            && matches!(
+                req.path().as_str(),
+                "/internal/fs/inherit-opens" | "/internal/fs/revoke-token"
+            )
+        {
+            return self.handle_secondary_cred_sync(&mut req).await;
+        }
         let raw_sysroot = req
             .headers()
             .get(crate::tenancy::HDR_INTERNAL_SYSROOT)?
@@ -603,7 +612,9 @@ impl DurableObject for OsAuthority {
     async fn alarm(&self) -> Result<Response> {
         self.ready(None).await?;
         let now = auth::now();
-        transact(&self.state, move |db| {
+        let expired_secondary = transact(&self.state, move |db| {
+            let mut revoked_targets: Vec<(crate::cloudfs_claims::CredClaimTarget, String)> =
+                Vec::new();
             for (kind, id) in db.due(now) {
                 match (kind.as_str(), db.file(&id), db.job(&id)) {
                     ("upload", Some(file), _) if file.recording() => {
@@ -657,13 +668,24 @@ impl DurableObject for OsAuthority {
                     ("vfs_session", _, _) => db.end_cloud_session(&id),
                     ("vfs_upload", _, _) => db.expire_cloud_upload(&id),
                     ("vfs_read", _, _) => db.end_cloud_read(&id),
-                    ("credential", _, _) => db.expire_credential(&id, now),
+                    ("credential", _, _) => {
+                        let targets = crate::cloudfs_claims::list_cred_claims(db, &id);
+                        let existed = db.expire_credential(&id, now);
+                        if existed {
+                            for target in targets {
+                                revoked_targets.push((target, id.clone()));
+                            }
+                        }
+                    }
                     _ => db.clear_expiry(&kind, &id),
                 }
             }
             prune_stale_srv_present(db, now);
-            ((), true)
+            (revoked_targets, true)
         })?;
+        if !expired_secondary.is_empty() {
+            crate::creds::fan_out_secondary_revokes(&self.env, expired_secondary).await;
+        }
         let bucket = self.env.bucket("FILES")?;
         loop {
             let mut keys = transact(&self.state, |db| (db.garbage(1000), false))?;
@@ -1713,6 +1735,78 @@ impl OsAuthority {
             );
         }
     }
+    /// Handle primary-to-secondary `vfs_open_grants` synchronization (`/internal/fs/inherit-opens`
+    /// and `/internal/fs/revoke-token`) WITHOUT calling `self.ready(None)` so an uninitialized or
+    /// already-purged secondary DO never bootstraps a primary filesystem tree.
+    async fn handle_secondary_cred_sync(&self, req: &mut Request) -> Result<Response> {
+        let path = req.path();
+        let raw = req.text().await?;
+        let sql = self.state.storage().sql();
+        db::create(&sql)?;
+        if path == "/internal/fs/inherit-opens" {
+            #[derive(serde::Deserialize)]
+            struct InheritReq {
+                sysroot_id: String,
+                ns: String,
+                old_hash: String,
+                new_hash: String,
+                #[serde(default)]
+                revoke_old: bool,
+            }
+            let Ok(asked) = serde_json::from_str::<InheritReq>(&raw) else {
+                return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+            };
+            if asked.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+                || self
+                    .env
+                    .durable_object("AUTHORITY")?
+                    .id_from_name(&os_cloud_iam::tenancy::cloudfs_do_name(&asked.sysroot_id))?
+                    != self.state.id()
+            {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            transact(&self.state, move |db| {
+                if db.meta("sysroot_id").as_deref() != Some(asked.sysroot_id.as_str()) {
+                    return ((), false);
+                }
+                db.inherit_cloud_opens_secondary(&asked.ns, &asked.old_hash, &asked.new_hash);
+                if asked.revoke_old {
+                    db.revoke_cloud_opens(&asked.old_hash);
+                }
+                ((), true)
+            })?;
+            self.schedule().await?;
+            return Response::ok("");
+        }
+        #[derive(serde::Deserialize)]
+        struct RevokeReq {
+            sysroot_id: String,
+            hashes: Vec<String>,
+        }
+        let Ok(asked) = serde_json::from_str::<RevokeReq>(&raw) else {
+            return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+        };
+        if asked.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+            || self
+                .env
+                .durable_object("AUTHORITY")?
+                .id_from_name(&os_cloud_iam::tenancy::cloudfs_do_name(&asked.sysroot_id))?
+                != self.state.id()
+        {
+            return api::errno_reply(&abi::Errno::EACCES.into()).response();
+        }
+        transact(&self.state, move |db| {
+            if db.meta("sysroot_id").as_deref() != Some(asked.sysroot_id.as_str()) {
+                return ((), false);
+            }
+            for hash in &asked.hashes {
+                db.revoke_cloud_opens(hash);
+            }
+            ((), true)
+        })?;
+        self.schedule().await?;
+        Response::ok("")
+    }
     /// Run the alarm soon if a transaction left garbage or a deadline; it reschedules itself.
     async fn schedule(&self) -> Result<()> {
         if db::take_alarm() {
@@ -1732,15 +1826,21 @@ impl OsAuthority {
         let is_secondary = secondary_sysroot.is_some()
             || transact(&self.state, |db| (db.meta("sysroot_id").is_some(), false))?;
         if is_secondary {
-            if let Some(sr_id) = secondary_sysroot {
-                let sr_id = sr_id.to_owned();
-                transact(&self.state, move |db| {
+            let sr_owned = secondary_sysroot.map(str::to_owned);
+            transact(&self.state, move |db| {
+                let mut dirty = false;
+                if let Some(sr_id) = sr_owned {
                     db.set_meta("schema", db::SCHEMA_VERSION);
                     db.set_meta("sysroot_id", &sr_id);
                     db.run("DELETE FROM meta WHERE k='bootstrap_pending'", vec![]);
-                    ((), true)
-                })?;
-            }
+                    dirty = true;
+                }
+                if db.persisted_node("/").is_some() {
+                    dev::ensure(db);
+                    dirty = true;
+                }
+                ((), dirty)
+            })?;
             self.ready.set(true);
             return Ok(());
         }
@@ -2008,5 +2108,33 @@ mod generation_tests {
         // Legacy attachments without `route` still deserialize cleanly.
         let legacy: Line = serde_json::from_str(r#"{"session":null,"follows":[]}"#).unwrap();
         assert_eq!(legacy.route, None);
+    }
+
+    #[test]
+    fn secondary_cloudfs_tree_and_fence_populate_dev_byte_devices() {
+        let mut db = db::Db::test_authority();
+        let id = "sr:test:ns:bdev";
+        let gen1 = "a".repeat(32);
+        let gen2 = "b".repeat(32);
+        db.set_meta("sysroot_id", id);
+        fence_secondary(&mut db, id, &gen1, Some(1), false).unwrap();
+        for name in ["null", "zero", "full", "random", "urandom"] {
+            let path = format!("/dev/{name}");
+            let node = db.persisted_node(&path).unwrap_or_else(|| {
+                panic!("expected {path} to exist on secondary cloudfs DO");
+            });
+            assert_eq!(node.rdev.as_deref(), Some(name));
+        }
+        // Purge and recreate at generation 2 -> `/dev/*` is populated cleanly again.
+        fence_secondary(&mut db, id, &gen1, Some(1), true).unwrap();
+        assert!(db.persisted_node("/dev/zero").is_none());
+        fence_secondary(&mut db, id, &gen2, Some(2), false).unwrap();
+        for name in ["zero", "full", "random", "urandom"] {
+            let path = format!("/dev/{name}");
+            assert_eq!(
+                db.persisted_node(&path).and_then(|n| n.rdev),
+                Some(name.to_owned())
+            );
+        }
     }
 }

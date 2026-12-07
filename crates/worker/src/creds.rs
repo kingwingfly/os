@@ -450,6 +450,7 @@ impl Db {
             vec![text(JOBS), text(&job_owner(id))],
         ) {
             self.revoke_cloud_opens(&row.token);
+            crate::cloudfs_claims::delete_cred_claims(self, &row.token);
             self.clear_expiry("credential", &row.token);
         }
         self.run(
@@ -537,18 +538,25 @@ impl Db {
             }
             if let Some(ctrl_uid) = self.controller(&cred.owner())
                 && ctrl_uid != cred.uid
-                && !os_core::permissions::is_guest_id(ctrl_uid)
             {
-                let (_, ctrl) = self.user_by_id(ctrl_uid)?;
-                if ctrl.locked {
+                // Phase 2 (#133): cross-account sudo elevation to cloud UID 0 is retired; fail
+                // closed on any pre-upgrade credential whose non-root controller holds stored
+                // `uid == 0`.
+                if cred.uid == 0 {
                     return None;
+                }
+                if !os_core::permissions::is_guest_id(ctrl_uid) {
+                    let (_, ctrl) = self.user_by_id(ctrl_uid)?;
+                    if ctrl.locked {
+                        return None;
+                    }
                 }
             }
         }
         Some(cred)
     }
 
-    pub fn expire_credential(&mut self, hash: &str, now: u64) {
+    pub fn expire_credential(&mut self, hash: &str, now: u64) -> bool {
         let expired = self.rows::<Credential>(
             &format!(
                 "SELECT {} FROM credentials WHERE token = ? AND expires <= ?",
@@ -556,10 +564,12 @@ impl Db {
             ),
             vec![text(hash), int(now)],
         );
+        let any = !expired.is_empty();
         for row in expired {
             self.revoke(&row.ns, hash);
         }
         self.clear_expiry("credential", hash);
+        any
     }
 
     pub fn revoke(&mut self, ns: &str, hash: &str) {
@@ -572,6 +582,7 @@ impl Db {
         );
         for credential in found {
             self.revoke_cloud_opens(hash);
+            crate::cloudfs_claims::delete_cred_claims(self, hash);
             self.clear_expiry("credential", hash);
             self.close_exec_fds(&credential.image());
             let held = !self
@@ -1554,7 +1565,7 @@ pub async fn internal(
                 let placement = json!({
                     "kind": "browser",
                     "instance_id": asked.instance_id,
-                    "cgroup": asked.cgroup.unwrap_or_else(|| "/user".into()),
+                    "cgroup": asked.cgroup.as_deref().unwrap_or("/user"),
                     "scope": asked.scope,
                 });
                 db.run(
@@ -1601,7 +1612,14 @@ pub async fn internal(
                     "requested_expires must be in the future",
                 ))));
             }
-            transact(state, move |db| derive_service_cred_in_db(db, asked, now))?
+            let (reply, sync_plan) = transact(state, move |db| {
+                let (reply, commit, sync_plan) = derive_service_cred_in_db_with_sync(db, asked, now);
+                ((reply, sync_plan), commit)
+            })?;
+            if let Some(plan) = sync_plan {
+                fan_out_secondary_derive(env, plan).await;
+            }
+            reply
         }
         "/internal/service-auth/renew" => {
             #[derive(Deserialize)]
@@ -1613,9 +1631,37 @@ pub async fn internal(
                 return Ok(Some(Reply::error("Invalid renew request", 400)));
             };
             let now = auth::now();
-            transact(state, move |db| {
-                renew_service_creds_in_db(db, &asked.ns, &asked.hashes, now)
-            })?
+            let (reply, revoked_targets) = transact(state, move |db| {
+                let mut targets = Vec::new();
+                for hash in &asked.hashes {
+                    let claims = crate::cloudfs_claims::list_cred_claims(db, hash);
+                    if !claims.is_empty() {
+                        targets.push((hash.clone(), claims));
+                    }
+                }
+                let (reply, commit) =
+                    renew_service_creds_in_db(db, &asked.ns, &asked.hashes, now);
+                let revoked_set: std::collections::HashSet<&str> = reply.body["revoked"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str())
+                    .collect();
+                let mut pairs = Vec::new();
+                for (hash, claims) in targets {
+                    if revoked_set.contains(hash.as_str()) {
+                        crate::cloudfs_claims::delete_cred_claims(db, &hash);
+                        for target in claims {
+                            pairs.push((target, hash.clone()));
+                        }
+                    }
+                }
+                ((reply, pairs), commit)
+            })?;
+            if !revoked_targets.is_empty() {
+                fan_out_secondary_revokes(env, revoked_targets).await;
+            }
+            reply
         }
         "/internal/service-auth/mint-bootstrap" => {
             #[derive(Deserialize)]
@@ -1801,17 +1847,27 @@ pub async fn internal(
                 }
                 if let Some(cuid) = ctrl_uid
                     && cuid != row.uid
-                    && !os_core::permissions::is_guest_id(cuid)
                 {
-                    let ctrl_ok = db.user_by_id(cuid).is_some_and(|(_, c)| !c.locked);
-                    if !ctrl_ok {
+                    if row.uid == 0 {
                         return (
                             crate::api::errno_reply(&Error::because(
                                 Errno::EACCES,
-                                "issuing account is locked",
+                                "pre-upgrade root-elevated bootstrap token refused",
                             )),
                             true,
                         );
+                    }
+                    if !os_core::permissions::is_guest_id(cuid) {
+                        let ctrl_ok = db.user_by_id(cuid).is_some_and(|(_, c)| !c.locked);
+                        if !ctrl_ok {
+                            return (
+                                crate::api::errno_reply(&Error::because(
+                                    Errno::EACCES,
+                                    "issuing account is locked",
+                                )),
+                                true,
+                            );
+                        }
                     }
                 }
 
@@ -1895,26 +1951,32 @@ pub async fn internal(
             let Ok(asked) = req.json::<RevokeNodeAsked>().await else {
                 return Ok(Some(Reply::error("Invalid revoke-node request", 400)));
             };
-            transact(state, move |db| {
+            let (reply, revoked_targets) = transact(state, move |db| {
                 if !auth::signed_in(db, key.as_deref()) {
                     return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "authenticated cloud session required",
-                        )),
+                        (
+                            crate::api::errno_reply(&Error::because(
+                                Errno::EACCES,
+                                "authenticated cloud session required",
+                            )),
+                            Vec::new(),
+                        ),
                         false,
                     );
                 }
                 let caller = match crate::sys::caller(db, key.as_deref(), None, false) {
                     Ok(c) => c,
-                    Err(e) => return (crate::api::errno_reply(&e), false),
+                    Err(e) => return ((crate::api::errno_reply(&e), Vec::new()), false),
                 };
                 if os_core::permissions::is_guest_id(caller.id) {
                     return (
-                        crate::api::errno_reply(&Error::because(
-                            Errno::EACCES,
-                            "guest accounts cannot revoke nodes",
-                        )),
+                        (
+                            crate::api::errno_reply(&Error::because(
+                                Errno::EACCES,
+                                "guest accounts cannot revoke nodes",
+                            )),
+                            Vec::new(),
+                        ),
                         false,
                     );
                 }
@@ -1924,7 +1986,10 @@ pub async fn internal(
                         .as_deref()
                         .is_some_and(|e| !abi::auth_v2::valid_id(e))
                 {
-                    return (crate::api::errno_reply(&Errno::EINVAL.into()), false);
+                    return (
+                        (crate::api::errno_reply(&Errno::EINVAL.into()), Vec::new()),
+                        false,
+                    );
                 }
 
                 let rows = if let Some(ref enroll_id) = asked.enrollment_id {
@@ -1944,8 +2009,9 @@ pub async fn internal(
                 let mut revoked = 0usize;
                 let mut namespaces: BTreeSet<String> = BTreeSet::new();
                 let mut clusters: BTreeSet<String> = BTreeSet::new();
+                let mut pairs = Vec::new();
                 for row in rows {
-                    if !can_revoke_node_cred(db, caller.id, &row) {
+                    if !can_revoke_node_cred(db, caller.id, key.as_deref(), &row) {
                         continue;
                     }
                     if row.node_id().as_deref() != Some(asked.node_id.as_str()) {
@@ -1964,6 +2030,9 @@ pub async fn internal(
                         if let Some(cl) = row.cluster() {
                             clusters.insert(cl);
                         }
+                        for target in crate::cloudfs_claims::list_cred_claims(db, &row.token) {
+                            pairs.push((target, row.token.clone()));
+                        }
                         db.revoke(&row.ns, &row.token);
                         revoked += 1;
                     } else if row.ns == BOOTSTRAP_NS && asked.enrollment_id.is_none() {
@@ -1972,14 +2041,21 @@ pub async fn internal(
                     }
                 }
                 (
-                    Reply::ok(json!({
-                        "revoked": revoked,
-                        "namespaces": namespaces.into_iter().collect::<Vec<_>>(),
-                        "clusters": clusters.into_iter().collect::<Vec<_>>(),
-                    })),
+                    (
+                        Reply::ok(json!({
+                            "revoked": revoked,
+                            "namespaces": namespaces.into_iter().collect::<Vec<_>>(),
+                            "clusters": clusters.into_iter().collect::<Vec<_>>(),
+                        })),
+                        pairs,
+                    ),
                     true,
                 )
-            })?
+            })?;
+            if !revoked_targets.is_empty() {
+                fan_out_secondary_revokes(env, revoked_targets).await;
+            }
+            reply
         }
         "/internal/identity" => {
             #[derive(Deserialize)]
@@ -2011,7 +2087,7 @@ pub async fn internal(
             let Ok(asked) = req.json::<Asked>().await else {
                 return Ok(Some(Reply::error("Invalid revocation", 400)));
             };
-            transact(state, move |db| {
+            let (reply, revoked_targets) = transact(state, move |db| {
                 for hash in &asked.renew {
                     if let Some(cred) = db.credential_of(hash, &asked.ns)
                         && !cred.is_service_account()
@@ -2025,11 +2101,19 @@ pub async fn internal(
                         db.set_expiry("credential", hash, deadline);
                     }
                 }
+                let mut pairs = Vec::new();
                 for hash in &asked.tokens {
+                    for target in crate::cloudfs_claims::list_cred_claims(db, hash) {
+                        pairs.push((target, hash.clone()));
+                    }
                     db.revoke(&asked.ns, hash);
                 }
-                (Reply::ok(Value::Null), true)
-            })?
+                ((Reply::ok(Value::Null), pairs), true)
+            })?;
+            if !revoked_targets.is_empty() {
+                fan_out_secondary_revokes(env, revoked_targets).await;
+            }
+            reply
         }
         "/internal/tell" => {
             #[derive(Deserialize)]
@@ -2103,7 +2187,131 @@ pub(crate) fn clamp_derived_expires(
     Ok(expires)
 }
 
+struct SecondaryDeriveSync {
+    ns: String,
+    old_hash: String,
+    new_hash: String,
+    revoke_parent: bool,
+    inherit_targets: Vec<crate::cloudfs_claims::CredClaimTarget>,
+    revoke_only_targets: Vec<crate::cloudfs_claims::CredClaimTarget>,
+}
+
+async fn post_secondary_cred_sync(env: &Env, do_name: &str, path: &str, body: &Value) {
+    let Ok(ns) = env.durable_object("AUTHORITY") else {
+        return;
+    };
+    let Ok(id) = ns.id_from_name(do_name) else {
+        return;
+    };
+    let Ok(stub) = id.get_stub() else {
+        return;
+    };
+    let headers = Headers::new();
+    let _ = headers.set("Content-Type", "application/json");
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body.to_string())));
+    let Ok(req) = Request::new_with_init(&format!("https://authority{path}"), &init) else {
+        return;
+    };
+    if let Err(err) = stub.fetch_with_request(req).await {
+        worker::console_error!("secondary cloudfs sync {path} -> {do_name} failed: {err}");
+    }
+}
+
+async fn fan_out_secondary_derive(env: &Env, plan: SecondaryDeriveSync) {
+    for target in plan.inherit_targets {
+        let body = json!({
+            "sysroot_id": target.sysroot_id,
+            "ns": plan.ns,
+            "old_hash": plan.old_hash,
+            "new_hash": plan.new_hash,
+            "revoke_old": plan.revoke_parent,
+        });
+        post_secondary_cred_sync(env, &target.do_name, "/internal/fs/inherit-opens", &body).await;
+    }
+    if plan.revoke_parent && !plan.revoke_only_targets.is_empty() {
+        let pairs = plan
+            .revoke_only_targets
+            .into_iter()
+            .map(|target| (target, plan.old_hash.clone()))
+            .collect();
+        fan_out_secondary_revokes(env, pairs).await;
+    }
+}
+
+pub(crate) async fn fan_out_secondary_revokes(
+    env: &Env,
+    pairs: Vec<(crate::cloudfs_claims::CredClaimTarget, String)>,
+) {
+    let mut grouped: std::collections::BTreeMap<crate::cloudfs_claims::CredClaimTarget, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+    for (target, hash) in pairs {
+        grouped.entry(target).or_default().insert(hash);
+    }
+    for (target, hashes) in grouped {
+        let hashes: Vec<String> = hashes.into_iter().collect();
+        let body = json!({
+            "sysroot_id": target.sysroot_id,
+            "hashes": hashes,
+        });
+        post_secondary_cred_sync(env, &target.do_name, "/internal/fs/revoke-token", &body).await;
+    }
+}
+
+#[cfg(test)]
 fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Reply, bool) {
+    let (reply, commit, _) = derive_service_cred_in_db_with_sync(db, asked, now);
+    (reply, commit)
+}
+
+fn derive_service_cred_in_db_with_sync(
+    db: &mut Db,
+    asked: DeriveAsked,
+    now: u64,
+) -> (Reply, bool, Option<SecondaryDeriveSync>) {
+    let (reply, commit) = derive_service_cred_core(db, &asked, now);
+    if !commit {
+        return (reply, false, None);
+    }
+    let new_cloud = reply.body["cloud_access"].as_bool().unwrap_or(false);
+    let new_scope: RemoteScope =
+        serde_json::from_value(reply.body["scope"].clone()).unwrap_or_default();
+    let parent_targets = crate::cloudfs_claims::list_cred_claims(db, &asked.parent_hash);
+    let mut inherit_targets = Vec::new();
+    let mut revoke_only_targets = Vec::new();
+    for target in parent_targets {
+        if new_cloud && crate::cloudfs_claims::scope_allows_sysroot_id(&new_scope, &target.sysroot_id)
+        {
+            crate::cloudfs_claims::record_cred_claim(
+                db,
+                &asked.new_hash,
+                &target.sysroot_id,
+                &target.do_name,
+            );
+            inherit_targets.push(target);
+        } else if asked.revoke_parent {
+            revoke_only_targets.push(target);
+        }
+    }
+    if asked.revoke_parent {
+        db.revoke(&asked.ns, &asked.parent_hash);
+    }
+    let sync_plan = (!inherit_targets.is_empty() || !revoke_only_targets.is_empty()).then_some(
+        SecondaryDeriveSync {
+            ns: asked.ns,
+            old_hash: asked.parent_hash,
+            new_hash: asked.new_hash,
+            revoke_parent: asked.revoke_parent,
+            inherit_targets,
+            revoke_only_targets,
+        },
+    );
+    (reply, true, sync_plan)
+}
+
+fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Reply, bool) {
     if asked.requested_expires.is_some_and(|exp| exp <= now) {
         return (
             crate::api::errno_reply(&Error::because(
@@ -2217,14 +2425,14 @@ fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Repl
             "node_id": parent.node_id(),
             "cluster": parent.cluster(),
             "enrollment_id": parent.enrollment_id(),
-            "cgroup": asked.cgroup.unwrap_or_else(|| "/services/kubelet".into()),
+            "cgroup": asked.cgroup.as_deref().unwrap_or("/services/kubelet"),
             "scope": new_scope,
         })
     } else {
         json!({
             "kind": "browser",
             "instance_id": asked.instance_id,
-            "cgroup": asked.cgroup.unwrap_or_else(|| "/user".into()),
+            "cgroup": asked.cgroup.as_deref().unwrap_or("/user"),
             "scope": new_scope,
         })
     };
@@ -2253,9 +2461,6 @@ fn derive_service_cred_in_db(db: &mut Db, asked: DeriveAsked, now: u64) -> (Repl
     db.set_expiry("credential", &asked.new_hash, expires);
     if new_cloud {
         db.inherit_cloud_opens(&asked.ns, &asked.parent_hash, &asked.new_hash);
-    }
-    if asked.revoke_parent {
-        db.revoke(&asked.ns, &asked.parent_hash);
     }
     let groups_vec: Vec<u32> = parent.identity().groups.into_iter().collect();
     (
@@ -2630,15 +2835,31 @@ pub(crate) fn verify_registry_bearer_db(
 }
 
 /// Phase 2 (#133): authorize `revoke-node` strictly for the credential owner, its controller, or
-/// an explicit org `cluster.admin` IAM grant when the node credential is scoped to an org.
-/// No implicit `uid == 0` cross-user bypass.
-fn can_revoke_node_cred(db: &Db, caller_uid: u32, row: &Credential) -> bool {
+/// an explicit org `cluster.admin` IAM grant (honoring the org's SSO/session policy) when the node
+/// credential is scoped to an org. No implicit `uid == 0` cross-user bypass.
+fn can_revoke_node_cred(
+    db: &Db,
+    caller_uid: u32,
+    session_key: Option<&str>,
+    row: &Credential,
+) -> bool {
     if row.uid == caller_uid || db.controller(&row.owner()) == Some(caller_uid) {
         return true;
     }
     if let Some(org_id) = row.scope().and_then(|s| s.org_id)
         && let Some(slug) = org_id.strip_prefix("org:")
     {
+        if !crate::identity::org_login_allowed(
+            db,
+            &org_id,
+            slug,
+            caller_uid,
+            None,
+            false,
+            session_key,
+        ) {
+            return false;
+        }
         return crate::iam::check_tenant_permission(
             db,
             &org_id,
@@ -3268,22 +3489,197 @@ mod persisted_tests {
         // Personal node credential owned by alice (no org scope).
         let mut personal_cred = super::tests::cred_with_scope(RemoteScope::full(), 0, 100);
         personal_cred.uid = 1001;
-        assert!(can_revoke_node_cred(&db, 1001, &personal_cred));
-        assert!(!can_revoke_node_cred(&db, 0, &personal_cred));
+        assert!(can_revoke_node_cred(&db, 1001, None, &personal_cred));
+        assert!(!can_revoke_node_cred(&db, 0, None, &personal_cred));
 
         // Org-scoped node credential owned by alice: root is denied without org membership/IAM.
         let mut org_scope = RemoteScope::full();
         org_scope.org_id = Some("org:acme".into());
         let mut org_cred = super::tests::cred_with_scope(org_scope, 0, 100);
         org_cred.uid = 1001;
-        assert!(!can_revoke_node_cred(&db, 0, &org_cred));
+        assert!(!can_revoke_node_cred(&db, 0, None, &org_cred));
 
         // Granting explicit org admin role to root allows revoking the org-scoped node (not personal!).
         db.run(
             "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 0, 'admin', 100)",
             vec![],
         );
-        assert!(can_revoke_node_cred(&db, 0, &org_cred));
-        assert!(!can_revoke_node_cred(&db, 0, &personal_cred));
+        assert!(can_revoke_node_cred(&db, 0, None, &org_cred));
+        assert!(!can_revoke_node_cred(&db, 0, None, &personal_cred));
+
+        // Org SSO policy: delegated `cluster.admin` revoke MUST honor `org_security_policies.sso_only`!
+        crate::test_sql::user(&mut db, 1002, "bob_admin");
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 1002, 'admin', 100)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_security_policies(org_id, disable_sa_key_creation, sso_only, updated_at) \
+             VALUES('org:acme', 0, 1, 100)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, enabled, created_by, created_at) \
+             VALUES('idp-1', 'org:acme', 'okta', 'Okta', 'https://idp.example', 'cid', 'aud', 1, 1001, 100)",
+            vec![],
+        );
+        // Non-SSO session (or no session key) is denied delegated `cluster.admin` revoke.
+        assert!(!can_revoke_node_cred(&db, 1002, None, &org_cred));
+        assert!(!can_revoke_node_cred(
+            &db,
+            1002,
+            Some("sess-pw"),
+            &org_cred
+        ));
+        // Owner can still revoke their own node credential.
+        assert!(can_revoke_node_cred(
+            &db,
+            1001,
+            Some("sess-pw"),
+            &org_cred
+        ));
+        // Verified OIDC SSO session for the org IS permitted delegated `cluster.admin` revoke.
+        db.run(
+            "INSERT INTO session_auth_meta(session_key, auth_method, provider, org_id, created_at) \
+             VALUES('sess-oidc', 'oidc', 'idp-1', 'org:acme', 100)",
+            vec![],
+        );
+        assert!(can_revoke_node_cred(
+            &db,
+            1002,
+            Some("sess-oidc"),
+            &org_cred
+        ));
+    }
+
+    #[test]
+    fn rejects_pre_upgrade_sudo_credential_with_non_root_controller_and_uid_zero() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        let now = auth::now();
+        let exp = now + 3600;
+        let placement = json!({
+            "kind": "browser",
+            "instance_id": "inst-1",
+            "cgroup": "/user",
+            "scope": RemoteScope::full(),
+        })
+        .to_string();
+
+        // Pre-upgrade sudo credential: non-root controller 1001, stored uid == 0 (both unlocked).
+        db.set_controller("inst:inst-1:sudo", 1001);
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('tok-sudo-legacy', 'session.a', 0, 0, 0, '[0]', 18, ?, 'inst:inst-1:sudo', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        assert!(
+            db.credential_of("tok-sudo-legacy", "session.a").is_none(),
+            "pre-upgrade non-root-controlled uid 0 credential must be rejected"
+        );
+
+        // Native root credential (controller == 0, uid == 0) remains valid.
+        db.set_controller("inst:inst-1:root", 0);
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('tok-native-root', 'session.r', 0, 0, 0, '[0]', 18, ?, 'inst:inst-1:root', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        assert_eq!(
+            db.credential_of("tok-native-root", "session.r")
+                .map(|c| c.uid),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn derive_service_cred_plans_secondary_cloudfs_inherit_and_revoke_sync() {
+        let mut db = Db::test_authority();
+        crate::cloudfs_claims::ensure_schema(&mut db);
+        crate::test_sql::user(&mut db, 1001, "alice");
+        let now = auth::now();
+        let exp = now + 3600;
+        let placement = json!({
+            "kind": "browser",
+            "instance_id": "inst-1",
+            "cgroup": "/user",
+            "scope": RemoteScope::full(),
+        })
+        .to_string();
+        let sr1 = "sr:acme:prod:one";
+        let sr2 = "sr:acme:prod:two";
+        let do1 = os_cloud_iam::tenancy::cloudfs_do_name(sr1);
+        let do2 = os_cloud_iam::tenancy::cloudfs_do_name(sr2);
+
+        db.set_controller("inst:inst-1:p1", 1001);
+        db.run(
+            "INSERT INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+             VALUES('h-parent', 'session.s', 0, 1001, 1001, '[1001]', 18, ?, 'inst:inst-1:p1', ?, ?, NULL, 1)",
+            vec![int(now), int(exp), text(&placement)],
+        );
+        crate::cloudfs_claims::record_cred_claim(&mut db, "h-parent", sr1, &do1);
+        crate::cloudfs_claims::record_cred_claim(&mut db, "h-parent", sr2, &do2);
+
+        // Narrowing `sysroot_id` to `sr1` with `revoke_parent: true`: `sr1` inherits + revokes old,
+        // while `sr2` is revoke-only!
+        let mut narrowed = RemoteScope::full();
+        narrowed.sysroot_id = Some(sr1.into());
+        let (reply, commit, sync) = derive_service_cred_in_db_with_sync(
+            &mut db,
+            DeriveAsked {
+                ns: "session.s".into(),
+                instance_id: "inst-1".into(),
+                parent_hash: "h-parent".into(),
+                new_hash: "h-child".into(),
+                scope: narrowed,
+                cloud_access: true,
+                umask: None,
+                cgroup: None,
+                revoke_parent: true,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert!(commit && reply.status == 200);
+        let plan = sync.expect("expected secondary sync plan");
+        assert!(plan.revoke_parent);
+        assert_eq!(plan.inherit_targets.len(), 1);
+        assert_eq!(plan.inherit_targets[0].sysroot_id, sr1);
+        assert_eq!(plan.revoke_only_targets.len(), 1);
+        assert_eq!(plan.revoke_only_targets[0].sysroot_id, sr2);
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-parent").is_empty());
+        assert_eq!(
+            crate::cloudfs_claims::list_cred_claims(&db, "h-child")
+                .iter()
+                .map(|t| t.sysroot_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![sr1]
+        );
+
+        // Attenuating `cloud_access: false` with `revoke_parent: true`: `sr1` is revoke-only!
+        let (reply2, commit2, sync2) = derive_service_cred_in_db_with_sync(
+            &mut db,
+            DeriveAsked {
+                ns: "session.s".into(),
+                instance_id: "inst-1".into(),
+                parent_hash: "h-child".into(),
+                new_hash: "h-att".into(),
+                scope: RemoteScope::default(),
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: true,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert!(commit2 && reply2.status == 200);
+        let plan2 = sync2.expect("expected revoke-only sync plan");
+        assert!(plan2.inherit_targets.is_empty());
+        assert_eq!(plan2.revoke_only_targets.len(), 1);
+        assert_eq!(plan2.revoke_only_targets[0].sysroot_id, sr1);
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-child").is_empty());
+        assert!(crate::cloudfs_claims::list_cred_claims(&db, "h-att").is_empty());
     }
 }

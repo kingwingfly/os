@@ -316,16 +316,19 @@ pub(crate) fn filter_revoked_member_keys(
 
 /// Phase 2 (#133) approved-only DEK recipient filter:
 /// - Strips revoked & outgoing pending-rotation keys (preserving signing-only `granters` history).
-/// - When `holders.wrap_count == 0` (genesis): returns **caller-only** recipient key(s).
-/// - When `holders.wrap_count > 0`: intersects IAM-allowed members strictly with
-///   `(active non-revoked wrap holders ∪ pending handoff replacement kids)`.
+/// - When `holders.is_uninitialized_genesis()` (`wrap_count == 0 && !initialized`): returns
+///   **caller-only** recipient key(s).
+/// - Once initialized (including when the last holder was revoked and `wrap_count == 0`!):
+///   intersects IAM-allowed members strictly with
+///   `(active non-revoked wrap holders ∪ pending handoff replacement kids)` — returning empty if
+///   all holders were revoked, never reopening genesis.
 pub(crate) fn filter_approved_member_keys(
     payload: VolumeMembersKeysResponse,
     holders: &ActiveWrapHoldersReply,
     caller_kem_kids: &[String],
 ) -> VolumeMembersKeysResponse {
     let mut filtered = filter_revoked_member_keys(payload, &holders.revoked_kids);
-    let approved: HashSet<&str> = if holders.wrap_count == 0 {
+    let approved: HashSet<&str> = if holders.is_uninitialized_genesis() {
         caller_kem_kids.iter().map(String::as_str).collect()
     } else {
         holders
@@ -537,6 +540,19 @@ async fn forward_dek_request(mut req: Request, env: &Env) -> Result<Response> {
         }
     }
     let method = req.method();
+    let has_auth_header = req
+        .headers()
+        .get("X-Process-Token")?
+        .is_some_and(|t| !t.is_empty())
+        || crate::auth::cookie_token(&req, crate::auth::COOKIE).is_some()
+        || crate::auth::cookie_token(&req, crate::auth::GUEST_COOKIE).is_some();
+    if !has_auth_header {
+        return Ok(Response::from_json(&serde_json::json!({
+            "error": "unauthorized",
+            "message": "Authentication required",
+        }))?
+        .with_status(401));
+    }
     let body = if matches!(method, Method::Get | Method::Head) {
         None
     } else {
@@ -596,6 +612,9 @@ async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
         return members_keys(req, env).await;
     }
     if path == "/api/volumes/rpc" && req.method() == Method::Post {
+        if header(req, "X-Process-Token")?.is_none_or(|t| t.is_empty()) {
+            return Err(Errno::EACCES.into());
+        }
         if header(req, "Content-Length")?
             .and_then(|s| s.parse::<usize>().ok())
             .is_some_and(|n| n > w::CONTROL_BODY_MAX)
@@ -1269,6 +1288,9 @@ mod tests {
         //    `active_kids ∪ pending_replacement_kids`, stripping revoked Dave AND unapproved Carol!
         let existing = ActiveWrapHoldersReply {
             wrap_count: 2,
+            initialized: true,
+            volume_exists: true,
+            is_encrypted: true,
             active_kids: vec!["kem_alice".into()],
             pending_replacement_kids: vec!["kem_bob_new".into()],
             revoked_kids: vec!["kem_dave".into()],
@@ -1277,7 +1299,8 @@ mod tests {
             key_epoch: 1,
             caller_active_wrap: None,
         };
-        let e_out = filter_approved_member_keys(directory, &existing, &["kem_alice".to_owned()]);
+        let e_out =
+            filter_approved_member_keys(directory.clone(), &existing, &["kem_alice".to_owned()]);
         let e_kids: Vec<&str> = e_out
             .members
             .iter()
@@ -1289,5 +1312,27 @@ mod tests {
             .granters
             .iter()
             .any(|g| g.dsa_kid_hex == "dsa_dave" && !g.active));
+
+        // 3. Last holder revoked (`wrap_count == 0`, `initialized == true`): MUST fail closed
+        //    (empty recipients), NEVER reopen genesis caller-only rule!
+        let all_revoked = ActiveWrapHoldersReply {
+            wrap_count: 0,
+            initialized: true,
+            volume_exists: true,
+            is_encrypted: true,
+            active_kids: Vec::new(),
+            pending_replacement_kids: Vec::new(),
+            revoked_kids: vec!["kem_dave".into()],
+            rekey_required: true,
+            origin_lineage_id_hex: Some("11".repeat(16)),
+            key_epoch: 1,
+            caller_active_wrap: None,
+        };
+        assert!(!all_revoked.is_uninitialized_genesis());
+        let r_out = filter_approved_member_keys(directory, &all_revoked, &["kem_carol".to_owned()]);
+        assert!(
+            r_out.members.is_empty(),
+            "revoking last holder must never reopen caller-only genesis"
+        );
     }
 }

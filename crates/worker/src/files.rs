@@ -305,6 +305,35 @@ fn byte_device(req: &Request, name: &str) -> Result<Response> {
     Ok(response.with_status(206).with_headers(headers))
 }
 
+pub(crate) type ClaimHeaderErr = (u16, &'static str, &'static str);
+
+/// Validate optional `X-OS-Sysroot` / `X-OS-Sysroot-Generation` header pair on pathname reads.
+/// Returns `Ok(None)` strictly when neither header is present; rejects any partial, blank,
+/// malformed (`400`), or retired default (`403`) selector instead of falling through to
+/// `AUTHORITY("filesystem")`.
+pub(crate) fn classify_claim_headers(
+    raw_sysroot: Option<&str>,
+    raw_generation: Option<&str>,
+) -> std::result::Result<Option<(String, u64)>, ClaimHeaderErr> {
+    if raw_sysroot.is_none() && raw_generation.is_none() {
+        return Ok(None);
+    }
+    let sysroot_id = crate::cloudfs_claims::validate_explicit_sysroot(raw_sysroot)?;
+    let generation = crate::cloudfs_claims::parse_generation_header(raw_generation)?;
+    Ok(Some((sysroot_id.to_owned(), generation)))
+}
+
+/// Reject claim selector headers on primary-only endpoints (read tokens and legacy chunk writes).
+pub(crate) fn reject_claim_headers(
+    raw_sysroot: Option<&str>,
+    raw_generation: Option<&str>,
+) -> std::result::Result<(), ClaimHeaderErr> {
+    if raw_sysroot.is_some() || raw_generation.is_some() {
+        return Err((400, "EINVAL", "unsupported_sysroot_header"));
+    }
+    Ok(())
+}
+
 /// GET or HEAD a file, by its path or by a read descriptor's token: authorization precedes
 /// every HEAD, Range and conditional response, including 304; by a token, the kernel's word is
 /// taken for `TOKEN_FRESH` seconds. A file still uploading is read as it arrives: the response
@@ -319,21 +348,17 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
     }
     let token = param(&req, "token")?;
     let query = format!("path={}", encode(&param(&req, "path")?));
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(crate::cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
     let mut secondary_auth: Option<SecondaryReadAuth> = None;
     let grant: serde_json::Value = if token.is_empty() {
-        let mut grant = if let Some(raw_sr) = req
-            .headers()
-            .get("X-OS-Sysroot")?
-            .filter(|s| !s.trim().is_empty())
-        {
-            let sysroot_id = match crate::cloudfs_claims::validate_explicit_sysroot(Some(&raw_sr)) {
-                Ok(id) => id.to_owned(),
-                Err(err) => return crate::cloudfs_claims::header_error_response(err),
-            };
-            let expected_gen = match crate::requested_sysroot_generation(&req)? {
-                Ok(g) => g,
-                Err(resp) => return Ok(resp),
-            };
+        let claim = match classify_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+            Ok(c) => c,
+            Err(err) => return crate::cloudfs_claims::header_error_response(err),
+        };
+        let mut grant = if let Some((sysroot_id, expected_gen)) = claim {
             let proc_tok = req.headers().get("X-Process-Token")?;
             let (auth, auth_raw, verified_gen) = match crate::authorize_sysroot_edge(
                 env,
@@ -380,6 +405,9 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
         }
         grant.json().await?
     } else {
+        if let Err(err) = reject_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+            return crate::cloudfs_claims::header_error_response(err);
+        }
         match by_token(&req, env, &token).await? {
             Ok(grant) => grant,
             Err(refused) => return Ok(refused),
@@ -701,6 +729,13 @@ pub async fn pwrite(req: Request, env: &Env) -> Result<Response> {
     } else {
         (None, None)
     };
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(crate::cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    if let Err(err) = reject_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+        return crate::cloudfs_claims::header_error_response(err);
+    }
     let epoch = req.headers().get("X-Fd-Epoch")?;
     let epoch_query = epoch
         .as_ref()
@@ -766,4 +801,79 @@ pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claim_headers_reject_partial_blank_default_and_primary_only_endpoints() {
+        // Neither header -> primary DO.
+        assert_eq!(classify_claim_headers(None, None), Ok(None));
+        // Partial / blank headers -> 400 (never fall through to `filesystem`!).
+        assert_eq!(classify_claim_headers(None, Some("1")).unwrap_err().0, 400);
+        assert_eq!(
+            classify_claim_headers(Some(""), Some("1")).unwrap_err().0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("   "), Some("1"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), None)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some(""))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some("0"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some("01"))
+                .unwrap_err()
+                .0,
+            400
+        );
+        // Retired default sysroot -> 403.
+        assert_eq!(
+            classify_claim_headers(Some(abi::sysroot::DEFAULT_SYSROOT_ID), Some("1"))
+                .unwrap_err()
+                .0,
+            403
+        );
+        // Valid pair -> Ok(Some((id, gen))).
+        assert_eq!(
+            classify_claim_headers(Some("sr:acme:prod:vol"), Some("7")),
+            Ok(Some(("sr:acme:prod:vol".into(), 7)))
+        );
+
+        // Primary-only endpoints (token reads, legacy pwrite) reject any claim header with 400.
+        assert_eq!(reject_claim_headers(None, None), Ok(()));
+        assert_eq!(
+            reject_claim_headers(Some("sr:acme:prod:vol"), None)
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(reject_claim_headers(None, Some("1")).unwrap_err().0, 400);
+        assert_eq!(
+            reject_claim_headers(Some("sr:acme:prod:vol"), Some("1"))
+                .unwrap_err()
+                .0,
+            400
+        );
+    }
 }

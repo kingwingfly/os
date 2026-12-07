@@ -47,7 +47,18 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE UNIQUE INDEX IF NOT EXISTS volume_dek_requests_pending_uniq \
         ON volume_dek_requests(tenant, volume_id, requester_uid) \
         WHERE status = 'pending'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS volume_dek_requests_active_uniq \
+        ON volume_dek_requests(tenant, volume_id, requester_uid) \
+        WHERE status IN ('pending', 'approving')",
 ];
+
+/// Grace window before an in-flight `approving` reservation whose DO isolate crashed without
+/// recording an ambiguous result (`decided_at = 0`) becomes eligible for retry-safe recovery.
+const APPROVING_STALE_SECS: u64 = 30;
+
+/// Strict body caps enforced AFTER authentication and BEFORE deserializing untrusted JSON.
+const MAX_DEK_APPROVE_BODY_BYTES: usize = 64 * 1024;
+const MAX_DEK_META_BODY_BYTES: usize = 8 * 1024;
 
 /// Idempotently create `volume_dek_requests` tables (matches `db::create(sql)` style).
 pub(crate) fn schema(sql: &SqlStorage) -> worker::Result<()> {
@@ -115,6 +126,7 @@ fn hydrate_row(db: &Db, row: DekRequestRow) -> DekRequestView {
         .filter(|k| k.kem_kid_hex == row.requester_kem_kid_hex)
         .map(|k| k.ml_kem_1024_pk_b64);
     let key_stale = active_pk.is_none();
+    let in_flight = row.status == "approving";
     DekRequestView {
         id: row.id,
         tenant: row.tenant,
@@ -127,8 +139,8 @@ fn hydrate_row(db: &Db, row: DekRequestRow) -> DekRequestView {
         requested_role: row.requested_role,
         status: row.status,
         created_at: row.created_at,
-        decided_by: row.decided_by,
-        decided_at: row.decided_at,
+        decided_by: if in_flight { None } else { row.decided_by },
+        decided_at: if in_flight { None } else { row.decided_at },
     }
 }
 
@@ -259,12 +271,11 @@ fn authorize_volume_caller_db(
                 return Err((403, "forbidden", "Not authorized for this volume"));
             }
             let personal_owner = tg.tenant == format!("u{}", cred.uid) && sa_p.is_none();
-            let is_admin = !tg.force_ro
-                && tg.volume_write
-                && scope.allows_volume(volume_id, true)
-                && (tg.admin || personal_owner);
+            let effective_write =
+                !tg.force_ro && tg.volume_write && scope.allows_volume(volume_id, true);
+            let is_admin = effective_write && (tg.admin || personal_owner);
             let (kem_kid, _, _, keys) = tenancy::resolve_caller_pqc_keys(db, cred);
-            (tg.tenant, tg.volume_write, is_admin, kem_kid, keys)
+            (tg.tenant, effective_write, is_admin, kem_kid, keys)
         } else {
             let tenant = asked_tenant
                 .map(str::to_owned)
@@ -421,6 +432,16 @@ fn create_request_db(
             "requested_role must be reader, writer, or admin",
         ));
     }
+    if !holders.volume_exists {
+        return Err((404, "volume_not_found", "Volume does not exist"));
+    }
+    if !holders.is_encrypted {
+        return Err((
+            400,
+            "volume_not_encrypted",
+            "DEK requests apply only to encrypted volumes",
+        ));
+    }
     if holders
         .active_kids
         .iter()
@@ -443,19 +464,40 @@ fn create_request_db(
             "Caller's ML-KEM-1024 key was revoked on this volume; rotate identity key first",
         ));
     }
-    if !db
-        .rows::<Value>(
-            "SELECT 1 FROM volume_dek_requests \
-             WHERE tenant = ? AND volume_id = ? AND requester_uid = ? AND status = 'pending' LIMIT 1",
-            vec![text(tenant), text(volume_id), int(requester_uid)],
-        )
-        .is_empty()
-    {
-        return Err((
-            409,
-            "pending_request_exists",
-            "A pending DEK request already exists for this volume",
-        ));
+    #[derive(Deserialize)]
+    struct ExistingActive {
+        id: String,
+        status: String,
+        requester_kem_kid_hex: String,
+    }
+    let existing = db.rows::<ExistingActive>(
+        "SELECT id, status, requester_kem_kid_hex FROM volume_dek_requests \
+         WHERE tenant = ? AND volume_id = ? AND requester_uid = ? \
+           AND status IN ('pending', 'approving')",
+        vec![text(tenant), text(volume_id), int(requester_uid)],
+    );
+    for prev in existing {
+        if prev.status == "approving" {
+            return Err((
+                409,
+                "approval_in_progress",
+                "A DEK request approval is already in progress for this volume",
+            ));
+        }
+        if prev.requester_kem_kid_hex == requester_kem_kid_hex {
+            return Err((
+                409,
+                "pending_request_exists",
+                "A pending DEK request already exists for this volume",
+            ));
+        }
+        // Requester rotated their ML-KEM-1024 identity key (`key_stale`): supersede the stale
+        // pending request atomically inside this transaction so re-submission succeeds cleanly.
+        db.run(
+            "UPDATE volume_dek_requests SET status = 'denied', decided_by = ?, decided_at = ? \
+             WHERE id = ? AND status = 'pending'",
+            vec![int(requester_uid), int(now), text(&prev.id)],
+        );
     }
     let id = auth::random_token();
     db.run(
@@ -498,12 +540,12 @@ fn list_requests_db(
 ) -> std::result::Result<Vec<DekRequestView>, (u16, &'static str, &'static str)> {
     let filter = match status_filter.map(str::trim).filter(|s| !s.is_empty()) {
         None | Some("all") => None,
-        Some(s @ ("pending" | "approved" | "denied")) => Some(s),
+        Some(s @ ("pending" | "approving" | "approved" | "denied")) => Some(s),
         Some(_) => {
             return Err((
                 400,
                 "invalid_status_filter",
-                "status must be pending, approved, denied, or all",
+                "status must be pending, approving, approved, denied, or all",
             ));
         }
     };
@@ -547,53 +589,25 @@ fn list_requests_db(
     Ok(rows.into_iter().map(|r| hydrate_row(db, r)).collect())
 }
 
-/// Core synchronous DB pre-check for approving a pending DEK request: verifies request existence,
-/// pending status, live requester IAM + active matching `ML-KEM-1024` key, `DekWrapV2` recipient
-/// match, and caller `ML-DSA-87` wrap signature BEFORE calling `StorageVolume` DO.
-fn precheck_approve_db(
+/// Durable reservation acquired before awaiting `StorageVolume` DO `send_install_approved_wrap`
+/// so a concurrent `deny` immediately fails with `409` and never leaves an active wrap behind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ApproveReservation {
+    request_id: String,
+    requester_kem_kid_hex: String,
+    approver_uid: u32,
+    reserved_at: u64,
+    was_recovery: bool,
+}
+
+fn validate_approve_row_and_wrap(
     db: &Db,
     tenant: &str,
     volume_id: &str,
-    request_id: &str,
-    caller_can_admin: bool,
+    row: &DekRequestRow,
     caller_keys: &[CallerPqcKey],
     wrap: &pqc_auth::DekWrapV2,
-) -> std::result::Result<DekRequestRow, (u16, &'static str, &'static str)> {
-    if !caller_can_admin {
-        return Err((
-            403,
-            "forbidden",
-            "Approving DEK requests requires volume admin permission",
-        ));
-    }
-    if caller_keys.is_empty() {
-        return Err((
-            403,
-            "caller_keyless",
-            "Approver must hold active ML-KEM-1024 and ML-DSA-87 keys",
-        ));
-    }
-    if !has_requests_table(db) {
-        return Err((404, "request_not_found", "DEK request not found"));
-    }
-    let Some(row) = db
-        .rows::<DekRequestRow>(
-            "SELECT id, tenant, volume_id, requester_uid, requester_kem_kid_hex, requested_role, \
-                    status, CAST(created_at AS TEXT) AS created_at, decided_by, decided_at \
-             FROM volume_dek_requests WHERE id = ? AND tenant = ? AND volume_id = ?",
-            vec![text(request_id), text(tenant), text(volume_id)],
-        )
-        .pop()
-    else {
-        return Err((404, "request_not_found", "DEK request not found"));
-    };
-    if row.status != "pending" {
-        return Err((
-            409,
-            "request_not_pending",
-            "DEK request has already been decided",
-        ));
-    }
+) -> std::result::Result<(), (u16, &'static str, &'static str)> {
     if !requester_still_has_volume_access(db, tenant, volume_id, row.requester_uid) {
         return Err((
             403,
@@ -658,8 +672,272 @@ fn precheck_approve_db(
             "invalid_wrap_signature",
             "DekWrapV2 ML-DSA-87 signature verification failed",
         )
-    })?;
+    })
+}
+
+/// Core synchronous DB pre-check for approving a pending DEK request: verifies request existence,
+/// pending status, live requester IAM + active matching `ML-KEM-1024` key, `DekWrapV2` recipient
+/// match, and caller `ML-DSA-87` wrap signature BEFORE calling `StorageVolume` DO.
+#[cfg(test)]
+fn precheck_approve_db(
+    db: &Db,
+    tenant: &str,
+    volume_id: &str,
+    request_id: &str,
+    caller_can_admin: bool,
+    caller_keys: &[CallerPqcKey],
+    wrap: &pqc_auth::DekWrapV2,
+) -> std::result::Result<DekRequestRow, (u16, &'static str, &'static str)> {
+    if !caller_can_admin {
+        return Err((
+            403,
+            "forbidden",
+            "Approving DEK requests requires volume admin permission",
+        ));
+    }
+    if caller_keys.is_empty() {
+        return Err((
+            403,
+            "caller_keyless",
+            "Approver must hold active ML-KEM-1024 and ML-DSA-87 keys",
+        ));
+    }
+    if !has_requests_table(db) {
+        return Err((404, "request_not_found", "DEK request not found"));
+    }
+    let Some(row) = db
+        .rows::<DekRequestRow>(
+            "SELECT id, tenant, volume_id, requester_uid, requester_kem_kid_hex, requested_role, \
+                    status, CAST(created_at AS TEXT) AS created_at, decided_by, decided_at \
+             FROM volume_dek_requests WHERE id = ? AND tenant = ? AND volume_id = ?",
+            vec![text(request_id), text(tenant), text(volume_id)],
+        )
+        .pop()
+    else {
+        return Err((404, "request_not_found", "DEK request not found"));
+    };
+    if row.status != "pending" {
+        return Err((
+            409,
+            "request_not_pending",
+            "DEK request has already been decided",
+        ));
+    }
+    validate_approve_row_and_wrap(db, tenant, volume_id, &row, caller_keys, wrap)?;
     Ok(row)
+}
+
+/// Atomically validate and transition a `pending` DEK request to `approving` (or reclaim a prior
+/// ambiguous/stale `approving` row for retry-safe recovery) BEFORE delivering the wrap to
+/// `StorageVolume` DO. Concurrent `deny` calls observe `status = 'approving'` and receive `409`.
+#[allow(clippy::too_many_arguments)]
+fn reserve_approve_db(
+    db: &mut Db,
+    tenant: &str,
+    volume_id: &str,
+    request_id: &str,
+    caller_uid: u32,
+    caller_can_admin: bool,
+    caller_keys: &[CallerPqcKey],
+    wrap: &pqc_auth::DekWrapV2,
+    now: u64,
+) -> std::result::Result<ApproveReservation, (u16, &'static str, &'static str)> {
+    if !caller_can_admin {
+        return Err((
+            403,
+            "forbidden",
+            "Approving DEK requests requires volume admin permission",
+        ));
+    }
+    if caller_keys.is_empty() {
+        return Err((
+            403,
+            "caller_keyless",
+            "Approver must hold active ML-KEM-1024 and ML-DSA-87 keys",
+        ));
+    }
+    if !has_requests_table(db) {
+        return Err((404, "request_not_found", "DEK request not found"));
+    }
+    let Some(row) = db
+        .rows::<DekRequestRow>(
+            "SELECT id, tenant, volume_id, requester_uid, requester_kem_kid_hex, requested_role, \
+                    status, CAST(created_at AS TEXT) AS created_at, decided_by, decided_at \
+             FROM volume_dek_requests WHERE id = ? AND tenant = ? AND volume_id = ?",
+            vec![text(request_id), text(tenant), text(volume_id)],
+        )
+        .pop()
+    else {
+        return Err((404, "request_not_found", "DEK request not found"));
+    };
+    let reserved_at = now.max(1);
+    let was_recovery = match row.status.as_str() {
+        "pending" => false,
+        "approving" => {
+            let prev_at = row.decided_at.unwrap_or(0);
+            if prev_at == 0 || reserved_at >= prev_at.saturating_add(APPROVING_STALE_SECS) {
+                true
+            } else {
+                return Err((
+                    409,
+                    "approval_in_progress",
+                    "DEK request approval is already in progress",
+                ));
+            }
+        }
+        _ => {
+            return Err((
+                409,
+                "request_not_pending",
+                "DEK request has already been decided",
+            ));
+        }
+    };
+    validate_approve_row_and_wrap(db, tenant, volume_id, &row, caller_keys, wrap)?;
+    #[derive(Deserialize)]
+    struct Claimed {
+        #[allow(dead_code)]
+        id: String,
+    }
+    let claimed = if !was_recovery {
+        db.rows::<Claimed>(
+            "UPDATE volume_dek_requests SET status = 'approving', decided_by = ?, decided_at = ? \
+             WHERE id = ? AND tenant = ? AND volume_id = ? AND status = 'pending' \
+             RETURNING id",
+            vec![
+                int(caller_uid),
+                int(reserved_at),
+                text(request_id),
+                text(tenant),
+                text(volume_id),
+            ],
+        )
+    } else {
+        let stale_cutoff = reserved_at.saturating_sub(APPROVING_STALE_SECS);
+        db.rows::<Claimed>(
+            "UPDATE volume_dek_requests SET status = 'approving', decided_by = ?, decided_at = ? \
+             WHERE id = ? AND tenant = ? AND volume_id = ? AND status = 'approving' \
+               AND (decided_at IS NULL OR decided_at = 0 OR decided_at <= ?) \
+             RETURNING id",
+            vec![
+                int(caller_uid),
+                int(reserved_at),
+                text(request_id),
+                text(tenant),
+                text(volume_id),
+                int(stale_cutoff),
+            ],
+        )
+    };
+    if claimed.is_empty() {
+        return Err((
+            409,
+            "request_not_pending",
+            "DEK request is no longer pending",
+        ));
+    }
+    Ok(ApproveReservation {
+        request_id: row.id,
+        requester_kem_kid_hex: row.requester_kem_kid_hex,
+        approver_uid: caller_uid,
+        reserved_at,
+        was_recovery,
+    })
+}
+
+fn finalize_approved_db(
+    db: &mut Db,
+    tenant: &str,
+    volume_id: &str,
+    res: &ApproveReservation,
+    decided_at: u64,
+) -> std::result::Result<DekRequestView, (u16, &'static str, &'static str)> {
+    ensure_schema(db);
+    #[derive(Deserialize)]
+    struct Updated {
+        #[allow(dead_code)]
+        id: String,
+    }
+    let changed = db.rows::<Updated>(
+        "UPDATE volume_dek_requests SET status = 'approved', decided_by = ?, decided_at = ? \
+         WHERE id = ? AND tenant = ? AND volume_id = ? \
+           AND status = 'approving' AND decided_by = ? AND decided_at = ? \
+         RETURNING id",
+        vec![
+            int(res.approver_uid),
+            int(decided_at),
+            text(&res.request_id),
+            text(tenant),
+            text(volume_id),
+            int(res.approver_uid),
+            int(res.reserved_at),
+        ],
+    );
+    let Some(row) = db
+        .rows::<DekRequestRow>(
+            "SELECT id, tenant, volume_id, requester_uid, requester_kem_kid_hex, requested_role, \
+                    status, CAST(created_at AS TEXT) AS created_at, decided_by, decided_at \
+             FROM volume_dek_requests WHERE id = ? AND tenant = ? AND volume_id = ?",
+            vec![text(&res.request_id), text(tenant), text(volume_id)],
+        )
+        .pop()
+    else {
+        return Err((404, "request_not_found", "DEK request not found"));
+    };
+    if changed.is_empty() && row.status != "approved" {
+        return Err((
+            409,
+            "request_not_pending",
+            "DEK request reservation was superseded",
+        ));
+    }
+    Ok(hydrate_row(db, row))
+}
+
+fn revert_approving_to_pending_db(
+    db: &mut Db,
+    tenant: &str,
+    volume_id: &str,
+    res: &ApproveReservation,
+) {
+    if !has_requests_table(db) {
+        return;
+    }
+    db.run(
+        "UPDATE volume_dek_requests SET status = 'pending', decided_by = NULL, decided_at = NULL \
+         WHERE id = ? AND tenant = ? AND volume_id = ? \
+           AND status = 'approving' AND decided_by = ? AND decided_at = ?",
+        vec![
+            text(&res.request_id),
+            text(tenant),
+            text(volume_id),
+            int(res.approver_uid),
+            int(res.reserved_at),
+        ],
+    );
+}
+
+fn mark_approving_ambiguous_db(
+    db: &mut Db,
+    tenant: &str,
+    volume_id: &str,
+    res: &ApproveReservation,
+) {
+    if !has_requests_table(db) {
+        return;
+    }
+    db.run(
+        "UPDATE volume_dek_requests SET decided_at = 0 \
+         WHERE id = ? AND tenant = ? AND volume_id = ? \
+           AND status = 'approving' AND decided_by = ? AND decided_at = ?",
+        vec![
+            text(&res.request_id),
+            text(tenant),
+            text(volume_id),
+            int(res.approver_uid),
+            int(res.reserved_at),
+        ],
+    );
 }
 
 fn finalize_decision_db(
@@ -690,9 +968,15 @@ fn finalize_decision_db(
             "DEK request has already been decided",
         ));
     }
-    db.run(
+    #[derive(Deserialize)]
+    struct Updated {
+        #[allow(dead_code)]
+        id: String,
+    }
+    let changed = db.rows::<Updated>(
         "UPDATE volume_dek_requests SET status = ?, decided_by = ?, decided_at = ? \
-         WHERE id = ? AND tenant = ? AND volume_id = ? AND status = 'pending'",
+         WHERE id = ? AND tenant = ? AND volume_id = ? AND status = 'pending' \
+         RETURNING id",
         vec![
             text(new_status),
             int(decided_by),
@@ -702,6 +986,13 @@ fn finalize_decision_db(
             text(volume_id),
         ],
     );
+    if changed.is_empty() {
+        return Err((
+            409,
+            "request_not_pending",
+            "DEK request has already been decided",
+        ));
+    }
     let updated = db
         .rows::<DekRequestRow>(
             "SELECT id, tenant, volume_id, requester_uid, requester_kem_kid_hex, requested_role, \
@@ -714,13 +1005,36 @@ fn finalize_decision_db(
     Ok(hydrate_row(db, updated))
 }
 
-async fn resolve_request_caller(
-    req: &Request,
-    env: &Env,
-    state: &State,
+fn requester_owns_request_db(
+    db: &Db,
+    tenant: &str,
     volume_id: &str,
-    asked_tenant: Option<String>,
-) -> worker::Result<std::result::Result<ResolvedVolumeCaller, Response>> {
+    request_id: &str,
+    caller_uid: u32,
+    caller_is_sa: bool,
+) -> bool {
+    if caller_is_sa || !has_requests_table(db) {
+        return false;
+    }
+    !db.rows::<Value>(
+        "SELECT 1 FROM volume_dek_requests \
+         WHERE id = ? AND tenant = ? AND volume_id = ? AND requester_uid = ? \
+         LIMIT 1",
+        vec![
+            text(request_id),
+            text(tenant),
+            text(volume_id),
+            int(caller_uid),
+        ],
+    )
+    .is_empty()
+}
+
+/// Authenticate the caller BEFORE reading or deserializing any untrusted request body JSON.
+fn authenticate_api_caller(
+    req: &Request,
+    state: &State,
+) -> worker::Result<std::result::Result<ApiCaller, Response>> {
     let proc_token = req
         .headers()
         .get("X-Process-Token")?
@@ -731,33 +1045,88 @@ async fn resolve_request_caller(
         .filter(|s| !s.is_empty());
     let key = auth::token_key(req);
     let guest = auth::guest_key(req);
-    let vol_owned = volume_id.to_owned();
     let res = crate::db::transact(state, move |db| {
-        let caller = match tenancy::resolve_api_caller(
+        match tenancy::resolve_api_caller(
             db,
             proc_token.as_deref(),
             instance_id.as_deref(),
             key.as_deref(),
             guest.as_deref(),
         ) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return (
-                    Err((401u16, "unauthorized", "Authentication required")),
-                    false,
-                );
-            }
+            Ok(Some(c)) => (Ok(c), false),
+            Ok(None) => (
+                Err((401u16, "unauthorized", "Authentication required")),
+                false,
+            ),
             Err(reply) => {
                 let code = if reply.status == 401 {
                     "unauthorized"
                 } else {
                     "forbidden"
                 };
-                return (Err((reply.status, code, "Authentication rejected")), false);
+                (Err((reply.status, code, "Authentication rejected")), false)
             }
-        };
+        }
+    })?;
+    match res {
+        Ok(c) => Ok(Ok(c)),
+        Err((status, code, msg)) => Ok(Err(json_err(status, code, msg)?)),
+    }
+}
+
+/// Read an HTTP request body strictly bounded to `max_bytes` UTF-8 bytes before JSON parsing.
+async fn read_bounded_body(
+    req: &mut Request,
+    max_bytes: usize,
+) -> worker::Result<std::result::Result<String, Response>> {
+    use futures_util::StreamExt;
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|s| s.parse::<usize>().ok())
+        .is_some_and(|n| n > max_bytes)
+    {
+        return Ok(Err(json_err(
+            413,
+            "request_body_too_large",
+            "Request body exceeds maximum allowed size",
+        )?));
+    }
+    let mut buf = Vec::new();
+    if let Ok(mut stream) = req.stream() {
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Ok(Err(json_err(
+                    413,
+                    "request_body_too_large",
+                    "Request body exceeds maximum allowed size",
+                )?));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+    }
+    match String::from_utf8(buf) {
+        Ok(text) => Ok(Ok(text)),
+        Err(_) => Ok(Err(json_err(
+            400,
+            "invalid_utf8_body",
+            "Request body must be valid UTF-8",
+        )?)),
+    }
+}
+
+async fn authorize_resolved_caller(
+    api_caller: ApiCaller,
+    env: &Env,
+    state: &State,
+    volume_id: &str,
+    asked_tenant: Option<String>,
+) -> worker::Result<std::result::Result<ResolvedVolumeCaller, Response>> {
+    let vol_owned = volume_id.to_owned();
+    let res = crate::db::transact(state, move |db| {
         (
-            authorize_volume_caller_db(db, &caller, &vol_owned, asked_tenant.as_deref()),
+            authorize_volume_caller_db(db, &api_caller, &vol_owned, asked_tenant.as_deref()),
             false,
         )
     })?;
@@ -781,6 +1150,20 @@ async fn resolve_request_caller(
         )?));
     }
     Ok(Ok(caller))
+}
+
+async fn resolve_request_caller(
+    req: &Request,
+    env: &Env,
+    state: &State,
+    volume_id: &str,
+    asked_tenant: Option<String>,
+) -> worker::Result<std::result::Result<ResolvedVolumeCaller, Response>> {
+    let api_caller = match authenticate_api_caller(req, state)? {
+        Ok(c) => c,
+        Err(resp) => return Ok(Err(resp)),
+    };
+    authorize_resolved_caller(api_caller, env, state, volume_id, asked_tenant).await
 }
 
 /// Primary `AUTHORITY("filesystem")` internal dispatcher for `/internal/volumes/dek-requests/*`
@@ -926,6 +1309,14 @@ pub(crate) async fn handle_internal(
             if !abi::auth_v2::valid_id(vol) {
                 return json_err(400, "invalid_volume_id", "Invalid volume ID");
             }
+            let api_caller = match authenticate_api_caller(req, state)? {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let raw = match read_bounded_body(req, MAX_DEK_META_BODY_BYTES).await? {
+                Ok(r) => r,
+                Err(resp) => return Ok(resp),
+            };
             #[derive(Default, Deserialize)]
             struct CreateBody {
                 #[serde(default)]
@@ -933,7 +1324,6 @@ pub(crate) async fn handle_internal(
                 #[serde(default)]
                 requested_role: Option<String>,
             }
-            let raw = req.text().await?;
             let body: CreateBody = if raw.trim().is_empty() {
                 CreateBody::default()
             } else {
@@ -958,10 +1348,11 @@ pub(crate) async fn handle_internal(
                 Ok(t) => t,
                 Err((s, c, m)) => return json_err(s, c, m),
             };
-            let caller = match resolve_request_caller(req, env, state, vol, asked_tenant).await? {
-                Ok(c) => c,
-                Err(resp) => return Ok(resp),
-            };
+            let caller =
+                match authorize_resolved_caller(api_caller, env, state, vol, asked_tenant).await? {
+                    Ok(c) => c,
+                    Err(resp) => return Ok(resp),
+                };
             if caller.is_sa {
                 return json_err(
                     403,
@@ -1021,13 +1412,22 @@ pub(crate) async fn handle_internal(
             if !valid_request_id(id) {
                 return json_err(400, "invalid_request_id", "Invalid DEK request ID");
             }
+            // Enforce caller authentication and bounded body size BEFORE deserializing untrusted
+            // wrap JSON.
+            let api_caller = match authenticate_api_caller(req, state)? {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let raw = match read_bounded_body(req, MAX_DEK_APPROVE_BODY_BYTES).await? {
+                Ok(r) => r,
+                Err(resp) => return Ok(resp),
+            };
             #[derive(Deserialize)]
             struct ApproveBody {
                 #[serde(default)]
                 tenant: Option<String>,
                 wrap: pqc_auth::DekWrapV2,
             }
-            let raw = req.text().await?;
             let body: ApproveBody = match serde_json::from_str(&raw) {
                 Ok(b) => b,
                 Err(_) => {
@@ -1046,29 +1446,44 @@ pub(crate) async fn handle_internal(
                 Ok(t) => t,
                 Err((s, c, m)) => return json_err(s, c, m),
             };
-            let caller = match resolve_request_caller(req, env, state, vol, asked_tenant).await? {
-                Ok(c) => c,
-                Err(resp) => return Ok(resp),
-            };
+            let caller =
+                match authorize_resolved_caller(api_caller, env, state, vol, asked_tenant).await? {
+                    Ok(c) => c,
+                    Err(resp) => return Ok(resp),
+                };
             let tenant_c = caller.tenant.clone();
             let vol_c = vol.to_owned();
             let id_c = id.to_owned();
             let wrap_c = body.wrap.clone();
             let keys_c = caller.caller_keys.clone();
             let can_admin = caller.can_admin;
-            let pre = crate::db::transact(state, move |db| {
-                (
-                    precheck_approve_db(db, &tenant_c, &vol_c, &id_c, can_admin, &keys_c, &wrap_c),
-                    false,
-                )
+            let uid = caller.uid;
+            let reserve_now = auth::now();
+            // Atomically reserve `pending -> approving` BEFORE calling `StorageVolume` DO so a
+            // concurrent `deny` receives `409` and can never leave an installed wrap behind.
+            let reserved = crate::db::transact(state, move |db| {
+                let r = reserve_approve_db(
+                    db,
+                    &tenant_c,
+                    &vol_c,
+                    &id_c,
+                    uid,
+                    can_admin,
+                    &keys_c,
+                    &wrap_c,
+                    reserve_now,
+                );
+                let commit = r.is_ok();
+                (r, commit)
             })?;
-            if let Err((s, c, m)) = pre {
-                return json_err(s, c, m);
-            }
-            // Persist the verified wrap into `StorageVolume` DO FIRST (checks `rekey_required`
-            // -> 412, current `(origin_lineage_id, key_epoch)` -> 409, active caller wrap -> 403,
-            // non-revoked recipient -> 403, ML-DSA-87 signature -> 403, and exact
-            // `dek_commit_b64` match -> 400).
+            let reservation = match reserved {
+                Ok(r) => r,
+                Err((s, c, m)) => return json_err(s, c, m),
+            };
+            // Deliver the verified wrap idempotently into `StorageVolume` DO (checks
+            // `rekey_required` -> 412, current `(origin_lineage_id, key_epoch)` -> 409, active
+            // caller wrap -> 403, non-revoked recipient -> 403, ML-DSA-87 signature -> 403, and
+            // exact `dek_commit_b64` match -> 400).
             if let Err((status, code)) = send_install_approved_wrap(
                 env,
                 &caller.tenant,
@@ -1078,6 +1493,82 @@ pub(crate) async fn handle_internal(
             )
             .await
             {
+                if (400..500).contains(&status) {
+                    if reservation.was_recovery {
+                        match fetch_active_wrap_holders(
+                            env,
+                            &caller.tenant,
+                            &VolumeId(vol.to_owned()),
+                            None,
+                        )
+                        .await
+                        {
+                            Ok(h)
+                                if h.active_kids
+                                    .iter()
+                                    .any(|k| k == &reservation.requester_kem_kid_hex) =>
+                            {
+                                let tenant_w = caller.tenant.clone();
+                                let vol_w = vol.to_owned();
+                                let res_w = reservation.clone();
+                                let done_at = auth::now();
+                                let decided = crate::db::transact(state, move |db| {
+                                    let r = finalize_approved_db(
+                                        db, &tenant_w, &vol_w, &res_w, done_at,
+                                    );
+                                    let commit = r.is_ok();
+                                    (r, commit)
+                                })?;
+                                return match decided {
+                                    Ok(view) => Response::from_json(&json!({ "request": view })),
+                                    Err((s, c, m)) => json_err(s, c, m),
+                                };
+                            }
+                            Ok(_) => {
+                                let tenant_r = caller.tenant.clone();
+                                let vol_r = vol.to_owned();
+                                let res_r = reservation.clone();
+                                let _ = crate::db::transact(state, move |db| {
+                                    revert_approving_to_pending_db(db, &tenant_r, &vol_r, &res_r);
+                                    ((), true)
+                                });
+                            }
+                            Err(_) => {
+                                let tenant_m = caller.tenant.clone();
+                                let vol_m = vol.to_owned();
+                                let res_m = reservation.clone();
+                                let _ = crate::db::transact(state, move |db| {
+                                    mark_approving_ambiguous_db(db, &tenant_m, &vol_m, &res_m);
+                                    ((), true)
+                                });
+                                return json_err(
+                                    502,
+                                    "storage_unavailable",
+                                    "Unable to verify prior approval installation; retry approve",
+                                );
+                            }
+                        }
+                    } else {
+                        let tenant_r = caller.tenant.clone();
+                        let vol_r = vol.to_owned();
+                        let res_r = reservation.clone();
+                        let _ = crate::db::transact(state, move |db| {
+                            revert_approving_to_pending_db(db, &tenant_r, &vol_r, &res_r);
+                            ((), true)
+                        });
+                    }
+                } else {
+                    // Ambiguous 5xx/transport error: keep `status = 'approving'` (blocking `deny`)
+                    // and mark `decided_at = 0` so an admin can immediately issue a retry-safe
+                    // recovery approval.
+                    let tenant_m = caller.tenant.clone();
+                    let vol_m = vol.to_owned();
+                    let res_m = reservation.clone();
+                    let _ = crate::db::transact(state, move |db| {
+                        mark_approving_ambiguous_db(db, &tenant_m, &vol_m, &res_m);
+                        ((), true)
+                    });
+                }
                 let message = if status == 412 {
                     "Rotate volume DEK before approving new wrap requests"
                 } else {
@@ -1087,11 +1578,9 @@ pub(crate) async fn handle_internal(
             }
             let tenant_w = caller.tenant.clone();
             let vol_w = vol.to_owned();
-            let id_w = id.to_owned();
-            let uid = caller.uid;
             let now = auth::now();
             let decided = crate::db::transact(state, move |db| {
-                let r = finalize_decision_db(db, &tenant_w, &vol_w, &id_w, "approved", uid, now);
+                let r = finalize_approved_db(db, &tenant_w, &vol_w, &reservation, now);
                 let commit = r.is_ok();
                 (r, commit)
             })?;
@@ -1107,12 +1596,19 @@ pub(crate) async fn handle_internal(
             if !valid_request_id(id) {
                 return json_err(400, "invalid_request_id", "Invalid DEK request ID");
             }
+            let api_caller = match authenticate_api_caller(req, state)? {
+                Ok(c) => c,
+                Err(resp) => return Ok(resp),
+            };
+            let raw = match read_bounded_body(req, MAX_DEK_META_BODY_BYTES).await? {
+                Ok(r) => r,
+                Err(resp) => return Ok(resp),
+            };
             #[derive(Default, Deserialize)]
             struct DenyBody {
                 #[serde(default)]
                 tenant: Option<String>,
             }
-            let raw = req.text().await?;
             let body: DenyBody = if raw.trim().is_empty() {
                 DenyBody::default()
             } else {
@@ -1129,11 +1625,12 @@ pub(crate) async fn handle_internal(
                 Ok(t) => t,
                 Err((s, c, m)) => return json_err(s, c, m),
             };
-            let caller = match resolve_request_caller(req, env, state, vol, asked_tenant).await? {
-                Ok(c) => c,
-                Err(resp) => return Ok(resp),
-            };
-            let can_deny = if caller.can_admin {
+            let caller =
+                match authorize_resolved_caller(api_caller, env, state, vol, asked_tenant).await? {
+                    Ok(c) => c,
+                    Err(resp) => return Ok(resp),
+                };
+            let mut can_deny = if caller.can_admin {
                 true
             } else if caller.can_write {
                 match fetch_active_wrap_holders(
@@ -1150,6 +1647,22 @@ pub(crate) async fn handle_internal(
             } else {
                 false
             };
+            // Allow the requester to withdraw their own pending request (e.g. `key_stale` after
+            // identity rotation); `finalize_decision_db` still enforces `status = 'pending'` (409
+            // if already `approving`/`approved`/`denied`).
+            if !can_deny {
+                let tenant_s = caller.tenant.clone();
+                let vol_s = vol.to_owned();
+                let id_s = id.to_owned();
+                let uid_s = caller.uid;
+                let is_sa_s = caller.is_sa;
+                can_deny = crate::db::transact(state, move |db| {
+                    (
+                        requester_owns_request_db(db, &tenant_s, &vol_s, &id_s, uid_s, is_sa_s),
+                        false,
+                    )
+                })?;
+            }
             if !can_deny {
                 return json_err(
                     403,
@@ -1544,5 +2057,337 @@ mod tests {
         assert_eq!(denied.decided_by, Some(alice.uid));
         let holders_final = active_wrap_holders_db(&stor_db, &vol, None).unwrap();
         assert!(!holders_final.active_kids.contains(&carol.kem_kid_hex));
+    }
+
+    #[test]
+    fn atomic_approving_blocks_concurrent_deny_supports_rollback_recovery_stale_supersede_and_service_scope()
+    {
+        let mut auth_db = Db::test_authority();
+        ensure_schema(&mut auth_db);
+        let alice = TestPqcUser::enroll(&mut auth_db, 2001, "alice2", 0x51);
+        let bob = TestPqcUser::enroll(&mut auth_db, 2002, "bob2", 0x52);
+        let tenant = seed_org_with_members(
+            &mut auth_db,
+            "beta",
+            &[(alice.uid, "owner"), (bob.uid, "member")],
+        );
+        let vol = VolumeId("vol-beta".into());
+        let mut stor_db = crate::storage_do::test_storage_db(&tenant);
+        let lineage = LineageId([0x88; 16]);
+        let lin_hex = lineage_id_to_hex(&lineage);
+        let dek = VolumeDek::generate().unwrap();
+        let alice_wrap = alice.wrap_for(&alice, lineage, 1, &dek);
+
+        // 1. Absent volume -> 404; unencrypted volume -> 400.
+        let absent_holders = active_wrap_holders_db(&stor_db, &vol, None).unwrap();
+        assert_eq!(
+            create_request_db(
+                &mut auth_db,
+                &tenant,
+                &vol.0,
+                bob.uid,
+                &bob.kem_kid_hex,
+                "reader",
+                &absent_holders,
+                100,
+            )
+            .unwrap_err()
+            .0,
+            404
+        );
+        let zero_lin_hex = lineage_id_to_hex(&LineageId([0u8; 16]));
+        stor_db.run(
+            "INSERT INTO volume_encryption(volume_id, mode, origin_lineage_id, key_epoch, min_write_epoch, rekey_required, ancestor_lineages_json) \
+             VALUES(?, 'public_unencrypted', ?, 0, 0, 0, '[]')",
+            vec![text(&vol.0), text(&zero_lin_hex)],
+        );
+        let plain_holders = active_wrap_holders_db(&stor_db, &vol, None).unwrap();
+        assert_eq!(
+            create_request_db(
+                &mut auth_db,
+                &tenant,
+                &vol.0,
+                bob.uid,
+                &bob.kem_kid_hex,
+                "reader",
+                &plain_holders,
+                101,
+            )
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Initialize encrypted volume with Alice's wrap.
+        stor_db.run(
+            "UPDATE volume_encryption SET mode = 'encrypted', origin_lineage_id = ?, key_epoch = 1, min_write_epoch = 1, wraps_initialized = 1 WHERE volume_id = ?",
+            vec![text(&lin_hex), text(&vol.0)],
+        );
+        stor_db.run(
+            "INSERT INTO volume_dek_wraps(volume_id, origin_lineage_id, key_epoch, recipient_kid_hex, granter_kid_hex, wrap_json, pending_rotation_handoff) \
+             VALUES(?, ?, 1, ?, ?, ?, 0)",
+            vec![
+                text(&vol.0),
+                text(&lin_hex),
+                text(&alice.kem_kid_hex),
+                text(&alice.dsa_kid_hex),
+                text(&serde_json::to_string(&alice_wrap).unwrap()),
+            ],
+        );
+        let holders = active_wrap_holders_db(&stor_db, &vol, None).unwrap();
+
+        // 2. Bob submits pending request -> reserve `pending -> approving`.
+        let req1 = create_request_db(
+            &mut auth_db,
+            &tenant,
+            &vol.0,
+            bob.uid,
+            &bob.kem_kid_hex,
+            "writer",
+            &holders,
+            200,
+        )
+        .unwrap();
+        let bob_wrap = alice.wrap_for(&bob, lineage, 1, &dek);
+        let res1 = reserve_approve_db(
+            &mut auth_db,
+            &tenant,
+            &vol.0,
+            &req1.id,
+            alice.uid,
+            true,
+            &[alice.caller_key()],
+            &bob_wrap,
+            210,
+        )
+        .unwrap();
+        assert!(!res1.was_recovery);
+        // Hydrated view hides internal reservation stamp while in-flight.
+        let inflight = list_requests_db(
+            &auth_db,
+            &tenant,
+            &vol.0,
+            alice.uid,
+            true,
+            Some("approving"),
+        )
+        .unwrap();
+        assert_eq!(inflight.len(), 1);
+        assert_eq!(inflight[0].decided_by, None);
+        assert_eq!(inflight[0].decided_at, None);
+
+        // Concurrent `deny` MUST fail with 409 while `approving`!
+        assert_eq!(
+            finalize_decision_db(&mut auth_db, &tenant, &vol.0, &req1.id, "denied", alice.uid, 211)
+                .unwrap_err()
+                .0,
+            409
+        );
+        // Concurrent second `approve` within grace window -> 409 `approval_in_progress`.
+        assert_eq!(
+            reserve_approve_db(
+                &mut auth_db,
+                &tenant,
+                &vol.0,
+                &req1.id,
+                alice.uid,
+                true,
+                &[alice.caller_key()],
+                &bob_wrap,
+                215,
+            )
+            .unwrap_err()
+            .1,
+            "approval_in_progress"
+        );
+        // Duplicate `create_request_db` while `approving` -> 409 `approval_in_progress`.
+        assert_eq!(
+            create_request_db(
+                &mut auth_db,
+                &tenant,
+                &vol.0,
+                bob.uid,
+                &bob.kem_kid_hex,
+                "writer",
+                &holders,
+                216,
+            )
+            .unwrap_err()
+            .1,
+            "approval_in_progress"
+        );
+
+        // Clean 4xx rollback restores `pending`.
+        revert_approving_to_pending_db(&mut auth_db, &tenant, &vol.0, &res1);
+        let res2 = reserve_approve_db(
+            &mut auth_db,
+            &tenant,
+            &vol.0,
+            &req1.id,
+            alice.uid,
+            true,
+            &[alice.caller_key()],
+            &bob_wrap,
+            220,
+        )
+        .unwrap();
+        assert!(!res2.was_recovery);
+
+        // Ambiguous 5xx keeps `status = 'approving'` (blocking `deny`!) while allowing immediate
+        // retry-safe recovery approval.
+        mark_approving_ambiguous_db(&mut auth_db, &tenant, &vol.0, &res2);
+        assert_eq!(
+            finalize_decision_db(&mut auth_db, &tenant, &vol.0, &req1.id, "denied", alice.uid, 221)
+                .unwrap_err()
+                .0,
+            409
+        );
+        let res_rec = reserve_approve_db(
+            &mut auth_db,
+            &tenant,
+            &vol.0,
+            &req1.id,
+            alice.uid,
+            true,
+            &[alice.caller_key()],
+            &bob_wrap,
+            222,
+        )
+        .unwrap();
+        assert!(res_rec.was_recovery);
+        // Stale prior reservation cannot overwrite or revert the reclaimed reservation.
+        revert_approving_to_pending_db(&mut auth_db, &tenant, &vol.0, &res2);
+        let done = finalize_approved_db(&mut auth_db, &tenant, &vol.0, &res_rec, 225).unwrap();
+        assert_eq!(done.status, "approved");
+        assert_eq!(done.decided_by, Some(alice.uid));
+        assert_eq!(done.decided_at, Some(225));
+
+        // 3. Stale pending request (`key_stale` after identity rotation) can be superseded on
+        //    re-submission OR withdrawn by its requester (never by SA or another user).
+        let carol_old = TestPqcUser::enroll(&mut auth_db, 2003, "carol2", 0x53);
+        auth_db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:beta', ?, 'viewer', 100)",
+            vec![int(carol_old.uid)],
+        );
+        let c_req1 = create_request_db(
+            &mut auth_db,
+            &tenant,
+            &vol.0,
+            carol_old.uid,
+            &carol_old.kem_kid_hex,
+            "reader",
+            &holders,
+            300,
+        )
+        .unwrap();
+        assert!(requester_owns_request_db(
+            &auth_db,
+            &tenant,
+            &vol.0,
+            &c_req1.id,
+            carol_old.uid,
+            false
+        ));
+        assert!(!requester_owns_request_db(
+            &auth_db,
+            &tenant,
+            &vol.0,
+            &c_req1.id,
+            carol_old.uid,
+            true
+        ));
+        assert!(!requester_owns_request_db(
+            &auth_db,
+            &tenant,
+            &vol.0,
+            &c_req1.id,
+            bob.uid,
+            false
+        ));
+        // Rotate Carol's key; approving `c_req1` reports `requester_key_stale`.
+        let carol_new_seed = [0x63u8; 64];
+        let carol_new_ek = pqc_auth::ml_kem_1024_public_from_seed(&carol_new_seed);
+        let carol_new_pk = URL_SAFE_NO_PAD.encode(&carol_new_ek);
+        let carol_new_kid = pqc_auth::volume_key_id_hex(&carol_new_ek);
+        auth_db.run(
+            "UPDATE user_pqc_keys SET key_version = 2, ml_kem_1024_pk_b64 = ? WHERE uid = ?",
+            vec![text(&carol_new_pk), int(carol_old.uid)],
+        );
+        let c_req2 = create_request_db(
+            &mut auth_db,
+            &tenant,
+            &vol.0,
+            carol_old.uid,
+            &carol_new_kid,
+            "reader",
+            &holders,
+            310,
+        )
+        .unwrap();
+        assert_ne!(c_req2.id, c_req1.id);
+        assert_eq!(c_req2.status, "pending");
+        assert_eq!(c_req2.requester_kem_kid_hex, carol_new_kid);
+        assert!(!c_req2.key_stale);
+        let all_carol =
+            list_requests_db(&auth_db, &tenant, &vol.0, carol_old.uid, false, None).unwrap();
+        let old_row = all_carol.iter().find(|r| r.id == c_req1.id).unwrap();
+        assert_eq!(old_row.status, "denied");
+        assert_eq!(old_row.decided_by, Some(carol_old.uid));
+
+        // 4. Service-token `can_write` (used by `deny`) MUST enforce `force_ro` (`sysroot_ro`) and
+        //    `volumes_ro` / per-volume write scope!
+        let mk_sa_caller = |scope: abi::auth_v2::RemoteScope| {
+            let cred: crate::creds::Credential = serde_json::from_value(json!({
+                "token": "tok-hash",
+                "ns": "session.alice",
+                "pid": 0,
+                "uid": alice.uid,
+                "gid": alice.uid,
+                "groups": format!("[{}]", alice.uid),
+                "umask": 0o022,
+                "started": 100,
+                "generation": null,
+                "cloud_access": 0,
+                "placement": json!({
+                    "kind": "browser",
+                    "instance_id": "inst-1",
+                    "cgroup": "/user",
+                    "scope": scope,
+                })
+                .to_string(),
+                "owner": "inst:inst-1:alice",
+            }))
+            .unwrap();
+            ApiCaller {
+                uid: alice.uid,
+                username: "alice2".into(),
+                sa_principal: None,
+                session_key: Some("alice".into()),
+                scope: cred.scope(),
+                cred: Some(cred),
+            }
+        };
+        let mut ro_sys = abi::auth_v2::RemoteScope::full();
+        ro_sys.sysroot_ro = true;
+        let res_ro_sys =
+            authorize_volume_caller_db(&auth_db, &mk_sa_caller(ro_sys), &vol.0, Some(&tenant))
+                .unwrap();
+        assert!(!res_ro_sys.can_write);
+        assert!(!res_ro_sys.can_admin);
+
+        let mut ro_vol = abi::auth_v2::RemoteScope::full();
+        ro_vol.volumes_ro = true;
+        let res_ro_vol =
+            authorize_volume_caller_db(&auth_db, &mk_sa_caller(ro_vol), &vol.0, Some(&tenant))
+                .unwrap();
+        assert!(!res_ro_vol.can_write);
+        assert!(!res_ro_vol.can_admin);
+
+        let rw_full = abi::auth_v2::RemoteScope::full();
+        let res_rw =
+            authorize_volume_caller_db(&auth_db, &mk_sa_caller(rw_full), &vol.0, Some(&tenant))
+                .unwrap();
+        assert!(res_rw.can_write);
+        assert!(res_rw.can_admin);
     }
 }

@@ -1629,6 +1629,23 @@ impl Db {
             vec![text(new), text(old), text(ns), int(auth::now()), int(auth::now())],
         );
     }
+    /// Secondary `cloudfs` DO equivalent of [`Self::inherit_cloud_opens`]: called strictly from
+    /// the primary `AUTHORITY("filesystem")` DO after verifying credential lineage, expiry,
+    /// `cloud_access`, and sysroot scope (secondary DOs do not hold a local `credentials` table).
+    pub(crate) fn inherit_cloud_opens_secondary(&mut self, ns: &str, old: &str, new: &str) {
+        if self.meta("sysroot_id").is_none() || old.is_empty() || new.is_empty() {
+            return;
+        }
+        self.run(
+            "INSERT OR IGNORE INTO vfs_open_grants(open, credential) \
+             SELECT g.open, ? \
+             FROM vfs_open_grants g \
+             JOIN vfs_opens o ON o.id = g.open \
+             JOIN vfs_sessions s ON s.id = o.session \
+             WHERE g.credential = ? AND o.revoked = 0 AND s.ns = ?",
+            vec![text(new), text(old), text(ns)],
+        );
+    }
     pub(crate) fn cloud_accessed(&mut self, ino: u64) {
         if crate::system::immutable_inode(ino) {
             return;
@@ -2300,5 +2317,293 @@ mod tests {
 
         let dir = Node::directory(0, 0, 0o755);
         assert_eq!(metadata_rdev(&dir, Some((128, false))), None);
+    }
+
+    #[test]
+    fn secondary_inherit_and_revoke_cloud_opens_preserves_then_releases_unlinked_flock() {
+        let mut db = Db::test_authority();
+        let sr_id = "sr:acme:prod:iso";
+        let gen_tok = "1".repeat(32);
+        db.set_meta("sysroot_id", sr_id);
+        db.set_meta("sysroot_generation", &gen_tok);
+        db.set_meta("sysroot_claim_generation", "1");
+        db.set_node("/", &Node::directory(0, 0, 0o777));
+
+        let mk_auth = |raw_tok: &str, ns: &str| {
+            let hash = auth::token_hash(raw_tok);
+            let cred: Credential = serde_json::from_value(serde_json::json!({
+                "token": hash,
+                "ns": ns,
+                "pid": 0,
+                "uid": 1001,
+                "gid": 1001,
+                "groups": "[1001]",
+                "umask": 0o022,
+                "started": 100,
+                "generation": null,
+                "cloud_access": 1,
+                "placement": serde_json::json!({
+                    "kind": "browser",
+                    "instance_id": "inst-1",
+                    "cgroup": "/user",
+                    "scope": abi::auth_v2::RemoteScope::full(),
+                })
+                .to_string(),
+                "owner": "inst:inst-1:root",
+            }))
+            .unwrap();
+            let ext = crate::tenancy::AuthorizedSysroot {
+                sysroot_id: sr_id.into(),
+                do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+                generation: gen_tok.clone(),
+                read_only: false,
+                root_squashed: false,
+                credential: Some(cred),
+                uid: 1001,
+                gid: 1001,
+                groups: vec![1001],
+                ns: ns.into(),
+            };
+            (hash, ext)
+        };
+        let ns = "session.abc";
+        let (p_hash, p_auth) = mk_auth("tok-p", ns);
+        let (rot_hash, rot_auth) = mk_auth("tok-rot", ns);
+        let (_, obs_auth) = mk_auth("tok-obs", ns);
+        let (other_hash, _) = mk_auth("tok-other", "session.other");
+
+        let mut d = None;
+        let conn_v = dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-p".into(),
+                session: None,
+                call: Call::Connect,
+            },
+            ns,
+            Some("inst-1"),
+            Some(&p_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        let conn: wire::Connected = serde_json::from_value(conn_v).unwrap();
+
+        let mut opts_rw = OpenOptions::new();
+        opts_rw.read(true).write(true).create(true).truncate(true);
+        let mut opts_ro = OpenOptions::new();
+        opts_ro.read(true);
+        let created_v = dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-p".into(),
+                session: Some(conn.session.clone()),
+                call: Call::Create {
+                    ticket: "t-rot".into(),
+                    dir: conn.root.clone(),
+                    name: "rotfile".into(),
+                    mode: 0o600,
+                    umask: 0o022,
+                    options: opts_rw,
+                },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&p_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        let (entry, rot_open): (Entry, OpenRef) = serde_json::from_value(created_v).unwrap();
+        let peer_v = dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-obs".into(),
+                session: Some(conn.session.clone()),
+                call: Call::Open {
+                    ticket: "t-obs".into(),
+                    handle: entry.handle.clone(),
+                    options: opts_ro,
+                },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&obs_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        let peer_open: OpenRef = serde_json::from_value(peer_v).unwrap();
+
+        let range: abi::fs::LockRange =
+            serde_json::from_value(serde_json::json!({ "start": 0, "end": null })).unwrap();
+        dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-p".into(),
+                session: Some(conn.session.clone()),
+                call: Call::TryLock {
+                    open: rot_open.clone(),
+                    family: LockFamily::Flock,
+                    kind: abi::fs::LockKind::Exclusive,
+                    range: range.clone(),
+                },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&p_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-p".into(),
+                session: Some(conn.session.clone()),
+                call: Call::Unlink {
+                    dir: conn.root.clone(),
+                    name: "rotfile".into(),
+                },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&p_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+
+        // Cross-namespace inheritance is ignored.
+        db.inherit_cloud_opens_secondary("session.other", &p_hash, &other_hash);
+        assert!(!db.cloud_caller_granted(rot_open.id, &other_hash));
+
+        // Same-namespace rotation (`inherit` + `revoke_old`): old token fails EACCES, new token
+        // retains the unlinked open & exclusive flock (observer still sees EAGAIN)!
+        db.inherit_cloud_opens_secondary(ns, &p_hash, &rot_hash);
+        db.revoke_cloud_opens(&p_hash);
+        assert_eq!(
+            dispatch_with_claim_gen(
+                &mut db,
+                &wire::Request {
+                    version: wire::VERSION,
+                    credential: "tok-p".into(),
+                    session: Some(conn.session.clone()),
+                    call: Call::Sync {
+                        open: rot_open.clone(),
+                        data_only: false,
+                    },
+                },
+                ns,
+                Some("inst-1"),
+                Some(&p_auth),
+                Some(1),
+                &mut d,
+            ),
+            Err(Errno::EACCES)
+        );
+        dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-rot".into(),
+                session: Some(conn.session.clone()),
+                call: Call::Sync {
+                    open: rot_open.clone(),
+                    data_only: false,
+                },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&rot_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_with_claim_gen(
+                &mut db,
+                &wire::Request {
+                    version: wire::VERSION,
+                    credential: "tok-obs".into(),
+                    session: Some(conn.session.clone()),
+                    call: Call::TryLock {
+                        open: peer_open.clone(),
+                        family: LockFamily::Flock,
+                        kind: abi::fs::LockKind::Exclusive,
+                        range: range.clone(),
+                    },
+                },
+                ns,
+                Some("inst-1"),
+                Some(&obs_auth),
+                Some(1),
+                &mut d,
+            ),
+            Err(Errno::EAGAIN)
+        );
+
+        // Revoking `rot_hash` immediately releases open & flock; observer acquires lock and
+        // releasing leaves unlinked handle ESTALE.
+        db.revoke_cloud_opens(&rot_hash);
+        dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-obs".into(),
+                session: Some(conn.session.clone()),
+                call: Call::TryLock {
+                    open: peer_open.clone(),
+                    family: LockFamily::Flock,
+                    kind: abi::fs::LockKind::Exclusive,
+                    range,
+                },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&obs_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        dispatch_with_claim_gen(
+            &mut db,
+            &wire::Request {
+                version: wire::VERSION,
+                credential: "tok-obs".into(),
+                session: Some(conn.session.clone()),
+                call: Call::Release { open: peer_open },
+            },
+            ns,
+            Some("inst-1"),
+            Some(&obs_auth),
+            Some(1),
+            &mut d,
+        )
+        .unwrap();
+        assert_eq!(
+            dispatch_with_claim_gen(
+                &mut db,
+                &wire::Request {
+                    version: wire::VERSION,
+                    credential: "tok-obs".into(),
+                    session: Some(conn.session.clone()),
+                    call: Call::Metadata {
+                        handle: entry.handle,
+                    },
+                },
+                ns,
+                Some("inst-1"),
+                Some(&obs_auth),
+                Some(1),
+                &mut d,
+            ),
+            Err(Errno::ESTALE)
+        );
     }
 }

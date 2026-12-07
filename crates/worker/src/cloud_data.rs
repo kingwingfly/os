@@ -489,8 +489,24 @@ pub async fn authority(req: &mut Request, state: &State, env: &Env) -> Result<Re
                 ext_auth = Some(fresh)
             }
             Ok(_) => return Ok(api::errno_reply(&Errno::ESTALE.into())),
-            Err(resp) if resp.status_code() == 409 => {
-                return Ok(api::errno_reply(&Errno::ESTALE.into()));
+            Err(mut resp) if resp.status_code() == 409 => {
+                let body = resp
+                    .text()
+                    .await
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .filter(|v| {
+                        v.get("error").and_then(|e| e.as_str()) == Some("stale_claim_generation")
+                    });
+                return Ok(match body {
+                    Some(body) => Reply {
+                        status: 409,
+                        body,
+                        cookie: None,
+                        commit: false,
+                    },
+                    None => api::errno_reply(&Errno::ESTALE.into()),
+                });
             }
             Err(_) => return Ok(api::errno_reply(&Errno::EACCES.into())),
         }
