@@ -2409,12 +2409,14 @@ export async function pqcCloudRegister(username, password, options = {}) {
 }
 
 /**
- * Re-authenticate the current signed-in wheel user for sudo (`POST /api/cloud-auth/sudo`, Codex M1).
- * Signs the current caller's `reauth` challenge with `action: "sudo"` (`CTX_REAUTH`) and empty payload.
+ * Self step-up re-authentication for the current signed-in Cloud account (`POST /api/cloud-auth/sudo`).
+ * Available to any authenticated PQC user; signs the caller's own `reauth` challenge with
+ * `action: "sudo"` (`CTX_REAUTH`) and empty payload to refresh their own `sudo_until` window
+ * (never elevates to cross-tenant `root` privileges).
  */
 export async function pqcSudo(password, options = {}) {
   if (typeof password !== 'string' || !password) {
-    throw new Error('Password is required for sudo reauthentication.');
+    throw new Error('Password is required for step-up sudo reauthentication.');
   }
   const resolvedOrigin = resolveOrigin(options.origin);
   let callerUser = typeof options.username === 'string' && options.username.trim()
@@ -2423,7 +2425,7 @@ export async function pqcSudo(password, options = {}) {
   if (!callerUser) {
     const st = await pqcCloudStatus({ ...options, origin: resolvedOrigin });
     if (!st?.signed_in || !st.cloud_user) {
-      throw new Error('Sign in to Cloud before requesting sudo elevation.');
+      throw new Error('Sign in to Cloud before requesting step-up reauthentication.');
     }
     callerUser = st.cloud_user;
   }
@@ -3854,4 +3856,156 @@ export async function pqcSignSaJwt(privateJwk, payload, options = {}) {
   const jwkJson = typeof privateJwk === 'string' ? privateJwk : JSON.stringify(privateJwk);
   const payloadJson = typeof payload === 'string' ? payload : JSON.stringify(payload);
   return mod.wasm_sign_sa_jwt(jwkJson, payloadJson);
+}
+
+/**
+ * Generate a dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` Publisher Keypair via the dedicated kernel
+ * Worker vault host (`vault_generate_publisher_key`, Phase 2 `#133`).
+ *
+ * - `custodyMode: "wrapped"`: requires an active `options.kernelPort` so `UserSecretBundle` and
+ *   the plaintext 128-byte publisher seed bundle NEVER leave Worker memory.
+ * - `custodyMode: "offline_ci"`: returns one-time `offline_bundle_b64` for local `0600` CI export.
+ */
+export async function pqcGeneratePublisherKey(
+  { publisherKeyId, ownerId, keyVersion = 1, custodyMode = 'wrapped', recipients = [] } = {},
+  options = {},
+) {
+  if (custodyMode !== 'wrapped' && custodyMode !== 'offline_ci') {
+    throw new Error('custodyMode must be "wrapped" or "offline_ci".');
+  }
+  if (options.kernelPort?.request) {
+    return await options.kernelPort.request('vault_generate_publisher_key', {
+      publisherKeyId,
+      ownerId,
+      keyVersion,
+      custodyMode,
+      recipients,
+    });
+  }
+  if (custodyMode === 'offline_ci') {
+    const mod = await loadPqcAuth(options);
+    if (typeof mod?.wasm_generate_publisher_key_offline !== 'function') {
+      throw new Error('Loaded pqc-auth WASM does not export wasm_generate_publisher_key_offline.');
+    }
+    return JSON.parse(mod.wasm_generate_publisher_key_offline());
+  }
+  throw new Error('kernelPort is required to generate a wrapped publisher keypair inside the vault Worker.');
+}
+
+/**
+ * Unwrap and re-wrap an existing dual Publisher Keypair for updated owner `ML-KEM-1024` public
+ * keys strictly inside the dedicated kernel Worker (`vault_rewrap_publisher_key`).
+ */
+export async function pqcRewrapPublisherKey(
+  {
+    currentWrap,
+    publisherKeyId,
+    ownerId,
+    newKeyVersion,
+    recipients = [],
+    expectedGranterVkB64,
+    expectedKeyVersion,
+    granters,
+  } = {},
+  options = {},
+) {
+  if (!options.kernelPort?.request) {
+    throw new Error('kernelPort is required to rewrap a publisher keypair inside the vault Worker.');
+  }
+  return await options.kernelPort.request('vault_rewrap_publisher_key', {
+    currentWrap,
+    publisherKeyId,
+    ownerId,
+    newKeyVersion,
+    recipients,
+    ...(expectedGranterVkB64 ? { expectedGranterVkB64 } : {}),
+    ...(expectedKeyVersion !== undefined ? { expectedKeyVersion } : {}),
+    ...(Array.isArray(granters) ? { granters } : {}),
+  });
+}
+
+/**
+ * Verify a canonical `PublisherKeyWrapV1` signature against `expectedGranterVkB64` (2592 B ML-DSA-87 PK).
+ */
+export async function pqcVerifyPublisherKeyWrap(wrap, expectedGranterVkB64, options = {}) {
+  const mod = await loadPqcAuth(options);
+  if (typeof mod?.wasm_verify_publisher_key_wrap !== 'function') {
+    throw new Error('Loaded pqc-auth WASM does not export wasm_verify_publisher_key_wrap.');
+  }
+  const wrapJson = typeof wrap === 'string' ? wrap : JSON.stringify(wrap);
+  const vkBytes = expectedGranterVkB64 instanceof Uint8Array
+    ? expectedGranterVkB64
+    : decodeBase64Url(expectedGranterVkB64);
+  return Boolean(mod.wasm_verify_publisher_key_wrap(wrapJson, vkBytes));
+}
+
+/**
+ * Unwrap the caller's active `DekWrapV2` inside the dedicated kernel Worker and emit a signed
+ * `DekWrapV2` for an approved access requester with identical DEK & `dek_commit_b64`
+ * (`vault_approve_dek_request`).
+ */
+export async function pqcApproveDekRequest(
+  {
+    tenant,
+    volumeId,
+    currentWrap,
+    requesterKemKidHex,
+    requesterKemPkB64,
+    expectedGranterVkB64,
+    granters,
+  } = {},
+  options = {},
+) {
+  if (!options.kernelPort?.request) {
+    throw new Error('kernelPort is required to approve a volume DEK request inside the vault Worker.');
+  }
+  const resolvedOrigin = options.origin ? resolveOrigin(options.origin) : undefined;
+  return await options.kernelPort.request('vault_approve_dek_request', {
+    ...(tenant ? { tenant } : {}),
+    volumeId,
+    currentWrap,
+    requesterKemKidHex,
+    requesterKemPkB64,
+    ...(expectedGranterVkB64 ? { expectedGranterVkB64 } : {}),
+    ...(Array.isArray(granters) ? { granters } : {}),
+    ...(resolvedOrigin ? { origin: resolvedOrigin } : {}),
+    ...(options.headers ? { headers: plainHeadersObject(options.headers) } : {}),
+  });
+}
+
+/**
+ * Generate a fresh 32-byte volume DEK inside the dedicated kernel Worker and wrap it strictly to
+ * the supplied approved recipients (`vault_rotate_volume_dek`).
+ */
+export async function pqcRotateVolumeDek(
+  {
+    tenant,
+    volumeId,
+    currentWrap,
+    newKeyEpoch,
+    recipients = [],
+    expectedGranterVkB64,
+    granters,
+    sealedKeyringB64,
+    approvedWrapKids,
+  } = {},
+  options = {},
+) {
+  if (!options.kernelPort?.request) {
+    throw new Error('kernelPort is required to rotate a volume DEK inside the vault Worker.');
+  }
+  const resolvedOrigin = options.origin ? resolveOrigin(options.origin) : undefined;
+  return await options.kernelPort.request('vault_rotate_volume_dek', {
+    ...(tenant ? { tenant } : {}),
+    volumeId,
+    currentWrap,
+    newKeyEpoch,
+    recipients,
+    ...(expectedGranterVkB64 ? { expectedGranterVkB64 } : {}),
+    ...(Array.isArray(granters) ? { granters } : {}),
+    ...(sealedKeyringB64 ? { sealedKeyringB64 } : {}),
+    ...(Array.isArray(approvedWrapKids) ? { approvedWrapKids } : {}),
+    ...(resolvedOrigin ? { origin: resolvedOrigin } : {}),
+    ...(options.headers ? { headers: plainHeadersObject(options.headers) } : {}),
+  });
 }

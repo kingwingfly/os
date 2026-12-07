@@ -1024,6 +1024,100 @@ fn verify_cloud_ctl_account_binding(
     Ok(st.cloud_session_gen)
 }
 
+fn is_safe_path_segment(seg: &str) -> bool {
+    if seg.is_empty() || matches!(seg, "." | "..") {
+        return false;
+    }
+    let lower = seg.to_ascii_lowercase();
+    if lower == "%2e"
+        || lower == "%2e%2e"
+        || lower == ".%2e"
+        || lower == "%2e."
+        || lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+    {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn is_allowed_cloud_ctl_path(path: &str) -> bool {
+    if path.is_empty()
+        || path.len() > 512
+        || path.contains('\0')
+        || path.contains("..")
+        || path.contains('\\')
+        || path.contains('#')
+        || path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%00") || lower.contains("%5c") {
+        return false;
+    }
+    let (route, _query) = match path.split_once('?') {
+        Some((r, q)) => (r, Some(q)),
+        None => (path, None),
+    };
+    if !route.starts_with('/') || route.contains("//") {
+        return false;
+    }
+    if route == "/api/cloud" {
+        return true;
+    }
+    if let Some(rest) = route.strip_prefix("/api/cloud/") {
+        let rest_trimmed = rest.trim_end_matches('/');
+        if rest_trimmed.is_empty() {
+            return true;
+        }
+        return rest_trimmed.split('/').all(is_safe_path_segment);
+    }
+    if route == "/api/volumes/members-keys" {
+        return true;
+    }
+    if let Some(rest) = route.strip_prefix("/api/volumes/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if !parts.iter().all(|s| is_safe_path_segment(s)) {
+            return false;
+        }
+        return matches!(
+            parts.as_slice(),
+            [_, "dek-requests"]
+                | [_, "dek-requests", _]
+                | [_, "dek-requests", _, "approve" | "deny"]
+        );
+    }
+    false
+}
+
+fn parse_claim_generation_from_cmdline(cmdline: &str) -> Option<u64> {
+    for token in cmdline.split_whitespace() {
+        if let Some(v) = token
+            .strip_prefix("os.claim_generation=")
+            .or_else(|| token.strip_prefix("claim_generation="))
+            && let Ok(g) = v.parse::<u64>()
+            && g >= 1
+        {
+            return Some(g);
+        }
+        if let Some(flags) = token.strip_prefix("rootflags=") {
+            for item in flags.split(',') {
+                if let Some(v) = item
+                    .strip_prefix("claim_generation=")
+                    .or_else(|| item.strip_prefix("generation="))
+                    && let Ok(g) = v.parse::<u64>()
+                    && g >= 1
+                {
+                    return Some(g);
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn execute_cloud_ctl_request<F, Fut>(
     state: &Rc<RefCell<crate::State>>,
     pid: u32,
@@ -1039,14 +1133,10 @@ where
     if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT" | "PATCH") {
         return Err(Error::because(Errno::EINVAL, "invalid HTTP method"));
     }
-    if !(req.path == "/api/cloud" || req.path.starts_with("/api/cloud/"))
-        || req.path.len() > 512
-        || req.path.contains("..")
-        || req.path.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
+    if !is_allowed_cloud_ctl_path(&req.path) {
         return Err(Error::because(
             Errno::EINVAL,
-            "cloud-ctl path must stay under /api/cloud/",
+            "cloud-ctl path must stay under /api/cloud/, /api/volumes/members-keys, or /api/volumes/<vol>/dek-requests",
         ));
     }
     // Pre-mint atomic check: abort with 409 immediately if the cloud account is already signed out
@@ -1497,6 +1587,16 @@ impl Kernel {
             let rt = self.vfs_rt.borrow();
             (rt.vfs.clone(), Rc::clone(&rt.cloud_mount))
         };
+        // Phase 2 (#133): implicit default `cloudfs` (`sr:default:default:default` / un-bound
+        // `/mnt/cloud`) is retired — require an explicit sysroot claim + generation >= 1.
+        if cloud_mount
+            .connector()
+            .sysroot_id()
+            .is_none_or(|s| s == abi::sysroot::DEFAULT_SYSROOT_ID)
+            || cloud_mount.connector().claim_generation().is_none_or(|g| g == 0)
+        {
+            return Err(Errno::EINVAL);
+        }
         self.with_page_scope(false, ensure_dir_vfs(&vfs, "/mnt/cloud", 0o755))
             .await?;
         if !allowed() {
@@ -1659,21 +1759,11 @@ impl Kernel {
             .filter(|cs| !cs.revoked)
             .ok_or_else(|| Error::because(Errno::ENOTCONN, "sign in to Cloud first"))?;
 
-        // Default sysroot maps cleanly to `/mnt/cloud` unless an explicit target is given.
-        if req.sysroot_id == DEFAULT_SYSROOT_ID && req.mountpoint.is_none() {
-            if !cs.scope.cloud_fs {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    "cloud session scope does not include cloud_fs",
-                ));
-            }
-            self.mount_cloud_fs_internal().await?;
-            return Ok(CloudAttachSysrootResp {
-                sysroot_id: req.sysroot_id,
-                mountpoint: "/mnt/cloud".into(),
-                backing: SysrootBacking::Cloudfs,
-                read_only: req.read_only || cs.scope.sysroot_ro,
-            });
+        if req.sysroot_id == DEFAULT_SYSROOT_ID {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "implicit default sysroot sr:default:default:default is retired; attach an explicit storage claim",
+            ));
         }
 
         let target = if let Some(mp) = req.mountpoint.as_deref() {
@@ -1716,6 +1806,12 @@ impl Kernel {
                         "cloud session scope does not include cloud_fs",
                     ));
                 }
+                if req.claim_generation == 0 {
+                    return Err(Error::because(
+                        Errno::EINVAL,
+                        "cloudfs attach requires explicit claim_generation >= 1",
+                    ));
+                }
                 if let Some(pid) = caller_pid {
                     let _ = crate::mint_for_service(
                         &self.state,
@@ -1724,27 +1820,26 @@ impl Kernel {
                     )
                     .await?;
                 }
-                let driver = if req.sysroot_id == DEFAULT_SYSROOT_ID {
-                    Rc::clone(&self.vfs_rt.borrow().cloud_mount)
-                } else {
+                let mount_key = format!("{}@{}", req.sysroot_id, req.claim_generation);
+                let driver = {
                     let mut rt = self.vfs_rt.borrow_mut();
                     let base = Rc::clone(&rt.cloud_mount);
                     rt.extra_cloud_mounts
-                        .entry(req.sysroot_id.clone())
-                        .or_insert_with(|| base.spawn_sysroot_driver(req.sysroot_id.clone()))
+                        .entry(mount_key.clone())
+                        .or_insert_with(|| {
+                            base.spawn_sysroot_driver(req.sysroot_id.clone(), req.claim_generation)
+                        })
                         .clone()
                 };
-                // Verify authorization against the remote sysroot DO before mounting!
+                // Verify authorization and generation binding against the remote sysroot DO before mounting!
                 let probe_res = self
                     .with_page_scope(false, driver.statfs(&Cred::root()))
                     .await;
                 if let Err(errno) = probe_res {
-                    if req.sysroot_id != DEFAULT_SYSROOT_ID {
-                        self.vfs_rt
-                            .borrow_mut()
-                            .extra_cloud_mounts
-                            .remove(&req.sysroot_id);
-                    }
+                    self.vfs_rt
+                        .borrow_mut()
+                        .extra_cloud_mounts
+                        .remove(&mount_key);
                     return Err(Error::because(
                         errno,
                         format!("cannot attach cloud sysroot '{}'", req.sysroot_id),
@@ -2610,14 +2705,50 @@ impl Kernel {
                         chosen_bls_entry.id.clone(),
                     ));
                 }
-                let driver = if sr_id == abi::sysroot::DEFAULT_SYSROOT_ID {
-                    Rc::clone(&self.vfs_rt.borrow().cloud_mount)
-                } else {
+                if sr_id == abi::sysroot::DEFAULT_SYSROOT_ID {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        "Implicit default CloudFS sysroot sr:default:default:default has been retired; select an explicit storage claim.".into(),
+                        Some("default_sysroot_retired".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+                let claim_gen = match parse_claim_generation_from_cmdline(&effective_cmdline) {
+                    Some(g) => g,
+                    None => {
+                        let inst_id = self.state.borrow().instance_id.clone();
+                        match cloud_api(&inst_id, &cs.page_token, "GET", "/api/cloud/context", None).await {
+                            Ok(reply) if (200..300).contains(&reply.status) => reply.body["sysroots"]
+                                .as_array()
+                                .and_then(|arr| {
+                                    arr.iter().find(|item| item["id"].as_str() == Some(sr_id.as_str()))
+                                })
+                                .and_then(|item| item["claim_generation"].as_u64())
+                                .filter(|&g| g >= 1)
+                                .unwrap_or(0),
+                            _ => 0,
+                        }
+                    }
+                };
+                if claim_gen == 0 {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudOffline,
+                        format!(
+                            "Cannot resolve active claim_generation for CloudFS sysroot {org_slug}/{namespace_slug}/{slug}."
+                        ),
+                        Some("missing claim_generation >= 1".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
+                let mount_key = format!("{sr_id}@{claim_gen}");
+                let driver = {
                     let mut rt = self.vfs_rt.borrow_mut();
                     let base = Rc::clone(&rt.cloud_mount);
                     rt.extra_cloud_mounts
-                        .entry(sr_id.clone())
-                        .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone()))
+                        .entry(mount_key.clone())
+                        .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone(), claim_gen))
                         .clone()
                 };
                 match self
@@ -2626,9 +2757,10 @@ impl Kernel {
                 {
                     Ok(_) => {}
                     Err(errno) => {
-                        if sr_id != abi::sysroot::DEFAULT_SYSROOT_ID {
-                            self.vfs_rt.borrow_mut().extra_cloud_mounts.remove(&sr_id);
-                        }
+                        self.vfs_rt
+                            .borrow_mut()
+                            .extra_cloud_mounts
+                            .remove(&mount_key);
 
                         let kind = match errno {
                             Errno::EACCES | Errno::EPERM => {
@@ -8170,6 +8302,32 @@ mod stage1_validation_tests {
         assert_eq!(calls.get(), 1);
         assert_eq!(resp_ok.status, 201);
         assert_eq!(resp_ok.body["key"]["kid"], json!("k1"));
+    }
+
+    #[test]
+    fn cloud_ctl_path_gate_allows_cloud_and_volume_dek_routes_only() {
+        assert!(is_allowed_cloud_ctl_path("/api/cloud"));
+        assert!(is_allowed_cloud_ctl_path("/api/cloud/context"));
+        assert!(is_allowed_cloud_ctl_path("/api/cloud/orgs/acme/invites?status=pending"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/members-keys"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/members-keys?volume=vol-1&tenant=org-acme"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests?tenant=org-acme&status=pending"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests/req-1/approve"));
+        assert!(is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests/req-1/deny"));
+
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud-auth/sudo"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/../volumes/vol-1/head"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/%2e%2e/fs"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/foo\0bar"));
+        assert!(!is_allowed_cloud_ctl_path("/api/cloud/foo%00bar"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/vol-1/head"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/members-keys-evil"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/members-keys/extra"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes//dek-requests"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/a%2Fb/dek-requests"));
+        assert!(!is_allowed_cloud_ctl_path("/api/volumes/vol-1/dek-requests/req-1/other"));
+        assert!(!is_allowed_cloud_ctl_path("/api/fs"));
     }
 
     #[test]

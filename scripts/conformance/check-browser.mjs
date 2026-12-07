@@ -80,6 +80,17 @@ export async function checkWasmAssetSizes({
     const details=oversized.map(file=>`${file.rel}: ${formatBytesAndHeadroom(file.bytes,maxBytes)}`).join('; ');
     assert.fail(`Raw WASM asset(s) exceed ${maxBytes} bytes (25 MiB): ${details} [${summary}]`);
   }
+  // Phase 2 (#133): dual publisher keygen/signing exports stay strictly inside lazy-loaded
+  // `dist/pqc_auth_bg.wasm` (`dist/pqc-auth.js`), never inside `dist/client_kernel.js`.
+  try {
+    const kernelGlue=await readFile(join(distDir,'client_kernel.js'),'utf8');
+    assert(
+      !kernelGlue.includes('wasm_generate_publisher_key') && !kernelGlue.includes('wasm_sign_publisher_dual'),
+      'publisher keygen/SLH-DSA signing export leaked into dist/client_kernel.js',
+    );
+  } catch(error) {
+    if(error?.code!=='ENOENT') throw error;
+  }
   console.log(`Raw WASM size gate verified (${wasmFiles.length} .wasm file(s) <= ${maxBytes} bytes / 25 MiB): ${summary}.`);
   return {skipped:false,files:wasmFiles,largest,clientKernel};
 }
@@ -117,10 +128,15 @@ async function checkPqcDependencyIsolation() {
     const pkgs=cargoTreePackages(args);
     assert(!pkgs.has(forbidden),`forbidden crate '${forbidden}' found in cargo tree ${args.join(' ')}`);
   }
+  // Note: `os-image` already transitively references `slh-dsa` for verification (signing is DCE'd
+  // by LTO); keep `SLH-DSA-SHA2-256s` publisher keygen/signing strictly in `pqc-auth`
+  // (`dist/pqc_auth_bg.wasm`), completely isolated from `os-client-kernel` normal deps.
+  const pqcAuthPkgs=cargoTreePackages(['--target','wasm32-unknown-unknown','-p','pqc-auth','-e','normal']);
+  assert(pqcAuthPkgs.has('slh-dsa'),'expected slh-dsa in pqc-auth wasm32 normal deps for publisher keygen');
   const lockNames=lockfilePackageNames(await readFile(join(repoRoot,'Cargo.lock'),'utf8'));
   const ed25519Hits=lockNames.filter(name=>/ed25519/i.test(name));
   assert.deepEqual(ed25519Hits,[],`forbidden ed25519 crate(s) found in Cargo.lock: ${ed25519Hits.join(', ')}`);
-  console.log('PQC / CNSA 2.0 dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, os-client-kernel ml-kem=0 & normal pqc-auth=0, Cargo.lock ed25519=0).');
+  console.log('PQC / CNSA 2.0 dependency isolation verified (wasm32/wasip1 aws-lc-sys=0, os-client-kernel ml-kem=0 & normal pqc-auth=0, pqc-auth hosts slh-dsa publisher keygen, Cargo.lock ed25519=0).');
 }
 const isMain=Boolean(process.argv[1])&&realpathSync(resolve(process.argv[1]))===realpathSync(fileURLToPath(import.meta.url));
 if(isMain) {

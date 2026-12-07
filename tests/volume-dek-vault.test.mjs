@@ -1532,5 +1532,287 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     assert.equal(host2._debugActiveTransientBufferCountForTests(), 0);
   });
 
+  await t.test('Phase 2 (#133): vault_prepare_volume_handoffs filters vol.members strictly by other_active_wrap_kids', async t => {
+    const carolGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_carol_unapproved', 'Carol-Pass-1!');
+    carolGen.bundle_bytes.fill(0);
+    const carolPub = JSON.parse(carolGen.public_json);
+    const carolKemKid = await sha384Hex(b64urlDecode(carolPub.ml_kem_1024_pk_b64));
+
+    let nextRotResp = null;
+    const rotHost = createVaultHost({
+      distDir: DIST_DIR,
+      cryptoApi,
+      origin: 'https://vault.test',
+      fetchFn: async url => {
+        if (String(url).includes('/api/cloud-auth/rotation-volumes')) {
+          return nextRotResp();
+        }
+        return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+      },
+      getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice_p2', cloud_uid: 100 }),
+    });
+    t.after(() => rotHost.close());
+    const aliceP2 = await enrollAndUnlock(rotHost, 'u_alice_p2_rot', 'Alice-P2-Pass-1!');
+    const oldId = rotHost.getPublicVolumeIdentity();
+
+    const p2Lin = '0123456789abcdef0123456789abcdef';
+    const oldWrap = await rotHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: p2Lin,
+      keyEpoch: 1,
+      recipientEkB64: oldId.ml_kem_1024_pk_b64,
+    });
+
+    const prep = await rotHost.handleRpc('vault_prepare_rotation', {
+      userId: aliceP2.pub.user_id,
+      password: 'Alice-P2-Pass-2!',
+      currentPassword: aliceP2.password,
+      recoveryKey: aliceP2.pub.recovery_key_display,
+      kdfParamsJson: JSON.stringify(aliceP2.pub.kdf_params),
+      recoverySaltB64: aliceP2.pub.recovery_salt_b64,
+      newKeyVersion: 2,
+    });
+    const newKemKid = await sha384Hex(b64urlDecode(prep.rotated.ml_kem_1024_pk_b64));
+
+    const makeVol = otherKids => ({
+      tenant: 'org-acme',
+      volume_id: 'vol-shared',
+      populated: true,
+      meta: {
+        mode: 'encrypted',
+        origin_lineage_id: p2Lin,
+        key_epoch: 1,
+        min_write_epoch: 1,
+        rekey_required: false,
+        ancestor_lineages: [],
+      },
+      wraps: [oldWrap],
+      sealed_keyring_b64: null,
+      other_active_wrap_kids: otherKids,
+      members: [
+        { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+        { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex },
+        { ml_kem_1024_pk_b64: carolPub.ml_kem_1024_pk_b64, kem_kid_hex: carolKemKid },
+      ],
+      granters: [
+        { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+      ],
+    });
+
+    // Only Bob is in other_active_wrap_kids; unapproved org member Carol MUST NOT receive a wrap!
+    nextRotResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, volumes: [makeVol([bobId.recipient_kid_hex])] }),
+    });
+    const res1 = await rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId });
+    const kids1 = res1.volume_handoffs[0].update.wraps.map(w => w.recipient_kid_hex).sort();
+    assert.deepEqual(kids1, [newKemKid, bobId.recipient_kid_hex].sort());
+    assert.ok(!kids1.includes(carolKemKid), 'unapproved member Carol must be excluded');
+
+    // Empty other_active_wrap_kids -> caller's new key only!
+    nextRotResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, volumes: [makeVol([])] }),
+    });
+    const res2 = await rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId });
+    const kids2 = res2.volume_handoffs[0].update.wraps.map(w => w.recipient_kid_hex);
+    assert.deepEqual(kids2, [newKemKid]);
+
+    // Malformed other_active_wrap_kids fails closed with EINVAL.
+    nextRotResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, volumes: [makeVol(['not-96-hex'])] }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EINVAL',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
+  });
+
+  await t.test('Phase 2 (#133): publisher key generate/rewrap & DEK request approve/rotate RPCs', async () => {
+    for (const rpc of [
+      'vault_generate_publisher_key',
+      'vault_rewrap_publisher_key',
+      'vault_approve_dek_request',
+      'vault_rotate_volume_dek',
+    ]) {
+      assert.equal(VAULT_HOST_RPCS.has(rpc), true, `${rpc} must be registered in VAULT_HOST_RPCS`);
+    }
+
+    // Wrapped dual publisher keypair for Alice + Bob (uniform bundle_commit_b64, zero plaintext returned).
+    const wrappedPub = await aliceHost.handleRpc('vault_generate_publisher_key', {
+      publisherKeyId: 'pk:org-acme:release',
+      ownerId: 'org:acme',
+      keyVersion: 1,
+      custodyMode: 'wrapped',
+      recipients: [
+        { uid: 1000, kem_kid_hex: aliceId.recipient_kid_hex, kem_pk_b64: aliceId.ml_kem_1024_pk_b64 },
+        { uid: 1001, kem_kid_hex: bobId.recipient_kid_hex, kem_pk_b64: bobId.ml_kem_1024_pk_b64 },
+      ],
+    });
+    assert.equal(wrappedPub.workerAck, true);
+    assert.equal('offline_bundle_b64' in wrappedPub, false, 'wrapped mode must never leak plaintext bundle');
+    assert.equal(wrappedPub.wraps.length, 2);
+    assert.equal(wrappedPub.wraps[0].bundle_commit_b64, wrappedPub.wraps[1].bundle_commit_b64);
+    const aliceVkBytes = b64urlDecode(aliceId.ml_dsa_87_pk_b64);
+    const bobVkBytes = b64urlDecode(bobId.ml_dsa_87_pk_b64);
+    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(wrappedPub.wraps[0]), aliceVkBytes), true);
+    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(wrappedPub.wraps[1]), aliceVkBytes), true);
+
+    // Self-rewrap by Alice without explicit expectedGranterVkB64.
+    const aliceRewrap = await aliceHost.handleRpc('vault_rewrap_publisher_key', {
+      currentWrap: wrappedPub.wraps[0],
+      publisherKeyId: 'pk:org-acme:release',
+      ownerId: 'org:acme',
+      newKeyVersion: 2,
+      recipients: [
+        { uid: 1000, kem_kid_hex: aliceId.recipient_kid_hex, kem_pk_b64: aliceId.ml_kem_1024_pk_b64 },
+      ],
+    });
+    assert.equal(aliceRewrap.dsa_kid_hex, wrappedPub.dsa_kid_hex);
+    assert.equal(aliceRewrap.slh_kid_hex, wrappedPub.slh_kid_hex);
+    assert.equal(aliceRewrap.key_version, 2);
+    assert.equal(aliceRewrap.wraps.length, 1);
+
+    // Co-owner Bob unwraps Alice's wrap (with Alice's VK) and rewraps to Bob-only at v3.
+    const bobRewrap = await bobHost.handleRpc('vault_rewrap_publisher_key', {
+      currentWrap: wrappedPub.wraps[1],
+      publisherKeyId: 'pk:org-acme:release',
+      ownerId: 'org:acme',
+      newKeyVersion: 3,
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      recipients: [
+        { uid: 1001, kem_kid_hex: bobId.recipient_kid_hex, kem_pk_b64: bobId.ml_kem_1024_pk_b64 },
+      ],
+    });
+    assert.equal(bobRewrap.dsa_kid_hex, wrappedPub.dsa_kid_hex);
+    assert.equal(bobRewrap.slh_kid_hex, wrappedPub.slh_kid_hex);
+    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(bobRewrap.wraps[0]), bobVkBytes), true);
+
+    // Tampered wrap signature rejected before decapsulation.
+    const badWrap = structuredClone(wrappedPub.wraps[1]);
+    const sigBytes = b64urlDecode(badWrap.sig_b64);
+    sigBytes[0] ^= 0x01;
+    badWrap.sig_b64 = b64urlEncode(sigBytes);
+    await assert.rejects(
+      () => bobHost.handleRpc('vault_rewrap_publisher_key', {
+        currentWrap: badWrap,
+        publisherKeyId: 'pk:org-acme:release',
+        ownerId: 'org:acme',
+        newKeyVersion: 4,
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        recipients: [{ kem_kid_hex: bobId.recipient_kid_hex, kem_pk_b64: bobId.ml_kem_1024_pk_b64 }],
+      }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Offline CI custody mode yields 128-byte bundle and 0 wraps; dual sign works.
+    const offlinePub = await aliceHost.handleRpc('vault_generate_publisher_key', {
+      custodyMode: 'offline_ci',
+    });
+    assert.deepEqual(offlinePub.wraps, []);
+    const offlineBytes = b64urlDecode(offlinePub.offline_bundle_b64);
+    assert.equal(offlineBytes.byteLength, 128);
+    const dualSig = JSON.parse(realWasm.wasm_sign_publisher_dual(offlineBytes, new Uint8Array([1, 2, 3]), 'os.publisher.sign.v1'));
+    assert.equal(b64urlDecode(dualSig.ml_dsa_87_sig_b64).byteLength, 4627);
+    assert.equal(b64urlDecode(dualSig.slh_dsa_sha2_256s_sig_b64).byteLength, 29792);
+
+    // Approve DEK request: Alice unwraps her wrap & wraps identical DEK + dek_commit_b64 for Bob.
+    const reqLin = 'fedcba9876543210fedcba9876543210';
+    const aliceSelfWrap = await aliceHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: reqLin,
+      keyEpoch: 1,
+      recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+    });
+    const approved = await aliceHost.handleRpc('vault_approve_dek_request', {
+      tenant: 'org-acme',
+      volumeId: 'vol-e2ee',
+      currentWrap: JSON.parse(aliceSelfWrap.wrap_json),
+      requesterKemKidHex: bobId.recipient_kid_hex,
+      requesterKemPkB64: bobId.ml_kem_1024_pk_b64,
+    });
+    assert.equal(approved.wrap.recipient_kid_hex, bobId.recipient_kid_hex);
+    assert.equal(approved.wrap.dek_commit_b64, JSON.parse(aliceSelfWrap.wrap_json).dek_commit_b64);
+    const bobGotDek = await bobHost.unwrapVolumeDek({
+      wrapJson: approved.wrap_json,
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: reqLin,
+      expectedKeyEpoch: 1,
+    });
+    assert.deepEqual(bobGotDek, dek1);
+    bobGotDek.fill(0);
+
+    // Mismatched requesterKemKidHex rejected with EACCES.
+    await assert.rejects(
+      () => aliceHost.handleRpc('vault_approve_dek_request', {
+        volumeId: 'vol-e2ee',
+        currentWrap: aliceSelfWrap,
+        requesterKemKidHex: '0'.repeat(96),
+        requesterKemPkB64: bobId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Rotate DEK: epoch 1 -> 2 for approved recipients [Alice, Bob], sealing historical keyring.
+    const rotated = await aliceHost.handleRpc('vault_rotate_volume_dek', {
+      tenant: 'org-acme',
+      volumeId: 'vol-e2ee',
+      currentWrap: aliceSelfWrap,
+      newKeyEpoch: 2,
+      approvedWrapKids: [bobId.recipient_kid_hex],
+      recipients: [
+        { kem_kid_hex: aliceId.recipient_kid_hex, kem_pk_b64: aliceId.ml_kem_1024_pk_b64 },
+        { kem_kid_hex: bobId.recipient_kid_hex, kem_pk_b64: bobId.ml_kem_1024_pk_b64 },
+      ],
+    });
+    assert.equal(rotated.newKeyEpoch, 2);
+    assert.equal(rotated.wraps.length, 2);
+    assert.equal(rotated.wraps[0].dek_commit_b64, rotated.wraps[1].dek_commit_b64);
+    const bobNewDek = await bobHost.unwrapVolumeDek({
+      wrapJson: JSON.stringify(rotated.wraps[1]),
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: reqLin,
+      expectedKeyEpoch: 2,
+    });
+    assert.notDeepEqual(bobNewDek, dek1);
+    const openedKr = await openLineageKeyringV2(
+      b64urlDecode(rotated.sealed_keyring_b64),
+      reqLin,
+      2,
+      bobNewDek,
+      cryptoApi,
+    );
+    assert.equal(openedKr.length, 2);
+    for (const e of openedKr) e.dekBytes.fill(0);
+    bobNewDek.fill(0);
+
+    // Reject unapproved recipient when approvedWrapKids is enforced.
+    const eveGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_eve_p2', 'Eve-Pass-1!');
+    eveGen.bundle_bytes.fill(0);
+    const evePub = JSON.parse(eveGen.public_json);
+    const eveKid = await sha384Hex(b64urlDecode(evePub.ml_kem_1024_pk_b64));
+    await assert.rejects(
+      () => aliceHost.handleRpc('vault_rotate_volume_dek', {
+        volumeId: 'vol-e2ee',
+        currentWrap: aliceSelfWrap,
+        newKeyEpoch: 2,
+        approvedWrapKids: [bobId.recipient_kid_hex],
+        recipients: [
+          { kem_kid_hex: aliceId.recipient_kid_hex, kem_pk_b64: aliceId.ml_kem_1024_pk_b64 },
+          { kem_kid_hex: eveKid, kem_pk_b64: evePub.ml_kem_1024_pk_b64 },
+        ],
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'unapproved_recipient',
+    );
+
+    assert.equal(aliceHost._debugActiveTransientBufferCountForTests(), 0);
+    assert.equal(bobHost._debugActiveTransientBufferCountForTests(), 0);
+  });
+
   dek1.fill(0);
 });

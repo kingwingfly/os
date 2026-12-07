@@ -2971,7 +2971,11 @@ self.onGuiDisplayCmd = raw => {
     const action = cmd.request?.action;
     const mutating = !(
       (kind === 'mounts' && action?.action === 'capabilities') ||
-      (kind === 'account' && action?.action === 'status') ||
+      (kind === 'account' && (
+        action?.action === 'status' ||
+        action?.action === 'finalize_sa_key' ||
+        action?.action === 'cloud_api'
+      )) ||
       (kind === 'desktop' && action?.action === 'get_preferences')
     );
     const session = mutating

@@ -7090,16 +7090,23 @@ impl Kernel {
                 return Err(map_errno(Errno::ENOTCONN));
             }
             let mut requested_sysroot: Option<String> = None;
+            let mut requested_generation: Option<u64> = None;
             if let Some(opts_raw) = data.as_deref() {
                 for item in opts_raw.split(',').filter(|s| !s.is_empty()) {
                     if let Some((k, v)) = item.split_once('=') {
                         if k == "sysroot" {
-                            if !abi::auth_v2::valid_cluster_record_id(v) {
+                            if !abi::auth_v2::valid_cluster_record_id(v)
+                                || v == abi::sysroot::DEFAULT_SYSROOT_ID
+                            {
                                 return Err(map_errno(Errno::EINVAL));
                             }
-                            if v != abi::sysroot::DEFAULT_SYSROOT_ID {
-                                requested_sysroot = Some(v.to_owned());
+                            requested_sysroot = Some(v.to_owned());
+                        } else if k == "generation" || k == "claim_generation" {
+                            let parsed = v.parse::<u64>().map_err(|_| map_errno(Errno::EINVAL))?;
+                            if parsed == 0 {
+                                return Err(map_errno(Errno::EINVAL));
                             }
+                            requested_generation = Some(parsed);
                         } else {
                             return Err(map_errno(Errno::EINVAL));
                         }
@@ -7108,25 +7115,18 @@ impl Kernel {
                     }
                 }
             }
-            if requested_sysroot.is_none()
-                && target == "/mnt/cloud"
-                && ns
-                    .borrow()
-                    .mounts()
-                    .values()
-                    .any(|m| m.slot.backing.fstype == vfs::FsType::Cloud && m.root_in_fs == "/")
-            {
-                return Ok(());
-            }
-            let cloud_mount = if let Some(sr_id) = requested_sysroot.as_deref() {
+            // Phase 2 (#133): implicit default `cloudfs` auto-fallback is retired.
+            // Require explicit non-default `sysroot=<id>` and positive `generation=<N>`.
+            let sr_id = requested_sysroot.ok_or_else(|| map_errno(Errno::EINVAL))?;
+            let claim_gen = requested_generation.ok_or_else(|| map_errno(Errno::EINVAL))?;
+            let mount_key = format!("{sr_id}@{claim_gen}");
+            let cloud_mount = {
                 let mut rt = self.vfs_rt.borrow_mut();
                 let base = Rc::clone(&rt.cloud_mount);
                 rt.extra_cloud_mounts
-                    .entry(sr_id.to_owned())
-                    .or_insert_with(|| base.spawn_sysroot_driver(sr_id.to_owned()))
+                    .entry(mount_key)
+                    .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone(), claim_gen))
                     .clone()
-            } else {
-                Rc::clone(&self.vfs_rt.borrow().cloud_mount)
             };
             let backing = Rc::new(MountBacking::new(
                 cloud_mount as Rc<dyn Filesystem>,
@@ -7141,10 +7141,8 @@ impl Kernel {
             };
             let source_label = if !src.is_empty() {
                 src.clone()
-            } else if let Some(sr_id) = requested_sysroot {
-                format!("cloud:{sr_id}")
             } else {
-                "cloud".to_owned()
+                format!("cloud:{sr_id}")
             };
             self.with_page_scope(
                 false,

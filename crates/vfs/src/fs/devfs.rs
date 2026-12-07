@@ -160,7 +160,7 @@ impl<D: DeviceBackend> DevTmpFs<D> {
             ("console", 0o600, "console"),
             ("ptmx", 0o666, "ptmx"),
             ("system", 0o644, "system"),
-            ("cloud-ctl", 0o666, "cloud-ctl"),
+            ("cloud-ctl", 0o600, "cloud-ctl"),
         ] {
             now_or_never(inner.mknod(&root_cred, &root, name, mode, rdev))
                 .expect("sync memfs mknod")
@@ -1977,6 +1977,49 @@ mod tests {
                 .unwrap()
                 .unwrap_err(),
             Errno::EACCES
+        );
+    }
+
+    #[test]
+    fn cloud_ctl_device_is_0600_root_only() {
+        let dev = DevTmpFs::new(
+            FsId("devtmpfs:cloud-ctl".into()),
+            1,
+            Box::new(|| (1_700_000_000, 0)),
+            DefaultDeviceBackend,
+        );
+        let root = dev.root();
+        let root_cred = Cred::root();
+        let entry = now_or_never(dev.lookup(&root_cred, &root, "cloud-ctl"))
+            .unwrap()
+            .expect("cloud-ctl seeded");
+        let meta = now_or_never(dev.metadata(&root_cred, &entry.handle))
+            .unwrap()
+            .unwrap();
+        assert_eq!(meta.uid, 0);
+        assert_eq!(meta.gid, 0);
+        assert_eq!(meta.mode & 0o777, 0o600);
+
+        let user_cred = Cred {
+            identity: os_core::permissions::Identity {
+                id: 1000,
+                group: 1000,
+                groups: std::collections::BTreeSet::from([1000]),
+            },
+            umask: 0o022,
+            token: None,
+        };
+        let opts = OpenOptions::from_flags(abi::O_RDWR).unwrap();
+        assert_eq!(
+            now_or_never(dev.open(&user_cred, &entry.handle, &opts))
+                .unwrap()
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert!(
+            now_or_never(dev.open(&root_cred, &entry.handle, &opts))
+                .unwrap()
+                .is_ok()
         );
     }
 }

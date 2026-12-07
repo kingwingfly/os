@@ -89,6 +89,7 @@ pub(crate) struct BrowserHost {
     pub(crate) state: Rc<RefCell<State>>,
     pub(crate) current: Rc<RefCell<Actor>>,
     pub(crate) sysroot_id: Option<String>,
+    pub(crate) claim_generation: Option<u64>,
 }
 
 impl Host for BrowserHost {
@@ -116,9 +117,34 @@ impl Host for BrowserHost {
                         .map_err(|_| Errno::EIO)?;
                 }
             }
-            if let Some(sr_id) = self.sysroot_id.as_deref() {
+            let is_cloudfs_route =
+                path == vfs::cloud_http::CONTROL_PATH || path == vfs::cloud_http::DATA_PATH;
+            if is_cloudfs_route {
+                let sr_id = self
+                    .sysroot_id
+                    .as_deref()
+                    .filter(|s| !s.is_empty() && *s != abi::sysroot::DEFAULT_SYSROOT_ID)
+                    .ok_or(Errno::EINVAL)?;
+                let claim_gen = self.claim_generation.filter(|&g| g >= 1).ok_or(Errno::EINVAL)?;
                 js_sys::Reflect::set(&fields, &"X-OS-Sysroot".into(), &sr_id.into())
                     .map_err(|_| Errno::EIO)?;
+                js_sys::Reflect::set(
+                    &fields,
+                    &abi::sysroot::SYSROOT_GENERATION_HEADER.into(),
+                    &claim_gen.to_string().into(),
+                )
+                .map_err(|_| Errno::EIO)?;
+            } else if let Some(sr_id) = self.sysroot_id.as_deref() {
+                js_sys::Reflect::set(&fields, &"X-OS-Sysroot".into(), &sr_id.into())
+                    .map_err(|_| Errno::EIO)?;
+                if let Some(claim_gen) = self.claim_generation.filter(|&g| g >= 1) {
+                    js_sys::Reflect::set(
+                        &fields,
+                        &abi::sysroot::SYSROOT_GENERATION_HEADER.into(),
+                        &claim_gen.to_string().into(),
+                    )
+                    .map_err(|_| Errno::EIO)?;
+                }
             }
             let body = js_sys::Uint8Array::from(body.as_slice());
             let answer = post
@@ -133,14 +159,23 @@ impl Host for BrowserHost {
             let bytes = js_sys::Uint8Array::new(&body).to_vec();
             if status != 200
                 && let Ok(val) = serde_json::from_slice::<Value>(&bytes)
-                && let Some(code) = val["errno"].as_str()
-                && let Ok(parsed) = serde_json::from_value::<Errno>(Value::String(code.to_string()))
             {
-                let detail = val["detail"]
+                let parsed = val["errno"]
                     .as_str()
-                    .or_else(|| val["error"].as_str())
-                    .filter(|s| !s.is_empty());
-                record_last_page_error(parsed, detail);
+                    .and_then(|code| {
+                        serde_json::from_value::<Errno>(Value::String(code.to_string())).ok()
+                    })
+                    .or_else(|| {
+                        (status == 409 && val["error"].as_str() == Some("stale_claim_generation"))
+                            .then_some(Errno::ESTALE)
+                    });
+                if let Some(parsed) = parsed {
+                    let detail = val["detail"]
+                        .as_str()
+                        .or_else(|| val["error"].as_str())
+                        .filter(|s| !s.is_empty());
+                    record_last_page_error(parsed, detail);
+                }
             }
             Ok(Reply {
                 status,
@@ -208,17 +243,27 @@ pub(crate) struct ConnectorInner {
     busy: Cell<bool>,
     waiters: RefCell<Vec<Waker>>,
     sysroot_id: Option<String>,
+    claim_generation: Option<u64>,
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Connector(Rc<ConnectorInner>);
 
 impl Connector {
-    pub(crate) fn for_sysroot(sysroot_id: String) -> Self {
+    pub(crate) fn for_sysroot(sysroot_id: String, claim_generation: u64) -> Self {
         Self(Rc::new(ConnectorInner {
             sysroot_id: Some(sysroot_id),
+            claim_generation: (claim_generation >= 1).then_some(claim_generation),
             ..ConnectorInner::default()
         }))
+    }
+
+    pub(crate) fn sysroot_id(&self) -> Option<&str> {
+        self.0.sysroot_id.as_deref()
+    }
+
+    pub(crate) fn claim_generation(&self) -> Option<u64> {
+        self.0.claim_generation
     }
 }
 
@@ -301,6 +346,7 @@ impl Connector {
             state: state.clone(),
             current: current.clone(),
             sysroot_id: self.0.sysroot_id.clone(),
+            claim_generation: self.0.claim_generation,
         };
         let fs = Rc::new(CloudFs::connect(HttpTransport(host), token.to_string()).await?);
         if self.0.generation.get() != generation {
@@ -537,7 +583,11 @@ impl CloudMountDriver {
         }
     }
 
-    pub(crate) fn spawn_sysroot_driver(&self, sysroot_id: String) -> Rc<Self> {
+    pub(crate) fn spawn_sysroot_driver(
+        &self,
+        sysroot_id: String,
+        claim_generation: u64,
+    ) -> Rc<Self> {
         let mut paths = HashMap::new();
         paths.insert(
             NodeId {
@@ -547,10 +597,10 @@ impl CloudMountDriver {
             "/".to_string(),
         );
         Rc::new(Self {
-            fs_id: FsId(format!("cloud:{sysroot_id}")),
+            fs_id: FsId(format!("cloud:{sysroot_id}@{claim_generation}")),
             state: Rc::clone(&self.state),
             current: Rc::clone(&self.current),
-            connector: Connector::for_sysroot(sysroot_id),
+            connector: Connector::for_sysroot(sysroot_id, claim_generation),
             active_pid: Rc::clone(&self.active_pid),
             page_sudo: Rc::clone(&self.page_sudo),
             denied_pids: Rc::clone(&self.denied_pids),
@@ -1801,7 +1851,8 @@ mod tests {
         let (_state, driver) = make_test_state_and_driver("inst-cloud-sysroot");
         // Simulate PID 1 starting cloud-denied before Stage 1 spawns a custom CloudFS sysroot driver.
         driver.set_cloud_access(1, false);
-        let child = driver.spawn_sysroot_driver("sr:default:default:custom".into());
+        let child = driver.spawn_sysroot_driver("sr:acme:prod:custom".into(), 3);
+        assert_eq!(child.connector().claim_generation(), Some(3));
         assert!(child.is_pid_cloud_denied(1));
 
         // Enabling cloud access on PID 1 after Stage 1 MUST unblock the spawned sysroot driver too.

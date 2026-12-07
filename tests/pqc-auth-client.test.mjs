@@ -42,6 +42,11 @@ import {
   ROTATE_PAYLOAD_BOUND_PREFIX,
   pqcGenerateSaKeypair,
   pqcSignSaJwt,
+  pqcGeneratePublisherKey,
+  pqcRewrapPublisherKey,
+  pqcVerifyPublisherKeyWrap,
+  pqcApproveDekRequest,
+  pqcRotateVolumeDek,
   restoreVaultOnReload,
   setStrictVolatileMode,
   isStrictVolatileMode,
@@ -6205,5 +6210,96 @@ test('Phase 1 (#132): showOneTimeSecretDialog requireSpotCheck enforces Copy/Dow
     URL.revokeObjectURL = origRevokeObjectURL;
     globalThis.open = origOpen;
   }
+});
+
+test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client.js', async () => {
+  const calls = [];
+  const mockPort = {
+    async request(type, args) {
+      calls.push({ type, args });
+      return { workerAck: true, type, args };
+    },
+  };
+
+  // Wrapped publisher key requires kernelPort (never runs with user seeds on main thread).
+  await assert.rejects(
+    () => pqcGeneratePublisherKey({ publisherKeyId: 'pk:1', ownerId: 'org:acme', custodyMode: 'wrapped' }),
+    /kernelPort is required/,
+  );
+  await assert.rejects(
+    () => pqcRewrapPublisherKey({ currentWrap: {}, publisherKeyId: 'pk:1', ownerId: 'org:acme', newKeyVersion: 2 }),
+    /kernelPort is required/,
+  );
+  await assert.rejects(
+    () => pqcApproveDekRequest({ volumeId: 'v1', currentWrap: {}, requesterKemKidHex: 'a'.repeat(96), requesterKemPkB64: 'AA' }),
+    /kernelPort is required/,
+  );
+  await assert.rejects(
+    () => pqcRotateVolumeDek({ volumeId: 'v1', currentWrap: {}, newKeyEpoch: 2, recipients: [] }),
+    /kernelPort is required/,
+  );
+
+  // Offline CI mode allows direct wasmModule fallback when no kernelPort is attached.
+  const offlineFallback = await pqcGeneratePublisherKey(
+    { custodyMode: 'offline_ci' },
+    {
+      wasmModule: {
+        wasm_generate_publisher_key_offline: () => JSON.stringify({
+          ml_dsa_87_pk_b64: 'pk',
+          dsa_kid_hex: 'a'.repeat(96),
+          slh_dsa_sha2_256s_pk_b64: 'slh',
+          slh_kid_hex: 'b'.repeat(96),
+          wraps: [],
+          offline_bundle_b64: 'seed',
+        }),
+      },
+    },
+  );
+  assert.equal(offlineFallback.offline_bundle_b64, 'seed');
+
+  // With kernelPort attached, all 4 Phase 2 RPCs forward exact names and payloads.
+  await pqcGeneratePublisherKey(
+    { publisherKeyId: 'pk:1', ownerId: 'org:acme', keyVersion: 1, custodyMode: 'wrapped', recipients: [{ kem_pk_b64: 'ek' }] },
+    { kernelPort: mockPort },
+  );
+  await pqcRewrapPublisherKey(
+    { currentWrap: { version: 1 }, publisherKeyId: 'pk:1', ownerId: 'org:acme', newKeyVersion: 2, recipients: [{ kem_pk_b64: 'ek' }] },
+    { kernelPort: mockPort },
+  );
+  await pqcApproveDekRequest(
+    { tenant: 'org-acme', volumeId: 'v1', currentWrap: { version: 2 }, requesterKemKidHex: 'c'.repeat(96), requesterKemPkB64: 'ek2' },
+    { kernelPort: mockPort },
+  );
+  await pqcRotateVolumeDek(
+    { tenant: 'org-acme', volumeId: 'v1', currentWrap: { version: 2 }, newKeyEpoch: 2, recipients: [{ kem_kid_hex: 'c'.repeat(96), kem_pk_b64: 'ek2' }], approvedWrapKids: ['c'.repeat(96)] },
+    { kernelPort: mockPort },
+  );
+  assert.deepEqual(
+    calls.map(c => c.type),
+    [
+      'vault_generate_publisher_key',
+      'vault_rewrap_publisher_key',
+      'vault_approve_dek_request',
+      'vault_rotate_volume_dek',
+    ],
+  );
+  assert.deepEqual(calls[3].args.approvedWrapKids, ['c'.repeat(96)]);
+
+  // Verify wrapper decodes base64url VK bytes before invoking WASM export.
+  let seenVkLen = 0;
+  const ok = await pqcVerifyPublisherKeyWrap(
+    { version: 1 },
+    encodeBase64Url(new Uint8Array([9, 8, 7])),
+    {
+      wasmModule: {
+        wasm_verify_publisher_key_wrap: (_json, vk) => {
+          seenVkLen = vk.byteLength;
+          return true;
+        },
+      },
+    },
+  );
+  assert.equal(ok, true);
+  assert.equal(seenVkLen, 3);
 });
 

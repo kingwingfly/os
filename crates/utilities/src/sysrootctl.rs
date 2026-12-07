@@ -27,13 +27,40 @@ Usage:
   sysrootctl ns list <ORG> [--json]
   sysrootctl ns create <ORG> <SLUG> [--name <DISPLAY>] [--json]
   sysrootctl list [<ORG> <NS>] [--json]
-  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--image <REF>] [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]... [--name <DISPLAY>] [--json]
+  sysrootctl create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs> [--bootable] [--usr <SPEC|none>] [--no-strap] [--label K=V]... [--name <DISPLAY>] [--json]
   sysrootctl bootstrap <ORG> <NS> <SLUG> [--usr <SPEC|none>] [--mountpoint <PATH>] [--add-boot-entry] [--set-default] [--force] [--json]
-  sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--name <DISPLAY>] [--json]
+  sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>] [--json]
   sysrootctl delete <ORG> <NS> <SLUG> [--json]
-  sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>] [--json]
+  sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>] [--generation <N>] [--json]
   sysrootctl break-glass <disable|enable> [--json]
 ";
+
+pub(super) const OCI_PHASE3_MSG: &str =
+    "image-backed (oci) claims are disabled until Phase 3 dual-signature verification";
+
+pub(super) fn format_cloud_ctl_open_error(err: abi::Error) -> String {
+    if matches!(err.errno, Errno::EACCES | Errno::EPERM) {
+        format!("permission denied on {CLOUD_CTL_DEVICE} (0600 root:root); re-run with sudo")
+    } else {
+        format!("cannot open {CLOUD_CTL_DEVICE}: {err}")
+    }
+}
+
+pub(super) fn storage_class_label(backing: &str, raw_class: Option<&str>) -> &'static str {
+    if let Some(class) = raw_class {
+        match class {
+            "os-cowfs-zk" => return "os-cowfs-zk (ZK RWO/ROX)",
+            "cloudfs-rwx-non-zk" => return "cloudfs-rwx-non-zk (non-ZK server-mediated RWX Filestore/NFS)",
+            _ => {}
+        }
+    }
+    match backing {
+        "cowfs" => "os-cowfs-zk (ZK RWO/ROX)",
+        "cloudfs" => "cloudfs-rwx-non-zk (non-ZK server-mediated RWX Filestore/NFS)",
+        "oci" => "oci (deferred to Phase 3)",
+        _ => "unknown",
+    }
+}
 
 pub(super) fn url_encode_param(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -47,7 +74,7 @@ pub(super) fn url_encode_param(raw: &str) -> String {
     out
 }
 
-fn validate_segment(segment: &str) -> Result<(), String> {
+pub(super) fn validate_segment(segment: &str) -> Result<(), String> {
     if matches!(segment, "" | "." | "..")
         || segment.contains(['/', '\\'])
         || segment.chars().any(char::is_control)
@@ -87,7 +114,7 @@ fn with_cloud_ctl<T>(f: impl FnOnce(u32) -> Result<T, String>) -> Result<T, Stri
         sha256: None,
         version: None,
     })
-    .map_err(|e| format!("cannot open {CLOUD_CTL_DEVICE}: {e}"))?;
+    .map_err(format_cloud_ctl_open_error)?;
     let fd = opened["fd"]
         .as_u64()
         .ok_or_else(|| "cloud-ctl returned no file descriptor".to_owned())? as u32;
@@ -522,12 +549,17 @@ fn cmd_list(args: &[String], as_json: bool) -> Result<(), String> {
                 .get(LABEL_OS_BOOTABLE)
                 .and_then(Value::as_str)
                 .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+            let backing = s["backing"].as_str().unwrap_or("");
+            let storage_class = storage_class_label(backing, s["storage_class"].as_str());
+            let claim_gen = s["claim_generation"].as_u64().unwrap_or(0);
             println!(
-                "{}/{}/{}\t{}\t{}\t{}",
+                "{}/{}/{}\t{}\t{}\tgen={}\t{}\t{}",
                 s["org_slug"].as_str().unwrap_or(""),
                 s["namespace_slug"].as_str().unwrap_or(""),
                 s["slug"].as_str().unwrap_or(""),
-                s["backing"].as_str().unwrap_or(""),
+                backing,
+                storage_class,
+                claim_gen,
                 if bootable { "bootable-os" } else { "data" },
                 s["id"].as_str().unwrap_or("")
             );
@@ -599,7 +631,10 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
         }
         i += 1;
     }
-    let backing = backing.ok_or("missing required --backing <cowfs|cloudfs|oci>")?;
+    let backing = backing.ok_or("missing required --backing <cowfs|cloudfs>")?;
+    if backing == SysrootBacking::Oci {
+        return Err(OCI_PHASE3_MSG.into());
+    }
     validate_segment(slug)?;
     if bootable {
         labels.insert(
@@ -631,13 +666,14 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
     {
         return Err("cloud returned an unexpected newly created sysroot".into());
     }
+    let claim_generation = body["sysroot"]["claim_generation"].as_u64().unwrap_or(0);
     let strapped = bootable && !no_strap;
     if strapped {
         let opts = crate::os_strap::StrapOptions {
             usr_spec,
             ..Default::default()
         };
-        let (updated, mountpoint, _) = bootstrap_record(&sr, None, opts)?;
+        let (updated, mountpoint, _) = bootstrap_record(&sr, claim_generation, None, opts)?;
         body["sysroot"] = updated;
         body["bootstrapped"] = json!(true);
         body["mountpoint"] = json!(mountpoint);
@@ -645,9 +681,17 @@ fn cmd_create(args: &[String], as_json: bool) -> Result<(), String> {
     if as_json {
         print_json(&body);
     } else {
-        println!(
-            "created sysroot {org}/{ns}/{slug} ({}{}) id={}",
+        let sc = storage_class_label(
             backing.as_str(),
+            body["sysroot"]["storage_class"].as_str(),
+        );
+        println!(
+            "created sysroot {org}/{ns}/{slug} ({}, {}, gen={}{}) id={}",
+            backing.as_str(),
+            sc,
+            body["sysroot"]["claim_generation"]
+                .as_u64()
+                .unwrap_or(claim_generation),
             if strapped {
                 ", bootable+strapped"
             } else if bootable {
@@ -672,6 +716,7 @@ fn response_record(body: &Value) -> Result<SysrootRecord, String> {
 
 fn bootstrap_record(
     sr: &SysrootRecord,
+    claim_generation: u64,
     mountpoint: Option<String>,
     mut opts: crate::os_strap::StrapOptions,
 ) -> Result<(Value, String, Vec<String>), String> {
@@ -701,6 +746,7 @@ fn bootstrap_record(
         volume_id: sr.volume_id.clone(),
         read_only: false,
         mountpoint: mountpoint.clone(),
+        claim_generation,
     })?;
     let dir = Path::new(&attached.mountpoint);
     if attached.sysroot_id != sr.id
@@ -782,12 +828,19 @@ fn cmd_bootstrap(args: &[String], as_json: bool) -> Result<(), String> {
         &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
         None,
     )?)?;
-    let records: Vec<SysrootRecord> =
-        serde_json::from_value(list["sysroots"].clone()).map_err(|e| e.to_string())?;
-    let sr = records
-        .into_iter()
-        .find(|s| s.org_slug == *org && s.namespace_slug == *ns && s.slug == *slug)
+    let raw_items = list["sysroots"]
+        .as_array()
+        .ok_or_else(|| "invalid sysroots list response".to_owned())?;
+    let raw_match = raw_items
+        .iter()
+        .find(|v| {
+            v["org_slug"].as_str() == Some(org.as_str())
+                && v["namespace_slug"].as_str() == Some(ns.as_str())
+                && v["slug"].as_str() == Some(slug.as_str())
+        })
         .ok_or_else(|| format!("sysroot '{org}/{ns}/{slug}' not found"))?;
+    let claim_generation = raw_match["claim_generation"].as_u64().unwrap_or(0);
+    let sr: SysrootRecord = serde_json::from_value(raw_match.clone()).map_err(|e| e.to_string())?;
 
     let boot_entry_id = if add_boot_entry {
         Some(format!("os-cloud-{org}-{ns}-{slug}.conf"))
@@ -802,7 +855,8 @@ fn cmd_bootstrap(args: &[String], as_json: bool) -> Result<(), String> {
         force,
         ..crate::os_strap::StrapOptions::default()
     };
-    let (updated, mountpoint, steps) = bootstrap_record(&sr, mountpoint, strap_opts)?;
+    let (updated, mountpoint, steps) =
+        bootstrap_record(&sr, claim_generation, mountpoint, strap_opts)?;
 
     if as_json {
         print_json(&json!({
@@ -827,9 +881,10 @@ fn cmd_fork(args: &[String], as_json: bool) -> Result<(), String> {
     let (Some(org), Some(ns), Some(slug), Some(target_slug)) =
         (args.first(), args.get(1), args.get(2), args.get(3))
     else {
-        return Err("usage: sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>]".into());
+        return Err("usage: sysrootctl fork <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>]".into());
     };
     let mut target_ns: Option<String> = None;
+    let mut source_snapshot: Option<String> = None;
     let mut display_name = String::new();
     let mut i = 4;
     while i < args.len() {
@@ -837,6 +892,14 @@ fn cmd_fork(args: &[String], as_json: bool) -> Result<(), String> {
             "--target-ns" => {
                 i += 1;
                 target_ns = Some(args.get(i).ok_or("missing value for --target-ns")?.clone());
+            }
+            "--snapshot" => {
+                i += 1;
+                let snap = args.get(i).ok_or("missing value for --snapshot")?.trim();
+                if snap.is_empty() {
+                    return Err("--snapshot must not be empty".into());
+                }
+                source_snapshot = Some(snap.to_owned());
             }
             "--name" => {
                 i += 1;
@@ -852,6 +915,9 @@ fn cmd_fork(args: &[String], as_json: bool) -> Result<(), String> {
     });
     if let Some(tns) = target_ns {
         payload["target_namespace"] = json!(tns);
+    }
+    if let Some(snap) = source_snapshot {
+        payload["source_snapshot"] = json!(snap);
     }
     let body = check_status(cloud_api(
         "POST",
@@ -888,10 +954,11 @@ fn cmd_delete(args: &[String], as_json: bool) -> Result<(), String> {
 
 fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
     let (Some(org), Some(ns), Some(slug)) = (args.first(), args.get(1), args.get(2)) else {
-        return Err("usage: sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>]".into());
+        return Err("usage: sysrootctl attach <ORG> <NS> <SLUG> [--ro] [--mountpoint <PATH>] [--generation <N>]".into());
     };
     let mut read_only = false;
     let mut mountpoint: Option<String> = None;
+    let mut generation_override: Option<u64> = None;
     let mut i = 3;
     while i < args.len() {
         match args[i].as_str() {
@@ -899,6 +966,17 @@ fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
             "--mountpoint" => {
                 i += 1;
                 mountpoint = Some(args.get(i).ok_or("missing value for --mountpoint")?.clone());
+            }
+            "--generation" => {
+                i += 1;
+                let raw = args.get(i).ok_or("missing value for --generation")?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("invalid --generation '{raw}' (expected positive integer)"))?;
+                if parsed == 0 {
+                    return Err("--generation must be >= 1".into());
+                }
+                generation_override = Some(parsed);
             }
             other => return Err(format!("unknown flag '{other}'")),
         }
@@ -909,12 +987,29 @@ fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
         &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
         None,
     )?)?;
-    let records: Vec<SysrootRecord> =
-        serde_json::from_value(list["sysroots"].clone()).map_err(|e| e.to_string())?;
-    let sr = records
-        .into_iter()
-        .find(|s| s.org_slug == *org && s.namespace_slug == *ns && s.slug == *slug)
+    let raw_items = list["sysroots"]
+        .as_array()
+        .ok_or_else(|| "invalid sysroots list response".to_owned())?;
+    let raw_match = raw_items
+        .iter()
+        .find(|v| {
+            v["org_slug"].as_str() == Some(org.as_str())
+                && v["namespace_slug"].as_str() == Some(ns.as_str())
+                && v["slug"].as_str() == Some(slug.as_str())
+        })
         .ok_or_else(|| format!("sysroot '{org}/{ns}/{slug}' not found"))?;
+    let server_generation = raw_match["claim_generation"].as_u64().unwrap_or(0);
+    let storage_class = raw_match["storage_class"].as_str().map(str::to_owned);
+    let sr: SysrootRecord = serde_json::from_value(raw_match.clone()).map_err(|e| e.to_string())?;
+    if sr.backing == SysrootBacking::Oci {
+        return Err(OCI_PHASE3_MSG.into());
+    }
+    let claim_generation = generation_override.unwrap_or(server_generation);
+    if sr.backing == SysrootBacking::Cloudfs && claim_generation == 0 {
+        return Err(format!(
+            "cloudfs claim '{org}/{ns}/{slug}' did not report a positive claim_generation"
+        ));
+    }
     let resp = cloud_attach(CloudAttachSysrootReq {
         sysroot_id: sr.id,
         org_slug: sr.org_slug,
@@ -925,15 +1020,19 @@ fn cmd_attach(args: &[String], as_json: bool) -> Result<(), String> {
         volume_id: sr.volume_id,
         read_only,
         mountpoint,
+        claim_generation,
     })?;
     if as_json {
         print_json(&serde_json::to_value(&resp).map_err(|e| e.to_string())?);
     } else {
+        let sc = storage_class_label(resp.backing.as_str(), storage_class.as_deref());
         println!(
-            "attached {} at {} ({}{})",
+            "attached {} at {} ({}, {}, gen={}{})",
             resp.sysroot_id,
             resp.mountpoint,
             resp.backing.as_str(),
+            sc,
+            claim_generation,
             if resp.read_only { ", ro" } else { "" }
         );
     }
@@ -1093,13 +1192,15 @@ mod tests {
             "created_by": 1000,
             "created_at": 100
         });
-        let mut oci_record = sr_record.clone();
-        oci_record["backing"] = json!("oci");
+        let mut cloudfs_record = sr_record.clone();
+        cloudfs_record["backing"] = json!("cloudfs");
+        cloudfs_record["storage_class"] = json!("cloudfs-rwx-non-zk");
+        cloudfs_record["claim_generation"] = json!(3);
         let (apis, attaches) = with_mock(
             vec![
                 Ok(CloudApiIoctlResp {
                     status: 201,
-                    body: json!({"sysroot": oci_record}),
+                    body: json!({"sysroot": sr_record}),
                 }),
                 Ok(CloudApiIoctlResp {
                     status: 201,
@@ -1107,7 +1208,7 @@ mod tests {
                 }),
                 Ok(CloudApiIoctlResp {
                     status: 200,
-                    body: json!({"sysroots": [sr_record]}),
+                    body: json!({"sysroots": [cloudfs_record]}),
                 }),
                 Ok(CloudApiIoctlResp {
                     status: 200,
@@ -1121,10 +1222,15 @@ mod tests {
             vec![Ok(CloudAttachSysrootResp {
                 sysroot_id: "sr-1".into(),
                 mountpoint: "/mnt/sysroots/web-ro".into(),
-                backing: SysrootBacking::Cowfs,
+                backing: SysrootBacking::Cloudfs,
                 read_only: true,
             })],
             || {
+                // Phase 2 (#133): `oci` backing rejected cleanly before issuing HTTP call.
+                assert_eq!(
+                    run(&s(&["create", "acme", "prod", "web", "--backing", "oci"])),
+                    1
+                );
                 assert_eq!(
                     run(&s(&[
                         "create",
@@ -1132,9 +1238,7 @@ mod tests {
                         "prod",
                         "web",
                         "--backing",
-                        "oci",
-                        "--image",
-                        "ghcr.io/os/base:v1",
+                        "cowfs",
                         "--label",
                         "env=prod",
                         "--label",
@@ -1153,6 +1257,8 @@ mod tests {
                         "web-canary",
                         "--target-ns",
                         "staging",
+                        "--snapshot",
+                        "snap-2026",
                         "--name",
                         "Canary",
                     ])),
@@ -1184,10 +1290,9 @@ mod tests {
             Some(json!({
                 "slug": "web",
                 "display_name": "Web Root",
-                "backing": "oci",
+                "backing": "cowfs",
                 "bootable": false,
                 "labels": {"env": "prod", "tier": "frontend"},
-                "image_ref": "ghcr.io/os/base:v1",
             }))
         );
 
@@ -1202,12 +1307,18 @@ mod tests {
                 "target_slug": "web-canary",
                 "display_name": "Canary",
                 "target_namespace": "staging",
+                "source_snapshot": "snap-2026",
             }))
         );
 
         assert_eq!(attaches.len(), 1);
         assert_eq!(attaches[0].sysroot_id, "sr-1");
+        assert_eq!(attaches[0].claim_generation, 3);
         assert!(attaches[0].read_only);
+        assert!(
+            format_cloud_ctl_open_error(abi::Error::from(Errno::EACCES))
+                .contains("re-run with sudo")
+        );
         assert_eq!(
             attaches[0].mountpoint.as_deref(),
             Some("/mnt/sysroots/web-ro")
