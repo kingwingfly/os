@@ -11259,8 +11259,8 @@ impl Kernel {
             } = &resolved
         {
             let cred = vfs.process_cred(pid)?;
-            if let Some((parent_pin, parent_handle, leaf_name)) = last_step {
-                if let Some((fref, tmp_entry, tmp_name)) = Self::try_open_staged_overwrite(
+            if let Some((parent_pin, parent_handle, leaf_name)) = last_step
+                && let Some((fref, tmp_entry, tmp_name)) = Self::try_open_staged_overwrite(
                     vfs,
                     pin,
                     entry,
@@ -11270,11 +11270,10 @@ impl Kernel {
                     &cred,
                 )
                 .await?
-                {
-                    creation = Some((parent_handle.clone(), tmp_name.clone()));
-                    commit_rename = Some((parent_handle.clone(), tmp_name, leaf_name.clone()));
-                    staged_open = Some((fref, tmp_entry));
-                }
+            {
+                creation = Some((parent_handle.clone(), tmp_name.clone()));
+                commit_rename = Some((parent_handle.clone(), tmp_name, leaf_name.clone()));
+                staged_open = Some((fref, tmp_entry));
             }
             if staged_open.is_none() {
                 page_rollback_bytes =
