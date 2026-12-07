@@ -1124,130 +1124,30 @@ export function installDesktopCompatBridge({
           await sendApiResult(400, { error: 'Invalid expected_uid on Cloud API request.' });
           return;
         }
-        const readBoundedText = async response => {
-          if (response?.body && typeof response.body.getReader === 'function') {
-            const reader = response.body.getReader();
-            const chunks = [];
-            let total = 0;
-            try {
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value && value.byteLength) {
-                  total += value.byteLength;
-                  if (total > MAX_CLOUD_API_RESP_BODY_BYTES) {
-                    await reader.cancel().catch(() => {});
-                    return { tooLarge: true, text: '' };
-                  }
-                  chunks.push(value);
-                }
-              }
-            } finally {
-              try { reader.releaseLock(); } catch {}
-            }
-            const merged = new Uint8Array(total);
-            let off = 0;
-            for (const c of chunks) {
-              merged.set(c, off);
-              off += c.byteLength;
-            }
-            return { tooLarge: false, text: new TextDecoder().decode(merged) };
-          }
-          const raw = await response.text();
-          if (PORTAL_UTF8_ENCODER.encode(raw).length > MAX_CLOUD_API_RESP_BODY_BYTES) {
-            return { tooLarge: true, text: '' };
-          }
-          return { tooLarge: false, text: raw };
-        };
         try {
-          const beforeCloud = await kernelCall('cloud_status').catch(() => null);
           if (sessionStale()) {
             await sendApiResult(409, { error: 'cloud_session_changed' });
             return;
           }
-          const beforeUid = beforeCloud?.signed_in && typeof beforeCloud.cloud_uid === 'number'
-            ? beforeCloud.cloud_uid
-            : null;
-          if (expectedUid !== null && beforeUid !== expectedUid) {
-            await sendApiResult(409, { error: 'cloud_session_changed' });
-            return;
-          }
-          // For mutating requests bound to an expected UID (including SA key commit), verify the
-          // live browser session cookie UID matches immediately before dispatching the mutation.
-          if (method !== 'GET' && expectedUid !== null) {
-            const authCheck = await fetch('/api/cloud-auth/status', {
-              method: 'GET',
-              credentials: 'same-origin',
-              redirect: 'error',
-              cache: 'no-store',
-              headers: { Accept: 'application/json' },
-            });
-            if (!authCheck.ok || authCheck.status >= 300) {
-              await sendApiResult(409, { error: 'cloud_session_changed' });
-              return;
-            }
-            let authInfo;
-            try {
-              authInfo = await authCheck.json();
-            } catch {
-              await sendApiResult(502, { error: 'Malformed Cloud auth status response.' });
-              return;
-            }
-            if (!authInfo?.signed_in || Number(authInfo.uid) !== expectedUid || sessionStale()) {
-              await sendApiResult(409, { error: 'cloud_session_changed' });
-              return;
-            }
-          }
-          const fetchOpts = {
+          // B2 & B3: Dispatch strictly through the kernel Worker's `portal_cloud_api` bridge so
+          // the outgoing request carries the initiating Settings process's scoped `X-Process-Token`
+          // + `X-OS-Instance` and atomic `X-OS-Expected-Uid` header (no cookie-only dispatch and no
+          // split GET status probe TOCTOU; raw process tokens never enter page JS).
+          const res = await kernelCall('portal_cloud_api', {
+            portalRequest: request_id,
             method,
-            credentials: 'same-origin',
-            redirect: 'error',
-            cache: 'no-store',
-            headers: { Accept: 'application/json' },
-          };
-          if (hasBody) {
-            fetchOpts.headers['Content-Type'] = 'application/json';
-            fetchOpts.body = action.body_json;
-          }
-          const resp = await fetch(path, fetchOpts);
+            path,
+            bodyJson: hasBody ? action.body_json : null,
+            expectedUid,
+          });
           if (sessionStale()) {
             await sendApiResult(409, { error: 'cloud_session_changed' });
             return;
           }
-          if (resp.status >= 300 && resp.status < 400) {
-            await sendApiResult(502, { error: 'Upstream Cloud API redirect rejected.' });
-            return;
-          }
-          const read = await readBoundedText(resp);
-          if (read.tooLarge) {
-            await sendApiResult(502, { error: 'Upstream response exceeded Cloud API portal limit.' });
-            return;
-          }
-          const afterCloud = await kernelCall('cloud_status').catch(() => null);
-          const afterUid = afterCloud?.signed_in && typeof afterCloud.cloud_uid === 'number'
-            ? afterCloud.cloud_uid
-            : null;
-          if (
-            sessionStale()
-            || (expectedUid !== null && afterUid !== expectedUid)
-            || (expectedUid === null && beforeUid !== null && afterUid !== beforeUid)
-          ) {
-            await sendApiResult(409, { error: 'cloud_session_changed' });
-            return;
-          }
-          const trimmed = read.text.trim();
-          let bodyJson = trimmed ? read.text : '{}';
-          let httpStatus = resp.status;
-          try {
-            JSON.parse(bodyJson);
-          } catch {
-            if (httpStatus >= 200 && httpStatus < 300) {
-              httpStatus = 502;
-              bodyJson = JSON.stringify({ error: 'Upstream Cloud API returned malformed JSON.' });
-            } else {
-              bodyJson = JSON.stringify({ error: read.text.slice(0, 512) || `HTTP ${httpStatus}` });
-            }
-          }
+          const httpStatus = Number.isInteger(res?.http_status) ? res.http_status : 502;
+          const bodyJson = typeof res?.body_json === 'string' && res.body_json.trim()
+            ? res.body_json
+            : JSON.stringify({ error: 'Malformed kernel portal_cloud_api response.' });
           await sendApiResult(httpStatus, bodyJson);
         } catch (err) {
           await sendApiResult(502, { error: String(err?.message ?? err ?? 'Cloud API request failed.') });
@@ -1260,7 +1160,12 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const result = await onGeneratePublisherKey(action, { loginEpoch: beforeEpoch, getLoginEpoch: () => loginChangeEpoch, sessionStale });
+          const result = await onGeneratePublisherKey(action, {
+            portalRequest: request_id,
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+          });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
@@ -1284,7 +1189,12 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const result = await onRewrapPublisherKey(action, { loginEpoch: beforeEpoch, getLoginEpoch: () => loginChangeEpoch, sessionStale });
+          const result = await onRewrapPublisherKey(action, {
+            portalRequest: request_id,
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+          });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
@@ -1308,7 +1218,7 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const result = await onApproveDekRequest(action, { sessionStale });
+          const result = await onApproveDekRequest(action, { portalRequest: request_id, sessionStale });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
@@ -1332,7 +1242,7 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const result = await onRotateVolumeDek(action, { sessionStale });
+          const result = await onRotateVolumeDek(action, { portalRequest: request_id, sessionStale });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;

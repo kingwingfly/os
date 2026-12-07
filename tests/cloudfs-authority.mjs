@@ -784,7 +784,7 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
 
   const rootEntries = await rpc(session, { read_dir: { dir: root } });
   const rootNames = new Map(rootEntries.map(e => [e.name, e.file_type]));
-  for (const dirName of ['home', 'workspace', 'tmp', 'etc', 'var']) {
+  for (const dirName of ['home', 'workspace', 'tmp', 'etc', 'var', 'srv']) {
     assert.equal(rootNames.get(dirName), 'dir', `missing secondary seeded directory /${dirName}`);
   }
   assert.equal(rootNames.has('usr'), false, 'secondary cloudfs claim must not implicitly expose host /usr');
@@ -886,24 +886,54 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
   );
   const aliceCookie = `os_session=${aliceSessionToken}; ${guestCookie}`;
 
-  // Delegated X-Fs-Target rejects missing or retired default X-OS-Sysroot (EACCES) and accepts explicit claim.
+  // Delegated X-Fs-Target rejects missing or direct-primary X-OS-Sysroot (EACCES), and routes
+  // explicit named-claim + generation through edge `/api/sys` to the secondary claim DO (H1).
   const primaryTmpIno = (await sql.exec("SELECT ino FROM nodes WHERE path = '/tmp'"))[0].ino;
+  const secondaryTmpIno = tmp.handle.node.ino;
   const noSrTarget = (await postAuthority('/api/sys', { calls: [{ open: { path: '/tmp/denied', flags: 0o1101, mode: 0o600, size: 0 } }] }, {
     Cookie: aliceCookie,
     'X-Fs-Target': JSON.stringify({ missing_in: primaryTmpIno }),
   })).results[0];
   assert.equal(noSrTarget.err.errno, 'EACCES');
-  const guarded = async (call, target, epoch) => (await postAuthority('/api/sys', { calls: [call] }, {
+  const directPrimaryNamed = (await postAuthority('/api/sys', { calls: [{ open: { path: '/tmp/denied-primary', flags: 0o1101, mode: 0o600, size: 0 } }] }, {
     Cookie: aliceCookie,
     'X-OS-Sysroot': claim.srId,
-    ...(epoch ? { 'X-Fd-Epoch': epoch } : {}),
-    ...(target ? { 'X-Fs-Target': JSON.stringify(target) } : {}),
+    'X-OS-Sysroot-Generation': String(claim.claimGen),
+    'X-Fs-Target': JSON.stringify({ missing_in: secondaryTmpIno }),
   })).results[0];
-  const gOpen = await guarded({ open: { path: '/tmp/client-guarded-upload', flags: 0o1101, mode: 0o600, size: 0 } }, { missing_in: primaryTmpIno });
+  assert.equal(directPrimaryNamed.err.errno, 'EACCES');
+  const guarded = async (call, target, epoch) => {
+    const body = JSON.stringify({ calls: [call] });
+    const res = await mf.dispatchFetch(`${ORIGIN}/api/sys`, {
+      method: 'POST',
+      headers: {
+        Origin: ORIGIN,
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(body)),
+        Cookie: aliceCookie,
+        'X-OS-Sysroot': claim.srId,
+        'X-OS-Sysroot-Generation': String(claim.claimGen),
+        ...(epoch ? { 'X-Fd-Epoch': epoch } : {}),
+        ...(target ? { 'X-Fs-Target': JSON.stringify(target) } : {}),
+      },
+      body,
+    });
+    assert.equal(res.status, 200, `edge /api/sys returned ${res.status}`);
+    return (await res.json()).results[0];
+  };
+  const gOpen = await guarded({ open: { path: '/tmp/client-guarded-upload', flags: 0o1101, mode: 0o600, size: 0 } }, { missing_in: secondaryTmpIno });
   assert.ok(gOpen.ok, JSON.stringify(gOpen));
   assert.match(gOpen.ok.fd_epoch, /^[a-f0-9]{96}$/);
   assert.equal((await guarded({ close: { fd: gOpen.ok.fd } }, null, '0'.repeat(96))).err.errno, 'EBADF');
   assert.ok('ok' in await guarded({ close: { fd: gOpen.ok.fd } }, null, gOpen.ok.fd_epoch));
+  // H1 proof: the file MUST exist on the secondary claim DO, NEVER in primary `filesystem` SQLite!
+  assert.equal(
+    (await sql.exec("SELECT ino FROM nodes WHERE path = '/tmp/client-guarded-upload'")).length,
+    0,
+    'named-claim /api/sys open must not mutate primary filesystem DO',
+  );
+  const uploadedOnSecondary = await rpc(session, { lookup: { dir: tmp.handle, name: 'client-guarded-upload' } });
+  assert.equal(uploadedOnSecondary.metadata.file_type, 'file');
 
   const sudoInstId = 'inst-sudo-' + randomUUID();
   const sudoHostProof = randomBytes(32).toString('hex');

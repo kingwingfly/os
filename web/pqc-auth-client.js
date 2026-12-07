@@ -660,15 +660,23 @@ export async function pqcSubmitRotationHandoffs(handoffs, options = {}) {
   if (!Array.isArray(handoffs)) {
     throw new Error('handoffs must be an array.');
   }
+  const pubRewraps = options.publisherKeyRewraps ?? [];
+  if (!Array.isArray(pubRewraps)) {
+    throw new Error('options.publisherKeyRewraps must be an array when supplied.');
+  }
+  const priorKeyVersion = options.priorKeyVersion;
+  if (priorKeyVersion !== undefined && (!Number.isInteger(priorKeyVersion) || priorKeyVersion < 1)) {
+    throw new Error('options.priorKeyVersion must be a positive integer when supplied.');
+  }
   const resolvedOrigin = resolveOrigin(options.origin);
-  const chunks = chunkRotationHandoffs(handoffs, {
-    maxItems: options.maxItems ?? MAX_ROTATION_HANDOFF_BATCH,
-    maxBytes: options.maxBytes ?? MAX_ROTATION_HANDOFF_BATCH_BYTES,
-  });
+  const maxItems = options.maxItems ?? MAX_ROTATION_HANDOFF_BATCH;
+  const maxBytes = options.maxBytes ?? MAX_ROTATION_HANDOFF_BATCH_BYTES;
+  const chunks = chunkRotationHandoffs(handoffs, { maxItems, maxBytes });
   const batches = [];
   const skippedHandoffs = [];
   const stagedHandoffDigests = [];
   let priorKeyRetained = false;
+  let publisherKeysRewrapped = 0;
   for (const chunk of chunks) {
     const chunkDigests = await Promise.all(
       chunk.map(async h => ({
@@ -679,7 +687,10 @@ export async function pqcSubmitRotationHandoffs(handoffs, options = {}) {
     );
     const { body } = await fetchJson('/api/cloud-auth/rotation-handoffs', {
       method: 'POST',
-      body: { handoffs: chunk },
+      body: {
+        handoffs: chunk,
+        ...(priorKeyVersion !== undefined ? { prior_key_version: priorKeyVersion } : {}),
+      },
       origin: resolvedOrigin,
       fetchFn: options.fetchFn,
       headers: options.headers,
@@ -706,12 +717,58 @@ export async function pqcSubmitRotationHandoffs(handoffs, options = {}) {
     }
     batches.push(body ?? { ok: true, count: chunk.length });
   }
+  if (pubRewraps.length > 0) {
+    // H14: Submit `publisher_key_rewraps` in bounded recovery batch(es) so sole-owner publisher
+    // keys can be recovered even when `handoffs` is empty or volume handoffs were sent separately.
+    const pubChunks = [];
+    let cur = [];
+    let curBytes = 48;
+    const enc = new TextEncoder();
+    for (const item of pubRewraps) {
+      const itemBytes = enc.encode(JSON.stringify(item)).byteLength + 1;
+      if (itemBytes + 48 > maxBytes) {
+        throw new Error(`Single publisher_key_rewrap exceeds max rotation batch size (${maxBytes} bytes).`);
+      }
+      if (cur.length > 0 && (cur.length >= maxItems || curBytes + itemBytes > maxBytes)) {
+        pubChunks.push(cur);
+        cur = [];
+        curBytes = 48;
+      }
+      cur.push(item);
+      curBytes += itemBytes;
+    }
+    if (cur.length > 0) pubChunks.push(cur);
+    for (const pubChunk of pubChunks) {
+      const { body } = await fetchJson('/api/cloud-auth/rotation-handoffs', {
+        method: 'POST',
+        body: {
+          handoffs: [],
+          publisher_key_rewraps: pubChunk,
+          ...(priorKeyVersion !== undefined ? { prior_key_version: priorKeyVersion } : {}),
+        },
+        origin: resolvedOrigin,
+        fetchFn: options.fetchFn,
+        headers: options.headers,
+      });
+      if (body && body.ok === false) {
+        throw new Error(body.error || 'POST /api/cloud-auth/rotation-handoffs publisher key recovery failed.');
+      }
+      if (Number.isInteger(body?.publisher_keys_rewrapped)) {
+        publisherKeysRewrapped += body.publisher_keys_rewrapped;
+      }
+      if (body?.prior_key_retained === true) {
+        priorKeyRetained = true;
+      }
+      batches.push(body ?? { ok: true, publisher_keys_rewrapped: pubChunk.length });
+    }
+  }
   return {
     ok: skippedHandoffs.length === 0,
     batches,
     staged_handoff_digests: stagedHandoffDigests,
     prior_key_retained: priorKeyRetained,
     skipped_handoffs: skippedHandoffs,
+    publisher_keys_rewrapped: publisherKeysRewrapped,
   };
 }
 
@@ -3479,13 +3536,25 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     );
   }
   let callerVolumeHandoffs = null;
+  let callerPublisherKeyRewraps = null;
   let pendingRotationVolumeCount = 0;
+  let pendingRotationPublisherKeyCount = 0;
   if (options.volumeHandoffs !== undefined) {
     if (!Array.isArray(options.volumeHandoffs)) {
       throw new Error('options.volumeHandoffs must be an array when supplied.');
     }
     callerVolumeHandoffs = options.volumeHandoffs;
-  } else {
+  }
+  if (options.publisherKeyRewraps !== undefined) {
+    if (!Array.isArray(options.publisherKeyRewraps)) {
+      throw new Error('options.publisherKeyRewraps must be an array when supplied.');
+    }
+    callerPublisherKeyRewraps = options.publisherKeyRewraps;
+  }
+  // H14: Always pre-flight BOTH encrypted volumes AND wrapped publisher keys whenever either
+  // handoff list was not explicitly provided, so a publisher-only inventory or explicit
+  // `volumeHandoffs` can NEVER bypass the locked-vault guard or skip publisher-key rewraps!
+  if (callerVolumeHandoffs === null || callerPublisherKeyRewraps === null) {
     const { body: rotVolsBody } = await fetchJson('/api/cloud-auth/rotation-volumes', {
       method: 'GET',
       origin: resolvedOrigin,
@@ -3493,32 +3562,55 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
       headers: options.headers,
     });
     if (!rotVolsBody || rotVolsBody.ok !== true || !Array.isArray(rotVolsBody.volumes)) {
-      throw new Error('Failed to load encrypted rotation volumes from /api/cloud-auth/rotation-volumes; refusing identity rotation to protect volume access.');
+      throw new Error('Failed to load encrypted rotation inventory from /api/cloud-auth/rotation-volumes; refusing identity rotation to protect volume and publisher key access.');
     }
-    for (const v of rotVolsBody.volumes) {
-      if (!v || typeof v !== 'object') {
-        throw new Error('Malformed volume snapshot returned for identity rotation handoff.');
+    if (rotVolsBody.publisher_keys !== undefined && !Array.isArray(rotVolsBody.publisher_keys)) {
+      throw new Error('Malformed publisher_keys inventory returned by /api/cloud-auth/rotation-volumes; refusing identity rotation to protect publisher key access.');
+    }
+    if (callerVolumeHandoffs === null) {
+      for (const v of rotVolsBody.volumes) {
+        if (!v || typeof v !== 'object') {
+          throw new Error('Malformed volume snapshot returned for identity rotation handoff.');
+        }
+        if (v.populated === false) continue;
+        if (v.meta?.mode === 'public_unencrypted') continue;
+        pendingRotationVolumeCount += 1;
       }
-      if (v.populated === false) continue;
-      if (v.meta?.mode === 'public_unencrypted') continue;
-      pendingRotationVolumeCount += 1;
+    }
+    if (callerPublisherKeyRewraps === null && Array.isArray(rotVolsBody.publisher_keys)) {
+      for (const pk of rotVolsBody.publisher_keys) {
+        if (!pk || typeof pk !== 'object') {
+          throw new Error('Malformed publisher key entry returned for identity rotation handoff.');
+        }
+        pendingRotationPublisherKeyCount += 1;
+      }
     }
   }
 
   return withVaultWorkerPort(options, async (port, { ephemeral }) => {
     let skipHandoffsDueToLockedOptIn = false;
     let vaultUnlocked = false;
-    if (callerVolumeHandoffs === null) {
+    const needWorkerPrep = callerVolumeHandoffs === null || callerPublisherKeyRewraps === null;
+    if (needWorkerPrep) {
       if (port) {
         const curVaultStatus = await port.request('vault_status', {});
         vaultUnlocked = curVaultStatus?.unlocked === true;
       }
-      if (pendingRotationVolumeCount > 0) {
+      const totalPending = pendingRotationVolumeCount + pendingRotationPublisherKeyCount;
+      if (totalPending > 0) {
+        const descParts = [];
+        if (pendingRotationVolumeCount > 0) {
+          descParts.push(`${pendingRotationVolumeCount} populated encrypted personal volume(s)`);
+        }
+        if (pendingRotationPublisherKeyCount > 0) {
+          descParts.push(`${pendingRotationPublisherKeyCount} wrapped organization publisher key(s)`);
+        }
+        const desc = descParts.join(' and ');
         if (!port) {
           if (!allowUnmigrated) {
             throw Object.assign(
               new Error(
-                `Cannot rotate identity: ${pendingRotationVolumeCount} populated encrypted personal volume(s) require key handoff, but no unlocked vault Worker is available. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
+                `Cannot rotate identity: ${desc} require key handoff, but no unlocked vault Worker is available. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
               ),
               { code: 'vault_locked', errno: 'EACCES' },
             );
@@ -3528,7 +3620,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
           if (!allowUnmigrated) {
             throw Object.assign(
               new Error(
-                `Cannot rotate identity: vault is locked and ${pendingRotationVolumeCount} populated encrypted personal volume(s) require key handoff. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
+                `Cannot rotate identity: vault is locked and ${desc} require key handoff. Unlock your vault first (or pass allowUnmigratedPersonalVolumes: true to skip migration).`,
               ),
               { code: 'vault_locked', errno: 'EACCES' },
             );
@@ -3579,13 +3671,13 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     }
 
     let volumeHandoffs = callerVolumeHandoffs ?? [];
-    let publisherKeyRewraps = [];
-    if (callerVolumeHandoffs === null && port && vaultUnlocked && !skipHandoffsDueToLockedOptIn) {
+    let publisherKeyRewraps = callerPublisherKeyRewraps ?? [];
+    if (needWorkerPrep && port && vaultUnlocked && !skipHandoffsDueToLockedOptIn) {
       try {
-        // Security invariant (Wave E Round-3 + Phase 2 #133): pass ONLY `stageId`, `expectedEpoch`,
-        // and optional `expectedNewKemPkB64` assertion. The vault Worker fetches
-        // `/api/cloud-auth/rotation-volumes` directly over same-origin GET and prepares both
-        // `volume_handoffs` and `publisher_key_rewraps` inside the isolated Worker!
+        // Security invariant (Wave E Round-3 + Phase 2 #133 + H14): pass ONLY `stageId`,
+        // `expectedEpoch`, and optional `expectedNewKemPkB64` assertion. Even when explicit
+        // `options.volumeHandoffs` is passed, still prepare `publisher_key_rewraps` inside the
+        // vault Worker unless `options.publisherKeyRewraps` was also explicitly provided!
         const handoffResp = await port.request('vault_prepare_volume_handoffs', {
           stageId,
           expectedEpoch: stagedEpoch,
@@ -3598,12 +3690,16 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
         ) {
           throw new Error('vault_prepare_volume_handoffs returned an invalid response.');
         }
-        volumeHandoffs = handoffResp.volume_handoffs;
-        publisherKeyRewraps = handoffResp.publisher_key_rewraps ?? [];
+        if (callerVolumeHandoffs === null) {
+          volumeHandoffs = handoffResp.volume_handoffs;
+        }
+        if (callerPublisherKeyRewraps === null) {
+          publisherKeyRewraps = handoffResp.publisher_key_rewraps ?? [];
+        }
       } catch (err) {
         if (err?.code === 'vault_locked' && allowUnmigrated) {
-          volumeHandoffs = [];
-          publisherKeyRewraps = [];
+          volumeHandoffs = callerVolumeHandoffs ?? [];
+          publisherKeyRewraps = callerPublisherKeyRewraps ?? [];
         } else {
           if (port && stageId) {
             await port.request('vault_discard_staged', { stageId }).catch(() => {});
@@ -3876,19 +3972,21 @@ export async function pqcSignSaJwt(privateJwk, payload, options = {}) {
  * - `custodyMode: "offline_ci"`: returns one-time `offline_bundle_b64` for local `0600` CI export.
  */
 export async function pqcGeneratePublisherKey(
-  { publisherKeyId, ownerId, keyVersion = 1, custodyMode = 'wrapped', recipients = [] } = {},
+  { orgSlug, slug, publisherKeyId, custodyMode = 'wrapped', rotate } = {},
   options = {},
 ) {
   if (custodyMode !== 'wrapped' && custodyMode !== 'offline_ci') {
     throw new Error('custodyMode must be "wrapped" or "offline_ci".');
   }
   if (options.kernelPort?.request) {
+    // B1 invariant: NEVER forward page-supplied `recipients`, `ownerId`, or `keyVersion`;
+    // the vault Worker fetches active org owners and registers the key directly.
     return await options.kernelPort.request('vault_generate_publisher_key', {
-      publisherKeyId,
-      ownerId,
-      keyVersion,
+      orgSlug,
+      ...(slug !== undefined ? { slug } : {}),
+      ...(publisherKeyId !== undefined ? { publisherKeyId } : {}),
       custodyMode,
-      recipients,
+      ...(rotate !== undefined ? { rotate } : {}),
     });
   }
   if (custodyMode === 'offline_ci') {

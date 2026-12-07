@@ -454,7 +454,7 @@ pub(crate) async fn page_sys_batch_with_session(
     batch: Batch,
     fs_session: Option<(&str, &str)>,
 ) -> vfs::Result<Vec<Return>> {
-    page_batch_target(batch, fs_session, None, None).await
+    page_batch_target(batch, fs_session, None, None, None).await
 }
 
 pub(crate) async fn page_batch_target(
@@ -462,6 +462,7 @@ pub(crate) async fn page_batch_target(
     fs_session: Option<(&str, &str)>,
     target: Option<PageTarget>,
     fd_epoch: Option<&str>,
+    sysroot: Option<(&str, u64)>,
 ) -> vfs::Result<Vec<Return>> {
     let (global, post) = installed("pageSysPost")?;
     let body = serde_json::to_string(&batch).map_err(|_| Errno::EIO)?;
@@ -474,6 +475,19 @@ pub(crate) async fn page_batch_target(
     if let Some(epoch) = fd_epoch {
         js_sys::Reflect::set(&headers, &"X-Fd-Epoch".into(), &epoch.into())
             .map_err(|_| Errno::EIO)?;
+    }
+    if let Some((sr_id, claim_gen)) = sysroot {
+        if claim_gen == 0 {
+            return Err(Errno::EINVAL);
+        }
+        js_sys::Reflect::set(&headers, &"X-OS-Sysroot".into(), &sr_id.into())
+            .map_err(|_| Errno::EIO)?;
+        js_sys::Reflect::set(
+            &headers,
+            &"X-OS-Sysroot-Generation".into(),
+            &claim_gen.to_string().into(),
+        )
+        .map_err(|_| Errno::EIO)?;
     }
     let answer = post
         .call2(&global, &body.into(), &headers)
@@ -489,6 +503,8 @@ pub(crate) async fn page_batch_target(
 pub(crate) struct AuthorityPageFd {
     pub(crate) fd: u32,
     pub(crate) fd_epoch: String,
+    #[serde(skip)]
+    pub(crate) sysroot: Option<(String, u64)>,
 }
 
 impl AuthorityPageFd {
@@ -504,6 +520,7 @@ impl AuthorityPageFd {
             None,
             None,
             Some(&self.fd_epoch),
+            self.sysroot.as_ref().map(|(s, g)| (s.as_str(), *g)),
         )
         .await?
         .pop()

@@ -123,7 +123,9 @@
     errors: {},
   };
   let lastSignedInCloudKey = null;
+  let inviteScopeEpoch = 0;
   function clearTransientInviteSecret() {
+    inviteScopeEpoch += 1;
     lastCreatedInviteToken = '';
     const tokBox = root.querySelector('[data-iam-link-token-box]');
     const tokVal = root.querySelector('[data-iam-link-token-val]');
@@ -941,7 +943,7 @@
       iamSrSlug = '';
       pendingDeleteOrgSlug = null;
       pendingRevokePkId = null;
-      lastCreatedInviteToken = '';
+      clearTransientInviteSecret();
     }
 
     const nss = (Array.isArray(ctx.namespaces) ? ctx.namespaces : []).filter(n => n.org_id === org.id);
@@ -2769,6 +2771,7 @@
       showCreateForm = false;
       showForkForm = false;
       pendingDeleteClaimId = null;
+      clearTransientInviteSecret();
       richContext = null;
       richContextKey = null;
       send({ t: 'cloud_sign_out' });
@@ -3258,6 +3261,9 @@
       if (resp.status >= 200 && resp.status < 300) {
         if (slugInp) slugInp.value = '';
         if (nameInp) nameInp.value = '';
+        pendingDeleteOrgSlug = null;
+        pendingRevokePkId = null;
+        clearTransientInviteSecret();
         iamOrgSlug = slug;
         selectedOrgSlug = slug;
         iamLoadedOrg = null;
@@ -3311,6 +3317,9 @@
       const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(leaving)}/leave`, {});
       if (resp.status >= 200 && resp.status < 300) {
         showToast('notice', `Left organization "${leaving}".`);
+        pendingDeleteOrgSlug = null;
+        pendingRevokePkId = null;
+        clearTransientInviteSecret();
         iamOrgSlug = null;
         iamLoadedOrg = null;
         send({ t: 'refresh' });
@@ -3333,6 +3342,9 @@
       const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${encodeURIComponent(slug)}`);
       if (resp.status >= 200 && resp.status < 300) {
         showToast('notice', `Deleted organization "${slug}".`);
+        pendingDeleteOrgSlug = null;
+        pendingRevokePkId = null;
+        clearTransientInviteSecret();
         iamOrgSlug = null;
         selectedOrgSlug = null;
         iamLoadedOrg = null;
@@ -3422,16 +3434,28 @@
       return;
     }
     if (e.target.closest('[data-iam-link-create]') && iamOrgSlug) {
+      const reqOrg = iamOrgSlug;
+      const reqAcct = lastSignedInCloudKey;
+      const reqEpoch = inviteScopeEpoch;
       const role = root.querySelector('[data-iam-link-role]')?.value || 'member';
       const ttl_secs = Number(root.querySelector('[data-iam-link-ttl]')?.value || 86400);
       const max_uses = Math.max(1, Number(root.querySelector('[data-iam-link-max-uses]')?.value || 5));
-      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/invite-links`, {
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(reqOrg)}/invite-links`, {
         role, ttl_secs, max_uses,
       });
+      // H22: Reject late in-flight invite-link responses if org, account, or sign-in scope changed!
+      if (
+        inviteScopeEpoch !== reqEpoch
+        || iamOrgSlug !== reqOrg
+        || lastSignedInCloudKey !== reqAcct
+        || !state?.cloud?.signed_in
+      ) {
+        return;
+      }
       if (resp.status >= 200 && resp.status < 300) {
         lastCreatedInviteToken = String(resp.body?.token || '');
         showToast('notice', `Created revocable invite link (${role}, max ${max_uses} uses). Copy the one-time token now.`);
-        void loadIamOrgData(iamOrgSlug);
+        void loadIamOrgData(reqOrg);
       } else {
         showToast('error', resp.body?.error || `Create invite link failed (HTTP ${resp.status})`);
       }

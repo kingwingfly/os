@@ -1319,11 +1319,13 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
     assert.equal(isValidCloudApiPortalPath(bad), false, `expected rejected: ${bad}`);
   }
 
-  const [bridgeSrc, settingsCss, settingsHtml, settingsJs, mountsHtml, mountsJs, portalRs] = await Promise.all([
+  const [bridgeSrc, clientSrc, settingsCss, settingsHtml, settingsJs, settingsBinRs, mountsHtml, mountsJs, portalRs] = await Promise.all([
     readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/settings/settings.css', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+    readFile(new URL('../crates/services/src/bin/settings.rs', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/mounts/index.html', import.meta.url), 'utf8'),
     readFile(new URL('../web/gui/mounts/mounts.js', import.meta.url), 'utf8'),
     readFile(new URL('../crates/gui-proto/src/portal.rs', import.meta.url), 'utf8'),
@@ -1331,13 +1333,29 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
 
   // #987 polish nit #1: signed-out regStatus probe omits ambient cookies.
   assert.match(bridgeSrc, /const opts = \{ cache: 'no-store', credentials: 'omit' \};/);
-  // CloudApi + vault-brokered portal dispatch present in compat-bridge.js.
+  // CloudApi + vault-brokered portal dispatch present in compat-bridge.js (B2/B3).
   for (const act of ['cloud_api', 'cloud_sudo', 'generate_publisher_key', 'rewrap_publisher_key', 'approve_dek_request', 'rotate_volume_dek']) {
     assert.ok(bridgeSrc.includes(`action.action === '${act}'`), `missing compat-bridge handler for ${act}`);
   }
   assert.ok(bridgeSrc.includes("status: 'cloud_api_result'") && bridgeSrc.includes('http_status: httpStatus'));
-  assert.ok(bridgeSrc.includes("credentials: 'same-origin'"));
-  assert.ok(bridgeSrc.includes("redirect: 'error'"), 'CloudApi fetch must reject redirects');
+  const cloudApiBlockStart = bridgeSrc.indexOf("if (action.action === 'cloud_api')");
+  const cloudApiBlockEnd = bridgeSrc.indexOf("if (action.action === 'generate_publisher_key')", cloudApiBlockStart);
+  const cloudApiBlock = bridgeSrc.slice(cloudApiBlockStart, cloudApiBlockEnd);
+  assert.ok(cloudApiBlock.includes("kernelCall('portal_cloud_api'"), 'CloudApi must dispatch via kernel Worker portal_cloud_api bridge');
+  assert.ok(!cloudApiBlock.includes('/api/cloud-auth/status'), 'B3: compat-bridge CloudApi must not rely on split GET /api/cloud-auth/status probe');
+  assert.ok(!cloudApiBlock.includes('await fetch('), 'B2: compat-bridge CloudApi must not call uncredentialed page fetch directly');
+  assert.ok(bridgeSrc.includes('portalRequest: request_id'), 'compat-bridge must bind portal vault actions to live portalRequest');
+  // B2/B3 kernel Worker assertions: scoped X-Process-Token + X-OS-Instance + X-OS-Expected-Uid + cloudAccess on all cloud account actions.
+  assert.ok(clientSrc.includes("case 'portal_cloud_api':"));
+  assert.ok(clientSrc.includes("'X-Process-Token': minted.token"));
+  assert.ok(clientSrc.includes("'X-OS-Instance': minted.instance_id"));
+  assert.ok(clientSrc.includes("reqHeaders['X-OS-Expected-Uid'] = String(expectedUid)"));
+  assert.ok(clientSrc.includes("credentials: 'same-origin'") && clientSrc.includes("redirect: 'error'"));
+  assert.ok(clientSrc.includes('accountActionRequiresCloudAccess(action) && !portal.cloudAccess'));
+  assert.ok(settingsBinRs.includes('SaKeyProbeStart') && settingsBinRs.includes('initial_expected_uid'));
+  // H22: monotonic inviteScopeEpoch rejects late in-flight invite-link responses & org create clears token.
+  assert.ok(settingsJs.includes('let inviteScopeEpoch = 0;'));
+  assert.ok(settingsJs.includes('inviteScopeEpoch !== reqEpoch'));
   assert.ok(settingsJs.includes('target_slug: newSlug'), 'Settings fork must send target_slug');
   assert.ok(portalRs.includes('expected_uid: Option<u32>'), 'CloudApi portal action must carry optional expected_uid');
 

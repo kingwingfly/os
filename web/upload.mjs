@@ -38,7 +38,7 @@ const CLIENT_PAGE_FD_BASE = 0x40000000;
 
 // pwrite(2) of chunk `index`, as an XMLHttpRequest for remote authority uploads (which reports
 // progress and stops when asked) or intercepted `fetch` for client-mounted filesystems.
-function send({ fd, fd_epoch }, index, blob, sha384, requests) {
+function send({ fd, fd_epoch, sysroot_id, claim_generation }, index, blob, sha384, requests) {
   if (fd >= CLIENT_PAGE_FD_BASE) {
     const controller = new AbortController();
     const handle = { abort: () => controller.abort() };
@@ -66,6 +66,10 @@ function send({ fd, fd_epoch }, index, blob, sha384, requests) {
     xhr.open('PUT', `/api/pwrite?fd=${fd}&index=${index}`);
     xhr.setRequestHeader('X-Chunk-SHA384', sha384);
     if (fd_epoch) xhr.setRequestHeader('X-Fd-Epoch', fd_epoch);
+    if (sysroot_id && claim_generation) {
+      xhr.setRequestHeader('X-OS-Sysroot', String(sysroot_id));
+      xhr.setRequestHeader('X-OS-Sysroot-Generation', String(claim_generation));
+    }
     const done = () => requests.delete(xhr);
     xhr.onload = () => {
       done();

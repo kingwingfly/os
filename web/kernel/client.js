@@ -995,6 +995,48 @@ const vaultHost = createVaultHost({
   getKernelCloudIdentity: () => {
     try { return kernel ? JSON.parse(kernel.cloud_status()) : null; } catch { return null; }
   },
+  getCloudAuthHeaders: async ({ kind, pid, expectedUid, volumeId, forceRefresh }) => {
+    if (!kernel || typeof kernel.cloud_mint_portal_auth !== 'function') {
+      throw Object.assign(new Error('Kernel portal auth bridge is unavailable.'), { errno: 'ENOSYS' });
+    }
+    const raw = await kernel.cloud_mint_portal_auth(
+      String(kind || 'cloud_control'),
+      Number.isInteger(pid) ? pid >>> 0 : undefined,
+      Number.isInteger(expectedUid) && expectedUid >= 0 ? expectedUid >>> 0 : undefined,
+      typeof volumeId === 'string' && volumeId ? volumeId : undefined,
+      Boolean(forceRefresh),
+    );
+    const minted = JSON.parse(raw);
+    if (!minted || minted.ok !== true) {
+      const status = Number.isInteger(minted?.status) ? minted.status : 403;
+      const errMsg = typeof minted?.error === 'string' && minted.error
+        ? minted.error
+        : 'Failed to mint scoped process credential.';
+      const err = new Error(errMsg);
+      err.status = status;
+      err.code = status === 409 ? 'cloud_session_changed' : (minted?.code || 'auth_mint_failed');
+      err.errno = status === 409 ? 'ESTALE' : (minted?.errno || 'EACCES');
+      throw err;
+    }
+    const headers = {
+      'X-Process-Token': minted.token,
+      'X-OS-Instance': minted.instance_id,
+    };
+    const boundUid = Number.isInteger(expectedUid) && expectedUid >= 0
+      ? expectedUid
+      : (Number.isInteger(minted.uid) && minted.uid >= 0 ? minted.uid : null);
+    if (boundUid !== null) {
+      headers['X-OS-Expected-Uid'] = String(boundUid);
+    }
+    return {
+      headers,
+      release: minted.ephemeral && typeof kernel?.cloud_release_portal_token === 'function'
+        ? async () => {
+            try { await kernel.cloud_release_portal_token(minted.token); } catch {}
+          }
+        : undefined,
+    };
+  },
   onVaultLocked: () => {
     // Wave E: Synchronously drop & zeroize cached remote volume DEKs and keyrings in client-kernel
     // whenever the vault locks, logs out, switches users, rotates identity, or powers off.
@@ -2599,6 +2641,14 @@ self.openWindowMountTransport = (kind, options = {}) => {
     broadcast({ v: VERSION, type: 'event', event: 'mount-transport-open', value: { id, kind, p2p: options.p2p !== false } });
   });
 };
+const ACCOUNT_LOCAL_ONLY_ACTIONS = new Set(['status', 'switch_local_user', 'open_mounts']);
+function accountActionRequiresCloudAccess(action) {
+  const name = action?.action;
+  if (ACCOUNT_LOCAL_ONLY_ACTIONS.has(name)) return false;
+  // Allow aborting/purging a pending local SA key dialog if cloud access was dropped mid-flight.
+  if (name === 'finalize_sa_key' && action?.committed === false) return false;
+  return true;
+}
 function portalAuthorized(kind, binding) {
   if (kind === 'mounts') return binding.isMounts === true;
   if (kind === 'account' || kind === 'desktop') return binding.isSettings === true;
@@ -2609,8 +2659,11 @@ function portalMatchesLive(portal) {
   try {
     const b = bindingFor(portal.surface), live = login.current().session;
     const job = guiJobs.get(b.pid);
+    const cloudOk = portal.kind !== 'account'
+      || !accountActionRequiresCloudAccess(portal.action)
+      || Boolean(b.cloudAccess);
     return b.pid === portal.pid && b.endpoint === portal.endpoint && b.uid === live.uid &&
-      portalAuthorized(portal.kind, b) && b.session === live.id && b.loginGeneration === live.generation &&
+      portalAuthorized(portal.kind, b) && cloudOk && b.session === live.id && b.loginGeneration === live.generation &&
       (!job || job.session === portal.session);
   } catch { return false; }
 }
@@ -3077,7 +3130,7 @@ self.onGuiDisplayCmd = raw => {
     guiPortals.set(portal.request, portal);
     const forbidden = !portalAuthorized(kind, portal)
       || (kind === 'mounts' && Boolean(action?.cloud) && !portal.cloudAccess)
-      || (kind === 'account' && action?.action === 'cloud_api' && !portal.cloudAccess);
+      || (kind === 'account' && accountActionRequiresCloudAccess(action) && !portal.cloudAccess);
     if (forbidden || !currentPortal(portal)) {
       const customResp = forbidden && kind === 'account' && action?.action === 'cloud_api'
         ? {
@@ -4619,6 +4672,190 @@ async function dispatch(message, host, tab, internal = false) {
       zeroizeVaultCustody({ broadcastType: 'vault-logout' });
       return JSON.parse(await kernel.revoke_cloud_tokens_only());
     }
+    case 'portal_cloud_api': {
+      // B2 & B3: Dispatch AccountPortal Cloud API requests strictly inside the kernel Worker
+      // using the live surface PID's scoped `X-Process-Token` + `X-OS-Instance` and atomic
+      // `X-OS-Expected-Uid` binding (never leaking raw process tokens to page JS or falling back
+      // to uncredentialed browser-cookie scope).
+      const reqId = args?.portalRequest;
+      const portal = Number.isInteger(reqId) ? guiPortals.get(reqId) : null;
+      if (!portal || portal.kind !== 'account' || !portal.cloudAccess || !currentPortal(portal)) {
+        return { http_status: 403, body_json: JSON.stringify({ error: 'Permission denied.' }) };
+      }
+      const method = typeof args?.method === 'string' ? args.method : '';
+      const path = typeof args?.path === 'string' ? args.path : '';
+      const bodyJson = args?.bodyJson === undefined || args?.bodyJson === null ? null : args.bodyJson;
+      const expectedUid = args?.expectedUid === undefined || args?.expectedUid === null ? null : args.expectedUid;
+      const pAct = portal.action;
+      const matchesCloudApi = pAct?.action === 'cloud_api'
+        && pAct.method === method
+        && pAct.path === path
+        && (pAct.body_json ?? null) === bodyJson
+        && (pAct.expected_uid ?? null) === expectedUid;
+      const matchesRewrapList = pAct?.action === 'rewrap_publisher_key'
+        && method === 'GET'
+        && bodyJson === null
+        && expectedUid === null
+        && typeof pAct.org_slug === 'string'
+        && pAct.org_slug.length > 0
+        && path === `/api/cloud/orgs/${encodeURIComponent(pAct.org_slug.trim())}/publisher-keys`;
+      if (!matchesCloudApi && !matchesRewrapList) {
+        return { http_status: 403, body_json: JSON.stringify({ error: 'Portal request mismatch.' }) };
+      }
+      const MAX_PATH_BYTES = 1024;
+      const MAX_REQ_BYTES = 256 * 1024;
+      const MAX_RESP_BYTES = 512 * 1024;
+      const enc = new TextEncoder();
+      const qIdx = path.indexOf('?');
+      const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+      const pathOk = typeof path === 'string'
+        && path.startsWith('/')
+        && enc.encode(path).length <= MAX_PATH_BYTES
+        && !/[\x00-\x20\x7f\\#]/.test(path)
+        && !pathname.includes('..')
+        && !pathname.includes('//')
+        && !/%(2e|2f|5c|00)/i.test(pathname)
+        && (
+          pathname === '/api/cloud'
+          || pathname.startsWith('/api/cloud/')
+          || pathname === '/api/volumes/members-keys'
+          || /^\/api\/volumes\/[A-Za-z0-9._-]{1,128}\/dek-requests(?:\/[A-Za-z0-9._-]{1,128}(?:\/(?:approve|deny))?)?$/.test(pathname)
+        );
+      if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || !pathOk) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid Cloud API method or path.' }) };
+      }
+      if (method === 'GET' && bodyJson !== null) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'GET requests cannot carry a body.' }) };
+      }
+      if (bodyJson !== null && (typeof bodyJson !== 'string' || bodyJson.includes('\0') || enc.encode(bodyJson).length > MAX_REQ_BYTES)) {
+        return { http_status: 413, body_json: JSON.stringify({ error: 'Cloud API request body is invalid or exceeds limit.' }) };
+      }
+      if (expectedUid !== null && (!Number.isInteger(expectedUid) || expectedUid < 0 || expectedUid > 0xffffffff)) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid expected_uid on Cloud API request.' }) };
+      }
+      const readBounded = async response => {
+        if (response?.body && typeof response.body.getReader === 'function') {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let total = 0;
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength) {
+                total += value.byteLength;
+                if (total > MAX_RESP_BYTES) {
+                  await reader.cancel().catch(() => {});
+                  return { tooLarge: true, text: '' };
+                }
+                chunks.push(value);
+              }
+            }
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) {
+            merged.set(c, off);
+            off += c.byteLength;
+          }
+          return { tooLarge: false, text: new TextDecoder().decode(merged) };
+        }
+        const raw = await response.text();
+        if (enc.encode(raw).length > MAX_RESP_BYTES) {
+          return { tooLarge: true, text: '' };
+        }
+        return { tooLarge: false, text: raw };
+      };
+      try {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!currentPortal(portal)) {
+            return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
+          }
+          const mintRaw = await kernel.cloud_mint_portal_auth(
+            'cloud_control',
+            portal.pid >>> 0,
+            expectedUid !== null ? expectedUid >>> 0 : undefined,
+            undefined,
+            attempt > 0,
+          );
+          const minted = JSON.parse(mintRaw);
+          if (!minted || minted.ok !== true) {
+            const st = Number.isInteger(minted?.status) ? minted.status : 403;
+            return {
+              http_status: st,
+              body_json: JSON.stringify({ error: minted?.error || 'Permission denied.' }),
+            };
+          }
+          const beforeUid = Number.isInteger(minted.uid) ? minted.uid : null;
+          const reqHeaders = {
+            Accept: 'application/json',
+            'X-Process-Token': minted.token,
+            'X-OS-Instance': minted.instance_id,
+          };
+          if (expectedUid !== null) {
+            reqHeaders['X-OS-Expected-Uid'] = String(expectedUid);
+          }
+          const fetchOpts = {
+            method,
+            credentials: 'same-origin',
+            redirect: 'error',
+            cache: 'no-store',
+            headers: reqHeaders,
+          };
+          if (bodyJson !== null) {
+            reqHeaders['Content-Type'] = 'application/json';
+            fetchOpts.body = bodyJson;
+          }
+          const resp = await fetch(path, fetchOpts);
+          if (!currentPortal(portal)) {
+            return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
+          }
+          if (resp.status >= 300 && resp.status < 400) {
+            return { http_status: 502, body_json: JSON.stringify({ error: 'Upstream Cloud API redirect rejected.' }) };
+          }
+          const read = await readBounded(resp);
+          if (read.tooLarge) {
+            return { http_status: 502, body_json: JSON.stringify({ error: 'Upstream response exceeded Cloud API portal limit.' }) };
+          }
+          let afterCloud = null;
+          try { afterCloud = JSON.parse(kernel.cloud_status()); } catch {}
+          const afterUid = afterCloud?.signed_in && typeof afterCloud.cloud_uid === 'number'
+            ? afterCloud.cloud_uid
+            : null;
+          if (
+            !currentPortal(portal)
+            || (expectedUid !== null && afterUid !== expectedUid)
+            || (expectedUid === null && beforeUid !== null && afterUid !== beforeUid)
+          ) {
+            return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
+          }
+          const trimmed = read.text.trim();
+          let outBody = trimmed ? read.text : '{}';
+          let httpStatus = resp.status;
+          let parsedErr = null;
+          try {
+            const p = JSON.parse(outBody);
+            if (typeof p?.error === 'string') parsedErr = p.error;
+          } catch {
+            if (httpStatus >= 200 && httpStatus < 300) {
+              httpStatus = 502;
+              outBody = JSON.stringify({ error: 'Upstream Cloud API returned malformed JSON.' });
+            } else {
+              outBody = JSON.stringify({ error: read.text.slice(0, 512) || `HTTP ${httpStatus}` });
+            }
+          }
+          if (attempt === 0 && httpStatus === 401 && parsedErr && /policy epoch is stale/i.test(parsedErr)) {
+            continue;
+          }
+          return { http_status: httpStatus, body_json: outBody };
+        }
+        return { http_status: 401, body_json: JSON.stringify({ error: 'Service credential policy epoch is stale.' }) };
+      } catch (err) {
+        return { http_status: 502, body_json: JSON.stringify({ error: String(err?.message ?? err ?? 'Cloud API request failed.') }) };
+      }
+    }
     case 'attach_cloud_sysroot': {
       const payload = typeof args === 'string' ? args : JSON.stringify(args ?? {});
       return JSON.parse(await kernel.attach_cloud_sysroot(payload));
@@ -5137,7 +5374,30 @@ async function handle(port, message) {
       }
     }
     if (VAULT_RPCS.has(message.type)) {
-      const value = await vaultHost.handleRpc(message.type, message.args ?? {});
+      const rawArgs = message.args && typeof message.args === 'object' && !Array.isArray(message.args)
+        ? message.args
+        : (message.args ?? {});
+      let cleanArgs = rawArgs;
+      let internalCtx = null;
+      if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) && '__portalRequest' in rawArgs) {
+        const { __portalRequest: portalReqId, ...rest } = rawArgs;
+        cleanArgs = rest;
+        const portal = Number.isInteger(portalReqId) ? guiPortals.get(portalReqId) : null;
+        const pAction = portal?.action?.action;
+        const actionMatchesRpc = (pAction === 'generate_publisher_key' && message.type === 'vault_generate_publisher_key')
+          || (pAction === 'rewrap_publisher_key' && (
+            message.type === 'vault_rewrap_publisher_key'
+            || (message.type === 'vault_generate_publisher_key' && rest?.custodyMode === 'offline_ci' && rest?.rotate === true)
+          ))
+          || (pAction === 'approve_dek_request' && message.type === 'vault_approve_dek_request')
+          || (pAction === 'rotate_volume_dek' && message.type === 'vault_rotate_volume_dek');
+        if (!portal || portal.kind !== 'account' || !portal.cloudAccess || !currentPortal(portal) || !actionMatchesRpc) {
+          const err = Object.assign(new Error('Account portal request is unauthorized or expired.'), { errno: 'EACCES' });
+          throw err;
+        }
+        internalCtx = { pid: portal.pid };
+      }
+      const value = await vaultHost.handleRpc(message.type, cleanArgs, internalCtx);
       port.postMessage({ v: VERSION, id: message.id, ok: value });
       return;
     }

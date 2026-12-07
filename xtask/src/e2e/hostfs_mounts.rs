@@ -13,7 +13,7 @@
 
 use super::SuiteContext;
 use super::common::{
-    ExecOpts, POLL, READY, api_cloudfs_mkdirp, api_cloudfs_put,
+    ExecOpts, NamedCloudfsClaim, POLL, READY, api_cloudfs_mkdirp, api_cloudfs_put,
     api_create_personal_cloudfs_claim, api_delete_cloudfs_claim, api_register_user,
     attach_cloudfs_claim, cloud_sign_in, exec_cmd, exec_cmd_ok, exec_sh, files_frame, mounts_frame,
     no_exceptions, page_call, page_errno, page_get_text, page_sys, run_terminal, terminal_frame,
@@ -3118,8 +3118,12 @@ fn write_opfs_workspace_file(page: &Page<'_>, name: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 
-fn cloud_api_sys(client: &mut HttpClient, calls: Value) -> Result<Vec<Value>> {
-    let resp = client.post_json("/api/sys", &[], &json!({ "calls": calls }))?;
+fn cloud_api_sys_headers(
+    client: &mut HttpClient,
+    headers: &[(&str, &str)],
+    calls: Value,
+) -> Result<Vec<Value>> {
+    let resp = client.post_json("/api/sys", headers, &json!({ "calls": calls }))?;
     if !resp.ok() {
         return Err(CdpError::Message(format!(
             "cloud /api/sys failed ({}): {}",
@@ -3132,6 +3136,10 @@ fn cloud_api_sys(client: &mut HttpClient, calls: Value) -> Result<Vec<Value>> {
         .as_array()
         .cloned()
         .ok_or_else(|| CdpError::Message(format!("cloud /api/sys missing results: {json}")))
+}
+
+fn cloud_api_sys(client: &mut HttpClient, calls: Value) -> Result<Vec<Value>> {
+    cloud_api_sys_headers(client, &[], calls)
 }
 
 fn cloud_api_mkdirp(client: &mut HttpClient, path: &str) -> Result<()> {
@@ -3201,18 +3209,22 @@ fn cloud_api_put(
     Ok(Ok(closed[0]["ok"].clone()))
 }
 
-fn cloud_api_rmrf(client: &mut HttpClient, path: &str) -> Result<Option<String>> {
-    let found = cloud_api_sys(client, json!([{"lstat": {"path": path}}]))?;
+fn cloud_api_rmrf_headers(
+    client: &mut HttpClient,
+    headers: &[(&str, &str)],
+    path: &str,
+) -> Result<Option<String>> {
+    let found = cloud_api_sys_headers(client, headers, json!([{"lstat": {"path": path}}]))?;
     if let Some(err) = found[0].get("err") {
         let errno = err["errno"].as_str().unwrap_or_default();
         return Ok((errno != "ENOENT").then(|| errno.to_owned()));
     }
     let mode = found[0]["ok"]["mode"].as_u64().unwrap_or(0);
     if (mode & 0o170000) != 0o040000 {
-        let res = cloud_api_sys(client, json!([{"unlink": {"path": path}}]))?;
+        let res = cloud_api_sys_headers(client, headers, json!([{"unlink": {"path": path}}]))?;
         return Ok(res[0].get("err").and_then(|e| e["errno"].as_str()).map(str::to_owned));
     }
-    let listed = cloud_api_sys(client, json!([{"getdents": {"path": path}}]))?;
+    let listed = cloud_api_sys_headers(client, headers, json!([{"getdents": {"path": path}}]))?;
     if let Some(err) = listed[0].get("err") {
         return Ok(err["errno"].as_str().map(str::to_owned));
     }
@@ -3220,14 +3232,31 @@ fn cloud_api_rmrf(client: &mut HttpClient, path: &str) -> Result<Option<String>>
     if let Some(entries) = listed[0]["ok"].as_array() {
         for entry in entries {
             if let Some(name) = entry["name"].as_str()
-                && let Some(err) = cloud_api_rmrf(client, &format!("{base}/{name}"))?
+                && let Some(err) = cloud_api_rmrf_headers(client, headers, &format!("{base}/{name}"))?
             {
                 return Ok(Some(err));
             }
         }
     }
-    let res = cloud_api_sys(client, json!([{"rmdir": {"path": path}}]))?;
+    let res = cloud_api_sys_headers(client, headers, json!([{"rmdir": {"path": path}}]))?;
     Ok(res[0].get("err").and_then(|e| e["errno"].as_str()).map(str::to_owned))
+}
+
+fn cloud_api_rmrf(client: &mut HttpClient, path: &str) -> Result<Option<String>> {
+    cloud_api_rmrf_headers(client, &[], path)
+}
+
+fn cloud_api_rmrf_on_claim(
+    client: &mut HttpClient,
+    claim: &NamedCloudfsClaim,
+    path: &str,
+) -> Result<Option<String>> {
+    let gen_str = claim.gen_string();
+    let hdrs = [
+        ("X-OS-Sysroot", claim.sysroot_id.as_str()),
+        ("X-OS-Sysroot-Generation", gen_str.as_str()),
+    ];
+    cloud_api_rmrf_headers(client, &hdrs, path)
 }
 
 fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
@@ -3768,7 +3797,11 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
                     POLL,
                     "[...document.querySelectorAll('.files .filename')].some(e => (e.textContent || '').includes('big.log'))",
                 )?;
-                let rm_res = cloud_api_rmrf(&mut other, &format!("{base_upload}/big.log"))?;
+                let rm_res = cloud_api_rmrf_on_claim(
+                    &mut other,
+                    &sync_claim,
+                    &format!("{base_upload}/big.log"),
+                )?;
                 assert_eq_val(&rm_res, &None, "other device rmrf big.log")?;
                 let term = terminal_frame(page)?;
                 term.wait_for(
@@ -3794,6 +3827,8 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
         })
     })();
 
+    let _ = cloud_api_rmrf_on_claim(&mut other, &sync_claim, &base);
+    let _ = cloud_api_rmrf_on_claim(&mut other, &sync_claim, &base_upload);
     let _ = api_delete_cloudfs_claim(&mut other, &sync_claim);
     let _ = cloud_api_rmrf(&mut other, &base);
     let _ = cloud_api_rmrf(&mut other, &base_upload);

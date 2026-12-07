@@ -976,7 +976,13 @@ impl SettingsApp {
                 key_request_id,
                 kid,
             } => {
-                let valid_ok_body = body.is_object() && body.get("error").is_none();
+                let valid_ok_body = body.is_object()
+                    && body.get("error").is_none()
+                    && body
+                        .get("key")
+                        .and_then(|k| k.get("kid"))
+                        .and_then(Value::as_str)
+                        == Some(kid.as_str());
                 let (committed, error) = if (200..300).contains(&status) && valid_ok_body {
                     (true, None)
                 } else {
@@ -1132,10 +1138,18 @@ impl SettingsApp {
                 self.core.error = None;
                 self.core.notice = None;
                 self.push_snapshot()?;
-                self.enqueue_cloud_api(
+                let initial_expected_uid = self
+                    .core
+                    .cloud
+                    .context
+                    .as_ref()
+                    .filter(|c| c.signed_in)
+                    .map(|c| c.uid);
+                self.enqueue_cloud_api_with_uid(
                     "GET",
                     "/api/cloud/context",
                     None,
+                    initial_expected_uid,
                     CloudApiTarget::SaKeyProbeStart {
                         org_slug,
                         sa_id,

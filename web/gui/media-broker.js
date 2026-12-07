@@ -445,7 +445,16 @@ async function recordToCloudFile(destination, microphone, { acl = null, progress
       for (let attempt = 0; ; attempt++) {
         if (failure || full) return;
         try {
-          await pwrite(fd, at, bytes, rust.sha384(bytes), begun.fd_epoch);
+          await pwrite(
+            fd,
+            at,
+            bytes,
+            rust.sha384(bytes),
+            begun.fd_epoch,
+            begun.sysroot_id && begun.claim_generation
+              ? { sysrootId: begun.sysroot_id, claimGeneration: begun.claim_generation }
+              : null,
+          );
           sent += bytes.length;
           return;
         } catch (error) {

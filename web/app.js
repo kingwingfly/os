@@ -490,15 +490,11 @@ async function fetchSameOriginJson(path, options = {}) {
   return body;
 }
 
-function extractOwnerRecipients(owners) {
-  if (!Array.isArray(owners)) return [];
-  return owners
-    .map(o => ({
-      uid: o?.uid,
-      kem_kid_hex: String(o?.kem_kid_hex || '').trim(),
-      kem_pk_b64: String(o?.kem_pk_b64 || o?.ml_kem_1024_pk_b64 || '').trim(),
-    }))
-    .filter(r => r.kem_kid_hex && r.kem_pk_b64);
+function portalVaultReq(type, args, ctx = {}) {
+  const reqArgs = Number.isInteger(ctx?.portalRequest)
+    ? { ...args, __portalRequest: ctx.portalRequest }
+    : args;
+  return kernelPort().request(type, reqArgs);
 }
 
 async function handleGeneratePublisherKey(action, ctx = {}) {
@@ -509,55 +505,33 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
   if (!orgSlug) throw new Error('Organization slug is required.');
 
   const vaultPurged = () => saKeyPurgeEpoch !== startPurgeEpoch;
-  const ownerId = `org:${orgSlug}`;
-  const publisherKeyId = makePublisherKeyId();
-  let recipients = [];
-  if (custodyMode === 'wrapped') {
-    const listData = await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
-    recipients = extractOwnerRecipients(listData?.owners);
-    if (!recipients.length) {
-      throw new Error('No active unlocked organization owners with ML-KEM-1024 public keys are available for wrapping.');
-    }
-  }
   if (ctx.sessionStale?.() || vaultPurged()) {
     throw Object.assign(new Error('Session or vault lock state changed while preparing publisher key.'), { errno: 'ECANCELED' });
   }
 
-  const rpcRes = await kernelPort().request('vault_generate_publisher_key', {
+  // B1 invariant: wrapped AND offline_ci publisher keys are generated AND registered strictly
+  // inside the isolated vault Worker using authoritative org owner keys (NEVER page-supplied
+  // recipients, and NEVER returning raw signed envelopes to page JS).
+  const publisherKeyId = makePublisherKeyId();
+  const rpcRes = await portalVaultReq('vault_generate_publisher_key', {
+    orgSlug,
+    slug,
     publisherKeyId,
-    ownerId,
-    keyVersion: 1,
     custodyMode,
-    ...(custodyMode === 'wrapped' ? { recipients } : { recipients: [] }),
-  });
+  }, ctx);
   let offlineBundleB64 = custodyMode === 'offline_ci' ? String(rpcRes?.offline_bundle_b64 || '') : '';
   if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
   try {
-    if (ctx.sessionStale?.() || vaultPurged()) {
-      throw Object.assign(new Error('Session or vault lock state changed while generating publisher key.'), { errno: 'ECANCELED' });
-    }
-    const postBody = {
-      publisher_key_id: publisherKeyId,
-      slug,
-      custody_mode: custodyMode,
-      ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
-      slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
-      dsa_kid_hex: rpcRes.dsa_kid_hex,
-      slh_kid_hex: rpcRes.slh_kid_hex,
-      key_version: 1,
-      ...(custodyMode === 'wrapped' ? { wraps: rpcRes.wraps || [] } : {}),
-    };
-    const created = await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`, {
-      method: 'POST',
-      body: JSON.stringify(postBody),
-    });
-    const createdKey = created?.publisher_key || {};
+    const createdKey = rpcRes?.publisher_key || {};
     const finalId = String(createdKey.id || publisherKeyId);
+    const ownerId = String(createdKey.owner_id || `org:${orgSlug}`);
     const dsaKid = String(createdKey.dsa_kid_hex || rpcRes.dsa_kid_hex || '');
     const slhKid = String(createdKey.slh_kid_hex || rpcRes.slh_kid_hex || '');
+    const recipientCount = Number(rpcRes?.recipient_count) || 0;
 
     const canRevealSecret = custodyMode === 'offline_ci'
       && Boolean(offlineBundleB64)
+      && !rpcRes?.bundle_suppressed
       && !ctx.sessionStale?.()
       && !vaultPurged();
     if (canRevealSecret) {
@@ -589,7 +563,7 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
         ? (canRevealSecret
             ? `Registered Offline CI publisher key "${slug}" (${dsaKid.slice(0, 12)}…) — save private bundle from dialog.`
             : `Registered Offline CI publisher key "${slug}" (${dsaKid.slice(0, 12)}…), but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`)
-        : `Created ZK-wrapped publisher key "${slug}" (${dsaKid.slice(0, 12)}…) for ${recipients.length} owner(s).`,
+        : `Created ZK-wrapped publisher key "${slug}" (${dsaKid.slice(0, 12)}…) for ${recipientCount} owner(s).`,
     };
   } finally {
     offlineBundleB64 = '';
@@ -603,7 +577,27 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
   const publisherKeyId = String(action?.publisher_key_id || '').trim();
   if (!orgSlug || !publisherKeyId) throw new Error('Organization and publisher key ID are required.');
 
-  const listData = await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
+  const listData = Number.isInteger(ctx?.portalRequest)
+    ? await (async () => {
+        const res = await kernelPort().request('portal_cloud_api', {
+          portalRequest: ctx.portalRequest,
+          method: 'GET',
+          path: `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`,
+        });
+        let parsed = {};
+        try { parsed = JSON.parse(res?.body_json || '{}'); } catch { parsed = {}; }
+        if (!res || res.http_status < 200 || res.http_status >= 300) {
+          const err = new Error(parsed?.error || `Request failed (HTTP ${res?.http_status ?? 502})`);
+          err.status = res?.http_status ?? 502;
+          err.errno = res?.http_status === 401 || res?.http_status === 403 ? 'EACCES'
+            : res?.http_status === 404 ? 'ENOENT'
+            : res?.http_status === 409 || res?.http_status === 412 ? 'ESTALE'
+            : 'EIO';
+          throw err;
+        }
+        return parsed;
+      })()
+    : await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
   const keys = Array.isArray(listData?.publisher_keys) ? listData.publisher_keys : [];
   const target = keys.find(k => k?.id === publisherKeyId);
   if (!target) throw new Error('Publisher key not found in this organization.');
@@ -617,33 +611,20 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
     if (ctx.sessionStale?.() || vaultPurged()) {
       throw Object.assign(new Error('Session or vault lock state changed while rotating publisher key.'), { errno: 'ECANCELED' });
     }
-    const rpcRes = await kernelPort().request('vault_generate_publisher_key', {
+    const rpcRes = await portalVaultReq('vault_generate_publisher_key', {
+      orgSlug,
       publisherKeyId: target.id,
-      ownerId,
-      keyVersion: newKeyVersion,
       custodyMode: 'offline_ci',
-      recipients: [],
-    });
+      rotate: true,
+    }, ctx);
     let offlineBundleB64 = String(rpcRes?.offline_bundle_b64 || '');
     if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
     try {
-      if (ctx.sessionStale?.() || vaultPurged()) {
-        throw Object.assign(new Error('Session or vault lock state changed while rotating publisher key.'), { errno: 'ECANCELED' });
-      }
-      await fetchSameOriginJson(
-        `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys/${encodeURIComponent(publisherKeyId)}/rotate`,
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            key_version: newKeyVersion,
-            ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
-            slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
-            dsa_kid_hex: rpcRes.dsa_kid_hex,
-            slh_kid_hex: rpcRes.slh_kid_hex,
-          }),
-        },
-      );
-      const canRevealSecret = Boolean(offlineBundleB64) && !ctx.sessionStale?.() && !vaultPurged();
+      const committedVer = Number(rpcRes?.key_version) || newKeyVersion;
+      const canRevealSecret = Boolean(offlineBundleB64)
+        && !rpcRes?.bundle_suppressed
+        && !ctx.sessionStale?.()
+        && !vaultPurged();
       if (canRevealSecret) {
         const dsaKid = String(rpcRes.dsa_kid_hex || '');
         const secretDoc = JSON.stringify({
@@ -651,9 +632,9 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
           custody_mode: 'offline_ci',
           publisher_key_id: target.id,
           org_slug: orgSlug,
-          owner_id: ownerId,
-          slug: target.slug || target.id,
-          key_version: newKeyVersion,
+          owner_id: String(rpcRes?.publisher_key?.owner_id || ownerId),
+          slug: rpcRes?.publisher_key?.slug || target.slug || target.id,
+          key_version: committedVer,
           ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
           dsa_kid_hex: dsaKid,
           slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
@@ -662,17 +643,17 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
         }, null, 2);
         void showOneTimeSecretDialog({
           kind: 'publisher-key',
-          title: `Rotated Offline CI Publisher Key (${orgSlug}/${target.slug || target.id} v${newKeyVersion})`,
+          title: `Rotated Offline CI Publisher Key (${orgSlug}/${target.slug || target.id} v${committedVer})`,
           subtitle: 'New dual ML-DSA-87 + SLH-DSA-SHA2-256s seed bundle. Replace the previous exported CI key — this bundle is shown only once.',
           secretText: secretDoc,
-          filename: `${orgSlug}-${target.slug || target.id}-v${newKeyVersion}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
+          filename: `${orgSlug}-${target.slug || target.id}-v${committedVer}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
           requireAck: false,
         });
       }
       return {
         notice: canRevealSecret
-          ? `Rotated Offline CI publisher key "${target.slug || target.id}" to v${newKeyVersion} — save new bundle from dialog.`
-          : `Rotated Offline CI publisher key "${target.slug || target.id}" to v${newKeyVersion}, but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`,
+          ? `Rotated Offline CI publisher key "${target.slug || target.id}" to v${committedVer} — save new bundle from dialog.`
+          : `Rotated Offline CI publisher key "${target.slug || target.id}" to v${committedVer}, but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`,
       };
     } finally {
       offlineBundleB64 = '';
@@ -682,10 +663,10 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
   // Wrapped custody: vault Worker fetches authoritative publisher key, active owners, and granter
   // keys directly, generates fresh dual keys when `rotation_required` is set, and commits `/rotate`
   // inside the Worker without ever returning wrapped envelopes to page JS.
-  const rpcRes = await kernelPort().request('vault_rewrap_publisher_key', {
+  const rpcRes = await portalVaultReq('vault_rewrap_publisher_key', {
     orgSlug,
     publisherKeyId: target.id,
-  });
+  }, ctx);
   const count = Number(rpcRes?.recipient_count) || 0;
   const ver = Number(rpcRes?.key_version) || newKeyVersion;
   const label = rpcRes?.slug || target.slug || target.id;
@@ -696,7 +677,7 @@ async function handleRewrapPublisherKey(action, ctx = {}) {
   };
 }
 
-async function handleApproveDekRequest(action, _ctx = {}) {
+async function handleApproveDekRequest(action, ctx = {}) {
   const volumeId = String(action?.volume_id || '').trim();
   const requestId = String(action?.request_id || '').trim();
   const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
@@ -707,19 +688,19 @@ async function handleApproveDekRequest(action, _ctx = {}) {
 
   // Authoritative pending request fetch, wrap generation, and `/approve` commit happen strictly
   // inside the isolated vault Worker (no raw `DekWrapV2` ever enters page JS).
-  const rpcRes = await kernelPort().request('vault_approve_dek_request', {
+  const rpcRes = await portalVaultReq('vault_approve_dek_request', {
     ...(reqTenant ? { tenant: reqTenant } : {}),
     volumeId,
     requestId,
     ...(expectedKid ? { expectedRequesterKemKidHex: expectedKid } : {}),
-  });
+  }, ctx);
   const who = rpcRes?.requester_username ? ` for ${rpcRes.requester_username}` : '';
   return {
     notice: `Approved DEK request${who} on ${volumeId} (epoch ${rpcRes?.key_epoch ?? '?'}).`,
   };
 }
 
-async function handleRotateVolumeDek(action, _ctx = {}) {
+async function handleRotateVolumeDek(action, ctx = {}) {
   const volumeId = String(action?.volume_id || '').trim();
   const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
   if (!volumeId) throw new Error('Volume ID is required.');
@@ -727,10 +708,10 @@ async function handleRotateVolumeDek(action, _ctx = {}) {
   // Authoritative members-keys fetch, strict historical `get_dek_wraps` keyring read, DEK
   // rotation, and `attach_rw` / `rotate_key_epoch` / `detach_rw` commit happen strictly inside
   // the isolated vault Worker (no raw wrapped keys or `COWK` v2 keyring ever enter page JS).
-  const rpcRes = await kernelPort().request('vault_rotate_volume_dek', {
+  const rpcRes = await portalVaultReq('vault_rotate_volume_dek', {
     ...(reqTenant ? { tenant: reqTenant } : {}),
     volumeId,
-  });
+  }, ctx);
   const count = Number(rpcRes?.recipient_count) || 0;
   const newKeyEpoch = rpcRes?.new_key_epoch ?? rpcRes?.newKeyEpoch ?? '?';
   return {

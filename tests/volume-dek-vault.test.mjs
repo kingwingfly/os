@@ -1540,14 +1540,17 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     const carolKemKid = await sha384Hex(b64urlDecode(carolPub.ml_kem_1024_pk_b64));
 
     let nextRotResp = null;
+    let rotPkHandler = null;
     const rotHost = createVaultHost({
       distDir: DIST_DIR,
       cryptoApi,
       origin: 'https://vault.test',
-      fetchFn: async url => {
-        if (String(url).includes('/api/cloud-auth/rotation-volumes')) {
+      fetchFn: async (url, init) => {
+        const u = String(url);
+        if (u.includes('/api/cloud-auth/rotation-volumes')) {
           return nextRotResp();
         }
+        if (rotPkHandler) return rotPkHandler(u, init);
         return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
       },
       getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice_p2', cloud_uid: 100 }),
@@ -1635,15 +1638,89 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     );
 
     // Sole-owner identity rotation publisher-key handoff (even when volumes: []).
+    // B1: wrapped generation fetches authoritative org owners and commits POST inside Worker,
+    // returning ONLY public metadata (never raw `wraps`).
+    const capturedSoloPosts = new Map();
+    rotPkHandler = async (url, init) => {
+      const m = url.match(/^\/api\/cloud\/orgs\/([^/]+)\/publisher-keys$/);
+      if (m && init.method === 'GET') {
+        assert.equal(init.headers['X-OS-Expected-Uid'], '100');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            publisher_keys: [],
+            owners: [
+              { uid: 100, kem_kid_hex: oldId.recipient_kid_hex, kem_pk_b64: oldId.ml_kem_1024_pk_b64 },
+            ],
+          }),
+        };
+      }
+      if (m && init.method === 'POST') {
+        assert.equal(init.headers['X-OS-Expected-Uid'], '100');
+        const body = JSON.parse(init.body);
+        capturedSoloPosts.set(m[1], body);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            publisher_key: {
+              id: body.publisher_key_id,
+              owner_id: `org:${m[1]}`,
+              slug: body.slug,
+              custody_mode: body.custody_mode,
+              ml_dsa_87_pk_b64: body.ml_dsa_87_pk_b64,
+              dsa_kid_hex: body.dsa_kid_hex,
+              slh_dsa_sha2_256s_pk_b64: body.slh_dsa_sha2_256s_pk_b64,
+              slh_kid_hex: body.slh_kid_hex,
+              key_version: 1,
+              status: 'active',
+              my_wrap: body.wraps?.[0],
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    };
     const wrappedPk = await rotHost.handleRpc('vault_generate_publisher_key', {
-      publisherKeyId: 'pk:org-solo:release',
-      ownerId: 'org:solo',
-      keyVersion: 1,
+      orgSlug: 'solo',
+      slug: 'release',
+      publisherKeyId: 'custom-shared-key',
       custodyMode: 'wrapped',
-      recipients: [
-        { uid: 100, kem_kid_hex: oldId.recipient_kid_hex, kem_pk_b64: oldId.ml_kem_1024_pk_b64 },
+    });
+    assert.equal('wraps' in wrappedPk, false, 'B1: wrapped generation must never return raw wraps');
+    assert.equal('my_wrap' in wrappedPk.publisher_key, false, 'B1: publisher_key metadata must strip my_wrap');
+    const wrappedPk2 = await rotHost.handleRpc('vault_generate_publisher_key', {
+      orgSlug: 'solo-two',
+      slug: 'release',
+      publisherKeyId: 'custom-shared-key',
+      custodyMode: 'wrapped',
+    });
+    const soloWraps = capturedSoloPosts.get('solo').wraps;
+    const soloTwoWraps = capturedSoloPosts.get('solo-two').wraps;
+    const makePkInv = (ownerId, meta, myWrap) => ({
+      id: 'custom-shared-key',
+      owner_id: ownerId,
+      slug: 'release',
+      key_version: 1,
+      dsa_kid_hex: meta.dsa_kid_hex,
+      slh_kid_hex: meta.slh_kid_hex,
+      rotation_required: false,
+      my_wrap: myWrap,
+      owners: [
+        {
+          uid: 100,
+          username: 'alice_p2',
+          kem_kid_hex: oldId.recipient_kid_hex,
+          kem_pk_b64: oldId.ml_kem_1024_pk_b64,
+          ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64,
+        },
+      ],
+      granters: [
+        { ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 },
       ],
     });
+    // H14: Composite `(owner_id, id)` deduplication permits same custom `id` across two orgs!
     nextRotResp = async () => ({
       ok: true,
       status: 200,
@@ -1651,35 +1728,17 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
         ok: true,
         volumes: [],
         publisher_keys: [
-          {
-            id: 'pk:org-solo:release',
-            owner_id: 'org:solo',
-            slug: 'release',
-            key_version: 1,
-            dsa_kid_hex: wrappedPk.dsa_kid_hex,
-            slh_kid_hex: wrappedPk.slh_kid_hex,
-            rotation_required: false,
-            my_wrap: wrappedPk.wraps[0],
-            owners: [
-              {
-                uid: 100,
-                username: 'alice_p2',
-                kem_kid_hex: oldId.recipient_kid_hex,
-                kem_pk_b64: oldId.ml_kem_1024_pk_b64,
-                ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64,
-              },
-            ],
-            granters: [
-              { ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 },
-            ],
-          },
+          makePkInv('org:solo', wrappedPk, soloWraps[0]),
+          makePkInv('org:solo-two', wrappedPk2, soloTwoWraps[0]),
         ],
       }),
     });
     const pkRes = await rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId });
     assert.equal(pkRes.volume_handoffs.length, 0);
-    assert.equal(pkRes.publisher_key_rewraps.length, 1);
-    assert.equal(pkRes.publisher_key_rewraps[0].publisher_key_id, 'pk:org-solo:release');
+    assert.equal(pkRes.publisher_key_rewraps.length, 2);
+    assert.equal(pkRes.publisher_key_rewraps[0].owner_id, 'org:solo');
+    assert.equal(pkRes.publisher_key_rewraps[1].owner_id, 'org:solo-two');
+    assert.equal(pkRes.publisher_key_rewraps[0].publisher_key_id, 'custom-shared-key');
     assert.equal(pkRes.publisher_key_rewraps[0].key_version, 1);
     assert.equal(pkRes.publisher_key_rewraps[0].new_key_version, 2);
     assert.equal(pkRes.publisher_key_rewraps[0].wraps.length, 1);
@@ -1690,6 +1749,23 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
         b64urlDecode(oldId.ml_dsa_87_pk_b64),
       ),
       true,
+    );
+    // H14: True duplicate `(owner_id, id)` still fails closed with EINVAL!
+    nextRotResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [],
+        publisher_keys: [
+          makePkInv('org:solo', wrappedPk, soloWraps[0]),
+          makePkInv('org:solo', wrappedPk, soloWraps[0]),
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EINVAL',
     );
 
     // Malformed other_active_wrap_kids fails closed with EINVAL.
@@ -1717,40 +1793,115 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
 
     // Mock authoritative same-origin server handler shared by dedicated Alice & Bob hosts.
     let pkHandler = async () => ({ ok: false, status: 404, json: async () => ({ error: 'not found' }) });
-    const makeAuthHost = name => createVaultHost({
+    const makeAuthHost = (name, { withAuthHeaders = true } = {}) => createVaultHost({
       distDir: DIST_DIR,
       cryptoApi,
       origin: 'https://vault.test',
       fetchFn: async (url, init) => pkHandler(String(url), init, name),
       getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: name, cloud_uid: name === 'alice' ? 1000 : 1001 }),
+      ...(withAuthHeaders
+        ? {
+            getCloudAuthHeaders: async ({ kind, pid, expectedUid }) => ({
+              headers: {
+                'X-Process-Token': `tok-${name}-${kind}-${pid ?? 'page'}`,
+                'X-OS-Instance': `inst-${name}`,
+                ...(expectedUid !== null && expectedUid !== undefined
+                  ? { 'X-OS-Expected-Uid': String(expectedUid) }
+                  : {}),
+              },
+            }),
+          }
+        : {}),
     });
     const aHost = makeAuthHost('alice');
     const bHost = makeAuthHost('bob');
-    t.after(() => { aHost.close(); bHost.close(); });
+    const noTokHost = makeAuthHost('alice', { withAuthHeaders: false });
+    t.after(() => { aHost.close(); bHost.close(); noTokHost.close(); });
     await enrollAndUnlock(aHost, 'u_alice_auth_p2', 'Alice-Auth-Pass-1!');
     await enrollAndUnlock(bHost, 'u_bob_auth_p2', 'Bob-Auth-Pass-1!');
+    await enrollAndUnlock(noTokHost, 'u_alice_notok_p2', 'Alice-Auth-Pass-1!');
     const aId = aHost.getPublicVolumeIdentity();
     const bId = bHost.getPublicVolumeIdentity();
 
-    // Wrapped dual publisher keypair for Alice + Bob (uniform bundle_commit_b64, zero plaintext returned).
+    // B1: Reject untrusted page-supplied `recipients` on `vault_generate_publisher_key`!
+    await assert.rejects(
+      () => aHost.handleRpc('vault_generate_publisher_key', {
+        orgSlug: 'acme',
+        slug: 'release',
+        custodyMode: 'wrapped',
+        recipients: [
+          { uid: 9999, kem_kid_hex: aId.recipient_kid_hex, kem_pk_b64: aId.ml_kem_1024_pk_b64 },
+        ],
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+
+    // B1: Wrapped dual publisher keypair fetches authoritative org owners, wraps, and commits
+    // POST directly inside the Worker — returning ONLY public metadata (no wraps / my_wrap / plaintext)!
+    let committedCreateBody = null;
+    pkHandler = async (url, init) => {
+      if (url === '/api/cloud/orgs/acme/publisher-keys' && init.method === 'GET') {
+        assert.equal(init.redirect, 'error');
+        assert.equal(init.headers['X-Process-Token'], 'tok-alice-cloud_control-42');
+        assert.equal(init.headers['X-OS-Instance'], 'inst-alice');
+        assert.equal(init.headers['X-OS-Expected-Uid'], '1000');
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            publisher_keys: [],
+            owners: [
+              { uid: 1000, kem_kid_hex: aId.recipient_kid_hex, kem_pk_b64: aId.ml_kem_1024_pk_b64 },
+              { uid: 1001, kem_kid_hex: bId.recipient_kid_hex, kem_pk_b64: bId.ml_kem_1024_pk_b64 },
+            ],
+          }),
+        };
+      }
+      if (url === '/api/cloud/orgs/acme/publisher-keys' && init.method === 'POST') {
+        assert.equal(init.headers['X-Process-Token'], 'tok-alice-cloud_control-42');
+        assert.equal(init.headers['X-OS-Instance'], 'inst-alice');
+        assert.equal(init.headers['X-OS-Expected-Uid'], '1000');
+        committedCreateBody = JSON.parse(init.body);
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            publisher_key: {
+              id: committedCreateBody.publisher_key_id,
+              owner_id: 'org:acme',
+              slug: committedCreateBody.slug,
+              custody_mode: 'wrapped',
+              ml_dsa_87_pk_b64: committedCreateBody.ml_dsa_87_pk_b64,
+              dsa_kid_hex: committedCreateBody.dsa_kid_hex,
+              slh_dsa_sha2_256s_pk_b64: committedCreateBody.slh_dsa_sha2_256s_pk_b64,
+              slh_kid_hex: committedCreateBody.slh_kid_hex,
+              key_version: 1,
+              status: 'active',
+              my_wrap: committedCreateBody.wraps[0],
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    };
     const wrappedPub = await aHost.handleRpc('vault_generate_publisher_key', {
+      orgSlug: 'acme',
+      slug: 'release',
       publisherKeyId: 'pk:org-acme:release',
-      ownerId: 'org:acme',
-      keyVersion: 1,
       custodyMode: 'wrapped',
-      recipients: [
-        { uid: 1000, kem_kid_hex: aId.recipient_kid_hex, kem_pk_b64: aId.ml_kem_1024_pk_b64 },
-        { uid: 1001, kem_kid_hex: bId.recipient_kid_hex, kem_pk_b64: bId.ml_kem_1024_pk_b64 },
-      ],
-    });
+    }, { pid: 42 });
     assert.equal(wrappedPub.workerAck, true);
+    assert.equal(wrappedPub.committed, true);
+    assert.equal(wrappedPub.recipient_count, 2);
     assert.equal('offline_bundle_b64' in wrappedPub, false, 'wrapped mode must never leak plaintext bundle');
-    assert.equal(wrappedPub.wraps.length, 2);
-    assert.equal(wrappedPub.wraps[0].bundle_commit_b64, wrappedPub.wraps[1].bundle_commit_b64);
+    assert.equal('wraps' in wrappedPub, false, 'B1: wrapped mode must never return raw signed envelopes');
+    assert.equal('my_wrap' in wrappedPub.publisher_key, false, 'B1: sanitized publisher_key must strip my_wrap');
+    assert.equal(committedCreateBody.wraps.length, 2);
+    assert.equal(committedCreateBody.wraps[0].bundle_commit_b64, committedCreateBody.wraps[1].bundle_commit_b64);
     const aliceVkBytes = b64urlDecode(aId.ml_dsa_87_pk_b64);
     const bobVkBytes = b64urlDecode(bId.ml_dsa_87_pk_b64);
-    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(wrappedPub.wraps[0]), aliceVkBytes), true);
-    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(wrappedPub.wraps[1]), aliceVkBytes), true);
+    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(committedCreateBody.wraps[0]), aliceVkBytes), true);
+    assert.equal(realWasm.wasm_verify_publisher_key_wrap(JSON.stringify(committedCreateBody.wraps[1]), aliceVkBytes), true);
 
     // Reject caller-supplied untrusted recipients/currentWrap on vault_rewrap_publisher_key.
     await assert.rejects(
@@ -1782,7 +1933,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
               rotation_required: false,
               dsa_kid_hex: wrappedPub.dsa_kid_hex,
               slh_kid_hex: wrappedPub.slh_kid_hex,
-              my_wrap: wrappedPub.wraps[1],
+              my_wrap: committedCreateBody.wraps[1],
             }],
             owners: [
               { uid: 1001, kem_kid_hex: bId.recipient_kid_hex, kem_pk_b64: bId.ml_kem_1024_pk_b64, ml_dsa_87_pk_b64: bId.ml_dsa_87_pk_b64 },
@@ -1857,7 +2008,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     assert.equal(committedRotateBody.slh_kid_hex, freshRot.slh_kid_hex);
 
     // Tampered wrap signature rejected before decapsulation.
-    const badWrap = structuredClone(wrappedPub.wraps[1]);
+    const badWrap = structuredClone(committedCreateBody.wraps[1]);
     const sigBytes = b64urlDecode(badWrap.sig_b64);
     sigBytes[0] ^= 0x01;
     badWrap.sig_b64 = b64urlEncode(sigBytes);
@@ -1896,11 +2047,55 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
       err => err?.errno === 'EACCES',
     );
 
-    // Offline CI custody mode yields 128-byte bundle and 0 wraps; dual sign works.
+    // B1: Offline CI custody mode registers directly inside Worker and ONLY returns
+    // `offline_bundle_b64` on 2xx (never on rejected POST)!
+    pkHandler = async (url, init) => {
+      if (url === '/api/cloud/orgs/acme/publisher-keys' && init.method === 'POST') {
+        return { ok: false, status: 409, json: async () => ({ error: 'slug already exists' }) };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    };
+    await assert.rejects(
+      () => aHost.handleRpc('vault_generate_publisher_key', {
+        orgSlug: 'acme',
+        slug: 'ci-key',
+        custodyMode: 'offline_ci',
+      }),
+      err => err?.status === 409 && !('offline_bundle_b64' in err),
+    );
+    let committedOfflineBody = null;
+    pkHandler = async (url, init) => {
+      if (url === '/api/cloud/orgs/acme/publisher-keys' && init.method === 'POST') {
+        committedOfflineBody = JSON.parse(init.body);
+        assert.equal('offline_bundle_b64' in committedOfflineBody, false, 'private bundle must never be uploaded');
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            publisher_key: {
+              id: committedOfflineBody.publisher_key_id,
+              owner_id: 'org:acme',
+              slug: 'ci-key',
+              custody_mode: 'offline_ci',
+              ml_dsa_87_pk_b64: committedOfflineBody.ml_dsa_87_pk_b64,
+              dsa_kid_hex: committedOfflineBody.dsa_kid_hex,
+              slh_dsa_sha2_256s_pk_b64: committedOfflineBody.slh_dsa_sha2_256s_pk_b64,
+              slh_kid_hex: committedOfflineBody.slh_kid_hex,
+              key_version: 1,
+              status: 'active',
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    };
     const offlinePub = await aHost.handleRpc('vault_generate_publisher_key', {
+      orgSlug: 'acme',
+      slug: 'ci-key',
       custodyMode: 'offline_ci',
     });
-    assert.deepEqual(offlinePub.wraps, []);
+    assert.equal(offlinePub.committed, true);
+    assert.equal('wraps' in offlinePub, false);
     const offlineBytes = b64urlDecode(offlinePub.offline_bundle_b64);
     assert.equal(offlineBytes.byteLength, 128);
     const dualSig = JSON.parse(realWasm.wasm_sign_publisher_dual(offlineBytes, new Uint8Array([1, 2, 3]), 'os.publisher.sign.v1'));
@@ -2028,8 +2223,12 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
         };
       }
       if (url === '/api/volumes/rpc' && init.method === 'POST') {
+        // H13: `/api/volumes/rpc` MUST carry `X-Process-Token`, `X-OS-Instance`, and `X-OS-Expected-Uid`!
+        assert.ok(typeof init.headers?.['X-Process-Token'] === 'string' && init.headers['X-Process-Token'].length > 0, 'H13: missing X-Process-Token on /api/volumes/rpc');
+        assert.ok(typeof init.headers?.['X-OS-Instance'] === 'string' && init.headers['X-OS-Instance'].length > 0, 'H13: missing X-OS-Instance on /api/volumes/rpc');
+        assert.equal(init.headers?.['X-OS-Expected-Uid'], '1000', 'H13/B3: missing X-OS-Expected-Uid on /api/volumes/rpc');
         const rpc = JSON.parse(init.body);
-        return wrapsHandler(rpc);
+        return wrapsHandler(rpc, init.headers);
       }
       return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
     };
@@ -2048,6 +2247,71 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
         return { ok: true, status: 200, json: async () => ({ unexpected: true }) };
       }
       throw new Error(`must not reach ${rpc.call.op} after unrecognized get_dek_wraps shape`);
+    });
+    await assert.rejects(
+      () => aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
+      err => err?.code === 'keyring_fetch_invalid',
+    );
+    // H13: Without a process credential provider, vault_rotate_volume_dek fails closed BEFORE fetch!
+    await assert.rejects(
+      () => noTokHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
+      err => err?.code === 'missing_process_token' && err?.errno === 'EACCES',
+    );
+    // H16: Missing `meta.key_epoch` MUST fail closed (never default to `currentWrap.key_epoch`)!
+    pkHandler = mkDekRotateFixture(rpc => {
+      if (rpc.call.op === 'get_dek_wraps') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            dek_wraps: {
+              meta: { mode: 'encrypted', origin_lineage_id: reqLin, min_write_epoch: 1, ancestor_lineages: [] },
+              wraps: [aliceSelfWrap],
+            },
+          }),
+        };
+      }
+      throw new Error(`must not reach ${rpc.call.op} with missing meta.key_epoch`);
+    });
+    await assert.rejects(
+      () => aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
+      err => err?.code === 'keyring_fetch_invalid',
+    );
+    // H16: Malformed historical wrap row MUST fail closed (never silently skipped)!
+    pkHandler = mkDekRotateFixture(rpc => {
+      if (rpc.call.op === 'get_dek_wraps') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            dek_wraps: {
+              meta: { mode: 'encrypted', origin_lineage_id: reqLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: [] },
+              wraps: [aliceSelfWrap, { recipient_kid_hex: aId.recipient_kid_hex, origin_lineage_id: 'bad-lineage', key_epoch: 0 }],
+            },
+          }),
+        };
+      }
+      throw new Error(`must not reach ${rpc.call.op} with malformed wrap row`);
+    });
+    await assert.rejects(
+      () => aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
+      err => err?.code === 'keyring_fetch_invalid',
+    );
+    // H16: Unexpected mode (`public_unencrypted`) or malformed `ancestor_lineages` MUST fail closed!
+    pkHandler = mkDekRotateFixture(rpc => {
+      if (rpc.call.op === 'get_dek_wraps') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            dek_wraps: {
+              meta: { mode: 'encrypted', origin_lineage_id: reqLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: ['not-hex'] },
+              wraps: [aliceSelfWrap],
+            },
+          }),
+        };
+      }
+      throw new Error(`must not reach ${rpc.call.op} with malformed ancestor_lineages`);
     });
     await assert.rejects(
       () => aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
@@ -2077,7 +2341,19 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
       }
       if (rpc.call.op === 'rotate_key_epoch') {
         committedUpdate = rpc.call.update;
-        return { ok: true, status: 200, json: async () => ({ done: null }) };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            encryption_meta: {
+              mode: 'encrypted',
+              origin_lineage_id: reqLin,
+              key_epoch: 2,
+              min_write_epoch: 2,
+              rekey_required: false,
+            },
+          }),
+        };
       }
       if (rpc.call.op === 'detach_rw') {
         return { ok: true, status: 200, json: async () => ({ done: null }) };

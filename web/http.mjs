@@ -42,9 +42,13 @@ export function closeOnLeaving(fds, fdEpoch) {
 }
 // pwrite(2) of chunk `index` through the descriptor `fd`, which R2 checks against `sha384` if
 // given: the Worker's answer, or an error with its errno and HTTP status.
-export async function pwrite(fd, index, body, sha384, fdEpoch) {
+export async function pwrite(fd, index, body, sha384, fdEpoch, sysroot = null) {
   const headers = sha384 ? { 'X-Chunk-SHA384': sha384 } : {};
   if (fdEpoch) headers['X-Fd-Epoch'] = fdEpoch;
+  if (sysroot?.sysrootId && sysroot?.claimGeneration) {
+    headers['X-OS-Sysroot'] = String(sysroot.sysrootId);
+    headers['X-OS-Sysroot-Generation'] = String(sysroot.claimGeneration);
+  }
   const response = await fetch(`/api/pwrite?fd=${fd}&index=${index}`, { method: 'PUT', headers, body });
   let reply = {}; try { reply = await response.json(); } catch {}
   if (!response.ok) { const error = new Error(reply.error || `Write failed (${response.status})`); error.status = response.status; error.errno = reply.errno; throw error; }

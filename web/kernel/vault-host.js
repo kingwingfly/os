@@ -783,6 +783,9 @@ export function createVaultHost(options = {}) {
   const getKernelCloudIdentity = typeof options.getKernelCloudIdentity === 'function'
     ? options.getKernelCloudIdentity
     : null;
+  const getCloudAuthHeaders = typeof options.getCloudAuthHeaders === 'function'
+    ? options.getCloudAuthHeaders
+    : null;
   const onVaultLocked = typeof options.onVaultLocked === 'function'
     ? options.onVaultLocked
     : null;
@@ -1587,7 +1590,7 @@ export function createVaultHost(options = {}) {
     return Object.keys(meta).length > 0 ? meta : null;
   }
 
-  async function handleRpc(type, args = {}) {
+  async function handleRpc(type, args = {}, internalCtx = null) {
     if (type === 'vault_status') {
       return publicStatus();
     }
@@ -2611,11 +2614,12 @@ export function createVaultHost(options = {}) {
               throw makeVaultError('invalid_argument', 'Each publisher_keys entry must be an object.', { errno: 'EINVAL' });
             }
             const pkId = validatePublisherId(pk.id, 'publisher_keys[].id');
-            if (seenPubKeyIds.has(pkId)) {
-              throw makeVaultError('invalid_argument', `Duplicate publisher key handoff target '${pkId}'.`, { errno: 'EINVAL' });
-            }
-            seenPubKeyIds.add(pkId);
             const ownerId = validatePublisherId(pk.owner_id, 'publisher_keys[].owner_id');
+            const compositePubKey = `${ownerId}\0${pkId}`;
+            if (seenPubKeyIds.has(compositePubKey)) {
+              throw makeVaultError('invalid_argument', `Duplicate publisher key handoff target '${ownerId}/${pkId}'.`, { errno: 'EINVAL' });
+            }
+            seenPubKeyIds.add(compositePubKey);
             const curVer = Number(pk.key_version);
             if (!Number.isInteger(curVer) || curVer < 1 || curVer >= 0xffffffff) {
               throw makeVaultError('invalid_argument', `Publisher key '${pkId}' has invalid key_version.`, { errno: 'EINVAL' });
@@ -2734,6 +2738,7 @@ export function createVaultHost(options = {}) {
               }
             }
             publisherKeyRewraps.push({
+              owner_id: ownerId,
               publisher_key_id: pkId,
               key_version: curVer,
               new_key_version: newVer,
@@ -3538,103 +3543,287 @@ export function createVaultHost(options = {}) {
     }
 
     if (type === 'vault_generate_publisher_key') {
+      assertAllowedRpcKeys(
+        args,
+        new Set(['orgSlug', 'slug', 'publisherKeyId', 'custodyMode', 'rotate']),
+        'vault_generate_publisher_key',
+      );
       const custodyMode = args.custodyMode;
       if (custodyMode !== 'wrapped' && custodyMode !== 'offline_ci') {
         throw makeVaultError('invalid_argument', 'vault_generate_publisher_key requires custodyMode "wrapped" or "offline_ci".', { errno: 'EINVAL' });
       }
-      if (custodyMode === 'offline_ci') {
-        const mod = await loadPqcAuth();
-        if (typeof mod?.wasm_generate_publisher_key_offline !== 'function') {
-          throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_generate_publisher_key_offline.', { errno: 'ENOSYS' });
+      if (args.rotate !== undefined && typeof args.rotate !== 'boolean') {
+        throw makeVaultError('invalid_argument', 'vault_generate_publisher_key rotate must be a boolean.', { errno: 'EINVAL' });
+      }
+      const isRotate = args.rotate === true;
+      const orgSlug = validateSafePathSegment(args.orgSlug, 'orgSlug', 64);
+      const listPath = `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`;
+      const requireProcTok = Number.isInteger(internalCtx?.pid);
+      const authCtx = await resolveScopedAuthHeaders({
+        kind: 'cloud_control',
+        internalCtx,
+        requireProcessToken: requireProcTok,
+      });
+      try {
+        if (custodyMode === 'offline_ci') {
+          const startLockEpoch = lockEpoch;
+          let targetKeyId = null;
+          let slug = null;
+          let ownerId = `org:${orgSlug}`;
+          let newKeyVersion = 1;
+          if (isRotate) {
+            targetKeyId = validatePublisherId(args.publisherKeyId, 'publisherKeyId');
+            const listData = await authoritativeJsonFetch(listPath, {
+              method: 'GET',
+              headers: authCtx.headers,
+              refreshHeaders: authCtx.refreshHeaders,
+              errorCode: 'publisher_keys_fetch_failed',
+              label: 'publisher keys listing',
+            });
+            const keys = Array.isArray(listData?.publisher_keys) ? listData.publisher_keys : null;
+            if (!keys) {
+              throw makeVaultError('publisher_keys_invalid', 'Authoritative publisher keys response is missing publisher_keys[].', { errno: 'EIO' });
+            }
+            const target = keys.find(k => k?.id === targetKeyId);
+            if (!target || typeof target !== 'object') {
+              throw makeVaultError('publisher_key_not_found', 'Publisher key not found in this organization.', { errno: 'ENOENT', status: 404 });
+            }
+            if (target.status !== 'active' || target.revoked_at) {
+              throw makeVaultError('publisher_key_revoked', 'Cannot rotate a revoked publisher key.', { errno: 'ESTALE', status: 409 });
+            }
+            if (target.custody_mode !== 'offline_ci') {
+              throw makeVaultError('invalid_argument', 'Target publisher key is not offline_ci custody; use vault_rewrap_publisher_key.', { errno: 'EINVAL' });
+            }
+            ownerId = validatePublisherId(target.owner_id, 'owner_id');
+            const currentVersion = Number(target.key_version);
+            if (!Number.isInteger(currentVersion) || currentVersion < 1 || currentVersion >= 0xffffffff) {
+              throw makeVaultError('publisher_keys_invalid', 'Authoritative publisher key has invalid key_version.', { errno: 'EIO' });
+            }
+            newKeyVersion = currentVersion + 1;
+            slug = typeof target.slug === 'string' && target.slug ? target.slug : targetKeyId;
+          } else {
+            slug = validatePublisherSlug(args.slug, 'slug');
+            targetKeyId = args.publisherKeyId !== undefined && args.publisherKeyId !== null && args.publisherKeyId !== ''
+              ? validatePublisherId(args.publisherKeyId, 'publisherKeyId')
+              : `pk:${orgSlug}:${slug}`;
+          }
+          const mod = await loadPqcAuth();
+          if (typeof mod?.wasm_generate_publisher_key_offline !== 'function') {
+            throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_generate_publisher_key_offline.', { errno: 'ENOSYS' });
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(mod.wasm_generate_publisher_key_offline());
+          } catch (err) {
+            throw makeVaultError('publisher_key_failed', `Offline publisher key generation failed: ${String(err?.message ?? err)}`, { errno: 'EIO' });
+          }
+          if (
+            !parsed || typeof parsed !== 'object'
+            || typeof parsed.ml_dsa_87_pk_b64 !== 'string' || !parsed.ml_dsa_87_pk_b64
+            || typeof parsed.dsa_kid_hex !== 'string' || !HEX96.test(parsed.dsa_kid_hex)
+            || typeof parsed.slh_dsa_sha2_256s_pk_b64 !== 'string' || !parsed.slh_dsa_sha2_256s_pk_b64
+            || typeof parsed.slh_kid_hex !== 'string' || !HEX96.test(parsed.slh_kid_hex)
+            || typeof parsed.offline_bundle_b64 !== 'string' || !parsed.offline_bundle_b64
+          ) {
+            throw makeVaultError('publisher_key_failed', 'wasm_generate_publisher_key_offline returned malformed output.', { errno: 'EIO' });
+          }
+          let offlineBytes;
+          try {
+            offlineBytes = decodeBase64Url(parsed.offline_bundle_b64);
+          } catch {
+            throw makeVaultError('publisher_key_failed', 'offline_bundle_b64 is not canonical base64url.', { errno: 'EIO' });
+          }
+          const validLen = offlineBytes.byteLength === PUBLISHER_BUNDLE_BYTES;
+          offlineBytes.fill(0);
+          if (!validLen) {
+            throw makeVaultError('publisher_key_failed', `offline_bundle_b64 must decode to ${PUBLISHER_BUNDLE_BYTES} bytes.`, { errno: 'EIO' });
+          }
+          if (lockEpoch !== startLockEpoch) {
+            parsed.offline_bundle_b64 = '';
+            throw makeVaultError('vault_locked', 'Vault locked during offline publisher key generation.', { errno: 'EACCES' });
+          }
+          const postPath = isRotate
+            ? `${listPath}/${encodeURIComponent(targetKeyId)}/rotate`
+            : listPath;
+          const postBody = isRotate
+            ? {
+                key_version: newKeyVersion,
+                ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
+                slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
+                dsa_kid_hex: parsed.dsa_kid_hex,
+                slh_kid_hex: parsed.slh_kid_hex,
+              }
+            : {
+                publisher_key_id: targetKeyId,
+                slug,
+                custody_mode: 'offline_ci',
+                ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
+                slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
+                dsa_kid_hex: parsed.dsa_kid_hex,
+                slh_kid_hex: parsed.slh_kid_hex,
+                key_version: 1,
+              };
+          let commitResp;
+          try {
+            commitResp = await authoritativeJsonFetch(postPath, {
+              method: 'POST',
+              headers: authCtx.headers,
+              refreshHeaders: authCtx.refreshHeaders,
+              body: postBody,
+              errorCode: isRotate ? 'publisher_key_rotate_failed' : 'publisher_key_create_failed',
+              label: isRotate ? 'offline publisher key rotation commit' : 'offline publisher key registration',
+            });
+          } catch (err) {
+            parsed.offline_bundle_b64 = '';
+            throw err;
+          }
+          const pubMeta = validateAndSanitizePublisherKeyResponse(
+            commitResp?.publisher_key,
+            {
+              expectedId: targetKeyId,
+              expectedOwnerId: ownerId,
+              expectedSlug: slug,
+              expectedCustodyMode: 'offline_ci',
+              expectedKeyVersion: newKeyVersion,
+              expectedDsaKid: parsed.dsa_kid_hex,
+              expectedSlhKid: parsed.slh_kid_hex,
+              mlDsaPkB64: parsed.ml_dsa_87_pk_b64,
+              slhDsaPkB64: parsed.slh_dsa_sha2_256s_pk_b64,
+            },
+          );
+          const bundleAllowed = lockEpoch === startLockEpoch;
+          const bundleOut = bundleAllowed ? parsed.offline_bundle_b64 : '';
+          parsed.offline_bundle_b64 = '';
+          return {
+            workerAck: true,
+            committed: true,
+            org_slug: orgSlug,
+            publisher_key: pubMeta,
+            ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
+            dsa_kid_hex: parsed.dsa_kid_hex,
+            slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
+            slh_kid_hex: parsed.slh_kid_hex,
+            key_version: newKeyVersion,
+            ...(bundleAllowed ? { offline_bundle_b64: bundleOut } : { bundle_suppressed: true }),
+          };
         }
-        let parsed;
-        try {
-          parsed = JSON.parse(mod.wasm_generate_publisher_key_offline());
-        } catch (err) {
-          throw makeVaultError('publisher_key_failed', `Offline publisher key generation failed: ${String(err?.message ?? err)}`, { errno: 'EIO' });
+
+        if (isRotate) {
+          throw makeVaultError('invalid_argument', 'Use vault_rewrap_publisher_key to rotate wrapped publisher keys.', { errno: 'EINVAL' });
         }
         if (
-          !parsed || typeof parsed !== 'object'
-          || typeof parsed.ml_dsa_87_pk_b64 !== 'string' || !parsed.ml_dsa_87_pk_b64
-          || typeof parsed.dsa_kid_hex !== 'string' || !HEX96.test(parsed.dsa_kid_hex)
-          || typeof parsed.slh_dsa_sha2_256s_pk_b64 !== 'string' || !parsed.slh_dsa_sha2_256s_pk_b64
-          || typeof parsed.slh_kid_hex !== 'string' || !HEX96.test(parsed.slh_kid_hex)
-          || typeof parsed.offline_bundle_b64 !== 'string' || !parsed.offline_bundle_b64
+          !custody
+          || !(custody.bundleBytes instanceof Uint8Array)
+          || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
         ) {
-          throw makeVaultError('publisher_key_failed', 'wasm_generate_publisher_key_offline returned malformed output.', { errno: 'EIO' });
+          throw makeVaultError('vault_locked', 'Vault is locked; cannot generate wrapped publisher key.', { errno: 'EACCES' });
         }
-        let offlineBytes;
-        try {
-          offlineBytes = decodeBase64Url(parsed.offline_bundle_b64);
-        } catch {
-          throw makeVaultError('publisher_key_failed', 'offline_bundle_b64 is not canonical base64url.', { errno: 'EIO' });
-        }
-        const validLen = offlineBytes.byteLength === PUBLISHER_BUNDLE_BYTES;
-        offlineBytes.fill(0);
-        if (!validLen) {
-          throw makeVaultError('publisher_key_failed', `offline_bundle_b64 must decode to ${PUBLISHER_BUNDLE_BYTES} bytes.`, { errno: 'EIO' });
-        }
-        return {
-          workerAck: true,
-          ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
-          dsa_kid_hex: parsed.dsa_kid_hex,
-          slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
-          slh_kid_hex: parsed.slh_kid_hex,
-          wraps: [],
-          offline_bundle_b64: parsed.offline_bundle_b64,
-        };
-      }
-
-      if (
-        !custody
-        || !(custody.bundleBytes instanceof Uint8Array)
-        || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
-      ) {
-        throw makeVaultError('vault_locked', 'Vault is locked; cannot generate wrapped publisher key.', { errno: 'EACCES' });
-      }
-      const publisherKeyId = validatePublisherId(args.publisherKeyId, 'publisherKeyId');
-      const ownerId = validatePublisherId(args.ownerId, 'ownerId');
-      const keyVersion = Number(args.keyVersion);
-      if (!Number.isInteger(keyVersion) || keyVersion < 1 || keyVersion > 0xffffffff) {
-        throw makeVaultError('invalid_argument', 'vault_generate_publisher_key requires integer keyVersion >= 1.', { errno: 'EINVAL' });
-      }
-      const api = getCryptoApi();
-      const startEpoch = custodyEpoch;
-      const startLockEpoch = lockEpoch;
-      const normalizedRecipients = await validateKemRecipients(args.recipients, api, 'vault_generate_publisher_key');
-      const mod = await loadPqcAuth();
-      assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
-      if (typeof mod?.wasm_generate_publisher_key_wrapped !== 'function') {
-        throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_generate_publisher_key_wrapped.', { errno: 'ENOSYS' });
-      }
-      const dsaSeed = trackTransientBuffer(new Uint8Array(ML_DSA_87_SEED_BYTES));
-      dsaSeed.set(custody.bundleBytes.subarray(ML_KEM_1024_SEED_BYTES, VAULT_BUNDLE_BYTES));
-      try {
-        let rawOut;
-        try {
-          rawOut = mod.wasm_generate_publisher_key_wrapped(
-            publisherKeyId,
-            ownerId,
-            keyVersion,
-            JSON.stringify(normalizedRecipients),
-            dsaSeed,
-          );
-        } catch (err) {
-          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
-          throw makeVaultError('publisher_key_failed', `Wrapped publisher key generation failed: ${String(err?.message ?? err)}`, { errno: 'EIO' });
-        }
+        const slug = validatePublisherSlug(args.slug, 'slug');
+        const publisherKeyId = args.publisherKeyId !== undefined && args.publisherKeyId !== null && args.publisherKeyId !== ''
+          ? validatePublisherId(args.publisherKeyId, 'publisherKeyId')
+          : `pk:${orgSlug}:${slug}`;
+        const api = getCryptoApi();
+        const startEpoch = custodyEpoch;
+        const startLockEpoch = lockEpoch;
+        const listData = await authoritativeJsonFetch(listPath, {
+          method: 'GET',
+          headers: authCtx.headers,
+          refreshHeaders: authCtx.refreshHeaders,
+          errorCode: 'publisher_keys_fetch_failed',
+          label: 'authoritative organization owners listing',
+        });
         assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
-        const parsed = parseAndValidateWrappedPublisherOutput(rawOut, normalizedRecipients.length, 'wasm_generate_publisher_key_wrapped');
-        return {
-          workerAck: true,
-          ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
-          dsa_kid_hex: parsed.dsa_kid_hex,
-          slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
-          slh_kid_hex: parsed.slh_kid_hex,
-          wraps: parsed.wraps,
-        };
+        if (!Array.isArray(listData?.owners) || listData.owners.length === 0) {
+          throw makeVaultError('no_eligible_owners', 'No active unlocked organization owners with ML-KEM-1024 public keys found.', { errno: 'EACCES', status: 409 });
+        }
+        const ownerId = typeof listData.owner_id === 'string' && listData.owner_id.trim()
+          ? validatePublisherId(listData.owner_id, 'owner_id')
+          : `org:${orgSlug}`;
+        const rawOwnerRecipients = listData.owners.map(o => ({
+          ...(Number.isInteger(o?.uid) && o.uid >= 0 ? { uid: o.uid } : {}),
+          kem_kid_hex: o?.kem_kid_hex,
+          kem_pk_b64: (typeof o?.kem_pk_b64 === 'string' && o.kem_pk_b64) ? o.kem_pk_b64 : o?.ml_kem_1024_pk_b64,
+        }));
+        const normalizedRecipients = await validateKemRecipients(
+          rawOwnerRecipients,
+          api,
+          'vault_generate_publisher_key',
+          { requireDeclaredKid: true },
+        );
+        assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
+        const mod = await loadPqcAuth();
+        assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
+        if (typeof mod?.wasm_generate_publisher_key_wrapped !== 'function') {
+          throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_generate_publisher_key_wrapped.', { errno: 'ENOSYS' });
+        }
+        const dsaSeed = trackTransientBuffer(new Uint8Array(ML_DSA_87_SEED_BYTES));
+        dsaSeed.set(custody.bundleBytes.subarray(ML_KEM_1024_SEED_BYTES, VAULT_BUNDLE_BYTES));
+        try {
+          let rawOut;
+          try {
+            rawOut = mod.wasm_generate_publisher_key_wrapped(
+              publisherKeyId,
+              ownerId,
+              1,
+              JSON.stringify(normalizedRecipients),
+              dsaSeed,
+            );
+          } catch (err) {
+            assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
+            throw makeVaultError('publisher_key_failed', `Wrapped publisher key generation failed: ${String(err?.message ?? err)}`, { errno: 'EIO' });
+          }
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
+          const parsed = parseAndValidateWrappedPublisherOutput(rawOut, normalizedRecipients.length, 'wasm_generate_publisher_key_wrapped');
+          const createResp = await authoritativeJsonFetch(listPath, {
+            method: 'POST',
+            headers: authCtx.headers,
+            refreshHeaders: authCtx.refreshHeaders,
+            body: {
+              publisher_key_id: publisherKeyId,
+              slug,
+              custody_mode: 'wrapped',
+              ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
+              slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
+              dsa_kid_hex: parsed.dsa_kid_hex,
+              slh_kid_hex: parsed.slh_kid_hex,
+              key_version: 1,
+              wraps: parsed.wraps,
+            },
+            errorCode: 'publisher_key_create_failed',
+            label: 'wrapped publisher key registration',
+          });
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
+          const pubMeta = validateAndSanitizePublisherKeyResponse(
+            createResp?.publisher_key,
+            {
+              expectedId: publisherKeyId,
+              expectedOwnerId: ownerId,
+              expectedSlug: slug,
+              expectedCustodyMode: 'wrapped',
+              expectedKeyVersion: 1,
+              expectedDsaKid: parsed.dsa_kid_hex,
+              expectedSlhKid: parsed.slh_kid_hex,
+              mlDsaPkB64: parsed.ml_dsa_87_pk_b64,
+              slhDsaPkB64: parsed.slh_dsa_sha2_256s_pk_b64,
+            },
+          );
+          // B1 invariant: NEVER return raw signed envelopes (`wraps` / `my_wrap`) to page JS!
+          return {
+            workerAck: true,
+            committed: true,
+            org_slug: orgSlug,
+            publisher_key: pubMeta,
+            recipient_count: parsed.wraps.length,
+            ml_dsa_87_pk_b64: parsed.ml_dsa_87_pk_b64,
+            dsa_kid_hex: parsed.dsa_kid_hex,
+            slh_dsa_sha2_256s_pk_b64: parsed.slh_dsa_sha2_256s_pk_b64,
+            slh_kid_hex: parsed.slh_kid_hex,
+          };
+        } finally {
+          releaseTransientBuffer(dsaSeed);
+        }
       } finally {
-        releaseTransientBuffer(dsaSeed);
+        await authCtx.release();
       }
     }
 
@@ -3660,9 +3849,17 @@ export function createVaultHost(options = {}) {
       const api = getCryptoApi();
       const startEpoch = custodyEpoch;
       const startLockEpoch = lockEpoch;
+      const authCtx = await resolveScopedAuthHeaders({
+        kind: 'cloud_control',
+        internalCtx,
+        requireProcessToken: Number.isInteger(internalCtx?.pid),
+      });
       const listPath = `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`;
+      try {
       const listData = await authoritativeJsonFetch(listPath, {
         method: 'GET',
+        headers: authCtx.headers,
+        refreshHeaders: authCtx.refreshHeaders,
         errorCode: 'publisher_keys_fetch_failed',
         label: 'publisher keys listing',
       });
@@ -3806,13 +4003,28 @@ export function createVaultHost(options = {}) {
         }
 
         const rotatePath = `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys/${encodeURIComponent(publisherKeyId)}/rotate`;
-        await authoritativeJsonFetch(rotatePath, {
+        const rotResp = await authoritativeJsonFetch(rotatePath, {
           method: 'POST',
+          headers: authCtx.headers,
+          refreshHeaders: authCtx.refreshHeaders,
           body: postBody,
           errorCode: 'publisher_key_rotate_failed',
           label: 'publisher key rotation commit',
         });
         assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key rewrap');
+        if (rotResp?.publisher_key !== undefined) {
+          validateAndSanitizePublisherKeyResponse(rotResp.publisher_key, {
+            expectedId: publisherKeyId,
+            expectedOwnerId: ownerId,
+            expectedSlug: typeof target.slug === 'string' && target.slug ? target.slug : publisherKeyId,
+            expectedCustodyMode: 'wrapped',
+            expectedKeyVersion: newKeyVersion,
+            expectedDsaKid: parsed.dsa_kid_hex,
+            expectedSlhKid: parsed.slh_kid_hex,
+            mlDsaPkB64: parsed.ml_dsa_87_pk_b64,
+            slhDsaPkB64: parsed.slh_dsa_sha2_256s_pk_b64,
+          });
+        }
         // Never return raw wrapped envelopes (`wraps`) to page JS!
         return {
           workerAck: true,
@@ -3832,6 +4044,9 @@ export function createVaultHost(options = {}) {
       } finally {
         releaseTransientBuffer(kemSeed);
         releaseTransientBuffer(dsaSeed);
+      }
+      } finally {
+        await authCtx.release();
       }
     }
 
@@ -3861,12 +4076,21 @@ export function createVaultHost(options = {}) {
       const api = getCryptoApi();
       const startEpoch = custodyEpoch;
       const startLockEpoch = lockEpoch;
+      const authCtx = await resolveScopedAuthHeaders({
+        kind: 'cloud_control',
+        internalCtx,
+        volumeId,
+        tenant,
+        requireProcessToken: Number.isInteger(internalCtx?.pid),
+      });
       const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : '';
+      try {
       const dekData = await authoritativeJsonFetch(
         `/api/volumes/${encodeURIComponent(volumeId)}/dek-requests${qs}`,
         {
           method: 'GET',
-          headers: { 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+          headers: { ...authCtx.headers, 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+          refreshHeaders: authCtx.refreshHeaders,
           errorCode: 'dek_requests_fetch_failed',
           label: 'DEK requests listing',
         },
@@ -3954,6 +4178,7 @@ export function createVaultHost(options = {}) {
         effectiveTenant,
         null,
         api,
+        authCtx,
       );
       assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'DEK request approval');
 
@@ -3997,7 +4222,8 @@ export function createVaultHost(options = {}) {
         `/api/volumes/${encodeURIComponent(volumeId)}/dek-requests/${encodeURIComponent(requestId)}/approve`,
         {
           method: 'POST',
-          headers: { 'X-OS-Volume': volumeId, ...(effectiveTenant ? { 'X-OS-Tenant': effectiveTenant } : {}) },
+          headers: { ...authCtx.headers, 'X-OS-Volume': volumeId, ...(effectiveTenant ? { 'X-OS-Tenant': effectiveTenant } : {}) },
+          refreshHeaders: authCtx.refreshHeaders,
           body: {
             ...(effectiveTenant ? { tenant: effectiveTenant } : {}),
             wrap: parsedNewWrap,
@@ -4020,6 +4246,9 @@ export function createVaultHost(options = {}) {
         key_epoch: wrappedMeta.key_epoch,
         request: sanitizeDekRequestMeta(approveResp?.request),
       };
+      } finally {
+        await authCtx.release();
+      }
     }
 
     if (type === 'vault_rotate_volume_dek') {
@@ -4040,15 +4269,27 @@ export function createVaultHost(options = {}) {
       const api = getCryptoApi();
       const startEpoch = custodyEpoch;
       const startLockEpoch = lockEpoch;
+      // H13: `/api/volumes/rpc` unconditionally requires `X-Process-Token` + `X-OS-Instance`
+      // (and `X-OS-Expected-Uid` when bound to a cloud UID). Obtain a volume-scoped kernel
+      // credential before making any directory or RPC requests and release it in `finally`.
+      const volAuthCtx = await resolveScopedAuthHeaders({
+        kind: 'volumes',
+        internalCtx,
+        volumeId,
+        tenant,
+        requireProcessToken: true,
+      });
       const qs = tenant ? `?tenant=${encodeURIComponent(tenant)}` : '';
       const mkQ = new URLSearchParams({ volume: volumeId });
       if (tenant) mkQ.set('tenant', tenant);
+      try {
       const [dekData, mkData] = await Promise.all([
         authoritativeJsonFetch(
           `/api/volumes/${encodeURIComponent(volumeId)}/dek-requests${qs}`,
           {
             method: 'GET',
-            headers: { 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+            headers: { ...volAuthCtx.headers, 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+            refreshHeaders: volAuthCtx.refreshHeaders,
             errorCode: 'dek_requests_fetch_failed',
             label: 'DEK requests listing',
           },
@@ -4057,7 +4298,8 @@ export function createVaultHost(options = {}) {
           `/api/volumes/members-keys?${mkQ.toString()}`,
           {
             method: 'GET',
-            headers: { 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+            headers: { ...volAuthCtx.headers, 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+            refreshHeaders: volAuthCtx.refreshHeaders,
             errorCode: 'members_keys_fetch_failed',
             label: 'approved volume members-keys directory',
           },
@@ -4127,13 +4369,14 @@ export function createVaultHost(options = {}) {
         );
       }
 
-      const rpcHeaders = {
-        'X-OS-Volume': volumeId,
-        ...(effectiveTenant ? { 'X-OS-Tenant': effectiveTenant } : {}),
-      };
       const callVolumeRpc = (call, label) => authoritativeJsonFetch('/api/volumes/rpc', {
         method: 'POST',
-        headers: rpcHeaders,
+        headers: {
+          ...volAuthCtx.headers,
+          'X-OS-Volume': volumeId,
+          ...(effectiveTenant ? { 'X-OS-Tenant': effectiveTenant } : {}),
+        },
+        refreshHeaders: volAuthCtx.refreshHeaders,
         body: { version: 2, volume: volumeId, call },
         errorCode: 'volume_rpc_failed',
         label,
@@ -4189,14 +4432,64 @@ export function createVaultHost(options = {}) {
         }
         if (buf.byteLength > 0) existingSealed = buf;
       }
-      const metaEpoch = Number(dekWrapsPayload.meta.key_epoch ?? currentWrap.key_epoch);
-      const minWriteEpoch = dekWrapsPayload.meta.min_write_epoch == null
-        ? metaEpoch
-        : Number(dekWrapsPayload.meta.min_write_epoch);
+      // H16: Fail closed on ANY missing/malformed encryption metadata or lineage fields —
+      // NEVER default missing `meta.key_epoch` or `meta.min_write_epoch`!
+      const rawMeta = dekWrapsPayload.meta;
+      if (Array.isArray(rawMeta)) {
+        throw makeVaultError(
+          'keyring_fetch_invalid',
+          `Malformed get_dek_wraps meta for volume '${volumeId}'.`,
+          { errno: 'EIO' },
+        );
+      }
+      if (rawMeta.mode !== 'encrypted') {
+        throw makeVaultError(
+          'keyring_fetch_invalid',
+          `Volume '${volumeId}' get_dek_wraps meta.mode must be 'encrypted' (got '${String(rawMeta.mode)}').`,
+          { errno: 'EIO' },
+        );
+      }
+      if (typeof rawMeta.origin_lineage_id !== 'string' || !HEX32.test(rawMeta.origin_lineage_id) || rawMeta.origin_lineage_id === HEX32_ZERO) {
+        throw makeVaultError(
+          'keyring_fetch_invalid',
+          `Volume '${volumeId}' get_dek_wraps meta.origin_lineage_id is missing or malformed.`,
+          { errno: 'EIO' },
+        );
+      }
+      if (rawMeta.origin_lineage_id !== currentWrap.origin_lineage_id_hex) {
+        throw makeVaultError(
+          'stale_wrap_lineage',
+          `Volume '${volumeId}' origin_lineage_id changed concurrently during DEK rotation preparation.`,
+          { errno: 'ESTALE' },
+        );
+      }
       if (
-        !Number.isInteger(metaEpoch) || metaEpoch !== currentWrap.key_epoch
-        || !Number.isInteger(minWriteEpoch) || minWriteEpoch < 1 || minWriteEpoch > 0xffffffff
+        typeof rawMeta.key_epoch !== 'number'
+        || !Number.isInteger(rawMeta.key_epoch)
+        || rawMeta.key_epoch < 1
+        || rawMeta.key_epoch > 0xffffffff
       ) {
+        throw makeVaultError(
+          'keyring_fetch_invalid',
+          `Volume '${volumeId}' get_dek_wraps meta.key_epoch is missing or invalid; aborting DEK rotation.`,
+          { errno: 'EIO' },
+        );
+      }
+      if (
+        typeof rawMeta.min_write_epoch !== 'number'
+        || !Number.isInteger(rawMeta.min_write_epoch)
+        || rawMeta.min_write_epoch < 1
+        || rawMeta.min_write_epoch > 0xffffffff
+      ) {
+        throw makeVaultError(
+          'keyring_fetch_invalid',
+          `Volume '${volumeId}' get_dek_wraps meta.min_write_epoch is missing or invalid; aborting DEK rotation.`,
+          { errno: 'EIO' },
+        );
+      }
+      const metaEpoch = rawMeta.key_epoch;
+      const minWriteEpoch = rawMeta.min_write_epoch;
+      if (metaEpoch !== currentWrap.key_epoch) {
         throw makeVaultError(
           'stale_wrap_epoch',
           `Volume '${volumeId}' key_epoch changed concurrently during DEK rotation preparation.`,
@@ -4208,12 +4501,99 @@ export function createVaultHost(options = {}) {
         throw makeVaultError('invalid_argument', `Volume '${volumeId}' new_key_epoch overflow.`, { errno: 'ENOSPC' });
       }
       const allowedLineages = new Set([currentWrap.origin_lineage_id_hex]);
-      if (Array.isArray(dekWrapsPayload.meta.ancestor_lineages)) {
-        for (const anc of dekWrapsPayload.meta.ancestor_lineages) {
-          if (typeof anc === 'string' && HEX32.test(anc) && anc !== HEX32_ZERO) {
-            allowedLineages.add(anc);
-          }
+      if (rawMeta.ancestor_lineages !== undefined) {
+        if (!Array.isArray(rawMeta.ancestor_lineages)) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps meta.ancestor_lineages must be an array when present.`,
+            { errno: 'EIO' },
+          );
         }
+        for (const anc of rawMeta.ancestor_lineages) {
+          if (typeof anc !== 'string' || !HEX32.test(anc) || anc === HEX32_ZERO) {
+            throw makeVaultError(
+              'keyring_fetch_invalid',
+              `Volume '${volumeId}' get_dek_wraps meta.ancestor_lineages contains a malformed lineage ID.`,
+              { errno: 'EIO' },
+            );
+          }
+          allowedLineages.add(anc);
+        }
+      }
+      // H16: Validate EVERY returned wrap row up front — NEVER silently skip malformed or
+      // unexpected historical wrap rows (which would risk dropping snapshot keys).
+      const validatedHistWraps = [];
+      for (let i = 0; i < dekWrapsPayload.wraps.length; i++) {
+        const w = dekWrapsPayload.wraps[i];
+        if (!w || typeof w !== 'object' || Array.isArray(w)) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] is not an object; aborting DEK rotation.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (typeof w.recipient_kid_hex !== 'string' || !HEX96.test(w.recipient_kid_hex)) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] has invalid recipient_kid_hex.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (w.recipient_kid_hex !== custody.recipientKidHex) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] targets unexpected recipient '${w.recipient_kid_hex.slice(0, 16)}...'.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (typeof w.origin_lineage_id !== 'string' || !HEX32.test(w.origin_lineage_id) || w.origin_lineage_id === HEX32_ZERO) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] has invalid origin_lineage_id.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (!allowedLineages.has(w.origin_lineage_id)) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] references lineage '${w.origin_lineage_id}' outside declared meta lineage history.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (
+          typeof w.key_epoch !== 'number'
+          || !Number.isInteger(w.key_epoch)
+          || w.key_epoch < 1
+          || w.key_epoch > 0xffffffff
+        ) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] has invalid key_epoch.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (w.origin_lineage_id === currentWrap.origin_lineage_id_hex && w.key_epoch > currentWrap.key_epoch) {
+          throw makeVaultError(
+            'stale_wrap_epoch',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] has key_epoch ${w.key_epoch} ahead of current epoch ${currentWrap.key_epoch}.`,
+            { errno: 'ESTALE' },
+          );
+        }
+        if (typeof w.granter_kid_hex !== 'string' || !HEX96.test(w.granter_kid_hex)) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] has invalid granter_kid_hex.`,
+            { errno: 'EIO' },
+          );
+        }
+        if (typeof w.wrap_json !== 'string' || !w.wrap_json) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] is missing wrap_json.`,
+            { errno: 'EIO' },
+          );
+        }
+        validatedHistWraps.push(w);
       }
 
       const expectedGranterVkB64 = await resolveAuthoritativeVolumeGranterVkB64(
@@ -4281,19 +4661,16 @@ export function createVaultHost(options = {}) {
         addEntry(currentWrap.origin_lineage_id_hex, currentWrap.key_epoch, curDek);
 
         if (!existingSealed || existingSealed.byteLength === 0) {
-          for (const w of dekWrapsPayload.wraps) {
-            if (!w || typeof w !== 'object') continue;
-            if (w.recipient_kid_hex !== custody.recipientKidHex) continue;
+          for (const w of validatedHistWraps) {
             const wLin = w.origin_lineage_id;
-            const wEp = Number(w.key_epoch);
-            if (typeof wLin !== 'string' || !allowedLineages.has(wLin) || !Number.isInteger(wEp) || wEp < 1) continue;
-            if (keyringMap.has(`${wLin}:${wEp}`)) continue;
+            const wEp = w.key_epoch;
             const wGranterVk = await resolveAuthoritativeVolumeGranterVkB64(
               w.granter_kid_hex,
               volumeId,
               effectiveTenant,
               mkData,
               api,
+              volAuthCtx,
             );
             const histDek = trackLocal(await unwrapVolumeDek({
               wrapJson: w.wrap_json,
@@ -4370,7 +4747,7 @@ export function createVaultHost(options = {}) {
         }
         lease = { incarnation: head.incarnation, fence: head.fence };
         assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'volume DEK rotation');
-        await callVolumeRpc(
+        const rotResp = await callVolumeRpc(
           {
             op: 'rotate_key_epoch',
             lease,
@@ -4383,8 +4760,24 @@ export function createVaultHost(options = {}) {
           },
           'volume rotate_key_epoch',
         );
+        const committedMeta = rotResp?.encryption_meta;
+        if (
+          !committedMeta || typeof committedMeta !== 'object' || Array.isArray(committedMeta)
+          || committedMeta.mode !== 'encrypted'
+          || committedMeta.origin_lineage_id !== currentWrap.origin_lineage_id_hex
+          || committedMeta.key_epoch !== newKeyEpoch
+        ) {
+          throw makeVaultError(
+            'dek_rotate_commit_invalid',
+            `Volume '${volumeId}' rotate_key_epoch did not return confirmed encryption_meta for epoch ${newKeyEpoch}.`,
+            { errno: 'EIO' },
+          );
+        }
       } catch (err) {
         const detail = String(err?.message ?? err);
+        if (err?.status === 409 && /cloud_session_changed/i.test(detail)) {
+          throw makeVaultError('cloud_session_changed', 'cloud_session_changed', { errno: 'ESTALE', status: 409 });
+        }
         if (err?.status === 409 || err?.errno === 'EBUSY' || /EBUSY/i.test(detail)) {
           throw makeVaultError(
             'volume_busy',
@@ -4416,6 +4809,9 @@ export function createVaultHost(options = {}) {
         recipient_count: storedWraps.length,
         keyring_entries: keyringEntryCount,
       };
+      } finally {
+        await volAuthCtx.release();
+      }
     }
 
     throw Object.assign(new Error(`Unsupported vault RPC: ${type}`), { errno: 'ENOSYS' });
@@ -4579,7 +4975,147 @@ export function createVaultHost(options = {}) {
     };
   }
 
-  async function authoritativeJsonFetch(path, { method = 'GET', headers = {}, body = undefined, errorCode = 'fetch_failed', label = path } = {}) {
+  function validatePublisherSlug(raw, label = 'slug') {
+    const s = typeof raw === 'string' ? raw.trim() : '';
+    if (!s || s.length > 32 || !/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(s)) {
+      throw makeVaultError('invalid_argument', `${label} must be 1..=32 lowercase alphanumeric or hyphen characters.`, { errno: 'EINVAL' });
+    }
+    return s;
+  }
+
+  function validateAndSanitizePublisherKeyResponse(
+    raw,
+    {
+      expectedId,
+      expectedOwnerId,
+      expectedSlug,
+      expectedCustodyMode,
+      expectedKeyVersion,
+      expectedDsaKid,
+      expectedSlhKid,
+      mlDsaPkB64,
+      slhDsaPkB64,
+    },
+  ) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw makeVaultError('publisher_key_commit_invalid', 'Server did not return a valid publisher_key metadata record.', { errno: 'EIO' });
+    }
+    if (typeof raw.id !== 'string' || !raw.id || (expectedId && raw.id !== expectedId)) {
+      throw makeVaultError('publisher_key_commit_invalid', 'Server returned mismatched publisher_key.id.', { errno: 'EIO' });
+    }
+    if (raw.owner_id !== undefined && raw.owner_id !== expectedOwnerId) {
+      throw makeVaultError('publisher_key_commit_invalid', 'Server returned mismatched publisher_key.owner_id.', { errno: 'EIO' });
+    }
+    if (raw.custody_mode !== undefined && raw.custody_mode !== expectedCustodyMode) {
+      throw makeVaultError('publisher_key_commit_invalid', 'Server returned mismatched publisher_key.custody_mode.', { errno: 'EIO' });
+    }
+    if (raw.key_version !== undefined && Number(raw.key_version) !== expectedKeyVersion) {
+      throw makeVaultError('publisher_key_commit_invalid', 'Server returned mismatched publisher_key.key_version.', { errno: 'EIO' });
+    }
+    if (raw.dsa_kid_hex !== expectedDsaKid || raw.slh_kid_hex !== expectedSlhKid) {
+      throw makeVaultError('publisher_key_commit_invalid', 'Server returned mismatched publisher_key dual key IDs.', { errno: 'EIO' });
+    }
+    return {
+      id: raw.id,
+      ...(typeof raw.owner_kind === 'string' ? { owner_kind: raw.owner_kind } : {}),
+      owner_id: typeof raw.owner_id === 'string' ? raw.owner_id : expectedOwnerId,
+      slug: typeof raw.slug === 'string' && raw.slug ? raw.slug : expectedSlug,
+      custody_mode: expectedCustodyMode,
+      ml_dsa_87_pk_b64: typeof raw.ml_dsa_87_pk_b64 === 'string' && raw.ml_dsa_87_pk_b64 ? raw.ml_dsa_87_pk_b64 : mlDsaPkB64,
+      dsa_kid_hex: expectedDsaKid,
+      slh_dsa_sha2_256s_pk_b64: typeof raw.slh_dsa_sha2_256s_pk_b64 === 'string' && raw.slh_dsa_sha2_256s_pk_b64 ? raw.slh_dsa_sha2_256s_pk_b64 : slhDsaPkB64,
+      slh_kid_hex: expectedSlhKid,
+      key_version: expectedKeyVersion,
+      ...(typeof raw.status === 'string' ? { status: raw.status } : {}),
+      ...(typeof raw.rotation_required === 'boolean' ? { rotation_required: raw.rotation_required } : {}),
+      ...(raw.created_by !== undefined ? { created_by: raw.created_by } : {}),
+      ...(raw.created_at !== undefined ? { created_at: raw.created_at } : {}),
+      ...(raw.revoked_at !== undefined ? { revoked_at: raw.revoked_at } : {}),
+      ...(typeof raw.wrap_count === 'number' ? { wrap_count: raw.wrap_count } : {}),
+    };
+  }
+
+  async function resolveScopedAuthHeaders({
+    kind,
+    internalCtx = null,
+    volumeId = null,
+    tenant = null,
+    requireProcessToken = false,
+  } = {}) {
+    let expectedUid = null;
+    if (Number.isInteger(internalCtx?.expectedUid) && internalCtx.expectedUid >= 0) {
+      expectedUid = internalCtx.expectedUid;
+    } else if (getKernelCloudIdentity) {
+      try {
+        const kid = getKernelCloudIdentity();
+        if (kid?.signed_in === true && Number.isInteger(kid.cloud_uid) && kid.cloud_uid >= 0) {
+          expectedUid = kid.cloud_uid;
+        }
+      } catch { /* ignore */ }
+    }
+    const headers = {};
+    const releases = [];
+    const populate = async (forceRefresh = false) => {
+      if (!getCloudAuthHeaders) {
+        if (requireProcessToken) {
+          throw makeVaultError(
+            'missing_process_token',
+            'Authenticated kernel process credential provider (X-Process-Token + X-OS-Instance) is unavailable.',
+            { errno: 'EACCES', status: 401 },
+          );
+        }
+        return;
+      }
+      const res = await getCloudAuthHeaders({
+        kind,
+        pid: Number.isInteger(internalCtx?.pid) ? internalCtx.pid : null,
+        expectedUid,
+        volumeId,
+        tenant,
+        forceRefresh,
+      });
+      if (typeof res?.release === 'function') releases.push(res.release);
+      const raw = res?.headers && typeof res.headers === 'object' ? res.headers : res;
+      const tok = typeof raw?.['X-Process-Token'] === 'string' ? raw['X-Process-Token'].trim() : '';
+      const inst = typeof raw?.['X-OS-Instance'] === 'string' ? raw['X-OS-Instance'].trim() : '';
+      if (requireProcessToken && (!tok || !inst)) {
+        throw makeVaultError(
+          'missing_process_token',
+          'Missing required X-Process-Token or X-OS-Instance process credential for authoritative request.',
+          { errno: 'EACCES', status: 401 },
+        );
+      }
+      if (tok) headers['X-Process-Token'] = tok;
+      if (inst) headers['X-OS-Instance'] = inst;
+      const hdrUid = typeof raw?.['X-OS-Expected-Uid'] === 'string' ? raw['X-OS-Expected-Uid'].trim() : '';
+      if (hdrUid) {
+        headers['X-OS-Expected-Uid'] = hdrUid;
+      } else if (expectedUid !== null) {
+        headers['X-OS-Expected-Uid'] = String(expectedUid);
+      }
+    };
+    await populate(false);
+    if (expectedUid !== null && !headers['X-OS-Expected-Uid']) {
+      headers['X-OS-Expected-Uid'] = String(expectedUid);
+    }
+    return {
+      headers,
+      refreshHeaders: getCloudAuthHeaders
+        ? async () => {
+            await populate(true);
+            return { ...headers };
+          }
+        : null,
+      release: async () => {
+        while (releases.length > 0) {
+          const fn = releases.pop();
+          try { await fn(); } catch { /* ignore */ }
+        }
+      },
+    };
+  }
+
+  async function authoritativeJsonFetch(path, { method = 'GET', headers = {}, refreshHeaders = null, body = undefined, errorCode = 'fetch_failed', label = path } = {}) {
     if (typeof path !== 'string' || !path.startsWith('/api/')) {
       throw makeVaultError('invalid_argument', 'Authoritative vault fetch path must start with /api/.', { errno: 'EINVAL' });
     }
@@ -4587,53 +5123,68 @@ export function createVaultHost(options = {}) {
     if (typeof authFetch !== 'function') {
       throw makeVaultError('fetch_unavailable', `Same-origin fetch is unavailable inside vault Worker for ${label}.`, { errno: 'EIO' });
     }
-    const reqHeaders = { Accept: 'application/json', ...headers };
-    const init = {
-      method,
-      credentials: 'same-origin',
-      redirect: 'error',
-      cache: 'no-store',
-      headers: reqHeaders,
-    };
-    if (body !== undefined) {
-      reqHeaders['Content-Type'] = 'application/json';
-      init.body = JSON.stringify(body);
-    }
-    let res;
-    try {
-      res = await authFetch(path, init);
-    } catch (err) {
-      throw makeVaultError(errorCode, `Failed authoritative ${label}: ${String(err?.message ?? err)}`, { errno: 'EIO' });
-    }
-    const status = typeof res?.status === 'number' ? res.status : 0;
-    if (status >= 300 && status < 400) {
-      throw makeVaultError(errorCode, `Authoritative ${label} unexpectedly redirected (HTTP ${status}).`, { errno: 'EACCES', status });
-    }
-    let parsed = null;
-    try {
-      if (typeof res?.json === 'function') {
-        parsed = await res.json();
-      } else if (typeof res?.text === 'function') {
-        const txt = await res.text();
-        parsed = txt.trim() ? JSON.parse(txt) : {};
+    let activeHeaders = { ...headers };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const reqHeaders = { Accept: 'application/json', ...activeHeaders };
+      const init = {
+        method,
+        credentials: 'same-origin',
+        redirect: 'error',
+        cache: 'no-store',
+        headers: reqHeaders,
+      };
+      if (body !== undefined) {
+        reqHeaders['Content-Type'] = 'application/json';
+        init.body = JSON.stringify(body);
       }
-    } catch {
-      if (res?.ok) {
-        throw makeVaultError(errorCode, `Authoritative ${label} returned malformed JSON.`, { errno: 'EIO', status });
+      let res;
+      try {
+        res = await authFetch(path, init);
+      } catch (err) {
+        throw makeVaultError(errorCode, `Failed authoritative ${label}: ${String(err?.message ?? err)}`, { errno: 'EIO' });
       }
+      const status = typeof res?.status === 'number' ? res.status : 0;
+      if (status >= 300 && status < 400) {
+        throw makeVaultError(errorCode, `Authoritative ${label} unexpectedly redirected (HTTP ${status}).`, { errno: 'EACCES', status });
+      }
+      let parsed = null;
+      try {
+        if (typeof res?.json === 'function') {
+          parsed = await res.json();
+        } else if (typeof res?.text === 'function') {
+          const txt = await res.text();
+          parsed = txt.trim() ? JSON.parse(txt) : {};
+        }
+      } catch {
+        if (res?.ok) {
+          throw makeVaultError(errorCode, `Authoritative ${label} returned malformed JSON.`, { errno: 'EIO', status });
+        }
+      }
+      if (
+        attempt === 0
+        && status === 401
+        && typeof refreshHeaders === 'function'
+        && typeof parsed?.error === 'string'
+        && /policy epoch is stale/i.test(parsed.error)
+      ) {
+        const refreshed = await refreshHeaders();
+        activeHeaders = { ...activeHeaders, ...refreshed };
+        continue;
+      }
+      if (!res || res.ok !== true || status < 200 || status >= 300) {
+        const detail = (parsed && typeof parsed === 'object' && (parsed.error || parsed.message || parsed.errno))
+          ? String(parsed.error || parsed.message || parsed.errno)
+          : `HTTP ${status || 'error'}`;
+        const errno = parsed?.errno === 'EBUSY' ? 'EBUSY' : mapHttpStatusToErrno(status);
+        throw makeVaultError(
+          (parsed && typeof parsed.code === 'string' && parsed.code) ? parsed.code : errorCode,
+          detail,
+          { errno, status },
+        );
+      }
+      return parsed;
     }
-    if (!res || res.ok !== true || status < 200 || status >= 300) {
-      const detail = (parsed && typeof parsed === 'object' && (parsed.error || parsed.message || parsed.errno))
-        ? String(parsed.error || parsed.message || parsed.errno)
-        : `HTTP ${status || 'error'}`;
-      const errno = parsed?.errno === 'EBUSY' ? 'EBUSY' : mapHttpStatusToErrno(status);
-      throw makeVaultError(
-        (parsed && typeof parsed.code === 'string' && parsed.code) ? parsed.code : errorCode,
-        detail,
-        { errno, status },
-      );
-    }
-    return parsed;
+    throw makeVaultError(errorCode, `Authoritative ${label} failed after credential refresh.`, { errno: 'EACCES', status: 401 });
   }
 
   async function resolveAuthoritativePublisherGranterVk(granterDsaKidHex, serverGranters, serverOwners, api) {
@@ -4736,7 +5287,7 @@ export function createVaultHost(options = {}) {
     return { wrapJson, parsed };
   }
 
-  async function resolveAuthoritativeVolumeGranterVkB64(granterKidHex, volumeId, tenant, preFetchedDir, api) {
+  async function resolveAuthoritativeVolumeGranterVkB64(granterKidHex, volumeId, tenant, preFetchedDir, api, authCtx = null) {
     const checkCandidate = async entry => {
       const vkB64 = typeof entry === 'string' ? entry : entry?.ml_dsa_87_pk_b64;
       if (typeof vkB64 !== 'string' || !vkB64) return null;
@@ -4776,7 +5327,8 @@ export function createVaultHost(options = {}) {
       if (tenant) q.set('tenant', tenant);
       const dir = await authoritativeJsonFetch(`/api/volumes/members-keys?${q.toString()}`, {
         method: 'GET',
-        headers: { 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+        headers: { ...(authCtx?.headers || {}), 'X-OS-Volume': volumeId, ...(tenant ? { 'X-OS-Tenant': tenant } : {}) },
+        refreshHeaders: authCtx?.refreshHeaders ?? null,
         errorCode: 'granter_directory_fetch_failed',
         label: 'volume granter directory',
       });
