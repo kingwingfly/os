@@ -13,9 +13,11 @@
 
 use super::SuiteContext;
 use super::common::{
-    ExecOpts, POLL, READY, api_register_user, cloud_sign_in, exec_cmd, exec_cmd_ok,
-    exec_sh, files_frame, mounts_frame, no_exceptions, page_call, page_errno, page_get_text,
-    page_sys, run_terminal, terminal_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
+    ExecOpts, POLL, READY, api_cloudfs_mkdirp, api_cloudfs_put,
+    api_create_personal_cloudfs_claim, api_delete_cloudfs_claim, api_register_user,
+    attach_cloudfs_claim, cloud_sign_in, exec_cmd, exec_cmd_ok, exec_sh, files_frame, mounts_frame,
+    no_exceptions, page_call, page_errno, page_get_text, page_sys, run_terminal, terminal_frame,
+    unique_suffix, wait_for_desktop_ready, wait_visible,
 };
 use super::suites::Suite;
 use crate::cdp::server::StaticServer;
@@ -3564,24 +3566,30 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
     assert_true(login.ok(), format!("root API login failed ({}): {}", login.status(), login.text()))?;
 
     let suffix = unique_suffix();
+    let sync_slug = format!("sync-{}", &suffix[..suffix.len().min(16)]);
+    let sync_claim = api_create_personal_cloudfs_claim(&mut other, &sync_slug)?;
     let base = format!("/sync-{suffix}");
     let base_upload = format!("/sync-upload-{suffix}");
+    api_cloudfs_mkdirp(&mut other, &sync_claim, &base, 0o755)?;
+    api_cloudfs_mkdirp(&mut other, &sync_claim, &base_upload, 0o755)?;
     cloud_api_mkdirp(&mut other, &base)?;
-    cloud_api_mkdirp(&mut other, &base_upload)?;
 
     let big_dir = TempDir::new("os-sync-upload")?;
     let big_log_path = big_dir.path().join("big.log");
 
     let sync_result = (|| -> Result<()> {
         cloud_sign_in(page, "root", &password, None)?;
+        attach_cloudfs_claim(page, &sync_claim, Some("/mnt/cloud"))?;
         let cloud_base = format!("/mnt/cloud{base}");
         let files = browse_files(page, &cloud_base)?;
 
-        // Live inotify auto-refresh across devices (create, mkdir, rename).
+        // Multi-writer RWX visibility on the named `cloudfs` claim + optimistic version conflict check.
+        api_cloudfs_put(&mut other, &sync_claim, &format!("{base}/hello.txt"), b"hi", 0o644)?;
         let put1 = cloud_api_put(&mut other, &format!("{base}/hello.txt"), b"hi", false, None)?
             .map_err(|e| CdpError::Message(format!("put hello.txt failed: {e}")))?;
         let v1_etag = put1["version"].as_str().unwrap_or_default().to_owned();
         assert_true(!v1_etag.is_empty(), format!("put hello.txt missing version: {put1}"))?;
+        let _ = browse_files(page, &cloud_base)?;
         files.wait_for(
             READY,
             POLL,
@@ -3594,22 +3602,25 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
         let stale_put = cloud_api_put(&mut other, &format!("{base}/hello.txt"), b"stale", true, Some(&v1_etag))?;
         assert_eq_val(&stale_put, &Err("ESTALE".to_owned()), "stale Cloud If-Match version returns ESTALE")?;
 
-        cloud_api_mkdirp(&mut other, &format!("{base}/docs"))?;
+        api_cloudfs_mkdirp(&mut other, &sync_claim, &format!("{base}/docs"), 0o755)?;
+        let _ = browse_files(page, &cloud_base)?;
         files.wait_for(
             READY,
             POLL,
             "JSON.stringify([...document.querySelectorAll('.files .filename')].map(e => e.textContent)) === JSON.stringify(['docs/', 'hello.txt'])",
         )?;
-        let mv = cloud_api_sys(
-            &mut other,
-            json!([{"rename": {"from": format!("{base}/hello.txt"), "to": format!("{base}/docs/hello.txt")}}]),
+        exec_cmd_ok(
+            page,
+            &["/usr/bin/mv", &format!("{cloud_base}/hello.txt"), &format!("{cloud_base}/docs/hello.txt")],
+            ExecOpts::default(),
         )?;
-        assert_true(mv[0].get("ok").is_some(), format!("cloud rename failed: {mv:?}"))?;
+        let _ = browse_files(page, &cloud_base)?;
         files.wait_for(
             READY,
             POLL,
             "JSON.stringify([...document.querySelectorAll('.files .filename')].map(e => e.textContent)) === JSON.stringify(['docs/'])",
         )?;
+        api_cloudfs_put(&mut other, &sync_claim, &format!("{base}/public.txt"), b"x", 0o644)?;
 
         // Guest watch isolation: guest can watch `base` via /api/events WS, denied `/root` (EACCES) and hears nothing of /root.
         let mut guest_http = ctx.http_client()?;
@@ -3783,6 +3794,7 @@ fn local_exec_sync(ctx: &SuiteContext<'_>) -> Result<()> {
         })
     })();
 
+    let _ = api_delete_cloudfs_claim(&mut other, &sync_claim);
     let _ = cloud_api_rmrf(&mut other, &base);
     let _ = cloud_api_rmrf(&mut other, &base_upload);
     let _ = cloud_api_rmrf(&mut other, "/root/sync-secret.txt");

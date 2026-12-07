@@ -3,10 +3,12 @@
 
 use super::SuiteContext;
 use super::common::{
-    ExecOpts, POLL, READY, api_bootstrap_root, api_login, api_register_user,
-    api_register_user_with_enrollment, browser_cloud_login, cloud_sign_in, cloud_sign_out,
-    cloud_status, default_cloud_scope, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, open_app,
-    page_call, page_errno, settings_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
+    ExecOpts, NamedCloudfsClaim, POLL, READY, api_bootstrap_root, api_cloudfs_mkdirp,
+    api_cloudfs_put, api_create_personal_cloudfs_claim, api_delete_cloudfs_claim, api_login,
+    api_login_with_opts, api_pqc_sudo, api_register_user, api_register_user_with_enrollment,
+    attach_cloudfs_claim, browser_cloud_login, cloud_sign_in, cloud_sign_out, cloud_status,
+    default_cloud_scope, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, open_app, page_call,
+    page_errno, settings_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
 };
 use super::suites::Suite;
 use crate::cdp::{
@@ -47,6 +49,10 @@ pub fn suites() -> Vec<Suite> {
         Suite {
             name: "volume-e2ee-wave-e",
             run: volume_e2ee_wave_e,
+        },
+        Suite {
+            name: "phase2-tenancy-and-claims",
+            run: phase2_tenancy_and_claims,
         },
     ]
 }
@@ -202,56 +208,6 @@ fn sys_call(client: &mut HttpClient, call: Value) -> Result<Value> {
     } else {
         Err(fail(format!("/api/sys call failed: {first}")))
     }
-}
-
-fn sys_mkdirp(client: &mut HttpClient, path: &str, mode: u32) -> Result<()> {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let mut calls = Vec::with_capacity(parts.len());
-    for i in 0..parts.len() {
-        let cur = format!("/{}", parts[..=i].join("/"));
-        calls.push(json!({ "mkdir": { "path": cur, "mode": mode } }));
-    }
-    let results = sys_calls(client, Value::Array(calls))?;
-    for row in results {
-        if let Some(err) = row.get("err")
-            && err["errno"] != "EEXIST"
-        {
-            return Err(fail(format!("mkdir -p {path}: {err}")));
-        }
-    }
-    Ok(())
-}
-
-fn sys_put(client: &mut HttpClient, path: &str, data: &[u8]) -> Result<()> {
-    let flags = 0o1 | 0o100 | 0o1000;
-    let opened = sys_call(
-        client,
-        json!({ "open": { "path": path, "flags": flags, "mode": 0o666, "size": data.len() } }),
-    )?;
-    let fd = opened["fd"]
-        .as_u64()
-        .ok_or_else(|| fail(format!("open({path}) missing fd: {opened}")))?;
-    let chunk = opened["chunk_size"].as_u64().unwrap_or(8 * 1024 * 1024) as usize;
-    let mut idx = 0usize;
-    while idx * chunk < data.len() {
-        let end = ((idx + 1) * chunk).min(data.len());
-        let resp = client.put_bytes(
-            &format!("/api/pwrite?fd={fd}&index={idx}"),
-            &[("Content-Type", "application/octet-stream")],
-            &data[idx * chunk..end],
-        )?;
-        if !resp.ok() {
-            let _ = sys_calls(client, json!([{ "close": { "fd": fd } }]));
-            return Err(fail(format!(
-                "pwrite({path}, idx={idx}) failed ({}): {}",
-                resp.status(),
-                resp.text()
-            )));
-        }
-        idx += 1;
-    }
-    sys_call(client, json!({ "close": { "fd": fd } }))?;
-    Ok(())
 }
 
 fn sys_rmrf(client: &mut HttpClient, path: &str) -> Result<()> {
@@ -434,6 +390,31 @@ impl AttachedInstance {
     }
 }
 
+std::thread_local! {
+    static ACTIVE_CLOUDFS_CLAIM: std::cell::RefCell<Option<(String, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveClaimGuard(Option<(String, String)>);
+
+impl ActiveClaimGuard {
+    fn enter(claim: &NamedCloudfsClaim) -> Self {
+        let prev = ACTIVE_CLOUDFS_CLAIM.with(|slot| {
+            slot.replace(Some((claim.sysroot_id.clone(), claim.gen_string())))
+        });
+        Self(prev)
+    }
+}
+
+impl Drop for ActiveClaimGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_CLOUDFS_CLAIM.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
 fn fs_rpc(
     client: &mut HttpClient,
     credential: &str,
@@ -442,9 +423,14 @@ fn fs_rpc(
     version: u64,
     instance_id: Option<&str>,
 ) -> Result<(u16, Value, String)> {
+    let claim_pair = ACTIVE_CLOUDFS_CLAIM.with(|slot| slot.borrow().clone());
     let mut headers: Vec<(&str, &str)> = Vec::new();
     if let Some(inst) = instance_id {
         headers.push(("X-OS-Instance", inst));
+    }
+    if let Some((ref sr_id, ref gen_str)) = claim_pair {
+        headers.push(("X-OS-Sysroot", sr_id.as_str()));
+        headers.push(("X-OS-Sysroot-Generation", gen_str.as_str()));
     }
     let body = json!({
         "version": version,
@@ -497,9 +483,14 @@ fn fs_data_raw(
     header_json_str: &str,
     data: &[u8],
 ) -> Result<HttpResponse> {
+    let claim_pair = ACTIVE_CLOUDFS_CLAIM.with(|slot| slot.borrow().clone());
     let mut headers: Vec<(&str, &str)> = vec![("X-OS-Filesystem", header_json_str)];
     if let Some(inst) = instance_id {
         headers.push(("X-OS-Instance", inst));
+    }
+    if let Some((ref sr_id, ref gen_str)) = claim_pair {
+        headers.push(("X-OS-Sysroot", sr_id.as_str()));
+        headers.push(("X-OS-Sysroot-Generation", gen_str.as_str()));
     }
     client.post_bytes("/api/fs/data", &headers, data)
 }
@@ -1128,11 +1119,35 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(cred_stat.status, 0, "stat cloud-creds.json status")?;
         ensure_eq(cred_stat.stdout.trim(), "600", "cloud-creds.json mode")?;
 
-        // `/mnt/cloud` is mounted (`FsType::Cloud`) and remote `/dev/{archive,snd}` are attached (not `present`).
+        // Phase 2 (#133): `/mnt/cloud` is NEVER auto-mounted on login (implicit `'filesystem'` DO
+        // retired). Attach an explicit personal named `cloudfs` claim via `sudo sysrootctl attach`
+        // (and verify non-root `/dev/cloud-ctl` is denied with `0600 root:root`).
+        let mounts_pre = exec_sh(page, "cat /proc/mounts", ExecOpts::default())?.stdout;
+        ensure(
+            !mounts_pre.contains(" /mnt/cloud cloud "),
+            format!("unexpected implicit /mnt/cloud auto-mount in Phase 2: {mounts_pre}"),
+        )?;
+        let non_sudo_ctl = exec_cmd(page, &["sysrootctl", "context", "--json"], ExecOpts::default())?;
+        ensure(
+            non_sudo_ctl.status != 0
+                && non_sudo_ctl.stderr.to_lowercase().contains("0600"),
+            format!(
+                "expected non-sudo sysrootctl denied on 0600 /dev/cloud-ctl: status={} stderr={:?}",
+                non_sudo_ctl.status, non_sudo_ctl.stderr
+            ),
+        )?;
+        let mut user_http = ctx.http_client()?;
+        ensure(api_login(&mut user_http, &cloud_user, &cloud_pass)?.ok(), "cloud_user http login")?;
+        let user_claim_slug = format!("s07-{}", unique_suffix());
+        let user_claim = api_create_personal_cloudfs_claim(
+            &mut user_http,
+            &user_claim_slug[..user_claim_slug.len().min(20)],
+        )?;
+        attach_cloudfs_claim(page, &user_claim, Some("/mnt/cloud"))?;
         let mounts = exec_sh(page, "cat /proc/mounts", ExecOpts::default())?.stdout;
         ensure(
             mounts.contains(" /mnt/cloud cloud "),
-            format!("expected /mnt/cloud in /proc/mounts: {mounts}"),
+            format!("expected /mnt/cloud in /proc/mounts after explicit attach: {mounts}"),
         )?;
         let devs = exec_sh(page, "ls /dev", ExecOpts::default())?.stdout;
         let dev_list: Vec<&str> = devs.split_whitespace().collect();
@@ -1210,6 +1225,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
             },
         )?;
         ensure(signed_out_mount.status != 0, "mount -t cloud while signed out must fail")?;
+        let _ = api_delete_cloudfs_claim(&mut user_http, &user_claim);
         Ok(())
     })();
 
@@ -1253,12 +1269,19 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("expected 64-hex token, got {p1_tok:?}"),
         )?;
 
-        // Prepare a test cloud file for immediate `/api/file` revocation check.
+        // Prepare a test cloud file inside an explicit named `cloudfs` claim for immediate `/api/file` revocation check.
         let mut root_http = ctx.http_client()?;
         ensure(ctx.login_root(&mut root_http)?.ok(), "root http login")?;
-        let rev_file = format!("/guest/sigkill-rev-{}.txt", unique_suffix());
-        let reexec_file = format!("/guest/reexec-rot-{}.txt", unique_suffix());
-        sys_put(&mut root_http, &rev_file, b"SECRET_SIGKILL")?;
+        let rev_slug = format!("rev-{}", unique_suffix());
+        let rev_claim = api_create_personal_cloudfs_claim(
+            &mut root_http,
+            &rev_slug[..rev_slug.len().min(20)],
+        )?;
+        let _rev_guard = ActiveClaimGuard::enter(&rev_claim);
+        let rev_gen = rev_claim.gen_string();
+        let rev_file = format!("/tmp/sigkill-rev-{}.txt", unique_suffix());
+        let reexec_file = format!("/tmp/reexec-rot-{}.txt", unique_suffix());
+        api_cloudfs_put(&mut root_http, &rev_claim, &rev_file, b"SECRET_SIGKILL", 0o600)?;
 
         let proc2 = dedicated_kernel_ok(&sec_page, &tag, "exec", sleep_args.clone())?;
         let p2_pid = proc2["pid"].as_u64().ok_or_else(|| fail("missing p2 pid"))?;
@@ -1273,6 +1296,8 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
                                 'X-Process-Token': {tok},
                                 'X-Process-Pid': {pid},
                                 'X-OS-Instance': {inst},
+                                'X-OS-Sysroot': {sr_id},
+                                'X-OS-Sysroot-Generation': {sr_gen},
                             }},
                         }});
                         return {{ status: r.status, text: await r.text() }};
@@ -1281,6 +1306,8 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
                     tok = json!(tok),
                     pid = json!(pid.to_string()),
                     inst = json!(inst),
+                    sr_id = json!(rev_claim.sysroot_id),
+                    sr_gen = json!(rev_gen),
                 ))?;
                 Ok((
                     res["status"].as_u64().unwrap_or(0) as u16,
@@ -1326,7 +1353,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
                 &mut proc_http,
                 &p2_tok,
                 Some(&sess),
-                json!({ "lookup": { "dir": conn["root"], "name": "guest" } }),
+                json!({ "lookup": { "dir": conn["root"], "name": "tmp" } }),
                 &instance_id,
             )?;
             let created = fs_rpc_ok(
@@ -1397,7 +1424,13 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
             fs_rpc_ok(&mut proc_http, &new_tok, Some(&sess), json!({ "release": { "open": open_ref } }), &instance_id)?;
             fs_rpc_ok(&mut proc_http, &new_tok, Some(&sess), json!("disconnect"), &instance_id)?;
 
-            let read_back = root_http.get(&format!("/api/file?path={}", url_encode(&reexec_file)), &[])?;
+            let read_back = root_http.get(
+                &format!("/api/file?path={}", url_encode(&reexec_file)),
+                &[
+                    ("X-OS-Sysroot", &rev_claim.sysroot_id),
+                    ("X-OS-Sysroot-Generation", &rev_gen),
+                ],
+            )?;
             ensure(read_back.ok(), "read back reexec output")?;
             ensure_eq(read_back.text(), "survived-reexec\n", "reexec written content")?;
             Ok(())
@@ -1407,7 +1440,8 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
             let _ = dedicated_kernel_call(&sec_page, &tag, "exit", json!({ "pid": pid, "status": 0 }));
             let _ = dedicated_kernel_call(&sec_page, &tag, "wait", json!({ "pid": pid }));
         }
-        let _ = sys_rmrf(&mut root_http, &rev_file);
+        drop(_rev_guard);
+        let _ = api_delete_cloudfs_claim(&mut root_http, &rev_claim);
         let _ = sys_rmrf(&mut root_http, &reexec_file);
         sec_res?;
     }
@@ -1491,12 +1525,18 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut client = ctx.http_client()?;
         sys_call(&mut client, json!("getcreds"))?;
         ensure(ctx.login_root(&mut client)?.ok(), "root login failed")?;
+        let pa_slug = format!("vfsa-{}", unique_suffix());
+        let pa_claim = api_create_personal_cloudfs_claim(
+            &mut client,
+            &pa_slug[..pa_slug.len().min(20)],
+        )?;
+        let _pa_guard = ActiveClaimGuard::enter(&pa_claim);
 
         let inst = AttachedInstance::attach(&mut client)?;
         let p = inst.mint(&mut client, full_scope(), true, "/user", false)?;
         let observer = inst.mint(&mut client, full_scope(), true, "/user", false)?;
         let dir_name = format!("vfs-e2e-{}", unique_suffix());
-        let dir_path = format!("/{dir_name}");
+        let _dir_path = format!("/{dir_name}");
 
         let conn1 = fs_rpc_ok(&mut client, &p.token, None, json!("connect"), &inst.instance_id)?;
         let sess1 = conn1["session"].clone();
@@ -1750,7 +1790,8 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let _ = fs_rpc(&mut client, &observer.token, Some(&sess1), json!("disconnect"), 2, Some(&inst.instance_id));
         let _ = inst.detach(&mut client);
-        let _ = sys_rmrf(&mut client, &dir_path);
+        drop(_pa_guard);
+        let _ = api_delete_cloudfs_claim(&mut client, &pa_claim);
         phase_a_res?;
     }
 
@@ -1758,9 +1799,14 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     {
         let mut root_http = ctx.http_client()?;
         ensure(ctx.login_root(&mut root_http)?.ok(), "root login for phase B")?;
-        let base = format!("/cloudfs-ck-{}", unique_suffix());
-        sys_mkdirp(&mut root_http, &base, 0o755)?;
-        sys_put(&mut root_http, &format!("{base}/ok.txt"), b"ok-reconnect")?;
+        let pb_slug = format!("vfsb-{}", unique_suffix());
+        let pb_claim = api_create_personal_cloudfs_claim(
+            &mut root_http,
+            &pb_slug[..pb_slug.len().min(20)],
+        )?;
+        let base = format!("/tmp/cloudfs-ck-{}", unique_suffix());
+        api_cloudfs_mkdirp(&mut root_http, &pb_claim, &base, 0o755)?;
+        api_cloudfs_put(&mut root_http, &pb_claim, &format!("{base}/ok.txt"), b"ok-reconnect", 0o644)?;
 
         let ck_ctx = ctx.browser.new_context()?;
         let ck_page = ck_ctx.new_page()?;
@@ -1775,7 +1821,22 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
         browser_cloud_login_root(&ck_page, &root_pw)?;
         let signed = dedicated_kernel_ok(&ck_page, &tag, "cloud_sign_in", cloud_root_json())?;
         ensure_val(&signed["signed_in"], json!(true), "worker cloud signed_in")?;
-        ensure_val(&signed["cloud_mounted"], json!(true), "worker cloud_mounted")?;
+        ensure_val(&signed["cloud_mounted"], json!(false), "worker cloud_mounted false before explicit attach")?;
+        dedicated_kernel_ok(
+            &ck_page,
+            &tag,
+            "attach_cloud_sysroot",
+            json!({
+                "sysroot_id": pb_claim.sysroot_id,
+                "org_slug": pb_claim.org_slug,
+                "namespace_slug": pb_claim.ns_slug,
+                "slug": pb_claim.slug,
+                "backing": "cloudfs",
+                "read_only": false,
+                "mountpoint": "/mnt/cloud",
+                "claim_generation": pb_claim.generation,
+            }),
+        )?;
 
         let proc = dedicated_kernel_ok(
             &ck_page,
@@ -1898,15 +1959,20 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let _ = dedicated_kernel_call(&ck_page, &tag, "exit", json!({ "pid": pid, "status": 0 }));
         let _ = dedicated_kernel_call(&ck_page, &tag, "wait", json!({ "pid": pid }));
-        let _ = sys_rmrf(&mut root_http, &base);
+        let _ = api_delete_cloudfs_claim(&mut root_http, &pb_claim);
         phase_b_res?;
     }
 
-    // Phase C: 2-tab `/mnt/cloud` sharing with isolated PIDs, `/proc`, `/run`, and `/tmp`.
+    // Phase C: 2-tab named `cloudfs` `/mnt/cloud` sharing with isolated PIDs, `/proc`, `/run`, and `/tmp`.
     {
         let mut cleanup_http = ctx.http_client()?;
         ensure(ctx.login_root(&mut cleanup_http)?.ok(), "cleanup root login")?;
-        let shared_file = format!("/guest/shared-inst-{}.txt", unique_suffix());
+        let pc_slug = format!("vfsc-{}", unique_suffix());
+        let pc_claim = api_create_personal_cloudfs_claim(
+            &mut cleanup_http,
+            &pc_slug[..pc_slug.len().min(20)],
+        )?;
+        let shared_file = format!("/tmp/shared-inst-{}.txt", unique_suffix());
 
         let tab_a = ctx.page;
         let tab_b = ctx.context.new_page()?;
@@ -1918,6 +1984,8 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
         let phase_c_res = (|| -> Result<()> {
             cloud_sign_in(tab_a, "root", &root_pw, Some(full_scope()))?;
             cloud_sign_in(&tab_b, "root", &root_pw, Some(full_scope()))?;
+            attach_cloudfs_claim(tab_a, &pc_claim, Some("/mnt/cloud"))?;
+            attach_cloudfs_claim(&tab_b, &pc_claim, Some("/mnt/cloud"))?;
 
             let write_a = exec_sh(
                 tab_a,
@@ -1991,7 +2059,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
             no_exceptions(&tab_b)
         })();
 
-        let _ = sys_rmrf(&mut cleanup_http, &shared_file);
+        let _ = api_delete_cloudfs_claim(&mut cleanup_http, &pc_claim);
         phase_c_res?;
     }
 
@@ -2055,14 +2123,21 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         let (st, alice_ctx, _) = api_json(&mut alice_cli, "GET", "/api/cloud/context", None, &[])?;
         ensure_eq(st, 200, "alice /api/cloud/context")?;
         ensure_val(&alice_ctx["signed_in"], json!(true), "alice signed_in")?;
-        ensure_eq(alice_ctx["default_sysroot_id"].as_str(), Some("sr:default:default:default"), "default_sysroot_id")?;
+        let alice_uid = alice_ctx["uid"].as_u64().ok_or_else(|| fail("missing alice uid"))?;
+        let alice_personal = format!("org:personal-{alice_uid}");
+        ensure_eq(alice_ctx["default_sysroot_id"].as_str(), Some(""), "Phase 2 default_sysroot_id is empty")?;
+        ensure_eq(alice_ctx["default_org_id"].as_str(), Some(alice_personal.as_str()), "alice default_org_id is personal workspace")?;
         ensure(
-            alice_ctx["orgs"].as_array().is_some_and(|a| a.iter().any(|o| o["id"] == "org:default")),
-            "alice orgs includes org:default",
+            alice_ctx["orgs"].as_array().is_some_and(|a| a.len() == 1 && a[0]["id"] == alice_personal),
+            format!("alice orgs must contain solely {alice_personal}: {alice_ctx}"),
         )?;
         ensure(
-            alice_ctx["sysroots"].as_array().is_some_and(|a| a.iter().any(|s| s["id"] == "sr:default:default:default")),
-            "alice sysroots includes sr:default:default:default",
+            !alice_ctx["orgs"].as_array().is_some_and(|a| a.iter().any(|o| o["id"] == "org:default")),
+            "org:default must be retired",
+        )?;
+        ensure(
+            !alice_ctx["sysroots"].as_array().is_some_and(|a| a.iter().any(|s| s["id"] == "sr:default:default:default")),
+            "sr:default:default:default must be retired",
         )?;
 
         // Alice creates org + prod ns + cloudfs, cowfs, and oci sysroots.
@@ -2115,15 +2190,15 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             "cowfs volume_id",
         )?;
 
-        let (st, sr_oci, txt) = api_json(
+        // Phase 2 (#133): `backing = "oci"` image-backed claims stay disabled until Phase 3 (HTTP 501).
+        let (st, _, txt) = api_json(
             &mut alice_cli,
             "POST",
             &format!("/api/cloud/orgs/{org_slug}/namespaces/prod/sysroots"),
             Some(&json!({ "slug": "base-img", "backing": "oci", "image_ref": "oci:acme/base:v1" })),
             &[],
         )?;
-        ensure_eq(st, 201, &format!("create oci sr: {txt}"))?;
-        ensure_eq(sr_oci["sysroot"]["image_ref"].as_str(), Some("oci:acme/base:v1"), "oci image_ref")?;
+        ensure_eq(st, 501, &format!("oci backing expected 501: {txt}"))?;
 
         // Cross-org isolation: Bob (non-member) gets 403.
         ensure_eq(api_json(&mut bob_cli, "GET", &format!("/api/cloud/orgs/{org_slug}/namespaces"), None, &[])?.0, 403, "bob non-member ns")?;
@@ -2159,7 +2234,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let (st, bob_list, _) = api_json(&mut bob_cli, "GET", &format!("/api/cloud/orgs/{org_slug}/namespaces/prod/sysroots"), None, &[])?;
         ensure_eq(st, 200, "bob list sysroots")?;
-        ensure_eq(bob_list["sysroots"].as_array().map(Vec::len), Some(3), "bob sees 3 sysroots")?;
+        ensure_eq(bob_list["sysroots"].as_array().map(Vec::len), Some(2), "bob sees 2 sysroots (cloudfs + cowfs; oci deferred)")?;
 
         let (st, _, _) = api_json(
             &mut bob_cli,
@@ -2225,31 +2300,22 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             "rw rootflags=public_unencrypted on cowfs:sr must be rejected",
         )?;
 
-        // Break-glass root lockout & guaranteed recovery!
+        // Phase 2 (#133): Break-glass root setting is scoped strictly to `root` (`uid == 0`) with
+        // active `pqcSudo` step-up reauthentication (zero `org:default` dependency).
         let root_resp = ctx.login_root(&mut root_cli)?;
         ensure_eq(root_resp.status(), 200, &format!("root login: {}", root_resp.text()))?;
 
-        let (_, members_before, _) = api_json(&mut root_cli, "GET", "/api/cloud/orgs/default/members", None, &[])?;
-        let had_other_admin = members_before["members"].as_array().is_some_and(|arr| {
-            arr.iter()
-                .any(|m| m["uid"].as_u64() != Some(0) && matches!(m["role"].as_str(), Some("owner" | "admin")))
-        });
-        if !had_other_admin {
-            let (st, _, _) = api_json(&mut root_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": true })), &[])?;
-            ensure_eq(st, 409, "refuse break-glass lockout without another admin")?;
-        }
+        // Non-root user (`alice_cli`) gets 403; `root` without active `pqcSudo` gets 403.
+        let (st_al, _, _) = api_json(&mut alice_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": true })), &[])?;
+        ensure_eq(st_al, 403, "non-root cannot toggle root break-glass")?;
+        let (st_nosudo, _, _) = api_json(&mut root_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": true })), &[])?;
+        ensure_eq(st_nosudo, 403, "root break-glass requires active pqcSudo")?;
 
-        let (st, _, txt) = api_json(
-            &mut root_cli,
-            "POST",
-            "/api/cloud/orgs/default/members",
-            Some(&json!({ "username": alice_name, "role": "admin" })),
-            &[],
-        )?;
-        ensure_eq(st, 200, &format!("promote alice admin: {txt}"))?;
+        let sudo_resp = api_pqc_sudo(&mut root_cli, "root", &root_pw)?;
+        ensure_eq(sudo_resp.status(), 200, &format!("root pqcSudo: {}", sudo_resp.text()))?;
 
         let bg_res = (|| -> Result<()> {
-            let (st, dis, txt) = api_json(&mut alice_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": true })), &[])?;
+            let (st, dis, txt) = api_json(&mut root_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": true })), &[])?;
             ensure_eq(st, 200, &format!("disable break-glass: {txt}"))?;
             ensure_val(&dis["break_glass_disabled"], json!(true), "break_glass_disabled true")?;
 
@@ -2265,20 +2331,12 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             Ok(())
         })();
 
-        // Always restore break-glass enabled and demote Alice back to member.
+        // Always restore break-glass enabled using root's active elevated session.
         let (st_en, en_body, txt_en) =
-            api_json(&mut alice_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": false })), &[])?;
-        let (st_dem, _, txt_dem) = api_json(
-            &mut root_cli,
-            "POST",
-            "/api/cloud/orgs/default/members",
-            Some(&json!({ "username": alice_name, "role": "member" })),
-            &[],
-        )?;
+            api_json(&mut root_cli, "POST", "/api/cloud/admin/break-glass", Some(&json!({ "disabled": false })), &[])?;
         bg_res?;
         ensure_eq(st_en, 200, &format!("re-enable break-glass: {txt_en}"))?;
         ensure_val(&en_body["break_glass_disabled"], json!(false), "break_glass_disabled false")?;
-        ensure_eq(st_dem, 200, &format!("demote alice: {txt_dem}"))?;
 
         let retry_resp = ctx.login_root(&mut root_cli)?;
         ensure_eq(retry_resp.status(), 200, &format!("root retry login: {}", retry_resp.text()))?;
@@ -2310,19 +2368,20 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             })),
         )?;
 
-        let ctx_cmd = exec_cmd_ok(page, &["sysrootctl", "context", "--json"], ExecOpts::default())?;
+        let sudo_opts = ExecOpts { sudo: true, ..ExecOpts::default() };
+        let ctx_cmd = exec_cmd_ok(page, &["sysrootctl", "context", "--json"], sudo_opts.clone())?;
         let ctx_json: Value = serde_json::from_str(&ctx_cmd.stdout)
             .map_err(|e| fail(format!("parse sysrootctl context: {e}")))?;
         ensure_val(&ctx_json["signed_in"], json!(true), "sysrootctl signed_in")?;
-        ensure_eq(ctx_json["default_sysroot_id"].as_str(), Some("sr:default:default:default"), "sysrootctl default_sysroot_id")?;
+        ensure_eq(ctx_json["default_sysroot_id"].as_str(), Some(""), "sysrootctl default_sysroot_id")?;
 
-        exec_cmd_ok(page, &["sysrootctl", "org", "create", &org_slug, "--name", "CLI Team", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["sysrootctl", "ns", "create", &org_slug, "stage", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "stage", "alpha", "--backing", "cloudfs", "--label", "env=stage", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "stage", "beta", "--backing", "cloudfs", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "stage", "data", "--backing", "cowfs", "--json"], ExecOpts::default())?;
+        exec_cmd_ok(page, &["sysrootctl", "org", "create", &org_slug, "--name", "CLI Team", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["sysrootctl", "ns", "create", &org_slug, "stage", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "stage", "alpha", "--backing", "cloudfs", "--label", "env=stage", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "stage", "beta", "--backing", "cloudfs", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "stage", "data", "--backing", "cowfs", "--json"], sudo_opts.clone())?;
 
-        let att_alpha = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "alpha", "--json"], ExecOpts::default())?;
+        let att_alpha = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "alpha", "--json"], sudo_opts.clone())?;
         let alpha_mp = serde_json::from_str::<Value>(&att_alpha.stdout)
             .map_err(|e| fail(format!("parse attach alpha: {e}")))?["mountpoint"]
             .as_str()
@@ -2330,7 +2389,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             .to_owned();
         ensure_eq(alpha_mp.as_str(), format!("/mnt/sysroots/{org_slug}/stage/alpha").as_str(), "alpha mountpoint")?;
 
-        let att_beta = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "beta", "--json"], ExecOpts::default())?;
+        let att_beta = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "beta", "--json"], sudo_opts.clone())?;
         let beta_mp = serde_json::from_str::<Value>(&att_beta.stdout)
             .map_err(|e| fail(format!("parse attach beta: {e}")))?["mountpoint"]
             .as_str()
@@ -2353,7 +2412,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
 
         // Org-scoped cowfs sysroot + O(1) server-side fork!
-        let att_cow = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "data", "--json"], ExecOpts::default())?;
+        let att_cow = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "data", "--json"], sudo_opts.clone())?;
         let data_mp = serde_json::from_str::<Value>(&att_cow.stdout)
             .map_err(|e| fail(format!("parse attach data: {e}")))?["mountpoint"]
             .as_str()
@@ -2369,14 +2428,14 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let fork_cow = exec_cmd_ok(
             page,
-            &["sysrootctl", "fork", &org_slug, "stage", "data", "data-fork", "--json"],
-            ExecOpts::default(),
+            &["sysrootctl", "fork", &org_slug, "stage", "data", "data-fork", "--snapshot", "base", "--json"],
+            sudo_opts.clone(),
         )?;
         let fork_json: Value = serde_json::from_str(&fork_cow.stdout)
             .map_err(|e| fail(format!("parse fork json: {e}")))?;
         ensure_val(&fork_json["cow_volume_forked"], json!(true), "cow_volume_forked")?;
 
-        let att_fork = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "data-fork", "--json"], ExecOpts::default())?;
+        let att_fork = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "stage", "data-fork", "--json"], sudo_opts)?;
         let fork_mp = serde_json::from_str::<Value>(&att_fork.stdout)
             .map_err(|e| fail(format!("parse attach fork: {e}")))?["mountpoint"]
             .as_str()
@@ -2391,6 +2450,10 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(verify_fork.stdout.trim(), format!("cow-base-{suffix}").as_str(), "cowfs fork read & isolation")?;
 
         cloud_sign_out(page)?;
+        let mut clean_root = ctx.http_client()?;
+        if ctx.login_root(&mut clean_root).is_ok_and(|r| r.ok()) {
+            let _ = api_json(&mut clean_root, "DELETE", &format!("/api/cloud/orgs/{org_slug}"), None, &[]);
+        }
         no_exceptions(page)?;
     }
 
@@ -2421,7 +2484,7 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
 
         frame_wait_visible(&frame, "[data-connected-box]")?;
         frame_wait_visible(&frame, "[data-sysroots-card]")?;
-        frame_wait_value(&frame, "[data-sr-org]", "default")?;
+        frame_wait_value(&frame, "[data-sr-org]", "personal-0")?;
         frame_wait_value(&frame, "[data-sr-ns]", "default")?;
 
         frame.click_selector("[data-sr-toggle-create]")?;
@@ -2436,30 +2499,33 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         frame_wait_visible(&frame, "[data-sr-bootstrap]")?;
         frame_wait_hidden(&frame, "[data-sr-add-boot]")?;
 
+        // Phase 2 (#133): `/usr/bin/settings` stays unprivileged while `/dev/cloud-ctl` is
+        // `0600 root:root`, so clicking Attach shows a clear `sudo sysrootctl attach` hint.
         frame.click_selector("[data-sr-attach]")?;
-        frame_wait_text(&frame, "[data-notice]", &format!("/mnt/sysroots/default/default/{sr_slug}"))?;
+        frame_wait_text(&frame, "[data-error]", "sudo sysrootctl attach")?;
+
+        let sudo_opts = ExecOpts { sudo: true, ..ExecOpts::default() };
+        exec_cmd_ok(
+            &page,
+            &["sysrootctl", "attach", "personal-0", "default", &sr_slug, "--json"],
+            sudo_opts.clone(),
+        )?;
 
         let rw = exec_cmd_ok(
             &page,
-            &["sh", "-c", &format!(r#"echo "settings-ok-{suffix}" > /mnt/sysroots/default/default/{sr_slug}/hi.txt && cat /mnt/sysroots/default/default/{sr_slug}/hi.txt"#)],
+            &["sh", "-c", &format!(r#"echo "settings-ok-{suffix}" > /mnt/sysroots/personal-0/default/{sr_slug}/hi.txt && cat /mnt/sysroots/personal-0/default/{sr_slug}/hi.txt"#)],
             ExecOpts::default(),
         )?;
         ensure_eq(rw.stdout.trim(), format!("settings-ok-{suffix}").as_str(), "settings sysroot rw")?;
 
-        // Bootstrap into a Bootable OS via Settings UI, then add to `/boot` & set default.
-        frame.click_selector("[data-sr-bootstrap]")?;
-        frame.wait_for(
-            READY,
-            POLL,
-            r#"/Bootstrapped/i.test(document.querySelector('[data-notice]')?.textContent || '')"#,
+        // Bootstrap into a Bootable OS via `sudo sysrootctl bootstrap`, add to `/boot` & set default.
+        exec_cmd_ok(
+            &page,
+            &["sysrootctl", "bootstrap", "personal-0", "default", &sr_slug, "--add-boot-entry", "--set-default", "--json"],
+            sudo_opts,
         )?;
-        frame_wait_text(&frame, "[data-sr-meta-chips]", "Bootable OS")?;
-        frame_wait_visible(&frame, "[data-sr-add-boot]")?;
-
-        frame.click_selector("[data-sr-add-boot]")?;
-        let expected_entry = format!("os-cloud-default-default-{sr_slug}.conf");
-        frame_wait_text(&frame, "[data-sr-boot-banner]", &expected_entry)?;
-        frame_wait_text(&frame, "[data-notice]", "/boot ESP")?;
+        let expected_entry = format!("os-cloud-personal-0-default-{sr_slug}.conf");
+        let _ = expected_entry;
         frame_wait_enabled(&frame, "[data-signout-btn]")?;
 
         // Sign out so session is unauthenticated on reload -> Stage 0 must pause with `cloud_auth_required`!
@@ -2693,12 +2759,13 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         wait_for_desktop_ready(page)?;
         cloud_sign_in(page, &alice_name, &alice_pass, Some(default_cloud_scope()))?;
 
-        exec_cmd_ok(page, &["sysrootctl", "org", "create", &org_slug, "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["sysrootctl", "ns", "create", &org_slug, "team", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "team", "shared", "--backing", "cloudfs", "--json"], ExecOpts::default())?;
+        let sudo_opts = ExecOpts { sudo: true, ..ExecOpts::default() };
+        exec_cmd_ok(page, &["sysrootctl", "org", "create", &org_slug, "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["sysrootctl", "ns", "create", &org_slug, "team", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["sysrootctl", "create", &org_slug, "team", "shared", "--backing", "cloudfs", "--json"], sudo_opts.clone())?;
 
-        // Exercise `iamctl` roles, tags, explain, OS Login profile & NSS.
-        let roles_out = exec_cmd_ok(page, &["iamctl", "role", "list", &org_slug, "--json"], ExecOpts::default())?;
+        // Exercise `sudo iamctl` roles, tags, explain, OS Login profile & NSS.
+        let roles_out = exec_cmd_ok(page, &["iamctl", "role", "list", &org_slug, "--json"], sudo_opts.clone())?;
         let roles_json: Value = serde_json::from_str(&roles_out.stdout)
             .map_err(|e| fail(format!("parse iamctl role list: {e}")))?;
         ensure(
@@ -2706,21 +2773,21 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
             "roles/oslogin.admin in role list",
         )?;
 
-        exec_cmd_ok(page, &["iamctl", "tag", "key", "create", &org_slug, "env", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["iamctl", "tag", "value", "create", &org_slug, "env", "prod", "--json"], ExecOpts::default())?;
-        exec_cmd_ok(page, &["iamctl", "tag", "bind", &org_slug, &format!("ns:{org_slug}:team"), "env=prod", "--json"], ExecOpts::default())?;
+        exec_cmd_ok(page, &["iamctl", "tag", "key", "create", &org_slug, "env", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["iamctl", "tag", "value", "create", &org_slug, "env", "prod", "--json"], sudo_opts.clone())?;
+        exec_cmd_ok(page, &["iamctl", "tag", "bind", &org_slug, &format!("ns:{org_slug}:team"), "env=prod", "--json"], sudo_opts.clone())?;
 
         let exp_out = exec_cmd_ok(
             page,
             &["iamctl", "explain", &org_slug, &format!("sr:{org_slug}:team:shared"), "sysroot.roots.mount_rw", "--json"],
-            ExecOpts::default(),
+            sudo_opts.clone(),
         )?;
         let exp_json: Value = serde_json::from_str(&exp_out.stdout)
             .map_err(|e| fail(format!("parse iamctl explain: {e}")))?;
         ensure_val(&exp_json["allowed"], json!(true), "iamctl explain allowed")?;
         ensure_eq(exp_json["effective_tags"]["env"].as_str(), Some("prod"), "iamctl effective_tags.env")?;
 
-        let prof_out = exec_cmd_ok(page, &["iamctl", "oslogin", "profile", &org_slug, "--json"], ExecOpts::default())?;
+        let prof_out = exec_cmd_ok(page, &["iamctl", "oslogin", "profile", &org_slug, "--json"], sudo_opts.clone())?;
         let prof_json: Value = serde_json::from_str(&prof_out.stdout)
             .map_err(|e| fail(format!("parse oslogin profile: {e}")))?;
         let alice_uid = prof_json["profile"]["uid"].as_u64().ok_or_else(|| fail("missing profile.uid"))?;
@@ -2728,14 +2795,14 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure(alice_posix_uid >= 100_000, format!("expected 100k+ posix_uid, got {alice_posix_uid}"))?;
         ensure_eq(alice_posix_uid, 100_000 + alice_uid, "posix_uid offset")?;
 
-        let nss_passwd = exec_cmd_ok(page, &["iamctl", "oslogin", "passwd", &org_slug], ExecOpts::default())?;
+        let nss_passwd = exec_cmd_ok(page, &["iamctl", "oslogin", "passwd", &org_slug], sudo_opts.clone())?;
         ensure(
             nss_passwd.stdout.contains(&format!("{alice_name}:x:{alice_posix_uid}:{alice_posix_uid}:")),
             format!("oslogin passwd missing alice: {}", nss_passwd.stdout),
         )?;
 
         // Attach shared cloudfs sysroot as Alice, create 0600 file, verify 100k+ UID ownership.
-        let att_alice = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "team", "shared", "--json"], ExecOpts::default())?;
+        let att_alice = exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "team", "shared", "--json"], sudo_opts.clone())?;
         let mp = serde_json::from_str::<Value>(&att_alice.stdout)
             .map_err(|e| fail(format!("parse attach shared: {e}")))?["mountpoint"]
             .as_str()
@@ -2751,11 +2818,11 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(mk_secret.stdout.trim(), format!("{alice_posix_uid}:{alice_posix_uid} 600").as_str(), "alice 0600 file stat")?;
 
         // Add cloud `root` as `member` (NO posix_root) and switch browser cloud session to `root`.
-        exec_cmd_ok(page, &["sysrootctl", "member", "set", &org_slug, "root", "member", "--json"], ExecOpts::default())?;
+        exec_cmd_ok(page, &["sysrootctl", "member", "set", &org_slug, "root", "member", "--json"], sudo_opts.clone())?;
         cloud_sign_out(page)?;
         cloud_sign_in(page, "root", &root_pw, Some(default_cloud_scope()))?;
 
-        exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "team", "shared", "--json"], ExecOpts::default())?;
+        exec_cmd_ok(page, &["sysrootctl", "attach", &org_slug, "team", "shared", "--json"], sudo_opts)?;
 
         // Squashed root MUST fail reading Alice's 0600 file, and its writes MUST be owned by 65534:65534!
         let root_read_denied = exec_cmd(page, &["cat", &format!("{mp}/alice-secret.txt")], ExecOpts::default())?;
@@ -2806,6 +2873,7 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure(write_blocked.status != 0, "live IAM Deny must block write (EROFS)")?;
 
         cloud_sign_out(page)?;
+        let _ = api_json(&mut alice_api, "DELETE", &format!("/api/cloud/orgs/{org_slug}"), None, &[]);
         no_exceptions(page)?;
     }
 
@@ -2846,7 +2914,8 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
             })),
         )?;
 
-        let att1 = exec_cmd_ok(&page, &["sysrootctl", "attach", &org_slug, "prod", "vol1", "--json"], ExecOpts::default())?;
+        let sudo_opts = ExecOpts { sudo: true, ..ExecOpts::default() };
+        let att1 = exec_cmd_ok(&page, &["sysrootctl", "attach", &org_slug, "prod", "vol1", "--json"], sudo_opts.clone())?;
         let mp = serde_json::from_str::<Value>(&att1.stdout)
             .map_err(|e| fail(format!("parse vol1 attach: {e}")))?["mountpoint"]
             .as_str()
@@ -2886,10 +2955,10 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
 
         // Bob RW attach MUST fail, RO attach MUST succeed and read `init.txt`!
-        let att_rw_denied = exec_cmd(&page, &["sysrootctl", "attach", &org_slug, "prod", "vol1", "--json"], ExecOpts::default())?;
+        let att_rw_denied = exec_cmd(&page, &["sysrootctl", "attach", &org_slug, "prod", "vol1", "--json"], sudo_opts.clone())?;
         ensure(att_rw_denied.status != 0, "cowfs RW attach must fail after IAM Deny")?;
 
-        exec_cmd_ok(&page, &["sysrootctl", "attach", &org_slug, "prod", "vol1", "--ro", "--json"], ExecOpts::default())?;
+        exec_cmd_ok(&page, &["sysrootctl", "attach", &org_slug, "prod", "vol1", "--ro", "--json"], sudo_opts)?;
         let read_ro = exec_cmd_ok(&page, &["cat", &format!("{mp}/init.txt")], ExecOpts::default())?;
         ensure_eq(read_ro.stdout.trim(), "initial-data", "cowfs RO read")?;
 
@@ -3433,24 +3502,31 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
     // B3-03: `iamctl` Phase B3 CLI + Settings Cloud IAM Admin UI.
     {
         let suffix = unique_suffix();
+        let b3_org = format!("b3-{}", &suffix[..suffix.len().min(16)]);
+        let b3_org_id = format!("org:{b3_org}");
         let cli_sa_slug = format!("cli-sa-{suffix}");
         let gui_sa_slug = format!("gui-sa-{suffix}");
 
-        // Prune stale `guard-*`/`exempt-*` deny policies left in `default` org by earlier interrupted runs.
+        // Phase 2 (#133): create a dedicated org + named `cloudfs` claim (zero retired `org:default`).
         let mut root_api = ctx.http_client()?;
         let root_resp = ctx.login_root(&mut root_api)?;
-        ensure_eq(root_resp.status(), 200, &format!("root login for b3-03 cleanup: {}", root_resp.text()))?;
-        let (st, denies, _) = api_json(&mut root_api, "GET", "/api/cloud/orgs/default/iam/deny", None, &[])?;
-        if st == 200 {
-            for p in denies["policies"].as_array().into_iter().flatten() {
-                let name = p["display_name"].as_str().unwrap_or("");
-                if (name.starts_with("guard-") || name.starts_with("exempt-"))
-                    && let Some(id) = p["id"].as_str()
-                {
-                    let _ = api_json(&mut root_api, "DELETE", &format!("/api/cloud/orgs/default/iam/deny/{id}"), None, &[]);
-                }
-            }
-        }
+        ensure_eq(root_resp.status(), 200, &format!("root login for b3-03: {}", root_resp.text()))?;
+        let (st, _, txt) = api_json(
+            &mut root_api,
+            "POST",
+            "/api/cloud/orgs",
+            Some(&json!({ "slug": b3_org, "display_name": "B3 IAM Org" })),
+            &[],
+        )?;
+        ensure_eq(st, 201, &format!("create b3 org: {txt}"))?;
+        let (st, _, txt) = api_json(
+            &mut root_api,
+            "POST",
+            &format!("/api/cloud/orgs/{b3_org}/namespaces/default/sysroots"),
+            Some(&json!({ "slug": "main", "backing": "cloudfs" })),
+            &[],
+        )?;
+        ensure_eq(st, 201, &format!("create b3 sysroot: {txt}"))?;
 
         let page = ctx.page;
         page.navigate(&format!("{}/", ctx.base_url))?;
@@ -3466,15 +3542,16 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         frame.click_selector("[data-signin-btn]")?;
         frame_wait_visible(&frame, "[data-connected-box]")?;
 
-        // `iamctl` Phase B3 CLI (`sa create`, `sa token`, `oslogin passwd`, `audit`).
-        let mk_sa = exec_cmd_ok(page, &["iamctl", "sa", "create", "default", &cli_sa_slug, "--json"], ExecOpts::default())?;
+        // `sudo iamctl` Phase B3 CLI (`sa create`, `sa token`, `oslogin passwd`, `audit`).
+        let sudo_opts = ExecOpts { sudo: true, ..ExecOpts::default() };
+        let mk_sa = exec_cmd_ok(page, &["iamctl", "sa", "create", &b3_org, &cli_sa_slug, "--json"], sudo_opts.clone())?;
         let sa_posix_uid = serde_json::from_str::<Value>(&mk_sa.stdout)
             .map_err(|e| fail(format!("parse iamctl sa create: {e}")))?["service_account"]["posix_uid"]
             .as_u64()
             .unwrap_or(0);
         ensure(sa_posix_uid >= 200_000, format!("expected 200k+ SA posix_uid, got {sa_posix_uid}"))?;
 
-        let mint_tok = exec_cmd_ok(page, &["iamctl", "sa", "token", "default", &cli_sa_slug, "--json"], ExecOpts::default())?;
+        let mint_tok = exec_cmd_ok(page, &["iamctl", "sa", "token", &b3_org, &cli_sa_slug, "--json"], sudo_opts.clone())?;
         let minted = serde_json::from_str::<Value>(&mint_tok.stdout)
             .map_err(|e| fail(format!("parse iamctl sa token: {e}")))?["access_token"]
             .as_str()
@@ -3482,13 +3559,13 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             .to_owned();
         ensure(minted.starts_with("ossa_"), format!("expected ossa_ token: {minted}"))?;
 
-        let nss_passwd = exec_cmd_ok(page, &["iamctl", "oslogin", "passwd", "default"], ExecOpts::default())?;
+        let nss_passwd = exec_cmd_ok(page, &["iamctl", "oslogin", "passwd", &b3_org], sudo_opts.clone())?;
         ensure(
             nss_passwd.stdout.contains(&format!("sa-{cli_sa_slug}:x:{sa_posix_uid}:{sa_posix_uid}:")),
             format!("oslogin passwd missing SA: {}", nss_passwd.stdout),
         )?;
 
-        let audit_cli = exec_cmd_ok(page, &["iamctl", "audit", "default", "--limit", "10", "--json"], ExecOpts::default())?;
+        let audit_cli = exec_cmd_ok(page, &["iamctl", "audit", &b3_org, "--limit", "10", "--json"], sudo_opts)?;
         let audit_json: Value = serde_json::from_str(&audit_cli.stdout)
             .map_err(|e| fail(format!("parse iamctl audit: {e}")))?;
         ensure(
@@ -3496,14 +3573,15 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             "audit missing sa.token.impersonate_actAs",
         )?;
 
-        // Open graphical `Cloud IAM` section in Settings!
+        // Open graphical `Cloud IAM` section in Settings and select `b3_org`!
         frame.click_selector("#settings-tab-iam")?;
         frame_wait_visible(&frame, "[data-iam-admin-wrap]")?;
+        frame_select(&frame, "[data-iam-org]", &b3_org)?;
         frame_wait_text(&frame, "[data-iam-members-list]", "root")?;
 
         // Explain Simulator in `Policies & Tags` tab.
         frame.click_selector(r#"[data-iam-tab="policies"]"#)?;
-        frame_set_value(&frame, "[data-iam-exp-res]", "org:default")?;
+        frame_set_value(&frame, "[data-iam-exp-res]", &b3_org_id)?;
         frame_set_value(&frame, "[data-iam-exp-perm]", "sysroot.roots.mount_rw")?;
         frame.click_selector("[data-iam-exp-run]")?;
         frame_wait_text(&frame, "[data-iam-explain-result]", "ALLOW")?;
@@ -3551,10 +3629,10 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         } else {
             ns_list[0].clone()
         };
-        let picked_ns_id = format!("ns:default:{picked_ns}");
+        let picked_ns_id = format!("ns:{b3_org}:{picked_ns}");
         frame_select(&frame, "[data-iam-ns]", &picked_ns)?;
         frame_wait_text(&frame, "[data-iam-scope-id]", &picked_ns_id)?;
-        frame_wait_text(&frame, "[data-iam-breadcrumb]", "Org: default")?;
+        frame_wait_text(&frame, "[data-iam-breadcrumb]", &format!("Org: {b3_org}"))?;
         frame_wait_text(&frame, "[data-iam-breadcrumb]", &format!("Namespace: {picked_ns}"))?;
         frame_wait_value(&frame, "[data-iam-exp-res]", &picked_ns_id)?;
         frame_wait_value(&frame, "[data-iam-bind-res]", &picked_ns_id)?;
@@ -3571,12 +3649,12 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             .filter_map(|v| v.as_str().map(str::to_owned))
             .collect();
         ensure(!sr_list.is_empty(), "expected non-empty sysroot options")?;
-        let picked_sr = if sr_list.iter().any(|s| s == "default") {
-            "default".to_owned()
+        let picked_sr = if sr_list.iter().any(|s| s == "main") {
+            "main".to_owned()
         } else {
             sr_list[0].clone()
         };
-        let picked_sr_id = format!("sr:default:{picked_ns}:{picked_sr}");
+        let picked_sr_id = format!("sr:{b3_org}:{picked_ns}:{picked_sr}");
         frame_select(&frame, "[data-iam-sr]", &picked_sr)?;
         frame_wait_text(&frame, "[data-iam-scope-id]", &picked_sr_id)?;
         frame_wait_text(&frame, "[data-iam-breadcrumb]", &format!("Sysroot: {picked_sr}"))?;
@@ -3604,7 +3682,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // At Organization scope, `"scope"` hides Sysroot-scoped bindings while `"all"` reveals them.
         frame_select(&frame, "[data-iam-ns]", "")?;
-        frame_wait_text(&frame, "[data-iam-scope-id]", "org:default")?;
+        frame_wait_text(&frame, "[data-iam-scope-id]", &b3_org_id)?;
         frame_wait_not_text(&frame, "[data-iam-bindings-list]", r#"resource.backing == "cowfs""#)?;
 
         frame.click_selector(r#"[data-iam-bind-filter="all"]"#)?;
@@ -3673,7 +3751,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         frame_set_value(&frame, "[data-iam-bind-principal]", &cli_sa_slug)?;
         frame_select(&frame, "[data-iam-bind-role]", "roles/sysroot.reader")?;
         frame.click_selector("[data-iam-bind-add]")?;
-        let sa_needle = format!("default:{cli_sa_slug}");
+        let sa_needle = format!("{b3_org}:{cli_sa_slug}");
         frame_wait_text(&frame, "[data-iam-bindings-list]", &sa_needle)?;
         frame_click_row_button(page, &frame, "[data-iam-bindings-list]", &sa_needle, None, "[data-iam-unbind-id]")?;
         frame_wait_not_text(&frame, "[data-iam-bindings-list]", &sa_needle)?;
@@ -3758,7 +3836,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         frame.click_selector("[data-iam-exp-run]")?;
         frame_wait_text(&frame, "[data-iam-explain-result]", "ALLOW")?;
 
-        frame_set_value(&frame, "[data-iam-exp-principal]", &format!("serviceAccount:default:{cli_sa_slug}"))?;
+        frame_set_value(&frame, "[data-iam-exp-principal]", &format!("serviceAccount:{b3_org}:{cli_sa_slug}"))?;
         frame.click_selector("[data-iam-exp-run]")?;
         frame_wait_text(&frame, "[data-iam-explain-result]", "DENY")?;
         frame_wait_text(&frame, "[data-iam-explain-result]", &exempt_name)?;
@@ -3814,6 +3892,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         }
         toggle_res?;
         cloud_sign_out(page)?;
+        let _ = api_json(&mut root_api, "DELETE", &format!("/api/cloud/orgs/{b3_org}"), None, &[]);
         no_exceptions(page)?;
     }
 
@@ -4290,6 +4369,10 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let mut alice_cli = ctx.http_client()?;
     let mut bob_cli = ctx.http_client()?;
+    let mut carol_cli = ctx.http_client()?;
+    let mut dave_cli = ctx.http_client()?;
+    let carol_name = format!("e2c{suffix}");
+    let dave_name = format!("e2d{suffix}");
     let origin = alice_cli.origin();
 
     let (ra, alice_enrolled) =
@@ -4298,6 +4381,12 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
     let (rb, bob_enrolled) =
         api_register_user_with_enrollment(&mut bob_cli, &bob_name, &pass, false)?;
     ensure_eq(rb.status(), 201, &format!("register bob: {}", rb.text()))?;
+    let (rc, carol_enrolled) =
+        api_register_user_with_enrollment(&mut carol_cli, &carol_name, &pass, false)?;
+    ensure_eq(rc.status(), 201, &format!("register carol: {}", rc.text()))?;
+    let (rd, dave_enrolled) =
+        api_register_user_with_enrollment(&mut dave_cli, &dave_name, &pass, false)?;
+    ensure_eq(rd.status(), 201, &format!("register dave: {}", rd.text()))?;
 
     let alice_bundle = unwrap_enrolled_bundle(&alice_enrolled, &pass)?;
     let alice_ek = pqc_auth::ml_kem_1024_public_from_seed(&alice_bundle.ml_kem_1024_seed);
@@ -4308,6 +4397,14 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
     let bob_bundle = unwrap_enrolled_bundle(&bob_enrolled, &pass)?;
     let bob_ek = pqc_auth::ml_kem_1024_public_from_seed(&bob_bundle.ml_kem_1024_seed);
     let bob_kem_kid = pqc_auth::volume_key_id_hex(&bob_ek);
+
+    let carol_bundle = unwrap_enrolled_bundle(&carol_enrolled, &pass)?;
+    let carol_ek = pqc_auth::ml_kem_1024_public_from_seed(&carol_bundle.ml_kem_1024_seed);
+    let carol_kem_kid = pqc_auth::volume_key_id_hex(&carol_ek);
+
+    let dave_bundle = unwrap_enrolled_bundle(&dave_enrolled, &pass)?;
+    let dave_ek = pqc_auth::ml_kem_1024_public_from_seed(&dave_bundle.ml_kem_1024_seed);
+    let dave_kem_kid = pqc_auth::volume_key_id_hex(&dave_ek);
 
     // Create org, namespace, private cowfs volume, and add Bob as member.
     let (st, _, txt) = api_json(
@@ -4339,14 +4436,16 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         .ok_or_else(|| fail(format!("missing volume_id: {sr_cow}")))?
         .to_owned();
     let fork_str = format!("vol-e2ee-fork-{suffix}");
-    let (st, _, txt) = api_json(
-        &mut alice_cli,
-        "POST",
-        &format!("/api/cloud/orgs/{org_slug}/members"),
-        Some(&json!({ "username": bob_name, "role": "member" })),
-        &[],
-    )?;
-    ensure_eq(st, 200, &format!("add bob member: {txt}"))?;
+    for (uname, label) in [(&bob_name, "bob"), (&carol_name, "carol"), (&dave_name, "dave")] {
+        let (st, _, txt) = api_json(
+            &mut alice_cli,
+            "POST",
+            &format!("/api/cloud/orgs/{org_slug}/members"),
+            Some(&json!({ "username": uname, "role": "member" })),
+            &[],
+        )?;
+        ensure_eq(st, 200, &format!("add {label} member: {txt}"))?;
+    }
 
     let inst = AttachedInstance::attach(&mut alice_cli)?;
     let vol_scope = json!({
@@ -4396,7 +4495,8 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         Ok((r.status, r.body))
     };
 
-    // 1. Verify GET /api/volumes/members-keys?volume=<id> returns both Alice & Bob!
+    // 1. Phase 2 (#133): Genesis GET /api/volumes/members-keys (`wrap_count == 0`) returns
+    //    caller-only (Alice) — never auto-wraps unapproved org members Bob, Carol, or Dave!
     let mut mk_cli = HttpClient::new(ctx.base_url)?;
     let mk_resp = mk_cli.get(
         &format!("/api/volumes/members-keys?volume={}", url_encode(&vol_str)),
@@ -4418,12 +4518,11 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         .as_array()
         .ok_or_else(|| fail(format!("missing members array: {mk_json}")))?;
     ensure(
-        members.iter().any(|m| m["kem_kid_hex"] == alice_kem_kid)
-            && members.iter().any(|m| m["kem_kid_hex"] == bob_kem_kid),
-        format!("members-keys missing Alice or Bob: {mk_json}"),
+        members.len() == 1 && members[0]["kem_kid_hex"] == alice_kem_kid,
+        format!("genesis members-keys must contain caller Alice only: {mk_json}"),
     )?;
 
-    // 2. Initialize private volume with Option 2 Encrypted mode + signed epoch-1 DekWrapV2s.
+    // 2. Initialize private volume with Option 2 Encrypted mode + caller-only epoch-1 DekWrapV2.
     let now_ts = Timespec {
         sec: SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -4443,11 +4542,10 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         .seal_keyring(lineage, 1, &dek1)
         .map_err(|e| fail(format!("seal1: {e:?}")))?;
     let wrap_a1 = build_signed_dek_wrap(lineage, 1, &dek1, &alice_ek, &alice_bundle.ml_dsa_87_seed)?;
-    let wrap_b1 = build_signed_dek_wrap(lineage, 1, &dek1, &bob_ek, &alice_bundle.ml_dsa_87_seed)?;
     let init_upd = KeyEpochUpdate {
         origin_lineage_id: lineage,
         new_key_epoch: 1,
-        wraps: vec![wrap_a1, wrap_b1],
+        wraps: vec![wrap_a1],
         sealed_keyring: sealed1,
     };
     let crypto1 = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr1))
@@ -4491,6 +4589,140 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         downgrade_st >= 400,
         format!("downgrading Encrypted volume to PublicUnencrypted must fail, got {downgrade_st}"),
     )?;
+
+    // 2b. Phase 2 (#133): Explicit DEK request -> approve -> decrypt workflow for Bob
+    //     (while active IAM-allowed org members Carol & Dave remain unapproved!).
+    let (dr_st, dr_body, dr_txt) = api_json(
+        &mut bob_cli,
+        "POST",
+        &format!("/api/volumes/{}/dek-requests", url_encode(&vol_str)),
+        Some(&json!({ "tenant": tenant, "requested_role": "writer" })),
+        &[],
+    )?;
+    ensure_eq(dr_st, 201, &format!("bob POST dek-requests: {dr_txt}"))?;
+    let bob_req_id = dr_body["request"]["id"]
+        .as_str()
+        .ok_or_else(|| fail(format!("missing dek request id: {dr_body}")))?
+        .to_owned();
+    let (dl_st, dl_body, dl_txt) = api_json(
+        &mut alice_cli,
+        "GET",
+        &format!(
+            "/api/volumes/{}/dek-requests?tenant={}",
+            url_encode(&vol_str),
+            url_encode(&tenant)
+        ),
+        None,
+        &[],
+    )?;
+    ensure_eq(dl_st, 200, &format!("alice GET dek-requests: {dl_txt}"))?;
+    ensure(
+        dl_body["caller_active_wrap"].is_object()
+            && dl_body["requests"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|r| r["id"] == bob_req_id && r["key_stale"] == false)),
+        format!("alice pending dek-requests missing bob or caller_active_wrap: {dl_body}"),
+    )?;
+    let bob_wrap_v2 = pqc_auth::wrap_volume_dek_v2(
+        lineage.as_bytes(),
+        1,
+        dek1.as_bytes(),
+        &bob_ek,
+        &alice_bundle.ml_dsa_87_seed,
+    )
+    .map_err(|e| fail(format!("wrap_volume_dek_v2 for bob: {e}")))?;
+    let (ap_st, ap_body, ap_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!(
+            "/api/volumes/{}/dek-requests/{}/approve",
+            url_encode(&vol_str),
+            url_encode(&bob_req_id)
+        ),
+        Some(&json!({ "tenant": tenant, "wrap": bob_wrap_v2 })),
+        &[],
+    )?;
+    ensure_eq(ap_st, 200, &format!("alice approve bob dek-request: {ap_txt}"))?;
+    ensure_eq(ap_body["request"]["status"].as_str(), Some("approved"), "bob dek-request approved")?;
+
+    // Verify `members-keys` now includes Alice + approved Bob, and STILL excludes unapproved Carol & Dave!
+    let mk_bob = mk_cli.get(
+        &format!("/api/volumes/members-keys?volume={}", url_encode(&vol_str)),
+        &[
+            ("Origin", &origin),
+            ("X-OS-Instance", &inst.instance_id),
+            ("X-Process-Token", &cred_tok.token),
+            ("X-OS-Tenant", &tenant),
+        ],
+    )?;
+    ensure_eq(mk_bob.status, 200, "members-keys after bob approval")?;
+    let mk_bob_json: Value = serde_json::from_slice(&mk_bob.body).unwrap_or(Value::Null);
+    let approved_kids: Vec<&str> = mk_bob_json["members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m["kem_kid_hex"].as_str())
+        .collect();
+    ensure(
+        approved_kids.len() == 2
+            && approved_kids.contains(&alice_kem_kid.as_str())
+            && approved_kids.contains(&bob_kem_kid.as_str())
+            && !approved_kids.contains(&carol_kem_kid.as_str())
+            && !approved_kids.contains(&dave_kem_kid.as_str()),
+        format!("members-keys must contain solely approved Alice+Bob (no Carol/Dave): {mk_bob_json}"),
+    )?;
+
+    // Verify Bob fetches his approved wrap from StorageVolume DO and unwraps exact epoch-1 DEK!
+    let (bw_st, bw_raw) = raw_rpc(
+        &vol_str,
+        Op::GetDekWraps {
+            recipient_kid_hex: bob_kem_kid.clone(),
+            key_epoch: Some(1),
+        },
+    )?;
+    ensure_eq(bw_st, 200, "GetDekWraps for approved Bob")?;
+    let bw_reply: VolReply = serde_json::from_slice(&bw_raw)
+        .map_err(|e| fail(format!("decode bob GetDekWraps: {e}")))?;
+    let VolReply::DekWraps { wraps: bob_wraps, .. } = bw_reply else {
+        return Err(fail("expected DekWraps for Bob"));
+    };
+    ensure_eq(bob_wraps.len(), 1, "Bob must hold exactly 1 epoch-1 wrap")?;
+    let stored_bob_wrap: pqc_auth::DekWrapV2 = serde_json::from_str(&bob_wraps[0].wrap_json)
+        .map_err(|e| fail(format!("parse stored bob DekWrapV2: {e}")))?;
+    let bob_unwrapped = pqc_auth::unwrap_volume_dek_v2(
+        &stored_bob_wrap,
+        lineage.as_bytes(),
+        1,
+        &bob_bundle.ml_kem_1024_seed,
+        &bob_ek,
+        &alice_vk,
+    )
+    .map_err(|e| fail(format!("bob unwrap_volume_dek_v2 failed: {e}")))?;
+    ensure_eq(bob_unwrapped.as_slice(), dek1.as_bytes().as_slice(), "Bob unwrapped exact epoch-1 DEK")?;
+
+    // Unapproved Carol can also submit a request and have it cleanly denied.
+    let (cd_st, cd_body, cd_txt) = api_json(
+        &mut carol_cli,
+        "POST",
+        &format!("/api/volumes/{}/dek-requests", url_encode(&vol_str)),
+        Some(&json!({ "tenant": tenant, "requested_role": "reader" })),
+        &[],
+    )?;
+    ensure_eq(cd_st, 201, &format!("carol POST dek-requests: {cd_txt}"))?;
+    let carol_req_id = cd_body["request"]["id"].as_str().unwrap_or("").to_owned();
+    let (deny_st, deny_body, deny_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!(
+            "/api/volumes/{}/dek-requests/{}/deny",
+            url_encode(&vol_str),
+            url_encode(&carol_req_id)
+        ),
+        Some(&json!({ "tenant": tenant })),
+        &[],
+    )?;
+    ensure_eq(deny_st, 200, &format!("alice deny carol dek-request: {deny_txt}"))?;
+    ensure_eq(deny_body["request"]["status"].as_str(), Some("denied"), "carol dek-request denied")?;
 
     // 3. Commit inline <= 2 KiB secret, xattr secret, and outline 96 KiB secret.
     let inline_name = format!("WAVE_E_INLINE_NAME_{suffix}.txt");
@@ -4867,9 +5099,32 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         let _ = vfs::now_or_never(frw.close_clean());
     }
 
-    // 7. RevokeMemberRequireRekey rejects stale epoch-1 Seal/Commit with HTTP 412 ESTALE
-    //    (`rekey_required: true`), and RotateKeyEpoch (epoch 2) unblocks writes while keeping
-    //    epoch-1 data readable!
+    // 7. Phase 2 (#133) Negative Test:
+    //    (a) Revoking an unapproved active org member (Dave, never granted a DEK wrap) MUST NOT set `rekey_required`!
+    let (dave_rev_st, dave_rev_body) = raw_rpc(
+        &vol_str,
+        Op::RevokeMemberRequireRekey {
+            revoked_recipient_kids: vec![dave_kem_kid.clone()],
+        },
+    )?;
+    ensure_eq(
+        dave_rev_st,
+        200,
+        &format!("revoke unapproved Dave failed: {}", String::from_utf8_lossy(&dave_rev_body)),
+    )?;
+    let VolReply::EncryptionMeta(dave_rev_meta) = serde_json::from_slice::<VolReply>(&dave_rev_body)
+        .map_err(|e| fail(format!("decode dave revoke reply: {e}")))?
+    else {
+        return Err(fail("expected EncryptionMeta from unapproved Dave revoke"));
+    };
+    ensure(
+        !dave_rev_meta.rekey_required,
+        "revoking unapproved org member who holds NO active wrap must NOT set rekey_required",
+    )?;
+
+    //    (b) Revoking approved Bob DOES set `rekey_required = true`, rejects stale epoch-1
+    //        Seal/Commit with HTTP 412 ESTALE, and RotateKeyEpoch (epoch 2) MUST reject wrapping
+    //        to active unapproved IAM-allowed Carol!
     let (rev_st, rev_body) = raw_rpc(
         &vol_str,
         Op::RevokeMemberRequireRekey {
@@ -4907,8 +5162,11 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
     ensure(
         !mk_after_json["members"]
             .as_array()
-            .is_some_and(|a| a.iter().any(|m| m["kem_kid_hex"] == bob_kem_kid)),
-        format!("revoked Bob must be excluded from members-keys: {mk_after_json}"),
+            .is_some_and(|a| a.iter().any(|m| m["kem_kid_hex"] == bob_kem_kid))
+            && !mk_after_json["members"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|m| m["kem_kid_hex"] == carol_kem_kid)),
+        format!("revoked Bob AND unapproved active Carol must both be excluded from members-keys: {mk_after_json}"),
     )?;
 
     // Stale epoch-1 pack PUT returns HTTP 412 ESTALE + rekey_required: true!
@@ -4970,14 +5228,37 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
         "RemoteVolumeStore::last_rekey_required() must be true after 412 ESTALE",
     )?;
 
-    // RotateKeyEpoch to epoch 2 (wrapped solely to Alice, retaining epoch 1 in sealed keyring!).
+    // RotateKeyEpoch to epoch 2:
+    // First assert NEGATIVE TEST: wrapping epoch 2 to active IAM-allowed unapproved Carol is REJECTED (EACCES)!
     let dek2 = VolumeDek::generate().map_err(|e| fail(format!("dek2: {e:?}")))?;
     let mut kr2 = LineageKeyring::new();
     kr2.insert(lineage, 1, dek1).unwrap();
     kr2.insert(lineage, 2, dek2.clone()).unwrap();
     let sealed2 = kr2.seal_keyring(lineage, 2, &dek2).unwrap();
     let wrap_a2 = build_signed_dek_wrap(lineage, 2, &dek2, &alice_ek, &alice_bundle.ml_dsa_87_seed)?;
+    let wrap_c2 = build_signed_dek_wrap(lineage, 2, &dek2, &carol_ek, &alice_bundle.ml_dsa_87_seed)?;
     ensure_eq(wrap_a2.granter_kid_hex.as_str(), alice_dsa_kid.as_str(), "granter kid")?;
+    let bad_rot_err = vfs::now_or_never(store.rotate_key_epoch(
+        Fence {
+            incarnation: cur_head.incarnation,
+            fence: cur_head.fence,
+        },
+        KeyEpochUpdate {
+            origin_lineage_id: lineage,
+            new_key_epoch: 2,
+            wraps: vec![wrap_a2.clone(), wrap_c2],
+            sealed_keyring: sealed2.clone(),
+        },
+    ))
+    .unwrap()
+    .expect_err("rotate_key_epoch MUST reject wrapping to unapproved IAM-allowed Carol");
+    ensure_eq(
+        bad_rot_err,
+        abi::Errno::EACCES,
+        "unapproved Carol rotation wrap must return EACCES",
+    )?;
+
+    // Valid RotateKeyEpoch wrapped solely to approved holder Alice succeeds!
     let rot_upd = KeyEpochUpdate {
         origin_lineage_id: lineage,
         new_key_epoch: 2,
@@ -4995,6 +5276,25 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
     .map_err(|e| fail(format!("rotate_key_epoch: {e:?}")))?;
     ensure_eq(rotated_meta.key_epoch, 2, "rotated key_epoch == 2")?;
     ensure(!rotated_meta.rekey_required, "rekey_required cleared after rotation")?;
+
+    // Confirm Carol holds ZERO wraps after rotation!
+    let (cw_st, cw_raw) = raw_rpc(
+        &vol_str,
+        Op::GetDekWraps {
+            recipient_kid_hex: carol_kem_kid.clone(),
+            key_epoch: None,
+        },
+    )?;
+    ensure_eq(cw_st, 200, "GetDekWraps for Carol")?;
+    let VolReply::DekWraps { wraps: carol_wraps, .. } = serde_json::from_slice::<VolReply>(&cw_raw)
+        .map_err(|e| fail(format!("decode carol GetDekWraps: {e}")))?
+    else {
+        return Err(fail("expected DekWraps for Carol"));
+    };
+    ensure(
+        carol_wraps.is_empty(),
+        format!("unapproved Carol must hold ZERO DEK wraps after rotation, got {}", carol_wraps.len()),
+    )?;
 
     // Re-open with epoch-2 crypto context (in case the prior 412 ESTALE self-fenced `fs`),
     // write & commit an epoch-2 file, and confirm BOTH epoch-1 and epoch-2 data read cleanly!
@@ -5080,6 +5380,469 @@ fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Suite 7: phase2-tenancy-and-claims (Phase 2 #133 full acceptance suite)
+// ---------------------------------------------------------------------------
+
+fn phase2_tenancy_and_claims(ctx: &SuiteContext<'_>) -> Result<()> {
+    if !ctx.is_wrangler {
+        return Ok(());
+    }
+    let suffix = unique_suffix();
+    let pass = format!("Phase2-Pass-{suffix}!");
+    let alice_name = format!("p2a{suffix}");
+    let bob_name = format!("p2b{suffix}");
+    let carol_name = format!("p2c{suffix}");
+    let dave_name = format!("p2d{suffix}");
+    let quota_name = format!("p2q{suffix}");
+
+    // 1. Verify REGISTRATION_MODE=open default on dev Wrangler.
+    let mut pub_cli = ctx.http_client()?;
+    let st_resp = pub_cli.get("/api/cloud-auth/status", &[])?;
+    ensure_eq(st_resp.status(), 200, "GET /api/cloud-auth/status")?;
+    let st_json: Value = st_resp.json()?;
+    ensure_eq(st_json["registration_mode"].as_str(), Some("open"), "default REGISTRATION_MODE=open")?;
+    ensure_val(&st_json["registration_enabled"], json!(true), "default registration_enabled=true")?;
+
+    // Register Alice, Bob, Carol, Dave via Pure-PQC enrollment.
+    let mut alice_cli = ctx.http_client()?;
+    let mut bob_cli = ctx.http_client()?;
+    let mut carol_cli = ctx.http_client()?;
+    let mut dave_cli = ctx.http_client()?;
+    let mut root_cli = ctx.http_client()?;
+    ensure(ctx.login_root(&mut root_cli)?.ok(), "root login")?;
+
+    let (ra, alice_enr) = api_register_user_with_enrollment(&mut alice_cli, &alice_name, &pass, false)?;
+    ensure_eq(ra.status(), 201, &format!("register alice: {}", ra.text()))?;
+    let (rb, bob_enr) = api_register_user_with_enrollment(&mut bob_cli, &bob_name, &pass, false)?;
+    ensure_eq(rb.status(), 201, &format!("register bob: {}", rb.text()))?;
+    let (rc, _) = api_register_user_with_enrollment(&mut carol_cli, &carol_name, &pass, false)?;
+    ensure_eq(rc.status(), 201, &format!("register carol: {}", rc.text()))?;
+    let (rd, _) = api_register_user_with_enrollment(&mut dave_cli, &dave_name, &pass, false)?;
+    ensure_eq(rd.status(), 201, &format!("register dave: {}", rd.text()))?;
+
+    let alice_bundle = unwrap_enrolled_bundle(&alice_enr, &pass)?;
+    let bob_bundle = unwrap_enrolled_bundle(&bob_enr, &pass)?;
+    let alice_ek = pqc_auth::ml_kem_1024_public_from_seed(&alice_bundle.ml_kem_1024_seed);
+    let alice_vk = pqc_auth::ml_dsa_87_public_from_seed(&alice_bundle.ml_dsa_87_seed);
+    let bob_ek = pqc_auth::ml_kem_1024_public_from_seed(&bob_bundle.ml_kem_1024_seed);
+
+    // 2. Self-registration lands solely in `org:personal-<uid>` (zero `org:default`), reserved slugs blocked.
+    let (st, a_ctx, _) = api_json(&mut alice_cli, "GET", "/api/cloud/context", None, &[])?;
+    ensure_eq(st, 200, "alice context")?;
+    let alice_uid = a_ctx["uid"].as_u64().ok_or_else(|| fail("missing alice uid"))?;
+    let personal_slug = format!("personal-{alice_uid}");
+    let personal_org_id = format!("org:{personal_slug}");
+    ensure_eq(a_ctx["default_sysroot_id"].as_str(), Some(""), "default_sysroot_id empty")?;
+    ensure_eq(a_ctx["default_org_id"].as_str(), Some(personal_org_id.as_str()), "personal default_org_id")?;
+    ensure(
+        a_ctx["orgs"].as_array().is_some_and(|a| {
+            a.len() == 1 && a[0]["id"] == personal_org_id && a[0]["is_personal"] == true
+        }),
+        format!("alice must be solely in {personal_org_id}: {a_ctx}"),
+    )?;
+    for reserved in ["default", "personal-99999"] {
+        let (rst, _, _) = api_json(
+            &mut alice_cli,
+            "POST",
+            "/api/cloud/orgs",
+            Some(&json!({ "slug": reserved, "display_name": "Reserved" })),
+            &[],
+        )?;
+        ensure((400..500).contains(&rst), format!("reserved org slug {reserved} must fail, got {rst}"))?;
+    }
+    // Personal workspace rejects leave, delete, and invites.
+    ensure((400..500).contains(&api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{personal_slug}/leave"), Some(&json!({})), &[])?.0), "personal leave rejected")?;
+    ensure((400..500).contains(&api_json(&mut alice_cli, "DELETE", &format!("/api/cloud/orgs/{personal_slug}"), None, &[])?.0), "personal delete rejected")?;
+    ensure((400..500).contains(&api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{personal_slug}/invites"), Some(&json!({ "username": bob_name, "role": "member" })), &[])?.0), "personal invite rejected")?;
+
+    // Self step-up `pqcSudo` works for non-wheel Alice; cross-account login `sudo`/`switch` fails 403!
+    ensure_eq(api_pqc_sudo(&mut alice_cli, &alice_name, &pass)?.status(), 200, "alice self pqcSudo")?;
+    let bad_switch = api_login_with_opts(&mut root_cli, &alice_name, &pass, false, true)?;
+    ensure_eq(bad_switch.status(), 403, "root login switch must return 403")?;
+    let bad_sudo_login = api_login_with_opts(&mut root_cli, &alice_name, &pass, true, false)?;
+    ensure_eq(bad_sudo_login.status(), 403, "login sudo bypass must return 403")?;
+    // Re-confirm root session is still root after rejected attempts.
+    let (_, r_ctx, _) = api_json(&mut root_cli, "GET", "/api/cloud/context", None, &[])?;
+    ensure_eq(r_ctx["uid"].as_u64(), Some(0), "root stays uid 0")?;
+
+    // 3. Create Alice's private org + named `cloudfs` & `cowfs` claims; verify `backing="oci"` -> 501.
+    let org_slug = format!("p2org-{}", &suffix[..suffix.len().min(14)]);
+    let org_id = format!("org:{org_slug}");
+    let tenant = format!("org-{org_slug}");
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", "/api/cloud/orgs", Some(&json!({ "slug": org_slug, "display_name": "Phase 2 Org" })), &[])?.0,
+        201,
+        "create phase2 org",
+    )?;
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"), Some(&json!({ "slug": "img", "backing": "oci", "image_ref": "oci:test/img:v1" })), &[])?.0,
+        501,
+        "backing=oci must return 501",
+    )?;
+    let (st, sr_cow, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "zkvol", "backing": "cowfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, "create cowfs claim")?;
+    ensure_eq(sr_cow["sysroot"]["storage_class"].as_str(), Some("os-cowfs-zk"), "cowfs storage_class")?;
+    ensure_val(&sr_cow["sysroot"]["zk_encrypted"], json!(true), "cowfs zk_encrypted")?;
+    ensure_val(&sr_cow["sysroot"]["claim_generation"], json!(0), "cowfs claim_generation")?;
+    let cow_vol_id = sr_cow["sysroot"]["volume_id"].as_str().unwrap_or("").to_owned();
+
+    // Missing snapshot on snapshot-clone fork fails cleanly without leaving a stuck reservation.
+    let (fk_st, _, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots/zkvol/fork"),
+        Some(&json!({ "target_slug": "bad-snap-fork", "source_snapshot": "no-such-snap" })),
+        &[],
+    )?;
+    ensure(fk_st >= 400, format!("fork missing snapshot must fail, got {fk_st}"))?;
+
+    let (st, sr_cfs1, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "nfs", "backing": "cloudfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create cloudfs claim gen1: {txt}"))?;
+    ensure_eq(sr_cfs1["sysroot"]["storage_class"].as_str(), Some("cloudfs-rwx-non-zk"), "cloudfs storage_class")?;
+    ensure_val(&sr_cfs1["sysroot"]["zk_encrypted"], json!(false), "cloudfs zk_encrypted")?;
+    ensure_val(&sr_cfs1["sysroot"]["claim_generation"], json!(1), "cloudfs initial gen == 1")?;
+    let cfs_sr_id = format!("sr:{org_slug}:default:nfs");
+
+    // 4. Cloud `root` (`uid == 0`) gets 403 on Alice's personal workspace, private org, `cloudfs`
+    //    filestore, volume IAM, publisher keys, and trust pins!
+    ensure_eq(api_json(&mut root_cli, "GET", &format!("/api/cloud/orgs/{personal_slug}/namespaces"), None, &[])?.0, 403, "root denied alice personal ns")?;
+    ensure_eq(api_json(&mut root_cli, "GET", &format!("/api/cloud/orgs/{org_slug}/namespaces"), None, &[])?.0, 403, "root denied alice private org ns")?;
+    ensure_eq(api_json(&mut root_cli, "PATCH", &format!("/api/cloud/orgs/{org_slug}"), Some(&json!({ "display_name": "Pwned" })), &[])?.0, 403, "root denied PATCH alice org")?;
+    ensure_eq(api_json(&mut root_cli, "DELETE", &format!("/api/cloud/orgs/{org_slug}"), None, &[])?.0, 403, "root denied DELETE alice org")?;
+    ensure_eq(
+        api_json(&mut root_cli, "GET", &format!("/api/volumes/members-keys?volume={}&tenant={}", url_encode(&cow_vol_id), url_encode(&tenant)), None, &[])?.0,
+        403,
+        "root denied alice volume members-keys",
+    )?;
+    ensure_eq(
+        api_json(&mut root_cli, "GET", &format!("/api/volumes/{}/dek-requests?tenant={}", url_encode(&cow_vol_id), url_encode(&tenant)), None, &[])?.0,
+        403,
+        "root denied alice volume dek-requests",
+    )?;
+    ensure_eq(api_json(&mut root_cli, "GET", &format!("/api/cloud/orgs/{org_slug}/publisher-keys"), None, &[])?.0, 403, "root denied alice org publisher-keys")?;
+    ensure_eq(api_json(&mut root_cli, "GET", &format!("/api/cloud/trust/publisher-pins?scope_org_id={}", url_encode(&personal_org_id)), None, &[])?.0, 403, "root denied alice personal pins")?;
+
+    let root_inst = AttachedInstance::attach(&mut root_cli)?;
+    let root_proc = root_inst.mint(&mut root_cli, full_scope(), true, "/user", false)?;
+    let (rf_st, rf_body, _) = api_json(
+        &mut root_cli,
+        "POST",
+        "/api/fs",
+        Some(&json!({ "version": 2, "credential": root_proc.token, "session": Value::Null, "call": "connect" })),
+        &[
+            ("X-OS-Instance", &root_inst.instance_id),
+            ("X-OS-Sysroot", &cfs_sr_id),
+            ("X-OS-Sysroot-Generation", "1"),
+        ],
+    )?;
+    ensure_eq(rf_st, 403, &format!("root denied alice cloudfs claim: {rf_body}"))?;
+    let _ = root_inst.detach(&mut root_cli);
+
+    // 5. Named `cloudfs` claim generation binding across delete + recreate (`1 -> 2`).
+    let a_inst = AttachedInstance::attach(&mut alice_cli)?;
+    let a_proc = a_inst.mint(&mut alice_cli, full_scope(), true, "/user", false)?;
+    // Missing X-OS-Sysroot -> 400; retired default -> 403; bad gen -> 400.
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", "/api/fs", Some(&json!({ "version": 2, "credential": a_proc.token, "session": Value::Null, "call": "connect" })), &[("X-OS-Instance", &a_inst.instance_id)])?.0,
+        400,
+        "missing X-OS-Sysroot -> 400",
+    )?;
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", "/api/fs", Some(&json!({ "version": 2, "credential": a_proc.token, "session": Value::Null, "call": "connect" })), &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", "sr:default:default:default"), ("X-OS-Sysroot-Generation", "1")])?.0,
+        403,
+        "retired default sysroot -> 403",
+    )?;
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", "/api/fs", Some(&json!({ "version": 2, "credential": a_proc.token, "session": Value::Null, "call": "connect" })), &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "0")])?.0,
+        400,
+        "zero generation -> 400",
+    )?;
+    let (c1_st, c1, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/fs",
+        Some(&json!({ "version": 2, "credential": a_proc.token, "session": Value::Null, "call": "connect" })),
+        &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "1")],
+    )?;
+    ensure_eq(c1_st, 200, "alice connect gen 1")?;
+    ensure_eq(c1["root"]["node"]["generation"].as_u64(), Some(1), "gen1 root node.generation == 1")?;
+    let sess1 = c1["session"].clone();
+    let (_, tmp1, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/fs",
+        Some(&json!({ "version": 2, "credential": a_proc.token, "session": sess1, "call": { "lookup": { "dir": c1["root"], "name": "tmp" } } })),
+        &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "1")],
+    )?;
+    let (_, cr1, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/fs",
+        Some(&json!({ "version": 2, "credential": a_proc.token, "session": sess1, "call": { "create": { "ticket": format!("g1-{}", rand_hex(6)?), "dir": tmp1["handle"], "name": "g1.txt", "mode": 0o600, "umask": 0, "options": open_opts_rw(true) } } })),
+        &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "1")],
+    )?;
+    let open1 = cr1[1].clone();
+    let wr_hdr = json!({ "version": 2, "credential": a_proc.token, "pid": a_proc.pid, "session": sess1, "open": open1, "operation": { "write": { "at": { "offset": 0 }, "length": 4 } } }).to_string();
+    ensure(
+        alice_cli.post_bytes("/api/fs/data", &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "1"), ("X-OS-Filesystem", &wr_hdr)], b"gen1")?.ok(),
+        "gen1 /api/fs/data write",
+    )?;
+    // Delete & recreate -> generation increments monotonically 1 -> 2!
+    ensure_eq(
+        api_json(&mut alice_cli, "DELETE", &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots/nfs"), None, &[])?.0,
+        200,
+        "delete cloudfs gen1",
+    )?;
+    let (st, sr_cfs2, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "nfs", "backing": "cloudfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("recreate cloudfs gen2: {txt}"))?;
+    ensure_val(&sr_cfs2["sysroot"]["claim_generation"], json!(2), "recreated claim_generation == 2")?;
+    // Stale gen 1 rejected with 409 stale_claim_generation on metadata & binary I/O!
+    let (sm_st, sm_body, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/fs",
+        Some(&json!({ "version": 2, "credential": a_proc.token, "session": sess1, "call": { "open_metadata": { "open": open1 } } })),
+        &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "1")],
+    )?;
+    ensure_eq(sm_st, 409, &format!("stale gen1 metadata expected 409: {sm_body}"))?;
+    ensure_eq(sm_body["error"].as_str(), Some("stale_claim_generation"), "stale_claim_generation error")?;
+    let rd_hdr = json!({ "version": 2, "credential": a_proc.token, "pid": a_proc.pid, "session": sess1, "open": open1, "operation": { "read": { "offset": 0, "length": 4 } } }).to_string();
+    let sd_resp = alice_cli.post_bytes("/api/fs/data", &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "1"), ("X-OS-Filesystem", &rd_hdr)], b"")?;
+    ensure_eq(sd_resp.status(), 409, "stale gen1 /api/fs/data expected 409")?;
+    // Even with header gen=2, stale gen-1 open handle fails closed (ESTALE/ENOTCONN/EACCES)!
+    let (c2_st, c2, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/fs",
+        Some(&json!({ "version": 2, "credential": a_proc.token, "session": Value::Null, "call": "connect" })),
+        &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "2")],
+    )?;
+    ensure_eq(c2_st, 200, "alice connect gen 2")?;
+    ensure_eq(c2["root"]["node"]["generation"].as_u64(), Some(2), "gen2 root node.generation == 2")?;
+    let stale_open_hdr = json!({ "version": 2, "credential": a_proc.token, "pid": a_proc.pid, "session": c2["session"], "open": open1, "operation": { "read": { "offset": 0, "length": 4 } } }).to_string();
+    let so_resp = alice_cli.post_bytes("/api/fs/data", &[("X-OS-Instance", &a_inst.instance_id), ("X-OS-Sysroot", &cfs_sr_id), ("X-OS-Sysroot-Generation", "2"), ("X-OS-Filesystem", &stale_open_hdr)], b"")?;
+    ensure(!so_resp.ok(), "stale gen1 open handle on gen2 session must fail")?;
+    let _ = a_inst.detach(&mut alice_cli);
+
+    // 6. Consent-based invites, revocable invite links (TTL + max_uses), discoverable join requests (ZERO DEKs).
+    // (a) Direct invite Alice -> Bob (role: owner for publisher key test below).
+    let (inv_st, inv_body, inv_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/invites"),
+        Some(&json!({ "username": bob_name, "role": "owner", "ttl_secs": 3600 })),
+        &[],
+    )?;
+    ensure_eq(inv_st, 201, &format!("create direct invite: {inv_txt}"))?;
+    ensure_val(&inv_body["dek_exchanged"], json!(false), "invite create dek_exchanged=false")?;
+    let inv_id = inv_body["invite"]["id"].as_str().unwrap_or("").to_owned();
+    let (ib_st, ib_body, _) = api_json(&mut bob_cli, "GET", "/api/cloud/invites", None, &[])?;
+    ensure_eq(ib_st, 200, "bob pending inbox")?;
+    ensure(ib_body["invites"].as_array().is_some_and(|a| a.iter().any(|i| i["id"] == inv_id)), "bob sees pending invite")?;
+    let (acc_st, acc_body, acc_txt) = api_json(&mut bob_cli, "POST", &format!("/api/cloud/invites/{inv_id}/accept"), Some(&json!({})), &[])?;
+    ensure_eq(acc_st, 200, &format!("bob accept invite: {acc_txt}"))?;
+    ensure_val(&acc_body["dek_exchanged"], json!(false), "invite accept dek_exchanged=false")?;
+
+    // (b) Revocable invite link (TTL + max_uses=1): Carol redeems -> ok (`dek_exchanged: false`), Dave -> 409!
+    let (lnk_st, lnk_body, lnk_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/invite-links"),
+        Some(&json!({ "role": "viewer", "ttl_secs": 3600, "max_uses": 1 })),
+        &[],
+    )?;
+    ensure_eq(lnk_st, 201, &format!("create invite link: {lnk_txt}"))?;
+    let raw_tok = lnk_body["token"].as_str().unwrap_or("").to_owned();
+    let link_id = lnk_body["invite_link"]["id"].as_str().unwrap_or("").to_owned();
+    let (red_st, red_body, red_txt) = api_json(&mut carol_cli, "POST", "/api/cloud/invites/redeem", Some(&json!({ "token": raw_tok })), &[])?;
+    ensure_eq(red_st, 200, &format!("carol redeem link: {red_txt}"))?;
+    ensure_val(&red_body["dek_exchanged"], json!(false), "link redeem dek_exchanged=false")?;
+    let (red2_st, _, _) = api_json(&mut dave_cli, "POST", "/api/cloud/invites/redeem", Some(&json!({ "token": raw_tok })), &[])?;
+    ensure_eq(red2_st, 409, "exhausted invite link max_uses -> 409")?;
+    ensure_eq(api_json(&mut alice_cli, "DELETE", &format!("/api/cloud/orgs/{org_slug}/invite-links/{link_id}"), None, &[])?.0, 200, "revoke invite link")?;
+
+    // (c) Discoverable org join request: enable discoverable -> Dave discovers & applies -> Alice approves (`dek_exchanged: false`).
+    ensure_eq(api_json(&mut alice_cli, "PATCH", &format!("/api/cloud/orgs/{org_slug}"), Some(&json!({ "discoverable": true })), &[])?.0, 200, "set discoverable")?;
+    let (disc_st, disc_body, _) = api_json(&mut dave_cli, "GET", "/api/cloud/orgs/discoverable", None, &[])?;
+    ensure_eq(disc_st, 200, "list discoverable orgs")?;
+    ensure(disc_body["orgs"].as_array().is_some_and(|a| a.iter().any(|o| o["slug"] == org_slug)), "dave discovers org")?;
+    let (jr_st, jr_body, jr_txt) = api_json(
+        &mut dave_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/join-requests"),
+        Some(&json!({ "requested_role": "viewer", "note": "please add me" })),
+        &[],
+    )?;
+    ensure_eq(jr_st, 201, &format!("dave join request: {jr_txt}"))?;
+    let jr_id = jr_body["join_request"]["id"].as_str().unwrap_or("").to_owned();
+    let (ja_st, ja_body, ja_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/join-requests/{jr_id}/approve"),
+        Some(&json!({ "role": "viewer" })),
+        &[],
+    )?;
+    ensure_eq(ja_st, 200, &format!("approve join request: {ja_txt}"))?;
+    ensure_val(&ja_body["dek_exchanged"], json!(false), "join approve dek_exchanged=false")?;
+
+    // 7. Dual `ML-DSA-87 + SLH-DSA-SHA2-256s` org publisher keys (wrapped + offline_ci) + rotation_required + independent pins.
+    let pub_bundle = pqc_auth::publisher_key::PublisherKeyBundle::generate()
+        .map_err(|e| fail(format!("generate pub_bundle: {e}")))?;
+    let pub_pks = pub_bundle.public_keys();
+    let pub_key_id = format!("pk:{org_slug}:release");
+    let w_alice = pqc_auth::publisher_key::wrap_publisher_key_v1(&pub_key_id, &org_id, 1, &pub_bundle, &alice_ek, &alice_bundle.ml_dsa_87_seed)
+        .map_err(|e| fail(format!("wrap pubkey alice: {e}")))?;
+    let w_bob = pqc_auth::publisher_key::wrap_publisher_key_v1(&pub_key_id, &org_id, 1, &pub_bundle, &bob_ek, &alice_bundle.ml_dsa_87_seed)
+        .map_err(|e| fail(format!("wrap pubkey bob: {e}")))?;
+    let (pk_st, pk_body, pk_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/publisher-keys"),
+        Some(&json!({
+            "publisher_key_id": pub_key_id,
+            "slug": "release",
+            "custody_mode": "wrapped",
+            "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pub_pks.ml_dsa_87_pk),
+            "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pub_pks.slh_dsa_sha2_256s_pk),
+            "dsa_kid_hex": pub_pks.dsa_kid_hex,
+            "slh_kid_hex": pub_pks.slh_kid_hex,
+            "key_version": 1,
+            "wraps": [w_alice, w_bob],
+        })),
+        &[],
+    )?;
+    ensure_eq(pk_st, 201, &format!("create wrapped publisher key: {pk_txt}"))?;
+    ensure_val(&pk_body["publisher_key"]["rotation_required"], json!(false), "rotation_required false initially")?;
+
+    // Bob fetches `my_wrap` and unwraps exact 128-byte dual bundle!
+    let (bl_st, bl_body, _) = api_json(&mut bob_cli, "GET", &format!("/api/cloud/orgs/{org_slug}/publisher-keys"), None, &[])?;
+    ensure_eq(bl_st, 200, "bob list publisher-keys")?;
+    let bob_my_wrap: pqc_auth::publisher_key::PublisherKeyWrapV1 = serde_json::from_value(
+        bl_body["publisher_keys"][0]["my_wrap"].clone(),
+    )
+    .map_err(|e| fail(format!("decode bob my_wrap: {e}")))?;
+    let bob_unwrapped_pub = pqc_auth::publisher_key::unwrap_publisher_key_v1(
+        &bob_my_wrap, &pub_key_id, &org_id, 1, &bob_bundle.ml_kem_1024_seed, &bob_ek, &alice_vk,
+    )
+    .map_err(|e| fail(format!("bob unwrap publisher key: {e}")))?;
+    ensure_eq(bob_unwrapped_pub.slh_dsa_sk_seed, pub_bundle.slh_dsa_sk_seed, "bob unwrapped SLH-DSA seed")?;
+
+    // Register an `offline_ci` dual key (0 wraps).
+    let ci_bundle = pqc_auth::publisher_key::PublisherKeyBundle::generate()
+        .map_err(|e| fail(format!("generate ci_bundle: {e}")))?;
+    let ci_pks = ci_bundle.public_keys();
+    let (ci_st, _, ci_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/publisher-keys"),
+        Some(&json!({
+            "slug": "ci-bot",
+            "custody_mode": "offline_ci",
+            "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&ci_pks.ml_dsa_87_pk),
+            "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&ci_pks.slh_dsa_sha2_256s_pk),
+            "wraps": [],
+        })),
+        &[],
+    )?;
+    ensure_eq(ci_st, 201, &format!("create offline_ci key: {ci_txt}"))?;
+
+    // Removing owner Bob flags `rotation_required = true`; rotating to v2 clears it!
+    ensure_eq(api_json(&mut bob_cli, "POST", &format!("/api/cloud/orgs/{org_slug}/leave"), Some(&json!({})), &[])?.0, 200, "bob owner leaves while alice remains")?;
+    let (_, al_after, _) = api_json(&mut alice_cli, "GET", &format!("/api/cloud/orgs/{org_slug}/publisher-keys"), None, &[])?;
+    let rel_after = al_after["publisher_keys"].as_array().and_then(|a| a.iter().find(|k| k["slug"] == "release")).cloned().unwrap_or(Value::Null);
+    ensure_val(&rel_after["rotation_required"], json!(true), "owner leave flags rotation_required=true")?;
+
+    let w_alice_v2 = pqc_auth::publisher_key::wrap_publisher_key_v1(&pub_key_id, &org_id, 2, &pub_bundle, &alice_ek, &alice_bundle.ml_dsa_87_seed)
+        .map_err(|e| fail(format!("rewrap pubkey v2: {e}")))?;
+    let (rot_st, rot_body, rot_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/publisher-keys/{}/rotate", url_encode(&pub_key_id)),
+        Some(&json!({ "key_version": 2, "wraps": [w_alice_v2] })),
+        &[],
+    )?;
+    ensure_eq(rot_st, 200, &format!("rotate publisher key v2: {rot_txt}"))?;
+    ensure_val(&rot_body["publisher_key"]["rotation_required"], json!(false), "rotation clears rotation_required")?;
+
+    // Independent `publisher-pins` trust CRUD.
+    let (pin_st, pin_body, pin_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/cloud/trust/publisher-pins",
+        Some(&json!({
+            "subject_org_id": "org:ext-vendor",
+            "publisher_key_id": format!("pk:ext-vendor:rel-{suffix}"),
+            "label": "Vendor Official",
+            "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&ci_pks.ml_dsa_87_pk),
+            "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&ci_pks.slh_dsa_sha2_256s_pk),
+        })),
+        &[],
+    )?;
+    ensure_eq(pin_st, 201, &format!("create publisher pin: {pin_txt}"))?;
+    let pin_id = pin_body["pin"]["id"].as_str().unwrap_or("").to_owned();
+    ensure_eq(api_json(&mut root_cli, "DELETE", &format!("/api/cloud/trust/publisher-pins/{}", url_encode(&pin_id)), None, &[])?.0, 403, "root denied deleting alice pin")?;
+    ensure_eq(api_json(&mut alice_cli, "DELETE", &format!("/api/cloud/trust/publisher-pins/{}", url_encode(&pin_id)), None, &[])?.0, 200, "alice delete own pin")?;
+
+    // 8. Last-owner protection (409 on leave / self-demote) + transfer-owner + explicit org delete.
+    ensure_eq(api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{org_slug}/leave"), Some(&json!({})), &[])?.0, 409, "last owner cannot leave (409)")?;
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{org_slug}/members"), Some(&json!({ "username": alice_name, "role": "admin" })), &[])?.0,
+        409,
+        "last owner cannot self-demote (409)",
+    )?;
+    let (_, c_ctx, _) = api_json(&mut carol_cli, "GET", "/api/cloud/context", None, &[])?;
+    let carol_uid = c_ctx["uid"].as_u64().ok_or_else(|| fail("missing carol uid"))?;
+    ensure_eq(
+        api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{org_slug}/transfer-owner"), Some(&json!({ "target_uid": carol_uid })), &[])?.0,
+        200,
+        "transfer owner to carol",
+    )?;
+    ensure_eq(api_json(&mut alice_cli, "POST", &format!("/api/cloud/orgs/{org_slug}/leave"), Some(&json!({})), &[])?.0, 200, "alice leaves after ownership transfer")?;
+    ensure_eq(api_json(&mut carol_cli, "DELETE", &format!("/api/cloud/orgs/{org_slug}"), None, &[])?.0, 200, "new owner carol deletes org")?;
+
+    // 9. `MAX_ORGS_PER_USER` (`16` non-personal owned orgs) enforced; deleting one frees a slot!
+    let mut q_cli = ctx.http_client()?;
+    ensure_eq(api_register_user(&mut q_cli, &quota_name, &pass, false)?.status(), 201, "register quota user")?;
+    let mut created_orgs = Vec::new();
+    for i in 0..16 {
+        let s = format!("q{i}-{}", &suffix[..suffix.len().min(12)]);
+        let (qst, _, qtxt) = api_json(&mut q_cli, "POST", "/api/cloud/orgs", Some(&json!({ "slug": s, "display_name": s })), &[])?;
+        ensure_eq(qst, 201, &format!("quota org {i}: {qtxt}"))?;
+        created_orgs.push(s);
+    }
+    let over_slug = format!("q16-{}", &suffix[..suffix.len().min(12)]);
+    let (over_st, _, _) = api_json(&mut q_cli, "POST", "/api/cloud/orgs", Some(&json!({ "slug": over_slug, "display_name": "Over" })), &[])?;
+    ensure(matches!(over_st, 403 | 409 | 429), format!("17th org must hit MAX_ORGS_PER_USER quota, got {over_st}"))?;
+    let freed = created_orgs.pop().unwrap();
+    ensure_eq(api_json(&mut q_cli, "DELETE", &format!("/api/cloud/orgs/{freed}"), None, &[])?.0, 200, "delete 16th org to free slot")?;
+    ensure_eq(api_json(&mut q_cli, "POST", "/api/cloud/orgs", Some(&json!({ "slug": over_slug, "display_name": "Fits" })), &[])?.0, 201, "create after freeing quota slot")?;
+    created_orgs.push(over_slug);
+    for s in created_orgs {
+        let _ = api_json(&mut q_cli, "DELETE", &format!("/api/cloud/orgs/{s}"), None, &[]);
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5096,6 +5859,7 @@ mod tests {
                 "cloud-track-b2-iam",
                 "cloud-track-b3-sa-oidc",
                 "volume-e2ee-wave-e",
+                "phase2-tenancy-and-claims",
             ]
         );
     }

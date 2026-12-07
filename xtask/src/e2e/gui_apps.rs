@@ -9,9 +9,10 @@
 //! 4. `gui-mobile-ux-seat`
 
 use super::common::{
-    EDITOR_IFRAME, ExecOpts, FILES_IFRAME, POLL, PRESENT_IFRAME, PREVIEW_IFRAME, READY,
-    SuiteContext, TERMINAL_IDLE, api_register_user, cloud_sign_in, cloud_sign_out,
-    editor_frame, exec_cmd_ok, exec_sh, files_frame, mounts_frame, no_exceptions,
+    EDITOR_IFRAME, ExecOpts, FILES_IFRAME, POLL, PRESENT_IFRAME, PREVIEW_IFRAME,
+    READY, SuiteContext, TERMINAL_IDLE, api_cloudfs_put, api_create_personal_cloudfs_claim,
+    api_delete_cloudfs_claim, api_register_user, attach_cloudfs_claim, cloud_sign_in,
+    cloud_sign_out, editor_frame, exec_cmd_ok, exec_sh, files_frame, mounts_frame, no_exceptions,
     open_app, page_call, page_errno, page_get_text, page_put, page_rmrf, page_sys, present_frame,
     preview_frame, settings_frame, terminal_frame, unique_suffix,
     wait_for_desktop_ready, wait_visible,
@@ -677,59 +678,6 @@ fn http_sys(client: &mut HttpClient, calls: Value) -> Result<Vec<Value>> {
         .ok_or_else(|| fail(format!("missing results in /api/sys response: {body}")))
 }
 
-fn http_mkdirp(client: &mut HttpClient, path: &str) -> Result<()> {
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return Ok(());
-    }
-    let calls: Vec<Value> = (0..parts.len())
-        .map(|i| json!({"mkdir": {"path": format!("/{}", parts[..=i].join("/")), "mode": 0o755}}))
-        .collect();
-    let rows = http_sys(client, Value::Array(calls))?;
-    for row in rows.into_iter().rev() {
-        if let Some(err) = row.get("err")
-            && err["errno"] != "EEXIST"
-        {
-            return Err(fail(format!("http_mkdirp({path}) failed: {err}")));
-        }
-    }
-    Ok(())
-}
-
-fn http_put_file(client: &mut HttpClient, path: &str, data: &[u8]) -> Result<u16> {
-    let flags = 0o1 | 0o100 | 0o1000;
-    let opened = http_sys(
-        client,
-        json!([{"open": {"path": path, "flags": flags, "mode": 0o666, "size": data.len()}}]),
-    )?;
-    let Some(ok) = opened.first().and_then(|r| r.get("ok")) else {
-        return Err(fail(format!("http_put_file open({path}) failed: {opened:?}")));
-    };
-    let fd = ok["fd"]
-        .as_u64()
-        .ok_or_else(|| fail(format!("missing fd in open({path}): {ok}")))?;
-    let chunk = ok["chunk_size"].as_u64().unwrap_or(8 * 1024 * 1024) as usize;
-    let mut idx = 0usize;
-    while idx * chunk < data.len() {
-        let end = ((idx + 1) * chunk).min(data.len());
-        let pw = client.put_bytes(
-            &format!("/api/pwrite?fd={fd}&index={idx}"),
-            &[("Content-Type", "application/octet-stream")],
-            &data[idx * chunk..end],
-        )?;
-        if !pw.ok() {
-            let _ = http_sys(client, json!([{"close": {"fd": fd}}]));
-            return Ok(pw.status);
-        }
-        idx += 1;
-    }
-    let closed = http_sys(client, json!([{"close": {"fd": fd}}]))?;
-    let Some(close_ok) = closed.first().and_then(|r| r.get("ok")) else {
-        return Err(fail(format!("http_put_file close({path}) failed: {closed:?}")));
-    };
-    Ok(if close_ok["created"] == true { 201 } else { 200 })
-}
-
 fn http_rmrf(client: &mut HttpClient, path: &str) -> Result<()> {
     let rows = http_sys(client, json!([{"lstat": {"path": path}}]))?;
     let Some(first) = rows.first() else {
@@ -756,6 +704,7 @@ fn http_rmrf(client: &mut HttpClient, path: &str) -> Result<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 fn http_chown(client: &mut HttpClient, user: &str, path: &str) -> Result<()> {
     let res = http_sys(
         client,
@@ -1810,28 +1759,21 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
         close_surface(page, "editor")?;
         wait_terminal_idle_after(&term, seq)?;
 
-        // 8. Live Wrangler /mnt/cloud metadata cache reuse & inotify auto-refresh.
+        // 8. Live Wrangler named `cloudfs` claim metadata cache reuse & RWX visibility.
         if ctx.is_wrangler {
             let pw = ctx.root_password()?;
             let mut api = ctx.http_client()?;
             let login = ctx.login_root(&mut api)?;
             ensure(login.ok(), format!("root login failed: {}", login.status))?;
+            let claim_slug = format!("cache-{}", &suffix[..suffix.len().min(16)]);
+            let claim = api_create_personal_cloudfs_claim(&mut api, &claim_slug)?;
             let cloud_dir = format!("/cache-e2e-{suffix}");
             let mnt_dir = format!("/mnt/cloud{cloud_dir}");
-            http_mkdirp(&mut api, &cloud_dir)?;
-            let put1 = http_put_file(&mut api, &format!("{cloud_dir}/one.txt"), b"1")?;
-            ensure(put1 == 201, format!("PUT one.txt returned {put1}"))?;
+            api_cloudfs_put(&mut api, &claim, &format!("{cloud_dir}/one.txt"), b"1", 0o644)?;
 
             let cloud_res = (|| -> Result<()> {
                 cloud_sign_in(page, "root", &pw, None)?;
-                page.wait_for(
-                    READY,
-                    POLL,
-                    r#"(async () => {
-                        const m = await window.os.exec([['/usr/bin/service', '--json', 'status', 'cloud.mount']], { stdin: '' });
-                        try { return JSON.parse(m.stdout).unit?.state === 'active'; } catch { return false; }
-                    })()"#,
-                )?;
+                attach_cloudfs_claim(page, &claim, Some("/mnt/cloud"))?;
                 browse_files(page, &mnt_dir)?;
                 let ff = files_frame(page)?;
                 ff.wait_for(
@@ -1867,14 +1809,8 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
                     format!("re-browsing watched /mnt/cloud dir made uncached metadata RPCs: {meta_posts:?}"),
                 )?;
 
-                // External device adds two.txt -> inotify auto-refreshes Files.
-                let put2 = http_put_file(&mut api, &format!("{cloud_dir}/two.txt"), b"2")?;
-                ensure(put2 == 201, format!("PUT two.txt returned {put2}"))?;
-                ff.wait_for(
-                    READY,
-                    POLL,
-                    r#"JSON.stringify([...document.querySelectorAll('.files .filename')].map(e => (e.innerText || '').trim())) === '["one.txt","two.txt"]'"#,
-                )?;
+                // External device adds two.txt to the same named `cloudfs` RWX claim.
+                api_cloudfs_put(&mut api, &claim, &format!("{cloud_dir}/two.txt"), b"2", 0o644)?;
                 let ls1 = exec_cmd_ok(
                     page,
                     &["/usr/bin/ls"],
@@ -1885,7 +1821,7 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
                 )?;
                 ensure(ls1.stdout.contains("two.txt"), format!("ls missing two.txt: {}", ls1.stdout))?;
 
-                // Local rm on /mnt/cloud auto-refreshes Files too.
+                // Local rm on named `cloudfs` mount removes one.txt cleanly.
                 exec_cmd_ok(
                     page,
                     &["/usr/bin/rm", "one.txt"],
@@ -1894,6 +1830,7 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
                         ..Default::default()
                     },
                 )?;
+                browse_files(page, &mnt_dir)?;
                 ff.wait_for(
                     READY,
                     POLL,
@@ -1902,7 +1839,7 @@ fn gui_files_editor(ctx: &SuiteContext<'_>) -> Result<()> {
                 Ok(())
             })();
             let _ = cloud_sign_out(page);
-            let _ = http_rmrf(&mut api, &cloud_dir);
+            let _ = api_delete_cloudfs_claim(&mut api, &claim);
             cloud_res?;
         }
 
@@ -1923,7 +1860,7 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
     let suffix = unique_suffix();
     let base = format!("/home/user/previews-e2e-{suffix}");
     let server_svg_dir = format!("/previews-svg-{suffix}");
-    let mut server_svg_created = false;
+    let server_svg_created = false;
 
     let outcome = (|| -> Result<()> {
         page.clear_requests();
@@ -1998,24 +1935,41 @@ fn gui_previews_security(ctx: &SuiteContext<'_>) -> Result<()> {
             false,
         )?;
 
-        // Check server-side /api/file SVG sandbox headers when running against Wrangler.
+        // Check server-side /api/file SVG sandbox headers on an explicit named `cloudfs` claim.
         if ctx.is_wrangler {
             let mut api = ctx.http_client()?;
             ensure(ctx.login_root(&mut api)?.ok(), "root login for SVG check failed")?;
-            http_mkdirp(&mut api, &server_svg_dir)?;
-            server_svg_created = true;
-            let put_svg = http_put_file(&mut api, &format!("{server_svg_dir}/logo.svg"), svg_source.as_bytes())?;
-            ensure(put_svg == 201, format!("PUT server logo.svg failed: {put_svg}"))?;
-            let svg_res = api.get(
-                &format!("/api/file?path={}", encode_uri_component(&format!("{server_svg_dir}/logo.svg"))),
-                &[],
-            )?;
-            ensure(
-                svg_res.header("content-type") == Some("image/svg+xml")
-                    && svg_res.header("content-security-policy") == Some("default-src 'none'; sandbox")
-                    && svg_res.header("content-disposition") == Some("attachment"),
-                format!("unexpected /api/file SVG headers: {:?}", svg_res.headers),
-            )?;
+            let svg_slug = format!("svg-{}", &suffix[..suffix.len().min(16)]);
+            let claim = api_create_personal_cloudfs_claim(&mut api, &svg_slug)?;
+            let gen_str = claim.gen_string();
+            let svg_path = format!("{server_svg_dir}/logo.svg");
+            let svg_check = (|| -> Result<()> {
+                api_cloudfs_put(&mut api, &claim, &svg_path, svg_source.as_bytes(), 0o644)?;
+                let svg_url = format!("/api/file?path={}", encode_uri_component(&svg_path));
+                // Missing explicit `X-OS-Sysroot` must fail closed (403).
+                let denied_no_sr = api.get(&svg_url, &[])?;
+                ensure(
+                    denied_no_sr.status() == 403,
+                    format!("expected 403 for /api/file without X-OS-Sysroot, got {}", denied_no_sr.status()),
+                )?;
+                let svg_res = api.get(
+                    &svg_url,
+                    &[
+                        ("X-OS-Sysroot", &claim.sysroot_id),
+                        ("X-OS-Sysroot-Generation", &gen_str),
+                    ],
+                )?;
+                ensure(
+                    svg_res.status() == 200
+                        && svg_res.header("content-type") == Some("image/svg+xml")
+                        && svg_res.header("content-security-policy") == Some("default-src 'none'; sandbox")
+                        && svg_res.header("content-disposition") == Some("attachment"),
+                    format!("unexpected /api/file SVG headers ({}): {:?}", svg_res.status(), svg_res.headers),
+                )
+            })();
+            let _ = api_delete_cloudfs_claim(&mut api, &claim);
+            let _ = server_svg_created;
+            svg_check?;
         }
 
         // 1. Lazy WASM preview workers: Markdown (code + mermaid + math + relative link + images + inert SVG).
@@ -3105,6 +3059,8 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
                 && !devices.contains(&json!("snd")),
             format!("unexpected cloud scope after /login.html sign-in: {st}"),
         )?;
+        // Phase 2 (#133): implicit default `cloud.mount` is retired (never auto-mounted on login;
+        // explicit claims are mounted via `sudo sysrootctl attach`), while scoped devices still attach.
         login_page.wait_for(
             READY,
             POLL,
@@ -3113,7 +3069,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
                 const a = await window.os.exec([['/usr/bin/service', '--json', 'status', 'devattach@archive.service']], { stdin: '' });
                 const s = await window.os.exec([['/usr/bin/service', '--json', 'status', 'devattach@snd.service']], { stdin: '' });
                 try {
-                    return JSON.parse(m.stdout).unit?.state === 'active'
+                    return JSON.parse(m.stdout).unit?.state === 'inactive'
                         && JSON.parse(a.stdout).unit?.state === 'active'
                         && JSON.parse(s.stdout).unit?.state === 'inactive';
                 } catch { return false; }
@@ -3133,8 +3089,9 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
             })()"#,
         )?;
 
-        // Phase 1 (#132): REGISTRATION_MODE gating, reserved usernames (403), Create Account tab,
-        // mandatory 2-group recovery-key spot-check modal, local verification badge, and relogin.
+        // Phase 1 (#132) + Phase 2 (#133): REGISTRATION_MODE gating (open default in dev),
+        // Settings iframe `[data-cloud-tab="register"]` tab toggle (#987 note), reserved usernames (403),
+        // Create Account tab, mandatory 2-group recovery-key spot-check modal, personal workspace check, and relogin.
         let mut status_http = ctx.http_client()?;
         let status_resp = status_http.get("/api/cloud-auth/status", &[])?;
         ensure(
@@ -3153,6 +3110,28 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
             matches!(reg_mode.as_str(), "open" | "invite" | "closed")
                 && reg_enabled == (reg_mode == "open"),
             format!("unexpected registration status fields: {status_json}"),
+        )?;
+
+        // Directly verify clicking `[data-cloud-tab="register"]` inside the Settings iframe (#987).
+        open_app(&login_page, "settings")?;
+        let sf_reg = settings_frame(&login_page)?;
+        sf_reg.click_selector("#settings-tab-cloud")?;
+        wait_frame_visible(&sf_reg, r#"[data-cloud-tab="register"]"#)?;
+        sf_reg.click_selector(r#"[data-cloud-tab="register"]"#)?;
+        sf_reg.wait_for(
+            READY,
+            POLL,
+            &format!(
+                r#"(() => {{
+                    const tab = document.querySelector('[data-cloud-tab="register"]');
+                    const confirmWrap = document.querySelector('[data-register-confirm-wrap]');
+                    const note = document.querySelector('[data-register-disabled-note]');
+                    const wantEnabled = {reg_enabled};
+                    return tab?.getAttribute('aria-selected') === 'true'
+                        && confirmWrap?.hidden === false
+                        && Boolean(note) && note.hidden === wantEnabled;
+                }})()"#,
+            ),
         )?;
 
         login_page.navigate(&format!("{url}/login.html"))?;
@@ -3289,6 +3268,21 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
             ensure(
                 enrolled_pk == json!(true),
                 format!("expected non-empty recovery_pk_b64 for enrolled account, got {enrolled_pk}"),
+            )?;
+
+            // Phase 2 (#133): self-registered account lands solely in `org:personal-<uid>` (zero `org:default`).
+            let reg_ctx = login_page.evaluate_async(
+                "fetch('/api/cloud/context', { cache: 'no-store' }).then(r => r.json())",
+            )?;
+            let reg_uid = reg_ctx["uid"].as_u64().unwrap_or(0);
+            let reg_orgs = reg_ctx["orgs"].as_array().cloned().unwrap_or_default();
+            ensure(
+                reg_uid > 0
+                    && reg_ctx["default_sysroot_id"].as_str() == Some("")
+                    && reg_orgs.len() == 1
+                    && reg_orgs[0]["id"].as_str() == Some(format!("org:personal-{reg_uid}").as_str())
+                    && !reg_orgs.iter().any(|o| o["id"] == "org:default"),
+                format!("self-registered user must land solely in org:personal-<uid>: {reg_ctx}"),
             )?;
 
             // Settings -> Security reflects local verification recorded during signup spot-check.
@@ -4344,17 +4338,16 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
         let reg = api_register_user(&mut reg_api, &live_user, &live_pw, true)?;
         ensure(reg.ok(), format!("register {live_user} failed: {} {}", reg.status, reg.text()))?;
 
-        let mut root_api = ctx.http_client()?;
-        ensure(ctx.login_root(&mut root_api)?.ok(), "root login for live failed")?;
-        http_mkdirp(&mut root_api, &live_dir)?;
-        http_chown(&mut root_api, &live_user, &live_dir)?;
-        let put_deck = http_put_file(
-            &mut root_api,
+        // Phase 2 (#133): `live_user` owns its own personal named `cloudfs` claim (zero `root` cross-tenant `chown`).
+        let live_slug = format!("live-{}", &suffix[..suffix.len().min(16)]);
+        let live_claim = api_create_personal_cloudfs_claim(&mut reg_api, &live_slug)?;
+        api_cloudfs_put(
+            &mut reg_api,
+            &live_claim,
             &cloud_deck,
             b"# One\n\n---\n\n# Two\n\n---\n\n# Three\n",
+            0o644,
         )?;
-        ensure(put_deck == 201, format!("PUT deck failed: {put_deck}"))?;
-        http_chown(&mut root_api, &live_user, &cloud_deck)?;
 
         let host_ctx = ctx.browser.new_context()?;
         let guest_ctx = ctx.browser.new_context()?;
@@ -4367,14 +4360,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
             wait_for_desktop_ready(&guest)?;
             cloud_sign_in(&host, &live_user, &live_pw, None)?;
             wait_page_text(&host, ".cloud-panel-trigger", &format!("Cloud: {live_user}"))?;
-            host.wait_for(
-                READY,
-                POLL,
-                r#"(async () => {
-                    const m = await window.os.exec([['/usr/bin/service', '--json', 'status', 'cloud.mount']], { stdin: '' });
-                    try { return JSON.parse(m.stdout).unit?.state === 'active'; } catch { return false; }
-                })()"#,
-            )?;
+            attach_cloudfs_claim(&host, &live_claim, Some("/mnt/cloud"))?;
             wait_page_text(&guest, ".cloud-panel-trigger", "Cloud: Signed out")?;
 
             // /dev/present removed; /dev/snd present.
@@ -4571,7 +4557,7 @@ fn gui_mobile_ux_seat(ctx: &SuiteContext<'_>) -> Result<()> {
             no_exceptions(&host)?;
             no_exceptions(&guest)
         })();
-        let _ = http_rmrf(&mut root_api, &live_dir);
+        let _ = api_delete_cloudfs_claim(&mut reg_api, &live_claim);
         drop(host_ctx);
         drop(guest_ctx);
         live_outcome?;

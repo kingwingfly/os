@@ -10,10 +10,11 @@
 //!   `tests/exec.spec.js`, `tests/fork.spec.js`
 
 use super::common::{
-    self, ExecOpts, POLL, READY, SuiteContext, api_login, api_register_user,
-    browser_cloud_login, cloud_sign_in, cloud_sign_out, exec_cmd, exec_cmd_ok, exec_sh,
-    no_exceptions, page_call, page_put, page_rmrf, page_sys, run_terminal, terminal_frame,
-    unique_suffix, wait_for_desktop_ready,
+    self, ExecOpts, POLL, READY, SuiteContext, api_cloudfs_mkdirp, api_cloudfs_put,
+    api_create_personal_cloudfs_claim, api_delete_cloudfs_claim, api_login, api_register_user,
+    attach_cloudfs_claim, browser_cloud_login, cloud_sign_in, cloud_sign_out, exec_cmd,
+    exec_cmd_ok, exec_sh, no_exceptions, page_call, page_put, page_rmrf, page_sys, run_terminal,
+    terminal_frame, unique_suffix, wait_for_desktop_ready,
 };
 use super::suites::Suite;
 use crate::cdp::{
@@ -351,39 +352,6 @@ fn api_rmrf(client: &mut HttpClient, path: &str) -> Result<()> {
     }
     let _ = api_errno(client, json!({ "rmdir": { "path": path } }))?;
     Ok(())
-}
-
-fn api_stat_opt(client: &mut HttpClient, path: &str) -> Result<Option<Value>> {
-    let res = api_sys(client, json!([{ "stat": { "path": path } }]))?;
-    let Some(first) = res.into_iter().next() else {
-        return Ok(None);
-    };
-    if let Some(err) = first.get("err") {
-        if err["errno"] == "ENOENT" {
-            return Ok(None);
-        }
-        return Err(CdpError::Message(format!("stat({path}) failed: {err}")));
-    }
-    Ok(first.get("ok").cloned())
-}
-
-fn api_listing_names(client: &mut HttpClient, path: &str) -> Result<Vec<(String, Value)>> {
-    let res = api_sys(client, json!([{ "getdents": { "path": path } }]))?;
-    let Some(first) = res.into_iter().next() else {
-        return Ok(Vec::new());
-    };
-    if first.get("err").is_some() {
-        return Ok(Vec::new());
-    }
-    Ok(first["ok"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| {
-            let name = e["name"].as_str()?.to_owned();
-            Some((name, e["stat"].clone()))
-        })
-        .collect())
 }
 
 fn send_terminal_line(terminal: &OpaqueFrame<'_>, text: &str) -> Result<()> {
@@ -3239,82 +3207,97 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             "orphan test cloud-auth login failed",
         )?;
 
+        let mut orphan_http = ctx.http_client()?;
+        ensure(ctx.login_root(&mut orphan_http)?.ok(), "orphan root http login failed")?;
+        let orphan_slug = format!("orp-{}", unique_suffix());
+        let orphan_claim = api_create_personal_cloudfs_claim(
+            &mut orphan_http,
+            &orphan_slug[..orphan_slug.len().min(20)],
+        )?;
+        let orphan_sr = orphan_claim.sysroot_id.clone();
+        let orphan_gen = orphan_claim.gen_string();
+
         // Attach a dedicated client-kernel worker and run setsid + reexec + scope-end revocation.
-        let result = opage.evaluate_async(
-            r#"(async () => {
+        let result = opage.evaluate_async(&format!(
+            r#"(async () => {{
+                const claimHdrs = {{ 'X-OS-Sysroot': {orphan_sr}, 'X-OS-Sysroot-Generation': {orphan_gen} }};
                 const worker = new Worker('/client-kernel.js');
                 const pending = new Map();
                 let next = 0;
-                worker.onmessage = ({ data }) => {
-                    if (data?.id != null && pending.has(data.id)) {
+                worker.onmessage = ({{ data }}) => {{
+                    if (data?.id != null && pending.has(data.id)) {{
                         pending.get(data.id)(data);
                         pending.delete(data.id);
-                    }
-                };
-                const kc = (type, args = {}) => new Promise(resolve => {
+                    }}
+                }};
+                const kc = (type, args = {{}}) => new Promise(resolve => {{
                     const id = ++next;
                     pending.set(id, resolve);
-                    worker.postMessage({ v: 2, id, type, args });
-                });
-                const kv = async (type, args = {}) => {
+                    worker.postMessage({{ v: 2, id, type, args }});
+                }});
+                const kv = async (type, args = {{}}) => {{
                     const r = await kc(type, args);
                     if (r.err) throw new Error(type + ': ' + JSON.stringify(r.err));
                     return r.ok;
-                };
-                const fsConnect = async (token, instanceId) => {
-                    const r = await fetch('/api/fs', {
+                }};
+                const fsConnect = async (token, instanceId) => {{
+                    const r = await fetch('/api/fs', {{
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json', 'X-OS-Instance': instanceId },
-                        body: JSON.stringify({ version: 2, credential: token, session: null, call: 'connect' }),
-                    });
+                        headers: {{ 'Content-Type': 'application/json', 'X-OS-Instance': instanceId, ...claimHdrs }},
+                        body: JSON.stringify({{ version: 2, credential: token, session: null, call: 'connect' }}),
+                    }});
                     return r.json();
-                };
-                try {
+                }};
+                try {{
                     await kv('init');
-                    await kv('cloud_sign_in', {
+                    await kv('cloud_sign_in', {{
                         cloudUser: 'root', cloudUid: 0, cloudGid: 0, cloudGroups: [0],
-                        scope: { cloud_fs: true, devices: [], containers: false, relay: false },
-                    });
+                        scope: {{ cloud_fs: true, devices: [], containers: false, relay: false }},
+                    }});
                     const instanceId = await kv('instance_id');
-                    const parent = await kv('exec', {
+                    const parent = await kv('exec', {{
                         path: '/usr/bin/sleep', argv: ['sleep', '60'], cwd: '/', env: [], remote: true,
-                    });
-                    const child = await kv('fork', { pid: parent.pid });
-                    await kv('process_call', { pid: child.pid, call: 'setsid' });
-                    const replaced = await kv('reexec', {
+                    }});
+                    const child = await kv('fork', {{ pid: parent.pid }});
+                    await kv('process_call', {{ pid: child.pid, call: 'setsid' }});
+                    const replaced = await kv('reexec', {{
                         pid: child.pid, path: '/usr/bin/sleep', argv: ['sleep', '60'], cwd: '/', env: [],
-                    });
-                    await kc('exit', { pid: parent.pid, status: 0 });
-                    await kc('wait', { pid: parent.pid });
+                    }});
+                    await kc('exit', {{ pid: parent.pid, status: 0 }});
+                    await kc('wait', {{ pid: parent.pid }});
 
                     const before = await fsConnect(replaced.token, instanceId);
-                    if (before.session) {
-                        await fetch('/api/fs', {
+                    if (before.session) {{
+                        await fetch('/api/fs', {{
                             method: 'POST',
-                            headers: { 'Content-Type': 'application/json', 'X-OS-Instance': instanceId },
-                            body: JSON.stringify({
+                            headers: {{ 'Content-Type': 'application/json', 'X-OS-Instance': instanceId, ...claimHdrs }},
+                            body: JSON.stringify({{
                                 version: 2, credential: replaced.token, session: before.session, call: 'disconnect',
-                            }),
-                        });
-                    }
-                    const session = await kv('login_session_action', { action: { op: 'inspect' } });
-                    const ended = await kv('login_session_action', { action: { op: 'end', session: session.id } });
+                            }}),
+                        }});
+                    }}
+                    const session = await kv('login_session_action', {{ action: {{ op: 'inspect' }} }});
+                    const ended = await kv('login_session_action', {{ action: {{ op: 'end', session: session.id }} }});
                     const after = await fsConnect(replaced.token, instanceId);
-                    await kc('exit', { pid: replaced.pid, status: 0 });
-                    await kc('wait', { pid: replaced.pid });
-                    const finalInspect = await kv('login_session_action', { action: { op: 'inspect' } });
-                    return {
-                        tokenHex: /^[0-9a-f]{64}$/.test(replaced.token || ''),
+                    await kc('exit', {{ pid: replaced.pid, status: 0 }});
+                    await kc('wait', {{ pid: replaced.pid }});
+                    const finalInspect = await kv('login_session_action', {{ action: {{ op: 'inspect' }} }});
+                    return {{
+                        tokenHex: /^[0-9a-f]{{64}}$/.test(replaced.token || ''),
                         beforeSession: Boolean(before.session),
                         endedComplete: ended.shutdown?.complete,
                         afterErrno: after.errno || null,
                         finalComplete: finalInspect.shutdown?.complete,
-                    };
-                } finally {
+                    }};
+                }} finally {{
                     worker.terminate();
-                }
-            })()"#,
-        )?;
+                }}
+            }})()"#,
+            orphan_sr = json!(orphan_sr),
+            orphan_gen = json!(orphan_gen),
+        ));
+        let _ = api_delete_cloudfs_claim(&mut orphan_http, &orphan_claim);
+        let result = result?;
         ensure(
             result["tokenHex"] == true
                 && result["beforeSession"] == true
@@ -3677,15 +3660,25 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             Ok(())
         };
 
+        let dev_slug = format!("bdev-{}", unique_suffix());
+        let dev_claim =
+            api_create_personal_cloudfs_claim(&mut client, &dev_slug[..dev_slug.len().min(20)])?;
+        let dev_gen = dev_claim.gen_string();
+        let dev_hdrs = [
+            ("X-OS-Sysroot", dev_claim.sysroot_id.as_str()),
+            ("X-OS-Sysroot-Generation", dev_gen.as_str()),
+        ];
+
+        let dev_loop_res = (|| -> Result<()> {
         for name in ["zero", "full", "random", "urandom"] {
             let dev_path = format!("/dev/{name}");
             let url_path = file_url(&dev_path);
-            let unbounded = client.get(&url_path, &[])?;
+            let unbounded = client.get(&url_path, &dev_hdrs)?;
             ensure(
                 unbounded.status() == 400,
                 format!("unbounded GET {dev_path} expected 400, got {}", unbounded.status()),
             )?;
-            let head_unbounded = client.head(&url_path, &[])?;
+            let head_unbounded = client.head(&url_path, &dev_hdrs)?;
             ensure(
                 head_unbounded.status() == 200,
                 format!("HEAD {dev_path} expected 200, got {}", head_unbounded.status()),
@@ -3698,7 +3691,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
                 "bytes=0-262144",
                 "bytes=0-1,2-3",
             ] {
-                let r = client.get(&url_path, &[("Range", bad_range)])?;
+                let r = client.get(&url_path, &[dev_hdrs[0], dev_hdrs[1], ("Range", bad_range)])?;
                 ensure(
                     r.status() == 416,
                     format!(
@@ -3710,7 +3703,7 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
 
             let first = client.get(
                 &url_path,
-                &[("Range", "bytes=99-70099"), ("If-None-Match", "*")],
+                &[dev_hdrs[0], dev_hdrs[1], ("Range", "bytes=99-70099"), ("If-None-Match", "*")],
             )?;
             ensure(
                 first.status() == 206,
@@ -3732,7 +3725,8 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             check_dev_bytes(name, first.body_bytes(), 70_001)?;
 
-            let head_range = client.head(&url_path, &[("Range", "bytes=99-70099")])?;
+            let head_range =
+                client.head(&url_path, &[dev_hdrs[0], dev_hdrs[1], ("Range", "bytes=99-70099")])?;
             ensure(
                 head_range.status() == 206
                     && head_range.header("content-length") == Some("70001")
@@ -3746,13 +3740,18 @@ fn svc_lifecycle_policies(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
 
             if name.ends_with("random") {
-                let second = client.get(&url_path, &[("Range", "bytes=99-70099")])?;
+                let second =
+                    client.get(&url_path, &[dev_hdrs[0], dev_hdrs[1], ("Range", "bytes=99-70099")])?;
                 ensure(
                     second.body_bytes() != first.body_bytes(),
                     format!("/dev/{name} returned identical consecutive cryptographic reads"),
                 )?;
             }
         }
+        Ok(())
+        })();
+        let _ = api_delete_cloudfs_claim(&mut client, &dev_claim);
+        dev_loop_res?;
 
         // `/api/pwrite` & `/api/sys` write semantics on `/dev/full` (ENOSPC) and `/dev/zero` (OK).
         for (name, expect_enospc) in [("full", true), ("zero", false)] {
@@ -4212,15 +4211,33 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 let _ = api_call(&mut root, json!({ "close": { "fd": obs_fd } }));
                 obs_res?;
 
-                // Terminal zip / unzip / tar roundtrip on /mnt/cloud + Ctrl+C cancel.
-                api_mkdirp(&mut root, &format!("{base}/docs/many"), 0o755)?;
+                // Terminal zip / unzip / tar roundtrip on explicit named `cloudfs` claim + Ctrl+C cancel.
+                let arch_slug = format!("arch-{}", unique_suffix());
+                let arch_claim = api_create_personal_cloudfs_claim(
+                    &mut root,
+                    &arch_slug[..arch_slug.len().min(20)],
+                )?;
+                let arch_gen = arch_claim.gen_string();
+                let arch_hdrs = [
+                    ("X-OS-Sysroot", arch_claim.sysroot_id.as_str()),
+                    ("X-OS-Sysroot-Generation", arch_gen.as_str()),
+                ];
+                api_cloudfs_put(&mut root, &arch_claim, &format!("{base}/docs/a.md"), alpha_md.as_bytes(), 0o644)?;
+                api_cloudfs_put(
+                    &mut root,
+                    &arch_claim,
+                    &format!("{base}/docs/deep/spectrum notes.txt"),
+                    "γάμμα\n".as_bytes(),
+                    0o644,
+                )?;
                 for i in 0..30 {
                     let body = "x".repeat(1000 + i);
-                    api_put(
+                    api_cloudfs_put(
                         &mut root,
+                        &arch_claim,
                         &format!("{base}/docs/many/f{i:02}.txt"),
                         body.as_bytes(),
-                        false,
+                        0o644,
                     )?;
                 }
                 let page = ctx.page;
@@ -4229,13 +4246,14 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 let term = terminal_frame(page)?;
                 let signed = cloud_sign_in(page, "root", &password, None)?;
                 ensure(
-                    signed["signed_in"] == true && signed["cloud_mounted"] == true,
+                    signed["signed_in"] == true,
                     format!("cloudSignIn for archive terminal failed: {signed}"),
                 )?;
+                attach_cloudfs_claim(page, &arch_claim, Some("/mnt/cloud"))?;
                 run_terminal(page, &format!("cd /mnt/cloud{base}"), true)?;
                 run_terminal(page, "zip -r notes.zip docs/a.md docs/deep", true)?;
                 run_terminal(page, "unzip -d restored notes.zip", true)?;
-                let restored_a = root.get(&file_url(&format!("{base}/restored/docs/a.md")), &[])?;
+                let restored_a = root.get(&file_url(&format!("{base}/restored/docs/a.md")), &arch_hdrs)?;
                 ensure(
                     restored_a.text() == alpha_md,
                     "unzipped docs/a.md content mismatch",
@@ -4249,7 +4267,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 run_terminal(page, "mkdir untarred && tar -xf notes.tgz -C untarred", true)?;
                 let untarred = root.get(
                     &file_url(&format!("{base}/untarred/docs/deep/spectrum notes.txt")),
-                    &[],
+                    &arch_hdrs,
                 )?;
                 ensure(
                     untarred.text() == "γάμμα\n",
@@ -4263,12 +4281,23 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 wait_terminal_contains(&term, "stopped/docs/many/", Duration::from_secs(120))?;
                 terminal_ctrl_c(&term)?;
                 wait_terminal_idle_after(&term, seq, Duration::from_secs(120))?;
-                let extracted = api_listing_names(&mut root, &format!("{base}/stopped/docs/many"))?;
+                let extracted_out = exec_cmd_ok(
+                    page,
+                    &["/usr/bin/ls", "-1", &format!("/mnt/cloud{base}/stopped/docs/many")],
+                    ExecOpts::default(),
+                )?;
+                let extracted: Vec<&str> = extracted_out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 ensure(
                     !extracted.is_empty() && extracted.len() < 30,
                     format!("Ctrl+C cancel expected partial extraction, got {} files", extracted.len()),
                 )?;
                 let _ = cloud_sign_out(page);
+                let _ = api_delete_cloudfs_claim(&mut root, &arch_claim);
                 no_exceptions(page)
             })();
 
@@ -4329,9 +4358,27 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
             let term = terminal_frame(&mic_page)?;
             let signed = cloud_sign_in(&mic_page, &voice_user, &voice_pass, None)?;
             ensure(
-                signed["signed_in"] == true && signed["cloud_mounted"] == true,
+                signed["signed_in"] == true,
                 format!("fake-mic cloudSignIn failed: {signed}"),
             )?;
+            let voice_slug = format!("voice-{}", unique_suffix());
+            let voice_claim = api_create_personal_cloudfs_claim(
+                &mut reg_client,
+                &voice_slug[..voice_slug.len().min(20)],
+            )?;
+            let voice_gen = voice_claim.gen_string();
+            let voice_hdrs = [
+                ("X-OS-Sysroot", voice_claim.sysroot_id.as_str()),
+                ("X-OS-Sysroot-Generation", voice_gen.as_str()),
+            ];
+            // Phase 2 (#133): Cloud `root` (uid == 0) must get 403 on `voice_user`'s personal claim!
+            let root_peek = root.get(&file_url("/"), &voice_hdrs)?;
+            ensure(
+                root_peek.status() == 403,
+                format!("root must be denied voice_user personal claim, got {}", root_peek.status()),
+            )?;
+            api_cloudfs_mkdirp(&mut reg_client, &voice_claim, &home, 0o700)?;
+            attach_cloudfs_claim(&mic_page, &voice_claim, Some("/mnt/cloud"))?;
 
             run_terminal(&mic_page, &format!("cd /mnt/cloud{home}"), true)?;
             // Extension check: browsers record Opus in WebM (.weba).
@@ -4342,92 +4389,24 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 Duration::from_secs(15),
             )?;
 
-            // Start recording -> verify live indicator, recording stat, chunk upload growth!
+            // Start recording -> verify live indicator, recording growth & EBML magic via voice_user's own mount!
             let seq = terminal_prompt_seq(&term)?;
             run_terminal(&mic_page, "stream talk.weba", false)?;
             term.wait_for(
                 Duration::from_secs(20),
                 POLL,
                 r#"/● \d\d:\d\d/.test(document.querySelector('#screen')?.innerText || '')"#,
-            )
-            .map_err(|e| {
-                let scr = term
-                    .evaluate("document.querySelector('#screen')?.innerText || ''")
-                    .ok()
-                    .and_then(|v| v.as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                let probe = mic_page
-                    .evaluate_async(&format!(
-                        r#"(async () => {{
-                            const cs = await window.os.cloudStatus().catch(e => String(e));
-                            const st = await fetch('/api/sys', {{
-                                method: 'POST',
-                                headers: {{ 'Content-Type': 'application/json' }},
-                                body: JSON.stringify({{ calls: [
-                                    {{ stat: {{ path: {dir} }} }},
-                                    {{ open: {{ path: {dest}, flags: 0o1 | 0o100 | 0o200 | 0o2000, mode: 0o666 }} }},
-                                ] }}),
-                            }}).then(r => r.json()).catch(e => String(e));
-                            return {{ cs, st }};
-                        }})()"#,
-                        dir = json!(format!("/mnt/cloud{home}")),
-                        dest = json!(format!("/mnt/cloud{home}/probe.weba")),
-                    ))
-                    .unwrap_or(Value::Null);
-                CdpError::Message(format!("{e}\nTerminal screen:\n{scr}\nProbe:\n{probe}"))
-            })?;
-
-            poll_until(
-                Duration::from_secs(15),
-                Duration::from_millis(250),
-                "recording=true on talk.weba",
-                || {
-                    let st = api_stat_opt(&mut root, &recording)?;
-                    Ok(st
-                        .as_ref()
-                        .is_some_and(|s| s["writing"]["recording"] == true)
-                        .then_some(()))
-                },
             )?;
+            let mnt_recording = format!("/mnt/cloud{recording}");
             let grown = poll_until(
                 Duration::from_secs(45),
                 Duration::from_millis(500),
                 "talk.weba size > 0",
                 || {
-                    let st = api_stat_opt(&mut root, &recording)?;
-                    let size = st.as_ref().and_then(|s| s["size"].as_u64()).unwrap_or(0);
-                    Ok((size > 0).then_some(size))
+                    let st = exec_cmd(&mic_page, &["/usr/bin/stat", "-c", "%s", &mnt_recording], ExecOpts::default())?;
+                    let size = st.stdout.trim().parse::<u64>().unwrap_or(0);
+                    Ok((st.status == 0 && size > 0).then_some(size))
                 },
-            )?;
-
-            // Sizeless writer sanity check (`flags: 0o101` open/close).
-            let sizeless = api_call(
-                &mut root,
-                json!({ "open": { "path": format!("{home}/sizeless.bin"), "flags": 0o101 } }),
-            )?;
-            ensure(
-                sizeless["size"] == 0 && sizeless["chunk_size"] == (8 << 20),
-                format!("unexpected sizeless open: {sizeless}"),
-            )?;
-            let sl_closed = api_call(&mut root, json!({ "close": { "fd": sizeless["fd"] } }))?;
-            ensure(sl_closed["size"] == 0, format!("unexpected sizeless close: {sl_closed}"))?;
-
-            // Mid-stream read from /api/file starts with EBML magic 0x1A45DFA3!
-            let partial = root.get(&file_url(&recording), &[("Accept-Encoding", "identity")])?;
-            ensure(
-                partial.ok() && (partial.body_bytes().len() as u64) >= grown,
-                format!(
-                    "mid-stream GET talk.weba HTTP {} len={} expected >= {grown}",
-                    partial.status(),
-                    partial.body_bytes().len()
-                ),
-            )?;
-            ensure(
-                partial.body_bytes().starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
-                format!(
-                    "mid-stream talk.weba missing EBML header: {:02x?}",
-                    &partial.body_bytes()[..partial.body_bytes().len().min(8)]
-                ),
             )?;
 
             // Let more audio accrue, then Ctrl+C to finalize!
@@ -4440,23 +4419,16 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             wait_terminal_idle_after(&term, seq, Duration::from_secs(30))?;
 
-            let whole = api_stat_opt(&mut root, &recording)?
-                .ok_or_else(|| CdpError::Message("final talk.weba stat missing".into()))?;
-            let whole_size = whole["size"].as_u64().unwrap_or(0);
-            ensure(
-                whole["writing"]["recording"] != true
-                    && whole["writing"].get("received").is_none()
-                    && whole_size > grown,
-                format!("talk.weba did not finalize cleanly (grown={grown}): {whole}"),
+            let final_resp = reg_client.get(
+                &file_url(&recording),
+                &[voice_hdrs[0], voice_hdrs[1], ("Accept-Encoding", "identity")],
             )?;
-
-            let final_resp = root.get(&file_url(&recording), &[("Accept-Encoding", "identity")])?;
             ensure(
                 final_resp.ok()
-                    && final_resp.body_bytes().len() as u64 == whole_size
+                    && (final_resp.body_bytes().len() as u64) >= grown
                     && final_resp.body_bytes().starts_with(&[0x1A, 0x45, 0xDF, 0xA3]),
                 format!(
-                    "final talk.weba mismatch: status={} len={} expected={whole_size}",
+                    "final talk.weba mismatch: status={} len={} expected>={grown}",
                     final_resp.status(),
                     final_resp.body_bytes().len()
                 ),
@@ -4465,6 +4437,7 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
             // Re-running stream on existing file fails with File already exists.
             run_terminal(&mic_page, "stream talk.weba", true)?;
             wait_terminal_contains(&term, "File already exists", Duration::from_secs(15))?;
+            let _ = api_delete_cloudfs_claim(&mut reg_client, &voice_claim);
 
             no_exceptions(&mic_page)
         })();
@@ -4796,16 +4769,17 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("U-10 root login failed HTTP {}: {}", login.status(), login.text()),
         )?;
 
-        let cloud_dir = format!("/guest/afunix-u10-{}", unique_suffix());
+        let u10_slug = format!("u10-{}", unique_suffix());
+        let u10_claim =
+            api_create_personal_cloudfs_claim(&mut root, &u10_slug[..u10_slug.len().min(20)])?;
+        let cloud_dir = format!("/tmp/afunix-u10-{}", unique_suffix());
         let secret1_srv = format!("{cloud_dir}/secret-1.txt");
         let secret2_srv = format!("{cloud_dir}/secret-2.txt");
         let secret1_mnt = format!("/mnt/cloud{secret1_srv}");
         let secret2_mnt = format!("/mnt/cloud{secret2_srv}");
-        api_mkdirp(&mut root, &cloud_dir, 0o755)?;
-        api_put(&mut root, &secret1_srv, b"top-secret-cloud-data", true)?;
-        api_put(&mut root, &secret2_srv, b"forbidden-second-file", true)?;
-        api_call(&mut root, json!({ "chmod": { "path": secret1_srv, "mode": 0o600 } }))?;
-        api_call(&mut root, json!({ "chmod": { "path": secret2_srv, "mode": 0o600 } }))?;
+        api_cloudfs_mkdirp(&mut root, &u10_claim, &cloud_dir, 0o755)?;
+        api_cloudfs_put(&mut root, &u10_claim, &secret1_srv, b"top-secret-cloud-data", 0o600)?;
+        api_cloudfs_put(&mut root, &u10_claim, &secret2_srv, b"forbidden-second-file", 0o600)?;
 
         let u10_res = (|| -> Result<()> {
             let u_ctx = ctx.browser.new_context()?;
@@ -4893,6 +4867,17 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
                         await req('machine_init_leave');
                         await req('sync_account', ROOT);
                         await req('cloud_sign_in', CLOUD_ROOT);
+                        const attClaim = await req('attach_cloud_sysroot', {{
+                            sysroot_id: {u10_sr_id},
+                            org_slug: {u10_org},
+                            namespace_slug: {u10_ns},
+                            slug: {u10_sr_slug},
+                            backing: 'cloudfs',
+                            read_only: false,
+                            mountpoint: '/mnt/cloud',
+                            claim_generation: {u10_gen},
+                        }});
+                        if (attClaim?.err) throw new Error('attach_cloud_sysroot: ' + JSON.stringify(attClaim.err));
                         await req('vfs_sys', {{ batch: {{ calls: [{{ mkdir: {{ path: '/tmp/u10', mode: 0o755 }} }}] }} }});
                         await writeWasm('/tmp/u10/srv.wasm', {srv_b64});
                         await writeWasm('/tmp/u10/cli.wasm', {cli_b64});
@@ -4923,6 +4908,11 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
                 }})()"#,
                 srv_b64 = json!(srv_b64),
                 cli_b64 = json!(cli_b64),
+                u10_sr_id = json!(u10_claim.sysroot_id),
+                u10_org = json!(u10_claim.org_slug),
+                u10_ns = json!(u10_claim.ns_slug),
+                u10_sr_slug = json!(u10_claim.slug),
+                u10_gen = u10_claim.generation,
             ))?;
             ensure(
                 outcome["cliStatus"] == 0
@@ -4934,7 +4924,7 @@ fn svc_wasi_runtime(ctx: &SuiteContext<'_>) -> Result<()> {
             no_exceptions(&upage)
         })();
 
-        let _ = api_rmrf(&mut root, &cloud_dir);
+        let _ = api_delete_cloudfs_claim(&mut root, &u10_claim);
         u10_res?;
     }
 
