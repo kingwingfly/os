@@ -81,6 +81,36 @@ export function installDesktopCompatBridge({
   let sessionEpoch = 0;
   let bootSeq = 0;
   let restartingGraphical = false;
+  let powerActionInFlight = false;
+  let systemPoweredOff = false;
+  let reloadScheduled = false;
+
+  function reloadPageForReboot(openBootMenu) {
+    if (reloadScheduled) return;
+    reloadScheduled = true;
+    const wantBootMenu = Boolean(openBootMenu);
+    let storedMenuFlag = false;
+    if (wantBootMenu) {
+      try {
+        sessionStorage.setItem('os-open-boot-menu', '1');
+        storedMenuFlag = sessionStorage.getItem('os-open-boot-menu') === '1';
+      } catch {}
+    }
+    try {
+      const url = new URL(window.location.href);
+      if (wantBootMenu && !storedMenuFlag) {
+        url.searchParams.set('boot_menu', '1');
+        window.location.assign(url.toString());
+        return;
+      }
+      if (!wantBootMenu && url.searchParams.has('boot_menu')) {
+        url.searchParams.delete('boot_menu');
+        window.location.replace(url.toString());
+        return;
+      }
+    } catch {}
+    window.location.reload();
+  }
   const bootPendingApps = new Set();
   const pendingAppLaunches = new Map();
   const optimisticLaunchingApps = new Map(); // appId -> { label, timer }
@@ -1286,7 +1316,9 @@ export function installDesktopCompatBridge({
         callbacks.onGreeterModal?.(false);
       }
       adapter?.display(cmd);
-      if (wasActive && !restartingGraphical) callbacks.onGraphicalEnded?.(true);
+      if (wasActive && !restartingGraphical && !powerActionInFlight && !systemPoweredOff) {
+        callbacks.onGraphicalEnded?.(true);
+      }
       return;
     }
     if (cmd.op === 'shell_state') {
@@ -1650,13 +1682,15 @@ export function installDesktopCompatBridge({
       }
       port.on('gui-display', handleDisplayCmd);
       port.on('system-reboot', info => {
-        if (info?.bootMenu) {
-          try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
-        }
-        window.location.reload();
+        powerActionInFlight = false;
+        desktopActive = false;
+        reloadPageForReboot(Boolean(info?.bootMenu));
       });
       port.on('system-poweroff', () => {
+        powerActionInFlight = false;
+        systemPoweredOff = true;
         desktopActive = false;
+        dismissOneTimeSecretDialogs();
         callbacks.onGraphicalEnded?.(false);
         callbacks.onSystemPoweroff?.(true);
       });
@@ -1753,28 +1787,46 @@ export function installDesktopCompatBridge({
       return bootPromise;
     },
     async rebootSystem(openBootMenu = false) {
-      if (!port) {
+      const activePort = port ?? kernelPort();
+      if (!activePort) {
         throw new Error('Kernel connection is unavailable for ordered reboot.');
       }
-      const res = await port.request('system_power_action', {
-        action: 'reboot',
-        bootMenu: Boolean(openBootMenu),
-      });
-      if (!res?.ok || res?.clean === false) {
-        throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
+      port = activePort;
+      powerActionInFlight = true;
+      try {
+        const res = await activePort.request('system_power_action', {
+          action: 'reboot',
+          bootMenu: Boolean(openBootMenu),
+        });
+        if (!res?.ok || res?.clean === false) {
+          throw new Error(res?.detail || 'Ordered reboot did not complete cleanly.');
+        }
+        desktopActive = false;
+        reloadPageForReboot(Boolean(openBootMenu || res?.bootMenu));
+      } catch (err) {
+        powerActionInFlight = false;
+        throw err;
       }
-      if (openBootMenu) {
-        try { sessionStorage.setItem('os-open-boot-menu', '1'); } catch {}
-      }
-      window.location.reload();
     },
     async poweroffSystem() {
-      if (port) {
-        await port.request('system_power_action', { action: 'poweroff' });
+      powerActionInFlight = true;
+      try {
+        const activePort = port ?? (window.crossOriginIsolated ? kernelPort() : null);
+        if (activePort) {
+          port = activePort;
+          const res = await activePort.request('system_power_action', { action: 'poweroff' });
+          if (res && (!res.ok || res.clean === false)) {
+            throw new Error(res.detail || 'Ordered poweroff did not complete cleanly.');
+          }
+        }
+        systemPoweredOff = true;
+        desktopActive = false;
+        dismissOneTimeSecretDialogs();
+        callbacks.onGraphicalEnded?.(false);
+        callbacks.onSystemPoweroff?.(true);
+      } finally {
+        powerActionInFlight = false;
       }
-      desktopActive = false;
-      callbacks.onGraphicalEnded?.(false);
-      callbacks.onSystemPoweroff?.(true);
     },
     async greeterStatus() {
       if (!port) return { username: 'user', uid: 1000, has_password: false, accounts: [] };

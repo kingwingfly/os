@@ -186,7 +186,18 @@ if (IS_WORKER) {
           await kernel.proc_utimensat(args.pid, args.dirfd, args.path, enc(args.atime), enc(args.mtime), args.follow !== false);
           return null;
         }
-        case 'proc_sys': return JSON.parse(await kernel.proc_sys(args.pid, typeof args.batch === 'string' ? args.batch : JSON.stringify(args.batch)));
+        case 'proc_sys': {
+          const batchStr = typeof args.batch === 'string' ? args.batch : JSON.stringify(args.batch);
+          const res = JSON.parse(await kernel.proc_sys(args.pid, batchStr));
+          if (batchStr.includes('"kill"') && executorMod?.reconcile) {
+            setTimeout(() => {
+              void Promise.resolve(executorMod.reconcile())
+                .then(() => executorMod.reconcile())
+                .catch(() => {});
+            }, 0);
+          }
+          return res;
+        }
         case 'kfd_read': return await kernel.kfd_read(args.pid, args.kfd, args.len);
         case 'kfd_write': return await kernel.kfd_write(args.pid, args.kfd, args.data instanceof Uint8Array ? args.data : new Uint8Array(args.data));
         case 'kfd_pread': return await kernel.kfd_pread(args.pid, args.kfd, args.len, BigInt(args.offset ?? 0));
@@ -832,8 +843,30 @@ function el(tag, attrs = {}, ...children) {
   return node;
 }
 
+function resolveConsoleTheme() {
+  try {
+    const stored = localStorage.getItem('os-theme');
+    if (stored === 'dark' || stored === 'light') return stored;
+  } catch {}
+  try {
+    if (window.matchMedia?.('(prefers-color-scheme: dark)').matches) return 'dark';
+  } catch {}
+  return document.documentElement?.dataset?.theme === 'dark' ? 'dark' : 'light';
+}
+
+function applyConsoleTheme(next, { persist = false } = {}) {
+  const normalized = next === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = normalized;
+  if (persist) {
+    try { localStorage.setItem('os-theme', normalized); } catch {}
+    window.dispatchEvent(new CustomEvent('os:theme', { detail: normalized }));
+  }
+  return normalized;
+}
+
 async function runStandaloneOfflineBoot(params) {
   document.title = 'Standalone Console · OS';
+  let currentTheme = applyConsoleTheme(resolveConsoleTheme(), { persist: false });
   const app = document.getElementById('app');
   app.removeAttribute('data-attached-console');
   app.setAttribute('data-standalone-console', '1');
@@ -971,6 +1004,17 @@ async function runStandaloneOfflineBoot(params) {
     }
 
     const actions = el('div', { className: 'standalone-actions' });
+    actions.append(el('button', {
+      className: 'standalone-btn',
+      type: 'button',
+      'data-stage0-theme-toggle': '1',
+      'aria-label': `Switch to ${currentTheme === 'dark' ? 'light' : 'dark'} theme`,
+      'aria-pressed': currentTheme === 'dark' ? 'true' : 'false',
+      onClick: () => {
+        currentTheme = applyConsoleTheme(currentTheme === 'dark' ? 'light' : 'dark', { persist: true });
+        render();
+      },
+    }, currentTheme === 'dark' ? 'Light theme' : 'Dark theme'));
     if (!closed && (stage === 'stage2' || bootMenuData)) {
       actions.append(el('button', {
         className: 'standalone-btn',
@@ -1076,7 +1120,7 @@ async function runStandaloneOfflineBoot(params) {
 
       const menuActions = el('div', { className: 'standalone-actions' },
         el('button', {
-          className: 'standalone-btn',
+          className: 'standalone-btn primary',
           type: 'button',
           'data-boot-menu-boot': '1',
           ...(bootMenuBusy || !selected ? { disabled: 'disabled' } : {}),
@@ -1389,6 +1433,15 @@ async function runStandaloneOfflineBoot(params) {
       return outcome;
     },
   };
+
+  window.addEventListener('storage', ev => {
+    if (ev?.key && ev.key !== 'os-theme') return;
+    const resolved = resolveConsoleTheme();
+    if (resolved !== currentTheme) {
+      currentTheme = applyConsoleTheme(resolved, { persist: false });
+      render();
+    }
+  });
 
   window.addEventListener('keydown', ev => {
     if (!bootMenuVisible || closed || currentStatus?.stage !== 'stage2') return;
