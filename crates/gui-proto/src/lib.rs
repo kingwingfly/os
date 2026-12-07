@@ -1561,6 +1561,7 @@ mod tests {
             "/api/cloud/context",
             "/api/cloud/orgs/acme/invites",
             "/api/cloud/orgs/acme/audit?limit=40",
+            "/api/cloud/orgs/acme/audit?range=a..b",
             "/api/cloud/trust/publisher-pins",
             "/api/volumes/members-keys?volume=vol-1",
             "/api/volumes/vol-1/dek-requests",

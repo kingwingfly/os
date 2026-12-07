@@ -167,15 +167,14 @@ pub fn valid_cloud_api_path(path: &str) -> bool {
     if path.is_empty() || path.len() > MAX_CLOUD_API_PATH_BYTES || !path.starts_with('/') {
         return false;
     }
-    if path.contains("..")
-        || path
-            .bytes()
-            .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
+    if path
+        .bytes()
+        .any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b == b'#')
     {
         return false;
     }
     let pathname = path.split_once('?').map_or(path, |(p, _)| p);
-    if pathname.contains("//") || contains_encoded_traversal(pathname) {
+    if pathname.contains("..") || pathname.contains("//") || contains_encoded_traversal(pathname) {
         return false;
     }
     if pathname == "/api/cloud" || pathname.starts_with("/api/cloud/") {
@@ -225,6 +224,8 @@ pub enum AccountPortalAction {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body_json: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_uid: Option<u32>,
     },
     SwitchLocalUser {},
     OpenMounts {

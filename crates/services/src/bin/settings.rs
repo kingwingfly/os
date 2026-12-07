@@ -385,6 +385,7 @@ struct QueuedCloudApi {
     method: String,
     path: String,
     body_json: Option<String>,
+    expected_uid: Option<u32>,
     target: CloudApiTarget,
 }
 
@@ -560,6 +561,7 @@ impl SettingsApp {
                         method: item.method.clone(),
                         path: item.path.clone(),
                         body_json: None,
+                        expected_uid: item.expected_uid,
                     },
                 },
             };
@@ -585,6 +587,7 @@ impl SettingsApp {
                         method: item.method.clone(),
                         path: item.path.clone(),
                         body_json: item.body_json.clone(),
+                        expected_uid: item.expected_uid,
                     },
                 },
             };
@@ -599,6 +602,24 @@ impl SettingsApp {
         method: &str,
         path: &str,
         body: Option<Value>,
+        target: CloudApiTarget,
+    ) -> Result<(), Errno> {
+        let expected_uid = self
+            .core
+            .cloud
+            .context
+            .as_ref()
+            .filter(|c| c.signed_in)
+            .map(|c| c.uid);
+        self.enqueue_cloud_api_with_uid(method, path, body, expected_uid, target)
+    }
+
+    fn enqueue_cloud_api_with_uid(
+        &mut self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        expected_uid: Option<u32>,
         target: CloudApiTarget,
     ) -> Result<(), Errno> {
         let method_upper = method.trim().to_ascii_uppercase();
@@ -638,6 +659,7 @@ impl SettingsApp {
             method: method_upper.clone(),
             path: path.to_owned(),
             body_json,
+            expected_uid,
             target,
         };
         if method_upper == "GET" {
@@ -938,10 +960,12 @@ impl SettingsApp {
                     "/api/cloud/orgs/{}/service-accounts/{}/keys",
                     pending.org_slug, pending.sa_id
                 );
-                self.enqueue_cloud_api(
+                let expected_uid = Some(pending.binding.ctl_identity.uid);
+                self.enqueue_cloud_api_with_uid(
                     "POST",
                     &path,
                     Some(req_body),
+                    expected_uid,
                     CloudApiTarget::SaKeyRegisterCommit {
                         key_request_id,
                         kid,
@@ -952,7 +976,8 @@ impl SettingsApp {
                 key_request_id,
                 kid,
             } => {
-                let (committed, error) = if (200..300).contains(&status) {
+                let valid_ok_body = body.is_object() && body.get("error").is_none();
+                let (committed, error) = if (200..300).contains(&status) && valid_ok_body {
                     (true, None)
                 } else {
                     (false, Some(err_text()))
@@ -1857,10 +1882,12 @@ impl SettingsApp {
                                     }
                                     Some(pending) => {
                                         self.core.busy = true;
-                                        self.enqueue_cloud_api(
+                                        let expected_uid = Some(pending.binding.ctl_identity.uid);
+                                        self.enqueue_cloud_api_with_uid(
                                             "GET",
                                             "/api/cloud/context",
                                             None,
+                                            expected_uid,
                                             CloudApiTarget::SaKeyProbeCommit {
                                                 key_request_id,
                                                 kid,
@@ -2199,6 +2226,18 @@ fn attach_sysroot_via_cloud_ctl(
     if sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID {
         return Err(
             "Legacy shared sysroot sr:default:default:default is retired; select an explicit storage claim."
+                .into(),
+        );
+    }
+    if matches!(backing, abi::sysroot::SysrootBacking::Oci) {
+        return Err(
+            "OCI image-backed sysroot attach is deferred to Phase 3 (dual-signature verification required)."
+                .into(),
+        );
+    }
+    if matches!(backing, abi::sysroot::SysrootBacking::Cloudfs) && claim_generation == 0 {
+        return Err(
+            "CloudFS claim generation is unavailable; refresh claims before attaching (requires claim_generation >= 1)."
                 .into(),
         );
     }

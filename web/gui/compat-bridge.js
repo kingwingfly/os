@@ -57,16 +57,22 @@ const MAX_CLOUD_API_RESP_BODY_BYTES = 512 * 1024;
 const CLOUD_API_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
 const SAFE_PATH_SEG_RE = /^[A-Za-z0-9._-]{1,128}$/;
 
+const PORTAL_UTF8_ENCODER = new TextEncoder();
+
 export function isValidCloudApiPortalPath(path) {
-  if (typeof path !== 'string' || !path.startsWith('/') || path.length > MAX_CLOUD_API_PATH_BYTES) {
+  if (
+    typeof path !== 'string'
+    || !path.startsWith('/')
+    || PORTAL_UTF8_ENCODER.encode(path).length > MAX_CLOUD_API_PATH_BYTES
+  ) {
     return false;
   }
-  if (path.includes('..') || /[\x00-\x20\x7f\\#]/.test(path)) {
+  if (/[\x00-\x20\x7f\\#]/.test(path)) {
     return false;
   }
   const qIdx = path.indexOf('?');
   const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
-  if (pathname.includes('//') || /%(2e|2f|5c|00)/i.test(pathname)) {
+  if (pathname.includes('..') || pathname.includes('//') || /%(2e|2f|5c|00)/i.test(pathname)) {
     return false;
   }
   if (pathname === '/api/cloud' || pathname.startsWith('/api/cloud/')) {
@@ -1107,14 +1113,95 @@ export function installDesktopCompatBridge({
           await sendApiResult(400, { error: 'GET requests cannot carry a body.' });
           return;
         }
-        if (hasBody && (typeof action.body_json !== 'string' || action.body_json.includes('\0') || new TextEncoder().encode(action.body_json).length > MAX_CLOUD_API_REQ_BODY_BYTES)) {
+        if (hasBody && (typeof action.body_json !== 'string' || action.body_json.includes('\0') || PORTAL_UTF8_ENCODER.encode(action.body_json).length > MAX_CLOUD_API_REQ_BODY_BYTES)) {
           await sendApiResult(413, { error: 'Cloud API request body is invalid or exceeds limit.' });
           return;
         }
+        const expectedUid = action.expected_uid === undefined || action.expected_uid === null
+          ? null
+          : action.expected_uid;
+        if (expectedUid !== null && (!Number.isInteger(expectedUid) || expectedUid < 0 || expectedUid > 0xffffffff)) {
+          await sendApiResult(400, { error: 'Invalid expected_uid on Cloud API request.' });
+          return;
+        }
+        const readBoundedText = async response => {
+          if (response?.body && typeof response.body.getReader === 'function') {
+            const reader = response.body.getReader();
+            const chunks = [];
+            let total = 0;
+            try {
+              while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (value && value.byteLength) {
+                  total += value.byteLength;
+                  if (total > MAX_CLOUD_API_RESP_BODY_BYTES) {
+                    await reader.cancel().catch(() => {});
+                    return { tooLarge: true, text: '' };
+                  }
+                  chunks.push(value);
+                }
+              }
+            } finally {
+              try { reader.releaseLock(); } catch {}
+            }
+            const merged = new Uint8Array(total);
+            let off = 0;
+            for (const c of chunks) {
+              merged.set(c, off);
+              off += c.byteLength;
+            }
+            return { tooLarge: false, text: new TextDecoder().decode(merged) };
+          }
+          const raw = await response.text();
+          if (PORTAL_UTF8_ENCODER.encode(raw).length > MAX_CLOUD_API_RESP_BODY_BYTES) {
+            return { tooLarge: true, text: '' };
+          }
+          return { tooLarge: false, text: raw };
+        };
         try {
+          const beforeCloud = await kernelCall('cloud_status').catch(() => null);
+          if (sessionStale()) {
+            await sendApiResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          const beforeUid = beforeCloud?.signed_in && typeof beforeCloud.cloud_uid === 'number'
+            ? beforeCloud.cloud_uid
+            : null;
+          if (expectedUid !== null && beforeUid !== expectedUid) {
+            await sendApiResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          // For mutating requests bound to an expected UID (including SA key commit), verify the
+          // live browser session cookie UID matches immediately before dispatching the mutation.
+          if (method !== 'GET' && expectedUid !== null) {
+            const authCheck = await fetch('/api/cloud-auth/status', {
+              method: 'GET',
+              credentials: 'same-origin',
+              redirect: 'error',
+              cache: 'no-store',
+              headers: { Accept: 'application/json' },
+            });
+            if (!authCheck.ok || authCheck.status >= 300) {
+              await sendApiResult(409, { error: 'cloud_session_changed' });
+              return;
+            }
+            let authInfo;
+            try {
+              authInfo = await authCheck.json();
+            } catch {
+              await sendApiResult(502, { error: 'Malformed Cloud auth status response.' });
+              return;
+            }
+            if (!authInfo?.signed_in || Number(authInfo.uid) !== expectedUid || sessionStale()) {
+              await sendApiResult(409, { error: 'cloud_session_changed' });
+              return;
+            }
+          }
           const fetchOpts = {
             method,
             credentials: 'same-origin',
+            redirect: 'error',
             cache: 'no-store',
             headers: { Accept: 'application/json' },
           };
@@ -1127,14 +1214,41 @@ export function installDesktopCompatBridge({
             await sendApiResult(409, { error: 'cloud_session_changed' });
             return;
           }
-          const text = await resp.text();
-          let bodyJson = text.trim() ? text : '{}';
+          if (resp.status >= 300 && resp.status < 400) {
+            await sendApiResult(502, { error: 'Upstream Cloud API redirect rejected.' });
+            return;
+          }
+          const read = await readBoundedText(resp);
+          if (read.tooLarge) {
+            await sendApiResult(502, { error: 'Upstream response exceeded Cloud API portal limit.' });
+            return;
+          }
+          const afterCloud = await kernelCall('cloud_status').catch(() => null);
+          const afterUid = afterCloud?.signed_in && typeof afterCloud.cloud_uid === 'number'
+            ? afterCloud.cloud_uid
+            : null;
+          if (
+            sessionStale()
+            || (expectedUid !== null && afterUid !== expectedUid)
+            || (expectedUid === null && beforeUid !== null && afterUid !== beforeUid)
+          ) {
+            await sendApiResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          const trimmed = read.text.trim();
+          let bodyJson = trimmed ? read.text : '{}';
+          let httpStatus = resp.status;
           try {
             JSON.parse(bodyJson);
           } catch {
-            bodyJson = JSON.stringify({ error: text.slice(0, 512) || `HTTP ${resp.status}` });
+            if (httpStatus >= 200 && httpStatus < 300) {
+              httpStatus = 502;
+              bodyJson = JSON.stringify({ error: 'Upstream Cloud API returned malformed JSON.' });
+            } else {
+              bodyJson = JSON.stringify({ error: read.text.slice(0, 512) || `HTTP ${httpStatus}` });
+            }
           }
-          await sendApiResult(resp.status, bodyJson);
+          await sendApiResult(httpStatus, bodyJson);
         } catch (err) {
           await sendApiResult(502, { error: String(err?.message ?? err ?? 'Cloud API request failed.') });
         }

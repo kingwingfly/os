@@ -3366,8 +3366,8 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut admin = http_root_client(ctx, &root_pw)?;
         let mut reader = http_root_client(ctx, &root_pw)?;
         let mut other = http_root_client(ctx, &root_pw)?;
-        let storage_base = format!("/storage-{tag}");
-        let uploads_base = format!("/uploads-{tag}");
+        let storage_base = format!("/srv/storage-{tag}");
+        let uploads_base = format!("/srv/uploads-{tag}");
 
         let part_a = (|| -> Result<()> {
             // A1. Slow streaming write does not block listings/reads; download follows writer to completion.
@@ -3427,22 +3427,28 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                     let ready = token_get(&mut other, &format!("{storage_base}/ready.txt"), &[])?;
                     let read_at = Instant::now();
                     check(ready.text() == "already here", "ready.txt mismatch")?;
-                    let head_slow = token_head(&mut other, &slow_path, &[])?;
+                    let slow_path_url = file_url(&slow_path);
+                    let head_slow = other.head(&slow_path_url, &[])?;
                     check(
-                        head_slow.header("x-upload-state") == Some("uploading"),
-                        format!("expected uploading state on slow.bin: {:?}", head_slow.headers),
+                        head_slow.status == 200
+                            && head_slow.header("x-upload-state") == Some("uploading"),
+                        format!(
+                            "expected uploading state on slow.bin ({}): {:?}",
+                            head_slow.status, head_slow.headers
+                        ),
                     )?;
 
-                    let (follow_fd, slow_tok_url) = open_read_token_url(&mut other, &slow_path)?;
+                    // `fds::open` intentionally omits a read token while `!File::complete`, so
+                    // mid-upload streaming reads follow the `/srv/...` path directly.
                     let follow_base = base_url.clone();
                     let follow_cookie = other_cookie.clone();
+                    let follow_url = slow_path_url.clone();
                     let follow_handle = scope.spawn(move || -> Result<(u16, usize, Instant)> {
                         let mut c = HttpClient::new(&follow_base)?
                             .with_default_header("Origin", &follow_base)
                             .with_default_header("Cookie", &follow_cookie)
                             .with_timeout(Duration::from_secs(60));
-                        let r = c.get(&slow_tok_url, &[("Accept-Encoding", "identity")])?;
-                        let _ = http_call(&mut c, json!({"close": {"fd": follow_fd}}));
+                        let r = c.get(&follow_url, &[("Accept-Encoding", "identity")])?;
                         Ok((r.status, r.body.len(), Instant::now()))
                     });
 
@@ -3614,13 +3620,20 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 format!("unexpected /proc/self/fdinfo: {fds:?}"),
             )?;
 
-            let head_up = token_head(&mut reader, &data_path, &[])?;
+            // Incomplete chunked uploads have no read token (`!File::complete`), so mid-upload
+            // HEAD/Range reads use `/api/file?path=/srv/...`.
+            let data_path_url = file_url(&data_path);
+            let head_up = reader.head(&data_path_url, &[])?;
             check(
-                head_up.header("x-upload-state") == Some("uploading")
+                head_up.status == 200
+                    && head_up.header("x-upload-state") == Some("uploading")
                     && head_up.header("content-length") == Some(&bytes.len().to_string()),
-                "unexpected HEAD during chunked upload",
+                format!(
+                    "unexpected HEAD during chunked upload ({}): {:?}",
+                    head_up.status, head_up.headers
+                ),
             )?;
-            let range0 = token_get(&mut reader, &data_path, &[("Range", "bytes=0-15")])?;
+            let range0 = reader.get(&data_path_url, &[("Range", "bytes=0-15")])?;
             check(
                 range0.status == 206 && range0.body == bytes[..16],
                 "Range on committed chunk 0 mismatch",

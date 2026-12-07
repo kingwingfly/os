@@ -1637,6 +1637,8 @@ struct PageOpenFd {
     file: FileRef,
     path: String,
     creation: Option<(Handle, String)>,
+    commit_rename: Option<(Handle, String, String)>,
+    rollback_bytes: Option<Vec<u8>>,
     cloexec: bool,
     append: bool,
     created: bool,
@@ -1771,6 +1773,8 @@ const LOCAL_VERSIONED_ROLLBACK_MAX: u64 = 4 * 1024 * 1024;
 pub(crate) struct LocalVersionedFd {
     pub(crate) path: String,
     pub(crate) creation: Option<(Handle, String)>,
+    pub(crate) commit_rename: Option<(Handle, String, String)>,
+    pub(crate) expected_version: Option<(Handle, String)>,
     pub(crate) created: bool,
     pub(crate) expected_size: Option<u64>,
     pub(crate) expected_sha256: Option<String>,
@@ -7053,18 +7057,78 @@ impl Kernel {
                 _ => None,
             };
             if let Some(want_type) = expected_fs {
-                let already = self
-                    .with_proc_scope(INIT, vfs.statfs(INIT, StartAnchor::Root, &target))
-                    .await
-                    .ok()
-                    .map(|sf| match want_type {
-                        vfs::FsType::Cowfs => sf.f_type == abi::contract::fs_magic::OS_COWFS_MAGIC,
-                        vfs::FsType::Image => sf.f_type == abi::contract::fs_magic::SQUASHFS_MAGIC,
-                        vfs::FsType::TmpFs => sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC,
-                        vfs::FsType::Cloud => sf.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC,
-                        _ => false,
-                    })
-                    .unwrap_or(false);
+                let mut cloud_claim_matches = true;
+                if want_type == vfs::FsType::Cloud {
+                    let mut req_sr: Option<String> = None;
+                    let mut req_gen: Option<u64> = None;
+                    if let Some(opts_raw) = data.as_deref() {
+                        for item in opts_raw.split(',').filter(|s| !s.is_empty()) {
+                            if let Some((k, v)) = item.split_once('=') {
+                                if k == "sysroot" {
+                                    if !abi::auth_v2::valid_cluster_record_id(v)
+                                        || v == abi::sysroot::DEFAULT_SYSROOT_ID
+                                    {
+                                        return Err(map_errno(Errno::EINVAL));
+                                    }
+                                    req_sr = Some(v.to_owned());
+                                } else if k == "generation" || k == "claim_generation" {
+                                    let parsed =
+                                        v.parse::<u64>().map_err(|_| map_errno(Errno::EINVAL))?;
+                                    if parsed == 0 {
+                                        return Err(map_errno(Errno::EINVAL));
+                                    }
+                                    req_gen = Some(parsed);
+                                }
+                            }
+                        }
+                    }
+                    if req_sr.is_some() || req_gen.is_some() {
+                        let root_id = ns.borrow().root_mount_id();
+                        let mounted_fs_id = ns
+                            .borrow()
+                            .mounts()
+                            .values()
+                            .rfind(|m| {
+                                m.slot.backing.fstype == vfs::FsType::Cloud
+                                    && m.parent.as_ref().is_some_and(|p| {
+                                        p.parent_pin.id() == root_id
+                                            && p.mp_name.as_deref() == Some("sysroot")
+                                    })
+                            })
+                            .map(|m| m.slot.backing.fs.id().0.clone());
+                        cloud_claim_matches = match mounted_fs_id {
+                            Some(fid) => {
+                                let rest = fid.strip_prefix("cloud:");
+                                let (cur_sr, cur_gen) = rest
+                                    .and_then(|r| r.rsplit_once('@'))
+                                    .and_then(|(s, g)| g.parse::<u64>().ok().map(|gv| (s, gv)))
+                                    .map_or((None, None), |(s, g)| (Some(s), Some(g)));
+                                req_sr.as_deref().is_none_or(|want| cur_sr == Some(want))
+                                    && req_gen.is_none_or(|want| cur_gen == Some(want))
+                            }
+                            None => false,
+                        };
+                    }
+                }
+                let already = cloud_claim_matches
+                    && self
+                        .with_proc_scope(INIT, vfs.statfs(INIT, StartAnchor::Root, &target))
+                        .await
+                        .ok()
+                        .map(|sf| match want_type {
+                            vfs::FsType::Cowfs => {
+                                sf.f_type == abi::contract::fs_magic::OS_COWFS_MAGIC
+                            }
+                            vfs::FsType::Image => {
+                                sf.f_type == abi::contract::fs_magic::SQUASHFS_MAGIC
+                            }
+                            vfs::FsType::TmpFs => sf.f_type == abi::contract::fs_magic::TMPFS_MAGIC,
+                            vfs::FsType::Cloud => {
+                                sf.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC
+                            }
+                            _ => false,
+                        })
+                        .unwrap_or(false);
                 if already {
                     return Ok(());
                 }
@@ -10534,8 +10598,190 @@ impl Kernel {
                     .unlink_if(file.cred(), parent, name, file.handle().node),
             )
             .await?;
+        } else if let Some(orig) = &entry.rollback_bytes {
+            let file = &entry.file;
+            let _ = file
+                .setattr_as(
+                    file.cred(),
+                    &SetAttr {
+                        size: Some(0),
+                        ..SetAttr::default()
+                    },
+                )
+                .await;
+            let mut off = 0usize;
+            while off < orig.len() {
+                match file.write_at(&orig[off..], off as u64).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => off += n,
+                }
+            }
+            let _ = file.sync_all().await;
         }
         Ok(())
+    }
+
+    /// Stage a verified `O_TRUNC` overwrite of an existing file into a unique sibling temp file
+    /// in the same directory so the live target inode is never truncated or overwritten until
+    /// `close` verifies size, SHA-384 digest, and any expected version!
+    ///
+    /// Returns:
+    /// - `Ok(Some((file_ref, tmp_entry, tmp_name)))` when staging succeeded.
+    /// - `Ok(None)` when the parent directory forbids temp-file creation (caller may fall back to
+    ///   bounded in-memory `rollback_bytes` when safe).
+    /// - `Err(errno)` when the caller lacks write access on the existing target file itself.
+    async fn try_open_staged_overwrite(
+        vfs: &Vfs,
+        pin: &vfs::MountPin,
+        existing: &vfs::Entry,
+        parent_pin: &vfs::MountPin,
+        parent_handle: &Handle,
+        leaf_name: &str,
+        cred: &Cred,
+    ) -> vfs::Result<Option<(FileRef, vfs::Entry, String)>> {
+        if parent_pin.fs().id() != pin.fs().id() || parent_pin.effective_rdonly() {
+            return Ok(None);
+        }
+        // Always enforce DAC/RBAC write permission on the target file without truncating it.
+        let mut probe_opts = vfs::OpenOptions::new();
+        probe_opts.write(true);
+        let probe_open = pin
+            .guard_op(cred, true, true, pin.fs().open(cred, &existing.handle, &probe_opts))
+            .await?;
+        let _ = pin.fs().release(&probe_open).await;
+
+        static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let mut prefix_end = leaf_name.len().min(180);
+        while prefix_end > 0 && !leaf_name.is_char_boundary(prefix_end) {
+            prefix_end -= 1;
+        }
+        let prefix = &leaf_name[..prefix_end];
+        let create_mode = existing.metadata.mode & 0o777;
+        let mut tmp_opts = vfs::OpenOptions::new();
+        tmp_opts.read(true).write(true).create(true).create_new(true);
+        for _ in 0..8 {
+            let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_name = format!(".{prefix}.os-stage.{seq}");
+            match parent_pin
+                .guard_op(
+                    cred,
+                    true,
+                    true,
+                    parent_pin
+                        .fs()
+                        .create(cred, parent_handle, &tmp_name, create_mode, &tmp_opts),
+                )
+                .await
+            {
+                Ok((tmp_entry, tmp_open)) => {
+                    let fref = FileRef::new_mounted_with_type(
+                        parent_pin.clone(),
+                        tmp_open,
+                        tmp_entry.handle.clone(),
+                        Some(FileType::File),
+                        cred.clone(),
+                        &tmp_opts,
+                        vfs.releases(),
+                    );
+                    return Ok(Some((fref, tmp_entry, tmp_name)));
+                }
+                Err(Errno::EEXIST) => continue,
+                Err(
+                    Errno::EACCES
+                    | Errno::EPERM
+                    | Errno::EROFS
+                    | Errno::ENAMETOOLONG
+                    | Errno::EOPNOTSUPP,
+                ) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Compute the local file version string AND (when `capture_rollback` and size fits) capture
+    /// rollback bytes in a **single** `open` call to eliminate open-to-open races.
+    async fn compute_local_version_and_rollback(
+        fs: &Rc<dyn vfs::Filesystem>,
+        cred: &vfs::Cred,
+        handle: &vfs::Handle,
+        capture_rollback: bool,
+    ) -> vfs::Result<(String, Option<Vec<u8>>)> {
+        let mut opts = vfs::OpenOptions::new();
+        opts.read(true);
+        let open = fs.open(cred, handle, &opts).await?;
+        let res = async {
+            let meta = fs.open_metadata(&open).await?;
+            if meta.file_type != FileType::File {
+                return Err(Errno::EISDIR);
+            }
+            if meta.size > 2_000_000 {
+                let ver = format!(
+                    "local:v1-meta:{}:{}:{}:{}:{}:{}",
+                    handle.fs.0,
+                    handle.node.ino,
+                    handle.node.generation,
+                    meta.size,
+                    meta.mtime.sec,
+                    meta.mtime.nsec
+                );
+                let rollback = if capture_rollback && meta.size <= LOCAL_VERSIONED_ROLLBACK_MAX {
+                    let mut out = vec![0u8; meta.size as usize];
+                    let mut off = 0usize;
+                    let mut ok = true;
+                    while off < out.len() {
+                        match fs.read_at(&open, &mut out[off..], off as u64).await {
+                            Ok(0) => {
+                                out.truncate(off);
+                                break;
+                            }
+                            Ok(n) => off += n,
+                            Err(_) => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    ok.then_some(out)
+                } else {
+                    None
+                };
+                return Ok((ver, rollback));
+            }
+            let mut hash = Sha384::new();
+            let mut rollback =
+                (capture_rollback && meta.size <= LOCAL_VERSIONED_ROLLBACK_MAX).then(|| {
+                    Vec::with_capacity(meta.size as usize)
+                });
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut off = 0u64;
+            while off < meta.size {
+                let want = (meta.size - off).min(buf.len() as u64) as usize;
+                let n = fs.read_at(&open, &mut buf[..want], off).await?;
+                if n == 0 {
+                    break;
+                }
+                hash.update(&buf[..n]);
+                if let Some(rb) = rollback.as_mut() {
+                    rb.extend_from_slice(&buf[..n]);
+                }
+                off = off.saturating_add(n as u64);
+            }
+            let ver = format!(
+                "local:v1:{}:{}:{}:{}:{}:{}:{}",
+                handle.fs.0,
+                handle.node.ino,
+                handle.node.generation,
+                meta.size,
+                meta.mtime.sec,
+                meta.mtime.nsec,
+                image::hex(&hash.finalize())
+            );
+            Ok((ver, rollback))
+        }
+        .await;
+        let _ = fs.release(&open).await;
+        res
     }
 
     async fn verify_page_digest(
@@ -10730,7 +10976,7 @@ impl Kernel {
     }
 
     async fn rollback_local_versioned_file(file: &FileRef, vinfo: &LocalVersionedFd) {
-        if vinfo.created {
+        if vinfo.created || vinfo.commit_rename.is_some() {
             if let Some((parent, name)) = &vinfo.creation
                 && let Some(pin) = file.mount_pin()
             {
@@ -10994,6 +11240,55 @@ impl Kernel {
                 return Err(Errno::EINVAL.into());
             }
         }
+        let mut page_rollback_bytes: Option<Vec<u8>> = None;
+        let mut creation = creation;
+        let mut commit_rename: Option<(Handle, String, String)> = None;
+        let mut expected_version: Option<(Handle, String)> = None;
+        let mut staged_open: Option<(FileRef, vfs::Entry)> = None;
+        let page_verified_overwrite = page_sid.is_some()
+            && !created
+            && (flags & abi::O_ACCMODE) != abi::O_RDONLY
+            && (flags & abi::O_TRUNC) != 0
+            && (size.is_some() || sha256.is_some());
+        if page_verified_overwrite
+            && let WalkResult::Found {
+                pin,
+                entry,
+                last_step,
+                ..
+            } = &resolved
+        {
+            let cred = vfs.process_cred(pid)?;
+            if let Some((parent_pin, parent_handle, leaf_name)) = last_step {
+                if let Some((fref, tmp_entry, tmp_name)) = Self::try_open_staged_overwrite(
+                    vfs,
+                    pin,
+                    entry,
+                    parent_pin,
+                    parent_handle,
+                    leaf_name,
+                    &cred,
+                )
+                .await?
+                {
+                    creation = Some((parent_handle.clone(), tmp_name.clone()));
+                    commit_rename = Some((parent_handle.clone(), tmp_name, leaf_name.clone()));
+                    staged_open = Some((fref, tmp_entry));
+                }
+            }
+            if staged_open.is_none() {
+                page_rollback_bytes =
+                    Self::read_local_file_for_rollback(pin.fs(), &cred, &entry.handle).await;
+                if page_rollback_bytes.is_none() {
+                    let err = if entry.metadata.size > LOCAL_VERSIONED_ROLLBACK_MAX {
+                        Errno::EFBIG
+                    } else {
+                        Errno::EIO
+                    };
+                    return Err(err.into());
+                }
+            }
+        }
         let wasi_versioned =
             page_sid.is_none() && (size.is_some() || sha256.is_some() || version.is_some());
         let mut local_rollback_bytes: Option<Vec<u8>> = None;
@@ -11052,21 +11347,60 @@ impl Kernel {
                 }
                 if let WalkResult::Found { pin, entry, .. } = &resolved {
                     let cred = vfs.process_cred(pid)?;
-                    let actual =
-                        Self::compute_local_file_version_on_fs(pin.fs(), &cred, &entry.handle)
-                            .await?;
+                    let (actual, rb) = Self::compute_local_version_and_rollback(
+                        pin.fs(),
+                        &cred,
+                        &entry.handle,
+                        true,
+                    )
+                    .await?;
                     if actual != *expected {
                         return Err(Errno::ESTALE.into());
                     }
+                    local_rollback_bytes = rb;
+                    expected_version = Some((entry.handle.clone(), expected.clone()));
                 }
             }
             if writes
                 && !created
-                && let WalkResult::Found { pin, entry, .. } = &resolved
+                && let WalkResult::Found {
+                    pin,
+                    entry,
+                    last_step,
+                    ..
+                } = &resolved
             {
                 let cred = vfs.process_cred(pid)?;
-                local_rollback_bytes =
-                    Self::read_local_file_for_rollback(pin.fs(), &cred, &entry.handle).await;
+                if (flags & abi::O_TRUNC) != 0
+                    && let Some((parent_pin, parent_handle, leaf_name)) = last_step
+                    && let Some((fref, tmp_entry, tmp_name)) = Self::try_open_staged_overwrite(
+                        vfs,
+                        pin,
+                        entry,
+                        parent_pin,
+                        parent_handle,
+                        leaf_name,
+                        &cred,
+                    )
+                    .await?
+                {
+                    creation = Some((parent_handle.clone(), tmp_name.clone()));
+                    commit_rename = Some((parent_handle.clone(), tmp_name, leaf_name.clone()));
+                    staged_open = Some((fref, tmp_entry));
+                    local_rollback_bytes = None;
+                }
+                if staged_open.is_none() && local_rollback_bytes.is_none() {
+                    local_rollback_bytes =
+                        Self::read_local_file_for_rollback(pin.fs(), &cred, &entry.handle).await;
+                }
+                if staged_open.is_none()
+                    && local_rollback_bytes.is_none()
+                    && (flags & abi::O_TRUNC) != 0
+                    && (size.is_some() || sha256.is_some())
+                    && pin.fstype() == vfs::FsType::Cloud
+                {
+                    return Err(Errno::EFBIG.into());
+                }
             }
         }
         // Only an exclusive driver create establishes ownership for abort cleanup.
@@ -11075,7 +11409,10 @@ impl Kernel {
         } else {
             pass_flags
         };
-        let (file_ref, entry) = vfs.open_resolved(pid, resolved, open_flags, mode).await?;
+        let (file_ref, entry) = match staged_open {
+            Some(pair) => pair,
+            None => vfs.open_resolved(pid, resolved, open_flags, mode).await?,
+        };
         if (flags & abi::O_DIRECTORY) != 0 && !entry.metadata.is_dir() {
             let _ = file_ref.close().await;
             drain_releases(vfs);
@@ -11146,6 +11483,8 @@ impl Kernel {
                     file: file_ref,
                     path: path.to_string(),
                     creation,
+                    commit_rename,
+                    rollback_bytes: page_rollback_bytes,
                     cloexec,
                     append,
                     created,
@@ -11216,6 +11555,8 @@ impl Kernel {
                     LocalVersionedFd {
                         path: path.to_owned(),
                         creation,
+                        commit_rename,
+                        expected_version,
                         created,
                         expected_size: if writes { size } else { None },
                         expected_sha256: if writes { sha256 } else { None },
@@ -11319,6 +11660,23 @@ impl Kernel {
                     if let (Some(digest), Some(progress)) = (&entry.digest, &progress) {
                         Self::verify_page_digest(vfs, &entry.file, meta.size, digest, progress)
                             .await?;
+                    }
+                    if let Some((parent, tmp_name, target_name)) = &entry.commit_rename {
+                        let pin = entry.file.mount_pin().ok_or(Errno::ESTALE)?;
+                        pin.guard_op(
+                            entry.file.cred(),
+                            true,
+                            true,
+                            entry.file.fs().rename(
+                                entry.file.cred(),
+                                parent,
+                                tmp_name,
+                                parent,
+                                target_name,
+                                abi::fs::RenameFlags::empty(),
+                            ),
+                        )
+                        .await?;
                     }
                     Ok(meta)
                 }
@@ -11450,7 +11808,45 @@ impl Kernel {
                                 vinfo.expected_size,
                                 vinfo.expected_sha256.as_deref(),
                             )
-                            .await
+                            .await?;
+                            if let Some((parent, tmp_name, target_name)) = &vinfo.commit_rename {
+                                let pin = file.mount_pin().ok_or(Errno::ESTALE)?;
+                                // Re-verify target inode identity and version immediately before
+                                // atomic rename so a concurrent writer's update is never clobbered.
+                                if let Some((target_handle, expected)) = &vinfo.expected_version {
+                                    let cur = fs
+                                        .lookup(&cred, parent, target_name)
+                                        .await
+                                        .map_err(|_| Errno::ESTALE)?;
+                                    if cur.handle.node != target_handle.node {
+                                        return Err(Errno::ESTALE);
+                                    }
+                                    let actual = Self::compute_local_file_version_on_fs(
+                                        &fs,
+                                        &cred,
+                                        &cur.handle,
+                                    )
+                                    .await?;
+                                    if actual != *expected {
+                                        return Err(Errno::ESTALE);
+                                    }
+                                }
+                                pin.guard_op(
+                                    &cred,
+                                    true,
+                                    true,
+                                    fs.rename(
+                                        &cred,
+                                        parent,
+                                        tmp_name,
+                                        parent,
+                                        target_name,
+                                        abi::fs::RenameFlags::empty(),
+                                    ),
+                                )
+                                .await?;
+                            }
+                            Ok(())
                         })
                         .await;
                     if let Err(err) = commit_res {
@@ -11829,6 +12225,10 @@ impl Kernel {
             request,
             abi::sysroot::CLOUD_CTL_IOCTL | abi::sysroot::CLOUD_ATTACH_IOCTL
         ) {
+            let file = vfs.process_fds(pid)?.borrow().get(raw_fd)?;
+            if file.access() == vfs::Access::Path {
+                return Err(Errno::EBADF.into());
+            }
             return self.cloud_ctl_ioctl(vfs, pid, raw_fd, request, arg).await;
         }
         if request == abi::export_ctl::EXPORT_DIR_IOCTL {
@@ -11891,7 +12291,19 @@ impl Kernel {
             if dst_pin.effective_rdonly() {
                 return Err(Errno::EROFS.into());
             }
-            let cloud_mount = Rc::clone(&self.vfs_rt.borrow().cloud_mount);
+            let cloud_mount = {
+                let rt = self.vfs_rt.borrow();
+                let want_id = src_pin.fs().id();
+                if rt.cloud_mount.id() == want_id {
+                    Rc::clone(&rt.cloud_mount)
+                } else {
+                    rt.extra_cloud_mounts
+                        .values()
+                        .find(|drv| drv.id() == want_id)
+                        .cloned()
+                        .ok_or(Errno::EXDEV)?
+                }
+            };
             cloud_mount
                 .clone_file(
                     pid,

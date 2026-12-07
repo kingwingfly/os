@@ -1088,30 +1088,43 @@ pub(crate) fn is_allowed_cloud_ctl_path(path: &str) -> bool {
     false
 }
 
-fn parse_claim_generation_from_cmdline(cmdline: &str) -> Option<u64> {
+fn parse_claim_generation_from_cmdline(cmdline: &str) -> std::result::Result<Option<u64>, String> {
+    let mut found: Option<u64> = None;
+    let mut record = |raw: &str| -> std::result::Result<(), String> {
+        let g = raw
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v >= 1)
+            .ok_or_else(|| format!("invalid claim_generation pin '{raw}' (must be integer >= 1)"))?;
+        if let Some(prev) = found
+            && prev != g
+        {
+            return Err(format!(
+                "conflicting claim_generation pins in cmdline ({prev} vs {g})"
+            ));
+        }
+        found = Some(g);
+        Ok(())
+    };
     for token in cmdline.split_whitespace() {
         if let Some(v) = token
             .strip_prefix("os.claim_generation=")
             .or_else(|| token.strip_prefix("claim_generation="))
-            && let Ok(g) = v.parse::<u64>()
-            && g >= 1
         {
-            return Some(g);
+            record(v)?;
         }
         if let Some(flags) = token.strip_prefix("rootflags=") {
             for item in flags.split(',') {
                 if let Some(v) = item
                     .strip_prefix("claim_generation=")
                     .or_else(|| item.strip_prefix("generation="))
-                    && let Ok(g) = v.parse::<u64>()
-                    && g >= 1
                 {
-                    return Some(g);
+                    record(v)?;
                 }
             }
         }
     }
-    None
+    Ok(found)
 }
 
 async fn execute_cloud_ctl_request<F, Fut>(
@@ -1817,30 +1830,40 @@ impl Kernel {
                     .await?;
                 }
                 let mount_key = format!("{}@{}", req.sysroot_id, req.claim_generation);
-                let driver = {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    let base = Rc::clone(&rt.cloud_mount);
-                    rt.extra_cloud_mounts
-                        .entry(mount_key.clone())
-                        .or_insert_with(|| {
-                            base.spawn_sysroot_driver(req.sysroot_id.clone(), req.claim_generation)
-                        })
-                        .clone()
+                let (driver, was_cached) = {
+                    let rt = self.vfs_rt.borrow();
+                    if let Some(existing) = rt.extra_cloud_mounts.get(&mount_key) {
+                        (Rc::clone(existing), true)
+                    } else {
+                        (
+                            rt.cloud_mount
+                                .spawn_sysroot_driver(req.sysroot_id.clone(), req.claim_generation),
+                            false,
+                        )
+                    }
                 };
-                // Verify authorization and generation binding against the remote sysroot DO before mounting!
+                // Verify authorization and generation binding against the remote sysroot DO before
+                // caching or mounting. Never evict an already-cached driver on a transient probe
+                // error so lease renewal continues for existing open descriptors.
                 let probe_res = self
                     .with_page_scope(false, driver.statfs(&Cred::root()))
                     .await;
                 if let Err(errno) = probe_res {
-                    self.vfs_rt
-                        .borrow_mut()
-                        .extra_cloud_mounts
-                        .remove(&mount_key);
                     return Err(Error::because(
                         errno,
                         format!("cannot attach cloud sysroot '{}'", req.sysroot_id),
                     ));
                 }
+                let driver = if was_cached {
+                    driver
+                } else {
+                    self.vfs_rt
+                        .borrow_mut()
+                        .extra_cloud_mounts
+                        .entry(mount_key.clone())
+                        .or_insert(driver)
+                        .clone()
+                };
                 let backing = Rc::new(MountBacking::new(
                     driver as Rc<dyn Filesystem>,
                     FsType::Cloud,
@@ -1853,16 +1876,10 @@ impl Kernel {
                 )
             }
             SysrootBacking::Oci => {
-                let (mounted, source) = self
-                    .mount_verified_oci_sysroot(
-                        &req.sysroot_id,
-                        "@",
-                        req.read_only,
-                        &cs,
-                        caller_pid,
-                    )
-                    .await?;
-                (mounted.backing, FsType::Cowfs, source, true)
+                return Err(Error::because(
+                    Errno::EOPNOTSUPP,
+                    "OCI image-backed sysroot attach is deferred to Phase 3; attach an os-cowfs or cloudfs storage claim instead",
+                ));
             }
             SysrootBacking::Cowfs => {
                 if !cs.scope.volumes {
@@ -1880,9 +1897,19 @@ impl Kernel {
                 )
                 .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
                 let token = if let Some(pid) = caller_pid {
-                    crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::Volumes)
-                        .await?
-                        .token
+                    let rem = crate::mint_for_service(
+                        &self.state,
+                        pid,
+                        crate::ServiceMintKind::CloudControl,
+                    )
+                    .await?;
+                    if !rem.scope.volumes {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "service scope does not permit remote volumes",
+                        ));
+                    }
+                    rem.token
                 } else {
                     cs.page_token.clone()
                 };
@@ -2005,22 +2032,71 @@ impl Kernel {
         };
         let mut mounted_any = false;
         let mut last_err = None;
-        for ns in nss {
-            let already = ns
-                .borrow()
-                .mounts()
-                .values()
-                .any(|m| m.source == source_label);
+        let target_fs_id = backing.fs.id().clone();
+        for ns in &nss {
+            let ns_id = ns.borrow().id();
+            // Detach any stale-generation mount for the same `cloud:<id>` claim before attaching
+            // the replacement generation so reattaching a recreated claim never leaves gen-1 live.
+            if fstype == FsType::Cloud {
+                let stale_ids: Vec<vfs::MountId> = ns
+                    .borrow()
+                    .mounts()
+                    .iter()
+                    .filter_map(|(&id, m)| {
+                        (m.source == source_label && m.slot.backing.fs.id() != &target_fs_id)
+                            .then_some(id)
+                    })
+                    .collect();
+                if !stale_ids.is_empty() {
+                    for id in stale_ids {
+                        let _ = ns.borrow_mut().detach_subtree(id);
+                    }
+                    self.notify_ns_changed(ns_id);
+                }
+            }
+            // Resolve the underlying target directory handle on the namespace's root filesystem
+            // so deduplication checks BOTH mountpoint AND driver generation (`fs.id()`).
+            let underlying_target = {
+                let (root_fs, mut cur) = {
+                    let guard = ns.borrow();
+                    let root = guard.root_entry();
+                    (Rc::clone(&root.slot.backing.fs), root.root.clone())
+                };
+                let mut ok = true;
+                for seg in target.split('/').filter(|s| !s.is_empty()) {
+                    match root_fs.lookup(&root_cred, &cur, seg).await {
+                        Ok(ent) => cur = ent.handle,
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok.then_some(cur)
+            };
+            let already = ns.borrow().mounts().values().any(|m| {
+                if m.source != source_label {
+                    return false;
+                }
+                if fstype == FsType::Cloud && m.slot.backing.fs.id() != &target_fs_id {
+                    return false;
+                }
+                match (&underlying_target, m.parent.as_ref()) {
+                    (Some(tgt), Some(att)) => att.mountpoint == *tgt,
+                    // For non-Cloud mounts or non-root-fs intermediate mounts, preserve source+fs match.
+                    (None, _) => m.slot.backing.fs.id() == &target_fs_id,
+                    (Some(_), None) => false,
+                }
+            });
             if already {
                 mounted_any = true;
                 continue;
             }
-            let ns_id = ns.borrow().id();
             match self
                 .with_page_scope(
                     false,
                     vfs.mount_on_namespace(
-                        &ns,
+                        ns,
                         &root_cred,
                         Rc::clone(&backing),
                         None,
@@ -2045,6 +2121,23 @@ impl Kernel {
                 }
             }
         }
+        if fstype == FsType::Cloud && mounted_any {
+            let prefix = format!("{}@", req.sysroot_id);
+            let active_key = format!("{}@{}", req.sysroot_id, req.claim_generation);
+            let mut rt = self.vfs_rt.borrow_mut();
+            rt.extra_cloud_mounts.retain(|k, drv| {
+                if !k.starts_with(&prefix) || k == &active_key {
+                    return true;
+                }
+                let stale_fs_id = drv.id();
+                nss.iter().any(|ns| {
+                    ns.borrow()
+                        .mounts()
+                        .values()
+                        .any(|m| m.slot.backing.fs.id() == stale_fs_id)
+                })
+            });
+        }
         if !mounted_any {
             return Err(Error::from(last_err.unwrap_or(Errno::EIO)));
         }
@@ -2065,6 +2158,10 @@ impl Kernel {
         request: u32,
         arg: Value,
     ) -> std::result::Result<Value, Error> {
+        let file = vfs.process_fds(pid)?.borrow().get(raw_fd)?;
+        if file.access() == vfs::Access::Path {
+            return Err(Error::from(Errno::EBADF));
+        }
         let meta = vfs.fstat(pid, raw_fd).await?;
         if (meta.mode & abi::S_IFMT) != abi::S_IFCHR || meta.rdev.as_deref() != Some("cloud-ctl") {
             return Err(Error::from(Errno::ENOTTY));
@@ -2711,8 +2808,19 @@ impl Kernel {
                     ));
                 }
                 let claim_gen = match parse_claim_generation_from_cmdline(&effective_cmdline) {
-                    Some(g) => g,
-                    None => {
+                    Ok(Some(g)) => g,
+                    Err(reason) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            format!(
+                                "Invalid claim_generation pin for CloudFS sysroot {org_slug}/{namespace_slug}/{slug}: {reason}."
+                            ),
+                            Some(reason),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                    Ok(None) => {
                         let inst_id = self.state.borrow().instance_id.clone();
                         match cloud_api(&inst_id, &cs.page_token, "GET", "/api/cloud/context", None).await {
                             Ok(reply) if (200..300).contains(&reply.status) => reply.body["sysroots"]
@@ -2739,13 +2847,17 @@ impl Kernel {
                     ));
                 }
                 let mount_key = format!("{sr_id}@{claim_gen}");
-                let driver = {
-                    let mut rt = self.vfs_rt.borrow_mut();
-                    let base = Rc::clone(&rt.cloud_mount);
-                    rt.extra_cloud_mounts
-                        .entry(mount_key.clone())
-                        .or_insert_with(|| base.spawn_sysroot_driver(sr_id.clone(), claim_gen))
-                        .clone()
+                let (driver, was_cached) = {
+                    let rt = self.vfs_rt.borrow();
+                    if let Some(existing) = rt.extra_cloud_mounts.get(&mount_key) {
+                        (Rc::clone(existing), true)
+                    } else {
+                        (
+                            rt.cloud_mount
+                                .spawn_sysroot_driver(sr_id.clone(), claim_gen),
+                            false,
+                        )
+                    }
                 };
                 match self
                     .with_page_scope(false, driver.statfs(&Cred::root()))
@@ -2753,11 +2865,6 @@ impl Kernel {
                 {
                     Ok(_) => {}
                     Err(errno) => {
-                        self.vfs_rt
-                            .borrow_mut()
-                            .extra_cloud_mounts
-                            .remove(&mount_key);
-
                         let kind = match errno {
                             Errno::EACCES | Errno::EPERM => {
                                 abi::boot::Stage1FailureKind::CloudAccessDenied
@@ -2775,6 +2882,16 @@ impl Kernel {
                         ));
                     }
                 }
+                let driver = if was_cached {
+                    driver
+                } else {
+                    self.vfs_rt
+                        .borrow_mut()
+                        .extra_cloud_mounts
+                        .entry(mount_key.clone())
+                        .or_insert(driver)
+                        .clone()
+                };
                 mounted_root_fs = Some(driver as Rc<dyn Filesystem>);
                 mounted_root_fstype = FsType::Cloud;
                 mounted_root_rdonly = *read_only || cs.scope.sysroot_ro;

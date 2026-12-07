@@ -3579,23 +3579,31 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     }
 
     let volumeHandoffs = callerVolumeHandoffs ?? [];
+    let publisherKeyRewraps = [];
     if (callerVolumeHandoffs === null && port && vaultUnlocked && !skipHandoffsDueToLockedOptIn) {
       try {
-        // Security invariant (Wave E Round-3): pass ONLY `stageId`, `expectedEpoch`, and optional
-        // `expectedNewKemPkB64` assertion. The vault Worker fetches `/api/cloud-auth/rotation-volumes`
-        // directly over same-origin GET and refuses any inline `volumes` / `members`!
+        // Security invariant (Wave E Round-3 + Phase 2 #133): pass ONLY `stageId`, `expectedEpoch`,
+        // and optional `expectedNewKemPkB64` assertion. The vault Worker fetches
+        // `/api/cloud-auth/rotation-volumes` directly over same-origin GET and prepares both
+        // `volume_handoffs` and `publisher_key_rewraps` inside the isolated Worker!
         const handoffResp = await port.request('vault_prepare_volume_handoffs', {
           stageId,
           expectedEpoch: stagedEpoch,
           expectedNewKemPkB64: rotated.ml_kem_1024_pk_b64,
         });
-        if (!handoffResp || !Array.isArray(handoffResp.volume_handoffs)) {
+        if (
+          !handoffResp
+          || !Array.isArray(handoffResp.volume_handoffs)
+          || (handoffResp.publisher_key_rewraps !== undefined && !Array.isArray(handoffResp.publisher_key_rewraps))
+        ) {
           throw new Error('vault_prepare_volume_handoffs returned an invalid response.');
         }
         volumeHandoffs = handoffResp.volume_handoffs;
+        publisherKeyRewraps = handoffResp.publisher_key_rewraps ?? [];
       } catch (err) {
         if (err?.code === 'vault_locked' && allowUnmigrated) {
           volumeHandoffs = [];
+          publisherKeyRewraps = [];
         } else {
           if (port && stageId) {
             await port.request('vault_discard_staged', { stageId }).catch(() => {});
@@ -3735,6 +3743,7 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
           recovery_wrapped_keys: rotated.recovery_wrapped_keys,
           ...(inlineHandoffs.length > 0 ? { volume_handoffs: inlineHandoffs } : {}),
           ...(stagedHandoffDigests.length > 0 ? { staged_handoff_digests: stagedHandoffDigests } : {}),
+          ...(publisherKeyRewraps.length > 0 ? { publisher_key_rewraps: publisherKeyRewraps } : {}),
         },
         origin: resolvedOrigin,
         fetchFn: options.fetchFn,
@@ -3893,19 +3902,15 @@ export async function pqcGeneratePublisherKey(
 }
 
 /**
- * Unwrap and re-wrap an existing dual Publisher Keypair for updated owner `ML-KEM-1024` public
- * keys strictly inside the dedicated kernel Worker (`vault_rewrap_publisher_key`).
+ * Authoritatively fetch active org owner `ML-KEM-1024` keys and commit a wrapped dual Publisher
+ * Key re-wrap (or fresh dual-key rotation when `rotation_required` is set) strictly inside the
+ * dedicated kernel Worker (`vault_rewrap_publisher_key`).
  */
 export async function pqcRewrapPublisherKey(
   {
-    currentWrap,
+    orgSlug,
     publisherKeyId,
-    ownerId,
-    newKeyVersion,
-    recipients = [],
-    expectedGranterVkB64,
-    expectedKeyVersion,
-    granters,
+    forceFreshKeys,
   } = {},
   options = {},
 ) {
@@ -3913,14 +3918,9 @@ export async function pqcRewrapPublisherKey(
     throw new Error('kernelPort is required to rewrap a publisher keypair inside the vault Worker.');
   }
   return await options.kernelPort.request('vault_rewrap_publisher_key', {
-    currentWrap,
+    orgSlug,
     publisherKeyId,
-    ownerId,
-    newKeyVersion,
-    recipients,
-    ...(expectedGranterVkB64 ? { expectedGranterVkB64 } : {}),
-    ...(expectedKeyVersion !== undefined ? { expectedKeyVersion } : {}),
-    ...(Array.isArray(granters) ? { granters } : {}),
+    ...(forceFreshKeys === true ? { forceFreshKeys: true } : {}),
   });
 }
 
@@ -3940,72 +3940,47 @@ export async function pqcVerifyPublisherKeyWrap(wrap, expectedGranterVkB64, opti
 }
 
 /**
- * Unwrap the caller's active `DekWrapV2` inside the dedicated kernel Worker and emit a signed
- * `DekWrapV2` for an approved access requester with identical DEK & `dek_commit_b64`
- * (`vault_approve_dek_request`).
+ * Authoritatively fetch the pending DEK request & caller wrap inside the dedicated kernel Worker,
+ * emit a signed `DekWrapV2` with identical DEK & `dek_commit_b64`, and commit approval directly
+ * from inside the Worker (`vault_approve_dek_request`). Never returns raw wrap bytes to page JS.
  */
 export async function pqcApproveDekRequest(
   {
     tenant,
     volumeId,
-    currentWrap,
-    requesterKemKidHex,
-    requesterKemPkB64,
-    expectedGranterVkB64,
-    granters,
+    requestId,
+    expectedRequesterKemKidHex,
   } = {},
   options = {},
 ) {
   if (!options.kernelPort?.request) {
     throw new Error('kernelPort is required to approve a volume DEK request inside the vault Worker.');
   }
-  const resolvedOrigin = options.origin ? resolveOrigin(options.origin) : undefined;
   return await options.kernelPort.request('vault_approve_dek_request', {
     ...(tenant ? { tenant } : {}),
     volumeId,
-    currentWrap,
-    requesterKemKidHex,
-    requesterKemPkB64,
-    ...(expectedGranterVkB64 ? { expectedGranterVkB64 } : {}),
-    ...(Array.isArray(granters) ? { granters } : {}),
-    ...(resolvedOrigin ? { origin: resolvedOrigin } : {}),
-    ...(options.headers ? { headers: plainHeadersObject(options.headers) } : {}),
+    requestId,
+    ...(expectedRequesterKemKidHex ? { expectedRequesterKemKidHex } : {}),
   });
 }
 
 /**
- * Generate a fresh 32-byte volume DEK inside the dedicated kernel Worker and wrap it strictly to
- * the supplied approved recipients (`vault_rotate_volume_dek`).
+ * Authoritatively fetch approved wrap holders + historical `COWK` v2 keyring, generate a fresh
+ * 32-byte volume DEK, and commit `attach_rw` / `rotate_key_epoch` / `detach_rw` strictly inside
+ * the dedicated kernel Worker (`vault_rotate_volume_dek`). Never returns raw wraps or keyrings.
  */
 export async function pqcRotateVolumeDek(
   {
     tenant,
     volumeId,
-    currentWrap,
-    newKeyEpoch,
-    recipients = [],
-    expectedGranterVkB64,
-    granters,
-    sealedKeyringB64,
-    approvedWrapKids,
   } = {},
   options = {},
 ) {
   if (!options.kernelPort?.request) {
     throw new Error('kernelPort is required to rotate a volume DEK inside the vault Worker.');
   }
-  const resolvedOrigin = options.origin ? resolveOrigin(options.origin) : undefined;
   return await options.kernelPort.request('vault_rotate_volume_dek', {
     ...(tenant ? { tenant } : {}),
     volumeId,
-    currentWrap,
-    newKeyEpoch,
-    recipients,
-    ...(expectedGranterVkB64 ? { expectedGranterVkB64 } : {}),
-    ...(Array.isArray(granters) ? { granters } : {}),
-    ...(sealedKeyringB64 ? { sealedKeyringB64 } : {}),
-    ...(Array.isArray(approvedWrapKids) ? { approvedWrapKids } : {}),
-    ...(resolvedOrigin ? { origin: resolvedOrigin } : {}),
-    ...(options.headers ? { headers: plainHeadersObject(options.headers) } : {}),
   });
 }

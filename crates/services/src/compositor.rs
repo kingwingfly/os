@@ -52,6 +52,7 @@ struct PendingPortal {
     kind: PortalKind,
     mutating: bool,
     sa_key_commit_path: Option<String>,
+    cloud_api_req_id: Option<u32>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CloudApiPortalGrant {
@@ -486,11 +487,22 @@ impl CompositorCore {
         if cancel_streaming {
             let drained = std::mem::take(&mut self.portals);
             for portal in drained.into_values() {
+                let response = if let Some(req_id) = portal.cloud_api_req_id {
+                    PortalResponse::Account {
+                        outcome: AccountPortalOutcome::CloudApiResult {
+                            request_id: req_id,
+                            http_status: 499,
+                            body_json: r#"{"error":"Request cancelled (ECANCELED)"}"#.into(),
+                        },
+                    }
+                } else {
+                    PortalResponse::canceled(portal.kind, Errno::ECANCELED)
+                };
                 self.send(
                     portal.surface_id,
                     ClientEvent::PortalResult {
                         surface_id: portal.surface_id,
-                        response: PortalResponse::canceled(portal.kind, Errno::ECANCELED),
+                        response,
                     },
                 );
             }
@@ -1313,6 +1325,12 @@ impl CompositorCore {
                             )),
                             _ => None,
                         };
+                        let cloud_api_req_id = match &request {
+                            PortalRequest::Account {
+                                action: AccountPortalAction::CloudApi { request_id, .. },
+                            } => Some(*request_id),
+                            _ => None,
+                        };
                         self.portals.insert(
                             request_id,
                             PendingPortal {
@@ -1322,6 +1340,7 @@ impl CompositorCore {
                                 kind,
                                 mutating,
                                 sa_key_commit_path,
+                                cloud_api_req_id,
                             },
                         );
                         self.display(DisplayCmd::Portal {
@@ -5746,6 +5765,7 @@ mod tests {
                         method: "GET".into(),
                         path: "/api/cloud/invites".into(),
                         body_json: None,
+                        expected_uid: None,
                     },
                 },
             },
@@ -5787,30 +5807,35 @@ mod tests {
                 method: "GET".into(),
                 path: "/api/cloud/context".into(),
                 body_json: Some("{}".into()),
+                expected_uid: None,
             },
             AccountPortalAction::CloudApi {
                 request_id: 2,
                 method: "get".into(),
                 path: "/api/cloud/context".into(),
                 body_json: None,
+                expected_uid: None,
             },
             AccountPortalAction::CloudApi {
                 request_id: 2,
                 method: "HEAD".into(),
                 path: "/api/cloud/context".into(),
                 body_json: None,
+                expected_uid: None,
             },
             AccountPortalAction::CloudApi {
                 request_id: 2,
                 method: "GET".into(),
                 path: "/api/cloud/../fs".into(),
                 body_json: None,
+                expected_uid: None,
             },
             AccountPortalAction::CloudApi {
                 request_id: 2,
                 method: "GET".into(),
                 path: "/api/volumes/rpc".into(),
                 body_json: None,
+                expected_uid: None,
             },
             AccountPortalAction::GeneratePublisherKey {
                 org_slug: "acme".into(),
@@ -5849,6 +5874,7 @@ mod tests {
                             method: "POST".into(),
                             path: "/api/cloud/orgs".into(),
                             body_json: Some(r#"{"slug":"acme"}"#.into()),
+                            expected_uid: None,
                         },
                     },
                 }
@@ -5875,6 +5901,7 @@ mod tests {
                             method: "POST".into(),
                             path: "/api/cloud/orgs/evil/invites".into(),
                             body_json: Some("{}".into()),
+                            expected_uid: None,
                         },
                     },
                 }
@@ -5892,6 +5919,7 @@ mod tests {
                         method: "POST".into(),
                         path: "/api/cloud/orgs".into(),
                         body_json: Some(r#"{"slug":"acme"}"#.into()),
+                        expected_uid: None,
                     },
                 },
             },
@@ -5922,6 +5950,7 @@ mod tests {
                             method: "POST".into(),
                             path: "/api/cloud/orgs".into(),
                             body_json: Some(r#"{"slug":"acme2"}"#.into()),
+                            expected_uid: None,
                         },
                     },
                 }

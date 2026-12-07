@@ -120,7 +120,16 @@
     joinRequests: [],
     publisherKeys: [],
     publisherPins: [],
+    errors: {},
   };
+  let lastSignedInCloudKey = null;
+  function clearTransientInviteSecret() {
+    lastCreatedInviteToken = '';
+    const tokBox = root.querySelector('[data-iam-link-token-box]');
+    const tokVal = root.querySelector('[data-iam-link-token-val]');
+    if (tokBox) tokBox.hidden = true;
+    if (tokVal) tokVal.textContent = '';
+  }
   let dekState = {
     volumeId: '',
     tenant: '',
@@ -913,6 +922,9 @@
       outCard.hidden = false;
       adminWrap.hidden = true;
       iamLoadedOrg = null;
+      pendingDeleteOrgSlug = null;
+      pendingRevokePkId = null;
+      clearTransientInviteSecret();
       return;
     }
     outCard.hidden = true;
@@ -1035,9 +1047,17 @@
   async function safeCloudGet(path) {
     try {
       return await cloudApiCall('GET', path);
-    } catch {
-      return { status: 0, body: {} };
+    } catch (err) {
+      return { status: 0, body: { error: err?.message || 'Request failed' } };
     }
+  }
+
+  function readRespError(resp, label) {
+    if (resp && resp.status >= 200 && resp.status < 300) return null;
+    const msg = typeof resp?.body?.error === 'string' && resp.body.error.trim()
+      ? resp.body.error.trim()
+      : (resp?.status ? `HTTP ${resp.status}` : 'network/transport error');
+    return `Failed loading ${label}: ${msg}`;
   }
 
   async function loadIamOrgData(orgSlug) {
@@ -1071,28 +1091,47 @@
         safeCloudGet(`/api/cloud/orgs/${encOrg}/publisher-keys`),
         safeCloudGet(`/api/cloud/trust/publisher-pins?scope_org=${encOrg}`),
       ]);
+      const errors = {
+        members: readRespError(mR, 'members'),
+        inboxInvites: readRespError(inboxR, 'invitations'),
+        discoverableOrgs: readRespError(discR, 'discoverable organizations'),
+        orgInvites: personal ? null : readRespError(orgInvR, 'organization invitations'),
+        inviteLinks: personal ? null : readRespError(linksR, 'invite links'),
+        joinRequests: personal ? null : readRespError(joinsR, 'join requests'),
+        publisherKeys: readRespError(pkR, 'publisher keys'),
+        publisherPins: readRespError(pinsR, 'pinned publisher keys'),
+      };
+      // Only keep `iamLoadedOrg` unset on transient transport errors (never loop-retry HTTP 403/404).
+      const hasTransient = [mR, inboxR, discR, orgInvR, linksR, joinsR, pkR, pinsR].some(
+        r => !r || r.status === 0 || r.status >= 500,
+      );
       iamLoadedOrg = orgSlug;
+      if (hasTransient) {
+        const firstErr = Object.values(errors).find(Boolean);
+        if (firstErr) showToast('error', firstErr);
+      }
       iamData = {
         epoch: bR.body?.policy_epoch || rR.body?.policy_epoch || 1,
-        members: Array.isArray(mR.body?.members) ? mR.body.members : [],
-        groups: Array.isArray(gR.body?.groups) ? gR.body.groups : [],
-        roles: Array.isArray(rR.body?.roles) ? rR.body.roles : [],
-        bindings: Array.isArray(bR.body?.bindings) ? bR.body.bindings : [],
-        denies: Array.isArray(dR.body?.policies) ? dR.body.policies : [],
-        tagKeys: Array.isArray(tR.body?.keys) ? tR.body.keys : [],
-        tagValues: Array.isArray(tR.body?.values) ? tR.body.values : [],
-        tagBindings: Array.isArray(tbR.body?.bindings) ? tbR.body.bindings : [],
-        serviceAccounts: Array.isArray(saR.body?.service_accounts) ? saR.body.service_accounts : [],
+        members: mR.status >= 200 && mR.status < 300 && Array.isArray(mR.body?.members) ? mR.body.members : [],
+        groups: gR.status >= 200 && gR.status < 300 && Array.isArray(gR.body?.groups) ? gR.body.groups : [],
+        roles: rR.status >= 200 && rR.status < 300 && Array.isArray(rR.body?.roles) ? rR.body.roles : [],
+        bindings: bR.status >= 200 && bR.status < 300 && Array.isArray(bR.body?.bindings) ? bR.body.bindings : [],
+        denies: dR.status >= 200 && dR.status < 300 && Array.isArray(dR.body?.policies) ? dR.body.policies : [],
+        tagKeys: tR.status >= 200 && tR.status < 300 && Array.isArray(tR.body?.keys) ? tR.body.keys : [],
+        tagValues: tR.status >= 200 && tR.status < 300 && Array.isArray(tR.body?.values) ? tR.body.values : [],
+        tagBindings: tbR.status >= 200 && tbR.status < 300 && Array.isArray(tbR.body?.bindings) ? tbR.body.bindings : [],
+        serviceAccounts: saR.status >= 200 && saR.status < 300 && Array.isArray(saR.body?.service_accounts) ? saR.body.service_accounts : [],
         secPolicy: spR.body?.security_policy || { disable_sa_key_creation: false, sso_only: false },
-        oidcProviders: Array.isArray(oidcR.body?.providers) ? oidcR.body.providers : [],
-        auditEvents: Array.isArray(audR.body?.events) ? audR.body.events : [],
-        inboxInvites: Array.isArray(inboxR.body?.invites) ? inboxR.body.invites : [],
-        discoverableOrgs: Array.isArray(discR.body?.orgs) ? discR.body.orgs : [],
-        orgInvites: Array.isArray(orgInvR.body?.invites) ? orgInvR.body.invites : [],
-        inviteLinks: Array.isArray(linksR.body?.invite_links) ? linksR.body.invite_links : [],
-        joinRequests: Array.isArray(joinsR.body?.join_requests) ? joinsR.body.join_requests : [],
-        publisherKeys: Array.isArray(pkR.body?.publisher_keys) ? pkR.body.publisher_keys : [],
-        publisherPins: Array.isArray(pinsR.body?.pins) ? pinsR.body.pins : [],
+        oidcProviders: oidcR.status >= 200 && oidcR.status < 300 && Array.isArray(oidcR.body?.providers) ? oidcR.body.providers : [],
+        auditEvents: audR.status >= 200 && audR.status < 300 && Array.isArray(audR.body?.events) ? audR.body.events : [],
+        inboxInvites: inboxR.status >= 200 && inboxR.status < 300 && Array.isArray(inboxR.body?.invites) ? inboxR.body.invites : [],
+        discoverableOrgs: discR.status >= 200 && discR.status < 300 && Array.isArray(discR.body?.orgs) ? discR.body.orgs : [],
+        orgInvites: orgInvR.status >= 200 && orgInvR.status < 300 && Array.isArray(orgInvR.body?.invites) ? orgInvR.body.invites : [],
+        inviteLinks: linksR.status >= 200 && linksR.status < 300 && Array.isArray(linksR.body?.invite_links) ? linksR.body.invite_links : [],
+        joinRequests: joinsR.status >= 200 && joinsR.status < 300 && Array.isArray(joinsR.body?.join_requests) ? joinsR.body.join_requests : [],
+        publisherKeys: pkR.status >= 200 && pkR.status < 300 && Array.isArray(pkR.body?.publisher_keys) ? pkR.body.publisher_keys : [],
+        publisherPins: pinsR.status >= 200 && pinsR.status < 300 && Array.isArray(pinsR.body?.pins) ? pinsR.body.pins : [],
+        errors,
       };
       const org = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === orgSlug) : null;
       populateIamDatalists(ctx, org);
@@ -1698,7 +1737,9 @@
     const linksList = root.querySelector('[data-iam-links-list]');
     if (linksList && !personal) {
       linksList.replaceChildren();
-      if (!iamData.inviteLinks.length) {
+      if (iamData.errors?.inviteLinks) {
+        linksList.append(el('div', 'iam-empty iam-error', iamData.errors.inviteLinks));
+      } else if (!iamData.inviteLinks.length) {
         linksList.append(el('div', 'iam-empty', 'No invite links created yet.'));
       } else {
         for (const lnk of iamData.inviteLinks) {
@@ -1800,7 +1841,9 @@
     const pkList = root.querySelector('[data-iam-pk-list]');
     if (pkList) {
       pkList.replaceChildren();
-      if (!iamData.publisherKeys.length) {
+      if (iamData.errors?.publisherKeys) {
+        pkList.append(el('div', 'iam-empty iam-error', iamData.errors.publisherKeys));
+      } else if (!iamData.publisherKeys.length) {
         pkList.append(el('div', 'iam-empty', 'No publisher keys registered for this workspace yet.'));
       } else {
         for (const k of iamData.publisherKeys) {
@@ -1853,7 +1896,9 @@
     const pinsList = root.querySelector('[data-iam-pins-list]');
     if (pinsList) {
       pinsList.replaceChildren();
-      if (!iamData.publisherPins.length) {
+      if (iamData.errors?.publisherPins) {
+        pinsList.append(el('div', 'iam-empty iam-error', iamData.errors.publisherPins));
+      } else if (!iamData.publisherPins.length) {
         pinsList.append(el('div', 'iam-empty', 'No pinned publisher keys yet. Pin keys here independently of catalog metadata.'));
       } else {
         for (const p of iamData.publisherPins) {
@@ -2502,7 +2547,7 @@
         if (sr.backing === 'cowfs') {
           metaChips.append(el('span', 'chip chip-ok', 'os-cowfs · ZK Encrypted · RWO/ROX'));
         } else if (sr.backing === 'cloudfs') {
-          metaChips.append(el('span', 'chip chip-gen', `gen #${claimGen > 0 ? claimGen : 1}`));
+          metaChips.append(el('span', claimGen > 0 ? 'chip chip-gen' : 'chip chip-warn', claimGen > 0 ? `gen #${claimGen}` : 'gen unavailable'));
           metaChips.append(el('span', 'chip chip-warn', 'Non-ZK server-mediated concurrent RWX'));
         } else {
           metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
@@ -2540,7 +2585,11 @@
     const addBootBtn = root.querySelector('[data-sr-add-boot]');
     const resetLocalBootBtn = root.querySelector('[data-sr-reset-local-boot]');
     const toggleCreateBtn = root.querySelector('[data-sr-toggle-create]');
-    if (attachBtn) attachBtn.disabled = busy || !sel?.sr;
+    const selectedIsOci = sel?.sr?.backing === 'oci';
+    const selectedCloudfsMissingGen = sel?.sr?.backing === 'cloudfs' && !(Number(sel.sr.claim_generation) >= 1);
+    if (attachBtn) {
+      attachBtn.disabled = busy || !sel?.sr || selectedIsOci || selectedCloudfsMissingGen;
+    }
     if (forkToggleBtn) {
       forkToggleBtn.hidden = !sel?.sr || !canWrite || sel.sr.backing !== 'cowfs';
       forkToggleBtn.disabled = busy || !sel?.sr;
@@ -2551,8 +2600,8 @@
       deleteBtn.textContent = sel?.sr && pendingDeleteClaimId === sel.sr.id ? 'Confirm Delete' : 'Delete Claim';
     }
     if (bootstrapBtn) {
-      bootstrapBtn.hidden = !sel?.sr || selectedIsBootable || !canWrite || sel.sr.backing === 'oci';
-      bootstrapBtn.disabled = busy || !sel?.sr;
+      bootstrapBtn.hidden = !sel?.sr || selectedIsBootable || !canWrite || selectedIsOci;
+      bootstrapBtn.disabled = busy || !sel?.sr || selectedIsOci || selectedCloudfsMissingGen;
     }
     if (addBootBtn) {
       addBootBtn.hidden = !sel?.sr || !selectedIsBootable;
@@ -2779,6 +2828,15 @@
     if (e.target.closest('[data-sr-attach]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
+      if (sel.sr.backing === 'oci') {
+        showToast('error', 'OCI image-backed sysroots are deferred to Phase 3 (dual-signature verification required).');
+        return;
+      }
+      const claimGen = Number(sel.sr.claim_generation || 0);
+      if (sel.sr.backing === 'cloudfs' && (!Number.isInteger(claimGen) || claimGen < 1)) {
+        showToast('error', 'CloudFS claim generation is unavailable; refresh claims before attaching.');
+        return;
+      }
       const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
       send({
         t: 'attach_sysroot',
@@ -2790,13 +2848,22 @@
         tenant: sel.sr.tenant ?? null,
         volume_id: sel.sr.volume_id ?? null,
         read_only: ro,
-        claim_generation: Number(sel.sr.claim_generation || 0),
+        claim_generation: claimGen,
       });
       return;
     }
     if (e.target.closest('[data-sr-bootstrap]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
+      if (sel.sr.backing === 'oci') {
+        showToast('error', 'OCI image-backed sysroots are deferred to Phase 3 (dual-signature verification required).');
+        return;
+      }
+      const claimGen = Number(sel.sr.claim_generation || 0);
+      if (sel.sr.backing === 'cloudfs' && (!Number.isInteger(claimGen) || claimGen < 1)) {
+        showToast('error', 'CloudFS claim generation is unavailable; refresh claims before bootstrapping.');
+        return;
+      }
       send({
         t: 'bootstrap_sysroot',
         org_slug: sel.sr.org_slug,
@@ -2806,7 +2873,7 @@
         backing: sel.sr.backing,
         tenant: sel.sr.tenant ?? null,
         volume_id: sel.sr.volume_id ?? null,
-        claim_generation: Number(sel.sr.claim_generation || 0),
+        claim_generation: claimGen,
       });
       return;
     }
@@ -3061,7 +3128,13 @@
       if (tenInp && ten) tenInp.value = ten;
       if (vol) void loadDekRequests(vol, ten);
     } else if (e.target.matches('[data-iam-org]')) {
-      iamOrgSlug = e.target.value;
+      const nextOrg = e.target.value;
+      if (nextOrg !== iamOrgSlug) {
+        pendingDeleteOrgSlug = null;
+        pendingRevokePkId = null;
+        clearTransientInviteSecret();
+      }
+      iamOrgSlug = nextOrg;
       iamNsSlug = '';
       iamSrSlug = '';
       iamLoadedOrg = null;
@@ -3128,7 +3201,7 @@
       }
       const path = `/api/cloud/orgs/${encodeURIComponent(sel.sr.org_slug)}/namespaces/${encodeURIComponent(sel.sr.namespace_slug)}/sysroots/${encodeURIComponent(sel.sr.slug)}/fork`;
       const resp = await cloudApiCall('POST', path, {
-        slug: newSlug,
+        target_slug: newSlug,
         ...(source_snapshot ? { source_snapshot } : {}),
       });
       if (resp.status >= 200 && resp.status < 300) {
@@ -3998,15 +4071,28 @@
       state = msg;
       const cloudSnap = msg.cloud || {};
       if (!cloudSnap.signed_in) {
+        lastSignedInCloudKey = null;
         recoveryVerifyFeedback = null;
         pendingRecoveryVerify = null;
         pendingRecoveryRotate = null;
         pendingVaultRefresh = null;
+        pendingDeleteOrgSlug = null;
+        pendingRevokePkId = null;
+        iamLoadedOrg = null;
+        clearTransientInviteSecret();
         richContext = null;
         richContextKey = null;
         dekState = { volumeId: '', tenant: '', loading: false, data: null, approvedCount: null };
       } else {
         const snapCtx = cloudSnap.context;
+        const curAcctKey = `${snapCtx?.uid ?? ''}:${cloudSnap.user_id ?? ''}:${cloudSnap.cloud_user ?? ''}`;
+        if (lastSignedInCloudKey !== null && lastSignedInCloudKey !== curAcctKey) {
+          pendingDeleteOrgSlug = null;
+          pendingRevokePkId = null;
+          iamLoadedOrg = null;
+          clearTransientInviteSecret();
+        }
+        lastSignedInCloudKey = curAcctKey;
         const nextKey = snapCtx
           ? `${snapCtx.uid ?? ''}:${(snapCtx.orgs || []).length}:${(snapCtx.sysroots || []).length}`
           : null;

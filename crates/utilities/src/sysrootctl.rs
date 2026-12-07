@@ -47,6 +47,13 @@ pub(super) fn format_cloud_ctl_open_error(err: abi::Error) -> String {
 }
 
 pub(super) fn storage_class_label(backing: &str, raw_class: Option<&str>) -> &'static str {
+    // Check backing first so stale `os-cowfs-zk` storage_class metadata can NEVER mislabel a
+    // non-ZK `cloudfs` claim (or deferred `oci` claim) as ZK-encrypted.
+    match backing {
+        "cloudfs" => return "cloudfs-rwx-non-zk (non-ZK server-mediated RWX Filestore/NFS)",
+        "oci" => return "oci (deferred to Phase 3)",
+        _ => {}
+    }
     if let Some(class) = raw_class {
         match class {
             "os-cowfs-zk" => return "os-cowfs-zk (ZK RWO/ROX)",
@@ -56,8 +63,6 @@ pub(super) fn storage_class_label(backing: &str, raw_class: Option<&str>) -> &'s
     }
     match backing {
         "cowfs" => "os-cowfs-zk (ZK RWO/ROX)",
-        "cloudfs" => "cloudfs-rwx-non-zk (non-ZK server-mediated RWX Filestore/NFS)",
-        "oci" => "oci (deferred to Phase 3)",
         _ => "unknown",
     }
 }
@@ -728,6 +733,15 @@ fn bootstrap_record(
         "sysroots",
         &sr.slug,
     ])?;
+    if sr.backing == SysrootBacking::Oci {
+        return Err(OCI_PHASE3_MSG.into());
+    }
+    if sr.backing == SysrootBacking::Cloudfs && claim_generation == 0 {
+        return Err(format!(
+            "cloudfs claim '{}/{}/{}' did not report a positive claim_generation",
+            sr.org_slug, sr.namespace_slug, sr.slug
+        ));
+    }
     opts.root_spec = Some(format!(
         "{}:sr:{}:{}:{}",
         sr.backing.as_str(),
@@ -1481,6 +1495,7 @@ mod tests {
             "slug": "dev",
             "display_name": "Dev OS",
             "backing": "cloudfs",
+            "claim_generation": 1,
             "tenant": "t-acme",
             "volume_id": "sr-cloud-1",
             "image_ref": null,
@@ -1553,5 +1568,9 @@ mod tests {
         assert!(parsed.iter().any(|e| e.file == "/boot" && e.spec.contains(abi::boot::ESP_VOLUME_ID)));
         assert!(tmp.join("etc/os-release").exists());
         let _ = std::fs::remove_dir_all(&tmp);
+        // Low #12: backing takes precedence over stale storage_class metadata.
+        assert!(storage_class_label("cloudfs", Some("os-cowfs-zk")).starts_with("cloudfs-rwx-non-zk"));
+        assert!(storage_class_label("oci", Some("os-cowfs-zk")).starts_with("oci"));
+        assert!(storage_class_label("cowfs", Some("os-cowfs-zk")).starts_with("os-cowfs-zk"));
     }
 }

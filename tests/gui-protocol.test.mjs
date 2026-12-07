@@ -1337,6 +1337,9 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
   }
   assert.ok(bridgeSrc.includes("status: 'cloud_api_result'") && bridgeSrc.includes('http_status: httpStatus'));
   assert.ok(bridgeSrc.includes("credentials: 'same-origin'"));
+  assert.ok(bridgeSrc.includes("redirect: 'error'"), 'CloudApi fetch must reject redirects');
+  assert.ok(settingsJs.includes('target_slug: newSlug'), 'Settings fork must send target_slug');
+  assert.ok(portalRs.includes('expected_uid: Option<u32>'), 'CloudApi portal action must carry optional expected_uid');
 
   // #987 polish nit #2: active cloud auth tab hover specificity fix.
   assert.ok(settingsCss.includes('.cloud-auth-tab:not(.active):hover:not(:disabled)'));

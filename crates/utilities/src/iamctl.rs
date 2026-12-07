@@ -2959,11 +2959,39 @@ fn cmd_publisher_key(args: &[String], as_json: bool) -> Result<(), String> {
             if let Some(id) = key_id {
                 payload["publisher_key_id"] = json!(id);
             }
-            let body = match cloud_api("POST", &api_path, Some(payload)).and_then(check_status) {
-                Ok(b) => b,
-                Err(e) => {
+            let body = match cloud_api("POST", &api_path, Some(payload)) {
+                Ok(raw_resp) if (200..300).contains(&raw_resp.status) => raw_resp.body,
+                Ok(raw_resp)
+                    if (400..500).contains(&raw_resp.status) && raw_resp.status != 408 =>
+                {
+                    // Explicit pre-commit 4xx HTTP rejection proves the server did NOT register
+                    // the public key, so removing the prewritten `0600` bundle file is safe.
                     let _ = std::fs::remove_file(&out_path);
-                    return Err(e);
+                    return Err(check_status(raw_resp).unwrap_err());
+                }
+                Ok(raw_resp) => {
+                    // Ambiguous HTTP 408/5xx failure: server may have committed the public key
+                    // before returning the error. KEEP the sole `0600` offline-CI bundle file
+                    // intact on disk (matching `sa key create`).
+                    let err = check_status(raw_resp).unwrap_err();
+                    eprintln!(
+                        "iamctl: ambiguous offline publisher key registration failure ({err}); kept prewritten 0600 bundle at '{out_path}' (dsa={}, slh={})",
+                        generated.dsa_kid_hex, generated.slh_kid_hex
+                    );
+                    return Err(format!(
+                        "{err} (registration status is ambiguous; kept private bundle file at '{out_path}' — inspect server publisher keys before deleting manually)"
+                    ));
+                }
+                Err(transport_err) => {
+                    // Ambiguous network/timeout failure: response may have been lost after commit.
+                    // KEEP the sole `0600` offline-CI bundle file intact on disk.
+                    eprintln!(
+                        "iamctl: ambiguous offline publisher key registration failure ({transport_err}); kept prewritten 0600 bundle at '{out_path}' (dsa={}, slh={})",
+                        generated.dsa_kid_hex, generated.slh_kid_hex
+                    );
+                    return Err(format!(
+                        "{transport_err} (registration status is ambiguous; kept private bundle file at '{out_path}' — inspect server publisher keys before deleting manually)"
+                    ));
                 }
             };
             if as_json {
@@ -4516,6 +4544,53 @@ mod tests {
 
         let _ = std::fs::remove_file(&offline_out);
         let _ = std::fs::remove_file(&wrap_in);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn phase2_offline_publisher_key_kept_on_ambiguous_failure_and_unlinked_on_4xx() {
+        let dir = std::env::temp_dir().join(format!("iamctl-p2-ambig-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let keep_502 = dir.join("keep-502.json");
+        let keep_408 = dir.join("keep-408.json");
+        let keep_net = dir.join("keep-net.json");
+        let drop_409 = dir.join("drop-409.json");
+        for p in [&keep_502, &keep_408, &keep_net, &drop_409] {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp { status: 502, body: json!({ "error": "gateway timeout" }) }),
+                Ok(CloudApiIoctlResp { status: 408, body: json!({ "error": "request timeout" }) }),
+                Err("connection reset by peer".into()),
+                Ok(CloudApiIoctlResp { status: 409, body: json!({ "error": "slug already exists" }) }),
+            ],
+            || {
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "k502", "--out", &keep_502.to_string_lossy()])),
+                    0
+                );
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "k408", "--out", &keep_408.to_string_lossy()])),
+                    0
+                );
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "knet", "--out", &keep_net.to_string_lossy()])),
+                    0
+                );
+                assert_ne!(
+                    run(&s(&["publisher-key", "generate-offline", "acme", "k409", "--out", &drop_409.to_string_lossy()])),
+                    0
+                );
+            },
+        );
+        assert!(keep_502.exists(), "502 ambiguous error must preserve 0600 offline bundle");
+        assert!(keep_408.exists(), "408 ambiguous error must preserve 0600 offline bundle");
+        assert!(keep_net.exists(), "transport error must preserve 0600 offline bundle");
+        assert!(!drop_409.exists(), "explicit 409 pre-commit rejection should unlink unaccepted bundle");
+        for p in [&keep_502, &keep_408, &keep_net, &drop_409] {
+            let _ = std::fs::remove_file(p);
+        }
         let _ = std::fs::remove_dir(&dir);
     }
 }

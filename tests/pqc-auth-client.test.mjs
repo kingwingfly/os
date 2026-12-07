@@ -6227,15 +6227,15 @@ test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client
     /kernelPort is required/,
   );
   await assert.rejects(
-    () => pqcRewrapPublisherKey({ currentWrap: {}, publisherKeyId: 'pk:1', ownerId: 'org:acme', newKeyVersion: 2 }),
+    () => pqcRewrapPublisherKey({ orgSlug: 'acme', publisherKeyId: 'pk:1' }),
     /kernelPort is required/,
   );
   await assert.rejects(
-    () => pqcApproveDekRequest({ volumeId: 'v1', currentWrap: {}, requesterKemKidHex: 'a'.repeat(96), requesterKemPkB64: 'AA' }),
+    () => pqcApproveDekRequest({ volumeId: 'v1', requestId: 'dr-1' }),
     /kernelPort is required/,
   );
   await assert.rejects(
-    () => pqcRotateVolumeDek({ volumeId: 'v1', currentWrap: {}, newKeyEpoch: 2, recipients: [] }),
+    () => pqcRotateVolumeDek({ volumeId: 'v1' }),
     /kernelPort is required/,
   );
 
@@ -6257,21 +6257,22 @@ test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client
   );
   assert.equal(offlineFallback.offline_bundle_b64, 'seed');
 
-  // With kernelPort attached, all 4 Phase 2 RPCs forward exact names and payloads.
+  // With kernelPort attached, all 4 Phase 2 RPCs forward ONLY strict non-authoritative IDs
+  // (never page-supplied wraps, recipients, or requester KEM public keys).
   await pqcGeneratePublisherKey(
     { publisherKeyId: 'pk:1', ownerId: 'org:acme', keyVersion: 1, custodyMode: 'wrapped', recipients: [{ kem_pk_b64: 'ek' }] },
     { kernelPort: mockPort },
   );
   await pqcRewrapPublisherKey(
-    { currentWrap: { version: 1 }, publisherKeyId: 'pk:1', ownerId: 'org:acme', newKeyVersion: 2, recipients: [{ kem_pk_b64: 'ek' }] },
+    { orgSlug: 'acme', publisherKeyId: 'pk:1', forceFreshKeys: true },
     { kernelPort: mockPort },
   );
   await pqcApproveDekRequest(
-    { tenant: 'org-acme', volumeId: 'v1', currentWrap: { version: 2 }, requesterKemKidHex: 'c'.repeat(96), requesterKemPkB64: 'ek2' },
+    { tenant: 'org-acme', volumeId: 'v1', requestId: 'dr-1', expectedRequesterKemKidHex: 'c'.repeat(96) },
     { kernelPort: mockPort },
   );
   await pqcRotateVolumeDek(
-    { tenant: 'org-acme', volumeId: 'v1', currentWrap: { version: 2 }, newKeyEpoch: 2, recipients: [{ kem_kid_hex: 'c'.repeat(96), kem_pk_b64: 'ek2' }], approvedWrapKids: ['c'.repeat(96)] },
+    { tenant: 'org-acme', volumeId: 'v1' },
     { kernelPort: mockPort },
   );
   assert.deepEqual(
@@ -6283,7 +6284,9 @@ test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client
       'vault_rotate_volume_dek',
     ],
   );
-  assert.deepEqual(calls[3].args.approvedWrapKids, ['c'.repeat(96)]);
+  assert.deepEqual(calls[1].args, { orgSlug: 'acme', publisherKeyId: 'pk:1', forceFreshKeys: true });
+  assert.deepEqual(calls[2].args, { tenant: 'org-acme', volumeId: 'v1', requestId: 'dr-1', expectedRequesterKemKidHex: 'c'.repeat(96) });
+  assert.deepEqual(calls[3].args, { tenant: 'org-acme', volumeId: 'v1' });
 
   // Verify wrapper decodes base64url VK bytes before invoking WASM export.
   let seenVkLen = 0;

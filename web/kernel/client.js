@@ -602,12 +602,14 @@ async function driveCloudOnlineTarget(action, scope = null) {
         ? scope.devices.filter(d => CLOUD_DEVICE_UNITS.includes(d))
         : (scope ? [] : CLOUD_DEVICE_UNITS),
     );
-    const isFullCloudOnline = wantsCloudFs && CLOUD_DEVICE_UNITS.every(d => devSet.has(d));
-    if (isFullCloudOnline) {
-      await sendCtl('start', 'cloud-online.target');
-      return;
+    // Phase 2 (#133): implicit default `cloud.mount` (/mnt/cloud) is retired — never auto-mount
+    // `cloud.mount` on login even when `scope.cloud_fs === true` (and avoid `cloud-online.target`,
+    // whose `WantedBy` pulls in `cloud.mount`). Explicit named claims attach via `sysrootctl attach`
+    // or Settings -> Storage Claims.
+    const ops = [];
+    if (!wantsCloudFs) {
+      ops.push(sendCtl('stop', 'cloud.mount'));
     }
-    const ops = [sendCtl(wantsCloudFs ? 'start' : 'stop', 'cloud.mount')];
     for (const dev of CLOUD_DEVICE_UNITS) {
       ops.push(sendCtl(devSet.has(dev) ? 'start' : 'stop', `devattach@${dev}.service`));
     }
@@ -2542,6 +2544,43 @@ function currentPick(pick) {
 }
 self.onGuiPickCurrent = request => currentPick(guiPicks.get(request));
 const guiPortals = new Map();
+// Single-use host-side follow-up grants for multi-step Settings AccountPortal::CloudApi flows
+// whose first step already consumed `guiActivation` (SA key commit, bootable sysroot PATCH,
+// paired tag-key + tag-value creation). Strictly bound to `(surface, session, method, path)`.
+const guiCloudApiGrants = [];
+const SAFE_GRANT_SEG_RE = /^[A-Za-z0-9._-]{1,64}$/;
+function pruneGuiCloudApiGrants(now = Date.now()) {
+  for (let i = guiCloudApiGrants.length - 1; i >= 0; i--) {
+    if (guiCloudApiGrants[i].expiresAt <= now) guiCloudApiGrants.splice(i, 1);
+  }
+}
+function addGuiCloudApiGrant(surface, session, method, path, ttlMs) {
+  if (!session || typeof method !== 'string' || typeof path !== 'string') return;
+  const now = Date.now();
+  pruneGuiCloudApiGrants(now);
+  while (guiCloudApiGrants.length >= 8) guiCloudApiGrants.shift();
+  guiCloudApiGrants.push({ surface, session, method, path, expiresAt: now + ttlMs });
+}
+function consumeGuiCloudApiGrant(surface, session, method, path) {
+  if (!session) return false;
+  const now = Date.now();
+  pruneGuiCloudApiGrants(now);
+  const idx = guiCloudApiGrants.findIndex(
+    g => g.surface === surface && g.session === session && g.method === method && g.path === path,
+  );
+  if (idx < 0) return false;
+  guiCloudApiGrants.splice(idx, 1);
+  return true;
+}
+function clearGuiCloudApiGrants(surface = null) {
+  if (surface === null) {
+    guiCloudApiGrants.length = 0;
+    return;
+  }
+  for (let i = guiCloudApiGrants.length - 1; i >= 0; i--) {
+    if (guiCloudApiGrants[i].surface === surface) guiCloudApiGrants.splice(i, 1);
+  }
+}
 const pendingMountTransports = new Map();
 let nextMountTransportId = 1;
 let mountTransportReady = false;
@@ -2611,11 +2650,24 @@ function retirePortal(portal, notify, sessionChanged = false, customResponse = n
   if (guiPortals.get(portal.request) !== portal) return;
   guiPortals.delete(portal.request);
   if (notify) {
+    let response = customResponse;
+    if (!response && portal.kind === 'account' && portal.action?.action === 'cloud_api') {
+      const reqId = Number.isInteger(portal.action.request_id) ? portal.action.request_id >>> 0 : 0;
+      response = {
+        portal: 'account',
+        outcome: {
+          status: 'cloud_api_result',
+          request_id: reqId,
+          http_status: sessionChanged ? 409 : 499,
+          body_json: JSON.stringify({ error: sessionChanged ? 'cloud_session_changed' : 'Request cancelled (ECANCELED).' }),
+        },
+      };
+    }
     void guiInput({
       op: 'portal_result',
       request_id: portal.request,
       surface_id: portal.surface,
-      response: customResponse ?? canceledPortalResponse(portal.kind, sessionChanged),
+      response: response ?? canceledPortalResponse(portal.kind, sessionChanged),
     }).catch(reportGui);
   }
 }
@@ -2880,6 +2932,7 @@ self.onGuiDisplayCmd = raw => {
     for (const pick of guiPicks.values()) if (cmd.op === 'seat_reset' || pick.surface === cmd.surface_id) retirePick(pick, false);
     for (const portal of guiPortals.values()) if (cmd.op === 'seat_reset' || portal.surface === cmd.surface_id) retirePortal(portal, false);
     if (cmd.op === 'seat_reset' || guiActivation?.surface === cmd.surface_id) guiActivation = null;
+    clearGuiCloudApiGrants(cmd.op === 'seat_reset' ? null : cmd.surface_id);
   }
   if (cmd.op === 'map') {
     if (cmd.role === 'greeter' || cmd.role === 'lock') {
@@ -2969,19 +3022,38 @@ self.onGuiDisplayCmd = raw => {
   if (cmd.op === 'portal') {
     const kind = cmd.request?.portal;
     const action = cmd.request?.action;
+    const isCloudApiGet = kind === 'account'
+      && action?.action === 'cloud_api'
+      && action?.method === 'GET';
     const mutating = !(
       (kind === 'mounts' && action?.action === 'capabilities') ||
       (kind === 'account' && (
         action?.action === 'status' ||
         action?.action === 'finalize_sa_key' ||
-        action?.action === 'cloud_api'
+        isCloudApiGet
       )) ||
       (kind === 'desktop' && action?.action === 'get_preferences')
     );
-    const session = mutating
-      ? (guiActivation?.surface === cmd.surface_id ? guiActivation.session : null)
-      : guiSession();
-    if (mutating) guiActivation = null;
+    const liveSess = guiSession();
+    let usedFollowUpGrant = false;
+    let session;
+    if (!mutating) {
+      session = liveSess;
+    } else if (guiActivation?.surface === cmd.surface_id) {
+      session = guiActivation.session;
+    } else if (
+      kind === 'account'
+      && action?.action === 'cloud_api'
+      && typeof action?.method === 'string'
+      && typeof action?.path === 'string'
+      && consumeGuiCloudApiGrant(cmd.surface_id, liveSess, action.method, action.path)
+    ) {
+      session = liveSess;
+      usedFollowUpGrant = true;
+    } else {
+      session = null;
+    }
+    if (mutating && !usedFollowUpGrant) guiActivation = null;
     const portal = {
       session,
       request: cmd.request_id,
@@ -3004,15 +3076,36 @@ self.onGuiDisplayCmd = raw => {
     } catch { /* The next check cancels a retired endpoint. */ }
     guiPortals.set(portal.request, portal);
     const forbidden = !portalAuthorized(kind, portal)
-      || (kind === 'mounts' && Boolean(action?.cloud) && !portal.cloudAccess);
+      || (kind === 'mounts' && Boolean(action?.cloud) && !portal.cloudAccess)
+      || (kind === 'account' && action?.action === 'cloud_api' && !portal.cloudAccess);
     if (forbidden || !currentPortal(portal)) {
-      retirePortal(
-        portal,
-        true,
-        false,
-        forbidden ? forbiddenPortalResponse(kind) : null,
-      );
+      const customResp = forbidden && kind === 'account' && action?.action === 'cloud_api'
+        ? {
+            portal: 'account',
+            outcome: {
+              status: 'cloud_api_result',
+              request_id: Number.isInteger(action.request_id) ? action.request_id >>> 0 : 0,
+              http_status: 403,
+              body_json: JSON.stringify({ error: 'Permission denied.' }),
+            },
+          }
+        : (forbidden ? forbiddenPortalResponse(kind) : null);
+      retirePortal(portal, true, false, customResp);
       return;
+    }
+    // Issue scoped single-use follow-up grants for activated two-step Settings mutations.
+    if (mutating && !usedFollowUpGrant && kind === 'account' && action?.action === 'cloud_api' && action.method === 'POST' && typeof action.path === 'string' && typeof action.body_json === 'string') {
+      try {
+        const parsedBody = JSON.parse(action.body_json);
+        const srMatch = action.path.match(/^\/api\/cloud\/orgs\/([^/]+)\/namespaces\/([^/]+)\/sysroots$/);
+        if (srMatch && typeof parsedBody?.slug === 'string' && SAFE_GRANT_SEG_RE.test(parsedBody.slug)) {
+          addGuiCloudApiGrant(portal.surface, portal.session, 'PATCH', `${action.path}/${parsedBody.slug}`, 60_000);
+        }
+        const tagMatch = action.path.match(/^\/api\/cloud\/orgs\/([^/]+)\/tags\/keys$/);
+        if (tagMatch && typeof parsedBody?.short_name === 'string' && SAFE_GRANT_SEG_RE.test(parsedBody.short_name)) {
+          addGuiCloudApiGrant(portal.surface, portal.session, 'POST', `${action.path}/${parsedBody.short_name}/values`, 15_000);
+        }
+      } catch { /* ignore malformed body JSON */ }
     }
   }
   if (cmd.op === 'export_file') {
@@ -3695,6 +3788,21 @@ async function guiRequest(type, args) {
       throw { errno: 'ECANCELED' };
     }
     guiPortals.delete(request_id);
+    if (
+      portal.kind === 'account'
+      && portal.action?.action === 'create_sa_key'
+      && response?.outcome?.status === 'sa_key_generated'
+      && typeof portal.action.org_slug === 'string' && SAFE_GRANT_SEG_RE.test(portal.action.org_slug)
+      && typeof portal.action.sa_id === 'string' && SAFE_GRANT_SEG_RE.test(portal.action.sa_id)
+    ) {
+      addGuiCloudApiGrant(
+        portal.surface,
+        portal.session,
+        'POST',
+        `/api/cloud/orgs/${portal.action.org_slug}/service-accounts/${portal.action.sa_id}/keys`,
+        15_000,
+      );
+    }
     await guiInput({
       op: 'portal_result',
       request_id,

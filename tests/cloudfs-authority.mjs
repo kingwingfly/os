@@ -17,6 +17,13 @@ const TEST_SR_SLUG = 'shared';
 const TEST_SR_ID = `sr:${TEST_ORG_SLUG}:${TEST_NS_SLUG}:${TEST_SR_SLUG}`;
 const TEST_DO_NAME = `sysroot:${TEST_SR_ID}`;
 const DEFAULT_SR_ID = 'sr:default:default:default';
+const TEST_INSTANCE_ID = 'inst-test';
+const TEST_BROWSER_PLACEMENT = JSON.stringify({
+  kind: 'browser',
+  instance_id: TEST_INSTANCE_ID,
+  cgroup: '/',
+  scope: { cloud_fs: true },
+});
 
 function makeWorkerConfig(name, { adminPassword = randomUUID(), extraExports = {}, extraEnv = {}, assetsHandler } = {}) {
   const machineImport = extraExports.Machine ? ', Machine as M' : '';
@@ -99,7 +106,7 @@ async function seedNamedCloudfsClaim(primarySql, {
   );
   for (const [uid, role] of members) {
     await primarySql.exec(
-      'INSERT OR REPLACE INTO org_members(org_id, uid, role, added_at) VALUES(?, ?, ?, ?)',
+      'INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES(?, ?, ?, ?)',
       orgId, uid, role, now,
     );
   }
@@ -114,18 +121,64 @@ async function seedNamedCloudfsClaim(primarySql, {
     srId, orgId, nsId, srSlug, srSlug, doName, ownerUid, now, hexGen,
   );
   for (const uid of posixRootUids) {
+    const fallbackName = uid === 0 ? 'root' : String(uid);
     await primarySql.exec(
-      `INSERT OR IGNORE INTO iam_bindings(id, org_id, resource_id, principal_type, principal_id, role_id, condition_expr, created_by, created_at)
-       VALUES(?, ?, ?, 'user', ?, 'roles/oslogin.admin', '', ?, ?)`,
-      `bind-root-${srSlug}-${uid}`, orgId, srId, String(uid), ownerUid, now,
+      `INSERT OR IGNORE INTO iam_bindings(id, org_id, resource_id, role, principal, condition_json, created_by, created_at)
+       VALUES(?, ?, ?, 'roles/oslogin.admin', 'user:' || COALESCE((SELECT name FROM users WHERE id = ?), ?), NULL, ?, ?)`,
+      `bind-root-${srSlug}-${uid}`, orgId, srId, uid, fallbackName, ownerUid, now,
     );
   }
   return { orgId, nsId, srId, doName, claimGen, hexGen };
 }
 
+async function seedSessionNs(primarySql, uid, expires) {
+  const key = createHash('sha384').update(randomBytes(32)).digest('base64url');
+  await primarySql.exec(
+    'INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, 0)',
+    key, uid, expires,
+  );
+  return `session.${key}`;
+}
+
+async function mintServiceCred(mf, primarySql, uid, expires, { sudo = false } = {}) {
+  const sessionToken = randomBytes(32).toString('hex');
+  const sessionKey = createHash('sha384').update(sessionToken).digest('base64url');
+  await primarySql.exec(
+    'INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, ?)',
+    sessionKey, uid, expires, sudo ? expires : 0,
+  );
+  const cookie = `os_session=${sessionToken}`;
+  const instanceId = `inst-${uid}-${randomUUID()}`;
+  const hostProof = randomBytes(32).toString('hex');
+  const postAuth = async payload => {
+    const res = await mf.dispatchFetch(`${ORIGIN}/api/service-auth`, {
+      method: 'POST',
+      headers: { Origin: ORIGIN, Cookie: cookie, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+  const attached = await postAuth({
+    attach_instance: { instance: { instance: instanceId, host: `test-${uid}` }, host_proof: hostProof },
+  });
+  assert.equal(attached.status, 200, JSON.stringify(attached));
+  const minted = await postAuth({
+    mint_service_cred: {
+      instance_id: instanceId,
+      host_proof: hostProof,
+      scope: { cloud_fs: true, devices: [], containers: false, relay: false },
+      cloud_access: true,
+      sudo,
+    },
+  });
+  assert.equal(minted.status, 200, JSON.stringify(minted));
+  return { token: minted.body.cred.token, instanceId, cookie, ns: `session.${sessionKey}` };
+}
+
 function claimHeaders(srId, claimGen, extra = {}) {
   return {
     Origin: ORIGIN,
+    'X-OS-Instance': TEST_INSTANCE_ID,
     'X-OS-Sysroot': srId,
     'X-OS-Sysroot-Generation': String(claimGen),
     ...extra,
@@ -156,6 +209,7 @@ async function edgeFsData(mf, srId, claimGen, requestObj, bytes = new Uint8Array
     method: 'POST',
     headers: {
       ...claimHeaders(srId, claimGen),
+      'Content-Length': String(bytes.byteLength),
       'X-OS-Filesystem': typeof requestObj === 'string' ? requestObj : JSON.stringify(requestObj),
       ...extraHeaders,
     },
@@ -165,7 +219,10 @@ async function edgeFsData(mf, srId, claimGen, requestObj, bytes = new Uint8Array
 }
 
 test('named cloudfs claim enforces IAM and rejects missing, default, and stale generation (409/ESTALE) across delete+recreate (1 -> 2)', async t => {
-  const mf = new Miniflare(makeWorkerConfig('cloudfs-claim-gen-test'));
+  const mf = new Miniflare(makeWorkerConfig('cloudfs-claim-gen-test', {
+    extraExports: { Machine: { type: 'durable-object', storage: 'sqlite' } },
+    extraEnv: { MACHINE: { type: 'durable-object', worker: 'cloudfs-claim-gen-test', exportName: 'Machine' } },
+  }));
   t.after(() => mf.dispose());
   const namespace = await mf.getDurableObjectNamespace('AUTHORITY');
   const primary = namespace.get(namespace.idFromName('filesystem'));
@@ -180,16 +237,12 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   await primarySql.exec(
     "INSERT INTO users(id,name,gid,groups,home,locked,salt,hash) VALUES(1001,'alice',1001,'[1001]','/home/alice',0,'','')",
   );
-  const aliceToken = randomUUID(), aliceHash = createHash('sha256').update(aliceToken).digest('base64url');
-  const rootToken = randomUUID(), rootHash = createHash('sha256').update(rootToken).digest('base64url');
-  await primarySql.exec(
-    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    aliceHash, 'ns-alice', 1, 1001, 1001, '[1001]', 0o022, now, 'alice proc', now + 600, '',
-  );
-  await primarySql.exec(
-    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    rootHash, 'ns-root', 2, 0, 0, '[0]', 0o022, now, 'root proc', now + 600, '',
-  );
+  const aliceCred = await mintServiceCred(mf, primarySql, 1001, now + 600);
+  const rootCred = await mintServiceCred(mf, primarySql, 0, now + 600);
+  const aliceToken = aliceCred.token;
+  const rootToken = rootCred.token;
+  const aliceHdrs = (srId, gen) => claimHeaders(srId, gen, { 'X-OS-Instance': aliceCred.instanceId });
+  const rootHdrs = (srId, gen) => claimHeaders(srId, gen, { 'X-OS-Instance': rootCred.instanceId });
 
   // Seed Alice's private org claim (root uid==0 is NOT a member!).
   const claim1 = await seedNamedCloudfsClaim(primarySql, {
@@ -207,13 +260,13 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const retired = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: null, call: 'connect' },
-    claimHeaders(DEFAULT_SR_ID, 1),
+    aliceHdrs(DEFAULT_SR_ID, 1),
   );
   assert.equal(retired.status, 403);
 
   // 2. Missing / zero / malformed X-OS-Sysroot-Generation -> 400.
   for (const badGen of [null, '', '0', '-1', '01', 'abc']) {
-    const hdrs = { Origin: ORIGIN, 'X-OS-Sysroot': claim1.srId };
+    const hdrs = { Origin: ORIGIN, 'X-OS-Instance': aliceCred.instanceId, 'X-OS-Sysroot': claim1.srId };
     if (badGen !== null) hdrs['X-OS-Sysroot-Generation'] = badGen;
     const res = await edgePostJson(mf, '/api/fs', { version: 2, credential: aliceToken, session: null, call: 'connect' }, hdrs);
     assert.equal(res.status, 400, `expected 400 for gen=${JSON.stringify(badGen)}, got ${res.status}`);
@@ -223,7 +276,7 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const rootDenied = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: rootToken, session: null, call: 'connect' },
-    claimHeaders(claim1.srId, 1),
+    rootHdrs(claim1.srId, 1),
   );
   assert.equal(rootDenied.status, 403);
   assert.equal(rootDenied.body.errno, 'EACCES');
@@ -232,7 +285,7 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const conn1 = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: null, call: 'connect' },
-    claimHeaders(claim1.srId, 1),
+    aliceHdrs(claim1.srId, 1),
   );
   assert.equal(conn1.status, 200, JSON.stringify(conn1));
   assert.equal(conn1.body.root.node.generation, 1);
@@ -240,13 +293,13 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const tmp1 = (await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: sess1, call: { lookup: { dir: conn1.body.root, name: 'tmp' } } },
-    claimHeaders(claim1.srId, 1),
+    aliceHdrs(claim1.srId, 1),
   )).body;
   const rwOpts = { read: true, write: true, append: false, append_implies_write: false, truncate: false, create: true, create_new: true, exec: false, path: false };
   const [entry1, open1] = (await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: sess1, call: { create: { ticket: randomUUID(), dir: tmp1.handle, name: 'gen1.txt', mode: 0o600, umask: 0o022, options: rwOpts } } },
-    claimHeaders(claim1.srId, 1),
+    aliceHdrs(claim1.srId, 1),
   )).body;
   assert.equal(entry1.handle.node.generation, 1);
   assert.equal(open1.node.generation, 1);
@@ -254,14 +307,15 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
     mf, claim1.srId, 1,
     { version: 2, credential: aliceToken, pid: 1, session: sess1, open: open1, operation: { write: { at: { offset: 0 }, length: 4 } } },
     Buffer.from('gen1'),
+    { 'X-OS-Instance': aliceCred.instanceId },
   );
-  assert.equal(wr1.status, 200);
+  assert.equal(wr1.status, 200, await wr1.clone().text());
 
   // Wrong future generation (2 while active is 1) -> 409 stale_claim_generation.
   const wrongGen = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: sess1, call: { metadata: { handle: entry1.handle } } },
-    claimHeaders(claim1.srId, 2),
+    aliceHdrs(claim1.srId, 2),
   );
   assert.equal(wrongGen.status, 409);
   assert.equal(wrongGen.body.errno, 'ESTALE');
@@ -303,7 +357,7 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const staleMeta = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: sess1, call: { metadata: { handle: entry1.handle } } },
-    claimHeaders(claim2.srId, 1),
+    aliceHdrs(claim2.srId, 1),
   );
   assert.equal(staleMeta.status, 409);
   assert.equal(staleMeta.body.error, 'stale_claim_generation');
@@ -313,6 +367,8 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const staleData = await edgeFsData(
     mf, claim2.srId, 1,
     { version: 2, credential: aliceToken, pid: 1, session: sess1, open: open1, operation: { read: { offset: 0, length: 4 } } },
+    new Uint8Array(),
+    { 'X-OS-Instance': aliceCred.instanceId },
   );
   assert.equal(staleData.status, 409);
   assert.equal((await staleData.json()).error, 'stale_claim_generation');
@@ -321,7 +377,7 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const staleHandleWithGen2 = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: sess1, call: { open_metadata: { open: open1 } } },
-    claimHeaders(claim2.srId, 2),
+    aliceHdrs(claim2.srId, 2),
   );
   assert.ok(['ESTALE', 'ENOTCONN', 'EACCES'].includes(staleHandleWithGen2.body.errno), JSON.stringify(staleHandleWithGen2));
 
@@ -329,24 +385,26 @@ test('named cloudfs claim enforces IAM and rejects missing, default, and stale g
   const conn2 = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: null, call: 'connect' },
-    claimHeaders(claim2.srId, 2),
+    aliceHdrs(claim2.srId, 2),
   );
   assert.equal(conn2.status, 200, JSON.stringify(conn2));
   assert.equal(conn2.body.root.node.generation, 2);
   const staleOpenOnSess2 = await edgeFsData(
     mf, claim2.srId, 2,
     { version: 2, credential: aliceToken, pid: 1, session: conn2.body.session, open: open1, operation: { read: { offset: 0, length: 4 } } },
+    new Uint8Array(),
+    { 'X-OS-Instance': aliceCred.instanceId },
   );
   assert.notEqual(staleOpenOnSess2.status, 200);
   const tmp2 = (await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: conn2.body.session, call: { lookup: { dir: conn2.body.root, name: 'tmp' } } },
-    claimHeaders(claim2.srId, 2),
+    aliceHdrs(claim2.srId, 2),
   )).body;
   const oldLookup = await edgePostJson(
     mf, '/api/fs',
     { version: 2, credential: aliceToken, session: conn2.body.session, call: { lookup: { dir: tmp2.handle, name: 'gen1.txt' } } },
-    claimHeaders(claim2.srId, 2),
+    aliceHdrs(claim2.srId, 2),
   );
   assert.equal(oldLookup.body.errno, 'ENOENT');
 });
@@ -368,11 +426,12 @@ test('authority binding rejects job credentials for v2 control and data on named
   await postPrimary('/api/sys', { calls: ['getcreds'] });
   const primarySql = await mf.unsafeGetDurableObjectStorage('cloudfs-test', 'OsAuthority', { name: 'filesystem' });
   const claim = await seedNamedCloudfsClaim(primarySql);
-  const token = randomUUID(), hash = createHash('sha256').update(token).digest('base64url');
+  const token = randomUUID(), hash = createHash('sha384').update(token).digest('base64url');
   const job = randomUUID(), now = Math.floor(Date.now() / 1000);
+  const rootNs = await seedSessionNs(primarySql, 0, now + 300);
   await primarySql.exec(
     'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    hash, 'anonymous', 42, 0, 0, '[0]', 18, now, 'fixture process', now + 300, '',
+    hash, rootNs, 42, 0, 0, '[0]', 18, now, 'fixture process', now + 300, TEST_BROWSER_PLACEMENT,
   );
   const rpc = async (session, call) =>
     (await edgePostJson(mf, '/api/fs', { version: 2, credential: token, session, call }, claimHeaders(claim.srId, claim.claimGen))).body;
@@ -432,11 +491,12 @@ test('late upload expiry never discards an already-committed extent and empty wr
   const primarySql = await mf.unsafeGetDurableObjectStorage('cloudfs-expiry-test', 'OsAuthority', { name: 'filesystem' });
   const claim = await seedNamedCloudfsClaim(primarySql);
   const secondary = namespace.get(namespace.idFromName(claim.doName));
-  const token = randomUUID(), hash = createHash('sha256').update(token).digest('base64url');
+  const token = randomUUID(), hash = createHash('sha384').update(token).digest('base64url');
   const now = Math.floor(Date.now() / 1000);
+  const rootNs = await seedSessionNs(primarySql, 0, now + 300);
   await primarySql.exec(
     'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    hash, 'anonymous', 7, 0, 0, '[0]', 18, now, 'fixture process', now + 300, '',
+    hash, rootNs, 7, 0, 0, '[0]', 18, now, 'fixture process', now + 300, TEST_BROWSER_PLACEMENT,
   );
   const rpc = async (session, call) =>
     (await edgePostJson(mf, '/api/fs', { version: 2, credential: token, session, call }, claimHeaders(claim.srId, claim.claimGen))).body;
@@ -448,7 +508,7 @@ test('late upload expiry never discards an already-committed extent and empty wr
   // Authorize caller JSON once for direct internal secondary DO calls.
   const authResp = await primary.fetch('https://authority/internal/cloud/authorize-sysroot', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-OS-Instance': TEST_INSTANCE_ID },
     body: JSON.stringify({ sysroot_id: claim.srId, credential: token, expected_generation: claim.claimGen }),
   });
   assert.equal(authResp.status, 200);
@@ -460,6 +520,7 @@ test('late upload expiry never discards an already-committed extent and empty wr
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': String(Buffer.byteLength(body)),
+        'X-OS-Instance': TEST_INSTANCE_ID,
         'X-OS-Internal-Sysroot': claim.srId,
         'X-OS-Internal-Claim-Generation': String(claim.claimGen),
         'X-OS-Internal-Caller': callerJson,
@@ -510,14 +571,12 @@ test('large >2^53 sparse files stream over /api/file with explicit claim headers
   const primarySql = await mf.unsafeGetDurableObjectStorage('cloudfs-regressions', 'OsAuthority', { name: 'filesystem' });
   const claim = await seedNamedCloudfsClaim(primarySql);
   const secondary = namespace.get(namespace.idFromName(claim.doName));
-  const token = randomUUID(), hash = createHash('sha256').update(token).digest('base64url');
   const now = Math.floor(Date.now() / 1000);
-  await primarySql.exec(
-    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    hash, 'anonymous', 9, 0, 0, '[0]', 18, now, 'fixture process', now + 600, '',
-  );
+  const rootCred = await mintServiceCred(mf, primarySql, 0, now + 600);
+  const token = rootCred.token;
+  const rootHdrs = claimHeaders(claim.srId, claim.claimGen, { 'X-OS-Instance': rootCred.instanceId });
   const rpc = async (session, call) =>
-    (await edgePostJson(mf, '/api/fs', { version: 2, credential: token, session, call }, claimHeaders(claim.srId, claim.claimGen))).body;
+    (await edgePostJson(mf, '/api/fs', { version: 2, credential: token, session, call }, rootHdrs)).body;
   const { session, root } = await rpc(null, 'connect');
   const tmp = await rpc(session, { lookup: { dir: root, name: 'tmp' } });
   const rwOpts = { read: true, write: true, append: false, append_implies_write: false, truncate: false, create: true, create_new: true, exec: false, path: false };
@@ -525,7 +584,7 @@ test('large >2^53 sparse files stream over /api/file with explicit claim headers
 
   const authResp = await primary.fetch('https://authority/internal/cloud/authorize-sysroot', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'X-OS-Instance': rootCred.instanceId },
     body: JSON.stringify({ sysroot_id: claim.srId, credential: token, expected_generation: claim.claimGen }),
   });
   const callerJson = await authResp.text();
@@ -535,6 +594,7 @@ test('large >2^53 sparse files stream over /api/file with explicit claim headers
       headers: {
         'Content-Type': 'application/json',
         'Content-Length': String(Buffer.byteLength(body)),
+        'X-OS-Instance': rootCred.instanceId,
         'X-OS-Internal-Sysroot': claim.srId,
         'X-OS-Internal-Claim-Generation': String(claim.claimGen),
         'X-OS-Internal-Caller': callerJson,
@@ -550,7 +610,7 @@ test('large >2^53 sparse files stream over /api/file with explicit claim headers
   const setLen = await edgePostRaw(
     mf, '/api/fs',
     `{"version":2,"credential":${JSON.stringify(token)},"session":${JSON.stringify(session)},"call":{"set_len":{"open":${JSON.stringify(bigOpen)},"size":9007199254741007}}}`,
-    claimHeaders(claim.srId, claim.claimGen),
+    rootHdrs,
   );
   assert.equal(setLen.text, 'null');
   const tailReqRaw = `{"request":{"version":2,"credential":${JSON.stringify(token)},"pid":9,"session":${JSON.stringify(session)},"open":${JSON.stringify(bigOpen)},"operation":{"write":{"at":{"offset":9007199254741005},"length":2}}}}`;
@@ -559,9 +619,9 @@ test('large >2^53 sparse files stream over /api/file with explicit claim headers
   const tailCommitRaw = `{"request":{"version":2,"credential":${JSON.stringify(token)},"pid":9,"session":${JSON.stringify(session)},"open":${JSON.stringify(bigOpen)},"operation":{"write":{"at":{"offset":9007199254741005},"length":2}}},"id":${JSON.stringify(tailPrep.id)}}`;
   assert.equal(await postInternalRaw('/internal/fs/commit', tailCommitRaw), '{"len":2,"offset":9007199254741005}');
 
-  const fileHeaders = { 'X-Process-Token': token, 'X-OS-Sysroot': claim.srId, 'X-OS-Sysroot-Generation': String(claim.claimGen) };
+  const fileHeaders = { Cookie: rootCred.cookie, 'X-Process-Token': token, 'X-OS-Instance': rootCred.instanceId, 'X-OS-Sysroot': claim.srId, 'X-OS-Sysroot-Generation': String(claim.claimGen) };
   // Missing X-OS-Sysroot fails closed (403).
-  assert.equal((await mf.dispatchFetch(`${ORIGIN}/api/file?path=/tmp/huge`, { method: 'HEAD', headers: { 'X-Process-Token': token } })).status, 403);
+  assert.equal((await mf.dispatchFetch(`${ORIGIN}/api/file?path=/tmp/huge`, { method: 'HEAD', headers: { Cookie: rootCred.cookie, 'X-Process-Token': token, 'X-OS-Instance': rootCred.instanceId } })).status, 403);
   const headRes = await mf.dispatchFetch(`${ORIGIN}/api/file?path=/tmp/huge`, { method: 'HEAD', headers: fileHeaders });
   assert.equal(headRes.status, 200);
   assert.equal(headRes.headers.get('content-length'), '9007199254741007');
@@ -576,7 +636,12 @@ test('large >2^53 sparse files stream over /api/file with explicit claim headers
 
   const fullRes = await mf.dispatchFetch(`${ORIGIN}/api/file?path=/tmp/huge`, {
     method: 'GET',
-    headers: { ...fileHeaders, 'Accept-Encoding': 'identity' },
+    headers: {
+      Cookie: rootCred.cookie,
+      'X-OS-Sysroot': claim.srId,
+      'X-OS-Sysroot-Generation': String(claim.claimGen),
+      'Accept-Encoding': 'identity',
+    },
   });
   assert.equal(fullRes.status, 200);
   const reader = fullRes.body.getReader();
@@ -656,7 +721,7 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
 
   const guestKey = randomBytes(32).toString('hex');
   const guestCookie = `os_guest=${guestKey}`;
-  const nsHash = 'guest.' + createHash('sha256').update(guestKey).digest('base64url');
+  const nsHash = 'guest.' + createHash('sha384').update(guestKey).digest('base64url');
   const postAuthority = async (path, value, headers = {}) => {
     const body = JSON.stringify(value);
     const response = await authority.fetch('https://authority' + path, {
@@ -688,58 +753,49 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
   });
   const secondary = namespace.get(namespace.idFromName(claim.doName));
 
-  const rootToken = randomUUID(), rootHash = createHash('sha256').update(rootToken).digest('base64url');
+  const rootCred = await mintServiceCred(mf, sql, 0, now + 600);
+  const aliceCred = await mintServiceCred(mf, sql, 1000, now + 600);
+  const rootToken = rootCred.token;
+  const aliceToken = aliceCred.token;
+  const guestToken = randomUUID(), guestHash = createHash('sha384').update(guestToken).digest('base64url');
   await sql.exec(
     'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    rootHash, nsHash, 10, 0, 0, '[0]', 0o022, now, `${nsHash} 10 ${rootHash}`, now + 600, '',
-  );
-  const aliceToken = randomUUID(), aliceHash = createHash('sha256').update(aliceToken).digest('base64url');
-  await sql.exec(
-    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    aliceHash, nsHash, 11, 1000, 1000, '[1000,27]', 0o022, now, `${nsHash} 11 ${aliceHash}`, now + 600, '',
-  );
-  const guestToken = randomUUID(), guestHash = createHash('sha256').update(guestToken).digest('base64url');
-  await sql.exec(
-    'INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,?,?,?,?,?,?,?,?,?,?,1)',
-    guestHash, nsHash, 12, 1000001, 65534, '[65534]', 0o022, now, `${nsHash} 12 ${guestHash}`, now + 600, '',
+    guestHash, nsHash, 12, 1000001, 65534, '[65534]', 0o022, now, `${nsHash} 12 ${guestHash}`, now + 600, TEST_BROWSER_PLACEMENT,
   );
 
+  const instanceFor = cred => (cred === rootToken ? rootCred.instanceId : cred === aliceToken ? aliceCred.instanceId : TEST_INSTANCE_ID);
   const rpcAs = async (cred, session, call, extraHeaders = {}) =>
     (await edgePostJson(
       mf,
       '/api/fs',
       { version: 2, credential: cred, session, call },
-      claimHeaders(claim.srId, claim.claimGen, { Cookie: guestCookie, ...extraHeaders }),
+      claimHeaders(claim.srId, claim.claimGen, { 'X-OS-Instance': instanceFor(cred), ...extraHeaders }),
     )).body;
   const rpc = (session, call) => rpcAs(rootToken, session, call);
   const { session, root } = await rpc(null, 'connect');
   assert.equal(root.node.generation, claim.claimGen);
 
-  // (a) Seeded root mountpoints & merged-/usr symlinks over /api/fs v2 + EROFS protection.
+  // (a) Seeded primary L2 root layout & isolated secondary cloudfs claim root layout.
+  const primaryRootPaths = new Set((await sql.exec('SELECT path FROM nodes WHERE path IN (\'/usr\',\'/sys\',\'/proc\',\'/dev\',\'/etc\',\'/boot\',\'/mnt\',\'/opt\',\'/run\',\'/srv\',\'/tmp\',\'/var\',\'/bin\',\'/sbin\',\'/lib\',\'/lib64\',\'/etc/passwd\')')).map(r => r.path));
+  for (const dirName of ['usr', 'sys', 'proc', 'dev', 'etc', 'boot', 'mnt', 'opt', 'run', 'srv', 'tmp', 'var', 'bin', 'sbin', 'lib', 'lib64']) {
+    assert.ok(primaryRootPaths.has(`/${dirName}`), `missing primary seeded entry /${dirName}`);
+  }
+  assert.ok(primaryRootPaths.has('/etc/passwd'), 'missing primary seeded /etc/passwd');
+
   const rootEntries = await rpc(session, { read_dir: { dir: root } });
   const rootNames = new Map(rootEntries.map(e => [e.name, e.file_type]));
-  for (const dirName of ['usr', 'sys', 'proc', 'dev', 'etc', 'boot', 'mnt', 'opt', 'run', 'srv', 'tmp', 'var']) {
-    assert.equal(rootNames.get(dirName), 'dir', `missing seeded directory /${dirName}`);
+  for (const dirName of ['home', 'workspace', 'tmp', 'etc', 'var']) {
+    assert.equal(rootNames.get(dirName), 'dir', `missing secondary seeded directory /${dirName}`);
   }
-  for (const [linkName, target] of [['bin', 'usr/bin'], ['sbin', 'usr/bin'], ['lib', 'usr/lib'], ['lib64', 'usr/lib']]) {
-    assert.equal(rootNames.get(linkName), 'symlink', `missing seeded symlink /${linkName}`);
-    const looked = await rpc(session, { lookup: { dir: root, name: linkName } });
-    assert.equal(looked.metadata.file_type, 'symlink');
-    assert.equal(await rpc(session, { read_link: { handle: looked.handle } }), target);
-    assert.equal((await rpc(session, { unlink: { dir: root, name: linkName } })).errno, 'EROFS');
-  }
-  const usrEntry = await rpc(session, { lookup: { dir: root, name: 'usr' } });
-  const etcEntry = await rpc(session, { lookup: { dir: root, name: 'etc' } });
-  const passwdEntry = await rpc(session, { lookup: { dir: etcEntry.handle, name: 'passwd' } });
-  assert.equal((await rpc(session, { mkdir: { dir: usrEntry.handle, name: 'local2', mode: 0o755, umask: 0o022 } })).errno, 'EROFS');
-  assert.equal((await rpc(session, { unlink: { dir: etcEntry.handle, name: 'passwd' } })).errno, 'EROFS');
+  assert.equal(rootNames.has('usr'), false, 'secondary cloudfs claim must not implicitly expose host /usr');
+  assert.equal(rootNames.has('proc'), false, 'secondary cloudfs claim must not implicitly expose host /proc');
 
   // (b) v2 Statfs free blocks > 0, and guest rejected on named claim.
   const statfs = await rpc(session, 'statfs');
   const expectedFree = Number((1n << 50n) / 4096n);
   assert.equal(statfs.block_size, 4096);
   assert.equal(statfs.blocks_free, expectedFree);
-  assert.equal((await rpcAs(guestToken, null, 'connect')).errno, 'EACCES');
+  assert.equal((await rpcAs(guestToken, null, 'connect', { Cookie: guestCookie })).errno, 'EACCES');
 
   // (c) remote_fs::Call::Clone (FICLONE) over v2 OpenRefs + access & type denials.
   const tmp = await rpc(session, { lookup: { dir: root, name: 'tmp' } });
@@ -755,45 +811,52 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
     mf, claim.srId, claim.claimGen,
     { version: 2, credential: rootToken, pid: 10, session, open: srcInit, operation: { write: { at: 'end', length: 12 } } },
     Buffer.from('hello world!'),
+    { 'X-OS-Instance': rootCred.instanceId },
   );
-  assert.equal(wrSrc.status, 200);
+  assert.equal(wrSrc.status, 200, await wrSrc.clone().text());
   await rpc(session, { release: { open: srcInit } });
 
-  const [dstEntry, dstWrite] = await rpcAs(aliceToken, session, {
-    create: { ticket: randomUUID(), dir: tmp.handle, name: 'clone-dst', mode: 0o600, umask: 0, options: opts({ write: true, create: true, create_new: true }) },
+  const aliceConn = await rpcAs(aliceToken, null, 'connect');
+  assert.ok(aliceConn.session, JSON.stringify(aliceConn));
+  const aliceSess = aliceConn.session;
+  const aliceTmp = await rpcAs(aliceToken, aliceSess, { lookup: { dir: aliceConn.root, name: 'tmp' } });
+  const aliceSrc = await rpcAs(aliceToken, aliceSess, { lookup: { dir: aliceTmp.handle, name: 'clone-src' } });
+  const dstCreated = await rpcAs(aliceToken, aliceSess, {
+    create: { ticket: randomUUID(), dir: aliceTmp.handle, name: 'clone-dst', mode: 0o600, umask: 0, options: opts({ write: true, create: true, create_new: true }) },
   });
-  assert.equal((await rpcAs(aliceToken, session, { open: { ticket: randomUUID(), handle: srcEntry.handle, options: opts({ read: true }) } })).errno, 'EACCES');
+  assert.ok(Array.isArray(dstCreated), JSON.stringify(dstCreated));
+  const [dstEntry, dstWrite] = dstCreated;
+  assert.equal((await rpcAs(aliceToken, aliceSess, { open: { ticket: randomUUID(), handle: aliceSrc.handle, options: opts({ read: true }) } })).errno, 'EACCES');
   await rpc(session, { setattr: { handle: srcEntry.handle, attr: { mode: 0o755, uid: null, gid: null, size: null, atime: 'omit', mtime: 'omit' } } });
 
-  const srcExec = await rpcAs(aliceToken, session, { open: { ticket: randomUUID(), handle: srcEntry.handle, options: opts({ exec: true }) } });
-  assert.equal((await rpcAs(aliceToken, session, { clone: { source: srcExec, target: dstWrite } })).errno, 'EBADF');
-  const srcRead = await rpcAs(aliceToken, session, { open: { ticket: randomUUID(), handle: srcEntry.handle, options: opts({ read: true }) } });
-  const dstRead = await rpcAs(aliceToken, session, { open: { ticket: randomUUID(), handle: dstEntry.handle, options: opts({ read: true }) } });
-  assert.equal((await rpcAs(aliceToken, session, { clone: { source: srcRead, target: dstRead } })).errno, 'EBADF');
-  const tmpRead = await rpcAs(aliceToken, session, { open: { ticket: randomUUID(), handle: tmp.handle, options: opts({ read: true }) } });
-  assert.equal((await rpcAs(aliceToken, session, { clone: { source: tmpRead, target: dstWrite } })).errno, 'EISDIR');
-  const passwdRead = await rpcAs(aliceToken, session, { open: { ticket: randomUUID(), handle: passwdEntry.handle, options: opts({ read: true }) } });
-  assert.equal((await rpcAs(aliceToken, session, { clone: { source: passwdRead, target: dstWrite } })).errno, 'EOPNOTSUPP');
+  const srcExec = await rpcAs(aliceToken, aliceSess, { open: { ticket: randomUUID(), handle: aliceSrc.handle, options: opts({ exec: true }) } });
+  assert.equal((await rpcAs(aliceToken, aliceSess, { clone: { source: srcExec, target: dstWrite } })).errno, 'EBADF');
+  const srcRead = await rpcAs(aliceToken, aliceSess, { open: { ticket: randomUUID(), handle: aliceSrc.handle, options: opts({ read: true }) } });
+  const dstRead = await rpcAs(aliceToken, aliceSess, { open: { ticket: randomUUID(), handle: dstEntry.handle, options: opts({ read: true }) } });
+  assert.equal((await rpcAs(aliceToken, aliceSess, { clone: { source: srcRead, target: dstRead } })).errno, 'EBADF');
+  const tmpRead = await rpcAs(aliceToken, aliceSess, { open: { ticket: randomUUID(), handle: aliceTmp.handle, options: opts({ read: true }) } });
+  assert.equal((await rpcAs(aliceToken, aliceSess, { clone: { source: tmpRead, target: dstWrite } })).errno, 'EISDIR');
+  assert.equal((await rpcAs(aliceToken, aliceSess, { clone: { source: dstRead, target: dstWrite } })).errno, 'EINVAL');
 
-  assert.equal(await rpcAs(aliceToken, session, { clone: { source: srcRead, target: dstWrite } }), null);
-  assert.equal((await rpcAs(aliceToken, session, { open_metadata: { open: dstWrite } })).size, 12);
-  await rpcAs(aliceToken, session, { setattr: { handle: dstEntry.handle, attr: { mode: 0o644, uid: null, gid: null, size: null, atime: 'omit', mtime: 'omit' } } });
+  assert.equal(await rpcAs(aliceToken, aliceSess, { clone: { source: srcRead, target: dstWrite } }), null);
+  assert.equal((await rpcAs(aliceToken, aliceSess, { open_metadata: { open: dstWrite } })).size, 12);
+  await rpcAs(aliceToken, aliceSess, { setattr: { handle: dstEntry.handle, attr: { mode: 0o644, uid: null, gid: null, size: null, atime: 'omit', mtime: 'omit' } } });
   const readCloned = await mf.dispatchFetch(`${ORIGIN}/api/file?path=/tmp/clone-dst`, {
-    headers: { 'X-Process-Token': aliceToken, 'X-OS-Sysroot': claim.srId, 'X-OS-Sysroot-Generation': String(claim.claimGen) },
+    headers: { Cookie: aliceCred.cookie, 'X-Process-Token': aliceToken, 'X-OS-Instance': aliceCred.instanceId, 'X-OS-Sysroot': claim.srId, 'X-OS-Sysroot-Generation': String(claim.claimGen) },
   });
   assert.equal(readCloned.status, 200);
   assert.equal(await readCloned.text(), 'hello world!');
-  for (const o of [srcExec, srcRead, dstRead, tmpRead, passwdRead]) {
-    await rpcAs(aliceToken, session, { release: { open: o } });
+  for (const o of [srcExec, srcRead, dstRead, tmpRead]) {
+    await rpcAs(aliceToken, aliceSess, { release: { open: o } });
   }
   await rpc(session, { unlink: { dir: tmp.handle, name: 'clone-src' } });
   await secondary.triggerAlarm();
   const readAfterUnlink = await mf.dispatchFetch(`${ORIGIN}/api/file?path=/tmp/clone-dst`, {
-    headers: { 'X-Process-Token': aliceToken, 'X-OS-Sysroot': claim.srId, 'X-OS-Sysroot-Generation': String(claim.claimGen) },
+    headers: { Cookie: aliceCred.cookie, 'X-Process-Token': aliceToken, 'X-OS-Instance': aliceCred.instanceId, 'X-OS-Sysroot': claim.srId, 'X-OS-Sysroot-Generation': String(claim.claimGen) },
   });
   assert.equal(readAfterUnlink.status, 200);
   assert.equal(await readAfterUnlink.text(), 'hello world!');
-  await rpcAs(aliceToken, session, { release: { open: dstWrite } });
+  await rpcAs(aliceToken, aliceSess, { release: { open: dstWrite } });
   assert.ok(bucket);
 
   // (d) Retired X-Registry rejection + ServiceAuth v2 minting + X-Process-Token v1 boundary.
@@ -816,7 +879,7 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and Servi
 
   // Phase 2 (#133): wheel account with active sudo_until retains its OWN uid (1000), never uid 0!
   const aliceSessionToken = randomBytes(32).toString('hex');
-  const aliceSessionKey = createHash('sha256').update(aliceSessionToken).digest('base64url');
+  const aliceSessionKey = createHash('sha384').update(aliceSessionToken).digest('base64url');
   await sql.exec(
     'INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, 1000, ?, ?)',
     aliceSessionKey, now + 600, now + 300,
