@@ -705,7 +705,13 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             })?;
             let (uid, personal_tenant, kem_kid_hex, tenants) = match query {
                 Err(reply) => return Ok(reply),
-                Ok(None) => return Ok(Reply::ok(json!({ "ok": true, "volumes": [] }))),
+                Ok(None) => {
+                    return Ok(Reply::ok(json!({
+                        "ok": true,
+                        "volumes": [],
+                        "publisher_keys": [],
+                    })));
+                }
                 Ok(Some(q)) => q,
             };
             let mut fetched = Vec::new();
@@ -743,7 +749,13 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             }
             let reply = transact(state, move |db| {
                 (
-                    assemble_rotation_volumes_response(db, uid, &personal_tenant, fetched),
+                    assemble_rotation_volumes_response(
+                        db,
+                        uid,
+                        &personal_tenant,
+                        &kem_kid_hex,
+                        fetched,
+                    ),
                     false,
                 )
             })?;
@@ -823,13 +835,25 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                         }
                     }
                 }
-                if !pending_volumes.is_empty() {
+                let pending_pub_keys = {
+                    let kem_c = kem_kid_hex.clone();
+                    transact(state, move |db| {
+                        (
+                            crate::tenancy::publisher_keys::list_rotation_publisher_keys(
+                                db, uid, &kem_c,
+                            ),
+                            false,
+                        )
+                    })?
+                };
+                if !pending_volumes.is_empty() || !pending_pub_keys.is_empty() {
                     return Ok(Reply {
                         status: 409,
                         body: json!({
                             "ok": false,
-                            "error": "Prior key still has pending volume rotation handoffs; complete them via POST /api/cloud-auth/rotation-handoffs or pass ?force=1",
+                            "error": "Prior key still has pending rotation handoffs; complete them via POST /api/cloud-auth/rotation-handoffs or pass ?force=1",
                             "pending_volumes": pending_volumes,
+                            "pending_publisher_keys": pending_pub_keys.iter().filter_map(|k| k.get("id").cloned()).collect::<Vec<_>>(),
                         }),
                         cookie: None,
                         commit: false,
@@ -848,13 +872,29 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 return Ok(Reply::error("Invalid rotation handoffs request", 400));
             };
             let prepared = transact(state, move |db| {
-                (prepare_rotation_handoffs_db(db, key.as_deref(), body), false)
+                match prepare_rotation_handoffs_db(db, key.as_deref(), body) {
+                    Ok(mut plan) => {
+                        let pub_rewrapped = if !plan.publisher_key_rewraps.is_empty() {
+                            let items = std::mem::take(&mut plan.publisher_key_rewraps);
+                            crate::tenancy::publisher_keys::apply_publisher_key_rewraps(
+                                db,
+                                plan.uid,
+                                &plan.caller_username,
+                                items,
+                            )
+                        } else {
+                            0
+                        };
+                        (Ok((plan, pub_rewrapped)), pub_rewrapped > 0)
+                    }
+                    Err(reply) => (Err(reply), false),
+                }
             })?;
-            let plan = match prepared {
+            let (plan, pub_rewrapped) = match prepared {
                 Ok(p) => p,
                 Err(reply) => return Ok(reply),
             };
-            if plan.commands.is_empty() {
+            if plan.commands.is_empty() && pub_rewrapped == 0 {
                 let retained = plan.had_prior_keys;
                 return Ok(Reply::ok(json!({
                     "ok": true,
@@ -864,6 +904,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     "staged": [],
                     "staged_count": 0usize,
                     "skipped_handoffs": [],
+                    "publisher_keys_rewrapped": 0usize,
                     "prior_key_retained": retained,
                     "pruned_prior_key_versions": [],
                 })));
@@ -993,6 +1034,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 "staged": staged_items,
                 "staged_count": staged_count,
                 "skipped_handoffs": skipped_handoffs,
+                "publisher_keys_rewrapped": pub_rewrapped,
                 "prior_key_retained": prior_key_retained,
                 "pruned_prior_key_versions": pruned_versions,
             })))
@@ -2162,9 +2204,9 @@ pub(crate) fn cloud_auth_login_db(
     };
     let now = auth::now();
 
-    // Phase 2 (#133): cross-account `login.sudo` and `uid == 0` `login.switch` impersonation
-    // bypasses are removed. All cloud accounts are equal peers; switching to any account requires
-    // verifying that target account's own single-use PQC ML-DSA-87 login challenge.
+    // Phase 2 (#133): cross-account `login.sudo` and `login.switch` are disabled. All cloud
+    // accounts are equal peers; switching to a different account requires a normal direct login
+    // (`switch: false`) verifying that target account's own single-use PQC ML-DSA-87 challenge.
     if login.sudo {
         return consume_challenge_on_error(
             db,
@@ -2175,26 +2217,29 @@ pub(crate) fn cloud_auth_login_db(
             ),
         );
     }
-
-    let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
-        if login.switch {
-            return Reply::error(
-                "Cross-account switch requires the target account's PQC login challenge",
-                403,
+    if login.switch {
+        let same_account = key
+            .filter(|k| auth::signed_in(db, Some(k)))
+            .map(|k| auth::identity(db, Some(k)))
+            .filter(|who| !is_guest_id(who.id))
+            .is_some_and(|who| db.username(who.id) == login.username);
+        if !same_account {
+            return consume_challenge_on_error(
+                db,
+                &body,
+                Reply::error(
+                    "Cross-account switch login is disabled; sign in directly with switch: false",
+                    403,
+                ),
             );
         }
+    }
+
+    let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
         return Reply::error("challenge_id is required", 400);
     };
     let Some(sig_b64) = login.signature_b64.as_deref().filter(|s| !s.is_empty()) else {
-        let err = if login.switch {
-            Reply::error(
-                "Cross-account switch requires the target account's PQC login signature",
-                403,
-            )
-        } else {
-            Reply::error("signature_b64 is required", 400)
-        };
-        return consume_challenge_on_error(db, &body, err);
+        return consume_challenge_on_error(db, &body, Reply::error("signature_b64 is required", 400));
     };
     // Atomically consume single-use challenge FIRST; always `.keep()` after consuming
     // so failed signature / origin / lock checks cannot allow challenge replay.
@@ -3481,6 +3526,8 @@ pub(crate) fn cloud_auth_rotate_identity_db(
         volume_handoffs: Vec<RotateVolumeHandoffReq>,
         #[serde(default)]
         staged_handoff_digests: Vec<auth::StagedHandoffDigest>,
+        #[serde(default)]
+        publisher_key_rewraps: Vec<crate::tenancy::publisher_keys::PublisherKeyRewrapItem>,
     }
     let Ok(req) = serde_json::from_value::<RotateIdentityReq>(body.clone()) else {
         return consume_challenge_on_error(
@@ -3824,6 +3871,46 @@ pub(crate) fn cloud_auth_rotate_identity_db(
             .push(d.clone());
     }
 
+    // Validate optional `publisher_key_rewraps` targeting the replacement `ml_kem_1024_pk`
+    // BEFORE mutating `user_pqc_keys` so invalid/incomplete wraps fail closed cleanly.
+    // Note: `PublisherKeyWrapV1.granter_dsa_kid_hex` uses `pqc_verify::key_id_hex("ml-dsa-87", vk)`
+    // (accepting either caller's outgoing or incoming ML-DSA-87 key, uniform within each item).
+    let prepared_pub_rewraps = if req.publisher_key_rewraps.is_empty() {
+        Vec::new()
+    } else {
+        let mut pub_granter_vks = vec![(
+            pqc_verify::key_id_hex("ml-dsa-87", &new_dsa_pk),
+            new_dsa_pk,
+        )];
+        if let Some((_, _, ref old_dsa_b64)) = old_key_pair
+            && let Ok(old_dsa_pk) =
+                auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                    old_dsa_b64,
+                    "old_ml_dsa_87_pk",
+                )
+        {
+            let old_pub_kid = pqc_verify::key_id_hex("ml-dsa-87", &old_dsa_pk);
+            if !pub_granter_vks.iter().any(|(k, _)| k == &old_pub_kid) {
+                pub_granter_vks.push((old_pub_kid, old_dsa_pk));
+            }
+        }
+        let old_kem_kids: Vec<String> = old_key_pair
+            .as_ref()
+            .map(|(ok, _, _)| vec![ok.clone()])
+            .unwrap_or_default();
+        match crate::tenancy::publisher_keys::validate_publisher_key_rewraps(
+            db,
+            who.id,
+            &old_kem_kids,
+            &new_kem_kid,
+            &pub_granter_vks,
+            &req.publisher_key_rewraps,
+        ) {
+            Ok(p) => p,
+            Err(r) => return r.keep(),
+        }
+    };
+
     let mut tenants_set = std::collections::BTreeSet::new();
     tenants_set.insert(personal_tenant.clone());
     tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
@@ -3925,6 +4012,18 @@ pub(crate) fn cloud_auth_rotate_identity_db(
     pqc.recovery_wrapped_at_rest = Some(rec_sealed);
     pqc.updated_at = now;
     db.set_user_pqc_keys(&pqc);
+    // Atomically install validated publisher-key re-wraps in this exact same transaction without
+    // clearing `rotation_required` if already flagged.
+    let publisher_keys_rewrapped = if prepared_pub_rewraps.is_empty() {
+        0
+    } else {
+        crate::tenancy::publisher_keys::apply_publisher_key_rewraps(
+            db,
+            who.id,
+            &caller_name,
+            prepared_pub_rewraps,
+        )
+    };
     // Persist durable `<= 1 MiB` `pending_volume_revocations` outbox rows inside this exact same
     // transaction using `reason = identity_rotation` so sole-owner/sole-writer populated volumes
     // never drop their last writer wrap before a replacement wrap for `new_kem_kid` is stored!
@@ -3945,6 +4044,7 @@ pub(crate) fn cloud_auth_rotate_identity_db(
         "recovery_salt_b64": recovery_salt_b64,
         "prior_key_retained": prior_key_archived,
         "skipped_handoffs": [],
+        "publisher_keys_rewrapped": publisher_keys_rewrapped,
     }))
     .cookie(auth::cookie(https, &token, auth::TTL))
 }
@@ -4018,6 +4118,7 @@ fn assemble_rotation_volumes_response(
     db: &Db,
     uid: u32,
     personal_tenant: &str,
+    kem_kid_hex: &str,
     fetched: Vec<(String, Vec<crate::storage_do::RotationVolumeDoInfo>)>,
 ) -> Reply {
     use std::collections::HashSet;
@@ -4038,23 +4139,32 @@ fn assemble_rotation_volumes_response(
             // labeled `active: true`.
             let mut filtered =
                 crate::pack_gateway::filter_revoked_member_keys(dir, &vol.revoked_kids);
+            let revoked_set: HashSet<&str> =
+                vol.revoked_kids.iter().map(String::as_str).collect();
             let other_wrap_kids: HashSet<&str> = vol
                 .other_active_wrap_kids
                 .iter()
                 .map(String::as_str)
+                .filter(|k| !revoked_set.contains(*k))
                 .collect();
             // Phase 2 (#133): approved-only rotation recipients. Never emit IAM-allowed org
-            // members who do not already hold an active non-revoked wrap (or pending handoff wrap).
-            let wrap_recipient_kids: HashSet<&str> = vol
-                .wraps
-                .iter()
-                .map(|w| w.recipient_kid_hex.as_str())
-                .collect();
+            // members who do not already hold a current-epoch active non-revoked wrap.
             filtered.members.retain(|m| {
                 (m.principal_kind == "user" && m.uid == uid)
                     || other_wrap_kids.contains(m.kem_kid_hex.as_str())
-                    || wrap_recipient_kids.contains(m.kem_kid_hex.as_str())
             });
+            let approved_other_wrap_kids: Vec<String> = vol
+                .other_active_wrap_kids
+                .iter()
+                .filter(|kid| {
+                    !revoked_set.contains(kid.as_str())
+                        && filtered.members.iter().any(|m| {
+                            !(m.principal_kind == "user" && m.uid == uid)
+                                && m.kem_kid_hex == **kid
+                        })
+                })
+                .cloned()
+                .collect();
             if !is_personal && !vol.sole_owner {
                 let has_other_active_writer = filtered.members.iter().any(|m| {
                     let is_self = m.principal_kind == "user" && m.uid == uid;
@@ -4084,13 +4194,19 @@ fn assemble_rotation_volumes_response(
                 "meta": vol.meta,
                 "wraps": vol.wraps,
                 "sealed_keyring_b64": vol.sealed_keyring_b64,
-                "other_active_wrap_kids": vol.other_active_wrap_kids,
+                "other_active_wrap_kids": approved_other_wrap_kids,
                 "members": filtered.members,
                 "granters": filtered.granters,
             }));
         }
     }
-    Reply::ok(json!({ "ok": true, "volumes": out }))
+    let publisher_keys =
+        crate::tenancy::publisher_keys::list_rotation_publisher_keys(db, uid, kem_kid_hex);
+    Reply::ok(json!({
+        "ok": true,
+        "volumes": out,
+        "publisher_keys": publisher_keys,
+    }))
 }
 
 struct RotateIdentityOutboxPlan {
@@ -4115,10 +4231,19 @@ fn reconcile_prior_key_retention_db(
     let any_outbox_remaining = tenants
         .iter()
         .any(|t| !crate::tenancy::list_pending_volume_revocations(db, t, None).is_empty());
+    let any_pending_pub_wraps = crate::store::get_user_pqc_prior_key(db, uid, key_version)
+        .is_some_and(|pk| {
+            crate::tenancy::publisher_keys::has_pending_publisher_key_wraps(
+                db,
+                uid,
+                &pk.kem_kid_hex,
+            )
+        });
     if all_delivered_cleanly
         && no_skipped_handoffs
         && !any_pending_handoffs
         && !any_outbox_remaining
+        && !any_pending_pub_wraps
     {
         crate::store::delete_user_pqc_prior_key(db, uid, key_version);
         false
@@ -4215,8 +4340,10 @@ fn finalize_prior_key_delete_db(db: &mut Db, uid: u32, key_version: u32, force: 
 
 struct PreparedRotationHandoffs {
     uid: u32,
+    caller_username: String,
     mode: crate::storage_do::RotationHandoffsMode,
     commands: Vec<crate::storage_do::RotationHandoffsCmd>,
+    publisher_key_rewraps: Vec<crate::tenancy::publisher_keys::PreparedPublisherKeyRewrap>,
     all_user_tenants: Vec<String>,
     prior_keys_to_check: Vec<(u32, String)>,
     had_prior_keys: bool,
@@ -4234,12 +4361,16 @@ fn prepare_rotation_handoffs_db(
     if is_guest_id(who.id) {
         return Err(Reply::error("Sign in to Cloud first", 401));
     }
+    let caller_username = db.username(who.id);
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct RotationHandoffsReq {
+        #[serde(default)]
         handoffs: Vec<RotateVolumeHandoffReq>,
         #[serde(default)]
         prior_key_version: Option<u32>,
+        #[serde(default)]
+        publisher_key_rewraps: Vec<crate::tenancy::publisher_keys::PublisherKeyRewrapItem>,
     }
     let Ok(req) = serde_json::from_value::<RotationHandoffsReq>(body) else {
         return Err(Reply::error("Invalid rotation handoffs request", 400));
@@ -4280,13 +4411,82 @@ fn prepare_rotation_handoffs_db(
         return Err(Reply::error("Prior key version not found", 404));
     }
     let personal_tenant = format!("u{}", who.id);
+    let prepared_pub_rewraps = if req.publisher_key_rewraps.is_empty() {
+        Vec::new()
+    } else {
+        if prior_keys.is_empty() {
+            return Err(Reply::error(
+                "No archived prior PQC key available for publisher key rotation recovery",
+                409,
+            ));
+        }
+        let mut pub_old_kems = Vec::new();
+        let mut pub_granter_vks = vec![(
+            pqc_verify::key_id_hex("ml-dsa-87", &current_dsa_pk),
+            current_dsa_pk,
+        )];
+        for pk_row in &prior_keys {
+            if let Some(want_ver) = req.prior_key_version
+                && pk_row.key_version != want_ver
+            {
+                continue;
+            }
+            if pk_row.kem_kid_hex != current_kem_kid
+                && !pub_old_kems.contains(&pk_row.kem_kid_hex)
+            {
+                pub_old_kems.push(pk_row.kem_kid_hex.clone());
+            }
+            if let Ok(vk) = auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                &pk_row.ml_dsa_87_pk_b64,
+                "prior_ml_dsa_87_pk",
+            ) {
+                let pub_kid = pqc_verify::key_id_hex("ml-dsa-87", &vk);
+                if !pub_granter_vks.iter().any(|(k, _)| k == &pub_kid) {
+                    pub_granter_vks.push((pub_kid, vk));
+                }
+            }
+        }
+        if pub_old_kems.is_empty() {
+            return Err(Reply::error(
+                "No archived prior PQC key available for publisher key rotation recovery",
+                409,
+            ));
+        }
+        crate::tenancy::publisher_keys::validate_publisher_key_rewraps(
+            db,
+            who.id,
+            &pub_old_kems,
+            &current_kem_kid,
+            &pub_granter_vks,
+            &req.publisher_key_rewraps,
+        )?
+    };
     if req.handoffs.is_empty() {
+        let mut all_tenants_set = std::collections::BTreeSet::new();
+        all_tenants_set.insert(personal_tenant);
+        all_tenants_set.extend(crate::tenancy::user_org_tenants(db, who.id));
+        let prior_keys_to_check = if prepared_pub_rewraps.is_empty() {
+            Vec::new()
+        } else {
+            prior_keys
+                .iter()
+                .filter(|r| {
+                    r.kem_kid_hex != current_kem_kid
+                        && req
+                            .prior_key_version
+                            .is_none_or(|want| r.key_version == want)
+                })
+                .map(|r| (r.key_version, r.kem_kid_hex.clone()))
+                .collect()
+        };
         return Ok(PreparedRotationHandoffs {
             uid: who.id,
+            caller_username,
             mode: crate::storage_do::RotationHandoffsMode::Apply,
             commands: Vec::new(),
-            all_user_tenants: vec![personal_tenant],
-            prior_keys_to_check: Vec::new(),
+            publisher_key_rewraps: prepared_pub_rewraps,
+            all_user_tenants: all_tenants_set.into_iter().collect(),
+            prior_keys_to_check,
             had_prior_keys: !prior_keys.is_empty(),
         });
     }
@@ -4435,6 +4635,12 @@ fn prepare_rotation_handoffs_db(
             });
     }
     let mode = inferred_mode.unwrap_or(crate::storage_do::RotationHandoffsMode::Apply);
+    if mode == crate::storage_do::RotationHandoffsMode::Stage && !prepared_pub_rewraps.is_empty() {
+        return Err(Reply::error(
+            "Cannot combine pre-rotation staged volume handoffs with post-rotation publisher_key_rewraps; submit publisher_key_rewraps inline with POST /api/cloud-auth/rotate-identity",
+            400,
+        ));
+    }
     let (old_recipient_kids, replacement_recipient_kid, prior_keys_to_check) = match mode {
         crate::storage_do::RotationHandoffsMode::Stage => {
             if req.prior_key_version.is_some() {
@@ -4521,8 +4727,10 @@ fn prepare_rotation_handoffs_db(
         .collect();
     Ok(PreparedRotationHandoffs {
         uid: who.id,
+        caller_username,
         mode,
         commands,
+        publisher_key_rewraps: prepared_pub_rewraps,
         all_user_tenants: all_tenants_set.into_iter().collect(),
         prior_keys_to_check,
         had_prior_keys: !prior_keys.is_empty(),
@@ -7072,7 +7280,9 @@ mod cloud_auth_pqc_tests {
         )
         .unwrap();
         let ch_ok_sig_b64 = URL_SAFE_NO_PAD.encode(&ch_ok_sig);
-        let sw_ok = cloud_auth_login_db(
+        // Phase 2 (#133, RC-3): cross-account `switch: true` MUST be rejected with 403 even when
+        // valid target PQC credentials are attached, burning the submitted challenge!
+        let sw_rejected = cloud_auth_login_db(
             &mut db,
             Some(&root_sess),
             None,
@@ -7086,9 +7296,9 @@ mod cloud_auth_pqc_tests {
                 "signature_b64": ch_ok_sig_b64,
             }),
         );
-        assert_eq!(sw_ok.status, 200);
-        assert!(sw_ok.commit);
-        // Replaying the submitted login challenge after root switch MUST fail 401!
+        assert_eq!(sw_rejected.status, 403);
+        assert!(sw_rejected.commit, "burned challenge on rejected cross-account switch must commit");
+        // Replaying the burned challenge after rejected switch MUST fail 401!
         let replay_after_sw = cloud_auth_login_db(
             &mut db,
             None,
@@ -7103,6 +7313,58 @@ mod cloud_auth_pqc_tests {
             }),
         );
         assert_eq!(replay_after_sw.status, 401);
+        // Normal direct sign-in (`switch: false`) with fresh valid PQC proof MUST succeed (200)!
+        let ch_direct = cloud_auth_challenge_db(
+            &mut db,
+            None,
+            ORIGIN,
+            &fake_secret,
+            json!({ "username": "aliceh2" }),
+        );
+        let ch_direct_id = ch_direct.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch_direct_nonce = URL_SAFE_NO_PAD
+            .decode(ch_direct.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let ch_direct_sig = pqc_auth::sign_login_challenge(
+            &alice_pw.auth_sign_seed,
+            ORIGIN,
+            &alice_uid,
+            &ch_direct_id,
+            &ch_direct_nonce,
+        )
+        .unwrap();
+        let ch_direct_sig_b64 = URL_SAFE_NO_PAD.encode(&ch_direct_sig);
+        let direct_ok = cloud_auth_login_db(
+            &mut db,
+            Some(&root_sess),
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "switch": false,
+                "challenge_id": ch_direct_id,
+                "signature_b64": ch_direct_sig_b64,
+            }),
+        );
+        assert_eq!(direct_ok.status, 200);
+        assert!(direct_ok.commit);
+        // Replaying the submitted login challenge after normal sign-in MUST fail 401!
+        let replay_after_direct = cloud_auth_login_db(
+            &mut db,
+            None,
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "username": "aliceh2",
+                "challenge_id": ch_direct_id,
+                "signature_b64": ch_direct_sig_b64,
+            }),
+        );
+        assert_eq!(replay_after_direct.status, 401);
 
         // Failed root switch (without target's PQC signature) is rejected with 403 (Phase 2:
         // no `uid == 0` impersonation bypass) and STILL burns any submitted `challenge_id` persistently!
@@ -7814,6 +8076,7 @@ mod cloud_auth_pqc_tests {
             &db,
             10,
             "u10",
+            &kem_kid,
             vec![
                 ("u10".into(), vec![mk_info("home", true, vec![], vec![])]),
                 (
@@ -7877,12 +8140,46 @@ mod cloud_auth_pqc_tests {
             &db,
             12,
             "u12",
+            &carol_kid,
             vec![(
                 "org-acme".into(),
                 vec![mk_info("org-viewer-only", true, vec![], vec![])],
             )],
         );
         assert!(carol_reply.body["volumes"].as_array().unwrap().is_empty());
+
+        // `api.rs:4053`: `assemble_rotation_volumes_response` MUST NOT re-admit a non-caller
+        // member present only in `vol.wraps`, and MUST strip revoked/non-IAM kids from emitted
+        // `other_active_wrap_kids`.
+        let mut stale_vol = mk_info(
+            "org-stale-filter",
+            false,
+            vec![bob_kid.clone()],
+            vec![bob_kid.clone(), carol_kid.clone(), "f".repeat(96)],
+        );
+        stale_vol.wraps.push(abi::remote_volume::StoredDekWrap {
+            recipient_kid_hex: bob_kid.clone(),
+            granter_kid_hex: bob_dsa_kid.clone(),
+            origin_lineage_id: lin,
+            key_epoch: 1,
+            wrap_json: "{}".into(),
+        });
+        let filtered_reply = assemble_rotation_volumes_response(
+            &db,
+            10,
+            "u10",
+            &kem_kid,
+            vec![("org-acme".into(), vec![stale_vol])],
+        );
+        let fv = &filtered_reply.body["volumes"][0];
+        let fv_uids: Vec<u64> = fv["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["uid"].as_u64())
+            .collect();
+        assert_eq!(fv_uids, vec![10, 12]);
+        assert_eq!(fv["other_active_wrap_kids"], json!([carol_kid]));
     }
 
     #[test]
@@ -9144,5 +9441,402 @@ mod cloud_auth_pqc_tests {
             elevated_id.id, user.id,
             "self step-up reauth must NOT escalate to root (uid 0)"
         );
+    }
+
+    #[test]
+    fn phase2_sole_owner_identity_rotation_publisher_key_handoff_and_approved_kids() {
+        let mut db = setup_db();
+        let fake_secret = [0x66u8; 32];
+        let uid_str = auth::new_user_id();
+        let (enroll, old_bundle) = pqc_auth::generate_enrollment_with_params_and_bundle(
+            &uid_str,
+            "pw-initial-1",
+            test_kdf([0xE2; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            json!({
+                "username": "pubowner",
+                "user_id": uid_str,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let user = db.user("pubowner").unwrap();
+        let pw_keys =
+            pqc_auth::derive_password_keys("pw-initial-1", &uid_str, &enroll.kdf_params).unwrap();
+        let rec_key = pqc_auth::parse_recovery_key(&enroll.recovery_key_display).unwrap();
+        let rec_salt: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(&enroll.recovery_salt_b64)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let (_, sess_tok) = auth::issue(&mut db, None, user.id);
+        let sess_key = auth::token_hash(&sess_tok);
+
+        let old_kem_pk = old_bundle.ml_kem_1024_public_key();
+        let old_kem_kid = pqc_auth::volume_key_id_hex(&old_kem_pk);
+        let caller = crate::tenancy::ApiCaller {
+            uid: user.id,
+            username: "pubowner".into(),
+            sa_principal: None,
+            session_key: Some(sess_key.clone()),
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            crate::tenancy::create_org_db(
+                &mut db,
+                &caller,
+                os_cloud_iam::tenancy::CreateOrgReq {
+                    slug: "solopub".into(),
+                    display_name: "Solo Pub".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+
+        let pub_bundle = pqc_auth::publisher_key::PublisherKeyBundle {
+            ml_dsa_87_seed: [0x61; 32],
+            slh_dsa_sk_seed: [0x62; 32],
+            slh_dsa_sk_prf: [0x63; 32],
+            slh_dsa_pk_seed: [0x64; 32],
+        };
+        let pub_pks = pub_bundle.public_keys();
+        let pk_id = "pk:solopub:rel";
+        let w1_raw = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            pk_id,
+            "org:solopub",
+            1,
+            &pub_bundle,
+            &old_kem_pk,
+            &old_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let w1: crate::tenancy::publisher_keys::PublisherKeyWrapV1 =
+            serde_json::from_str(&serde_json::to_string(&w1_raw).unwrap()).unwrap();
+        assert_eq!(
+            crate::tenancy::publisher_keys::create_publisher_key_db(
+                &mut db,
+                &caller,
+                "solopub",
+                crate::tenancy::publisher_keys::CreatePublisherKeyReq {
+                    publisher_key_id: Some(pk_id.into()),
+                    slug: "rel".into(),
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(&pub_pks.ml_dsa_87_pk),
+                    slh_dsa_sha2_256s_pk_b64: URL_SAFE_NO_PAD.encode(&pub_pks.slh_dsa_sha2_256s_pk),
+                    dsa_kid_hex: Some(pub_pks.dsa_kid_hex.clone()),
+                    slh_kid_hex: Some(pub_pks.slh_kid_hex.clone()),
+                    key_version: Some(1),
+                    wraps: vec![w1],
+                },
+            )
+            .status,
+            201
+        );
+        // Simulate prior owner departure flagging `rotation_required = 1`!
+        crate::tenancy::publisher_keys::flag_org_wrapped_keys_rotation_required(
+            &mut db,
+            "org:solopub",
+        );
+
+        // `assemble_rotation_volumes_response` includes `publisher_keys[]` with `my_wrap`, `owners`, `granters`.
+        let rot_inv = assemble_rotation_volumes_response(
+            &db,
+            user.id,
+            &format!("u{}", user.id),
+            &old_kem_kid,
+            vec![],
+        );
+        assert_eq!(rot_inv.status, 200);
+        let pks = rot_inv.body["publisher_keys"].as_array().unwrap();
+        assert_eq!(pks.len(), 1);
+        assert_eq!(pks[0]["id"], json!(pk_id));
+        assert_eq!(pks[0]["owner_id"], json!("org:solopub"));
+        assert_eq!(pks[0]["key_version"], json!(1));
+        assert_eq!(pks[0]["rotation_required"], json!(true));
+        assert!(pks[0]["my_wrap"].is_object());
+        assert_eq!(pks[0]["owners"].as_array().unwrap().len(), 1);
+        assert!(!pks[0]["granters"].as_array().unwrap().is_empty());
+
+        // Rotate sole owner's identity v1 -> v2 with inline `publisher_key_rewraps` signed by outgoing key.
+        let new_bundle = pqc_auth::UserSecretBundle {
+            ml_kem_1024_seed: [0x71; 64],
+            ml_dsa_87_seed: [0x72; 32],
+        };
+        let new_kem_pk = new_bundle.ml_kem_1024_public_key();
+        let new_dsa_pk = new_bundle.ml_dsa_87_public_key();
+        let new_kem_kid = pqc_auth::volume_key_id_hex(&new_kem_pk);
+        let pw_slot = pqc_auth::wrap_user_bundle(
+            &pw_keys.key_wrap_key,
+            &uid_str,
+            pqc_auth::SLOT_PASSWORD,
+            2,
+            &new_bundle,
+        )
+        .unwrap();
+        let (_, rec_slot) =
+            pqc_auth::rewrap_recovery_slot(&rec_key, &uid_str, &rec_salt, 2, &new_bundle).unwrap();
+        let base_h = auth::rotate_identity_payload_sha384(
+            2,
+            &new_kem_pk,
+            &new_dsa_pk,
+            &pw_slot,
+            &rec_slot,
+        )
+        .unwrap();
+        let empty_h = auth::rotate_identity_handoffs_sha384(&[]).unwrap();
+        let empty_s = auth::rotate_identity_staged_digests_sha384(&[]).unwrap();
+        let bound_h = auth::bind_rotate_identity_payload_sha384(&base_h, &empty_h, &empty_s);
+
+        let ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "rotate_identity" }),
+        );
+        let ch_id = ch.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch_nonce = URL_SAFE_NO_PAD
+            .decode(ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let reauth_sig = pqc_auth::sign_reauth_challenge(
+            &pw_keys.auth_sign_seed,
+            ORIGIN,
+            &uid_str,
+            "rotate_identity",
+            &ch_id,
+            &ch_nonce,
+            &bound_h,
+        )
+        .unwrap();
+        let rec_sig = pqc_auth::sign_rotate_identity_recovery_proof(
+            &enroll.recovery_key_display,
+            &uid_str,
+            &enroll.recovery_salt_b64,
+            ORIGIN,
+            &ch_id,
+            &ch_nonce,
+            &bound_h,
+        )
+        .unwrap();
+        let w2_raw = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            pk_id,
+            "org:solopub",
+            2,
+            &pub_bundle,
+            &new_kem_pk,
+            &old_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let rot_reply = cloud_auth_rotate_identity_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({
+                "challenge_id": ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(reauth_sig),
+                "recovery_sig_b64": URL_SAFE_NO_PAD.encode(rec_sig),
+                "new_key_version": 2,
+                "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&new_kem_pk),
+                "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&new_dsa_pk),
+                "pw_wrapped_keys": pw_slot,
+                "recovery_wrapped_keys": rec_slot,
+                "publisher_key_rewraps": [{
+                    "publisher_key_id": pk_id,
+                    "key_version": 1,
+                    "new_key_version": 2,
+                    "wraps": [w2_raw],
+                }],
+            }),
+        );
+        assert_eq!(rot_reply.status, 200, "rotate failed: {:?}", rot_reply.body);
+        assert_eq!(rot_reply.body["publisher_keys_rewrapped"], json!(1));
+
+        // Publisher key bumped to v2 with new-KEM wrap AND preserved `rotation_required == true`!
+        let listed = crate::tenancy::publisher_keys::list_publisher_keys_db(&db, &caller, "solopub");
+        let pk_after = &listed.body["publisher_keys"][0];
+        assert_eq!(pk_after["key_version"], json!(2));
+        assert_eq!(
+            pk_after["rotation_required"],
+            json!(true),
+            "identity-rotation rewrap must NEVER clear rotation_required"
+        );
+        assert_eq!(
+            pk_after["my_wrap"]["recipient_kem_kid_hex"],
+            json!(new_kem_kid)
+        );
+        assert!(pk_after.get("my_wrap_stale").is_none());
+
+        // Now rotate v2 -> v3 WITHOUT inline rewrap: old wrap is stale (`my_wrap` omitted,
+        // `my_wrap_stale: true`), archived prior key v2 is retained, and `rotation-handoffs` recovers it!
+        let (_, sess2_tok) = auth::issue(&mut db, None, user.id);
+        let sess2_key = auth::token_hash(&sess2_tok);
+        let v3_bundle = pqc_auth::UserSecretBundle {
+            ml_kem_1024_seed: [0x81; 64],
+            ml_dsa_87_seed: [0x82; 32],
+        };
+        let v3_kem_pk = v3_bundle.ml_kem_1024_public_key();
+        let v3_dsa_pk = v3_bundle.ml_dsa_87_public_key();
+        let v3_kem_kid = pqc_auth::volume_key_id_hex(&v3_kem_pk);
+        let pw_slot3 = pqc_auth::wrap_user_bundle(
+            &pw_keys.key_wrap_key,
+            &uid_str,
+            pqc_auth::SLOT_PASSWORD,
+            3,
+            &v3_bundle,
+        )
+        .unwrap();
+        let (_, rec_slot3) =
+            pqc_auth::rewrap_recovery_slot(&rec_key, &uid_str, &rec_salt, 3, &v3_bundle).unwrap();
+        let base_h3 = auth::rotate_identity_payload_sha384(
+            3,
+            &v3_kem_pk,
+            &v3_dsa_pk,
+            &pw_slot3,
+            &rec_slot3,
+        )
+        .unwrap();
+        let bound_h3 = auth::bind_rotate_identity_payload_sha384(&base_h3, &empty_h, &empty_s);
+        let ch3 = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess2_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "rotate_identity" }),
+        );
+        let ch3_id = ch3.body["challenge_id"].as_str().unwrap().to_owned();
+        let ch3_nonce = URL_SAFE_NO_PAD
+            .decode(ch3.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let reauth_sig3 = pqc_auth::sign_reauth_challenge(
+            &pw_keys.auth_sign_seed,
+            ORIGIN,
+            &uid_str,
+            "rotate_identity",
+            &ch3_id,
+            &ch3_nonce,
+            &bound_h3,
+        )
+        .unwrap();
+        let rec_sig3 = pqc_auth::sign_rotate_identity_recovery_proof(
+            &enroll.recovery_key_display,
+            &uid_str,
+            &enroll.recovery_salt_b64,
+            ORIGIN,
+            &ch3_id,
+            &ch3_nonce,
+            &bound_h3,
+        )
+        .unwrap();
+        assert_eq!(
+            cloud_auth_rotate_identity_db(
+                &mut db,
+                Some(&sess2_key),
+                ORIGIN,
+                SESSION_SECRET,
+                true,
+                json!({
+                    "challenge_id": ch3_id,
+                    "signature_b64": URL_SAFE_NO_PAD.encode(reauth_sig3),
+                    "recovery_sig_b64": URL_SAFE_NO_PAD.encode(rec_sig3),
+                    "new_key_version": 3,
+                    "ml_kem_1024_pk_b64": URL_SAFE_NO_PAD.encode(&v3_kem_pk),
+                    "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&v3_dsa_pk),
+                    "pw_wrapped_keys": pw_slot3,
+                    "recovery_wrapped_keys": rec_slot3,
+                }),
+            )
+            .status,
+            200
+        );
+        let listed_stale =
+            crate::tenancy::publisher_keys::list_publisher_keys_db(&db, &caller, "solopub");
+        let pk_stale = &listed_stale.body["publisher_keys"][0];
+        assert!(pk_stale.get("my_wrap").is_none());
+        assert_eq!(pk_stale["my_wrap_stale"], json!(true));
+        // Prior key v2 MUST stay retained while active publisher key wrap targets v2 KEM!
+        assert!(reconcile_prior_key_retention_db(
+            &mut db,
+            user.id,
+            2,
+            &[],
+            true,
+            true,
+            false
+        ));
+        // Recover via `prepare_rotation_handoffs_db` signed with incoming v3 ML-DSA-87 key.
+        let (_, sess3_tok) = auth::issue(&mut db, None, user.id);
+        let sess3_key = auth::token_hash(&sess3_tok);
+        let w3_raw = pqc_auth::publisher_key::wrap_publisher_key_v1(
+            pk_id,
+            "org:solopub",
+            3,
+            &pub_bundle,
+            &v3_kem_pk,
+            &v3_bundle.ml_dsa_87_seed,
+        )
+        .unwrap();
+        let Ok(prep) = prepare_rotation_handoffs_db(
+            &db,
+            Some(&sess3_key),
+            json!({
+                "prior_key_version": 2,
+                "publisher_key_rewraps": [{
+                    "publisher_key_id": pk_id,
+                    "key_version": 2,
+                    "new_key_version": 3,
+                    "wraps": [w3_raw],
+                }],
+            }),
+        ) else {
+            panic!("recovery handoff must validate");
+        };
+        assert_eq!(
+            crate::tenancy::publisher_keys::apply_publisher_key_rewraps(
+                &mut db,
+                prep.uid,
+                &prep.caller_username,
+                prep.publisher_key_rewraps,
+            ),
+            1
+        );
+        let listed_rec =
+            crate::tenancy::publisher_keys::list_publisher_keys_db(&db, &caller, "solopub");
+        assert_eq!(
+            listed_rec.body["publisher_keys"][0]["my_wrap"]["recipient_kem_kid_hex"],
+            json!(v3_kem_kid)
+        );
+        assert_eq!(
+            listed_rec.body["publisher_keys"][0]["rotation_required"],
+            json!(true)
+        );
+        // Once rewrapped, prior key v2 can be cleanly pruned!
+        assert!(!reconcile_prior_key_retention_db(
+            &mut db,
+            user.id,
+            2,
+            &[],
+            true,
+            true,
+            false
+        ));
     }
 }

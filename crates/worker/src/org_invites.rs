@@ -605,15 +605,30 @@ pub(crate) fn list_inbox_invites_db(db: &Db, caller: &ApiCaller) -> Reply {
     Reply::ok(json!({ "invites": invites }))
 }
 
+#[allow(dead_code)]
 pub(crate) fn accept_invite_db(db: &mut Db, caller: &ApiCaller, invite_id: &str) -> Reply {
+    accept_invite_db_with_limit(
+        db,
+        caller,
+        invite_id,
+        Some(os_cloud_iam::tenancy::DEFAULT_MAX_ORGS_PER_USER),
+    )
+}
+
+pub(crate) fn accept_invite_db_with_limit(
+    db: &mut Db,
+    caller: &ApiCaller,
+    invite_id: &str,
+    max_orgs_per_user: Option<usize>,
+) -> Reply {
     if !valid_id(invite_id) {
         return Reply::error("Invalid invite id", 400);
     }
     if let Err(r) = require_human_caller(caller) {
         return r;
     }
-    if caller.forced_ro() {
-        return Reply::error("Read-only credentials cannot accept invites", 403);
+    if caller.forced_ro() || caller.has_narrow_resource_pin() {
+        return Reply::error("Read-only or narrowly scoped credentials cannot accept invites", 403);
     }
     let Some(row) = db
         .rows::<InviteRow>(
@@ -648,6 +663,9 @@ pub(crate) fn accept_invite_db(db: &mut Db, caller: &ApiCaller, invite_id: &str)
     if org.is_personal {
         return Reply::error("Cannot join a personal workspace", 403);
     }
+    if crate::tenancy::is_org_deleting(db, &org.org.id) {
+        return Reply::error("Organization is being deleted", 409);
+    }
     let Some(role) = OrgRole::parse(&row.role) else {
         return Reply::error("Stored invite role is invalid", 500);
     };
@@ -657,6 +675,11 @@ pub(crate) fn accept_invite_db(db: &mut Db, caller: &ApiCaller, invite_id: &str)
             vec![int(now), text(invite_id)],
         );
         return Reply::error("Already a member of this organization", 409).keep();
+    }
+    if role == OrgRole::Owner
+        && let Err(r) = crate::tenancy::check_owner_org_quota(db, caller.uid, max_orgs_per_user)
+    {
+        return r;
     }
     // Zero DEKs exchanged on join: only insert org_members baseline role + bump policy_epoch.
     db.run(
@@ -987,6 +1010,9 @@ pub(crate) fn redeem_invite_link_db(
     if member_role(db, &org.org.id, caller.uid).is_some() {
         return Reply::error("Already a member of this organization", 409);
     }
+    if crate::tenancy::is_org_deleting(db, &org.org.id) {
+        return Reply::error("Organization is being deleted", 409);
+    }
     #[derive(Deserialize)]
     struct UseRow {
         uses_count: u32,
@@ -1013,14 +1039,19 @@ pub(crate) fn redeem_invite_link_db(
         ],
     );
     db.run(
-        "UPDATE org_invites SET status = 'accepted', decided_at = ? \
-         WHERE org_id = ? AND invitee_uid = ? AND status = 'pending'",
-        vec![int(now), text(&org.org.id), int(caller.uid)],
+        "UPDATE org_invites SET status = 'expired', decided_at = ? \
+         WHERE org_id = ? AND invitee_uid = ? AND status = 'pending' AND expires_at <= ?",
+        vec![int(now), text(&org.org.id), int(caller.uid), int(now)],
     );
     db.run(
-        "UPDATE org_join_requests SET status = 'approved', decided_by = ?, decided_at = ? \
+        "UPDATE org_invites SET status = 'revoked', decided_at = ? \
+         WHERE org_id = ? AND invitee_uid = ? AND status = 'pending' AND expires_at > ?",
+        vec![int(now), text(&org.org.id), int(caller.uid), int(now)],
+    );
+    db.run(
+        "UPDATE org_join_requests SET status = 'denied', decided_by = ?, decided_at = ? \
          WHERE org_id = ? AND requester_uid = ? AND status = 'pending'",
-        vec![int(link.created_by), int(now), text(&org.org.id), int(caller.uid)],
+        vec![int(caller.uid), int(now), text(&org.org.id), int(caller.uid)],
     );
     let epoch = crate::iam::bump_policy_epoch(db, &org.org.id);
     let actor = actor_principal(caller);
@@ -1092,6 +1123,9 @@ pub(crate) fn create_join_request_db(
     }
     if member_role(db, &org.org.id, caller.uid).is_some() {
         return Reply::error("Already a member of this organization", 409);
+    }
+    if crate::tenancy::is_org_deleting(db, &org.org.id) {
+        return Reply::error("Organization is being deleted", 409);
     }
     let dup = !db
         .rows::<serde_json::Value>(
@@ -1389,6 +1423,7 @@ pub(crate) fn deny_join_request_db(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_top_route(
     req: &mut Request,
+    env: &Env,
     state: &State,
     segs: &[&str],
     proc_token: Option<String>,
@@ -1440,6 +1475,7 @@ pub(crate) async fn handle_top_route(
         // POST /api/cloud/invites/:id/accept
         (Method::Post, ["invites", invite_id, "accept"]) => {
             let invite_id = (*invite_id).to_owned();
+            let max_orgs = crate::tenancy::max_orgs_per_user_from_env(env);
             let reply = api::run(state, move |db| {
                 let caller = match resolve_api_caller(
                     db,
@@ -1452,7 +1488,7 @@ pub(crate) async fn handle_top_route(
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                accept_invite_db(db, &caller, &invite_id)
+                accept_invite_db_with_limit(db, &caller, &invite_id, max_orgs)
             })?;
             Ok(Some(reply))
         }
@@ -1572,7 +1608,9 @@ pub(crate) async fn handle_org_route(
         }
         // POST /api/cloud/orgs/:org/invite-links
         (Method::Post, ["invite-links"]) => {
-            let raw = req.text().await.unwrap_or_default();
+            let Ok(raw) = req.text().await else {
+                return Ok(Some(Reply::error("Failed to read invite link request body", 400)));
+            };
             let body: CreateInviteLinkReq = if raw.trim().is_empty() {
                 CreateInviteLinkReq {
                     role: OrgRole::Member,
@@ -1642,7 +1680,9 @@ pub(crate) async fn handle_org_route(
         }
         // POST /api/cloud/orgs/:org/join-requests
         (Method::Post, ["join-requests"]) => {
-            let raw = req.text().await.unwrap_or_default();
+            let Ok(raw) = req.text().await else {
+                return Ok(Some(Reply::error("Failed to read join request body", 400)));
+            };
             let body: CreateJoinRequestReq = if raw.trim().is_empty() {
                 CreateJoinRequestReq {
                     requested_role: OrgRole::Member,
@@ -1675,7 +1715,9 @@ pub(crate) async fn handle_org_route(
         // POST /api/cloud/orgs/:org/join-requests/:id/approve
         (Method::Post, ["join-requests", req_id, "approve"]) => {
             let req_id = (*req_id).to_owned();
-            let raw = req.text().await.unwrap_or_default();
+            let Ok(raw) = req.text().await else {
+                return Ok(Some(Reply::error("Failed to read approve request body", 400)));
+            };
             let body: ApproveJoinRequestReq = if raw.trim().is_empty() {
                 ApproveJoinRequestReq::default()
             } else {

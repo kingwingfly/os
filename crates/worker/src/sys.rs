@@ -451,9 +451,10 @@ impl Session {
                 // CloudFS-delegated page batches (`X-Fs-Target`, used for streaming recordings
                 // and chunked uploads on named `cloudfs` claims) require an explicit non-default
                 // `X-OS-Sysroot` claim where user homes/files are owned by canonical OS Login
-                // POSIX UIDs/GIDs. Resolve the caller's sysroot POSIX identity so `kernel::namei`
-                // and `fds::open` enforce the exact same OS Login ownership and RBAC as `/api/fs`.
-                if self.page_target.is_some() && !self.sudo {
+                // POSIX UIDs/GIDs. Never bypass `authorize_sysroot` when `self.sudo` is set:
+                // Phase 2 (#133) removes cross-tenant root bypasses so stepped-up page batches
+                // must still hold a valid claim grant and adopt its POSIX identity and read_only.
+                if self.page_target.is_some() {
                     let sysroot_id = self
                         .sysroot_id
                         .as_deref()
@@ -2137,5 +2138,73 @@ mod tests {
         assert_eq!(req_epoch(&db), 12);
         // No pending fingerprint drift after sys.rs updated acl_fingerprint in-place.
         assert!(crate::dev::snd::reconcile_acl_fingerprints(&mut db).is_empty());
+    }
+
+    #[test]
+    fn stepped_up_page_target_batch_still_enforces_authorize_sysroot() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 801, "alice");
+        let (_, root_tok) = auth::issue(&mut db, None, 0);
+        let root_key = auth::token_hash(&root_tok);
+        let mut root_s = db.session(&root_key).unwrap();
+        root_s.sudo_until = auth::now() + 300;
+        db.set_session(&root_key, &root_s);
+
+        let alice_caller = crate::tenancy::ApiCaller {
+            uid: 801,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            crate::tenancy::create_sysroot_db(
+                &mut db,
+                &alice_caller,
+                "personal-801",
+                "default",
+                os_cloud_iam::tenancy::CreateSysrootReq {
+                    slug: "data".into(),
+                    display_name: String::new(),
+                    backing: abi::sysroot::SysrootBacking::Cloudfs,
+                    image_ref: None,
+                    labels: std::collections::BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            201
+        );
+
+        let stepped_page = Session {
+            page_target: Some(os_vfs::cloud_http::PageTarget::Inode(1)),
+            sysroot_id: Some("sr:personal-801:default:data".into()),
+            fd_epoch: None,
+            key: Some(root_key.clone()),
+            guest: None,
+            sudo: true,
+            umask: None,
+            pid: None,
+            token: None,
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        assert_eq!(
+            stepped_page
+                .of(&mut db)
+                .err()
+                .expect("stepped-up root page batch must NOT bypass authorize_sysroot")
+                .errno,
+            Errno::EACCES
+        );
+
+        // Missing sysroot_id on stepped-up page batch is also EACCES.
+        let mut missing_sr = stepped_page;
+        missing_sr.sysroot_id = None;
+        assert_eq!(missing_sr.of(&mut db).err().unwrap().errno, Errno::EACCES);
     }
 }

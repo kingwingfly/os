@@ -35,12 +35,17 @@ pub(crate) const PUBLISHER_WRAPPED_BUNDLE_LEN: usize =
 pub(crate) const KID_HEX_LEN: usize = 96;
 pub(crate) const MAX_PUBLISHER_KEY_ID_LEN: usize = 128;
 pub(crate) const MAX_PIN_LABEL_LEN: usize = 128;
+pub(crate) const MAX_PUBLISHER_WRAP_RECIPIENTS: usize = 256;
+pub(crate) const MAX_PUBLISHER_KEY_REQ_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_PUBLISHER_PIN_REQ_BYTES: usize = 64 * 1024;
 
 /// Idempotent SQLite tables for dual publisher keys, owner wraps, and independent trust pins
 /// (preserves `SCHEMA_VERSION = "11"`).
+/// `publisher_keys` scopes `id` uniqueness to `owner_id` (`PRIMARY KEY(owner_id, id)`) so one
+/// organization can never squat on another organization's custom or canonical publisher key ID.
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS publisher_keys(\
-        id TEXT PRIMARY KEY, \
+        id TEXT NOT NULL, \
         owner_kind TEXT NOT NULL, \
         owner_id TEXT NOT NULL, \
         slug TEXT NOT NULL, \
@@ -55,10 +60,12 @@ pub(crate) const SCHEMA: &[&str] = &[
         created_by INTEGER NOT NULL, \
         created_at INTEGER NOT NULL, \
         revoked_at INTEGER, \
+        PRIMARY KEY(owner_id, id), \
         UNIQUE(owner_id, slug)\
     )",
     "CREATE INDEX IF NOT EXISTS publisher_keys_owner ON publisher_keys(owner_id, status)",
     "CREATE TABLE IF NOT EXISTS publisher_key_wraps(\
+        owner_id TEXT NOT NULL, \
         publisher_key_id TEXT NOT NULL, \
         key_version INTEGER NOT NULL, \
         recipient_uid INTEGER NOT NULL, \
@@ -66,7 +73,7 @@ pub(crate) const SCHEMA: &[&str] = &[
         granter_dsa_kid_hex TEXT NOT NULL, \
         wrap_json TEXT NOT NULL, \
         created_at INTEGER NOT NULL, \
-        PRIMARY KEY(publisher_key_id, key_version, recipient_kem_kid_hex)\
+        PRIMARY KEY(owner_id, publisher_key_id, key_version, recipient_kem_kid_hex)\
     )",
     "CREATE INDEX IF NOT EXISTS publisher_key_wraps_recipient ON publisher_key_wraps(recipient_uid)",
     "CREATE TABLE IF NOT EXISTS pinned_publisher_keys(\
@@ -103,6 +110,91 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         "label",
         "TEXT NOT NULL DEFAULT ''",
     )?;
+    // Upgrade legacy v11 tables where `publisher_keys` had global `id PRIMARY KEY` or
+    // `publisher_key_wraps` lacked `owner_id`.
+    #[derive(Deserialize)]
+    struct TableColInfo {
+        name: String,
+        pk: u8,
+    }
+    let pk_cols: Vec<TableColInfo> = sql.exec("PRAGMA table_info(publisher_keys)", None)?.to_array()?;
+    if pk_cols.iter().any(|c| c.name == "owner_id" && c.pk == 0) {
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS publisher_keys_v2(\
+                id TEXT NOT NULL, \
+                owner_kind TEXT NOT NULL, \
+                owner_id TEXT NOT NULL, \
+                slug TEXT NOT NULL, \
+                custody_mode TEXT NOT NULL, \
+                ml_dsa_87_pk_b64 TEXT NOT NULL, \
+                dsa_kid_hex TEXT NOT NULL UNIQUE, \
+                slh_dsa_sha2_256s_pk_b64 TEXT NOT NULL, \
+                slh_kid_hex TEXT NOT NULL UNIQUE, \
+                key_version INTEGER NOT NULL DEFAULT 1, \
+                status TEXT NOT NULL DEFAULT 'active', \
+                rotation_required INTEGER NOT NULL DEFAULT 0, \
+                created_by INTEGER NOT NULL, \
+                created_at INTEGER NOT NULL, \
+                revoked_at INTEGER, \
+                PRIMARY KEY(owner_id, id), \
+                UNIQUE(owner_id, slug)\
+            )",
+            None,
+        )?;
+        sql.exec(
+            "INSERT OR IGNORE INTO publisher_keys_v2(\
+                id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
+                slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, \
+                created_by, created_at, revoked_at\
+             ) SELECT id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
+                slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, \
+                created_by, created_at, revoked_at FROM publisher_keys",
+            None,
+        )?;
+        sql.exec("DROP TABLE publisher_keys", None)?;
+        sql.exec("ALTER TABLE publisher_keys_v2 RENAME TO publisher_keys", None)?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS publisher_keys_owner ON publisher_keys(owner_id, status)",
+            None,
+        )?;
+    }
+    let wrap_cols: Vec<TableColInfo> = sql
+        .exec("PRAGMA table_info(publisher_key_wraps)", None)?
+        .to_array()?;
+    if !wrap_cols.iter().any(|c| c.name == "owner_id") {
+        sql.exec(
+            "CREATE TABLE IF NOT EXISTS publisher_key_wraps_v2(\
+                owner_id TEXT NOT NULL, \
+                publisher_key_id TEXT NOT NULL, \
+                key_version INTEGER NOT NULL, \
+                recipient_uid INTEGER NOT NULL, \
+                recipient_kem_kid_hex TEXT NOT NULL, \
+                granter_dsa_kid_hex TEXT NOT NULL, \
+                wrap_json TEXT NOT NULL, \
+                created_at INTEGER NOT NULL, \
+                PRIMARY KEY(owner_id, publisher_key_id, key_version, recipient_kem_kid_hex)\
+            )",
+            None,
+        )?;
+        sql.exec(
+            "INSERT OR IGNORE INTO publisher_key_wraps_v2(\
+                owner_id, publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, \
+                granter_dsa_kid_hex, wrap_json, created_at\
+             ) SELECT COALESCE((SELECT k.owner_id FROM publisher_keys k WHERE k.id = w.publisher_key_id LIMIT 1), ''), \
+                w.publisher_key_id, w.key_version, w.recipient_uid, w.recipient_kem_kid_hex, \
+                w.granter_dsa_kid_hex, w.wrap_json, w.created_at FROM publisher_key_wraps w",
+            None,
+        )?;
+        sql.exec("DROP TABLE publisher_key_wraps", None)?;
+        sql.exec(
+            "ALTER TABLE publisher_key_wraps_v2 RENAME TO publisher_key_wraps",
+            None,
+        )?;
+        sql.exec(
+            "CREATE INDEX IF NOT EXISTS publisher_key_wraps_recipient ON publisher_key_wraps(recipient_uid)",
+            None,
+        )?;
+    }
     Ok(())
 }
 
@@ -166,6 +258,25 @@ pub(crate) struct RotatePublisherKeyReq {
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PublisherKeyRewrapItem {
+    #[serde(default)]
+    pub owner_id: Option<String>,
+    pub publisher_key_id: String,
+    pub key_version: u32,
+    pub new_key_version: u32,
+    pub wraps: Vec<PublisherKeyWrapV1>,
+}
+
+pub(crate) struct PreparedPublisherKeyRewrap {
+    pub owner_id: String,
+    pub publisher_key_id: String,
+    pub expected_key_version: u32,
+    pub new_key_version: u32,
+    pub wraps: Vec<(u32, String, String, String)>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct CreatePublisherPinReq {
     #[serde(default)]
     pub scope_org_id: Option<String>,
@@ -206,6 +317,7 @@ struct PubKeyRow {
 struct WrapRow {
     recipient_uid: u32,
     recipient_kem_kid_hex: String,
+    granter_dsa_kid_hex: String,
     wrap_json: String,
 }
 
@@ -431,10 +543,117 @@ fn active_owner_recipients_json(db: &Db, org_id: &str) -> Vec<Value> {
                 "kem_kid_hex": k.kem_kid_hex,
                 "kem_pk_b64": k.ml_kem_1024_pk_b64,
                 "ml_kem_1024_pk_b64": k.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": k.ml_dsa_87_pk_b64,
             }));
         }
     }
     out
+}
+
+fn push_granter_pk(
+    map: &mut std::collections::BTreeMap<String, String>,
+    dsa_pk_b64: &str,
+) {
+    if let Ok(vk) = auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+        dsa_pk_b64,
+        "ml_dsa_87_pk_b64",
+    ) {
+        let kid = pqc_verify::key_id_hex("ml-dsa-87", &vk);
+        map.entry(kid).or_insert_with(|| dsa_pk_b64.to_owned());
+    }
+}
+
+fn has_sqlite_table(db: &Db, table: &str) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        vec![text(table)],
+    )
+    .is_empty()
+}
+
+/// Collect authoritative ML-DSA-87 granter verifying keys for an org's publisher key wraps,
+/// keyed by canonical `pqc_verify::key_id_hex("ml-dsa-87", vk)`. Covers active owners, archived
+/// prior keys of owners, `volume_granter_key_history` for `org-<slug>`, and any wrap granter KID
+/// belonging to a departed owner still recorded in `user_pqc_keys` / `user_pqc_prior_keys`.
+fn list_org_granters_json(
+    db: &Db,
+    org_id: &str,
+    org_slug: &str,
+    needed_granter_kids: &HashSet<String>,
+) -> Vec<Value> {
+    #[derive(Deserialize)]
+    struct PkRow {
+        ml_dsa_87_pk_b64: String,
+    }
+    let mut map: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let owner_uids = active_owner_uids(db, org_id);
+    for uid in &owner_uids {
+        if let Some(k) = user_active_pqc_key(db, *uid) {
+            push_granter_pk(&mut map, &k.ml_dsa_87_pk_b64);
+        }
+        for prior in crate::store::list_user_pqc_prior_keys(db, *uid) {
+            push_granter_pk(&mut map, &prior.ml_dsa_87_pk_b64);
+        }
+    }
+    if has_sqlite_table(db, "volume_granter_key_history") {
+        let tenant = os_cloud_iam::tenancy::org_tenant_name(org_slug);
+        let hist = db.rows::<PkRow>(
+            "SELECT ml_dsa_87_pk_b64 FROM volume_granter_key_history WHERE tenant = ?",
+            vec![text(&tenant)],
+        );
+        for row in hist {
+            push_granter_pk(&mut map, &row.ml_dsa_87_pk_b64);
+        }
+    }
+    let missing: HashSet<&str> = needed_granter_kids
+        .iter()
+        .map(String::as_str)
+        .filter(|k| !map.contains_key(*k))
+        .collect();
+    if !missing.is_empty() {
+        if has_sqlite_table(db, "user_pqc_keys") {
+            let rows = db.rows::<PkRow>(
+                "SELECT ml_dsa_87_pk_b64 FROM user_pqc_keys WHERE ml_dsa_87_pk_b64 IS NOT NULL",
+                vec![],
+            );
+            for row in rows {
+                if let Ok(vk) = auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                    &row.ml_dsa_87_pk_b64,
+                    "ml_dsa_87_pk_b64",
+                ) {
+                    let kid = pqc_verify::key_id_hex("ml-dsa-87", &vk);
+                    if missing.contains(kid.as_str()) {
+                        map.entry(kid).or_insert(row.ml_dsa_87_pk_b64);
+                    }
+                }
+            }
+        }
+        if has_sqlite_table(db, "user_pqc_prior_keys") {
+            let rows = db.rows::<PkRow>(
+                "SELECT ml_dsa_87_pk_b64 FROM user_pqc_prior_keys",
+                vec![],
+            );
+            for row in rows {
+                if let Ok(vk) = auth::decode_b64url_exact::<{ pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN }>(
+                    &row.ml_dsa_87_pk_b64,
+                    "ml_dsa_87_pk_b64",
+                ) {
+                    let kid = pqc_verify::key_id_hex("ml-dsa-87", &vk);
+                    if missing.contains(kid.as_str()) {
+                        map.entry(kid).or_insert(row.ml_dsa_87_pk_b64);
+                    }
+                }
+            }
+        }
+    }
+    map.into_iter()
+        .map(|(dsa_kid_hex, ml_dsa_87_pk_b64)| {
+            json!({
+                "dsa_kid_hex": dsa_kid_hex,
+                "ml_dsa_87_pk_b64": ml_dsa_87_pk_b64,
+            })
+        })
+        .collect()
 }
 
 fn caller_active_dsa_vk(db: &Db, caller_uid: u32) -> std::result::Result<(Vec<u8>, String), Reply> {
@@ -468,6 +687,12 @@ fn verify_wrap_batch(
     if wraps.is_empty() {
         return Err(Reply::error(
             "wrapped custody_mode requires at least one PublisherKeyWrapV1 for active org owners",
+            400,
+        ));
+    }
+    if wraps.len() > MAX_PUBLISHER_WRAP_RECIPIENTS {
+        return Err(Reply::error(
+            "Too many PublisherKeyWrapV1 entries (maximum 256 recipients)",
             400,
         ));
     }
@@ -527,7 +752,409 @@ fn verify_wrap_batch(
             wrap_json,
         ));
     }
+    if seen_recipients.len() != owner_kems.len() {
+        return Err(Reply::error(
+            "PublisherKeyWrapV1 batch must cover every active unlocked PQC-enrolled org owner",
+            409,
+        ));
+    }
     Ok(verified)
+}
+
+/// List active `wrapped` publisher keys where `uid` is currently an active owner and holds a wrap
+/// matching `kem_kid_hex` (either current active key or an archived prior key for recovery).
+pub(crate) fn list_rotation_publisher_keys(db: &Db, uid: u32, kem_kid_hex: &str) -> Vec<Value> {
+    if !has_sqlite_table(db, "publisher_keys") || !has_sqlite_table(db, "publisher_key_wraps") {
+        return Vec::new();
+    }
+    #[derive(Deserialize)]
+    struct RotPubRow {
+        id: String,
+        owner_id: String,
+        slug: String,
+        key_version: u32,
+        dsa_kid_hex: String,
+        slh_kid_hex: String,
+        rotation_required: u8,
+        granter_dsa_kid_hex: String,
+        wrap_json: String,
+    }
+    let rows = db.rows::<RotPubRow>(
+        "SELECT k.id, k.owner_id, k.slug, k.key_version, k.dsa_kid_hex, k.slh_kid_hex, \
+                k.rotation_required, w.granter_dsa_kid_hex, w.wrap_json \
+         FROM publisher_keys k \
+         JOIN publisher_key_wraps w \
+           ON w.owner_id = k.owner_id \
+          AND w.publisher_key_id = k.id \
+          AND w.key_version = k.key_version \
+         WHERE k.status = 'active' \
+           AND k.custody_mode = 'wrapped' \
+           AND w.recipient_uid = ? \
+           AND w.recipient_kem_kid_hex = ? \
+         ORDER BY k.owner_id, k.slug",
+        vec![int(uid), text(kem_kid_hex)],
+    );
+    let mut out = Vec::new();
+    for row in rows {
+        if !active_owner_uids(db, &row.owner_id).contains(&uid) {
+            continue;
+        }
+        let Some(org_view) = get_org_view_by_id(db, &row.owner_id) else {
+            continue;
+        };
+        let Ok(my_wrap) = serde_json::from_str::<Value>(&row.wrap_json) else {
+            continue;
+        };
+        let mut needed_granters = HashSet::new();
+        needed_granters.insert(row.granter_dsa_kid_hex);
+        out.push(json!({
+            "id": row.id,
+            "owner_id": row.owner_id,
+            "slug": row.slug,
+            "key_version": row.key_version,
+            "dsa_kid_hex": row.dsa_kid_hex,
+            "slh_kid_hex": row.slh_kid_hex,
+            "rotation_required": row.rotation_required != 0,
+            "my_wrap": my_wrap,
+            "owners": active_owner_recipients_json(db, &org_view.org.id),
+            "granters": list_org_granters_json(db, &org_view.org.id, &org_view.org.slug, &needed_granters),
+        }));
+    }
+    out
+}
+
+/// True when `uid` is an active owner of at least one active `wrapped` publisher key whose current
+/// wrap for `uid` is still encrypted to `old_kem_kid_hex` (prevents auto-pruning archived prior key).
+pub(crate) fn has_pending_publisher_key_wraps(db: &Db, uid: u32, old_kem_kid_hex: &str) -> bool {
+    if !has_sqlite_table(db, "publisher_keys") || !has_sqlite_table(db, "publisher_key_wraps") {
+        return false;
+    }
+    #[derive(Deserialize)]
+    struct OwnerIdRow {
+        owner_id: String,
+    }
+    let rows = db.rows::<OwnerIdRow>(
+        "SELECT DISTINCT k.owner_id \
+         FROM publisher_keys k \
+         JOIN publisher_key_wraps w \
+           ON w.owner_id = k.owner_id \
+          AND w.publisher_key_id = k.id \
+          AND w.key_version = k.key_version \
+         WHERE k.status = 'active' \
+           AND k.custody_mode = 'wrapped' \
+           AND w.recipient_uid = ? \
+           AND w.recipient_kem_kid_hex = ?",
+        vec![int(uid), text(old_kem_kid_hex)],
+    );
+    rows.into_iter()
+        .any(|r| active_owner_uids(db, &r.owner_id).contains(&uid))
+}
+
+/// Validate `publisher_key_rewraps` submitted alongside `POST /api/cloud-auth/rotate-identity` or
+/// `POST /api/cloud-auth/rotation-handoffs` BEFORE committing any key mutation.
+///
+/// - Accepts `PublisherKeyWrapV1` signatures from any key in `allowed_granter_vks` (keyed by
+///   `pqc_verify::key_id_hex("ml-dsa-87", vk)` — outgoing or incoming key during identity rotation,
+///   or current/archived prior key during post-rotation recovery), uniform within each item.
+/// - Requires `wraps` to cover the exact full set of active unlocked PQC-enrolled org owners with
+///   caller's KEM key set to `new_kem_kid` (rejecting rotated-out `old_kem_kids` when distinct).
+/// - Pure key-preserving re-wrap: `dsa_kid_hex` and `slh_kid_hex` must match existing active keys,
+///   and `apply_publisher_key_rewraps` strictly preserves `rotation_required` unchanged!
+pub(crate) fn validate_publisher_key_rewraps(
+    db: &Db,
+    caller_uid: u32,
+    old_kem_kids: &[String],
+    new_kem_kid: &str,
+    allowed_granter_vks: &[(String, [u8; pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN])],
+    items: &[PublisherKeyRewrapItem],
+) -> std::result::Result<Vec<PreparedPublisherKeyRewrap>, Reply> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    if items.len() > MAX_PUBLISHER_WRAP_RECIPIENTS {
+        return Err(Reply::error(
+            "Too many publisher_key_rewraps entries (maximum 256 per request)",
+            400,
+        ));
+    }
+    if !has_sqlite_table(db, "publisher_keys") || !has_sqlite_table(db, "publisher_key_wraps") {
+        return Err(Reply::error("Publisher key not found", 404));
+    }
+    let old_set: HashSet<&str> = old_kem_kids.iter().map(String::as_str).collect();
+    let mut seen_keys: HashSet<(String, String)> = HashSet::with_capacity(items.len());
+    let mut prepared = Vec::with_capacity(items.len());
+
+    for item in items {
+        if !valid_publisher_key_id(&item.publisher_key_id) {
+            return Err(Reply::error("Invalid publisher_key_id in publisher_key_rewraps", 400));
+        }
+        if item.wraps.is_empty() {
+            return Err(Reply::error(
+                "publisher_key_rewraps item requires at least one PublisherKeyWrapV1",
+                400,
+            ));
+        }
+        if item.wraps.len() > MAX_PUBLISHER_WRAP_RECIPIENTS {
+            return Err(Reply::error(
+                "Too many wraps in publisher_key_rewraps item (maximum 256)",
+                400,
+            ));
+        }
+        let owner_id = match item.owner_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(oid) => {
+                if !valid_org_id_ref(oid) {
+                    return Err(Reply::error("Invalid owner_id in publisher_key_rewraps", 400));
+                }
+                oid.to_owned()
+            }
+            None => {
+                let derived = item.wraps[0].owner_id.trim();
+                if !valid_org_id_ref(derived) {
+                    return Err(Reply::error("Invalid owner_id in publisher_key_rewraps wrap", 400));
+                }
+                derived.to_owned()
+            }
+        };
+        if !seen_keys.insert((owner_id.clone(), item.publisher_key_id.clone())) {
+            return Err(Reply::error(
+                "Duplicate publisher_key_id in publisher_key_rewraps",
+                400,
+            ));
+        }
+        let Some(existing) = db
+            .rows::<PubKeyRow>(
+                "SELECT id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
+                        slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, \
+                        created_by, created_at, revoked_at \
+                 FROM publisher_keys WHERE owner_id = ? AND id = ? LIMIT 1",
+                vec![text(&owner_id), text(&item.publisher_key_id)],
+            )
+            .pop()
+        else {
+            return Err(Reply::error("Publisher key not found for identity rotation rewrap", 404));
+        };
+        if existing.status != "active" {
+            return Err(Reply::error("Cannot rewrap a revoked publisher key", 409));
+        }
+        if existing.custody_mode != "wrapped" {
+            return Err(Reply::error(
+                "publisher_key_rewraps only applies to wrapped custody_mode publisher keys",
+                400,
+            ));
+        }
+        if crate::tenancy::is_org_deleting(db, &existing.owner_id) {
+            return Err(Reply::error("Organization is being deleted", 409));
+        }
+        if !active_owner_uids(db, &existing.owner_id).contains(&caller_uid) {
+            return Err(Reply::error(
+                "Caller is not an active unlocked owner of publisher key organization",
+                403,
+            ));
+        }
+        let Some(expected_next_ver) = existing.key_version.checked_add(1) else {
+            return Err(Reply::error("Publisher key version overflow", 409));
+        };
+        if item.key_version != existing.key_version || item.new_key_version != expected_next_ver {
+            return Err(Reply::error(
+                &format!(
+                    "publisher_key_rewraps version mismatch: expected key_version={} and new_key_version={expected_next_ver}",
+                    existing.key_version
+                ),
+                409,
+            ));
+        }
+        let caller_wraps = db.rows::<WrapRow>(
+            "SELECT recipient_uid, recipient_kem_kid_hex, granter_dsa_kid_hex, wrap_json \
+             FROM publisher_key_wraps \
+             WHERE owner_id = ? AND publisher_key_id = ? AND key_version = ? AND recipient_uid = ?",
+            vec![
+                text(&existing.owner_id),
+                text(&existing.id),
+                int(existing.key_version),
+                int(caller_uid),
+            ],
+        );
+        let holds_old_wrap = caller_wraps
+            .iter()
+            .any(|w| old_set.contains(w.recipient_kem_kid_hex.as_str()));
+        if !holds_old_wrap {
+            return Err(Reply::error(
+                "Caller does not hold an active outgoing publisher key wrap for identity rotation rewrap",
+                403,
+            ));
+        }
+        let mut expected_owner_kems = active_owner_kem_map(db, &existing.owner_id);
+        expected_owner_kems.retain(|_, &mut u| u != caller_uid);
+        expected_owner_kems.insert(new_kem_kid.to_owned(), caller_uid);
+
+        let mut seen_recipients = HashSet::with_capacity(item.wraps.len());
+        let mut expected_commit: Option<&str> = None;
+        let mut expected_granter: Option<&str> = None;
+        let mut verified = Vec::with_capacity(item.wraps.len());
+        for wrap in &item.wraps {
+            if old_set.contains(wrap.recipient_kem_kid_hex.as_str())
+                && wrap.recipient_kem_kid_hex != new_kem_kid
+            {
+                return Err(Reply::error(
+                    "publisher_key_rewraps must not target rotated-out ML-KEM key",
+                    400,
+                ));
+            }
+            match expected_granter {
+                None => expected_granter = Some(wrap.granter_dsa_kid_hex.as_str()),
+                Some(g) if g != wrap.granter_dsa_kid_hex => {
+                    return Err(Reply::error(
+                        "Mixed granter_dsa_kid_hex in publisher_key_rewraps batch",
+                        400,
+                    ));
+                }
+                Some(_) => {}
+            }
+            let Some((granter_kid, granter_vk)) = allowed_granter_vks
+                .iter()
+                .find(|(kid, _)| kid == &wrap.granter_dsa_kid_hex)
+            else {
+                return Err(Reply::error(
+                    "Unauthorized granter_dsa_kid_hex in publisher_key_rewraps",
+                    403,
+                ));
+            };
+            if let Err(why) = verify_publisher_key_wrap_v1(
+                wrap,
+                &existing.id,
+                &existing.owner_id,
+                expected_next_ver,
+                &existing.dsa_kid_hex,
+                &existing.slh_kid_hex,
+                granter_vk,
+                granter_kid,
+            ) {
+                return Err(Reply::error(&why, 400));
+            }
+            let Some(&recipient_uid) = expected_owner_kems.get(&wrap.recipient_kem_kid_hex) else {
+                return Err(Reply::error(
+                    "publisher_key_rewraps recipient_kem_kid_hex does not belong to an active unlocked org owner",
+                    403,
+                ));
+            };
+            if !seen_recipients.insert(wrap.recipient_kem_kid_hex.clone()) {
+                return Err(Reply::error(
+                    "Duplicate recipient_kem_kid_hex in publisher_key_rewraps batch",
+                    400,
+                ));
+            }
+            match expected_commit {
+                None => expected_commit = Some(wrap.bundle_commit_b64.as_str()),
+                Some(c) if c != wrap.bundle_commit_b64 => {
+                    return Err(Reply::error(
+                        "Inconsistent bundle_commit_b64 in publisher_key_rewraps batch",
+                        400,
+                    ));
+                }
+                Some(_) => {}
+            }
+            let wrap_json = serde_json::to_string(wrap)
+                .map_err(|_| Reply::error("Failed to serialize PublisherKeyWrapV1", 500))?;
+            verified.push((
+                recipient_uid,
+                wrap.recipient_kem_kid_hex.clone(),
+                wrap.granter_dsa_kid_hex.clone(),
+                wrap_json,
+            ));
+        }
+        if !seen_recipients.contains(new_kem_kid) {
+            return Err(Reply::error(
+                "publisher_key_rewraps must include a wrap targeting caller's replacement ML-KEM key",
+                400,
+            ));
+        }
+        if seen_recipients.len() != expected_owner_kems.len() {
+            return Err(Reply::error(
+                "publisher_key_rewraps must cover every active unlocked PQC-enrolled org owner",
+                409,
+            ));
+        }
+        prepared.push(PreparedPublisherKeyRewrap {
+            owner_id: existing.owner_id,
+            publisher_key_id: existing.id,
+            expected_key_version: existing.key_version,
+            new_key_version: expected_next_ver,
+            wraps: verified,
+        });
+    }
+    Ok(prepared)
+}
+
+/// Atomically install pre-validated identity-rotation publisher key re-wraps WITHOUT clearing
+/// `rotation_required` (preserving `1` if already flagged by an owner removal).
+pub(crate) fn apply_publisher_key_rewraps(
+    db: &mut Db,
+    caller_uid: u32,
+    caller_username: &str,
+    prepared: Vec<PreparedPublisherKeyRewrap>,
+) -> usize {
+    let now = auth::now();
+    let actor = format!("user:{caller_username}");
+    let mut count = 0usize;
+    for item in prepared {
+        db.run(
+            "UPDATE publisher_keys SET key_version = ? \
+             WHERE owner_id = ? AND id = ? AND status = 'active' AND key_version = ?",
+            vec![
+                int(item.new_key_version),
+                text(&item.owner_id),
+                text(&item.publisher_key_id),
+                int(item.expected_key_version),
+            ],
+        );
+        let updated = !db
+            .rows::<Value>(
+                "SELECT 1 FROM publisher_keys WHERE owner_id = ? AND id = ? AND status = 'active' AND key_version = ? LIMIT 1",
+                vec![
+                    text(&item.owner_id),
+                    text(&item.publisher_key_id),
+                    int(item.new_key_version),
+                ],
+            )
+            .is_empty();
+        if !updated {
+            continue;
+        }
+        db.run(
+            "DELETE FROM publisher_key_wraps WHERE owner_id = ? AND publisher_key_id = ?",
+            vec![text(&item.owner_id), text(&item.publisher_key_id)],
+        );
+        for (recipient_uid, recipient_kem_kid_hex, granter_dsa_kid_hex, wrap_json) in item.wraps {
+            db.run(
+                "INSERT INTO publisher_key_wraps(\
+                    owner_id, publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, \
+                    granter_dsa_kid_hex, wrap_json, created_at\
+                 ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                vec![
+                    text(&item.owner_id),
+                    text(&item.publisher_key_id),
+                    int(item.new_key_version),
+                    int(recipient_uid),
+                    text(&recipient_kem_kid_hex),
+                    text(&granter_dsa_kid_hex),
+                    text(&wrap_json),
+                    int(now),
+                ],
+            );
+        }
+        crate::identity::record_audit(
+            db,
+            &item.owner_id,
+            caller_uid,
+            &actor,
+            "publisher_key.rewrap_identity_rotation",
+            &item.publisher_key_id,
+            "allow",
+            &format!("version={}", item.new_key_version),
+        );
+        count += 1;
+    }
+    count
 }
 
 /// Flag all active `wrapped` publisher keys belonging to `org_id` with `rotation_required = 1`.
@@ -540,30 +1167,45 @@ pub(crate) fn flag_org_wrapped_keys_rotation_required(db: &mut Db, org_id: &str)
     );
 }
 
-fn hydrate_pub_key(db: &Db, row: PubKeyRow, caller: &ApiCaller, is_owner: bool) -> Value {
+fn hydrate_pub_key(
+    db: &Db,
+    row: PubKeyRow,
+    caller: &ApiCaller,
+    is_owner: bool,
+    granter_kids_out: Option<&mut HashSet<String>>,
+) -> Value {
     let wraps = db.rows::<WrapRow>(
-        "SELECT recipient_uid, recipient_kem_kid_hex, wrap_json \
-         FROM publisher_key_wraps WHERE publisher_key_id = ? AND key_version = ? \
+        "SELECT recipient_uid, recipient_kem_kid_hex, granter_dsa_kid_hex, wrap_json \
+         FROM publisher_key_wraps WHERE owner_id = ? AND publisher_key_id = ? AND key_version = ? \
          ORDER BY recipient_uid",
-        vec![text(&row.id), int(row.key_version)],
+        vec![text(&row.owner_id), text(&row.id), int(row.key_version)],
     );
+    if let Some(out) = granter_kids_out {
+        for w in &wraps {
+            out.insert(w.granter_dsa_kid_hex.clone());
+        }
+    }
     let wrap_count = wraps.len();
     let recipient_uids: Vec<u32> = wraps.iter().map(|w| w.recipient_uid).collect();
-    let my_wrap: Option<Value> = if is_owner && caller.sa_principal.is_none() {
-        let caller_kem = user_active_pqc_key(db, caller.uid).map(|k| k.kem_kid_hex);
-        wraps
-            .iter()
-            .find(|w| {
+    let (my_wrap, my_wrap_stale): (Option<Value>, bool) =
+        if is_owner && caller.sa_principal.is_none() && !caller.machine_credential() {
+            let caller_kem = user_active_pqc_key(db, caller.uid).map(|k| k.kem_kid_hex);
+            let exact = wraps.iter().find(|w| {
                 w.recipient_uid == caller.uid
                     && caller_kem
                         .as_deref()
                         .is_none_or(|ck| ck == w.recipient_kem_kid_hex)
-            })
-            .or_else(|| wraps.iter().find(|w| w.recipient_uid == caller.uid))
-            .and_then(|w| serde_json::from_str::<Value>(&w.wrap_json).ok())
-    } else {
-        None
-    };
+            });
+            if let Some(w) = exact {
+                (serde_json::from_str::<Value>(&w.wrap_json).ok(), false)
+            } else {
+                // Never silently return an undecryptable wrap from a rotated-out KEM key.
+                let has_stale = wraps.iter().any(|w| w.recipient_uid == caller.uid);
+                (None, has_stale)
+            }
+        } else {
+            (None, false)
+        };
     let mut obj = json!({
         "id": row.id,
         "owner_kind": row.owner_kind,
@@ -584,10 +1226,13 @@ fn hydrate_pub_key(db: &Db, row: PubKeyRow, caller: &ApiCaller, is_owner: bool) 
         "created_at": row.created_at,
         "revoked_at": row.revoked_at,
     });
-    if let Some(w) = my_wrap
-        && let Some(m) = obj.as_object_mut()
-    {
-        m.insert("my_wrap".into(), w);
+    if let Some(m) = obj.as_object_mut() {
+        if let Some(w) = my_wrap {
+            m.insert("my_wrap".into(), w);
+        }
+        if my_wrap_stale {
+            m.insert("my_wrap_stale".into(), json!(true));
+        }
     }
     obj
 }
@@ -617,7 +1262,7 @@ fn require_org_owner(db: &Db, caller: &ApiCaller, org_id: &str, org_slug: &str) 
             403,
         ));
     }
-    if !caller.allows_org(db, org_id) || caller.forced_ro() {
+    if !caller.allows_org(db, org_id) || caller.forced_ro() || caller.has_narrow_resource_pin() {
         return Err(Reply::error("Permission denied", 403));
     }
     if crate::iam::require_iam(
@@ -659,6 +1304,7 @@ pub(crate) fn list_publisher_keys_db(db: &Db, caller: &ApiCaller, org_slug: &str
         return Reply::error("Not permitted to view organization publisher keys", 403);
     }
     let is_owner = caller.sa_principal.is_none()
+        && !caller.machine_credential()
         && crate::iam::require_iam(
             db,
             &org.org.id,
@@ -676,14 +1322,24 @@ pub(crate) fn list_publisher_keys_db(db: &Db, caller: &ApiCaller, org_slug: &str
          FROM publisher_keys WHERE owner_id = ? ORDER BY created_at DESC, slug",
         vec![text(&org.org.id)],
     );
+    let mut needed_granters = HashSet::new();
     let keys: Vec<Value> = rows
         .into_iter()
-        .map(|r| hydrate_pub_key(db, r, caller, is_owner))
+        .map(|r| {
+            hydrate_pub_key(
+                db,
+                r,
+                caller,
+                is_owner,
+                is_owner.then_some(&mut needed_granters),
+            )
+        })
         .collect();
     if is_owner {
         Reply::ok(json!({
             "publisher_keys": keys,
             "owners": active_owner_recipients_json(db, &org.org.id),
+            "granters": list_org_granters_json(db, &org.org.id, &org.org.slug, &needed_granters),
         }))
     } else {
         Reply::ok(json!({ "publisher_keys": keys }))
@@ -715,6 +1371,9 @@ pub(crate) fn create_publisher_key_db(
     if let Err(r) = require_org_owner(db, caller, &org.org.id, &org.org.slug) {
         return r;
     }
+    if crate::tenancy::is_org_deleting(db, &org.org.id) {
+        return Reply::error("Organization is being deleted", 409);
+    }
     let key_id = body
         .publisher_key_id
         .as_deref()
@@ -724,6 +1383,18 @@ pub(crate) fn create_publisher_key_db(
         .unwrap_or_else(|| format!("pk:{}:{}", org.org.slug, body.slug));
     if !valid_publisher_key_id(&key_id) {
         return Reply::error("Invalid publisher_key_id", 400);
+    }
+    if key_id.starts_with("pk:") {
+        let expected_prefix = format!("pk:{}:", org.org.slug);
+        if !key_id
+            .strip_prefix(&expected_prefix)
+            .is_some_and(|rest| !rest.is_empty())
+        {
+            return Reply::error(
+                "Canonical 'pk:<org>:<key>' publisher_key_id must belong to the authenticated organization",
+                403,
+            );
+        }
     }
     let (dsa_kid_hex, slh_kid_hex) = match validate_dual_pubkeys(
         &body.ml_dsa_87_pk_b64,
@@ -737,10 +1408,10 @@ pub(crate) fn create_publisher_key_db(
     let clash = !db
         .rows::<Value>(
             "SELECT 1 FROM publisher_keys \
-             WHERE id = ? OR (owner_id = ? AND slug = ?) OR dsa_kid_hex = ? OR slh_kid_hex = ?",
+             WHERE (owner_id = ? AND (id = ? OR slug = ?)) OR dsa_kid_hex = ? OR slh_kid_hex = ?",
             vec![
-                text(&key_id),
                 text(&org.org.id),
+                text(&key_id),
                 text(&body.slug),
                 text(&dsa_kid_hex),
                 text(&slh_kid_hex),
@@ -802,10 +1473,11 @@ pub(crate) fn create_publisher_key_db(
     for (recipient_uid, recipient_kem_kid_hex, granter_dsa_kid_hex, wrap_json) in verified_wraps {
         db.run(
             "INSERT INTO publisher_key_wraps(\
-                publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, \
+                owner_id, publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, \
                 granter_dsa_kid_hex, wrap_json, created_at\
-             ) VALUES(?, ?, ?, ?, ?, ?, ?)",
+             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
+                text(&org.org.id),
                 text(&key_id),
                 int(key_version),
                 int(recipient_uid),
@@ -832,14 +1504,14 @@ pub(crate) fn create_publisher_key_db(
             "SELECT id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
                     slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, \
                     created_by, created_at, revoked_at \
-             FROM publisher_keys WHERE id = ?",
-            vec![text(&key_id)],
+             FROM publisher_keys WHERE owner_id = ? AND id = ?",
+            vec![text(&org.org.id), text(&key_id)],
         )
         .pop();
     let Some(row) = row else {
         return Reply::error("Failed to persist publisher key", 500);
     };
-    let mut reply = Reply::ok(json!({ "publisher_key": hydrate_pub_key(db, row, caller, true) }));
+    let mut reply = Reply::ok(json!({ "publisher_key": hydrate_pub_key(db, row, caller, true, None) }));
     reply.status = 201;
     reply
 }
@@ -860,6 +1532,9 @@ pub(crate) fn rotate_publisher_key_db(
     if let Err(r) = require_org_owner(db, caller, &org.org.id, &org.org.slug) {
         return r;
     }
+    if crate::tenancy::is_org_deleting(db, &org.org.id) {
+        return Reply::error("Organization is being deleted", 409);
+    }
     let Some(existing) = db
         .rows::<PubKeyRow>(
             "SELECT id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
@@ -878,6 +1553,12 @@ pub(crate) fn rotate_publisher_key_db(
     let Some(next_version) = existing.key_version.checked_add(1) else {
         return Reply::error("Publisher key version overflow", 409);
     };
+    if existing.custody_mode == "offline_ci" && body.key_version.is_none() {
+        return Reply::error(
+            &format!("offline_ci rotation requires explicit monotonic key_version ({next_version})"),
+            400,
+        );
+    }
     if let Some(asked_ver) = body.key_version
         && asked_ver != next_version
     {
@@ -886,7 +1567,7 @@ pub(crate) fn rotate_publisher_key_db(
             409,
         );
     }
-    let (next_dsa_pk_b64, next_slh_pk_b64, next_dsa_kid, next_slh_kid, replaced_pubkeys) =
+    let (next_dsa_pk_b64, next_slh_pk_b64, next_dsa_kid, next_slh_kid, replaced_both_pubkeys) =
         match (&body.ml_dsa_87_pk_b64, &body.slh_dsa_sha2_256s_pk_b64) {
             (Some(dsa_b64), Some(slh_b64)) => {
                 let (dsa_kid, slh_kid) = match validate_dual_pubkeys(
@@ -898,13 +1579,21 @@ pub(crate) fn rotate_publisher_key_db(
                     Ok(kids) => kids,
                     Err(why) => return Reply::error(&why, 400),
                 };
-                let same = dsa_kid == existing.dsa_kid_hex && slh_kid == existing.slh_kid_hex;
-                if !same {
+                let dsa_changed = dsa_kid != existing.dsa_kid_hex;
+                let slh_changed = slh_kid != existing.slh_kid_hex;
+                if dsa_changed != slh_changed {
+                    return Reply::error(
+                        "Rotation must replace both ml_dsa_87_pk_b64 and slh_dsa_sha2_256s_pk_b64 together",
+                        400,
+                    );
+                }
+                let both_changed = dsa_changed && slh_changed;
+                if both_changed {
                     let clash = !db
                         .rows::<Value>(
                             "SELECT 1 FROM publisher_keys \
-                             WHERE id != ? AND (dsa_kid_hex = ? OR slh_kid_hex = ?)",
-                            vec![text(key_id), text(&dsa_kid), text(&slh_kid)],
+                             WHERE NOT (owner_id = ? AND id = ?) AND (dsa_kid_hex = ? OR slh_kid_hex = ?)",
+                            vec![text(&org.org.id), text(key_id), text(&dsa_kid), text(&slh_kid)],
                         )
                         .is_empty();
                     if clash {
@@ -914,7 +1603,7 @@ pub(crate) fn rotate_publisher_key_db(
                         );
                     }
                 }
-                (dsa_b64.clone(), slh_b64.clone(), dsa_kid, slh_kid, !same)
+                (dsa_b64.clone(), slh_b64.clone(), dsa_kid, slh_kid, both_changed)
             }
             (None, None) => {
                 if existing.custody_mode == "offline_ci" {
@@ -950,6 +1639,12 @@ pub(crate) fn rotate_publisher_key_db(
         };
 
     let verified_wraps = if existing.custody_mode == "wrapped" {
+        if existing.rotation_required != 0 && !replaced_both_pubkeys {
+            return Reply::error(
+                "rotation_required is active: wrapped publisher key rotation must supply fresh ml_dsa_87_pk_b64 and slh_dsa_sha2_256s_pk_b64 (both algorithms must change)",
+                409,
+            );
+        }
         match verify_wrap_batch(
             db,
             &org.org.id,
@@ -970,20 +1665,25 @@ pub(crate) fn rotate_publisher_key_db(
                 400,
             );
         }
-        if !replaced_pubkeys {
+        if !replaced_both_pubkeys {
             return Reply::error(
-                "offline_ci rotation must supply fresh dual public keys",
+                "offline_ci rotation must supply fresh dual public keys (both algorithms must change)",
                 400,
             );
         }
         Vec::new()
     };
 
+    let next_rotation_required = if replaced_both_pubkeys {
+        0u8
+    } else {
+        existing.rotation_required
+    };
     let now = auth::now();
     db.run(
         "UPDATE publisher_keys \
          SET ml_dsa_87_pk_b64 = ?, dsa_kid_hex = ?, slh_dsa_sha2_256s_pk_b64 = ?, slh_kid_hex = ?, \
-             key_version = ?, rotation_required = 0 \
+             key_version = ?, rotation_required = ? \
          WHERE id = ? AND owner_id = ? AND status = 'active' AND key_version = ?",
         vec![
             text(&next_dsa_pk_b64),
@@ -991,6 +1691,7 @@ pub(crate) fn rotate_publisher_key_db(
             text(&next_slh_pk_b64),
             text(&next_slh_kid),
             int(next_version),
+            int(next_rotation_required),
             text(key_id),
             text(&org.org.id),
             int(existing.key_version),
@@ -998,16 +1699,17 @@ pub(crate) fn rotate_publisher_key_db(
     );
     // Replace old wraps so removed owners' prior encrypted wraps are purged from server storage.
     db.run(
-        "DELETE FROM publisher_key_wraps WHERE publisher_key_id = ?",
-        vec![text(key_id)],
+        "DELETE FROM publisher_key_wraps WHERE owner_id = ? AND publisher_key_id = ?",
+        vec![text(&org.org.id), text(key_id)],
     );
     for (recipient_uid, recipient_kem_kid_hex, granter_dsa_kid_hex, wrap_json) in verified_wraps {
         db.run(
             "INSERT INTO publisher_key_wraps(\
-                publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, \
+                owner_id, publisher_key_id, key_version, recipient_uid, recipient_kem_kid_hex, \
                 granter_dsa_kid_hex, wrap_json, created_at\
-             ) VALUES(?, ?, ?, ?, ?, ?, ?)",
+             ) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
             vec![
+                text(&org.org.id),
                 text(key_id),
                 int(next_version),
                 int(recipient_uid),
@@ -1027,21 +1729,21 @@ pub(crate) fn rotate_publisher_key_db(
         "publisher_key.rotate",
         key_id,
         "allow",
-        &format!("version={next_version} replaced_pubkeys={replaced_pubkeys}"),
+        &format!("version={next_version} replaced_pubkeys={replaced_both_pubkeys}"),
     );
     let updated = db
         .rows::<PubKeyRow>(
             "SELECT id, owner_kind, owner_id, slug, custody_mode, ml_dsa_87_pk_b64, dsa_kid_hex, \
                     slh_dsa_sha2_256s_pk_b64, slh_kid_hex, key_version, status, rotation_required, \
                     created_by, created_at, revoked_at \
-             FROM publisher_keys WHERE id = ?",
-            vec![text(key_id)],
+             FROM publisher_keys WHERE owner_id = ? AND id = ?",
+            vec![text(&org.org.id), text(key_id)],
         )
         .pop();
     let Some(updated) = updated else {
         return Reply::error("Publisher key disappeared", 500);
     };
-    Reply::ok(json!({ "publisher_key": hydrate_pub_key(db, updated, caller, true) }))
+    Reply::ok(json!({ "publisher_key": hydrate_pub_key(db, updated, caller, true, None) }))
 }
 
 pub(crate) fn revoke_publisher_key_db(
@@ -1081,8 +1783,8 @@ pub(crate) fn revoke_publisher_key_db(
         vec![int(now), text(key_id), text(&org.org.id)],
     );
     db.run(
-        "DELETE FROM publisher_key_wraps WHERE publisher_key_id = ?",
-        vec![text(key_id)],
+        "DELETE FROM publisher_key_wraps WHERE owner_id = ? AND publisher_key_id = ?",
+        vec![text(&org.org.id), text(key_id)],
     );
     let actor = actor_principal(caller);
     crate::identity::record_audit(
@@ -1335,6 +2037,33 @@ pub(crate) fn delete_pin_db(db: &mut Db, caller: &ApiCaller, pin_id: &str) -> Re
 // HTTP Route Dispatchers
 // ---------------------------------------------------------------------------
 
+async fn read_bounded_body_bytes(
+    req: &mut Request,
+    max_bytes: usize,
+) -> Result<std::result::Result<Vec<u8>, Reply>> {
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Ok(Err(Reply::error("Request body exceeds size limit", 413)));
+    }
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    let Ok(mut stream) = req.stream() else {
+        return Ok(Ok(Vec::new()));
+    };
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > max_bytes.saturating_sub(out.len()) {
+            return Ok(Err(Reply::error("Request body exceeds size limit", 413)));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Ok(out))
+}
+
 fn query_param(url: &Url, name: &str) -> Option<String> {
     url.query_pairs()
         .find(|(k, _)| k == name)
@@ -1378,7 +2107,47 @@ pub(crate) async fn handle_top_route(
         }
         // POST /api/cloud/trust/publisher-pins
         (Method::Post, ["trust", "publisher-pins"]) => {
-            let Ok(body) = req.json::<CreatePublisherPinReq>().await else {
+            // Authorize caller BEFORE buffering or deserializing request body.
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                ) {
+                    Ok(Some(c)) => {
+                        if c.sa_principal.is_some()
+                            || c.machine_credential()
+                            || is_guest_id(c.uid)
+                            || c.forced_ro()
+                            || c.has_narrow_resource_pin()
+                        {
+                            Err(Reply::error(
+                                "Only signed-in human organization owners may manage publisher keys",
+                                403,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_PUBLISHER_PIN_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = serde_json::from_slice::<CreatePublisherPinReq>(&raw) else {
                 return Ok(Some(Reply::error("Invalid publisher pin request", 400)));
             };
             let reply = api::run(state, move |db| {
@@ -1455,7 +2224,37 @@ pub(crate) async fn handle_org_route(
         }
         // POST /api/cloud/orgs/:org/publisher-keys
         (Method::Post, ["publisher-keys"]) => {
-            let Ok(body) = req.json::<CreatePublisherKeyReq>().await else {
+            // Authorize caller + org owner BEFORE buffering or deserializing untrusted wrap JSON.
+            let org_pre = org_slug_owned.clone();
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                ) {
+                    Ok(Some(c)) => match get_org_view_by_slug(db, &org_pre) {
+                        Some(org) => require_org_owner(db, &c, &org.org.id, &org.org.slug),
+                        None => Err(Reply::error("Organization not found", 404)),
+                    },
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_PUBLISHER_KEY_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = serde_json::from_slice::<CreatePublisherKeyReq>(&raw) else {
                 return Ok(Some(Reply::error("Invalid create publisher key request", 400)));
             };
             let reply = api::run(state, move |db| {
@@ -1477,7 +2276,37 @@ pub(crate) async fn handle_org_route(
         // POST /api/cloud/orgs/:org/publisher-keys/:id/rotate
         (Method::Post, ["publisher-keys", key_id, "rotate"]) => {
             let key_id = (*key_id).to_owned();
-            let Ok(body) = req.json::<RotatePublisherKeyReq>().await else {
+            // Authorize caller + org owner BEFORE buffering or deserializing untrusted wrap JSON.
+            let org_pre = org_slug_owned.clone();
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                ) {
+                    Ok(Some(c)) => match get_org_view_by_slug(db, &org_pre) {
+                        Some(org) => require_org_owner(db, &c, &org.org.id, &org.org.slug),
+                        None => Err(Reply::error("Organization not found", 404)),
+                    },
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_PUBLISHER_KEY_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = serde_json::from_slice::<RotatePublisherKeyReq>(&raw) else {
                 return Ok(Some(Reply::error("Invalid rotate publisher key request", 400)));
             };
             let reply = api::run(state, move |db| {
@@ -1928,8 +2757,10 @@ mod tests {
         assert_eq!(rel["rotation_required"], json!(true));
         assert_eq!(ci_row["rotation_required"], json!(false));
 
-        // Re-wrap to version 2 (Alice only) clears `rotation_required` and purges Bob's old wrap.
-        let w_alice_v2 = sign_wrap(
+        // High #16: pure re-wrap with unchanged dual signing pubkeys MUST be rejected (409)
+        // when `rotation_required = true`, keeping `rotation_required = true` until BOTH signing
+        // keys (`ml_dsa_87` + `slh_dsa_sha2_256s`) are rotated!
+        let w_alice_v2_stale = sign_wrap(
             &alice_seed,
             &alice_dsa_kid,
             key_id,
@@ -1941,7 +2772,7 @@ mod tests {
             0x44,
             PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
         );
-        let rot = rotate_publisher_key_db(
+        let stale_rot = rotate_publisher_key_db(
             &mut db,
             &alice,
             "puborg",
@@ -1952,6 +2783,37 @@ mod tests {
                 slh_dsa_sha2_256s_pk_b64: None,
                 dsa_kid_hex: None,
                 slh_kid_hex: None,
+                wraps: vec![w_alice_v2_stale],
+            },
+        );
+        assert_eq!(stale_rot.status, 409);
+
+        // Rotating with fresh dual pubkeys (version 2, Alice only) clears `rotation_required`
+        // and purges Bob's old wrap.
+        let (dsa_b64_v2, slh_b64_v2, dsa_kid_v2, slh_kid_v2) = fake_dual_pubkeys(0x7b);
+        let w_alice_v2 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            key_id,
+            "org:puborg",
+            2,
+            &dsa_kid_v2,
+            &slh_kid_v2,
+            &alice_kem_kid,
+            0x45,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        let rot = rotate_publisher_key_db(
+            &mut db,
+            &alice,
+            "puborg",
+            key_id,
+            RotatePublisherKeyReq {
+                key_version: Some(2),
+                ml_dsa_87_pk_b64: Some(dsa_b64_v2),
+                slh_dsa_sha2_256s_pk_b64: Some(slh_b64_v2),
+                dsa_kid_hex: Some(dsa_kid_v2),
+                slh_kid_hex: Some(slh_kid_v2),
                 wraps: vec![w_alice_v2],
             },
         );
@@ -2284,5 +3146,339 @@ mod tests {
         assert_eq!(unwrapped.slh_dsa_sk_seed, bundle.slh_dsa_sk_seed);
         assert_eq!(unwrapped.slh_dsa_sk_prf, bundle.slh_dsa_sk_prf);
         assert_eq!(unwrapped.slh_dsa_pk_seed, bundle.slh_dsa_pk_seed);
+    }
+
+    #[test]
+    fn phase2_publisher_keys_strict_owner_set_scoping_single_alg_and_rewrap_rules() {
+        let mut db = Db::test_authority();
+        let (alice_seed, alice_dsa_kid, alice_kem_kid) = enroll_user(&mut db, 401, "alice", 21);
+        let (_, _, bob_kem_kid) = enroll_user(&mut db, 402, "bob", 22);
+        let alice = caller(401, "alice");
+        let bob = caller(402, "bob");
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "orga".into(),
+                    display_name: "Org A".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &bob,
+                CreateOrgReq {
+                    slug: "orgb".into(),
+                    display_name: "Org B".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "orga",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Owner,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+
+        let (dsa1, slh1, dsa_kid1, slh_kid1) = fake_dual_pubkeys(0x31);
+        // Medium #17: cross-org canonical `pk:orgb:...` prefix squatting MUST fail 403!
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                CreatePublisherKeyReq {
+                    publisher_key_id: Some("pk:orgb:release".into()),
+                    slug: "rel".into(),
+                    custody_mode: "offline_ci".into(),
+                    ml_dsa_87_pk_b64: dsa1.clone(),
+                    slh_dsa_sha2_256s_pk_b64: slh1.clone(),
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    key_version: Some(1),
+                    wraps: vec![],
+                },
+            )
+            .status,
+            403
+        );
+
+        // Medium #17: non-`pk:` custom ID uniqueness is scoped to `owner_id` (both orgs may use `pk-shared`).
+        let (dsa_b, slh_b, _, _) = fake_dual_pubkeys(0x32);
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                CreatePublisherKeyReq {
+                    publisher_key_id: Some("pk-shared".into()),
+                    slug: "ci-shared".into(),
+                    custody_mode: "offline_ci".into(),
+                    ml_dsa_87_pk_b64: dsa1.clone(),
+                    slh_dsa_sha2_256s_pk_b64: slh1.clone(),
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    key_version: Some(1),
+                    wraps: vec![],
+                },
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &bob,
+                "orgb",
+                CreatePublisherKeyReq {
+                    publisher_key_id: Some("pk-shared".into()),
+                    slug: "ci-shared".into(),
+                    custody_mode: "offline_ci".into(),
+                    ml_dsa_87_pk_b64: dsa_b,
+                    slh_dsa_sha2_256s_pk_b64: slh_b,
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    key_version: Some(1),
+                    wraps: vec![],
+                },
+            )
+            .status,
+            201
+        );
+
+        // Medium #16: offline_ci rotate requires explicit monotonic `key_version` AND both algorithms changed!
+        let (dsa2, slh2, _, _) = fake_dual_pubkeys(0x33);
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                "pk-shared",
+                RotatePublisherKeyReq {
+                    key_version: None,
+                    ml_dsa_87_pk_b64: Some(dsa2.clone()),
+                    slh_dsa_sha2_256s_pk_b64: Some(slh2.clone()),
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    wraps: vec![],
+                },
+            )
+            .status,
+            400
+        );
+        // Single-algorithm change (only DSA rotated, SLH unchanged) rejected 400!
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                "pk-shared",
+                RotatePublisherKeyReq {
+                    key_version: Some(2),
+                    ml_dsa_87_pk_b64: Some(dsa2.clone()),
+                    slh_dsa_sha2_256s_pk_b64: Some(slh1.clone()),
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    wraps: vec![],
+                },
+            )
+            .status,
+            400
+        );
+        // Dual change with key_version=2 succeeds; delayed replay with key_version=2 fails 409!
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                "pk-shared",
+                RotatePublisherKeyReq {
+                    key_version: Some(2),
+                    ml_dsa_87_pk_b64: Some(dsa2),
+                    slh_dsa_sha2_256s_pk_b64: Some(slh2),
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    wraps: vec![],
+                },
+            )
+            .status,
+            200
+        );
+        let (dsa3, slh3, dsa_kid3, slh_kid3) = fake_dual_pubkeys(0x34);
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                "pk-shared",
+                RotatePublisherKeyReq {
+                    key_version: Some(2),
+                    ml_dsa_87_pk_b64: Some(dsa3.clone()),
+                    slh_dsa_sha2_256s_pk_b64: Some(slh3.clone()),
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    wraps: vec![],
+                },
+            )
+            .status,
+            409
+        );
+
+        // Medium #15: wrapped create/rotate MUST cover the exact full active unlocked owner set.
+        let key_id = "pk:orga:wrapped";
+        let w_alice_1 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            key_id,
+            "org:orga",
+            1,
+            &dsa_kid3,
+            &slh_kid3,
+            &alice_kem_kid,
+            0x51,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        let w_bob_1 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            key_id,
+            "org:orga",
+            1,
+            &dsa_kid3,
+            &slh_kid3,
+            &bob_kem_kid,
+            0x51,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        // Omitting Bob fails 409!
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                CreatePublisherKeyReq {
+                    publisher_key_id: Some(key_id.into()),
+                    slug: "wrapped".into(),
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: dsa3.clone(),
+                    slh_dsa_sha2_256s_pk_b64: slh3.clone(),
+                    dsa_kid_hex: Some(dsa_kid3.clone()),
+                    slh_kid_hex: Some(slh_kid3.clone()),
+                    key_version: Some(1),
+                    wraps: vec![w_alice_1.clone()],
+                },
+            )
+            .status,
+            409
+        );
+        // Full owner set succeeds 201!
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                CreatePublisherKeyReq {
+                    publisher_key_id: Some(key_id.into()),
+                    slug: "wrapped".into(),
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: dsa3,
+                    slh_dsa_sha2_256s_pk_b64: slh3,
+                    dsa_kid_hex: Some(dsa_kid3.clone()),
+                    slh_kid_hex: Some(slh_kid3.clone()),
+                    key_version: Some(1),
+                    wraps: vec![w_alice_1, w_bob_1],
+                },
+            )
+            .status,
+            201
+        );
+        // Pure re-wrap when `rotation_required == 0` succeeds with full owner set, fails 409 if Bob omitted.
+        let w_alice_2 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            key_id,
+            "org:orga",
+            2,
+            &dsa_kid3,
+            &slh_kid3,
+            &alice_kem_kid,
+            0x51,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        let w_bob_2 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            key_id,
+            "org:orga",
+            2,
+            &dsa_kid3,
+            &slh_kid3,
+            &bob_kem_kid,
+            0x51,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                key_id,
+                RotatePublisherKeyReq {
+                    key_version: Some(2),
+                    ml_dsa_87_pk_b64: None,
+                    slh_dsa_sha2_256s_pk_b64: None,
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    wraps: vec![w_alice_2.clone()],
+                },
+            )
+            .status,
+            409
+        );
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "orga",
+                key_id,
+                RotatePublisherKeyReq {
+                    key_version: Some(2),
+                    ml_dsa_87_pk_b64: None,
+                    slh_dsa_sha2_256s_pk_b64: None,
+                    dsa_kid_hex: None,
+                    slh_kid_hex: None,
+                    wraps: vec![w_alice_2, w_bob_2],
+                },
+            )
+            .status,
+            200
+        );
+
+        // `list_publisher_keys_db` includes authoritative `granters` with Alice's ML-DSA-87 key.
+        let listed = list_publisher_keys_db(&db, &bob, "orga");
+        assert_eq!(listed.status, 200);
+        let granters = listed.body["granters"].as_array().unwrap();
+        assert!(
+            granters
+                .iter()
+                .any(|g| g["dsa_kid_hex"].as_str() == Some(alice_dsa_kid.as_str()))
+        );
+        let _ = (dsa_kid1, slh_kid1);
     }
 }

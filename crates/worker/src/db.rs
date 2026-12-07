@@ -2045,10 +2045,6 @@ impl Store for Db {
             .collect()
     }
     fn set_user(&mut self, name: &str, user: &User) {
-        let new_account = !os_core::permissions::is_guest_id(user.id)
-            && self
-                .rows::<serde_json::Value>("SELECT 1 FROM users WHERE id = ?", vec![int(user.id)])
-                .is_empty();
         let groups: BTreeSet<u32> = user.groups.clone();
         self.run(
             "INSERT INTO users(id, name, gid, groups, home, locked, salt, hash) VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, gid = excluded.gid, groups = excluded.groups, home = excluded.home, locked = excluded.locked, salt = excluded.salt, hash = excluded.hash",
@@ -2063,8 +2059,8 @@ impl Store for Db {
                 text(&user.hash),
             ],
         );
-        if new_account {
-            crate::tenancy::provision_personal_workspace(self, user.id, name);
+        if !os_core::permissions::is_guest_id(user.id) {
+            let _ = crate::tenancy::provision_personal_workspace(self, user.id, name);
         }
     }
     fn delete_user(&mut self, name: &str) {

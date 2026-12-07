@@ -930,7 +930,7 @@ pub(crate) fn org_login_allowed(
             return true;
         }
     }
-    !disabled
+    !(uid == 0 && disabled)
         && check_permission(
             db,
             org_id,
@@ -942,6 +942,33 @@ pub(crate) fn org_login_allowed(
             "org.owners.manage",
         )
         .allowed
+}
+
+/// True if `uid` has a persisted OIDC account link bound to an enabled `org_oidc_providers` row
+/// belonging to `org_id` (required for `uid == 0` to access `org_id` when `break_glass_disabled`).
+pub(crate) fn user_has_active_org_oidc_binding(db: &Db, org_id: &str, uid: u32) -> bool {
+    let has_links = !db
+        .rows::<Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_oidc_links'",
+            vec![],
+        )
+        .is_empty();
+    let has_providers = !db
+        .rows::<Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='org_oidc_providers'",
+            vec![],
+        )
+        .is_empty();
+    if !has_links || !has_providers {
+        return false;
+    }
+    !db.rows::<Value>(
+        "SELECT 1 FROM user_oidc_links l \
+         JOIN org_oidc_providers p ON p.id = l.provider_scope AND p.issuer = l.issuer \
+         WHERE l.uid = ? AND p.org_id = ? AND p.enabled = 1 LIMIT 1",
+        vec![int(uid), text(org_id)],
+    )
+    .is_empty()
 }
 
 pub fn check_org_sso_policy(
@@ -1702,6 +1729,16 @@ pub async fn handle_top_route(
                             Ok(uid) => uid,
                             Err(r) => return r,
                         };
+                        if let Some(ref oid) = resolved.org_id
+                            && let Some(ov) = crate::tenancy::get_org_view_by_id(db, oid)
+                            && ov.is_personal
+                            && ov.owner_uid != Some(uid)
+                        {
+                            return Reply::error(
+                                "Only the personal workspace owner may link an OIDC identity to it",
+                                403,
+                            );
+                        }
                         if let Some(ref ex) = existing_link
                             && ex.uid != uid
                         {
@@ -1753,6 +1790,12 @@ pub async fn handle_top_route(
                     }
 
                     // Mode B: Sign in (or auto-provision global user + link), sync org groups, issue SSO cookie!
+                    let personal_org_owner = resolved
+                        .org_id
+                        .as_deref()
+                        .and_then(|oid| crate::tenancy::get_org_view_by_id(db, oid))
+                        .filter(|ov| ov.is_personal)
+                        .map(|ov| ov.owner_uid);
                     let (uid, provisioned) = if let Some(link) = existing_link {
                         let Some((_, u)) = db.user_by_id(link.uid) else {
                             return Reply::error("Linked cloud account no longer exists", 403);
@@ -1760,8 +1803,22 @@ pub async fn handle_top_route(
                         if u.locked {
                             return Reply::error("Cloud account is locked", 403);
                         }
+                        if let Some(owner_uid) = personal_org_owner
+                            && owner_uid != Some(link.uid)
+                        {
+                            return Reply::error(
+                                "Personal workspaces cannot add external members via OIDC",
+                                403,
+                            );
+                        }
                         (link.uid, false)
                     } else {
+                        if personal_org_owner.is_some() {
+                            return Reply::error(
+                                "OIDC auto-provisioning is disabled for personal workspaces",
+                                403,
+                            );
+                        }
                         if !resolved.auto_provision {
                             return Reply::error(
                                 "No cloud account linked to this OIDC identity and auto-provisioning is disabled",
@@ -1907,6 +1964,12 @@ fn sync_oidc_login_org_membership_db(
 ) -> (Vec<String>, Option<String>) {
     let now = auth::now();
     let needs_member = member_role(db, org_id, uid).is_none();
+    if needs_member
+        && crate::tenancy::get_org_view_by_id(db, org_id).is_some_and(|ov| ov.is_personal)
+    {
+        // Never add members to single-owner personal workspaces via OIDC login sync.
+        return (Vec::new(), None);
+    }
     let before_snap = (sync_groups || needs_member)
         .then(|| crate::tenancy::snapshot_org_user_volume_access(db, org_id, org_slug, uid));
     let mut changed = needs_member;
@@ -3366,11 +3429,24 @@ pub async fn handle_org_route(
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                let Some(org_view) = crate::tenancy::get_org_view_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
+                let org = org_view.org;
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
                     return ((r, None), false);
+                }
+                if org_view.is_personal && parsed.auto_provision {
+                    return (
+                        (
+                            Reply::error(
+                                "Personal workspaces do not allow OIDC auto-provisioning",
+                                403,
+                            ),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 let (rec, rotated) = upsert_org_oidc_provider_db(
                     db,
@@ -3431,11 +3507,24 @@ pub async fn handle_org_route(
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug_owned) else {
+                let Some(org_view) = crate::tenancy::get_org_view_by_slug(db, &org_slug_owned) else {
                     return ((Reply::error("Organization not found", 404), None), false);
                 };
+                let org = org_view.org;
                 if let Err(r) = require_perm(db, &org.id, &org.slug, &org.id, &caller, key.as_deref(), "org.members.manage", true) {
                     return ((r, None), false);
+                }
+                if org_view.is_personal && patch.auto_provision == Some(true) {
+                    return (
+                        (
+                            Reply::error(
+                                "Personal workspaces do not allow OIDC auto-provisioning",
+                                403,
+                            ),
+                            None,
+                        ),
+                        false,
+                    );
                 }
                 let (rec, rotated) = match patch_org_oidc_provider_db(
                     db,
@@ -5142,5 +5231,52 @@ mod security_tests {
         let cmd2: crate::storage_do::RevokeMemberKeysCmd =
             serde_json::from_str(&rows2[0].payload_json).unwrap();
         assert_eq!(cmd2.revoked_recipient_kids, vec![alice_kem]);
+    }
+
+    #[test]
+    fn phase2_break_glass_only_restricts_root_and_oidc_never_joins_personal_org() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 701, "owner");
+        test_sql::user(&mut db, 702, "outsider");
+
+        // Create a non-personal SSO-only org owned by non-root user 701.
+        db.run(
+            "INSERT INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) \
+             VALUES('org:sso', 'sso', 'SSO Org', 1, 0, 701, 0)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:sso', 701, 'owner', 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id, uid, role, joined_at) VALUES('org:sso', 0, 'owner', 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO org_security_policies(org_id, sso_only, updated_at) VALUES('org:sso', 1, 1)",
+            vec![],
+        );
+        crate::tenancy::set_break_glass_disabled(&mut db, true);
+        // Root (uid 0) without an org OIDC session is denied.
+        assert!(!org_login_allowed(&db, "org:sso", "sso", 0, None, false, None));
+        // Non-root owner (uid 701) of unrelated SSO-only org keeps owner fallback!
+        assert!(org_login_allowed(&db, "org:sso", "sso", 701, None, false, None));
+        assert!(!user_has_active_org_oidc_binding(&db, "org:sso", 0));
+
+        // Medium #2: OIDC login membership sync MUST NOT add external user 702 to `org:personal-701`.
+        let (synced, drain) = sync_oidc_login_org_membership_db(
+            &mut db,
+            "org:personal-701",
+            "personal-701",
+            702,
+            "prov-personal",
+            false,
+            &[],
+        );
+        assert!(synced.is_empty());
+        assert!(drain.is_none());
+        assert!(member_role(&db, "org:personal-701", 702).is_none());
     }
 }
