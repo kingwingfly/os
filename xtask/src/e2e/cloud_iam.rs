@@ -5771,17 +5771,42 @@ fn phase2_tenancy_and_claims(ctx: &SuiteContext<'_>) -> Result<()> {
     let rel_after = al_after["publisher_keys"].as_array().and_then(|a| a.iter().find(|k| k["slug"] == "release")).cloned().unwrap_or(Value::Null);
     ensure_val(&rel_after["rotation_required"], json!(true), "owner leave flags rotation_required=true")?;
 
-    let w_alice_v2 = pqc_auth::publisher_key::wrap_publisher_key_v1(&pub_key_id, &org_id, 2, &pub_bundle, &alice_ek, &alice_bundle.ml_dsa_87_seed)
-        .map_err(|e| fail(format!("rewrap pubkey v2: {e}")))?;
+    // Unchanged-pubkey re-wrap MUST return 409 while `rotation_required == true`!
+    let w_alice_v2_stale = pqc_auth::publisher_key::wrap_publisher_key_v1(&pub_key_id, &org_id, 2, &pub_bundle, &alice_ek, &alice_bundle.ml_dsa_87_seed)
+        .map_err(|e| fail(format!("rewrap stale pubkey v2: {e}")))?;
+    let (stale_rot_st, _, stale_rot_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/publisher-keys/{}/rotate", url_encode(&pub_key_id)),
+        Some(&json!({ "key_version": 2, "wraps": [w_alice_v2_stale] })),
+        &[],
+    )?;
+    ensure_eq(stale_rot_st, 409, &format!("unchanged pubkey rewrap must be 409 while rotation_required=true: {stale_rot_txt}"))?;
+
+    // Rotating to a fresh dual `ML-DSA-87 + SLH-DSA-SHA2-256s` bundle clears `rotation_required`!
+    let pub_bundle_v2 = pqc_auth::publisher_key::PublisherKeyBundle::generate()
+        .map_err(|e| fail(format!("generate pub_bundle_v2: {e}")))?;
+    let pub_pks_v2 = pub_bundle_v2.public_keys();
+    let w_alice_v2 = pqc_auth::publisher_key::wrap_publisher_key_v1(&pub_key_id, &org_id, 2, &pub_bundle_v2, &alice_ek, &alice_bundle.ml_dsa_87_seed)
+        .map_err(|e| fail(format!("wrap fresh pubkey v2: {e}")))?;
     let (rot_st, rot_body, rot_txt) = api_json(
         &mut alice_cli,
         "POST",
         &format!("/api/cloud/orgs/{org_slug}/publisher-keys/{}/rotate", url_encode(&pub_key_id)),
-        Some(&json!({ "key_version": 2, "wraps": [w_alice_v2] })),
+        Some(&json!({
+            "key_version": 2,
+            "ml_dsa_87_pk_b64": URL_SAFE_NO_PAD.encode(&pub_pks_v2.ml_dsa_87_pk),
+            "slh_dsa_sha2_256s_pk_b64": URL_SAFE_NO_PAD.encode(&pub_pks_v2.slh_dsa_sha2_256s_pk),
+            "dsa_kid_hex": pub_pks_v2.dsa_kid_hex,
+            "slh_kid_hex": pub_pks_v2.slh_kid_hex,
+            "wraps": [w_alice_v2],
+        })),
         &[],
     )?;
-    ensure_eq(rot_st, 200, &format!("rotate publisher key v2: {rot_txt}"))?;
-    ensure_val(&rot_body["publisher_key"]["rotation_required"], json!(false), "rotation clears rotation_required")?;
+    ensure_eq(rot_st, 200, &format!("rotate publisher key v2 with fresh dual keys: {rot_txt}"))?;
+    ensure_val(&rot_body["publisher_key"]["rotation_required"], json!(false), "fresh dual rotation clears rotation_required")?;
+    ensure_eq(rot_body["publisher_key"]["dsa_kid_hex"].as_str(), Some(pub_pks_v2.dsa_kid_hex.as_str()), "v2 dsa_kid_hex updated")?;
+    ensure_eq(rot_body["publisher_key"]["slh_kid_hex"].as_str(), Some(pub_pks_v2.slh_kid_hex.as_str()), "v2 slh_kid_hex updated")?;
 
     // Independent `publisher-pins` trust CRUD.
     let (pin_st, pin_body, pin_txt) = api_json(
@@ -5834,6 +5859,12 @@ fn phase2_tenancy_and_claims(ctx: &SuiteContext<'_>) -> Result<()> {
     ensure(matches!(over_st, 403 | 409 | 429), format!("17th org must hit MAX_ORGS_PER_USER quota, got {over_st}"))?;
     let freed = created_orgs.pop().unwrap();
     ensure_eq(api_json(&mut q_cli, "DELETE", &format!("/api/cloud/orgs/{freed}"), None, &[])?.0, 200, "delete 16th org to free slot")?;
+    // Retired org slug reuse MUST fail closed with 409 Conflict (prevents inheriting prior DOs).
+    ensure_eq(
+        api_json(&mut q_cli, "POST", "/api/cloud/orgs", Some(&json!({ "slug": freed, "display_name": "Reused" })), &[])?.0,
+        409,
+        "recreating deleted org with retired slug must return 409",
+    )?;
     ensure_eq(api_json(&mut q_cli, "POST", "/api/cloud/orgs", Some(&json!({ "slug": over_slug, "display_name": "Fits" })), &[])?.0, 201, "create after freeing quota slot")?;
     created_orgs.push(over_slug);
     for s in created_orgs {
