@@ -2,48 +2,31 @@
 use abi::Errno;
 use os_core::permissions::Identity;
 use os_kernel::accounts::{
-    AccountFs, GROUP_MODE, GROUP_PATH, LocalAccountStore, MemoryAccountFs, PASSWD_MODE,
-    PASSWD_PATH, PBKDF2_ITERATIONS, SHADOW_MODE, SHADOW_PATH, SUDO_TIMESTAMP_TTL_SECS,
-    SUDOERS_MODE, SUDOERS_PATH, SudoCheck, UseraddReq, UsermodReq, constant_time_eq, hash_password,
-    pbkdf2_hmac_sha256, verify_password,
+    ARGON2_DEFAULT_M_COST, ARGON2_DEFAULT_P_COST, ARGON2_DEFAULT_T_COST, ARGON2_MAX_M_COST,
+    ARGON2_MIN_M_COST, AccountFs, GROUP_MODE, GROUP_PATH, LocalAccountStore, MemoryAccountFs,
+    PASSWD_MODE, PASSWD_PATH, SHADOW_MODE, SHADOW_PATH, SUDO_TIMESTAMP_TTL_SECS, SUDOERS_MODE,
+    SUDOERS_PATH, SudoCheck, UseraddReq, UsermodReq, constant_time_eq, hash_password,
+    hash_password_with_params, verify_password,
 };
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 #[test]
-fn pbkdf2_hmac_sha256_matches_standard_rfc_test_vectors() {
-    let mut dk = [0u8; 32];
-    pbkdf2_hmac_sha256(b"password", b"salt", 1, &mut dk);
-    assert_eq!(
-        hex(&dk),
-        "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b"
-    );
-
-    pbkdf2_hmac_sha256(b"password", b"salt", 2, &mut dk);
-    assert_eq!(
-        hex(&dk),
-        "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43"
-    );
-
-    pbkdf2_hmac_sha256(b"password", b"salt", 4096, &mut dk);
-    assert_eq!(
-        hex(&dk),
-        "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a"
-    );
-}
-
-#[test]
-fn password_hashing_and_constant_time_verification_handle_locked_and_malformed() {
+fn password_hashing_and_constant_time_verification_handle_argon2id_bounds_locked_and_malformed() {
     let salt = [0x42u8; 16];
     let encoded = hash_password("correct horse battery staple", salt);
-    assert!(encoded.starts_with(&format!("$pbkdf2-sha256$i={PBKDF2_ITERATIONS}$")));
+    assert!(encoded.starts_with(&format!(
+        "$argon2id$v=19$m={ARGON2_DEFAULT_M_COST},t={ARGON2_DEFAULT_T_COST},p={ARGON2_DEFAULT_P_COST}$"
+    )));
     assert!(verify_password("correct horse battery staple", &encoded));
     assert!(!verify_password("wrong horse battery staple", &encoded));
     assert!(!verify_password("", &encoded));
 
-    // Locked accounts ("!", "*", or "!<hash>") can NEVER password-authenticate.
+    // Explicit lower-bound valid Argon2id hash works too.
+    let bounded =
+        hash_password_with_params("bounded-passphrase", &salt, ARGON2_MIN_M_COST, 1, 1).unwrap();
+    assert!(verify_password("bounded-passphrase", &bounded));
+    assert!(!verify_password("wrong-passphrase", &bounded));
+
+    // Locked accounts ("!", "*", "", or "!<hash>") can NEVER password-authenticate.
     assert!(!verify_password("correct horse battery staple", "!"));
     assert!(!verify_password("correct horse battery staple", "*"));
     assert!(!verify_password(
@@ -51,12 +34,29 @@ fn password_hashing_and_constant_time_verification_handle_locked_and_malformed()
         &format!("!{encoded}")
     ));
     assert!(!verify_password("anything", ""));
+
+    // Legacy $pbkdf2-sha256$, non-argon2id, and out-of-bounds Argon2id parameters MUST be rejected.
+    assert!(!verify_password("anything", "$pbkdf2-sha256$i=100000$QUFBQUFBQUFBQUFBQUFBQQ$QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"));
     assert!(!verify_password("anything", "$pbkdf2-sha256$i=0$AAAA$BBBB"));
+    assert!(!verify_password("anything", "$bcrypt$not-supported"));
     assert!(!verify_password(
         "anything",
-        "$pbkdf2-sha256$i=99999999$AAAA$BBBB"
+        "$argon2i$v=19$m=65536,t=3,p=1$QUFBQUFBQUFBQUFBQUFBQQ$QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI"
     ));
-    assert!(!verify_password("anything", "$bcrypt$not-supported"));
+    assert!(!verify_password(
+        "anything",
+        &format!(
+            "$argon2id$v=19$m={},t=1,p=1$QUFBQUFBQUFBQUFBQUFBQQ$QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+            ARGON2_MIN_M_COST - 1
+        )
+    ));
+    assert!(!verify_password(
+        "anything",
+        &format!(
+            "$argon2id$v=19$m={},t=1,p=1$QUFBQUFBQUFBQUFBQUFBQQ$QkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkJCQkI",
+            ARGON2_MAX_M_COST + 1
+        )
+    ));
 
     assert!(constant_time_eq(b"abcdef", b"abcdef"));
     assert!(!constant_time_eq(b"abcdef", b"abcdeg"));

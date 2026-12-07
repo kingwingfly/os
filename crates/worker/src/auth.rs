@@ -1,8 +1,12 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit, Mac};
-use os_core::permissions::{Identity, Session, Store, User, is_guest_id};
+use os_core::permissions::{Identity, Session, Store, is_guest_id};
+#[cfg(test)]
+use os_core::permissions::User;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
+#[cfg(target_arch = "wasm32")]
 use wasm_bindgen::prelude::*;
 use worker::*;
 pub const COOKIE: &str = "os_session";
@@ -17,12 +21,315 @@ extern "C" {
     #[wasm_bindgen(js_name=randomToken)]
     fn random_token_js() -> String;
 }
-#[wasm_bindgen(inline_js = "
-export async function passwordKdf(password,salt) { const e=new TextEncoder(); const key=await crypto.subtle.importKey('raw',e.encode(password),'PBKDF2',false,['deriveBits']); const hash=await crypto.subtle.deriveBits({name:'PBKDF2',salt:e.encode(salt),iterations:100000,hash:'SHA-256'},key,256); return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join(''); }
-")]
-extern "C" {
-    #[wasm_bindgen(catch,js_name=passwordKdf)]
-    async fn password_kdf(password: &str, salt: &str) -> std::result::Result<JsValue, JsValue>;
+
+/// Fixed immutable `user_id` reserved for the `root` account (`uid = 0`).
+pub const ROOT_USER_ID: &str = "u-root-0000000000000000000000000000";
+/// Single-use ML-DSA-87 challenge lifetime in seconds.
+pub const AUTH_CHALLENGE_TTL_SECS: u64 = 120;
+/// Sudo reauthentication cache lifetime in seconds.
+pub const SUDO_TTL_SECS: u64 = 5 * 60;
+
+pub fn random_bytes_32() -> [u8; 32] {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("CSPRNG unavailable");
+    bytes
+}
+
+pub fn random_b64url_32() -> String {
+    URL_SAFE_NO_PAD.encode(random_bytes_32())
+}
+
+pub fn new_user_id() -> String {
+    format!("u-{}", &random_token()[..32])
+}
+
+pub fn new_challenge_id() -> String {
+    format!("ch-{}", &random_token()[..32])
+}
+
+pub fn valid_standard_user_id(id: &str) -> bool {
+    id.len() == 34
+        && id.starts_with("u-")
+        && id[2..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+#[cfg(test)]
+pub fn valid_user_id(id: &str) -> bool {
+    id == ROOT_USER_ID || valid_standard_user_id(id)
+}
+
+/// Constant-time secret equality using HMAC-SHA-384 (`subtle::ConstantTimeEq` inside `verify_slice`)
+/// to avoid both byte-position and length timing oracles.
+pub fn ct_eq_secret(provided: &[u8], expected: &[u8]) -> bool {
+    let mut mac_exp = Hmac::<Sha384>::new_from_slice(b"os.secret-compare.v3")
+        .expect("HMAC-SHA384 accepts any key size");
+    mac_exp.update(expected);
+    let expected_tag = mac_exp.finalize().into_bytes();
+
+    let mut mac_got = Hmac::<Sha384>::new_from_slice(b"os.secret-compare.v3")
+        .expect("HMAC-SHA384 accepts any key size");
+    mac_got.update(provided);
+    mac_got.verify_slice(&expected_tag).is_ok() && provided == expected
+}
+
+/// Derive the 32-byte key used to synthesize anti-enumeration challenges for unknown / keyless users.
+pub fn derive_fake_salt_secret(fake_salt_env: Option<&str>, session_secret: &str) -> [u8; 32] {
+    let ikm = fake_salt_env
+        .filter(|s| !s.is_empty())
+        .unwrap_or(session_secret);
+    pqc_common::hkdf_sha384_derive::<32>(
+        ikm.as_bytes(),
+        b"os.secret.v3",
+        &[b"os.fake-salt-secret.v3"],
+    )
+}
+
+pub fn fake_salt_secret_from_env(env: &Env) -> Result<[u8; 32]> {
+    let fake_env = env
+        .secret("FAKE_SALT_SECRET")
+        .ok()
+        .map(|s| s.to_string())
+        .filter(|s| !s.is_empty());
+    let session_secret = env.secret("SESSION_SECRET")?.to_string();
+    Ok(derive_fake_salt_secret(
+        fake_env.as_deref(),
+        &session_secret,
+    ))
+}
+
+/// Synthesize deterministic anti-enumeration `(user_id, KdfParams)` for an unknown or keyless username.
+///
+/// Uses distinct domain-separated HKDF labels for `"recovery"` (`b"os.fake-recovery-salt.v3"`) vs
+/// `"login"` (`b"os.fake-kdf-salt.v3"`) so synthetic challenges mirror real accounts whose password
+/// and recovery salts diverge after password changes (M8).
+pub fn synthetic_challenge_params(
+    secret: &[u8; 32],
+    username: &str,
+    purpose: &str,
+) -> (String, pqc_auth::KdfParams) {
+    let uid_bytes: [u8; 16] =
+        pqc_common::hkdf_sha384_derive(secret, b"os.fake-user-id.v3", &[username.as_bytes()]);
+    let salt_domain: &[u8] = if purpose == "recovery" {
+        b"os.fake-recovery-salt.v3"
+    } else {
+        b"os.fake-kdf-salt.v3"
+    };
+    let salt_bytes: [u8; pqc_auth::KDF_SALT_LEN] =
+        pqc_common::hkdf_sha384_derive(secret, salt_domain, &[username.as_bytes()]);
+    let mut uid_hex = String::with_capacity(34);
+    uid_hex.push_str("u-");
+    for b in uid_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut uid_hex, "{b:02x}");
+    }
+    (uid_hex, pqc_auth::default_kdf_params(salt_bytes))
+}
+
+pub fn decode_b64url_exact<const N: usize>(
+    b64: &str,
+    label: &str,
+) -> std::result::Result<[u8; N], String> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?;
+    if raw.len() != N {
+        return Err(format!(
+            "invalid {label} length: expected {N} bytes, got {}",
+            raw.len()
+        ));
+    }
+    let mut out = [0u8; N];
+    out.copy_from_slice(&raw);
+    Ok(out)
+}
+
+pub fn decode_ml_dsa_sig_b64(b64: &str) -> std::result::Result<Vec<u8>, String> {
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| "invalid canonical unpadded base64url signature".to_string())?;
+    if raw.len() != pqc_auth::ML_DSA_87_SIGNATURE_LEN {
+        return Err(format!(
+            "invalid ML-DSA-87 signature length: expected {}, got {}",
+            pqc_auth::ML_DSA_87_SIGNATURE_LEN,
+            raw.len()
+        ));
+    }
+    Ok(raw)
+}
+
+pub fn password_change_payload_sha384(
+    new_auth_pk: &[u8],
+    new_kdf: &pqc_auth::KdfParams,
+    new_pw_wrapped: &pqc_auth::WrappedKeySlot,
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    pqc_auth::password_change_payload_sha384(new_auth_pk, new_kdf, new_pw_wrapped)
+}
+
+pub fn rotate_identity_payload_sha384(
+    new_key_version: u32,
+    ml_kem_1024_pk: &[u8],
+    ml_dsa_87_pk: &[u8],
+    pw_wrapped: &pqc_auth::WrappedKeySlot,
+    recovery_wrapped: &pqc_auth::WrappedKeySlot,
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    pqc_auth::rotate_identity_payload_sha384(
+        new_key_version,
+        ml_kem_1024_pk,
+        ml_dsa_87_pk,
+        pw_wrapped,
+        recovery_wrapped,
+    )
+}
+
+/// Canonical domain prefix for a single pre-staged rotation handoff item digest (30 bytes).
+pub const ROTATE_HANDOFF_ITEM_DIGEST_PREFIX: &[u8] = b"os.pqc.rotate-handoff-item.v1\0";
+/// Canonical domain prefix for `POST /api/cloud-auth/rotate-identity` inline `volume_handoffs`
+/// digest (26 bytes, v1 wire format preserved unchanged).
+pub const ROTATE_HANDOFFS_DIGEST_PREFIX: &[u8] = b"os.pqc.rotate-handoffs.v1\0";
+/// Canonical domain prefix for `POST /api/cloud-auth/rotate-identity` `staged_handoff_digests`
+/// aggregate digest (32 bytes).
+pub const ROTATE_STAGED_DIGESTS_PREFIX: &[u8] = b"os.pqc.rotate-staged-digests.v1\0";
+/// Canonical domain prefix binding `base_payload_sha384`, `handoffs_sha384`, and
+/// `staged_digests_sha384` into the final `rotate-identity` PoP payload digest (31 bytes).
+pub const ROTATE_PAYLOAD_BOUND_V3_PREFIX: &[u8] = b"os.pqc.rotate-payload-bound.v3\0";
+
+/// Digest entry binding one pre-staged `POST /api/cloud-auth/rotation-handoffs` volume handoff
+/// into the signed `POST /api/cloud-auth/rotate-identity` proof-of-possession payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StagedHandoffDigest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    pub volume_id: String,
+    pub handoff_sha384_hex: String,
+}
+
+/// Return `true` iff `s` is an exact lowercase 96-character hex-encoded SHA-384 digest.
+pub fn is_valid_sha384_hex(s: &str) -> bool {
+    s.len() == pqc_auth::SHA384_LEN * 2
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Format a 48-byte SHA-384 digest as lowercase 96-character hex.
+pub fn sha384_to_hex(bytes: &[u8; pqc_auth::SHA384_LEN]) -> String {
+    let mut out = String::with_capacity(pqc_auth::SHA384_LEN * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Borrowed input for one `volume_handoffs` entry in exact JSON array order.
+pub struct RotateHandoffDigestItem<'a> {
+    pub tenant: Option<&'a str>,
+    pub volume_id: &'a str,
+    pub update: &'a abi::remote_volume::KeyEpochUpdate,
+}
+
+fn update_sha384_lp(hasher: &mut Sha384, bytes: &[u8]) -> std::result::Result<(), String> {
+    let len = u32::try_from(bytes.len())
+        .map_err(|_| "rotate-identity handoff field exceeds u32 length".to_string())?;
+    hasher.update(len.to_be_bytes());
+    hasher.update(bytes);
+    Ok(())
+}
+
+fn update_sha384_handoff_item(
+    hasher: &mut Sha384,
+    h: &RotateHandoffDigestItem<'_>,
+) -> std::result::Result<(), String> {
+    update_sha384_lp(hasher, h.tenant.unwrap_or("").as_bytes())?;
+    update_sha384_lp(hasher, h.volume_id.as_bytes())?;
+    let lineage_hex = cowtree::lineage_id_to_hex(&h.update.origin_lineage_id);
+    update_sha384_lp(hasher, lineage_hex.as_bytes())?;
+    hasher.update(h.update.new_key_epoch.to_be_bytes());
+    update_sha384_lp(hasher, &h.update.sealed_keyring)?;
+    let wraps_len = u32::try_from(h.update.wraps.len())
+        .map_err(|_| "volume_handoffs wraps length exceeds u32".to_string())?;
+    hasher.update(wraps_len.to_be_bytes());
+    for w in &h.update.wraps {
+        update_sha384_lp(hasher, w.recipient_kid_hex.as_bytes())?;
+        update_sha384_lp(hasher, w.granter_kid_hex.as_bytes())?;
+        let wrap_lineage_hex = cowtree::lineage_id_to_hex(&w.origin_lineage_id);
+        update_sha384_lp(hasher, wrap_lineage_hex.as_bytes())?;
+        hasher.update(w.key_epoch.to_be_bytes());
+        update_sha384_lp(hasher, w.wrap_json.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Compute canonical lowercase 96-hex SHA-384 digest over a single rotation handoff item:
+/// `SHA-384("os.pqc.rotate-handoff-item.v1\0" || lp(tenant_or_empty) || lp(volume_id) ||
+///  lp(origin_lineage_id) || u32_be(new_key_epoch) || lp(sealed_keyring) || u32_be(wraps.len()) ||
+///  wraps...)`.
+pub fn rotate_identity_handoff_item_sha384_hex(
+    h: &RotateHandoffDigestItem<'_>,
+) -> std::result::Result<String, String> {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_HANDOFF_ITEM_DIGEST_PREFIX);
+    update_sha384_handoff_item(&mut hasher, h)?;
+    let digest: [u8; pqc_auth::SHA384_LEN] = hasher.finalize().into();
+    Ok(sha384_to_hex(&digest))
+}
+
+/// Compute canonical `handoffs_sha384` over `volume_handoffs` in exact JSON array order:
+/// `SHA-384("os.pqc.rotate-handoffs.v1\0" || u32_be(len) || entries...)`.
+pub fn rotate_identity_handoffs_sha384(
+    handoffs: &[RotateHandoffDigestItem<'_>],
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_HANDOFFS_DIGEST_PREFIX);
+    let count = u32::try_from(handoffs.len())
+        .map_err(|_| "volume_handoffs length exceeds u32".to_string())?;
+    hasher.update(count.to_be_bytes());
+    for h in handoffs {
+        update_sha384_handoff_item(&mut hasher, h)?;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Compute canonical `staged_digests_sha384` over `staged_handoff_digests` in exact JSON array
+/// order:
+/// `SHA-384("os.pqc.rotate-staged-digests.v1\0" || u32_be(len) ||
+///  (lp(tenant_or_empty) || lp(volume_id) || lp(handoff_sha384_hex))...)`.
+pub fn rotate_identity_staged_digests_sha384(
+    digests: &[StagedHandoffDigest],
+) -> std::result::Result<[u8; pqc_auth::SHA384_LEN], String> {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_STAGED_DIGESTS_PREFIX);
+    let count = u32::try_from(digests.len())
+        .map_err(|_| "staged_handoff_digests length exceeds u32".to_string())?;
+    hasher.update(count.to_be_bytes());
+    for d in digests {
+        if !is_valid_sha384_hex(&d.handoff_sha384_hex) {
+            return Err("Invalid staged_handoff_digests handoff_sha384_hex".to_string());
+        }
+        update_sha384_lp(&mut hasher, d.tenant.as_deref().unwrap_or("").as_bytes())?;
+        update_sha384_lp(&mut hasher, d.volume_id.as_bytes())?;
+        update_sha384_lp(&mut hasher, d.handoff_sha384_hex.as_bytes())?;
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Bind `base_payload_sha384` (from [`rotate_identity_payload_sha384`]), `handoffs_sha384`
+/// (from [`rotate_identity_handoffs_sha384`]), and `staged_digests_sha384`
+/// (from [`rotate_identity_staged_digests_sha384`]) into the final `rotate-identity` PoP digest:
+/// `SHA-384("os.pqc.rotate-payload-bound.v3\0" || base_payload_sha384[48] || handoffs_sha384[48] ||
+///  staged_digests_sha384[48])`.
+pub fn bind_rotate_identity_payload_sha384(
+    base_payload_sha384: &[u8; pqc_auth::SHA384_LEN],
+    handoffs_sha384: &[u8; pqc_auth::SHA384_LEN],
+    staged_digests_sha384: &[u8; pqc_auth::SHA384_LEN],
+) -> [u8; pqc_auth::SHA384_LEN] {
+    let mut hasher = Sha384::new();
+    hasher.update(ROTATE_PAYLOAD_BOUND_V3_PREFIX);
+    hasher.update(base_payload_sha384);
+    hasher.update(handoffs_sha384);
+    hasher.update(staged_digests_sha384);
+    hasher.finalize().into()
 }
 pub fn random_token() -> String {
     #[cfg(target_arch = "wasm32")]
@@ -86,18 +393,14 @@ pub fn cookie_token(req: &Request, name: &str) -> Option<String> {
 pub fn token_key(req: &Request) -> Option<String> {
     cookie_token(req, COOKIE).map(|token| token_hash(&token))
 }
-/// A token as stored: its SHA-256, so a store's contents cannot be replayed as a capability.
+/// A token as stored: its SHA-384 (64-char unpadded base64url, 48 bytes), so a store's
+/// contents cannot be replayed as a capability.
 pub fn token_hash(token: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
+    URL_SAFE_NO_PAD.encode(Sha384::digest(token.as_bytes()))
 }
 /// The key of the request's signed-out browser (`GUEST_COOKIE`), which no session's key can be.
 pub fn guest_key(req: &Request) -> Option<String> {
-    cookie_token(req, GUEST_COOKIE).map(|token| {
-        format!(
-            "guest.{}",
-            URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()))
-        )
-    })
+    cookie_token(req, GUEST_COOKIE).map(|token| format!("guest.{}", token_hash(&token)))
 }
 /// The session a request is of, as its descriptors are kept: the signed-in one, `key`, or,
 /// signed out, the browser's own, `guest`.
@@ -220,7 +523,7 @@ pub fn issue(c: &mut impl Store, key: Option<&str>, uid: u32) -> (Value, String)
     }
     c.delete_expired_sessions(now());
     let token = random_token();
-    let key = URL_SAFE_NO_PAD.encode(Sha256::digest(token.as_bytes()));
+    let key = token_hash(&token);
     c.set_session(
         &key,
         &Session {
@@ -257,34 +560,6 @@ pub fn renew_or_issue(
         return (session_reply_body(c, uid), token.to_string());
     }
     issue(c, key, uid)
-}
-pub fn password_valid(password: &str) -> bool {
-    password.chars().count() >= 12 && password.len() <= 512
-}
-pub async fn hash(password: &str, salt: &str, env: &Env) -> Result<String> {
-    // A server-side pepper is independent of per-user salts and never stored in the catalog.
-    let pepper = env.secret("SESSION_SECRET")?.to_string();
-    let mut mac = Hmac::<Sha256>::new_from_slice(pepper.as_bytes()).unwrap();
-    mac.update(password.as_bytes());
-    let input = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    password_kdf(&input, salt)
-        .await
-        .map_err(Error::from)?
-        .as_string()
-        .ok_or_else(|| Error::RustError("KDF returned no string".into()))
-}
-pub async fn verify(password: &str, user: &User, env: &Env) -> Result<bool> {
-    if password.len() > 512 {
-        return Ok(false);
-    }
-    let actual = hash(password, &user.salt, env).await?;
-    Ok(!user.hash.is_empty()
-        && actual.len() == user.hash.len()
-        && actual
-            .bytes()
-            .zip(user.hash.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0)
 }
 pub async fn limited(req: &Request, env: &Env, action: &str) -> Result<bool> {
     limited_by(req, env, "LOGIN_LIMIT", action).await
@@ -439,10 +714,59 @@ mod tests {
         assert_eq!(body["home"], json!("/home/alice"));
 
         assert!(store.session("old-key").is_none());
-        let stored = store.session(&token_hash(&token)).expect("new session");
+        let hashed = token_hash(&token);
+        assert_eq!(hashed.len(), 64);
+        assert!(
+            hashed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        );
+        let stored = store.session(&hashed).expect("new session");
         assert_eq!(stored.user, 1005);
         assert_eq!(stored.sudo_until, 0);
         assert!(stored.expires > now());
+    }
+
+    #[test]
+    fn token_hash_fake_salt_anti_enumeration_and_ct_eq() {
+        // FIPS 180-4 SHA-384("abc") encoded with unpadded base64url (48 bytes -> 64 chars).
+        assert_eq!(
+            token_hash("abc"),
+            "ywB1P0WjXou1oD1pmsZQBycsMqsO3tFjGotgWkP_W-2AhgcroefMI1i67KE0yCWn"
+        );
+        assert_eq!(token_hash("abc").len(), 64);
+
+        // Constant-time secret check handles matching, mismatched, and different-length inputs.
+        assert!(ct_eq_secret(b"bootstrap-secret-123", b"bootstrap-secret-123"));
+        assert!(!ct_eq_secret(b"bootstrap-secret-124", b"bootstrap-secret-123"));
+        assert!(!ct_eq_secret(b"short", b"bootstrap-secret-123"));
+        assert!(!ct_eq_secret(b"", b"nonempty"));
+
+        // Anti-enumeration synthetic challenge params are deterministic per (secret, username),
+        // distinct across usernames and secrets, and satisfy production Argon2id defaults.
+        let s1 = derive_fake_salt_secret(Some("dedicated-fake-secret"), "session-secret");
+        let s2 = derive_fake_salt_secret(None, "session-secret");
+        assert_ne!(s1, s2);
+        let (u1, k1) = synthetic_challenge_params(&s1, "ghost", "login");
+        let (u1_again, k1_again) = synthetic_challenge_params(&s1, "ghost", "login");
+        let (u1_rec, k1_rec) = synthetic_challenge_params(&s1, "ghost", "recovery");
+        let (u2, k2) = synthetic_challenge_params(&s1, "other", "login");
+        assert_eq!(u1, u1_again);
+        assert_eq!(k1, k1_again);
+        assert_eq!(u1, u1_rec, "synthetic login and recovery must share user_id");
+        assert_ne!(
+            k1.salt_b64, k1_rec.salt_b64,
+            "synthetic login and recovery must use distinct salts (M8)"
+        );
+        assert_ne!(u1, u2);
+        assert_ne!(k1.salt_b64, k2.salt_b64);
+        assert!(valid_standard_user_id(&u1));
+        assert_eq!(k1.m_kib, pqc_auth::DEFAULT_M_KIB);
+        assert_eq!(k1.t, pqc_auth::DEFAULT_T);
+        assert_eq!(k1.p, pqc_auth::DEFAULT_P);
+        assert!(pqc_auth::validate_kdf_params(&k1).is_ok());
+        assert!(valid_user_id(ROOT_USER_ID));
+        assert!(!valid_standard_user_id(ROOT_USER_ID));
     }
 
     #[test]
@@ -512,6 +836,228 @@ mod tests {
         assert_ne!(rotated_tok, tok_exp);
         assert!(store.session(&key_exp).is_none());
         assert_eq!(store.session(&token_hash(&rotated_tok)).unwrap().user, 1006);
+    }
+
+    #[test]
+    fn rotate_identity_handoffs_sha384_golden_and_sensitivity() {
+        let to_hex = |b: &[u8; pqc_auth::SHA384_LEN]| -> String {
+            b.iter().map(|x| format!("{x:02x}")).collect()
+        };
+        let empty_digest = rotate_identity_handoffs_sha384(&[]).unwrap();
+        let empty_hex = to_hex(&empty_digest);
+        eprintln!("EMPTY_HANDOFFS_SHA384_HEX={empty_hex}");
+        assert_eq!(
+            empty_hex,
+            "51a333404158bec0d9a9dd03b78443bdf43e9602db8225378203c46b09614195a2ecf18c35aa28b628448eb61610c050"
+        );
+        assert_eq!(ROTATE_HANDOFF_ITEM_DIGEST_PREFIX.len(), 30);
+        assert_eq!(ROTATE_HANDOFFS_DIGEST_PREFIX.len(), 26);
+        assert_eq!(ROTATE_STAGED_DIGESTS_PREFIX.len(), 32);
+        assert_eq!(ROTATE_PAYLOAD_BOUND_V3_PREFIX.len(), 31);
+
+        let empty_staged = rotate_identity_staged_digests_sha384(&[]).unwrap();
+        let empty_staged_hex = to_hex(&empty_staged);
+        eprintln!("EMPTY_STAGED_DIGESTS_SHA384_HEX={empty_staged_hex}");
+        assert_eq!(
+            empty_staged_hex,
+            "9a3cb57e61f03f4eab5b553688ee286ec08e6940307b8ebb4b6fe5d26609ee5f94fe94c110efdb2964f81bd514d3f7c0"
+        );
+
+        let base = [0x42u8; pqc_auth::SHA384_LEN];
+        let bound_empty = bind_rotate_identity_payload_sha384(&base, &empty_digest, &empty_staged);
+        assert_ne!(bound_empty, base);
+
+        let lin1 = cowtree::lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let lin2 = cowtree::lineage_id_from_hex("1112131415161718191a1b1c1d1e1f20").unwrap();
+        let w1 = abi::remote_volume::StoredDekWrap {
+            recipient_kid_hex: "a".repeat(96),
+            granter_kid_hex: "b".repeat(96),
+            origin_lineage_id: lin1,
+            key_epoch: 2,
+            wrap_json: r#"{"v":2,"k":"1"}"#.into(),
+        };
+        let w2 = abi::remote_volume::StoredDekWrap {
+            recipient_kid_hex: "c".repeat(96),
+            granter_kid_hex: "b".repeat(96),
+            origin_lineage_id: lin1,
+            key_epoch: 2,
+            wrap_json: r#"{"v":2,"k":"2"}"#.into(),
+        };
+        let upd = abi::remote_volume::KeyEpochUpdate {
+            origin_lineage_id: lin1,
+            new_key_epoch: 2,
+            wraps: vec![w1.clone(), w2.clone()],
+            sealed_keyring: vec![1, 2, 3, 4],
+        };
+        let h_none = rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+            tenant: None,
+            volume_id: "home",
+            update: &upd,
+        }])
+        .unwrap();
+        let h_empty_str = rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+            tenant: Some(""),
+            volume_id: "home",
+            update: &upd,
+        }])
+        .unwrap();
+        assert_eq!(h_none, h_empty_str, "None and Some(\"\") must hash identically");
+        assert_ne!(h_none, empty_digest);
+
+        let h_u10 = rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+            tenant: Some("u10"),
+            volume_id: "home",
+            update: &upd,
+        }])
+        .unwrap();
+        assert_ne!(h_u10, h_none);
+        assert_ne!(
+            bind_rotate_identity_payload_sha384(&base, &h_u10, &empty_staged),
+            bound_empty
+        );
+
+        // Mutating volume_id, lineage, epoch, keyring, wrap order, or wrap_json changes digest.
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "work",
+                update: &upd,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_lin = upd.clone();
+        upd_lin.origin_lineage_id = lin2;
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_lin,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_ep = upd.clone();
+        upd_ep.new_key_epoch = 3;
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_ep,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_kr = upd.clone();
+        upd_kr.sealed_keyring.push(5);
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_kr,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_swap = upd.clone();
+        upd_swap.wraps.swap(0, 1);
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_swap,
+            }])
+            .unwrap(),
+            h_u10
+        );
+        let mut upd_json = upd.clone();
+        upd_json.wraps[0].wrap_json.push(' ');
+        assert_ne!(
+            rotate_identity_handoffs_sha384(&[RotateHandoffDigestItem {
+                tenant: Some("u10"),
+                volume_id: "home",
+                update: &upd_json,
+            }])
+            .unwrap(),
+            h_u10
+        );
+
+        // Single-item staged handoff digest & staged_digests_sha384 sensitivity + validation.
+        let item_none = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: None,
+            volume_id: "home",
+            update: &upd,
+        })
+        .unwrap();
+        let item_empty = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: Some(""),
+            volume_id: "home",
+            update: &upd,
+        })
+        .unwrap();
+        assert!(is_valid_sha384_hex(&item_none));
+        assert_eq!(item_none, item_empty);
+        let item_u10 = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: Some("u10"),
+            volume_id: "home",
+            update: &upd,
+        })
+        .unwrap();
+        assert_ne!(item_u10, item_none);
+        assert_ne!(item_u10, to_hex(&h_u10), "distinct domain prefix from v1 array digest");
+        let item_kr = rotate_identity_handoff_item_sha384_hex(&RotateHandoffDigestItem {
+            tenant: Some("u10"),
+            volume_id: "home",
+            update: &upd_kr,
+        })
+        .unwrap();
+        assert_ne!(item_kr, item_u10);
+
+        let d_none = StagedHandoffDigest {
+            tenant: None,
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_none.clone(),
+        };
+        let d_empty = StagedHandoffDigest {
+            tenant: Some(String::new()),
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_none.clone(),
+        };
+        assert_eq!(
+            rotate_identity_staged_digests_sha384(&[d_none.clone()]).unwrap(),
+            rotate_identity_staged_digests_sha384(&[d_empty]).unwrap(),
+        );
+        let d_u10 = StagedHandoffDigest {
+            tenant: Some("u10".into()),
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_u10.clone(),
+        };
+        let d_work = StagedHandoffDigest {
+            tenant: Some("u10".into()),
+            volume_id: "work".into(),
+            handoff_sha384_hex: item_kr,
+        };
+        let s_ab = rotate_identity_staged_digests_sha384(&[d_u10.clone(), d_work.clone()]).unwrap();
+        let s_ba = rotate_identity_staged_digests_sha384(&[d_work, d_u10]).unwrap();
+        assert_ne!(s_ab, empty_staged);
+        assert_ne!(s_ab, s_ba, "array order must affect staged_digests_sha384");
+        assert_ne!(
+            bind_rotate_identity_payload_sha384(&base, &empty_digest, &s_ab),
+            bound_empty,
+            "adding staged digests must alter v3 bound payload digest"
+        );
+        assert!(rotate_identity_staged_digests_sha384(&[StagedHandoffDigest {
+            tenant: None,
+            volume_id: "home".into(),
+            handoff_sha384_hex: item_none.to_uppercase(),
+        }])
+        .is_err());
+        assert!(serde_json::from_value::<StagedHandoffDigest>(json!({
+            "volume_id": "home",
+            "handoff_sha384_hex": item_none,
+            "extra": true,
+        }))
+        .is_err());
     }
 }
 

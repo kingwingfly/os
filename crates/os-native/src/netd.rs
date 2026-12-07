@@ -7,7 +7,8 @@
 //!   via `UnixSocketTable::peer_cred` and immediately closes the host's duplicated ref.
 //! - Intersects `NativeNetdConfig.policy` (default `None` -> default-deny!) with the client
 //!   process's `cred.allowed_remote_scope.net` (if `allowed_remote_scope` is `Some`).
-//! - Refuses `TlsMode::On` and `TlsMode::StartTls` with `EOPNOTSUPP` (never fakes TLS).
+//! - Terminates `TlsMode::On` via native TLS 1.3 (`tokio-rustls`) after SSRF/rebind verification,
+//!   and refuses `TlsMode::StartTls` with `EOPNOTSUPP` (never fakes `StartTls` as initial dial).
 //! - Resolves DNS via `tokio::net::lookup_host` and checks EVERY returned `SocketAddr` through
 //!   `NetScope::check_resolved_ip` BEFORE connecting `tokio::net::TcpStream::connect`.
 //! - Runs full-duplex split `TcpStream` tasks with true credit-gated `tcp_read.read()` (pauses
@@ -45,6 +46,9 @@ pub struct NativeNetdConfig {
     pub policy: Option<NetScope>,
     /// Two-key test-only loopback allowlist (empty by default; only exact `127.0.0.1:<port>` or `[::1]:<port>`).
     pub loopback_test_allowlist: LoopbackTestAllowlist,
+    /// Optional TLS 1.3 client configuration for `TlsMode::On` streams (`None` ->
+    /// [`crate::tls::default_third_party_tls_config`]).
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 struct PendingCtrl {
@@ -910,13 +914,13 @@ impl NetdHostServer {
                     );
                     return;
                 };
-                if tls != TlsMode::Off {
+                if tls == TlsMode::StartTls {
                     self.send_ctrl_reply_and_close(
                         sid,
                         HostNetResp::Error {
                             errno: Errno::EOPNOTSUPP,
                             error: NetErrorKind::Unsupported,
-                            message: "os-native does not terminate gateway TLS (use TlsMode::Off)"
+                            message: "os-native does not support TlsMode::StartTls (use TlsMode::On or TlsMode::Off)"
                                 .into(),
                         },
                         socks,
@@ -1006,6 +1010,7 @@ impl NetdHostServer {
                     .map(|t| t.clamp(1, quota.connect_timeout_ms))
                     .unwrap_or(quota.connect_timeout_ms);
                 let allowlist = self.config.loopback_test_allowlist.clone();
+                let tls_config = self.config.tls_config.clone();
                 let notify = Arc::clone(&self.notify);
                 let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
                 let (evt_tx, evt_rx) = mpsc::unbounded_channel();
@@ -1019,6 +1024,7 @@ impl NetdHostServer {
                         host,
                         port,
                         tls,
+                        tls_config,
                         connect_timeout_ms,
                         q_clone,
                         cmd_rx,
@@ -1168,6 +1174,17 @@ fn map_connect_io_error(err: &std::io::Error) -> (Errno, NetErrorKind, String) {
     }
 }
 
+fn map_tls_handshake_error(err: &std::io::Error) -> (Errno, NetErrorKind, String) {
+    let (errno, kind, msg) = map_connect_io_error(err);
+    (errno, kind, format!("TLS handshake failed: {msg}"))
+}
+
+enum StreamWriteStep {
+    Wrote(usize),
+    Flushed,
+    Shutdown,
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_native_tcp_stream(
     stream_id: String,
@@ -1177,15 +1194,49 @@ async fn run_native_tcp_stream(
     host: String,
     port: u16,
     tls: TlsMode,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
     connect_timeout_ms: u64,
     quota: NetQuota,
-    mut cmd_rx: mpsc::UnboundedReceiver<TcpCmd>,
+    cmd_rx: mpsc::UnboundedReceiver<TcpCmd>,
     evt_tx: mpsc::UnboundedSender<TcpEvent>,
     notify: Arc<Notify>,
 ) {
     let send_evt = |evt: TcpEvent| {
         let _ = evt_tx.send(evt);
         notify.notify_one();
+    };
+
+    // 0. Validate TLS ServerName (from the requested host/IP, never a resolved address) and load
+    //    TLS 1.3 client config before touching the network.
+    let tls_params = if tls == TlsMode::On {
+        let server_name = match crate::tls::parse_server_name(&host) {
+            Ok(sni) => sni,
+            Err(message) => {
+                send_evt(TcpEvent::OpenError {
+                    errno: Errno::EINVAL,
+                    error: NetErrorKind::InvalidArgument,
+                    message,
+                });
+                return;
+            }
+        };
+        let cfg = match tls_config {
+            Some(c) => c,
+            None => match crate::tls::default_third_party_tls_config() {
+                Ok(c) => c,
+                Err(message) => {
+                    send_evt(TcpEvent::OpenError {
+                        errno: Errno::EIO,
+                        error: NetErrorKind::ConnectFailed,
+                        message,
+                    });
+                    return;
+                }
+            },
+        };
+        Some((cfg, server_name))
+    } else {
+        None
     };
 
     // 1. Resolve target & SSRF-verify EVERY returned address BEFORE dialing!
@@ -1300,6 +1351,37 @@ async fn run_native_tcp_stream(
     };
 
     let peer_addr = stream.peer_addr().ok().map(|sa| sa.to_string());
+    let is_tls = tls_params.is_some();
+    let io_stream = if let Some((cfg, server_name)) = tls_params {
+        match tokio::time::timeout_at(
+            connect_deadline,
+            tokio_rustls::TlsConnector::from(cfg).connect(server_name, stream),
+        )
+        .await
+        {
+            Ok(Ok(tls_stream)) => crate::http_client::MaybeTlsStream::Tls(Box::new(tls_stream)),
+            Ok(Err(e)) => {
+                let (errno, error, message) = map_tls_handshake_error(&e);
+                send_evt(TcpEvent::OpenError {
+                    errno,
+                    error,
+                    message,
+                });
+                return;
+            }
+            Err(_) => {
+                send_evt(TcpEvent::OpenError {
+                    errno: Errno::ETIMEDOUT,
+                    error: NetErrorKind::Timeout,
+                    message: "TLS 1.3 handshake timed out".into(),
+                });
+                return;
+            }
+        }
+    } else {
+        crate::http_client::MaybeTlsStream::Plain(stream)
+    };
+
     send_evt(TcpEvent::Opened {
         stream_id,
         peer_addr,
@@ -1307,9 +1389,22 @@ async fn run_native_tcp_stream(
         quota: quota.clone(),
     });
 
-    // 3. Full-duplex credit-gated TCP pump with multiplexed non-blocking reads, writes, half-close,
-    //    rate-pacing, idle timeout, lifetime cap, and combined TX+RX byte cap!
-    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    // 3. Full-duplex credit-gated TCP/TLS pump with multiplexed non-blocking reads, writes,
+    //    ciphertext flushing, half-close, rate-pacing, idle timeout, lifetime cap, and combined
+    //    TX+RX byte cap!
+    run_stream_pump(io_stream, is_tls, quota, cmd_rx, send_evt).await;
+}
+
+async fn run_stream_pump<S>(
+    io_stream: S,
+    is_tls: bool,
+    quota: NetQuota,
+    mut cmd_rx: mpsc::UnboundedReceiver<TcpCmd>,
+    send_evt: impl Fn(TcpEvent),
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut tcp_read, mut tcp_write) = tokio::io::split(io_stream);
     let mut client_rx_credit: u32 = NET_INITIAL_WINDOW_BYTES;
     let mut bytes_sent: u64 = 0;
     let mut bytes_received: u64 = 0;
@@ -1318,6 +1413,7 @@ async fn run_native_tcp_stream(
     let mut tx_queue: VecDeque<Vec<u8>> = VecDeque::new();
     let mut tx_front_pos: usize = 0;
     let mut pending_client_half_close = false;
+    let mut flush_pending = false;
     let mut shutdown_pending = false;
     let mut read_buf = vec![0u8; NET_DATA_CHUNK_MAX];
 
@@ -1417,18 +1513,28 @@ async fn run_native_tcp_stream(
             }
             res = async {
                 if shutdown_pending {
-                    tcp_write.shutdown().await.map(|()| None)
-                } else {
+                    tcp_write.shutdown().await.map(|()| StreamWriteStep::Shutdown)
+                } else if can_write_tcp {
                     let slice = &tx_queue.front().unwrap()[tx_front_pos..];
-                    tcp_write.write(slice).await.map(Some)
+                    tcp_write.write(slice).await.map(StreamWriteStep::Wrote)
+                } else {
+                    tcp_write.flush().await.map(|()| StreamWriteStep::Flushed)
                 }
-            }, if can_write_tcp || shutdown_pending => {
+            }, if can_write_tcp || flush_pending || shutdown_pending => {
                 match res {
-                    Ok(None) => {
+                    Ok(StreamWriteStep::Shutdown) => {
                         shutdown_pending = false;
+                        flush_pending = false;
                         client_eof = true;
                     }
-                    Ok(Some(0)) => {
+                    Ok(StreamWriteStep::Flushed) => {
+                        flush_pending = false;
+                        if tx_queue.is_empty() && pending_client_half_close && !client_eof {
+                            pending_client_half_close = false;
+                            shutdown_pending = true;
+                        }
+                    }
+                    Ok(StreamWriteStep::Wrote(0)) => {
                         close_info = StreamClosed {
                             errno: Some(Errno::ECONNRESET),
                             error: Some(NetErrorKind::StreamReset),
@@ -1438,7 +1544,7 @@ async fn run_native_tcp_stream(
                         };
                         break;
                     }
-                    Ok(Some(n)) => {
+                    Ok(StreamWriteStep::Wrote(n)) => {
                         let next_tx = bytes_sent.saturating_add(n as u64);
                         if next_tx.saturating_add(bytes_received) > quota.max_bytes_per_stream {
                             close_info = StreamClosed {
@@ -1465,13 +1571,23 @@ async fn run_native_tcp_stream(
                             n as u64,
                         );
                         if tx_queue.is_empty() && pending_client_half_close && !client_eof {
-                            pending_client_half_close = false;
-                            shutdown_pending = true;
+                            if is_tls {
+                                // Drain buffered TLS ciphertext (including any left pending after
+                                // WouldBlock) before issuing close_notify / SHUT_WR.
+                                flush_pending = true;
+                            } else {
+                                pending_client_half_close = false;
+                                flush_pending = false;
+                                shutdown_pending = true;
+                            }
+                        } else if tx_queue.is_empty() && is_tls {
+                            flush_pending = true;
                         }
                     }
                     Err(e) => {
-                        if shutdown_pending {
+                        if shutdown_pending && !is_tls {
                             shutdown_pending = false;
+                            flush_pending = false;
                             client_eof = true;
                         } else {
                             close_info = StreamClosed {
@@ -1526,7 +1642,7 @@ async fn run_native_tcp_stream(
                     }
                     Some(TcpCmd::HalfClose) => {
                         if !client_eof && !pending_client_half_close && !shutdown_pending {
-                            if tx_queue.is_empty() {
+                            if tx_queue.is_empty() && !flush_pending {
                                 shutdown_pending = true;
                             } else {
                                 pending_client_half_close = true;
@@ -1573,4 +1689,398 @@ fn update_rate_pace(
         *window_bytes = 0;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tls::test_certs::{generate_ml_dsa_87_bundle, loopback_ml_dsa_87_bundle};
+    use crate::tls::{os_strict_server_config, os_strict_tls_config};
+    use abi::net_ctl::{EgressRule, HostMatch, PortRange, TlsPolicy};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
+    async fn spawn_tls_echo(server_cfg: Arc<rustls::ServerConfig>) -> (u16, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let acceptor = TlsAcceptor::from(server_cfg);
+        let handle = tokio::spawn(async move {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(mut tls) = acceptor.accept(sock).await else {
+                return;
+            };
+            let mut buf = Vec::new();
+            if tls.read_to_end(&mut buf).await.is_ok() {
+                let _ = tls.write_all(&buf).await;
+                let _ = tls.flush().await;
+                let _ = tls.shutdown().await;
+            }
+        });
+        (port, handle)
+    }
+
+    fn loopback_tls_scope(port: u16) -> (NetScope, LoopbackTestAllowlist) {
+        let mut allowlist = LoopbackTestAllowlist::new();
+        allowlist
+            .insert(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+            .unwrap();
+        let scope = NetScope {
+            rules: vec![EgressRule {
+                host: HostMatch::Exact("127.0.0.1".into()),
+                ports: vec![PortRange {
+                    start: port,
+                    end: port,
+                }],
+                tls: TlsPolicy::TlsOnly,
+            }],
+            quota: NetQuota::default(),
+        };
+        (scope, allowlist)
+    }
+
+    #[tokio::test]
+    async fn tls_mode_on_succeeds_with_os_strict_ml_dsa_87_and_half_close() {
+        let bundle = loopback_ml_dsa_87_bundle();
+        let srv_cfg =
+            os_strict_server_config(bundle.leaf_chain.clone(), bundle.clone_key()).unwrap();
+        let cli_cfg = os_strict_tls_config(bundle.root_store()).unwrap();
+        let (port, srv) = spawn_tls_echo(srv_cfg).await;
+        let (scope, allowlist) = loopback_tls_scope(port);
+        let parsed = scope
+            .check_egress("127.0.0.1", port, TlsMode::On, &allowlist)
+            .unwrap();
+
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+        let notify = Arc::new(Notify::new());
+        let task = tokio::spawn(run_native_tcp_stream(
+            "tls-ok-1".into(),
+            scope,
+            allowlist,
+            parsed,
+            "127.0.0.1".into(),
+            port,
+            TlsMode::On,
+            Some(cli_cfg),
+            3000,
+            NetQuota::default().clamped().unwrap(),
+            cmd_rx,
+            evt_tx,
+            notify,
+        ));
+
+        match evt_rx.recv().await.expect("opened event") {
+            TcpEvent::Opened { stream_id, .. } => assert_eq!(stream_id, "tls-ok-1"),
+            other => panic!("expected Opened, got {:?}", std::mem::discriminant(&other)),
+        }
+
+        let payload = b"netd-tls13-mlkem1024-mldsa87".to_vec();
+        cmd_tx.send(TcpCmd::Write(payload.clone())).unwrap();
+        cmd_tx.send(TcpCmd::HalfClose).unwrap();
+
+        let mut echoed = Vec::new();
+        let mut saw_half_close = false;
+        let mut saw_closed = false;
+        while let Some(evt) = evt_rx.recv().await {
+            match evt {
+                TcpEvent::Data(d) => echoed.extend_from_slice(&d),
+                TcpEvent::Credit(_) => {}
+                TcpEvent::HalfClose => saw_half_close = true,
+                TcpEvent::Closed(info) => {
+                    assert!(info.error.is_none(), "unexpected close error: {info:?}");
+                    saw_closed = true;
+                    break;
+                }
+                TcpEvent::OpenError { message, .. } => panic!("unexpected OpenError: {message}"),
+                TcpEvent::Opened { .. } => panic!("duplicate Opened"),
+            }
+        }
+        assert_eq!(echoed, payload);
+        assert!(saw_half_close);
+        assert!(saw_closed);
+        task.await.unwrap();
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_mode_on_rejects_untrusted_cert_and_wrong_sni() {
+        // 1. Untrusted ML-DSA-87 cert.
+        let srv_bundle = loopback_ml_dsa_87_bundle();
+        let other_bundle = loopback_ml_dsa_87_bundle();
+        let srv_cfg =
+            os_strict_server_config(srv_bundle.leaf_chain.clone(), srv_bundle.clone_key()).unwrap();
+        let bad_cli = os_strict_tls_config(other_bundle.root_store()).unwrap();
+        let (port, srv) = spawn_tls_echo(srv_cfg).await;
+        let (scope, allowlist) = loopback_tls_scope(port);
+        let parsed = scope
+            .check_egress("127.0.0.1", port, TlsMode::On, &allowlist)
+            .unwrap();
+
+        let (_cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+        let notify = Arc::new(Notify::new());
+        run_native_tcp_stream(
+            "tls-untrusted".into(),
+            scope,
+            allowlist,
+            parsed,
+            "127.0.0.1".into(),
+            port,
+            TlsMode::On,
+            Some(bad_cli),
+            3000,
+            NetQuota::default().clamped().unwrap(),
+            cmd_rx,
+            evt_tx,
+            notify,
+        )
+        .await;
+        match evt_rx.recv().await.expect("open error") {
+            TcpEvent::OpenError { error, message, .. } => {
+                assert_eq!(error, NetErrorKind::ConnectFailed);
+                assert!(message.contains("TLS handshake failed"), "{message}");
+            }
+            _ => panic!("expected OpenError for untrusted certificate"),
+        }
+        srv.await.unwrap();
+
+        // 2. Trusted CA, wrong SAN/SNI (cert only valid for `wrong.example.com`, dialed `127.0.0.1`).
+        let wrong_sni_bundle = generate_ml_dsa_87_bundle(&["wrong.example.com"], &[]);
+        let wrong_srv_cfg = os_strict_server_config(
+            wrong_sni_bundle.leaf_chain.clone(),
+            wrong_sni_bundle.clone_key(),
+        )
+        .unwrap();
+        let trusting_cli = os_strict_tls_config(wrong_sni_bundle.root_store()).unwrap();
+        let (port2, srv2) = spawn_tls_echo(wrong_srv_cfg).await;
+        let (scope2, allowlist2) = loopback_tls_scope(port2);
+        let parsed2 = scope2
+            .check_egress("127.0.0.1", port2, TlsMode::On, &allowlist2)
+            .unwrap();
+
+        let (_cmd_tx2, cmd_rx2) = mpsc::unbounded_channel();
+        let (evt_tx2, mut evt_rx2) = mpsc::unbounded_channel();
+        let notify2 = Arc::new(Notify::new());
+        run_native_tcp_stream(
+            "tls-wrong-sni".into(),
+            scope2,
+            allowlist2,
+            parsed2,
+            "127.0.0.1".into(),
+            port2,
+            TlsMode::On,
+            Some(trusting_cli),
+            3000,
+            NetQuota::default().clamped().unwrap(),
+            cmd_rx2,
+            evt_tx2,
+            notify2,
+        )
+        .await;
+        match evt_rx2.recv().await.expect("open error") {
+            TcpEvent::OpenError { error, message, .. } => {
+                assert_eq!(error, NetErrorKind::ConnectFailed);
+                assert!(message.contains("TLS handshake failed"), "{message}");
+            }
+            _ => panic!("expected OpenError for wrong SNI"),
+        }
+        srv2.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tls_mode_starttls_still_returns_eopnotsupp() {
+        let mut socks = UnixSocketTable::new();
+        let procs = Rc::new(RefCell::new(LocalProcessTable::new(
+            abi::contract::InstanceIdentity {
+                instance: "test-inst".into(),
+                host: "os-native".into(),
+            },
+            0,
+        )));
+        let root_cred = PeerCred {
+            pid: 1,
+            uid: 0,
+            gid: 0,
+        };
+        let netd_cred = PeerCred {
+            pid: 10,
+            uid: 0,
+            gid: 0,
+        };
+        let pair = socks
+            .socketpair(KERNEL_HOST_PID, SockType::Stream, root_cred)
+            .unwrap();
+        let (host_sid, netd_sid) = (pair.sock_a, pair.sock_b);
+        let _ = socks.set_nonblock(KERNEL_HOST_PID, host_sid, true);
+        let _ = socks.set_nonblock(KERNEL_HOST_PID, netd_sid, true);
+        let mut server = NetdHostServer::new(NativeNetdConfig::default());
+        server.dispatch_host_req(
+            host_sid,
+            netd_cred.pid,
+            HostNetReq::Open {
+                host: "127.0.0.1".into(),
+                port: 443,
+                tls: TlsMode::StartTls,
+                timeout_ms: Some(1000),
+            },
+            Some(PeerCred {
+                pid: 20,
+                uid: 1000,
+                gid: 1000,
+            }),
+            Vec::new(),
+            &mut socks,
+            &procs,
+            root_cred,
+        );
+        let recv = socks
+            .recvmsg(KERNEL_HOST_PID, netd_sid, 4096, 0, 0, None)
+            .unwrap();
+        assert!(recv.data.len() >= 4);
+        let len = u32::from_be_bytes([recv.data[0], recv.data[1], recv.data[2], recv.data[3]])
+            as usize;
+        let resp: HostNetResp = decode_control_payload(&recv.data[4..4 + len]).unwrap();
+        assert!(
+            matches!(
+                resp,
+                HostNetResp::Error {
+                    errno: Errno::EOPNOTSUPP,
+                    error: NetErrorKind::Unsupported,
+                    ..
+                }
+            ),
+            "expected EOPNOTSUPP/Unsupported for StartTls, got {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_half_close_drain_error_reports_stream_reset_not_clean_close() {
+        use std::io;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+
+        #[derive(Clone, Copy)]
+        enum FailStage {
+            Flush,
+            Shutdown,
+            None,
+        }
+
+        struct MockTlsDrainStream {
+            stage: FailStage,
+            peer_eof_sent: bool,
+            flush_polls: u8,
+            shutdown_polls: u8,
+        }
+
+        impl AsyncRead for MockTlsDrainStream {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if !self.peer_eof_sent {
+                    self.peer_eof_sent = true;
+                    // Deliver peer EOF cleanly to verify a failed TLS drain is NEVER masked
+                    // as a clean close once `tcp_eof` arrives.
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for MockTlsDrainStream {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                // Simulate rustls accepting plaintext into its internal buffer while TCP hit
+                // WouldBlock before flushing ciphertext.
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flush_polls += 1;
+                if matches!(self.stage, FailStage::Flush) {
+                    if self.flush_polls == 1 || !self.peer_eof_sent {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TLS ciphertext flush drain failed",
+                    )));
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                self.shutdown_polls += 1;
+                if matches!(self.stage, FailStage::Shutdown) {
+                    if self.shutdown_polls == 1 || !self.peer_eof_sent {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "TLS close_notify shutdown drain failed",
+                    )));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        for (stage, expect_err) in [
+            (FailStage::Flush, true),
+            (FailStage::Shutdown, true),
+            (FailStage::None, false),
+        ] {
+            let mock = MockTlsDrainStream {
+                stage,
+                peer_eof_sent: false,
+                flush_polls: 0,
+                shutdown_polls: 0,
+            };
+            let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+            let (evt_tx, mut evt_rx) = mpsc::unbounded_channel();
+            cmd_tx.send(TcpCmd::Write(b"buffered-tls-payload".to_vec())).unwrap();
+            cmd_tx.send(TcpCmd::HalfClose).unwrap();
+
+            let task = tokio::spawn(run_stream_pump(
+                mock,
+                true,
+                NetQuota::default().clamped().unwrap(),
+                cmd_rx,
+                move |e| {
+                    let _ = evt_tx.send(e);
+                },
+            ));
+
+            let mut closed = None;
+            while let Some(evt) = evt_rx.recv().await {
+                if let TcpEvent::Closed(info) = evt {
+                    closed = Some(info);
+                    break;
+                }
+            }
+            drop(cmd_tx);
+            task.await.unwrap();
+            let info = closed.expect("must emit TcpEvent::Closed");
+            if expect_err {
+                assert_eq!(info.errno, Some(Errno::ECONNRESET), "{info:?}");
+                assert_eq!(info.error, Some(NetErrorKind::StreamReset), "{info:?}");
+                assert!(info.message.is_some(), "{info:?}");
+            } else {
+                assert!(info.error.is_none(), "expected clean close, got {info:?}");
+            }
+        }
+    }
 }

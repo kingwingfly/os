@@ -15,6 +15,124 @@ pub(crate) const USERS_GID: u32 = 100;
 /// Age after which orphaned `/srv/present/<room>` directories (whose channel is gone) are reaped.
 const SRV_PRESENT_STALE_SECS: u64 = 24 * 60 * 60;
 
+/// Archived outgoing encrypted PQC key backup row retained in `user_pqc_prior_keys` until all
+/// required volume rotation handoffs for `kem_kid_hex` settle (B2). Contains strictly
+/// server-at-rest-AEAD-sealed client `WrappedKeySlot` JSON blobs — zero plaintext seeds.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub(crate) struct UserPqcPriorKey {
+    pub uid: u32,
+    pub key_version: u32,
+    pub ml_kem_1024_pk_b64: String,
+    pub ml_dsa_87_pk_b64: String,
+    pub pw_wrapped_at_rest: Option<String>,
+    pub recovery_wrapped_at_rest: Option<String>,
+    pub kem_kid_hex: String,
+    pub dsa_kid_hex: String,
+    #[serde(deserialize_with = "db::exact_u64")]
+    pub rotated_at: u64,
+}
+
+const USER_PQC_PRIOR_KEYS_TABLE: &str = "CREATE TABLE IF NOT EXISTS user_pqc_prior_keys(\
+    uid INTEGER NOT NULL, \
+    key_version INTEGER NOT NULL, \
+    ml_kem_1024_pk_b64 TEXT NOT NULL, \
+    ml_dsa_87_pk_b64 TEXT NOT NULL, \
+    pw_wrapped_at_rest TEXT, \
+    recovery_wrapped_at_rest TEXT, \
+    kem_kid_hex TEXT NOT NULL, \
+    dsa_kid_hex TEXT NOT NULL, \
+    rotated_at INTEGER NOT NULL, \
+    PRIMARY KEY(uid, key_version))";
+
+const USER_PQC_PRIOR_KEYS_COLS: &str = "uid, key_version, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, \
+    pw_wrapped_at_rest, recovery_wrapped_at_rest, kem_kid_hex, dsa_kid_hex, \
+    CAST(rotated_at AS TEXT) rotated_at";
+
+fn has_user_pqc_prior_keys_table(db: &db::Db) -> bool {
+    !db.rows::<serde_json::Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_pqc_prior_keys' LIMIT 1",
+        vec![],
+    )
+    .is_empty()
+}
+
+/// Idempotently ensure `user_pqc_prior_keys` exists in the primary `OsAuthority` SQLite database.
+pub(crate) fn ensure_user_pqc_prior_keys_table(db: &mut db::Db) {
+    db.run(USER_PQC_PRIOR_KEYS_TABLE, vec![]);
+}
+
+/// Archive an outgoing encrypted key backup slot inside the same transaction as identity rotation,
+/// BEFORE overwriting `user_pqc_keys.pw_wrapped_at_rest` / `recovery_wrapped_at_rest`.
+pub(crate) fn archive_user_pqc_prior_key(db: &mut db::Db, row: &UserPqcPriorKey) {
+    ensure_user_pqc_prior_keys_table(db);
+    db.run(
+        "INSERT OR REPLACE INTO user_pqc_prior_keys(\
+            uid, key_version, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, \
+            pw_wrapped_at_rest, recovery_wrapped_at_rest, kem_kid_hex, dsa_kid_hex, rotated_at\
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        vec![
+            db::int(row.uid),
+            db::int(row.key_version),
+            db::text(&row.ml_kem_1024_pk_b64),
+            db::text(&row.ml_dsa_87_pk_b64),
+            row.pw_wrapped_at_rest.as_deref().into(),
+            row.recovery_wrapped_at_rest.as_deref().into(),
+            db::text(&row.kem_kid_hex),
+            db::text(&row.dsa_kid_hex),
+            db::int(row.rotated_at),
+        ],
+    );
+}
+
+/// Return all archived prior encrypted key backup slots for `uid`, newest `key_version` first.
+pub(crate) fn list_user_pqc_prior_keys(db: &db::Db, uid: u32) -> Vec<UserPqcPriorKey> {
+    if !has_user_pqc_prior_keys_table(db) {
+        return Vec::new();
+    }
+    db.rows::<UserPqcPriorKey>(
+        &format!(
+            "SELECT {USER_PQC_PRIOR_KEYS_COLS} FROM user_pqc_prior_keys \
+             WHERE uid = ? ORDER BY key_version DESC"
+        ),
+        vec![db::int(uid)],
+    )
+}
+
+/// Look up one archived prior encrypted key backup slot strictly owned by `uid`.
+pub(crate) fn get_user_pqc_prior_key(
+    db: &db::Db,
+    uid: u32,
+    key_version: u32,
+) -> Option<UserPqcPriorKey> {
+    if !has_user_pqc_prior_keys_table(db) {
+        return None;
+    }
+    db.rows::<UserPqcPriorKey>(
+        &format!(
+            "SELECT {USER_PQC_PRIOR_KEYS_COLS} FROM user_pqc_prior_keys \
+             WHERE uid = ? AND key_version = ?"
+        ),
+        vec![db::int(uid), db::int(key_version)],
+    )
+    .pop()
+}
+
+/// Delete one archived prior encrypted key backup slot for `(uid, key_version)`.
+/// Returns `true` when a row existed and was removed.
+pub(crate) fn delete_user_pqc_prior_key(db: &mut db::Db, uid: u32, key_version: u32) -> bool {
+    if !has_user_pqc_prior_keys_table(db) {
+        return false;
+    }
+    let existed = get_user_pqc_prior_key(db, uid, key_version).is_some();
+    if existed {
+        db.run(
+            "DELETE FROM user_pqc_prior_keys WHERE uid = ? AND key_version = ?",
+            vec![db::int(uid), db::int(key_version)],
+        );
+    }
+    existed
+}
+
 fn ensure_srv_and_groups(db: &mut db::Db) {
     if db.group("users").is_none() {
         db.set_group("users", USERS_GID);
@@ -306,7 +424,16 @@ impl DurableObject for OsAuthority {
         if req.path() == "/api/ws" || req.path().starts_with("/api/ws/") {
             return crate::ws_channels::handle(&mut req, &self.state).await;
         }
+        let maybe_fs_mut = req.method() != Method::Get
+            && req.method() != Method::Head
+            && req.path().starts_with("/api/fs");
         let reply = api::handle(&mut req, &self.env, &self.state).await?;
+        if maybe_fs_mut {
+            let _ = transact(&self.state, |db| {
+                let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+                ((), bumped)
+            });
+        }
         self.schedule().await?;
         self.broadcast();
         reply.response()
@@ -324,6 +451,7 @@ impl DurableObject for OsAuthority {
                 self.heard(&ws, &text);
             }
             self.schedule().await?;
+            self.broadcast();
         }
         Ok(())
     }
@@ -461,12 +589,22 @@ impl OsAuthority {
         let key = auth::token_key(req);
         let guest = auth::guest_key(req);
         let ns = db::Db::namespace(key.as_deref(), guest.as_deref());
-        let (uid, sid) = transact(&self.state, {
+        let route = auth::random_token()[..dev::snd::ROUTE_ID_HEX_LEN].to_string();
+        let ns_for_tx = ns.clone();
+        let (uid, sid, sync_streams) = transact(&self.state, {
             let key = key.clone();
             move |db| {
+                let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
                 let id = auth::identity_of(db, key.as_deref(), guest.as_deref()).id;
                 let sid = auth::sid(db, key.as_deref(), guest.as_deref());
-                ((Some(id).filter(|id| !is_guest_id(*id)), sid), false)
+                let uid = Some(id).filter(|id| !is_guest_id(*id));
+                let streams = dev::snd::sync_streams_for_socket(
+                    db,
+                    uid,
+                    sid.as_deref(),
+                    Some(ns_for_tx.as_str()),
+                );
+                ((uid, sid, streams), bumped)
             }
         })?;
         pair.server.serialize_attachment(Line {
@@ -475,12 +613,21 @@ impl OsAuthority {
             sid,
             ns: Some(ns),
             follows: Vec::new(),
+            route: Some(route),
         })?;
-        if self.state.get_websocket_auto_response().is_none()
-            && let Ok(ping) = worker::worker_sys::WebSocketRequestResponsePair::new("ping", "pong")
-        {
-            self.state.set_websocket_auto_response(&ping);
-        }
+        // Always deliver authoritative `sframe_sync` on `/api/events` connect/reconnect so a
+        // temporarily disconnected publisher immediately catches any missed `required_key_epoch`.
+        let _ = pair.server.send_with_str(
+            serde_json::json!({
+                "type": "sframe_sync",
+                "streams": sync_streams,
+            })
+            .to_string(),
+        );
+        self.broadcast();
+        // Do NOT register a static ("ping", "pong") auto-response here: `/api/events` heartbeats
+        // must wake `heard()` so every `pong` reconciles `acl_fingerprint` and carries authoritative
+        // `sframe_epochs` for live published streams (`/api/ws/channels` answers `"ping"` inline).
         Response::from_websocket(pair.client)
     }
     /// Tell the listening pages what changed in the directories their sessions watch (inotify),
@@ -598,42 +745,171 @@ impl OsAuthority {
                 let theirs = match &whom {
                     db::Told::Namespace(ns) => line.ns.as_deref() == Some(ns.as_str()),
                 };
-                if theirs {
-                    let _ = ws.send_with_str(message.to_string());
+                if theirs && ws.send_with_str(message.to_string()).is_err()
+                    && message.get("type").and_then(serde_json::Value::as_str)
+                        == Some("sframe_acl_changed")
+                {
+                    let _ = ws.close(Some(1011), Some("sframe_acl_notify_failed"));
                 }
             }
         }
     }
-    /// What a page says on its OS events line: currently only `{"follow": ["/dev/snd/NAME", ...]}`
-    /// to track live audio device lifecycle. Application-level rooms/presentations use `/api/ws/channels`.
+    /// What a page says on its OS events line:
+    /// - `"ping"` or `{"type": "ping", "seq"?: u64}` to receive an authoritative `pong` with
+    ///   reconciled `sframe_epochs` for every live stream published by this socket.
+    /// - `{"follow": ["/dev/snd/NAME", ...]}` to track live audio device lifecycle & SFrame metadata.
+    /// - `{"type": "sframe_key_req" | "sframe_key_grant" | "sframe_rekey" | "sframe_revoke" | "sframe_sync_req", ...}`
+    ///   for authenticated ML-KEM-1024 / ML-DSA-87 RFC 9605 SFrame `0x0005` key distribution and epoch rotation.
+    /// Application-level rooms/presentations use `/api/ws/channels`.
     fn heard(&self, from: &WebSocket, text: &str) {
-        #[derive(serde::Deserialize)]
-        #[serde(rename_all = "lowercase")]
-        enum Said {
-            Follow(Vec<String>),
+        if text == "ping" {
+            self.handle_heartbeat_ping(from, None);
+            return;
         }
+        if text.len() > dev::snd::SFRAME_EVENT_MAX_BYTES {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        if let Some(follow_val) = val.get("follow") {
+            if text.len() > 8192 {
+                return;
+            }
+            let Ok(names) = serde_json::from_value::<Vec<String>>(follow_val.clone()) else {
+                return;
+            };
+            self.handle_follow(from, names);
+            return;
+        }
+        let seq = val.get("seq").and_then(serde_json::Value::as_u64);
+        match val.get("type").and_then(serde_json::Value::as_str) {
+            Some("ping") => self.handle_heartbeat_ping(from, seq),
+            Some("sframe_key_req") => self.handle_sframe_key_req(from, &val),
+            Some("sframe_key_grant") => self.handle_sframe_key_grant(from, &val),
+            Some("sframe_rekey") => self.handle_sframe_rekey(from, &val),
+            Some("sframe_revoke") => self.handle_sframe_revoke(from, &val),
+            Some("sframe_sync_req") => self.handle_sframe_sync_req(from, seq),
+            _ => {}
+        }
+    }
+    fn line_identity(db: &mut db::Db, line: &Line) -> os_core::permissions::Identity {
+        if line.session.is_some() {
+            auth::identity_of(db, line.session.as_deref(), None)
+        } else {
+            auth::identity_of(db, None, line.sid.as_deref())
+        }
+    }
+    fn line_subject(line: &Line, uid: u32, route: &str) -> dev::snd::SFrameSubject {
+        let session = line
+            .session
+            .as_deref()
+            .or(line.sid.as_deref())
+            .map(dev::snd::subject_session_tag);
+        dev::snd::SFrameSubject {
+            uid,
+            session,
+            route: route.to_string(),
+        }
+    }
+    fn ensure_route(from: &WebSocket, line: &mut Line) -> String {
+        match line.route.clone() {
+            Some(existing) if existing.len() == dev::snd::ROUTE_ID_HEX_LEN => existing,
+            _ => {
+                let fresh = auth::random_token()[..dev::snd::ROUTE_ID_HEX_LEN].to_string();
+                line.route = Some(fresh.clone());
+                line.keep(from);
+                fresh
+            }
+        }
+    }
+    fn handle_heartbeat_ping(&self, from: &WebSocket, seq: Option<u64>) {
+        let line = Line::of(from);
+        let sess = line.session.clone();
+        let sid = line.sid.clone();
+        let ns = line.ns.clone();
+        let epochs = transact(&self.state, move |db| {
+            let probe = Line {
+                session: sess,
+                sid: sid.clone(),
+                ..Line::default()
+            };
+            let who = Self::line_identity(db, &probe);
+            let uid = Some(who.id).filter(|id| !is_guest_id(*id));
+            dev::snd::reconcile_heartbeat_epochs(db, uid, sid.as_deref(), ns.as_deref())
+        });
+        if let Ok(epochs) = epochs {
+            let _ = from.send_with_str(dev::snd::build_heartbeat_pong(epochs, seq).to_string());
+        }
+    }
+    fn handle_sframe_sync_req(&self, from: &WebSocket, seq: Option<u64>) {
+        let line = Line::of(from);
+        let sess = line.session.clone();
+        let sid = line.sid.clone();
+        let ns = line.ns.clone();
+        let streams = transact(&self.state, move |db| {
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+            let probe = Line {
+                session: sess,
+                sid: sid.clone(),
+                ..Line::default()
+            };
+            let who = Self::line_identity(db, &probe);
+            let uid = Some(who.id).filter(|id| !is_guest_id(*id));
+            let streams =
+                dev::snd::sync_streams_for_socket(db, uid, sid.as_deref(), ns.as_deref());
+            (streams, bumped)
+        });
+        if let Ok(streams) = streams {
+            let mut reply = serde_json::json!({
+                "type": "sframe_sync",
+                "streams": streams,
+            });
+            if let Some(seq) = seq {
+                reply["seq"] = serde_json::json!(seq);
+            }
+            let _ = from.send_with_str(reply.to_string());
+        }
+    }
+    fn event_sockets(&self) -> Vec<WebSocket> {
+        self.state
+            .get_websockets()
+            .into_iter()
+            .filter(|ws| !crate::ws_channels::is_channel_socket(ws))
+            .collect()
+    }
+    fn handle_follow(&self, from: &WebSocket, names: Vec<String>) {
         let reply = |ws: &WebSocket, message: serde_json::Value| {
             let _ = ws.send_with_str(message.to_string());
         };
-        if text.len() > 8192 {
-            return;
-        }
-        let Ok(Said::Follow(names)) = serde_json::from_str::<Said>(text) else {
-            return;
-        };
         let mut line = Line::of(from);
+        let route_id = Self::ensure_route(from, &mut line);
         let key = line.session.clone();
+        let sid = line.sid.clone();
         let asked: Vec<String> = names.into_iter().take(FOLLOWS_MAX).collect();
         let followed = transact(&self.state, move |db| {
-            let who = auth::identity(db, key.as_deref());
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+            let probe = Line {
+                session: key,
+                sid,
+                ..Line::default()
+            };
+            let who = Self::line_identity(db, &probe);
+            let subject = Self::line_subject(&probe, who.id, &route_id);
             let followed: Vec<_> = asked
                 .into_iter()
                 .map(|name| {
-                    let version = dev::followed(db, &who, &name).map(|device| dev::version(&device));
-                    (name, version)
+                    let info = dev::followed(db, &who, &name).and_then(|device| {
+                        if dev::snd::is_subject_revoked(&device, &subject, None) {
+                            Err(format!("{name}: Listener subject has been revoked"))
+                        } else {
+                            Ok((dev::version(&device), dev::snd::sframe_meta(&device)))
+                        }
+                    });
+                    (name, info)
                 })
                 .collect();
-            (followed, false)
+            (followed, bumped)
         });
         let Ok(followed) = followed else {
             return;
@@ -641,11 +917,12 @@ impl OsAuthority {
         line.follows.clear();
         for (name, device) in followed {
             match device {
-                Ok(version) => {
-                    reply(
-                        from,
-                        serde_json::json!({ "followed": { "name": name, "version": version } }),
-                    );
+                Ok((version, sframe)) => {
+                    let mut entry = serde_json::json!({ "name": name, "version": version });
+                    if let Some(meta) = sframe {
+                        entry["sframe"] = serde_json::json!(meta);
+                    }
+                    reply(from, serde_json::json!({ "followed": entry }));
                     line.follows.push(name);
                 }
                 Err(error) => reply(
@@ -655,6 +932,651 @@ impl OsAuthority {
             }
         }
         line.keep(from);
+    }
+    fn handle_sframe_key_req(&self, from: &WebSocket, val: &serde_json::Value) {
+        let req = match dev::snd::validate_sframe_key_req(val) {
+            Ok(req) => req,
+            Err(err) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_key_denied",
+                        "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                        "listener_id": val.get("listener_id").and_then(serde_json::Value::as_str),
+                        "error": err.to_string(),
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+        };
+        let mut line = Line::of(from);
+        let route_id = Self::ensure_route(from, &mut line);
+        let req_for_tx = req.clone();
+        let line_session = line.session.clone();
+        let line_sid = line.sid.clone();
+        let route_for_tx = route_id.clone();
+        let authorized = transact(&self.state, move |db| {
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+            let probe = Line {
+                session: line_session,
+                sid: line_sid,
+                ..Line::default()
+            };
+            let who = Self::line_identity(db, &probe);
+            let subject = Self::line_subject(&probe, who.id, &route_for_tx);
+            let res = dev::snd::authorize_key_req_for_subject(db, &who, &req_for_tx, Some(&subject))
+                .map(|authz| (authz, subject));
+            (res, bumped)
+        });
+        let (authz, subject) = match authorized {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(error)) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_key_denied",
+                        "stream_id": req.stream_id,
+                        "listener_id": req.listener_id,
+                        "error": error,
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            Err(_) => return,
+        };
+        // Strip/ignore any untrusted client subject claims and stamp authoritative server-verified
+        // `subject_uid`, `subject_session`, and `subject_route`.
+        let envelope = dev::snd::build_relayed_key_req(&req, &authz, &subject).to_string();
+        for ws in self.event_sockets() {
+            let peer = Line::of(&ws);
+            if dev::snd::is_publisher_socket(
+                &authz.device,
+                peer.uid,
+                peer.sid.as_deref(),
+                peer.ns.as_deref(),
+            ) {
+                let _ = ws.send_with_str(&envelope);
+            }
+        }
+    }
+    fn handle_sframe_key_grant(&self, from: &WebSocket, val: &serde_json::Value) {
+        enum GrantCheck {
+            Ok {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+            },
+            StaleEpoch {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+                error: String,
+            },
+        }
+        let Ok(grant) = dev::snd::validate_sframe_key_grant(val) else {
+            return;
+        };
+        let pub_line = Line::of(from);
+        let stream_id = grant.stream_id.clone();
+        let req_instance_id = grant.stream_instance_id.clone();
+        let grant_epoch = grant.key_epoch;
+        let pub_session = pub_line.session.clone();
+        let pub_uid = pub_line.uid;
+        let pub_sid = pub_line.sid.clone();
+        let pub_ns = pub_line.ns.clone();
+        let verified = transact(&self.state, move |db| {
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+            let probe = Line {
+                session: pub_session,
+                sid: pub_sid.clone(),
+                ..Line::default()
+            };
+            let pub_who = Self::line_identity(db, &probe);
+            if is_guest_id(pub_who.id) || Some(pub_who.id) != pub_uid {
+                return (None, bumped);
+            }
+            let out = dev::snd::find_live_by_stream(db, &stream_id).and_then(|device| {
+                if !dev::snd::is_publisher_socket(
+                    &device,
+                    Some(pub_who.id),
+                    pub_sid.as_deref(),
+                    pub_ns.as_deref(),
+                ) {
+                    return None;
+                }
+                let instance_id = dev::snd::media_stream_instance_id(&device);
+                if let Some(ref want) = req_instance_id
+                    && instance_id.as_deref() != Some(want.as_str())
+                {
+                    return None;
+                }
+                let meta = dev::snd::sframe_meta(&device)?;
+                match dev::snd::validate_grant_epoch(&meta, grant_epoch) {
+                    Ok(()) => Some(GrantCheck::Ok {
+                        device: device.name,
+                        meta,
+                    }),
+                    Err(err) => Some(GrantCheck::StaleEpoch {
+                        device: device.name,
+                        meta,
+                        instance_id,
+                        error: err.to_string(),
+                    }),
+                }
+            });
+            (out, bumped)
+        });
+        let (dev_name, meta) = match verified {
+            Ok(Some(GrantCheck::Ok { device, meta })) => (device, meta),
+            Ok(Some(GrantCheck::StaleEpoch {
+                device,
+                meta,
+                instance_id,
+                error,
+            })) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_acl_changed",
+                        "device": device,
+                        "stream_id": meta.stream_id,
+                        "stream_instance_id": instance_id,
+                        "key_epoch": meta.key_epoch,
+                        "required_key_epoch": meta.required_key_epoch,
+                        "error": error,
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            _ => return,
+        };
+        let targets: Vec<(WebSocket, Line)> = self
+            .event_sockets()
+            .into_iter()
+            .filter_map(|ws| {
+                let line = Line::of(&ws);
+                (line.route.as_deref() == Some(grant.route_id.as_str())).then_some((ws, line))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        let check_lines: Vec<(Option<String>, Option<String>, String)> = targets
+            .iter()
+            .map(|(_, l)| {
+                (
+                    l.session.clone(),
+                    l.sid.clone(),
+                    l.route.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let dev_for_tx = dev_name.clone();
+        let grant_lid = grant.listener_id.clone();
+        let still_allowed = transact(&self.state, move |db| {
+            let results: Vec<(bool, dev::snd::SFrameSubject)> = check_lines
+                .iter()
+                .map(|(sess, sid, route)| {
+                    let probe = Line {
+                        session: sess.clone(),
+                        sid: sid.clone(),
+                        ..Line::default()
+                    };
+                    let who = Self::line_identity(db, &probe);
+                    let subject = Self::line_subject(&probe, who.id, route);
+                    let ok = dev::followed(db, &who, &dev_for_tx).is_ok_and(|device| {
+                        !dev::snd::is_subject_revoked(&device, &subject, Some(&grant_lid))
+                    });
+                    (ok, subject)
+                })
+                .collect();
+            (results, false)
+        });
+        let Ok(still_allowed) = still_allowed else {
+            return;
+        };
+        let payload = serde_json::json!({
+            "type": "sframe_key_grant",
+            "sframe_suite": dev::snd::SFRAME_SUITE_AES_256_GCM_SHA512_128,
+            "stream_id": meta.stream_id,
+            "listener_id": grant.listener_id,
+            "key_epoch": grant.key_epoch,
+            "kid": grant.kid,
+            "req_nonce_b64": grant.req_nonce_b64,
+            "kem_ct_b64": grant.kem_ct_b64,
+            "wrap_iv_b64": grant.wrap_iv_b64,
+            "wrapped_key_b64": grant.wrapped_key_b64,
+            "sig_b64": grant.sig_b64,
+        })
+        .to_string();
+        for ((ws, mut line), (allowed, subject)) in targets.into_iter().zip(still_allowed) {
+            if allowed {
+                let _ = ws.send_with_str(&payload);
+            } else {
+                let before = line.follows.len();
+                line.follows.retain(|d| d != &dev_name);
+                if line.follows.len() != before {
+                    line.keep(&ws);
+                }
+                let _ = ws.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_revoked",
+                        "device": dev_name,
+                        "stream_id": meta.stream_id,
+                        "listener_id": grant.listener_id,
+                        "subject_uid": subject.uid,
+                        "subject_session": subject.session,
+                        "subject_route": subject.route,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    fn handle_sframe_rekey(&self, from: &WebSocket, val: &serde_json::Value) {
+        enum RekeyOutcome {
+            Updated {
+                device: db::Device,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+            },
+            Rejected {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+                error: String,
+            },
+        }
+        let Ok(rekey) = dev::snd::validate_sframe_rekey(val) else {
+            return;
+        };
+        let pub_line = Line::of(from);
+        let stream_id = rekey.stream_id.clone();
+        let req_instance_id = rekey.stream_instance_id.clone();
+        let new_epoch = rekey.key_epoch;
+        let pub_session = pub_line.session.clone();
+        let pub_uid = pub_line.uid;
+        let pub_sid = pub_line.sid.clone();
+        let pub_ns = pub_line.ns.clone();
+        let rotated = transact(&self.state, move |db| {
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+            let probe = Line {
+                session: pub_session,
+                sid: pub_sid.clone(),
+                ..Line::default()
+            };
+            let pub_who = Self::line_identity(db, &probe);
+            if is_guest_id(pub_who.id) || Some(pub_who.id) != pub_uid {
+                return (None, bumped);
+            }
+            let res = dev::snd::find_live_by_stream(db, &stream_id).and_then(|device| {
+                if !dev::snd::is_publisher_socket(
+                    &device,
+                    Some(pub_who.id),
+                    pub_sid.as_deref(),
+                    pub_ns.as_deref(),
+                ) {
+                    return None;
+                }
+                let current = dev::snd::sframe_meta(&device)?;
+                let instance_id = dev::snd::media_stream_instance_id(&device);
+                if let Some(ref want) = req_instance_id
+                    && instance_id.as_deref() != Some(want.as_str())
+                {
+                    return Some(RekeyOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: "stream_instance_id mismatch: stream was replaced".into(),
+                    });
+                }
+                match dev::snd::update_key_epoch(db, &device.name, new_epoch) {
+                    Ok(updated) => Some(RekeyOutcome::Updated {
+                        device,
+                        meta: updated,
+                        instance_id,
+                    }),
+                    Err(err) => Some(RekeyOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: err.to_string(),
+                    }),
+                }
+            });
+            let commit = bumped || matches!(res, Some(RekeyOutcome::Updated { .. }));
+            (res, commit)
+        });
+        let (pub_device, updated, instance_id) = match rotated {
+            Ok(Some(RekeyOutcome::Updated {
+                device,
+                meta,
+                instance_id,
+            })) => (device, meta, instance_id),
+            Ok(Some(RekeyOutcome::Rejected {
+                device,
+                meta,
+                instance_id,
+                error,
+            })) => {
+                let _ = from.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_rekey_ack",
+                        "ok": false,
+                        "device": device,
+                        "stream_id": meta.stream_id,
+                        "stream_instance_id": instance_id,
+                        "key_epoch": meta.key_epoch,
+                        "required_key_epoch": meta.required_key_epoch,
+                        "error": error,
+                    })
+                    .to_string(),
+                );
+                return;
+            }
+            _ => return,
+        };
+        let dev_name = pub_device.name.clone();
+        let ack_msg = serde_json::json!({
+            "type": "sframe_rekey_ack",
+            "ok": true,
+            "device": dev_name,
+            "stream_id": updated.stream_id,
+            "stream_instance_id": instance_id,
+            "key_epoch": updated.key_epoch,
+            "required_key_epoch": updated.required_key_epoch,
+        })
+        .to_string();
+        let all_sockets = self.event_sockets();
+        let mut acked_sender = false;
+        let mut followers: Vec<(WebSocket, Line)> = Vec::new();
+        for ws in all_sockets {
+            let line = Line::of(&ws);
+            if dev::snd::is_publisher_socket(
+                &pub_device,
+                line.uid,
+                line.sid.as_deref(),
+                line.ns.as_deref(),
+            ) {
+                let _ = ws.send_with_str(&ack_msg);
+                if line.route.is_some() && line.route == pub_line.route {
+                    acked_sender = true;
+                }
+            }
+            if line.follows.contains(&dev_name) {
+                followers.push((ws, line));
+            }
+        }
+        if !acked_sender {
+            let _ = from.send_with_str(&ack_msg);
+        }
+        if followers.is_empty() {
+            return;
+        }
+        let check_lines: Vec<(Option<String>, Option<String>, String)> = followers
+            .iter()
+            .map(|(_, l)| {
+                (
+                    l.session.clone(),
+                    l.sid.clone(),
+                    l.route.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let dev_for_tx = dev_name.clone();
+        let allowed_flags = transact(&self.state, move |db| {
+            let results: Vec<(bool, dev::snd::SFrameSubject)> = check_lines
+                .iter()
+                .map(|(sess, sid, route)| {
+                    let probe = Line {
+                        session: sess.clone(),
+                        sid: sid.clone(),
+                        ..Line::default()
+                    };
+                    let who = Self::line_identity(db, &probe);
+                    let subject = Self::line_subject(&probe, who.id, route);
+                    let ok = dev::followed(db, &who, &dev_for_tx).is_ok_and(|device| {
+                        !dev::snd::is_subject_revoked(&device, &subject, None)
+                    });
+                    (ok, subject)
+                })
+                .collect();
+            (results, false)
+        });
+        let Ok(allowed_flags) = allowed_flags else {
+            return;
+        };
+        let rekey_msg = serde_json::json!({
+            "type": "sframe_rekey",
+            "device": dev_name,
+            "stream_id": updated.stream_id,
+            "stream_instance_id": instance_id,
+            "key_epoch": updated.key_epoch,
+            "required_key_epoch": updated.required_key_epoch,
+            "reason": rekey.reason,
+        })
+        .to_string();
+        for ((ws, mut line), (allowed, subject)) in followers.into_iter().zip(allowed_flags) {
+            if allowed {
+                let _ = ws.send_with_str(&rekey_msg);
+            } else {
+                line.follows.retain(|d| d != &dev_name);
+                line.keep(&ws);
+                let _ = ws.send_with_str(
+                    serde_json::json!({
+                        "type": "sframe_revoked",
+                        "device": dev_name,
+                        "stream_id": updated.stream_id,
+                        "subject_uid": subject.uid,
+                        "subject_session": subject.session,
+                        "subject_route": subject.route,
+                    })
+                    .to_string(),
+                );
+            }
+        }
+    }
+    fn handle_sframe_revoke(&self, from: &WebSocket, val: &serde_json::Value) {
+        enum RevokeOutcome {
+            Saved {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+            },
+            Rejected {
+                device: String,
+                meta: dev::snd::SFrameMeta,
+                instance_id: Option<String>,
+                error: String,
+            },
+        }
+        let req_id = val
+            .get("req_id")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|&id| id > 0 && id <= (1u64 << 53) - 1);
+        let send_ack = |mut payload: serde_json::Value| {
+            if let Some(id) = req_id {
+                payload["req_id"] = serde_json::json!(id);
+            }
+            let _ = from.send_with_str(payload.to_string());
+        };
+        let revoke = match dev::snd::validate_sframe_revoke(val) {
+            Ok(revoke) if revoke.subject.has_authoritative_subject() => revoke,
+            Ok(_) => {
+                send_ack(serde_json::json!({
+                    "type": "sframe_revoke_ack",
+                    "ok": false,
+                    "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                    "error": "sframe_revoke requires an authoritative subject identifier (subject_uid, subject_session, or subject_route)",
+                }));
+                return;
+            }
+            Err(err) => {
+                send_ack(serde_json::json!({
+                    "type": "sframe_revoke_ack",
+                    "ok": false,
+                    "stream_id": val.get("stream_id").and_then(serde_json::Value::as_str),
+                    "error": err.to_string(),
+                }));
+                return;
+            }
+        };
+        let pub_line = Line::of(from);
+        let stream_id = revoke.stream_id.clone();
+        let req_instance_id = revoke.stream_instance_id.clone();
+        let rule = revoke.subject.clone();
+        let pub_session = pub_line.session.clone();
+        let pub_uid = pub_line.uid;
+        let pub_sid = pub_line.sid.clone();
+        let pub_ns = pub_line.ns.clone();
+        let saved = transact(&self.state, move |db| {
+            let (_, bumped) = dev::snd::reconcile_acl_fingerprints_with_dirty(db);
+            let probe = Line {
+                session: pub_session,
+                sid: pub_sid.clone(),
+                ..Line::default()
+            };
+            let pub_who = Self::line_identity(db, &probe);
+            if is_guest_id(pub_who.id) || Some(pub_who.id) != pub_uid {
+                return (None, bumped);
+            }
+            let out = dev::snd::find_live_by_stream(db, &stream_id).and_then(|device| {
+                if !dev::snd::is_publisher_socket(
+                    &device,
+                    Some(pub_who.id),
+                    pub_sid.as_deref(),
+                    pub_ns.as_deref(),
+                ) {
+                    return None;
+                }
+                let current = dev::snd::sframe_meta(&device)?;
+                let instance_id = dev::snd::media_stream_instance_id(&device);
+                if let Some(ref want) = req_instance_id
+                    && instance_id.as_deref() != Some(want.as_str())
+                {
+                    return Some(RevokeOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: "stream_instance_id mismatch: stream was replaced".into(),
+                    });
+                }
+                match dev::snd::revoke_subject(db, &device.name, rule.clone()) {
+                    Ok(updated) => Some(RevokeOutcome::Saved {
+                        device: device.name,
+                        meta: updated,
+                        instance_id,
+                    }),
+                    Err(err) => Some(RevokeOutcome::Rejected {
+                        device: device.name,
+                        meta: current,
+                        instance_id,
+                        error: err.to_string(),
+                    }),
+                }
+            });
+            let commit = bumped || matches!(out, Some(RevokeOutcome::Saved { .. }));
+            (out, commit)
+        });
+        let (dev_name, updated, instance_id) = match saved {
+            Ok(Some(RevokeOutcome::Saved {
+                device,
+                meta,
+                instance_id,
+            })) => (device, meta, instance_id),
+            Ok(Some(RevokeOutcome::Rejected {
+                device,
+                meta,
+                instance_id,
+                error,
+            })) => {
+                send_ack(serde_json::json!({
+                    "type": "sframe_revoke_ack",
+                    "ok": false,
+                    "device": device,
+                    "stream_id": meta.stream_id,
+                    "stream_instance_id": instance_id,
+                    "key_epoch": meta.key_epoch,
+                    "required_key_epoch": meta.required_key_epoch,
+                    "error": error,
+                }));
+                return;
+            }
+            _ => return,
+        };
+        send_ack(serde_json::json!({
+            "type": "sframe_revoke_ack",
+            "ok": true,
+            "device": dev_name,
+            "stream_id": updated.stream_id,
+            "stream_instance_id": instance_id,
+            "key_epoch": updated.key_epoch,
+            "required_key_epoch": updated.required_key_epoch,
+        }));
+        let sockets: Vec<(WebSocket, Line)> = self
+            .event_sockets()
+            .into_iter()
+            .map(|ws| {
+                let line = Line::of(&ws);
+                (ws, line)
+            })
+            .collect();
+        let check_lines: Vec<(Option<String>, Option<String>, String)> = sockets
+            .iter()
+            .map(|(_, l)| {
+                (
+                    l.session.clone(),
+                    l.sid.clone(),
+                    l.route.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let rule_for_tx = revoke.subject.clone();
+        let matched = transact(&self.state, move |db| {
+            let results: Vec<(bool, dev::snd::SFrameSubject)> = check_lines
+                .iter()
+                .map(|(sess, sid, route)| {
+                    let probe = Line {
+                        session: sess.clone(),
+                        sid: sid.clone(),
+                        ..Line::default()
+                    };
+                    let who = Self::line_identity(db, &probe);
+                    let subject = Self::line_subject(&probe, who.id, route);
+                    let hit = dev::snd::revocation_matches(&rule_for_tx, &subject, None);
+                    (hit, subject)
+                })
+                .collect();
+            (results, false)
+        });
+        let Ok(matched) = matched else {
+            return;
+        };
+        for ((ws, mut line), (hit, subject)) in sockets.into_iter().zip(matched) {
+            if !hit {
+                continue;
+            }
+            let was_following = line.follows.contains(&dev_name);
+            let same_publisher_socket = line.route.is_some() && line.route == pub_line.route;
+            if same_publisher_socket && !was_following {
+                continue;
+            }
+            if was_following {
+                line.follows.retain(|d| d != &dev_name);
+                line.keep(&ws);
+            }
+            let _ = ws.send_with_str(
+                serde_json::json!({
+                    "type": "sframe_revoked",
+                    "device": dev_name,
+                    "stream_id": updated.stream_id,
+                    "listener_id": revoke.subject.listener_id,
+                    "subject_uid": subject.uid,
+                    "subject_session": subject.session,
+                    "subject_route": subject.route,
+                })
+                .to_string(),
+            );
+        }
     }
     /// Run the alarm soon if a transaction left garbage or a deadline; it reschedules itself.
     async fn schedule(&self) -> Result<()> {
@@ -667,7 +1589,7 @@ impl OsAuthority {
         if self.ready.get() {
             return Ok(());
         }
-        crate::system::configure(&self.env)?;
+        crate::system::configure(&self.env).await?;
         db::create(&self.state.storage().sql())?;
         let is_secondary = secondary_sysroot.is_some()
             || transact(&self.state, |db| (db.meta("sysroot_id").is_some(), false))?;
@@ -693,6 +1615,7 @@ impl OsAuthority {
         transact(&self.state, |db| {
             dev::ensure(db);
             ensure_srv_and_groups(db);
+            ensure_user_pqc_prior_keys_table(db);
             crate::sys::ensure(db);
             ((), true)
         })?;
@@ -739,9 +1662,9 @@ impl OsAuthority {
         if bucket.head(MARKER).await?.is_some() {
             return Err(Error::RustError("Permission catalog is missing for an initialized bucket; restore Durable Object storage instead of starting over".into()));
         }
-        let password = self.env.secret("ADMIN_PASSWORD")?.to_string();
-        let salt = auth::random_token();
-        let hash = auth::hash(&password, &salt, &self.env).await?;
+        // Require ADMIN_PASSWORD secret to be configured for one-time /api/cloud-auth/bootstrap-root.
+        let _ = self.env.secret("ADMIN_PASSWORD")?.to_string();
+        let now = auth::now();
         transact(&self.state, move |db| {
             if db.meta("bootstrap_pending").is_none() || !db.is_empty() {
                 return ((), false);
@@ -755,10 +1678,13 @@ impl OsAuthority {
                     groups: BTreeSet::from([0]),
                     home: "/root".into(),
                     locked: false,
-                    salt,
-                    hash,
+                    salt: String::new(),
+                    hash: String::new(),
                 },
             );
+            // Root starts in un-bootstrapped keyless state until client-side
+            // POST /api/cloud-auth/bootstrap-root enrolls its ML-DSA-87 / ML-KEM-1024 keys.
+            db.init_keyless_pqc_user(0, auth::ROOT_USER_ID, now);
             db.run("DELETE FROM meta WHERE k = 'bootstrap_pending'", vec![]);
             // Who is signed out is guest, a real account that cannot sign in, as nobody is on
             // Linux; the accounts guests make are in its group, with homes in /guest, which
@@ -821,6 +1747,10 @@ struct Line {
     ns: Option<String>,
     #[serde(default)]
     follows: Vec<String>,
+    /// Opaque 32-hex per-connection tag used to route `sframe_key_grant` back strictly
+    /// to the requesting `/api/events` socket without exposing session hashes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
 }
 impl Line {
     fn of(ws: &WebSocket) -> Self {
@@ -888,5 +1818,26 @@ mod generation_tests {
             fence_secondary(&mut db, id, &new, false),
             Err(abi::Errno::ESTALE)
         );
+    }
+
+    #[test]
+    fn events_line_hibernation_attachment_stays_compact_with_route_id() {
+        let line = Line {
+            session: Some("a".repeat(64)),
+            uid: Some(1001),
+            sid: Some("b".repeat(64)),
+            ns: Some("user:1001".into()),
+            follows: vec!["/dev/snd/alice".into(), "/dev/snd/bob".into()],
+            route: Some("0123456789abcdef0123456789abcdef".into()),
+        };
+        let encoded = serde_json::to_vec(&line).unwrap();
+        assert!(
+            encoded.len() < 512,
+            "Line hibernation attachment must stay < 512 B, got {} B",
+            encoded.len()
+        );
+        // Legacy attachments without `route` still deserialize cleanly.
+        let legacy: Line = serde_json::from_str(r#"{"session":null,"follows":[]}"#).unwrap();
+        assert_eq!(legacy.route, None);
     }
 }

@@ -13,7 +13,7 @@ pub mod kdf;
 
 use crate::af::{AfHash, DEFAULT_AF_STRIPES, af_merge, af_split, af_split_len};
 use crate::cipher::{
-    CIPHER_AES_XTS_PLAIN64, KEYSLOT_SECTOR_SIZE, XTS_AES128_KEY_LEN, XTS_AES256_KEY_LEN, XtsCipher,
+    CIPHER_AES_XTS_PLAIN64, KEYSLOT_SECTOR_SIZE, XTS_AES256_KEY_LEN, XtsCipher,
 };
 use crate::header::{
     BinaryHeader, COMPACT_DATA_OFFSET, COMPACT_DEVICE_THRESHOLD, COMPACT_KEYSLOTS_SIZE,
@@ -28,7 +28,7 @@ pub use crate::header::{
 };
 use crate::kdf::{
     DEFAULT_DIGEST_ITERATIONS, DEFAULT_SALT_LEN, KdfLimits, KdfParams, KdfUnlockBudget,
-    SHA256_DIGEST_LEN, compute_pbkdf2_digest, derive_key, validate_pbkdf2_hash,
+    SHA512_DIGEST_LEN, compute_pbkdf2_digest, derive_key, validate_pbkdf2_hash,
     verify_pbkdf2_digest,
 };
 use base64::Engine;
@@ -113,22 +113,22 @@ impl fmt::Debug for VolumeKey {
 }
 
 impl VolumeKey {
-    /// Wrap raw volume key bytes in a zeroizing container.
+    /// Wrap raw 64-byte AES-256-XTS volume key bytes in a zeroizing container.
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, Luks2Error> {
-        if !matches!(bytes.len(), XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
+        if bytes.len() != XTS_AES256_KEY_LEN {
             return Err(Luks2Error::InvalidArgument(format!(
-                "invalid volume key length {} bytes (expected 32 or 64)",
+                "invalid volume key length {} bytes (expected 64 for 512-bit AES-256-XTS)",
                 bytes.len()
             )));
         }
         Ok(Self(Zeroizing::new(bytes)))
     }
 
-    /// Generate a fresh random volume key of `len` bytes (`32` or `64`).
+    /// Generate a fresh random 64-byte AES-256-XTS volume key.
     pub fn generate(len: usize) -> Result<Self, Luks2Error> {
-        if !matches!(len, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
+        if len != XTS_AES256_KEY_LEN {
             return Err(Luks2Error::InvalidArgument(format!(
-                "invalid volume key length {len} bytes (expected 32 or 64)"
+                "invalid volume key length {len} bytes (expected 64 for 512-bit AES-256-XTS)"
             )));
         }
         let mut buf = Zeroizing::new(vec![0u8; len]);
@@ -142,7 +142,7 @@ impl VolumeKey {
         &self.0
     }
 
-    /// Key length in bytes (`32` or `64`).
+    /// Key length in bytes (`64`).
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -152,7 +152,7 @@ impl VolumeKey {
         self.0.is_empty()
     }
 
-    /// Key length in bits (`256` or `512`).
+    /// Key length in bits (`512`).
     pub fn bits(&self) -> u32 {
         (self.0.len() * 8) as u32
     }
@@ -241,7 +241,7 @@ pub struct FormatOptions {
     pub uuid: Option<String>,
     /// Cipher string (default `"aes-xts-plain64"`).
     pub cipher: String,
-    /// Total XTS key size in bits (`512` default = AES-256-XTS, or `256` = AES-128-XTS).
+    /// Total XTS key size in bits (strictly `512` = AES-256-XTS).
     pub key_bits: u32,
     /// Data segment sector size in bytes (`512` default or `4096`).
     pub sector_size: u32,
@@ -315,10 +315,9 @@ impl FormatOptions {
         }
         let key_size = match self.key_bits {
             512 => XTS_AES256_KEY_LEN,
-            256 => XTS_AES128_KEY_LEN,
             other => {
-                return Err(Luks2Error::InvalidArgument(format!(
-                    "unsupported key_bits {other} (expected 512 or 256)"
+                return Err(Luks2Error::Unsupported(format!(
+                    "unsupported key_bits {other} (only 512-bit AES-256-XTS is supported)"
                 )));
             }
         };
@@ -443,7 +442,6 @@ pub fn format_to_writer<W: Write + Seek>(
     let (keyslots_size, data_offset) = opts.validate()?;
     let key_size = match opts.key_bits {
         512 => XTS_AES256_KEY_LEN,
-        256 => XTS_AES128_KEY_LEN,
         _ => unreachable!("validated by FormatOptions::validate"),
     };
     let limits = KdfLimits::default();
@@ -482,9 +480,9 @@ pub fn format_to_writer<W: Write + Seek>(
     fill_random(&mut kdf_salt)?;
     fill_random(&mut digest_salt)?;
 
-    // Derive KEK from passphrase, AF-split volume key, and encrypt keyslot 0 area in 512 B sectors.
+    // Derive KEK from passphrase, AF-split volume key (SHA-512), and encrypt keyslot 0 area in 512 B sectors.
     let area_key = derive_key(passphrase, &kdf_salt, &opts.kdf, key_size, &limits)?;
-    let af_buf = af_split(volume_key.as_bytes(), DEFAULT_AF_STRIPES, AfHash::Sha256)?;
+    let af_buf = af_split(volume_key.as_bytes(), DEFAULT_AF_STRIPES, AfHash::Sha512)?;
     let enc_len = round_up_sector(af_buf.len() as u64, KEYSLOT_SECTOR_SIZE as u64)? as usize;
     let mut encrypted_area = Zeroizing::new(vec![0u8; enc_len]);
     encrypted_area[..af_buf.len()].copy_from_slice(&af_buf);
@@ -492,13 +490,13 @@ pub fn format_to_writer<W: Write + Seek>(
     let area_cipher = XtsCipher::new(&opts.cipher, &area_key)?;
     area_cipher.encrypt_area(0, 0, KEYSLOT_SECTOR_SIZE, &mut encrypted_area)?;
 
-    // Compute PBKDF2-HMAC-SHA256 digest of volume key.
+    // Compute PBKDF2-HMAC-SHA512 digest of volume key (64 bytes, matching `cryptsetup --hash sha512`).
     let digest_bytes = compute_pbkdf2_digest(
         volume_key.as_bytes(),
         &digest_salt,
-        "sha256",
+        "sha512",
         opts.digest_iterations,
-        SHA256_DIGEST_LEN,
+        SHA512_DIGEST_LEN,
         &limits,
     )?;
 
@@ -544,7 +542,7 @@ pub fn format_to_writer<W: Write + Seek>(
             digest_type: "pbkdf2".to_string(),
             keyslots: vec!["0".to_string()],
             segments: vec!["0".to_string()],
-            hash: "sha256".to_string(),
+            hash: "sha512".to_string(),
             iterations: opts.digest_iterations,
             salt: BASE64.encode(digest_salt),
             digest: BASE64.encode(digest_bytes.as_slice()),
@@ -1008,7 +1006,7 @@ mod tests {
             label: "test-vol".into(),
             subsystem: "os-luks2".into(),
             kdf: KdfParams::Pbkdf2 {
-                hash: "sha256".into(),
+                hash: "sha512".into(),
                 iterations: 1000,
             },
             digest_iterations: 1000,
@@ -1502,7 +1500,7 @@ mod tests {
             let af_buf = af_split(
                 formatted.volume_key.as_bytes(),
                 DEFAULT_AF_STRIPES,
-                AfHash::Sha256,
+                AfHash::Sha512,
             )
             .unwrap();
             let enc_len =
@@ -1542,7 +1540,7 @@ mod tests {
         );
 
         let s2_kdf = KdfParams::Pbkdf2 {
-            hash: "sha256".into(),
+            hash: "sha512".into(),
             iterations: 500,
         };
         let s2_salt = [0x22u8; 32];
@@ -1632,13 +1630,15 @@ mod tests {
     #[test]
     fn root_reexported_support_validators_accept_valid_and_reject_unsupported_metadata() {
         let mut raw = vec![0u8; 2 * 1024 * 1024];
-        let mut opts = FormatOptions::default();
-        opts.device_size = Some(raw.len() as u64);
-        opts.kdf = KdfParams::Pbkdf2 {
-            hash: "sha256".into(),
-            iterations: 1000,
+        let opts = FormatOptions {
+            device_size: Some(raw.len() as u64),
+            kdf: KdfParams::Pbkdf2 {
+                hash: "sha512".into(),
+                iterations: 1000,
+            },
+            digest_iterations: 100,
+            ..Default::default()
         };
-        opts.digest_iterations = 100;
         format_to_writer(&mut Cursor::new(&mut raw), b"valid-pass", &opts).unwrap();
 
         let info = inspect_from_reader(&mut Cursor::new(&raw)).unwrap();
@@ -1663,5 +1663,143 @@ mod tests {
             validate_keyslot_support("0", &bad_ks),
             Err(Luks2Error::Unsupported(_))
         ));
+
+        // AES-128-XTS keyslot key_size or area.key_size (32 bytes) -> Unsupported.
+        let mut bad_key_sz = info.metadata.keyslots["0"].clone();
+        bad_key_sz.key_size = 32;
+        assert!(matches!(
+            validate_keyslot_support("0", &bad_key_sz),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        let mut bad_area_sz = info.metadata.keyslots["0"].clone();
+        bad_area_sz.area.key_size = Some(32);
+        assert!(matches!(
+            validate_keyslot_support("0", &bad_area_sz),
+            Err(Luks2Error::Unsupported(_))
+        ));
+
+        // SHA-256 AF hash or PBKDF2 KDF hash -> Unsupported.
+        let mut bad_af = info.metadata.keyslots["0"].clone();
+        bad_af.af.as_mut().unwrap().hash = "sha256".into();
+        assert!(matches!(
+            validate_keyslot_support("0", &bad_af),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        let mut bad_kdf = info.metadata.keyslots["0"].clone();
+        bad_kdf.kdf = Some(KeyslotKdf::Pbkdf2 {
+            hash: "sha256".into(),
+            iterations: 1000,
+            salt: BASE64.encode([0x11u8; 32]),
+        });
+        assert!(matches!(
+            validate_keyslot_support("0", &bad_kdf),
+            Err(Luks2Error::Unsupported(_))
+        ));
+
+        // SHA-256 volume-key digest -> validate_metadata_support returns Unsupported.
+        let mut bad_dig = info.metadata.clone();
+        bad_dig.digests.get_mut("0").unwrap().hash = "sha256".into();
+        assert!(matches!(
+            validate_metadata_support(&bad_dig),
+            Err(Luks2Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn enforces_aes256_xts_and_sha512_on_format_and_open_while_accepting_sha512_header_csum() {
+        // 1. FormatOptions rejects AES-128-XTS (256-bit) and PBKDF2-SHA256 cleanly.
+        let aes128_opts = FormatOptions {
+            key_bits: 256,
+            ..fast_pbkdf2_opts(2 * 1024 * 1024)
+        };
+        assert!(matches!(
+            aes128_opts.validate(),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        let mut dummy = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        assert!(matches!(
+            format_to_writer(&mut dummy, b"pass", &aes128_opts),
+            Err(Luks2Error::Unsupported(_))
+        ));
+
+        let sha256_kdf_opts = FormatOptions {
+            kdf: KdfParams::Pbkdf2 {
+                hash: "sha256".into(),
+                iterations: 1000,
+            },
+            ..fast_pbkdf2_opts(2 * 1024 * 1024)
+        };
+        assert!(matches!(
+            sha256_kdf_opts.validate(),
+            Err(Luks2Error::Unsupported(_))
+        ));
+        assert!(matches!(
+            format_to_writer(&mut dummy, b"pass", &sha256_kdf_opts),
+            Err(Luks2Error::Unsupported(_))
+        ));
+
+        // 2. VolumeKey strictly requires 64 bytes (rejects 32-byte AES-128 key).
+        assert!(matches!(
+            VolumeKey::from_bytes(vec![0xaa; 32]),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            VolumeKey::generate(32),
+            Err(Luks2Error::InvalidArgument(_))
+        ));
+
+        // 3. Valid container emits binary header csum_alg="sha256", af.hash="sha512",
+        //    digest.hash="sha512" (64B), and also reads cleanly when binary header uses "sha512".
+        let mut backing = Cursor::new(vec![0u8; 2 * 1024 * 1024]);
+        let formatted = format_to_writer(
+            &mut backing,
+            b"hardened-pass",
+            &fast_pbkdf2_opts(2 * 1024 * 1024),
+        )
+        .unwrap();
+        let raw = backing.into_inner();
+        assert_eq!(formatted.info.keyslots[0].af_hash, "sha512");
+        assert_eq!(formatted.info.metadata.digests["0"].hash, "sha512");
+        assert_eq!(
+            formatted.info.metadata.digests["0"].decode_digest().unwrap().len(),
+            SHA512_DIGEST_LEN
+        );
+
+        let mut pri_bin = BinaryHeader::parse_raw(
+            raw[..LUKS2_BIN_HDR_LEN].try_into().unwrap(),
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(pri_bin.csum_alg, ChecksumAlg::Sha256);
+
+        // Re-sign both headers using SHA-512 binary header checksum -> must still open cleanly!
+        let mut sha512_csum_raw = raw.clone();
+        let mut sec_bin = BinaryHeader::parse_raw(
+            raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize + LUKS2_BIN_HDR_LEN]
+                .try_into()
+                .unwrap(),
+            true,
+            DEFAULT_HDR_SIZE,
+        )
+        .unwrap();
+        pri_bin.csum_alg = ChecksumAlg::Sha512;
+        sec_bin.csum_alg = ChecksumAlg::Sha512;
+        let pb = pri_bin
+            .serialize_with_json(formatted.info.raw_json.as_bytes())
+            .unwrap();
+        let sb = sec_bin
+            .serialize_with_json(formatted.info.raw_json.as_bytes())
+            .unwrap();
+        sha512_csum_raw[..DEFAULT_HDR_SIZE as usize].copy_from_slice(&pb);
+        sha512_csum_raw[DEFAULT_HDR_SIZE as usize..DEFAULT_HDR_SIZE as usize * 2]
+            .copy_from_slice(&sb);
+        let u = open_from_reader(
+            &mut Cursor::new(sha512_csum_raw),
+            b"hardened-pass",
+            &KdfLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(u.volume_key.as_bytes(), formatted.volume_key.as_bytes());
     }
 }

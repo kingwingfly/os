@@ -1,9 +1,30 @@
-import { verifyRelease, refreshOnlineTrustRoot } from './release.js';
+import { verifyRelease, refreshOnlineTrustRoot, decodeBase64UrlStrict } from './release.js';
 import { installSelectMenus } from './select-menu.js';
 import { inspectFaststart } from './faststart.mjs';
 import { uploadFile, Cancelled } from './upload.mjs';
-import { exec, closeConsole, grantConsole, revokeConsole, attachConsole, loginSession, configureSeatSharing, configureLoginServices, startLoginServices, signalLoginServices, endLoginSession, restartLoginSession, rebootMachine, machineInit, seatStatus, setSeatActive, bootStatus, bootMenuInspect, closeCleanRoot, cloudStatus, cloudSignInKernel, cloudSignOutKernel, revokeCloudTokensOnly, attachCloudSysroot, overlayDebugState } from './kernel/page.js';
-import { kernelCall, kernelPort } from './kernel/protocol.js';
+import { exec, closeConsole, grantConsole, revokeConsole, attachConsole, loginSession, configureSeatSharing, configureLoginServices, startLoginServices, signalLoginServices, endLoginSession, restartLoginSession, rebootMachine, machineInit, seatStatus, setSeatActive, bootStatus, bootMenuInspect, closeCleanRoot, cloudStatus, cloudSignInKernel, cloudSignOutKernel, revokeCloudTokensOnly, attachCloudSysroot, overlayDebugState, installDefaultMountSasConfirm, dismissMountSasDialogs } from './kernel/page.js';
+import { kernelCall, kernelPort, vaultStatus, vaultLock } from './kernel/protocol.js';
+import {
+  pqcCloudStatus,
+  pqcCloudLogin,
+  pqcCloudRegister,
+  pqcBootstrapRoot,
+  pqcSudo,
+  pqcEnrollVault,
+  pqcUnlockVault,
+  pqcLockVault,
+  pqcWipeVaultOnLogout,
+  pqcRecoverPassword,
+  pqcChangePassword,
+  pqcRotateIdentity,
+  pqcGenerateSaKeypair,
+  pqcSignSaJwt,
+  restoreVaultOnReload,
+  setStrictVolatileMode,
+  isStrictVolatileMode,
+  handleVaultSessionInvalidatedEvent,
+} from './pqc-auth-client.js';
+import { promptRootBootstrapCredentials, showOneTimeSecretDialog, dismissOneTimeSecretDialogs } from './pqc-bootstrap-modal.js';
 import { installConsoleSharing } from './console-sharing.js';
 import { executionSupport } from './kernel/capabilities.js';
 import { installLocalFiles } from './local-files.js';
@@ -13,6 +34,7 @@ import { installStage0BootMenu } from './stage0-menu.js';
 
 installLocalFiles();
 installStage0BootMenu();
+installDefaultMountSasConfirm();
 
 const changed = (reason = null) => window.dispatchEvent(new CustomEvent('os:changed', { detail: reason }));
 
@@ -21,6 +43,13 @@ const desktopBridge = installDesktopCompatBridge({
   onChanged: () => changed(),
   onCloudSignIn: (username, password, scope) => cloudSignIn(username, password, scope),
   onCloudSignOut: () => cloudSignOut(),
+  onCreateSaKey: (action, ctx) => handleCreateSaKey(action, ctx),
+  onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
+  onVaultAction: action => handleVaultAction(action),
+  onLoginChanged: () => {
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+  },
 });
 
 const DEFAULT_CONFIG = {
@@ -112,17 +141,498 @@ function validateExplicitCloudScope(scope) {
   return scope;
 }
 
-async function cloudSignIn(username, password, scope) {
+// Codex H1: Locally generated Service Account private keys held transiently on the host page
+// strictly bound to `(initiatingUserId, initiatingCloudUid, initiatingCloudUser, initiatingLoginEpoch, key_request_id)`.
+// NEVER transmitted to the server or Settings process; displayed ONLY after `/dev/cloud-ctl`
+// registration succeeds AND the initiating account still matches; discarded/zeroed immediately on
+// failure, account switch, sign-out, poweroff, or TTL expiry.
+const pendingSaKeys = new Map();
+const PENDING_SA_KEY_TTL_MS = 60 * 1000;
+
+function zeroizeStashedSaKey(entry) {
+  if (!entry) return;
+  if (entry.timer != null) {
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+  if (entry.private_jwk && typeof entry.private_jwk === 'object') {
+    entry.private_jwk.priv = '';
+    entry.private_jwk = null;
+  }
+  entry.kem_seed_b64 = '';
+}
+
+let saKeyPurgeEpoch = 0;
+
+function purgeAllPendingSaKeys({ closeDisplayedSecrets = true } = {}) {
+  saKeyPurgeEpoch += 1;
+  for (const entry of pendingSaKeys.values()) {
+    zeroizeStashedSaKey(entry);
+  }
+  pendingSaKeys.clear();
+  if (closeDisplayedSecrets) {
+    // Codex H1: Never let a displayed one-time SA private key dialog survive account switch,
+    // lock, logout, or poweroff (also revokes any pending download blob URLs & clears DOM text).
+    dismissOneTimeSecretDialogs({ kinds: ['sa-key'] });
+  }
+}
+
+async function handleCreateSaKey(action, ctx = {}) {
+  const startPurgeEpoch = saKeyPurgeEpoch;
+  const orgSlug = String(action?.org_slug || '').trim();
+  const saId = String(action?.sa_id || '').trim();
+  if (!orgSlug || !saId) throw new Error('Organization and service account slug are required.');
+
+  const [kernelCloud, authStatus] = await Promise.all([
+    cloudStatus().catch(() => null),
+    pqcCloudStatus({ origin: location.origin }).catch(() => null),
+  ]);
+  if (!kernelCloud?.signed_in || !authStatus?.signed_in) {
+    throw new Error('Sign in to Cloud before creating a Service Account key.');
+  }
+  if (
+    typeof authStatus.uid === 'number'
+    && typeof kernelCloud.cloud_uid === 'number'
+    && authStatus.uid !== kernelCloud.cloud_uid
+  ) {
+    throw new Error('Cloud account changed; refresh Settings and try again.');
+  }
+
+  // Generate ML-DSA-87 + ML-KEM-1024 keypair purely locally (ZERO network fetch here!).
+  const kp = await pqcGenerateSaKeypair();
+  const keyRequestId = globalThis.crypto?.randomUUID?.()
+    ?? `sak-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+  const entry = {
+    key_request_id: keyRequestId,
+    org_slug: orgSlug,
+    sa_id: saId,
+    kid: kp.kid,
+    private_jwk: kp.private_jwk,
+    kem_public_key_b64: kp.kem_public_key_b64,
+    kem_seed_b64: kp.kem_seed_b64,
+    initiatingUserId: typeof authStatus.user_id === 'string' ? authStatus.user_id : null,
+    initiatingCloudUid: typeof kernelCloud.cloud_uid === 'number' ? kernelCloud.cloud_uid : authStatus.uid,
+    initiatingCloudUser: String(kernelCloud.cloud_user || authStatus.cloud_user || ''),
+    initiatingLocalUid: typeof kernelCloud.local_uid === 'number' ? kernelCloud.local_uid : null,
+    initiatingLoginEpoch: typeof (typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch) === 'number'
+      ? (typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch)
+      : null,
+    timer: null,
+  };
+  if (saKeyPurgeEpoch !== startPurgeEpoch) {
+    zeroizeStashedSaKey(entry);
+    throw Object.assign(
+      new Error('Vault locked or session changed while generating Service Account key.'),
+      { errno: 'ECANCELED' },
+    );
+  }
+  entry.timer = setTimeout(() => {
+    const cur = pendingSaKeys.get(keyRequestId);
+    if (cur === entry) {
+      pendingSaKeys.delete(keyRequestId);
+      zeroizeStashedSaKey(entry);
+    }
+  }, PENDING_SA_KEY_TTL_MS);
+  pendingSaKeys.set(keyRequestId, entry);
+
+  // Return ONLY public key material back to Settings so `bin/settings.rs` submits registration
+  // through its scoped `/dev/cloud-ctl` path (preserving read-only & org restrictions!).
+  return {
+    key_request_id: keyRequestId,
+    kid: kp.kid,
+    public_jwk_json: JSON.stringify(kp.public_jwk),
+    kem_public_key_b64: kp.kem_public_key_b64,
+  };
+}
+
+async function handleFinalizeSaKey(action, ctx = {}) {
+  const keyRequestId = String(action?.key_request_id || '').trim();
+  const stashed = pendingSaKeys.get(keyRequestId) ?? null;
+
+  if (!action?.committed) {
+    if (stashed) {
+      pendingSaKeys.delete(keyRequestId);
+      zeroizeStashedSaKey(stashed);
+    }
+    return {
+      status: 'error',
+      errno: 'EACCES',
+      detail: String(action?.error || 'Service account key registration failed.'),
+    };
+  }
+  if (!stashed || stashed.kid !== action?.kid || stashed.finalizing) {
+    if (stashed && !stashed.finalizing) {
+      pendingSaKeys.delete(keyRequestId);
+      zeroizeStashedSaKey(stashed);
+    }
+    return {
+      status: 'error',
+      errno: 'ESTALE',
+      detail: 'Pending Service Account key expired or mismatched; private key was discarded.',
+    };
+  }
+  // Codex H1: Keep `stashed` INSIDE the purgeable `pendingSaKeys` map across the async status
+  // awaits (guarded against duplicate calls by `stashed.finalizing`), so a vault lock / sign-out
+  // during the awaits purges & zeroizes it and prevents the private-key dialog from rendering!
+  stashed.finalizing = true;
+
+  try {
+    const readLoginEpoch = () => (
+      typeof ctx.getLoginEpoch === 'function' ? ctx.getLoginEpoch() : ctx.loginEpoch
+    );
+    if (typeof ctx.sessionStale === 'function' && ctx.sessionStale()) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+    if (stashed.initiatingLoginEpoch !== null && readLoginEpoch() !== stashed.initiatingLoginEpoch) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+
+    // Re-verify initiating account STILL matches both kernel cloud state and browser auth state.
+    const [kernelCloud, authStatus] = await Promise.all([
+      cloudStatus().catch(() => null),
+      pqcCloudStatus({ origin: location.origin }).catch(() => null),
+    ]);
+    // Codex H1: Re-check that `stashed` is STILL present in `pendingSaKeys` (was NOT purged by a
+    // vault lock, logout, or TTL timeout during the status awaits!), AND re-check BOTH
+    // `sessionStale()` AND live `loginEpoch` immediately BEFORE removing it and showing the dialog!
+    if (pendingSaKeys.get(keyRequestId) !== stashed) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+    if (typeof ctx.sessionStale === 'function' && ctx.sessionStale()) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+    if (stashed.initiatingLoginEpoch !== null && readLoginEpoch() !== stashed.initiatingLoginEpoch) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+    const sameKernel = Boolean(
+      kernelCloud?.signed_in
+      && kernelCloud.cloud_uid === stashed.initiatingCloudUid
+      && String(kernelCloud.cloud_user || '') === stashed.initiatingCloudUser
+      && (stashed.initiatingLocalUid === null || kernelCloud.local_uid === stashed.initiatingLocalUid),
+    );
+    const sameAuth = Boolean(
+      authStatus?.signed_in
+      && authStatus.uid === stashed.initiatingCloudUid
+      && (stashed.initiatingUserId === null || authStatus.user_id === stashed.initiatingUserId),
+    );
+    if (!sameKernel || !sameAuth) {
+      return { status: 'canceled', errno: 'ECANCELED' };
+    }
+
+    pendingSaKeys.delete(keyRequestId);
+    const clientSecretDoc = JSON.stringify({
+      org_slug: stashed.org_slug,
+      service_account: stashed.sa_id,
+      kid: stashed.kid,
+      private_jwk: stashed.private_jwk,
+      kem_public_key_b64: stashed.kem_public_key_b64,
+      kem_seed_b64: stashed.kem_seed_b64,
+    }, null, 2);
+    void showOneTimeSecretDialog({
+      kind: 'sa-key',
+      title: `Service Account PQC Key (${stashed.sa_id})`,
+      subtitle: 'Generated locally in your browser (ML-DSA-87 + ML-KEM-1024) and registered via scoped /dev/cloud-ctl. Only public keys were uploaded. Save this private key bundle now — it will not be shown again.',
+      secretText: clientSecretDoc,
+      filename: `${stashed.org_slug}-${stashed.sa_id}-${stashed.kid.slice(0, 12)}.pqc-sa-key.json`,
+      requireAck: false,
+    });
+    return {
+      status: 'action_done',
+      notice: `Created ML-DSA-87 + ML-KEM-1024 key ${stashed.kid.slice(0, 16)}… for ${stashed.sa_id} (save private key from dialog).`,
+    };
+  } finally {
+    if (pendingSaKeys.get(keyRequestId) === stashed) {
+      pendingSaKeys.delete(keyRequestId);
+    }
+    zeroizeStashedSaKey(stashed);
+  }
+}
+
+async function handleSessionRotated({ detachOnly = false, expectedUserId = null, response = null } = {}) {
+  let st;
+  try {
+    st = await cloudStatus();
+  } catch (err) {
+    // Codex M4: If reading kernel cloudStatus() fails, DO NOT silently skip detach & report
+    // refreshed credentials! Detach defensively and throw!
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    cloudSignedIn = false;
+    desktopBridge.mediaBroker.setCloudSignedIn(false);
+    const detached = await cloudSignOutKernel().catch(() => ({ signed_in: false }));
+    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
+    changed();
+    throw err;
+  }
+  if (!st?.signed_in) return;
+  if (detachOnly) {
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    cloudSignedIn = false;
+    desktopBridge.mediaBroker.setCloudSignedIn(false);
+    const detached = await cloudSignOutKernel().catch(() => ({ signed_in: false }));
+    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
+    changed();
+    return;
+  }
+  try {
+    // Codex M4: Verify the cookie holder's `user_id` matches the rotation response's `user_id`
+    // AND the attached kernel's cloud account before re-attaching credentials (detach & fail on mismatch!).
+    const targetUserId = (typeof response?.user_id === 'string' && response.user_id.trim())
+      || (typeof expectedUserId === 'string' && expectedUserId.trim())
+      || null;
+    if (!targetUserId) {
+      throw new Error('Rotation response omitted authoritative user_id.');
+    }
+    const authSt = await pqcCloudStatus({ origin: location.origin });
+    if (!authSt?.signed_in || typeof authSt.uid !== 'number' || typeof authSt.user_id !== 'string' || !authSt.user_id.trim()) {
+      throw new Error('Session unavailable after rotation.');
+    }
+    if (authSt.user_id.trim() !== targetUserId) {
+      throw new Error(`Rotated cookie holder (${authSt.user_id}) does not match rotation response user_id (${targetUserId}).`);
+    }
+    if (typeof st.cloud_uid === 'number' && authSt.uid !== st.cloud_uid) {
+      throw new Error(`Rotated cookie uid (${authSt.uid}) does not match attached kernel uid (${st.cloud_uid}).`);
+    }
+    if (typeof st.cloud_user === 'string' && st.cloud_user && typeof authSt.cloud_user === 'string' && authSt.cloud_user !== st.cloud_user) {
+      throw new Error(`Rotated cookie user (${authSt.cloud_user}) does not match attached kernel user (${st.cloud_user}).`);
+    }
+    const refreshed = await cloudSignInKernel({
+      cloudUser: authSt.cloud_user ?? st.cloud_user ?? 'user',
+      cloudUid: authSt.uid,
+      cloudGid: typeof authSt.gid === 'number' ? authSt.gid : authSt.uid,
+      cloudGroups: Array.isArray(authSt.groups) ? authSt.groups : [],
+      scope: st.scope,
+    });
+    cloudSignedIn = Boolean(refreshed?.signed_in);
+    desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
+    desktopBridge.mediaBroker.reconnectIfCloudSignedIn();
+    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: refreshed }));
+    changed();
+  } catch (err) {
+    // Codex M4: Detach revoked/mismatched kernel credentials AND fail closed!
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    cloudSignedIn = false;
+    desktopBridge.mediaBroker.setCloudSignedIn(false);
+    const detached = await cloudSignOutKernel().catch(() => ({ signed_in: false }));
+    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
+    changed();
+    throw err;
+  }
+}
+
+async function handleVaultAction(action) {
+  const op = String(action?.op || '').trim();
+  const port = kernelPort();
+  const origin = location.origin;
+  if (op === 'lock') {
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    const lockRes = await pqcLockVault({ origin, kernelPort: port, clearServerShare: true });
+    if (!lockRes.workerErased) {
+      throw new Error(lockRes.workerError || 'Failed to erase vault bundle from kernel Worker memory.');
+    }
+    return { notice: 'Vault locked and secret bundle zeroized from kernel memory.' };
+  }
+  if (op === 'set_strict_volatile') {
+    const res = await setStrictVolatileMode(Boolean(action?.enabled), { origin, kernelPort: port });
+    if (res.strict_volatile) {
+      // Codex H6: Never display a success notice if server unlock-share deletion,
+      // local IndexedDB wipe, or Worker acknowledgement failed!
+      if (res.serverCleared === false) {
+        throw new Error(
+          `Strict volatile-only mode enabled, but deleting the server unlock share failed (${res.serverError || 'request failed'}). Retry or lock vault once online.`,
+        );
+      }
+      if (res.localCleared === false || res.idbCleared === false) {
+        throw new Error(
+          `Strict volatile-only mode enabled, but wiping local IndexedDB failed (${res.localError || res.idbError || 'IndexedDB wipe failed'}). Clear site data or retry.`,
+        );
+      }
+      if (res.workerAck === false) {
+        throw new Error(
+          `Strict volatile-only mode enabled, but the dedicated kernel Worker did not acknowledge (${res.workerError || 'no worker ack'}).`,
+        );
+      }
+    }
+    return {
+      notice: res.strict_volatile
+        ? 'Strict volatile-only mode enabled (server unlock share cleared & IDB wiped).'
+        : 'Reload split-share custody enabled (applies on next vault unlock).',
+    };
+  }
+  if (op === 'unlock') {
+    const res = await pqcUnlockVault(action?.username, action?.password, { origin, kernelPort: port });
+    if (!res?.unlocked || !res?.workerAck) {
+      throw new Error('Vault unlock was not acknowledged by the dedicated kernel Worker.');
+    }
+    return { notice: 'Vault unlocked in dedicated kernel Worker memory.' };
+  }
+  if (op === 'enroll_vault') {
+    // Codex H3: NEVER pass `null`! Bind enrollment explicitly to the displayed & attached kernel
+    // cloud account matched against authenticated `/api/cloud-auth/status`.
+    const [kernelCloud, authSt] = await Promise.all([
+      cloudStatus().catch(() => null),
+      pqcCloudStatus({ origin }),
+    ]);
+    if (!kernelCloud?.signed_in || typeof kernelCloud.cloud_uid !== 'number' || !kernelCloud.cloud_user) {
+      throw new Error('Sign in to Cloud before enrolling a vault passphrase.');
+    }
+    if (!authSt?.signed_in || typeof authSt.user_id !== 'string' || !authSt.user_id.trim()) {
+      throw new Error('Authenticated Cloud session status is unavailable.');
+    }
+    if (typeof action?.username === 'string' && action.username.trim() && action.username.trim() !== kernelCloud.cloud_user) {
+      throw new Error('Displayed Cloud account does not match attached kernel account; refresh Settings and try again.');
+    }
+    if (typeof action?.user_id === 'string' && action.user_id.trim() && action.user_id.trim() !== authSt.user_id.trim()) {
+      throw new Error('Displayed Cloud user_id does not match current authenticated session; refresh Settings and try again.');
+    }
+    if (authSt.uid !== kernelCloud.cloud_uid || authSt.cloud_user !== kernelCloud.cloud_user) {
+      throw new Error('Browser Cloud session no longer matches the attached kernel account; refresh Settings and try again.');
+    }
+    const expectedUserId = authSt.user_id.trim();
+    const enrolled = await pqcEnrollVault(expectedUserId, action?.password, {
+      origin,
+      kernelPort: port,
+      expectedUserId,
+      expectedUsername: kernelCloud.cloud_user,
+      expectedUid: kernelCloud.cloud_uid,
+    });
+    if (enrolled?.recovery_key_display) {
+      await showOneTimeSecretDialog({
+        kind: 'recovery-key',
+        title: 'Save Your Account Recovery Key',
+        subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline — it is shown only once and is required to recover your vault if you forget your passphrase.',
+        secretText: enrolled.recovery_key_display,
+        filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
+        requireAck: true,
+      });
+    }
+    return { notice: 'Vault enrolled (ML-KEM-1024 + ML-DSA-87). Recovery key acknowledged.' };
+  }
+  if (op === 'change_password') {
+    await pqcChangePassword(action?.username, action?.password, action?.new_password, {
+      origin,
+      kernelPort: port,
+      onSessionRotated: handleSessionRotated,
+    });
+    return { notice: 'Cloud password updated, vault reload wrap rebound, and kernel credentials refreshed.' };
+  }
+  if (op === 'recover') {
+    await pqcRecoverPassword(action?.username, action?.recovery_key, action?.new_password, {
+      origin,
+      kernelPort: port,
+      onSessionRotated: handleSessionRotated,
+    });
+    return { notice: 'Account recovered with new password and previous sessions revoked. Sign in with your new password.' };
+  }
+  if (op === 'rotate_identity') {
+    const res = await pqcRotateIdentity(action?.username, action?.password, action?.recovery_key, {
+      origin,
+      kernelPort: port,
+      onSessionRotated: handleSessionRotated,
+    });
+    return { notice: `Identity keys rotated to key version ${res.new_key_version} and session credentials refreshed.` };
+  }
+  throw new Error(`Unsupported vault action: ${op}`);
+}
+
+async function cloudSignIn(username, password, scope, extraOpts = {}) {
   const checkedScope = validateExplicitCloudScope(scope);
+  purgeAllPendingSaKeys();
   if (pendingCloudLogout) {
     await flushPendingCloudSignOut().catch(() => {});
   }
-  const response = await api('/api/cloud-auth/login', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, password }),
-  });
-  const payload = await response.json();
+  const port = kernelPort();
+  // Codex H5 + Bootstrap user-switch guard: Sample BOTH Worker `lockEpoch` and attached kernel
+  // `local_uid` at the VERY START of `cloudSignIn` (BEFORE any status/bootstrap awaits), so a
+  // sibling lock or local desktop switch during `pqcCloudStatus` or `pqcBootstrapRoot` prevents
+  // stale custody install and prevents attaching cloud credentials onto the next local desktop!
+  const [vaultBefore, kernelBefore] = await Promise.all([
+    port?.request?.('vault_status', {}).catch(() => null),
+    cloudStatus().catch(() => null),
+  ]);
+  const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+  if (port && startLockEpoch === null) {
+    throw new Error('Vault status unavailable before Cloud sign-in; aborted to preserve lock-epoch fencing.');
+  }
+  const startLocalUid = typeof kernelBefore?.local_uid === 'number' ? kernelBefore.local_uid : null;
+
+  const statusBefore = username === 'root'
+    ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
+    : null;
+  let payload;
+  if (username === 'root' && statusBefore?.root_bootstrapped === false) {
+    // Codex B2 & M3: Collect an independent new root passphrase separate from the deployment
+    // bootstrap secret, then require explicit user acknowledgement of the one-time Recovery Key.
+    let bootstrapSecret = typeof extraOpts?.bootstrapSecret === 'string' ? extraOpts.bootstrapSecret : '';
+    let rootPassword = typeof extraOpts?.rootPassword === 'string' ? extraOpts.rootPassword : '';
+    if (bootstrapSecret && !rootPassword && password && password !== bootstrapSecret) {
+      rootPassword = password;
+    }
+    if (!bootstrapSecret || !rootPassword || bootstrapSecret === rootPassword) {
+      const creds = await promptRootBootstrapCredentials({
+        initialBootstrapSecret: bootstrapSecret || password || '',
+      });
+      bootstrapSecret = creds.bootstrapSecret;
+      rootPassword = creds.rootPassword;
+    }
+    let recoveryModalShown = false;
+    const presentRootRecoveryKey = async ({ user_id, recovery_key_display }) => {
+      if (recoveryModalShown || !recovery_key_display) return;
+      recoveryModalShown = true;
+      window.dispatchEvent(new CustomEvent('os:pqc-recovery-key', {
+        detail: { user_id, recovery_key_display },
+      }));
+      if (extraOpts?.skipRecoveryModal !== true) {
+        await showOneTimeSecretDialog({
+          kind: 'recovery-key',
+          title: 'Save Your One-Time Root Recovery Key',
+          subtitle: 'Root PQC vault bootstrap succeeded with your independent root passphrase. Save this 256-bit recovery key offline before continuing — it will NOT be shown again, and the deployment bootstrap secret is now permanently disabled.',
+          secretText: recovery_key_display,
+          filename: `os-root-recovery-key-${user_id || 'root'}.txt`,
+          requireAck: true,
+        });
+      }
+    };
+    payload = await pqcBootstrapRoot(bootstrapSecret, rootPassword, {
+      origin: location.origin,
+      kernelPort: port,
+      ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+      onRecoveryKeyCommitted: presentRootRecoveryKey,
+    });
+    if (payload?.recovery_key_display && !recoveryModalShown) {
+      await presentRootRecoveryKey({
+        user_id: payload.user_id,
+        recovery_key_display: payload.recovery_key_display,
+      });
+    }
+  } else {
+    payload = await pqcCloudLogin(username, password, {
+      origin: location.origin,
+      kernelPort: port,
+      ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+      checkBootstrap: false,
+    });
+  }
+  // Codex New High (Bootstrap user-switch guard): NEVER attach cloud credentials onto the kernel
+  // if a local desktop switch or vault lock interrupted bootstrap/login!
+  if (payload?.switchedOrLocked === true || payload?.recovery_key_suppressed === true) {
+    throw Object.assign(
+      new Error('Local session changed or vault locked during Cloud sign-in; aborted kernel credential attachment.'),
+      { errno: 'ECANCELED' },
+    );
+  }
+  if (startLocalUid !== null) {
+    const kernelNow = await cloudStatus().catch(() => null);
+    if (typeof kernelNow?.local_uid !== 'number' || kernelNow.local_uid !== startLocalUid) {
+      throw Object.assign(
+        new Error('Local user changed or became unavailable during Cloud sign-in; aborted kernel credential attachment.'),
+        { errno: 'ECANCELED' },
+      );
+    }
+  }
   if (typeof payload?.uid !== 'number' || !Number.isInteger(payload.uid) || payload.uid < 0) {
     throw new Error('Cloud login response omitted authenticated numeric uid.');
   }
@@ -142,8 +652,15 @@ async function cloudSignIn(username, password, scope) {
 }
 
 async function cloudSignOut() {
+  purgeAllPendingSaKeys();
+  dismissOneTimeSecretDialogs();
+  dismissMountSasDialogs();
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
+  const lockRes = await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(err => ({
+    workerErased: false,
+    workerError: String(err?.message ?? err),
+  }));
   const status = await cloudSignOutKernel();
   pendingCloudLogout = true;
   try {
@@ -154,6 +671,7 @@ async function cloudSignOut() {
     ...status,
     remote_signed_out: !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
     pending_logout: pendingCloudLogout,
+    vault_worker_erased: Boolean(lockRes?.workerErased),
   };
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: combined }));
   changed();
@@ -201,10 +719,31 @@ async function attachPendingCloudFromGreeter() {
 async function syncBootedCloudStatus() {
   try {
     const st = await cloudStatus();
-    if (st?.signed_in) {
-      cloudSignedIn = true;
-      desktopBridge.mediaBroker.setCloudSignedIn(true);
-      window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: st }));
+    if (!st?.signed_in) {
+      // Codex H7: NEVER restore a browser cookie's vault into a local-only / signed-out kernel!
+      return;
+    }
+    cloudSignedIn = true;
+    desktopBridge.mediaBroker.setCloudSignedIn(true);
+    window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: st }));
+
+    // Codex H7: Gate reload vault restore strictly on an explicitly attached, matching kernel cloud identity.
+    const authSt = await pqcCloudStatus({ origin: location.origin }).catch(() => null);
+    const matchesAttachedKernel = Boolean(
+      authSt?.signed_in === true
+      && authSt.keyless !== true
+      && typeof authSt.user_id === 'string' && authSt.user_id.length > 0
+      && typeof authSt.uid === 'number' && authSt.uid === st.cloud_uid
+      && typeof authSt.cloud_user === 'string' && authSt.cloud_user === st.cloud_user,
+    );
+    if (matchesAttachedKernel) {
+      await restoreVaultOnReload({
+        origin: location.origin,
+        kernelPort: kernelPort(),
+        expectedUserId: authSt.user_id,
+        expectedCloudUser: st.cloud_user,
+        expectedUid: st.cloud_uid,
+      }).catch(() => {});
     }
   } catch { /* ignore */ }
 }
@@ -228,6 +767,16 @@ export function started() {
 const windows = 'BroadcastChannel' in window ? new BroadcastChannel('os-session') : null;
 if (windows) windows.onmessage = () => void identityChanged('window');
 async function identityChanged(reason = null) {
+  // Codex H1 + Additional High 3: Immediately purge pending SA keys, close/clear ANY displayed
+  // one-time secret dialogs from the DOM, and wipe Worker vault custody BEFORE switching/refreshing!
+  purgeAllPendingSaKeys();
+  dismissOneTimeSecretDialogs();
+  dismissMountSasDialogs();
+  await pqcLockVault({
+    origin: location.origin,
+    kernelPort: kernelPort(),
+    clearServerShare: false,
+  }).catch(() => {});
   window.dispatchEvent(new Event('os:login-changed'));
   desktopBridge.mediaBroker.reconnectIfCloudSignedIn();
   if (!reason) windows?.postMessage('changed');
@@ -327,6 +876,28 @@ function sanitizeDeviceName(raw, prefix) {
   return trimmed;
 }
 
+async function syncOnlineTrustRootToKernel(port = kernelPort()) {
+  const profileRoot = await refreshOnlineTrustRoot();
+  if (profileRoot?.rawTrustB64) {
+    const trustJson = new TextDecoder('utf-8', { fatal: true }).decode(
+      decodeBase64UrlStrict(profileRoot.rawTrustB64),
+    );
+    await port.request('set_trust', { trustJson });
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        const ch = new BroadcastChannel('os-trust-sync');
+        ch.postMessage({
+          type: 'trust-updated',
+          epoch: profileRoot.trust?.epoch ?? null,
+          rawTrustB64: profileRoot.rawTrustB64,
+        });
+        ch.close();
+      } catch { /* best-effort cross-tab broadcast */ }
+    }
+  }
+  return profileRoot;
+}
+
 function installDesktopActionBridge() {
   const port = kernelPort();
   let trustRefreshed = false;
@@ -334,11 +905,58 @@ function installDesktopActionBridge() {
     if (trustRefreshed) return;
     trustRefreshed = true;
     // Ratchet online publisher trust strictly AFTER acknowledged Stage 2 PID 1 health
-    // (Stage 0 and Stage 1 remain 0-network when locally installed).
-    void refreshOnlineTrustRoot().catch(err => {
+    // (Stage 0 and Stage 1 remain 0-network when locally installed) and propagate the
+    // updated trust anchor immediately into the running kernel for live OCI pulls/mounts (H3/F4).
+    void syncOnlineTrustRootToKernel(port).catch(err => {
       console.warn('Post-boot online trust root refresh failed:', err);
     });
   });
+  port.on('system-poweroff', () => {
+    // Codex H1 + H5: Ensure normal PID 1 poweroff closes displayed secret dialogs and wipes Worker custody.
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    dismissMountSasDialogs();
+    void pqcLockVault({ origin: location.origin, kernelPort: port, clearServerShare: false }).catch(() => {});
+  });
+  port.on('vault-session-invalidated', info => {
+    // Codex New High 1 + H1 + M4 + Additional High 3: Sibling tab locked, rotated, replaced, or
+    // logged out the Cloud session -> close displayed secret dialogs, purge pending SA keys,
+    // update page state, and detach local kernel credentials WITHOUT rebroadcasting `vault-logout`!
+    void handleVaultSessionInvalidatedEvent(info, {
+      purgeAllPendingSaKeys,
+      dismissOneTimeSecretDialogs,
+      setCloudSignedIn: val => {
+        cloudSignedIn = Boolean(val);
+        desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
+      },
+      cloudStatus,
+      cloudSignOutKernel,
+      dispatchCloudChanged: detached => {
+        window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: detached }));
+      },
+      onChanged: () => changed(),
+    });
+  });
+  // Codex H1: Also listen directly on `BroadcastChannel('os-vault-sync')` on the page thread so
+  // any sibling `vault-locked` / `vault-logout` / `vault-session-rotated` / `vault-session-replaced`
+  // synchronously purges `pendingSaKeys` and dismisses secret dialogs immediately!
+  if (typeof BroadcastChannel === 'function') {
+    try {
+      const pageVaultSync = new BroadcastChannel('os-vault-sync');
+      pageVaultSync.onmessage = event => {
+        const t = event?.data?.type;
+        if (
+          t === 'vault-locked'
+          || t === 'vault-logout'
+          || t === 'vault-session-rotated'
+          || t === 'vault-session-replaced'
+        ) {
+          purgeAllPendingSaKeys();
+          dismissOneTimeSecretDialogs();
+        }
+      };
+    } catch { /* BroadcastChannel unavailable */ }
+  }
   const reply = (id, payload) => port.request('gui_desktop_action_reply', { id, reply: payload }).catch(() => {});
   port.on('desktop-action-cancel', ({ id }) => {
     const cancel = activeDesktopCancels.get(id);
@@ -454,10 +1072,32 @@ window.os = {
   bootStatus,
   bootMenuInspect,
   closeCleanRoot,
-  refreshTrustRoot: () => refreshOnlineTrustRoot(),
+  refreshTrustRoot: () => syncOnlineTrustRootToKernel(),
   cloudSignIn,
   cloudSignOut,
   cloudStatus,
+  pqcCloudLogin: (u, p, opts = {}) => pqcCloudLogin(u, p, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcCloudRegister: (u, p, opts = {}) => pqcCloudRegister(u, p, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcBootstrapRoot: (bs, rp, opts = {}) => pqcBootstrapRoot(bs, rp, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcSudo: (pw, opts = {}) => pqcSudo(pw, { origin: location.origin, ...opts }),
+  pqcEnrollVault: (uid, pw, opts = {}) => pqcEnrollVault(uid, pw, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcUnlockVault: (u, pw, opts = {}) => pqcUnlockVault(u, pw, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  pqcLockVault: (opts = {}) => {
+    purgeAllPendingSaKeys();
+    dismissOneTimeSecretDialogs();
+    dismissMountSasDialogs();
+    return pqcLockVault({ origin: location.origin, kernelPort: kernelPort(), ...opts });
+  },
+  pqcRecoverPassword: (u, rk, np, opts = {}) => pqcRecoverPassword(u, rk, np, { origin: location.origin, kernelPort: kernelPort(), onSessionRotated: handleSessionRotated, ...opts }),
+  pqcChangePassword: (u, op, np, opts = {}) => pqcChangePassword(u, op, np, { origin: location.origin, kernelPort: kernelPort(), onSessionRotated: handleSessionRotated, ...opts }),
+  pqcRotateIdentity: (u, pw, rk, opts = {}) => pqcRotateIdentity(u, pw, rk, { origin: location.origin, kernelPort: kernelPort(), onSessionRotated: handleSessionRotated, ...opts }),
+  pqcGenerateSaKeypair,
+  pqcSignSaJwt,
+  restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  setStrictVolatileMode: (enabled, opts = {}) => setStrictVolatileMode(enabled, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
+  isStrictVolatileMode,
+  vaultStatus,
+  vaultLock,
   revokeCloudTokensOnly,
   overlayDebugState,
   shareMount,

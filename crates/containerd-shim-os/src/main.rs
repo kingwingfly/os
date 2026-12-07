@@ -338,6 +338,9 @@ fn run_serve(args: &CliArgs) -> Result<(), String> {
                 containerd_address: args.address.clone(),
                 publish_binary: args.publish_binary.clone(),
                 event_publisher: None,
+                key_bundle_path: std::env::var_os("OS_SHIM_KEY_BUNDLE")
+                    .or_else(|| std::env::var_os("OS_CSI_KEY_BUNDLE"))
+                    .map(PathBuf::from),
             },
             shutdown_tx,
         ));

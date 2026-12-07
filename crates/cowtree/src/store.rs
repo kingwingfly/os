@@ -8,8 +8,16 @@ use std::{collections::HashSet, rc::Rc};
 use vfs::BoxFuture;
 
 pub use abi::remote_volume::{
-    BlockLoc, CommitRequest, Digest, ForkRequest, PackId, PackIndexEntry, PackMeta, PackTrailer,
-    SnapshotRecord, VolumeHead, VolumeId, WriterMode,
+    BlockLoc, CasDigest, CommitRequest, Digest, ERRNO_REKEY_REQUIRED, ForkRequest,
+    KEY_EPOCH_INITIAL, KEY_EPOCH_UNENCRYPTED, KEY_ID_HEX_LEN, KeyEpoch, KeyEpochUpdate, LineageId,
+    MAX_ANCESTOR_LINEAGES, MAX_DEK_WRAP_JSON_BYTES, MAX_DEK_WRAPS_PER_UPDATE,
+    MAX_REVOKED_RECIPIENT_KIDS, MAX_SEALED_KEYRING_BYTES, OciSha256, PACK_ENC_FRAMING_BYTES,
+    PACK_ENC_HEADER_BYTES, PACK_ENC_ORDINAL_BYTES, PACK_ENC_OVERHEAD_BYTES, PACK_ENC_SALT_BYTES,
+    PACK_ENC_TAG_BYTES, PACK_FLAG_COMPRESSED, PACK_FLAG_ENC_AES256GCM, PACK_KNOWN_FLAGS, PackId,
+    PackIndexEntry, PackMeta, PackTrailer, SnapshotRecord, StoredDekWrap, VolumeEncryptionMeta,
+    VolumeEncryptionMode, VolumeHead, VolumeId, WriterMode, digest_from_hex, digest_to_hex,
+    is_valid_key_id_hex, lineage_id_from_hex, lineage_id_to_hex, oci_sha256_from_hex,
+    oci_sha256_from_prefixed, oci_sha256_to_hex, validate_revoked_recipient_kids,
 };
 
 /// RAII guard holding the profile Web Lock (`os-vol:<uuid>`) or native exclusive `flock`.
@@ -116,6 +124,24 @@ pub trait HeadStore {
         Box::pin(async { Ok(None) })
     }
 
+    /// Adopt an imported encrypted snapshot's `(origin_lineage_id, new_key_epoch)` and DEK wrap
+    /// manifest on an empty destination volume (`ENOENT` / `generation == 0`) strictly before
+    /// `reserve_receive` / staging envelopes (Wave E H8).
+    ///
+    /// Local stores without pre-head encryption wrap storage validate `update` and return the
+    /// canonical `VolumeEncryptionMeta::encrypted(...)`; remote stores override this to invoke
+    /// `Op::InitVolumeMode { mode: Encrypted, initial_epoch: Some(update.clone()) }`.
+    fn adopt_receive_initial_epoch<'a>(
+        &'a self,
+        _volume: &'a VolumeId,
+        update: &'a KeyEpochUpdate,
+    ) -> BoxFuture<'a, VolumeEncryptionMeta> {
+        Box::pin(async move {
+            update.validate()?;
+            VolumeEncryptionMeta::encrypted(update.origin_lineage_id, update.new_key_epoch)
+        })
+    }
+
     /// Select a traversal root under the caller's shared GC guard. Remote stores atomically
     /// select and pin it and return a renewable guard in place of local lock coverage.
     fn pin_view<'a>(
@@ -183,6 +209,13 @@ pub trait HeadStore {
 
     fn filesystem_identity(&self, volume: &VolumeId) -> String {
         format!("cowfs:{}", volume.0)
+    }
+
+    /// Returns `true` when the most recent failed store RPC or recovered aborted commit receipt
+    /// indicated Wave E `rekey_required: true` (the writer lease remains live and should rotate
+    /// its key epoch rather than permanently fencing).
+    fn last_rekey_required(&self) -> bool {
+        false
     }
 
     /// Inspect stored schema version before parsing any records.

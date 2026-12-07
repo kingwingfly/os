@@ -14,8 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
 
-const USAGE: &str = "Usage: cowfsck [--json] [-q|--quiet] [--snapshot SNAP] [--archive] [--rollback SNAP] TARGET\n\n\
-Verify os-cowfs volume, named snapshot, /dev/loopN, or .cowpack archive integrity without mutating user data.\n\
+const USAGE: &str = "Usage: cowfsck [--json] [-q|--quiet] [--snapshot SNAP] [--archive] [--rollback SNAP] [--zk|--zero-knowledge] [--store DIR] [--key KEY_FILE] [--wrap WRAP_FILE] [--granter-vk FILE|B64] [--recipients-file FILE] [--keyring FILE] [--dek-file FILE] TARGET\n\n\
+Verify os-cowfs volume, named snapshot, /dev/loopN, .cowpack archive, or offline native --store integrity without mutating user data.\n\
+Option 2 encrypted volumes support zero-knowledge verification (--zk, no DEK required) and authenticated verification (--store DIR with --key + --wrap or --dek-file).\n\
 TARGET may be /dev/vdN, /dev/loopN, volume:<uuid>, a mounted cowfs directory, or a .cowpack file with --archive.\n";
 
 #[allow(dead_code)]
@@ -248,10 +249,8 @@ impl CowfsckBackend for OsCowfsckBackend {
     }
 }
 
-fn is_valid_hex64(s: &str) -> bool {
-    s.len() == 64
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+fn is_valid_cas_root_hex(s: &str) -> bool {
+    abi::remote_volume::digest_from_hex(s).is_ok()
 }
 
 #[derive(Default)]
@@ -260,6 +259,14 @@ struct ParsedArgs {
     json: bool,
     quiet: bool,
     archive: bool,
+    zero_knowledge: bool,
+    store: Option<String>,
+    key_file: Option<String>,
+    wrap_file: Option<String>,
+    granter_vks: Vec<String>,
+    recipients_file: Option<String>,
+    keyring_file: Option<String>,
+    dek_file: Option<String>,
     snapshot: Option<String>,
     rollback: Option<String>,
     target: Option<String>,
@@ -277,6 +284,70 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             "--json" => parsed.json = true,
             "-q" | "--quiet" => parsed.quiet = true,
             "--archive" => parsed.archive = true,
+            "--zk" | "--zero-knowledge" => parsed.zero_knowledge = true,
+            "--store" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --store requires a directory path".to_string())?;
+                parsed.store = Some(v.clone());
+            }
+            s if s.starts_with("--store=") => {
+                parsed.store = Some(s["--store=".len()..].to_string());
+            }
+            "--key" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --key requires a 0600 key bundle path".to_string())?;
+                parsed.key_file = Some(v.clone());
+            }
+            s if s.starts_with("--key=") => {
+                parsed.key_file = Some(s["--key=".len()..].to_string());
+            }
+            "--wrap" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --wrap requires a wrap JSON path".to_string())?;
+                parsed.wrap_file = Some(v.clone());
+            }
+            s if s.starts_with("--wrap=") => {
+                parsed.wrap_file = Some(s["--wrap=".len()..].to_string());
+            }
+            "--granter-vk" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --granter-vk requires a file or base64url key".to_string())?;
+                parsed.granter_vks.push(v.clone());
+            }
+            s if s.starts_with("--granter-vk=") => {
+                parsed.granter_vks.push(s["--granter-vk=".len()..].to_string());
+            }
+            "--recipients-file" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --recipients-file requires a JSON file path".to_string())?;
+                parsed.recipients_file = Some(v.clone());
+            }
+            s if s.starts_with("--recipients-file=") => {
+                parsed.recipients_file = Some(s["--recipients-file=".len()..].to_string());
+            }
+            "--keyring" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --keyring requires a COWK v2 file path".to_string())?;
+                parsed.keyring_file = Some(v.clone());
+            }
+            s if s.starts_with("--keyring=") => {
+                parsed.keyring_file = Some(s["--keyring=".len()..].to_string());
+            }
+            "--dek-file" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| "cowfsck: --dek-file requires a 0600 DEK JSON path".to_string())?;
+                parsed.dek_file = Some(v.clone());
+            }
+            s if s.starts_with("--dek-file=") => {
+                parsed.dek_file = Some(s["--dek-file=".len()..].to_string());
+            }
             "--snapshot" => {
                 let snap = iter
                     .next()
@@ -320,6 +391,22 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
             }
         }
     }
+    let has_auth_flags =
+        parsed.key_file.is_some() || parsed.wrap_file.is_some() || parsed.dek_file.is_some();
+    if parsed.zero_knowledge && has_auth_flags {
+        return Err(
+            "cowfsck: --zk/--zero-knowledge cannot be combined with --key/--wrap/--dek-file".into(),
+        );
+    }
+    if parsed.key_file.is_some() != parsed.wrap_file.is_some() {
+        return Err("cowfsck: --key and --wrap must be supplied together".into());
+    }
+    if parsed.key_file.is_some() && parsed.dek_file.is_some() {
+        return Err("cowfsck: --key/--wrap cannot be combined with --dek-file".into());
+    }
+    if parsed.store.is_some() && (parsed.archive || parsed.rollback.is_some()) {
+        return Err("cowfsck: --store cannot be combined with --archive or --rollback".into());
+    }
     if parsed.archive && (parsed.snapshot.is_some() || parsed.rollback.is_some()) {
         return Err("cowfsck: --archive cannot be combined with --snapshot or --rollback".into());
     }
@@ -335,7 +422,7 @@ fn parse_args(args: &[String]) -> Result<ParsedArgs, String> {
 fn summary_from_resp(resp: CowfsFsckResp, rolled_back_to: Option<String>) -> FsckSummary {
     let mut errors = resp.errors;
     let mut ok = resp.ok && errors.is_empty();
-    if !is_valid_hex64(&resp.root) {
+    if !is_valid_cas_root_hex(&resp.root) {
         ok = false;
         errors.push(format!("invalid root digest encoding: {}", resp.root));
     }
@@ -381,10 +468,88 @@ pub(crate) fn run_with(
         );
     }
 
-    // Step 1: Run authoritative Merkle verification via `COWFS_IOC_FSCK`.
+    // Step 1: Run authoritative Merkle verification via offline `--store` or `COWFS_IOC_FSCK`.
     // NEVER infer health from `info.root` formatting or a missing/stale stored report file!
-    let resp = match backend.verify_merkle_opts(&target, parsed.snapshot.as_deref(), parsed.archive)
-    {
+    let resp_res: io::Result<CowfsFsckResp> = if let Some(ref store_dir) = parsed.store {
+        let vol_name = target.strip_prefix("volume:").unwrap_or(&target);
+        if vol_name.is_empty() || vol_name.contains(['/', '\0']) {
+            return (
+                String::new(),
+                vec![format!("cowfsck: {target}: invalid volume identifier")],
+                8,
+            );
+        }
+        let crypto = if let (Some(kp), Some(wp)) = (&parsed.key_file, &parsed.wrap_file) {
+            let caller = match crate::cowfs_crypto::load_caller_key_bundle_0600(kp) {
+                Ok(b) => b,
+                Err(e) => return (String::new(), vec![format!("cowfsck: {e}")], 8),
+            };
+            let mut granters = std::collections::HashMap::new();
+            if let Some(ref rf) = parsed.recipients_file {
+                match crate::cowfs_crypto::load_members_keys_file(rf) {
+                    Ok((_, gs)) => granters.extend(gs),
+                    Err(e) => return (String::new(), vec![format!("cowfsck: {e}")], 8),
+                }
+            }
+            for gv in &parsed.granter_vks {
+                match crate::cowfs_crypto::parse_granter_vk_spec(gv) {
+                    Ok((kid, pk)) => {
+                        granters.insert(kid, pk);
+                    }
+                    Err(e) => return (String::new(), vec![format!("cowfsck: {e}")], 8),
+                }
+            }
+            match crate::cowfs_crypto::open_crypto_from_wrap_file(
+                wp,
+                &caller,
+                &granters,
+                parsed.keyring_file.as_deref(),
+            ) {
+                Ok(c) => Some(c),
+                Err(e) => return (String::new(), vec![format!("cowfsck: {e}")], 8),
+            }
+        } else if let Some(ref dp) = parsed.dek_file {
+            match crate::cowfs_crypto::open_crypto_from_dek_file_0600(
+                dp,
+                parsed.keyring_file.as_deref(),
+            ) {
+                Ok(c) => Some(c),
+                Err(e) => return (String::new(), vec![format!("cowfsck: {e}")], 8),
+            }
+        } else {
+            None
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::cowfs_crypto::run_fsck_native_store(
+                store_dir,
+                &cowtree::VolumeId(vol_name.to_string()),
+                parsed.snapshot.as_deref(),
+                crypto.as_ref(),
+                parsed.zero_knowledge,
+            )
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (store_dir, crypto);
+            Err(errno_io(
+                Errno::ENOSYS,
+                "--store offline SQLite verification requires the native binary",
+            ))
+        }
+    } else if parsed.key_file.is_some() || parsed.dek_file.is_some() {
+        return (
+            String::new(),
+            vec![
+                "cowfsck: authenticated verification (--key/--wrap or --dek-file) requires --store DIR"
+                    .into(),
+            ],
+            16,
+        );
+    } else {
+        backend.verify_merkle_opts(&target, parsed.snapshot.as_deref(), parsed.archive)
+    };
+    let resp = match resp_res {
         Ok(resp) => resp,
         Err(err) => {
             if os_posix::errno_of(&err) == Some(Errno::EPROTONOSUPPORT) {
@@ -573,7 +738,7 @@ mod tests {
             volume: volume.to_string(),
             format_version: COWFS_FORMAT_VERSION,
             epoch,
-            root: "a".repeat(64),
+            root: "a".repeat(96),
             subvols_checked: 1,
             nodes_verified: 12,
             extents_verified: 4,
@@ -608,7 +773,7 @@ mod tests {
                 fork_resp: Some(CowfsForkResp {
                     volume: "vol-root-1-rollback-good".into(),
                     parent_volume: "vol-root-1".into(),
-                    root: "b".repeat(64),
+                    root: "b".repeat(96),
                     epoch: 0,
                 }),
                 fork_requests: Vec::new(),
@@ -718,7 +883,7 @@ mod tests {
 
     #[test]
     fn cowfsck_fails_exit_4_on_corrupt_volume_without_stored_report() {
-        // Even with valid 64-hex root digest and NO stored `/run/os/cowfsck.json` report,
+        // Even with valid 96-hex SHA-384 root digest and NO stored `/run/os/cowfsck.json` report,
         // Merkle verification errors MUST fail with exit 4 (and 0-node fake ok also fails exit 4).
         let mut mock = MockCowfsck::clean();
         let mut corrupt = clean_resp("vol-root-1", 3);
@@ -730,6 +895,19 @@ mod tests {
         assert_eq!(code, 4);
         assert!(errs.iter().any(|l| l.contains("CORRUPTION DETECTED")));
         assert!(errs.iter().any(|l| l.contains("block digest mismatch")));
+
+        // Legacy 64-hex SHA-256 root digest must fail with exit 4.
+        let mut legacy_root = clean_resp("vol-root-1", 3);
+        legacy_root.root = "a".repeat(64);
+        mock.responses
+            .insert("/dev/vd0".to_string(), Ok(legacy_root));
+        let (_, errs_legacy, code_legacy) = run_with(&s(&["/dev/vd0"]), &mut mock);
+        assert_eq!(code_legacy, 4);
+        assert!(
+            errs_legacy
+                .iter()
+                .any(|l| l.contains("invalid root digest encoding"))
+        );
 
         // Zero verified nodes with ok=true must NEVER exit 0.
         let mut unverified = clean_resp("vol-root-1", 3);

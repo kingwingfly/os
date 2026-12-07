@@ -1372,15 +1372,14 @@ pub fn generate_fstab_from_mountinfo(
             }
         }
 
-        if m.fstype == "cloud"
+        if (m.fstype == "cloud"
             || m.fstype == "cloudfs"
             || m.source.starts_with("cloud")
             || m.source.starts_with("cowfs:sr:")
-            || m.source.starts_with("sr:")
+            || m.source.starts_with("sr:"))
+            && !opts_list.iter().any(|o| o == "_netdev")
         {
-            if !opts_list.iter().any(|o| o == "_netdev") {
-                opts_list.push("_netdev".into());
-            }
+            opts_list.push("_netdev".into());
         }
         if m.fstype == "image"
             && rel_target == "/usr"

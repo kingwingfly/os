@@ -3,7 +3,9 @@
 
 use crate::fs::{CowFs, CowFsClock, CowFsConfig, CowFsOpenMode};
 use crate::oci_client::OciClient;
-use crate::oci_snapshot::{OciPushOptions, pull_cowfs_snapshot, push_cowfs_snapshot_pinned};
+use crate::oci_snapshot::{
+    OciPullOptions, OciPushOptions, pull_cowfs_snapshot_with_options, push_cowfs_snapshot_pinned,
+};
 use crate::oci_tar::{
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, SetuidPolicy,
     export_and_push_oci_image, export_cowfs_oci_tar_layer, import_oci_tar_layers,
@@ -23,12 +25,43 @@ use abi::volume::{
     CowfsSnapshotReq, CowfsSnapshotResp, CowfsSubvolEntry, CowfsSubvolReq, CowfsSubvolResp,
 };
 use cowtree::{
-    BLOCK_SIZE, COWFS_FORMAT_VERSION, HeadStore, PackStore, RootObject, VolumeHead, VolumeId,
-    WriterMode, digest_to_hex,
+    BLOCK_SIZE, COWFS_FORMAT_VERSION, HeadStore, PackStore, RootObject, VolumeEncryptionMode,
+    VolumeHead, VolumeId, WriterMode, digest_to_hex, is_encrypted_envelope,
 };
 use std::rc::Rc;
 use vfs::vblk::{OciTransport, VolumeDevice};
 use vfs::{BoxFuture, Cred, Filesystem, Result};
+
+async fn enforce_oci_tar_push_policy<H: HeadStore>(
+    head_store: &H,
+    head: &VolumeHead,
+    mounted_encrypted: bool,
+    mounted_locked: bool,
+    allow_public_unencrypted: bool,
+) -> Result<()> {
+    if mounted_encrypted || mounted_locked {
+        return Err(Errno::EACCES);
+    }
+    if let Some(ref meta) = head.encryption {
+        meta.validate()?;
+    }
+    let raw_root = head_store.get_node(&head.root).await?;
+    let root_is_cowe = is_encrypted_envelope(&raw_root);
+    match (head.encryption.as_ref(), root_is_cowe) {
+        (Some(meta), false) if meta.mode == VolumeEncryptionMode::Encrypted => Err(Errno::EACCES),
+        (Some(meta), true) if meta.mode == VolumeEncryptionMode::PublicUnencrypted => {
+            Err(Errno::EINVAL)
+        }
+        (_, true) => Err(Errno::EACCES),
+        (Some(_pub_meta), false) => {
+            if !allow_public_unencrypted {
+                return Err(Errno::EACCES);
+            }
+            Ok(())
+        }
+        (None, false) => Err(Errno::EACCES),
+    }
+}
 
 fn parse_fsck_req(payload: &[u8]) -> Result<CowfsFsckReq> {
     let trimmed = payload
@@ -847,12 +880,44 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             {
                 return Err(Errno::EINVAL);
             }
+            let mounted_encrypted = self
+                .mounted
+                .as_ref()
+                .is_some_and(|fs| fs.crypto().is_some_and(|c| c.is_encrypted()));
+            let mounted_locked = self.mounted.as_ref().is_some_and(|fs| fs.crypto_is_locked());
+            // Wave E H6: enforce encryption policy BEFORE branching into plaintext OCI tar push.
+            // Private encrypted volumes MUST stay Option 2 encrypted and can NEVER be exported as
+            // plaintext tar layers (even when `allow_public_unencrypted == true`).
+            if mounted_locked {
+                return Err(Errno::EACCES);
+            }
+            if mounted_encrypted && (req.tar || req.allow_public_unencrypted) {
+                return Err(Errno::EACCES);
+            }
             if req.tar {
                 if let Some(fs) = &self.mounted
                     && req.snapshot.is_none()
                 {
+                    let cur_head = fs.current_head();
+                    enforce_oci_tar_push_policy(
+                        &*self.head_store,
+                        &cur_head,
+                        fs.crypto().is_some_and(|c| c.is_encrypted()),
+                        fs.crypto_is_locked(),
+                        req.allow_public_unencrypted,
+                    )
+                    .await?;
                     if !fs.is_read_only() {
                         fs.commit_tx_group().await?;
+                        let committed_head = fs.current_head();
+                        enforce_oci_tar_push_policy(
+                            &*self.head_store,
+                            &committed_head,
+                            fs.crypto().is_some_and(|c| c.is_encrypted()),
+                            fs.crypto_is_locked(),
+                            req.allow_public_unencrypted,
+                        )
+                        .await?;
                     }
                     return export_and_push_oci_image(
                         fs,
@@ -865,6 +930,25 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         None,
                     )
                     .await;
+                }
+                {
+                    let _gc = self.head_store.acquire_gc_lock(false).await?;
+                    let (pinned_head, pin) = self
+                        .head_store
+                        .pin_view(&self.volume, req.snapshot.as_deref(), None)
+                        .await?;
+                    let policy_res = enforce_oci_tar_push_policy(
+                        &*self.head_store,
+                        &pinned_head,
+                        mounted_encrypted,
+                        mounted_locked,
+                        req.allow_public_unencrypted,
+                    )
+                    .await;
+                    if let Some(p) = pin {
+                        let _ = self.head_store.unpin_ro_root(p).await;
+                    }
+                    policy_res?;
                 }
                 let mode = match req.snapshot.as_deref() {
                     Some(snap) => CowFsOpenMode::Snapshot(snap.to_string()),
@@ -879,6 +963,19 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     cfg,
                 )
                 .await?;
+                let ro_head = ro_fs.current_head();
+                if let Err(e) = enforce_oci_tar_push_policy(
+                    &*self.head_store,
+                    &ro_head,
+                    ro_fs.crypto().is_some_and(|c| c.is_encrypted()),
+                    ro_fs.crypto_is_locked(),
+                    req.allow_public_unencrypted,
+                )
+                .await
+                {
+                    let _ = ro_fs.close_clean().await;
+                    return Err(e);
+                }
                 let res = export_and_push_oci_image(
                     &ro_fs,
                     &client,
@@ -907,6 +1004,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             }
             let opts = OciPushOptions {
                 max_layers_per_shard: req.max_layers_per_shard.unwrap_or(128).max(1),
+                allow_public_unencrypted: req.allow_public_unencrypted,
+                strict_encryption_policy: true,
                 ..OciPushOptions::default()
             };
             push_cowfs_snapshot_pinned(
@@ -948,15 +1047,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             if target_vol == self.volume && self.mounted.is_some() {
                 return Err(Errno::EBUSY);
             }
+            if let Some(ref upd) = req.initial_epoch {
+                upd.validate()?;
+            }
             let trust: Option<os_image::Trust> = req
                 .trust_json
                 .as_deref()
-                .map(|raw| os_image::parse(raw.as_bytes()).map_err(|_| Errno::EINVAL))
+                .map(|raw| os_image::Trust::parse(raw.as_bytes()).map_err(|_| Errno::EINVAL))
                 .transpose()?;
             let client = OciClient::new("", Rc::new(transport));
             let now = (self.clock)();
+            let pull_opts = OciPullOptions {
+                allow_public_unencrypted: req.allow_public_unencrypted,
+                initial_epoch: req.initial_epoch.clone(),
+                ..OciPullOptions::default()
+            };
             if let Some((head, packs)) = self.head_store.scoped_stores(&target_vol) {
-                return pull_cowfs_snapshot(
+                return pull_cowfs_snapshot_with_options(
                     &client,
                     &oci_ref.repo,
                     &oci_ref.reference,
@@ -966,10 +1073,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     req.snapshot_name.as_deref(),
                     now,
                     trust.as_ref(),
+                    req.allow_unsigned_dev,
+                    pull_opts,
                 )
                 .await;
             }
-            pull_cowfs_snapshot(
+            pull_cowfs_snapshot_with_options(
                 &client,
                 &oci_ref.repo,
                 &oci_ref.reference,
@@ -979,6 +1088,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 req.snapshot_name.as_deref(),
                 now,
                 trust.as_ref(),
+                req.allow_unsigned_dev,
+                pull_opts,
             )
             .await
         })
@@ -1090,6 +1201,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             {
                 return Err(Errno::EINVAL);
             }
+            let mounted_encrypted = self
+                .mounted
+                .as_ref()
+                .is_some_and(|fs| fs.crypto().is_some_and(|c| c.is_encrypted()));
+            let mounted_locked = self.mounted.as_ref().is_some_and(|fs| fs.crypto_is_locked());
+            // Wave E H6: enforce the same encryption mode policy as `cowfs_oci_push` BEFORE
+            // committing or walking the tree — never emit decrypted plaintext tar streams from an
+            // encrypted (unlocked or locked) volume.
+            if mounted_encrypted || mounted_locked {
+                return Err(Errno::EACCES);
+            }
             let opts = OciTarExportOptions {
                 compress: !req.uncompressed,
                 reproducible: true,
@@ -1098,13 +1220,50 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             let (volume, root_hex, exported) = if let Some(fs) = &self.mounted
                 && req.snapshot.is_none()
             {
+                let cur_head = fs.current_head();
+                enforce_oci_tar_push_policy(
+                    &*self.head_store,
+                    &cur_head,
+                    fs.crypto().is_some_and(|c| c.is_encrypted()),
+                    fs.crypto_is_locked(),
+                    true,
+                )
+                .await?;
                 if !fs.is_read_only() {
                     fs.commit_tx_group().await?;
+                    let committed_head = fs.current_head();
+                    enforce_oci_tar_push_policy(
+                        &*self.head_store,
+                        &committed_head,
+                        fs.crypto().is_some_and(|c| c.is_encrypted()),
+                        fs.crypto_is_locked(),
+                        true,
+                    )
+                    .await?;
                 }
                 let head = fs.current_head();
                 let layer = export_cowfs_oci_tar_layer(fs, &opts).await?;
                 (head.volume.0, digest_to_hex(&head.root), layer)
             } else {
+                {
+                    let _gc = self.head_store.acquire_gc_lock(false).await?;
+                    let (pinned_head, pin) = self
+                        .head_store
+                        .pin_view(&self.volume, req.snapshot.as_deref(), None)
+                        .await?;
+                    let policy_res = enforce_oci_tar_push_policy(
+                        &*self.head_store,
+                        &pinned_head,
+                        mounted_encrypted,
+                        mounted_locked,
+                        true,
+                    )
+                    .await;
+                    if let Some(p) = pin {
+                        let _ = self.head_store.unpin_ro_root(p).await;
+                    }
+                    policy_res?;
+                }
                 let mode = match req.snapshot.as_deref() {
                     Some(snap) => CowFsOpenMode::Snapshot(snap.to_string()),
                     None => CowFsOpenMode::ReadOnly,
@@ -1119,6 +1278,18 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 )
                 .await?;
                 let head = ro_fs.current_head();
+                if let Err(e) = enforce_oci_tar_push_policy(
+                    &*self.head_store,
+                    &head,
+                    ro_fs.crypto().is_some_and(|c| c.is_encrypted()),
+                    ro_fs.crypto_is_locked(),
+                    true,
+                )
+                .await
+                {
+                    let _ = ro_fs.close_clean().await;
+                    return Err(e);
+                }
                 let res = export_cowfs_oci_tar_layer(&ro_fs, &opts).await;
                 let _ = ro_fs.close_clean().await;
                 (head.volume.0, digest_to_hex(&head.root), res?)
@@ -1143,5 +1314,213 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 entries_exported: exported.entries_exported,
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use abi::fs::Timespec;
+    use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+    use cowtree::{
+        LineageKeyring, VolumeCryptoContext, VolumeDek, generate_lineage_id,
+    };
+    use std::sync::Arc;
+    use vfs::{OpenOptions, WriteAt};
+
+    struct VecSink(Vec<u8>);
+
+    impl StreamSink for VecSink {
+        fn write_chunk<'a>(&'a mut self, data: &'a [u8]) -> BoxFuture<'a, usize> {
+            Box::pin(async move {
+                self.0.extend_from_slice(data);
+                Ok(data.len())
+            })
+        }
+    }
+
+    fn test_clock() -> CowFsClock {
+        Rc::new(|| Timespec { sec: 1_700_000_000, nsec: 0 })
+    }
+
+    #[test]
+    fn h6_oci_stream_export_rejects_encrypted_and_allows_public_unencrypted() {
+        vfs::now_or_never(async {
+            let now = (test_clock())();
+
+            // 1. Unlocked encrypted mount -> MUST reject plaintext stream export with EACCES.
+            let enc_hs = Rc::new(MemoryHeadStore::new());
+            let enc_ps = Rc::new(MemoryPackStore::new());
+            let enc_vol = VolumeId("h6-enc".into());
+            let lin = generate_lineage_id().unwrap();
+            let dek = VolumeDek::generate().unwrap();
+            let mut kr = LineageKeyring::new();
+            kr.insert(lin, 1, dek).unwrap();
+            let enc_ctx = VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr)).unwrap();
+            CowFs::format_volume_with_crypto(
+                &*enc_hs,
+                &*enc_ps,
+                enc_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&enc_ctx),
+            )
+            .await
+            .unwrap();
+            let enc_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&enc_hs),
+                    Rc::clone(&enc_ps),
+                    enc_vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()).with_crypto(enc_ctx),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut wopts = OpenOptions::new();
+            wopts.write(true).create(true);
+            let (_, fh) = enc_fs
+                .create(&Cred::root(), &enc_fs.root(), "secret.txt", 0o600, &wopts)
+                .await
+                .unwrap();
+            enc_fs
+                .write_at(&fh, b"top-secret-plaintext", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            enc_fs.release(&fh).await.unwrap();
+            enc_fs.commit_tx_group().await.unwrap();
+            enc_fs.create_snapshot("s1").await.unwrap();
+
+            let enc_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&enc_fs));
+            let exp_req = CowfsOciExportReq {
+                stream_fd: 1,
+                snapshot: None,
+                uncompressed: true,
+            };
+            let mut sink = VecSink(Vec::new());
+            assert_eq!(
+                enc_dev.cowfs_oci_export(&exp_req, &mut sink).await.unwrap_err(),
+                Errno::EACCES
+            );
+            assert!(sink.0.is_empty(), "must not emit any bytes from encrypted mount");
+
+            // Snapshot export on encrypted mount also rejected with EACCES.
+            let snap_req = CowfsOciExportReq {
+                stream_fd: 1,
+                snapshot: Some("s1".into()),
+                uncompressed: true,
+            };
+            assert_eq!(
+                enc_dev.cowfs_oci_export(&snap_req, &mut sink).await.unwrap_err(),
+                Errno::EACCES
+            );
+            assert!(sink.0.is_empty());
+
+            // Unmounted encrypted volume device also rejected with EACCES.
+            let unmounted_enc = CowFsVolumeDevice::unmounted(
+                enc_vol.clone(),
+                Rc::clone(&enc_hs),
+                Rc::clone(&enc_ps),
+                WriterModel::Local,
+                Durability::TreeCommit,
+                test_clock(),
+            );
+            assert_eq!(
+                unmounted_enc
+                    .cowfs_oci_export(&exp_req, &mut sink)
+                    .await
+                    .unwrap_err(),
+                Errno::EACCES
+            );
+            assert!(sink.0.is_empty());
+
+            // Locked encrypted mount also rejected with EACCES.
+            enc_fs.lock_and_purge_plaintext_caches();
+            assert_eq!(
+                enc_dev.cowfs_oci_export(&exp_req, &mut sink).await.unwrap_err(),
+                Errno::EACCES
+            );
+            assert!(sink.0.is_empty());
+
+            // 2. Unannotated legacy volume (encryption == None) fails closed with EACCES.
+            let leg_hs = Rc::new(MemoryHeadStore::new());
+            let leg_ps = Rc::new(MemoryPackStore::new());
+            let leg_vol = VolumeId("h6-legacy".into());
+            CowFs::format_volume(&*leg_hs, &*leg_ps, leg_vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let leg_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&leg_hs),
+                    Rc::clone(&leg_ps),
+                    leg_vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()),
+                )
+                .await
+                .unwrap(),
+            );
+            let leg_dev = CowFsVolumeDevice::from_mounted(leg_fs);
+            assert_eq!(
+                leg_dev.cowfs_oci_export(&exp_req, &mut sink).await.unwrap_err(),
+                Errno::EACCES
+            );
+            assert!(sink.0.is_empty());
+
+            // 3. Explicit PublicUnencrypted mount -> ALLOWED.
+            let pub_hs = Rc::new(MemoryHeadStore::new());
+            let pub_ps = Rc::new(MemoryPackStore::new());
+            let pub_vol = VolumeId("h6-pub".into());
+            let pub_ctx = VolumeCryptoContext::public_unencrypted();
+            CowFs::format_volume_with_crypto(
+                &*pub_hs,
+                &*pub_ps,
+                pub_vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&pub_ctx),
+            )
+            .await
+            .unwrap();
+            let pub_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&pub_hs),
+                    Rc::clone(&pub_ps),
+                    pub_vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()),
+                )
+                .await
+                .unwrap(),
+            );
+            let (_, pfh) = pub_fs
+                .create(&Cred::root(), &pub_fs.root(), "readme.txt", 0o644, &wopts)
+                .await
+                .unwrap();
+            pub_fs
+                .write_at(&pfh, b"public-artifact", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            pub_fs.release(&pfh).await.unwrap();
+            pub_fs.commit_tx_group().await.unwrap();
+
+            let pub_dev = CowFsVolumeDevice::from_mounted(pub_fs);
+            let mut pub_sink = VecSink(Vec::new());
+            let resp = pub_dev
+                .cowfs_oci_export(&exp_req, &mut pub_sink)
+                .await
+                .unwrap();
+            assert_eq!(resp.volume, "h6-pub");
+            assert!(!pub_sink.0.is_empty());
+            assert!(resp.entries_exported >= 1);
+        })
+        .unwrap();
     }
 }

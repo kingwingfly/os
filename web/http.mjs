@@ -40,10 +40,10 @@ export function closeOnLeaving(fds, fdEpoch) {
   const url = fdEpoch ? '/api/sys?fd_epoch=' + encodeURIComponent(fdEpoch) : '/api/sys';
   if (fds.length) navigator.sendBeacon(url, new Blob([JSON.stringify({ calls: fds.map(fd => ({ close: { fd } })) })], { type: 'application/json' }));
 }
-// pwrite(2) of chunk `index` through the descriptor `fd`, which R2 checks against `sha256` if
+// pwrite(2) of chunk `index` through the descriptor `fd`, which R2 checks against `sha384` if
 // given: the Worker's answer, or an error with its errno and HTTP status.
-export async function pwrite(fd, index, body, sha256, fdEpoch) {
-  const headers = sha256 ? { 'X-Chunk-SHA256': sha256 } : {};
+export async function pwrite(fd, index, body, sha384, fdEpoch) {
+  const headers = sha384 ? { 'X-Chunk-SHA384': sha384 } : {};
   if (fdEpoch) headers['X-Fd-Epoch'] = fdEpoch;
   const response = await fetch(`/api/pwrite?fd=${fd}&index=${index}`, { method: 'PUT', headers, body });
   let reply = {}; try { reply = await response.json(); } catch {}

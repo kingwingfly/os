@@ -1,44 +1,44 @@
-//! Self-verifying read-only Snapshot Pack Archive (`OSCOWA1\0`, `.cowpack`) encoder, footer/index
+//! Self-verifying read-only Snapshot Pack Archive (`OSCOWA2\0`, `.cowpack`) encoder, footer/index
 //! parser, and zero-copy random-access [`ArchiveReader`] (`docs/architecture/contract.md` §2.15,
 //! §2.16, #79).
 //!
 //! Binary layout (all integers big-endian):
 //! ```text
-//! [0..16]           Header: magic[8] ("OSCOWA1\0") || version[2] (1) || flags[2] (0) || reserved[4] (0)
-//! [16..pack_end]    Concatenated `COWP` packs (each <= 8 MiB)
+//! [0..16]           Header: magic[8] ("OSCOWA2\0") || version[2] (2) || flags[2] (0) || reserved[4] (0)
+//! [16..pack_end]    Concatenated `COWP` v2 packs (each <= 8 MiB)
 //! [pack_end..n_end] Concatenated length-prefixed nodes (`len[4] || bytes[len]`)
 //! [n_end..idx_end]  Sorted binary index:
-//!                     pack_count[4]  + [pack_sha256[32], offset[8], len[4]] * pack_count
-//!                     block_count[4] + [block_digest[32], pack_idx[4], pack_off[4], block_len[4]] * block_count
-//!                     node_count[4]  + [node_digest[32], offset[8], len[4]] * node_count
-//! [EOF-96..EOF]     96-byte Footer:
-//!                     magic[8] ("OSCOWA1F") || version[2] (1) || flags[2] (0) || reserved[4] (0)
-//!                     || index_offset[8] || index_len[8] || root_digest[32] || index_sha256[32]
+//!                     pack_count[4]  + [pack_sha384[48], offset[8], len[4]] * pack_count
+//!                     block_count[4] + [block_digest[48], pack_idx[4], pack_off[4], block_len[4]] * block_count
+//!                     node_count[4]  + [node_digest[48], offset[8], len[4]] * node_count
+//! [EOF-128..EOF]    128-byte Footer:
+//!                     magic[8] ("OSCOWA2F") || version[2] (2) || flags[2] (0) || reserved[4] (0)
+//!                     || index_offset[8] || index_len[8] || root_digest[48] || index_sha384[48]
 //! ```
 
 use crate::pack::BuiltPack;
-use crate::store::Digest;
-use crate::{EXTENT_MAX_BYTES, NODE_MAX_BYTES, PACK_MAX_BYTES, sha256};
+use crate::store::{CasDigest, Digest};
+use crate::{EXTENT_MAX_BYTES, NODE_MAX_BYTES, PACK_MAX_BYTES, sha384};
 use abi::Errno;
 use std::collections::BTreeMap;
 use vfs::{BoxFuture, Result};
 
-/// Archive header magic (`OSCOWA1\0`).
-pub const ARCHIVE_HEADER_MAGIC: [u8; 8] = *b"OSCOWA1\0";
-/// Archive footer magic (`OSCOWA1F`).
-pub const ARCHIVE_FOOTER_MAGIC: [u8; 8] = *b"OSCOWA1F";
+/// Archive header magic (`OSCOWA2\0`).
+pub const ARCHIVE_HEADER_MAGIC: [u8; 8] = *b"OSCOWA2\0";
+/// Archive footer magic (`OSCOWA2F`).
+pub const ARCHIVE_FOOTER_MAGIC: [u8; 8] = *b"OSCOWA2F";
 /// Archive format version.
-pub const ARCHIVE_VERSION: u16 = 1;
+pub const ARCHIVE_VERSION: u16 = 2;
 /// Header size in bytes (`16`).
 pub const ARCHIVE_HEADER_BYTES: usize = 16;
-/// Footer size in bytes (`96`).
-pub const ARCHIVE_FOOTER_BYTES: usize = 96;
+/// Footer size in bytes (`128`).
+pub const ARCHIVE_FOOTER_BYTES: usize = 128;
 /// Bounded maximum index size (`16 MiB`) preventing OOM on corrupt footers in `wasm32`.
 pub const ARCHIVE_MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
 
-const PACK_ENTRY_BYTES: usize = 32 + 8 + 4; // 44
-const BLOCK_ENTRY_BYTES: usize = 32 + 4 + 4 + 4; // 44
-const NODE_ENTRY_BYTES: usize = 32 + 8 + 4; // 44
+const PACK_ENTRY_BYTES: usize = 48 + 8 + 4; // 60
+const BLOCK_ENTRY_BYTES: usize = 48 + 4 + 4 + 4; // 60
+const NODE_ENTRY_BYTES: usize = 48 + 8 + 4; // 60
 
 /// Indexed `COWP` pack location inside a `.cowpack` file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,7 +65,7 @@ pub struct ArchiveNodeEntry {
     pub len: u32,
 }
 
-/// Parsed 96-byte `OSCOWA1F` trailer footer.
+/// Parsed 128-byte `OSCOWA2F` trailer footer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveFooter {
     pub version: u16,
@@ -73,7 +73,7 @@ pub struct ArchiveFooter {
     pub index_offset: u64,
     pub index_len: u64,
     pub root_digest: Digest,
-    pub index_sha256: Digest,
+    pub index_sha384: Digest,
 }
 
 /// Verified sorted binary index of a `.cowpack` archive.
@@ -165,10 +165,8 @@ pub fn decode_archive_footer(bytes: &[u8], file_size: u64) -> Result<ArchiveFoot
     }
     let index_offset = u64::from_be_bytes(bytes[16..24].try_into().unwrap());
     let index_len = u64::from_be_bytes(bytes[24..32].try_into().unwrap());
-    let mut root_digest = [0u8; 32];
-    root_digest.copy_from_slice(&bytes[32..64]);
-    let mut index_sha256 = [0u8; 32];
-    index_sha256.copy_from_slice(&bytes[64..96]);
+    let root_digest = CasDigest::from_slice(&bytes[32..80]).map_err(|_| Errno::EIO)?;
+    let index_sha384 = CasDigest::from_slice(&bytes[80..128]).map_err(|_| Errno::EIO)?;
 
     if index_len > ARCHIVE_MAX_INDEX_BYTES || index_offset < ARCHIVE_HEADER_BYTES as u64 {
         return Err(Errno::EIO);
@@ -187,16 +185,16 @@ pub fn decode_archive_footer(bytes: &[u8], file_size: u64) -> Result<ArchiveFoot
         index_offset,
         index_len,
         root_digest,
-        index_sha256,
+        index_sha384,
     })
 }
 
-/// Decode and SHA-256 verify the sorted binary index section against `footer`.
+/// Decode and SHA-384 verify the sorted binary index section against `footer`.
 pub fn decode_archive_index(bytes: &[u8], footer: &ArchiveFooter) -> Result<ArchiveIndex> {
     if bytes.len() as u64 != footer.index_len {
         return Err(Errno::EIO);
     }
-    if sha256(bytes) != footer.index_sha256 {
+    if sha384(bytes) != footer.index_sha384 {
         return Err(Errno::EIO);
     }
     let mut cursor = 0usize;
@@ -337,7 +335,7 @@ pub async fn probe_archive_footer<R: ArchiveReader>(reader: &R) -> Result<Option
 }
 
 const INDEX_PAGE: usize = 32 * 1024;
-const ROW_BYTES: usize = 44;
+const ROW_BYTES: usize = 60;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ArchiveTable {
@@ -392,7 +390,7 @@ impl PagedArchiveIndex {
             let bytes = reader
                 .read_at(self.start + (page * INDEX_PAGE) as u64, len)
                 .await?;
-            if bytes.len() != len || sha256(&bytes) != self.hashes[page] {
+            if bytes.len() != len || sha384(&bytes) != self.hashes[page] {
                 return Err(Errno::EIO);
             }
             result[done..done + n].copy_from_slice(&bytes[within..within + n]);
@@ -438,7 +436,7 @@ impl PagedArchiveIndex {
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
             let row = self.row(r, t, mid).await?;
-            match row[..32].cmp(d) {
+            match row[..48].cmp(d.as_slice()) {
                 std::cmp::Ordering::Equal => return Ok(Some(mid)),
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
@@ -450,9 +448,9 @@ impl PagedArchiveIndex {
     pub async fn pack_at(&self, r: &impl ArchiveReader, i: usize) -> Result<ArchivePackEntry> {
         let row = self.row(r, self.packs, i).await?;
         Ok(ArchivePackEntry {
-            digest: row[..32].try_into().unwrap(),
-            offset: u64::from_be_bytes(row[32..40].try_into().unwrap()),
-            len: u32::from_be_bytes(row[40..].try_into().unwrap()),
+            digest: CasDigest(row[..48].try_into().unwrap()),
+            offset: u64::from_be_bytes(row[48..56].try_into().unwrap()),
+            len: u32::from_be_bytes(row[56..].try_into().unwrap()),
         })
     }
     pub async fn find_pack(
@@ -468,9 +466,9 @@ impl PagedArchiveIndex {
     pub async fn node_at(&self, r: &impl ArchiveReader, i: usize) -> Result<ArchiveNodeEntry> {
         let row = self.row(r, self.nodes, i).await?;
         Ok(ArchiveNodeEntry {
-            digest: row[..32].try_into().unwrap(),
-            offset: u64::from_be_bytes(row[32..40].try_into().unwrap()),
-            len: u32::from_be_bytes(row[40..].try_into().unwrap()),
+            digest: CasDigest(row[..48].try_into().unwrap()),
+            offset: u64::from_be_bytes(row[48..56].try_into().unwrap()),
+            len: u32::from_be_bytes(row[56..].try_into().unwrap()),
         })
     }
     pub async fn find_node(
@@ -486,10 +484,10 @@ impl PagedArchiveIndex {
     async fn block_at(&self, r: &impl ArchiveReader, i: usize) -> Result<ArchiveBlockEntry> {
         let row = self.row(r, self.blocks, i).await?;
         Ok(ArchiveBlockEntry {
-            digest: row[..32].try_into().unwrap(),
-            pack_idx: u32::from_be_bytes(row[32..36].try_into().unwrap()),
-            pack_off: u32::from_be_bytes(row[36..40].try_into().unwrap()),
-            block_len: u32::from_be_bytes(row[40..].try_into().unwrap()),
+            digest: CasDigest(row[..48].try_into().unwrap()),
+            pack_idx: u32::from_be_bytes(row[48..52].try_into().unwrap()),
+            pack_off: u32::from_be_bytes(row[52..56].try_into().unwrap()),
+            block_len: u32::from_be_bytes(row[56..].try_into().unwrap()),
         })
     }
     pub async fn find_block(
@@ -522,10 +520,10 @@ fn section_end(records: &mut Vec<(u64, u32)>, mut start: u64, limit: u64) -> Res
 pub async fn open_archive_index<R: ArchiveReader>(
     reader: &R,
 ) -> Result<(ArchiveFooter, PagedArchiveIndex)> {
-    use sha2::{Digest as _, Sha256};
+    use sha2::{Digest as _, Sha384};
     let footer = probe_archive_footer(reader).await?.ok_or(Errno::EIO)?;
     let len = usize::try_from(footer.index_len).map_err(|_| Errno::EIO)?;
-    let mut hash = Sha256::new();
+    let mut hash = Sha384::new();
     let mut hashes = Vec::with_capacity(len.div_ceil(INDEX_PAGE));
     for pos in (0..len).step_by(INDEX_PAGE) {
         let n = (len - pos).min(INDEX_PAGE);
@@ -534,9 +532,9 @@ pub async fn open_archive_index<R: ArchiveReader>(
             return Err(Errno::EIO);
         }
         hash.update(&bytes);
-        hashes.push(sha256(&bytes));
+        hashes.push(sha384(&bytes));
     }
-    if hash.finalize().as_slice() != footer.index_sha256 {
+    if hash.finalize().as_slice() != footer.index_sha384.as_slice() {
         return Err(Errno::EIO);
     }
     let mut index = PagedArchiveIndex {
@@ -657,7 +655,7 @@ impl ArchiveWriter {
     }
 
     pub fn record_pack(&mut self, built: &BuiltPack) -> Result<bool> {
-        let digest = sha256(&built.bytes);
+        let digest = sha384(&built.bytes);
         if self.packs.contains_key(&digest) {
             return Ok(false);
         }
@@ -704,7 +702,7 @@ impl ArchiveWriter {
 
     /// Emit bounded index pages followed by the authenticated footer.
     pub fn finish_chunks(self, root: Digest) -> Result<impl Iterator<Item = Vec<u8>>> {
-        use sha2::{Digest as _, Sha256};
+        use sha2::{Digest as _, Sha384};
         if !self.has_node(&root) {
             return Err(Errno::EINVAL);
         }
@@ -719,9 +717,9 @@ impl ArchiveWriter {
         }
         fn record(digest: Digest, offset: u64, len: u32) -> (usize, [u8; ROW_BYTES]) {
             let mut row = [0; ROW_BYTES];
-            row[..32].copy_from_slice(&digest);
-            row[32..40].copy_from_slice(&offset.to_be_bytes());
-            row[40..].copy_from_slice(&len.to_be_bytes());
+            row[..48].copy_from_slice(digest.as_slice());
+            row[48..56].copy_from_slice(&offset.to_be_bytes());
+            row[56..].copy_from_slice(&len.to_be_bytes());
             (ROW_BYTES, row)
         }
         let packs = std::iter::once(count(self.packs.len())).chain(
@@ -741,7 +739,7 @@ impl ArchiveWriter {
                 .map(|(d, (off, len))| record(d, off, len)),
         );
         let mut rows = packs.chain(blocks).chain(nodes);
-        let mut hash = Some(Sha256::new());
+        let mut hash = Some(Sha384::new());
         let mut len = 0u64;
         Ok(std::iter::from_fn(move || {
             let hasher = hash.as_mut()?;
@@ -762,8 +760,8 @@ impl ArchiveWriter {
             footer[8..10].copy_from_slice(&ARCHIVE_VERSION.to_be_bytes());
             footer[16..24].copy_from_slice(&self.offset.to_be_bytes());
             footer[24..32].copy_from_slice(&len.to_be_bytes());
-            footer[32..64].copy_from_slice(&root);
-            footer[64..].copy_from_slice(&hash.take()?.finalize());
+            footer[32..80].copy_from_slice(root.as_slice());
+            footer[80..].copy_from_slice(&hash.take()?.finalize());
             Some(footer.to_vec())
         }))
     }
@@ -805,10 +803,8 @@ fn read_u64(bytes: &[u8], cursor: &mut usize) -> Result<u64> {
 }
 
 fn read_digest(bytes: &[u8], cursor: &mut usize) -> Result<Digest> {
-    let s = read_slice(bytes, cursor, 32)?;
-    let mut d = [0u8; 32];
-    d.copy_from_slice(s);
-    Ok(d)
+    let s = read_slice(bytes, cursor, CasDigest::LEN)?;
+    CasDigest::from_slice(s).map_err(|_| Errno::EIO)
 }
 
 #[cfg(test)]
@@ -836,11 +832,11 @@ mod tests {
     #[test]
     fn archive_roundtrip_and_corruption_detection() {
         let block = vec![0x77u8; 64 * 1024];
-        let block_dig = sha256(&block);
+        let block_dig = sha384(&block);
         let built = encode_pack(&[(block_dig, block.clone())]).unwrap();
 
         let root_node = b"fake-root-node".to_vec();
-        let root_dig = sha256(&root_node);
+        let root_dig = sha384(&root_node);
 
         let mut writer = ArchiveWriter::new();
         let mut raw = Vec::new();

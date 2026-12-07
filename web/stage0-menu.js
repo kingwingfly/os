@@ -9,6 +9,8 @@
 // Signed-in users and those who load Cloud presets can also boot them or save them to the ESP.
 
 import { onKernelPort, kernelPort } from './kernel/protocol.js';
+import { pqcCloudLogin, pqcBootstrapRoot, pqcCloudStatus } from './pqc-auth-client.js';
+import { promptRootBootstrapCredentials, showOneTimeSecretDialog } from './pqc-bootstrap-modal.js';
 
 import { bootCloudScope, bootVolumeOptions, findBootSysroot, parseBootCmdline } from './kernel/boot-target.js';
 export { bootCloudScope, findBootSysroot, parseBootCmdline };
@@ -69,6 +71,7 @@ function isBootableSysroot(sr) {
 
 function failureHeading(kind) {
   switch (kind) {
+    case 'legacy_profile': return 'Legacy Pre-PQC Profile Detected';
     case 'cloud_auth_required': return 'Cloud Sign-In Required';
     case 'cloud_offline': return 'Cloud Sysroot Unreachable';
     case 'not_bootable': return 'Root Filesystem Is Not Bootable';
@@ -262,6 +265,27 @@ export function installStage0BootMenu() {
     }
   }
 
+  async function resetLegacyProfile() {
+    if (busy || !state) return;
+    stopCountdown();
+    busy = true;
+    statusNote = 'Resetting legacy pre-PQC profile…';
+    render();
+    try {
+      await kernelPort().request('stage0_reset_legacy_profile', {});
+      const fresh = await kernelPort().request('stage0_status');
+      if (fresh?.esp) state.esp = fresh.esp;
+      state.failure = fresh?.failure ?? null;
+      busy = false;
+      statusNote = 'Legacy pre-PQC profile reset. Select a boot entry to continue.';
+      render();
+    } catch (err) {
+      busy = false;
+      statusNote = `Failed to reset legacy profile: ${err?.detail || err?.message || err}`;
+      render();
+    }
+  }
+
   async function saveSelectedPresetToEsp() {
     if (busy || !state) return;
     stopCountdown();
@@ -294,14 +318,61 @@ export function installStage0BootMenu() {
     statusNote = 'Signing in to Cloud…';
     render();
     try {
-      const res = await fetch('/api/cloud-auth/login', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, password }),
-      });
-      const payload = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(payload?.error || `Cloud sign-in failed (HTTP ${res.status})`);
+      const port = kernelPort();
+      const vaultBefore = port ? await port.request('vault_status', {}).catch(() => null) : null;
+      const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+      const status = username === 'root'
+        ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
+        : null;
+      let payload;
+      if (username === 'root' && status?.root_bootstrapped === false) {
+        // Codex B2 & M3: Collect an independent new root passphrase separate from the deployment
+        // bootstrap secret, then require explicit acknowledgement of the one-time Recovery Key
+        // before loading presets or booting.
+        statusNote = 'Root account requires first-time CNSA 2.0 bootstrap…';
+        render();
+        const creds = await promptRootBootstrapCredentials({
+          initialBootstrapSecret: password || '',
+        });
+        statusNote = 'Bootstrapping root account (ML-KEM-1024 + ML-DSA-87)…';
+        render();
+        let recoveryModalShown = false;
+        const presentRootRecoveryKey = async ({ recovery_key_display }) => {
+          if (recoveryModalShown || !recovery_key_display) return;
+          recoveryModalShown = true;
+          statusNote = 'Root account bootstrapped. Save and acknowledge your one-time Recovery Key to continue.';
+          render();
+          await showOneTimeSecretDialog({
+            kind: 'root-recovery-key',
+            title: 'Save Your One-Time Root Recovery Key',
+            subtitle: 'Your root account is now bootstrapped with CNSA 2.0 keys. Store this 256-bit recovery key offline before continuing — it will NOT be shown again and is required if you lose your root passphrase.',
+            secretText: recovery_key_display,
+            filename: 'os-root-recovery-key.txt',
+            requireAck: true,
+          });
+        };
+        payload = await pqcBootstrapRoot(creds.bootstrapSecret, creds.rootPassword, {
+          origin: location.origin,
+          kernelPort: port,
+          ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+          onRecoveryKeyCommitted: presentRootRecoveryKey,
+        });
+        if (payload?.recovery_key_display && !recoveryModalShown) {
+          await presentRootRecoveryKey({ recovery_key_display: payload.recovery_key_display });
+        }
+      } else {
+        payload = await pqcCloudLogin(username, password, {
+          origin: location.origin,
+          kernelPort: port,
+          ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+          autoBootstrapRoot: false,
+        });
+      }
+      if (payload?.switchedOrLocked === true || payload?.recovery_key_suppressed === true) {
+        throw Object.assign(
+          new Error('Session changed or vault locked during Cloud sign-in; aborted credential attachment.'),
+          { errno: 'ECANCELED' },
+        );
       }
       const selectedId = combinedEntries()[selectedIdx]?.id;
       const ctx = await fetchOnlineCloudPresets();
@@ -429,6 +500,7 @@ export function installStage0BootMenu() {
           <div class="stage0-alert-msg">${escHtml(failure.message)}</div>
           ${failure.detail ? `<div class="stage0-alert-detail">${escHtml(failure.detail)}</div>` : ''}
           <div class="stage0-alert-actions">
+            ${failure.kind === 'legacy_profile' ? `<button type="button" class="primary" data-stage0-reset-legacy-profile ${busy ? 'disabled' : ''}>Reset Legacy Profile</button>` : ''}
             ${failure.kind === 'cloud_auth_required' ? `<button type="button" class="primary" data-stage0-toggle-signin>Sign in to Cloud</button>` : ''}
             <button type="button" data-stage0-retry ${busy ? 'disabled' : ''}>Retry Selected</button>
             ${localEntry ? `<button type="button" data-stage0-boot-local ${busy ? 'disabled' : ''}>Boot Local OS (${escHtml(localEntry.id)})</button>` : ''}
@@ -554,6 +626,7 @@ export function installStage0BootMenu() {
 
     rootEl.querySelector('[data-stage0-boot-btn]')?.addEventListener('click', () => void bootSelected());
     rootEl.querySelector('[data-stage0-retry]')?.addEventListener('click', () => void bootSelected());
+    rootEl.querySelector('[data-stage0-reset-legacy-profile]')?.addEventListener('click', () => void resetLegacyProfile());
     rootEl.querySelector('[data-stage0-boot-local]')?.addEventListener('click', () => {
       if (localEntry) void bootSelected(localEntry);
     });

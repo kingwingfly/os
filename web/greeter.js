@@ -1,8 +1,19 @@
 import { verifyRelease } from './release.js';
 import init from './pkg/frontend.js';
 import './session-viewport.js';
-import { kernelCall } from './kernel/protocol.js';
+import { kernelCall, kernelPort } from './kernel/protocol.js';
 import { enterSession, sessionTarget } from './session-targets.js';
+import {
+  pqcCloudLogin,
+  pqcBootstrapRoot,
+  pqcEnrollVault,
+  pqcWipeVaultOnLogout,
+  pqcCloudStatus,
+} from './pqc-auth-client.js';
+import {
+  promptRootBootstrapCredentials,
+  showOneTimeSecretDialog,
+} from './pqc-bootstrap-modal.js';
 
 let target = new URLSearchParams(location.search).get('target') ?? 'desktop';
 try { sessionTarget(target); } catch { target = 'desktop'; }
@@ -58,15 +69,88 @@ async function greeterCall(op, args, scope) {
     return { uid: local.uid, signed_in: false };
   }
   if (op === 'login') {
-    const res = await fetch('/api/cloud-auth/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username: args?.username ?? 'root', password: args?.password ?? '' }),
-    });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(body.error || `Sign-in failed (${res.status})`);
+    const username = args?.username ?? 'root';
+    const password = args?.password ?? '';
+    const port = kernelPort();
+    const vaultBefore = port ? await port.request('vault_status', {}).catch(() => null) : null;
+    const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+    let body;
+    const status = username === 'root'
+      ? await pqcCloudStatus({ origin: location.origin }).catch(() => null)
+      : null;
+    if (username === 'root' && status?.root_bootstrapped === false) {
+      // Codex B2 & M3: Collect an independent new root passphrase separate from the deployment
+      // bootstrap secret, then block navigation until the user acknowledges the one-time Recovery Key.
+      let bootstrapSecret = typeof args?.bootstrapSecret === 'string' ? args.bootstrapSecret : '';
+      let rootPassword = typeof args?.rootPassword === 'string' ? args.rootPassword : '';
+      if (bootstrapSecret && !rootPassword && password && password !== bootstrapSecret) {
+        rootPassword = password;
+      }
+      if (!bootstrapSecret || !rootPassword || bootstrapSecret === rootPassword) {
+        const creds = await promptRootBootstrapCredentials({
+          initialBootstrapSecret: bootstrapSecret || password || '',
+        });
+        bootstrapSecret = creds.bootstrapSecret;
+        rootPassword = creds.rootPassword;
+      }
+      let recoveryModalShown = false;
+      const presentRootRecoveryKey = async ({ recovery_key_display }) => {
+        if (recoveryModalShown || !recovery_key_display || args?.skipRecoveryModal) return;
+        recoveryModalShown = true;
+        await showOneTimeSecretDialog({
+          kind: 'root-recovery-key',
+          title: 'Save Your One-Time Root Recovery Key',
+          subtitle: 'Your root account is now bootstrapped with CNSA 2.0 keys. Store this 256-bit recovery key offline before continuing — it will NOT be shown again and is required if you lose your root passphrase.',
+          secretText: recovery_key_display,
+          filename: 'os-root-recovery-key.txt',
+          requireAck: true,
+        });
+      };
+      body = await pqcBootstrapRoot(bootstrapSecret, rootPassword, {
+        origin: location.origin,
+        kernelPort: port,
+        ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+        onRecoveryKeyCommitted: presentRootRecoveryKey,
+      });
+      if (body?.recovery_key_display && !recoveryModalShown) {
+        await presentRootRecoveryKey({ recovery_key_display: body.recovery_key_display });
+      }
+    } else {
+      body = await pqcCloudLogin(username, password, {
+        origin: location.origin,
+        kernelPort: port,
+        ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+        autoBootstrapRoot: false,
+      });
+    }
+    if (body?.switchedOrLocked === true || body?.recovery_key_suppressed === true) {
+      setPendingCloudAttach(null);
+      throw Object.assign(
+        new Error('Local session changed or vault locked during Cloud sign-in; aborted credential attachment.'),
+        { errno: 'ECANCELED' },
+      );
+    }
+    if (body?.keyless === true && args?.enrollPassphrase) {
+      const enrolled = await pqcEnrollVault(body.user_id, args.enrollPassphrase, {
+        origin: location.origin,
+        kernelPort: kernelPort(),
+        expectedUserId: body.user_id,
+        expectedUsername: body.username ?? body.user ?? username,
+        expectedUid: typeof body.uid === 'number' ? body.uid : undefined,
+      });
+      if (enrolled?.recovery_key_display && !args?.skipRecoveryModal) {
+        await showOneTimeSecretDialog({
+          kind: 'recovery-key',
+          title: 'Save Your Account Recovery Key',
+          subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline before continuing — it will not be shown again.',
+          secretText: enrolled.recovery_key_display,
+          filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
+          requireAck: true,
+        });
+      }
+    }
     setPendingCloudAttach({
-      username: body.username ?? body.user ?? args?.username ?? 'root',
+      username: body.username ?? body.user ?? username,
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
@@ -75,6 +159,7 @@ async function greeterCall(op, args, scope) {
   }
   if (op === 'logout') {
     setPendingCloudAttach(null);
+    await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(() => {});
     if (!expected?.signed_in || navigator.onLine === false) return;
     const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
     const body = await res.json().catch(() => ({}));
@@ -121,6 +206,9 @@ async function inspectControls() {
 window.osGreeter = {
   target: () => target,
   state: () => ({ session, boot }),
+  pqcCloudLogin: (username, password, opts = {}) => pqcCloudLogin(username, password, { origin: location.origin, ...opts }),
+  pqcBootstrapRoot: (bootstrapSecret, rootPassword, opts = {}) => pqcBootstrapRoot(bootstrapSecret, rootPassword, { origin: location.origin, ...opts }),
+  pqcEnrollVault: (userId, passphrase, opts = {}) => pqcEnrollVault(userId, passphrase, { origin: location.origin, ...opts }),
   identity: async () => {
     const cloud = await cloudAccount();
     // A cold greeter can offer local entry before starting the kernel.
@@ -151,6 +239,7 @@ window.osGreeter = {
         if (view?.id !== id) throw new Error('The account or session changed. Refresh to check its status.');
       }
     } else {
+      await verifyRelease();
       if (!boot?.boot) await inspectControls();
       if (!boot?.boot) throw new Error('Refresh the local root account before restarting this Machine.');
       const id = boot.boot;

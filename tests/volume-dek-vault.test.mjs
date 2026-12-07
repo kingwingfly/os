@@ -1,0 +1,1536 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomBytes, webcrypto } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  createVaultHost,
+  MAX_DEK_WRAP_JSON_BYTES,
+  ML_DSA_87_PK_BYTES,
+  ML_DSA_87_SEED_BYTES,
+  ML_KEM_1024_PK_BYTES,
+  ML_KEM_1024_SEED_BYTES,
+  openLineageKeyringV2,
+  sealLineageKeyringV2,
+  VAULT_HOST_RPCS,
+  VAULT_SYNC_CHANNEL,
+  VOLUME_DEK_BYTES,
+} from '../web/kernel/vault-host.js';
+
+const HERE = fileURLToPath(new URL('.', import.meta.url));
+const REPO_ROOT = resolve(HERE, '..');
+const DIST_DIR = join(REPO_ROOT, 'dist');
+const cryptoApi = globalThis.crypto ?? webcrypto;
+
+function b64urlDecode(str) {
+  return new Uint8Array(Buffer.from(str, 'base64url'));
+}
+
+function b64urlEncode(bytes) {
+  return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64url');
+}
+
+async function sha384Hex(bytes) {
+  const digest = await cryptoApi.subtle.digest('SHA-384', bytes);
+  return Buffer.from(digest).toString('hex');
+}
+
+function isAllZero(u8) {
+  return u8 instanceof Uint8Array && u8.every(b => b === 0);
+}
+
+function createMockBroadcastChannelFactory() {
+  const peers = new Map();
+  return class MockBroadcastChannel {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      if (!peers.has(name)) peers.set(name, new Set());
+      peers.get(name).add(this);
+    }
+    postMessage(data) {
+      for (const peer of peers.get(this.name) ?? []) {
+        if (peer !== this && typeof peer.onmessage === 'function') {
+          peer.onmessage({ data: structuredClone(data) });
+        }
+      }
+    }
+    close() {
+      peers.get(this.name)?.delete(this);
+    }
+  };
+}
+
+function createMockIdbFactory() {
+  const dbs = new Map();
+  return {
+    open(name) {
+      const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+      queueMicrotask(() => {
+        let stores = dbs.get(name);
+        const isNew = !stores;
+        if (!stores) {
+          stores = new Map();
+          dbs.set(name, stores);
+        }
+        const db = {
+          objectStoreNames: { contains: storeName => stores.has(storeName) },
+          createObjectStore(storeName) {
+            if (!stores.has(storeName)) stores.set(storeName, new Map());
+          },
+          transaction(storeName) {
+            const storeMap = stores.get(storeName);
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              objectStore() {
+                return {
+                  get(key) {
+                    const gReq = { result: undefined, onsuccess: null, onerror: null };
+                    queueMicrotask(() => {
+                      gReq.result = storeMap.get(key);
+                      gReq.onsuccess?.();
+                      tx.oncomplete?.();
+                    });
+                    return gReq;
+                  },
+                  put(val, key) { storeMap.set(key, val); },
+                  clear() { storeMap.clear(); },
+                };
+              },
+            };
+            queueMicrotask(() => tx.oncomplete?.());
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        if (isNew) req.onupgradeneeded?.();
+        req.onsuccess?.();
+      });
+      return req;
+    },
+  };
+}
+
+async function loadRealPqcAuth() {
+  const jsPath = join(DIST_DIR, 'pqc-auth.js');
+  const wasmPath = join(DIST_DIR, 'pqc_auth_bg.wasm');
+  const [wasmBytes, mod] = await Promise.all([
+    readFile(wasmPath),
+    import(pathToFileURL(jsPath).href),
+  ]);
+  await mod.default({ module_or_path: wasmBytes });
+  return mod;
+}
+
+async function enrollAndUnlock(host, userId, password) {
+  const prep = await host.handleRpc('vault_prepare_enrollment', { userId, password });
+  const pub = prep.enrollment;
+  const committed = await host.handleRpc('vault_commit_staged', {
+    stageId: prep.stageId,
+    expectedEpoch: prep.epoch,
+    expectedLockEpoch: prep.lockEpoch,
+    persistReload: false,
+    serverEcho: {
+      user_id: pub.user_id,
+      key_version: pub.key_version,
+      ml_kem_1024_pk_b64: pub.ml_kem_1024_pk_b64,
+      ml_dsa_87_pk_b64: pub.ml_dsa_87_pk_b64,
+      pw_wrapped_keys: pub.pw_wrapped_keys,
+    },
+  });
+  assert.equal(committed.unlocked, true);
+  return { pub, password };
+}
+
+test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks, zeroization, and main-page isolation', async t => {
+  const realWasm = await loadRealPqcAuth();
+  assert.equal(typeof realWasm.wasm_wrap_volume_dek_v2, 'function');
+  assert.equal(typeof realWasm.wasm_unwrap_volume_dek_v2, 'function');
+  assert.equal(typeof realWasm.wasm_verify_volume_dek_wrap_v2_signature, 'function');
+
+  // Enroll Alice & Bob once with real FIPS 203 ML-KEM-1024 + FIPS 204 ML-DSA-87 WASM keys.
+  const aliceHost = createVaultHost({ distDir: DIST_DIR, cryptoApi });
+  const bobHost = createVaultHost({ distDir: DIST_DIR, cryptoApi });
+  t.after(() => {
+    aliceHost.close();
+    bobHost.close();
+  });
+
+  assert.equal(aliceHost.getPublicVolumeIdentity(), null);
+  const aliceCred = await enrollAndUnlock(aliceHost, 'u_alice_wave_e', 'correct-horse-alice-123!');
+  const bobCred = await enrollAndUnlock(bobHost, 'u_bob_wave_e', 'correct-horse-bob-456!');
+
+  const aliceId = aliceHost.getPublicVolumeIdentity();
+  const bobId = bobHost.getPublicVolumeIdentity();
+
+  await t.test('getPublicVolumeIdentity returns public metadata only with exact SHA-384 KIDs', async () => {
+    assert.ok(aliceId);
+    assert.ok(bobId);
+    assert.deepEqual(
+      Object.keys(aliceId).sort(),
+      ['granter_kid_hex', 'key_version', 'ml_dsa_87_pk_b64', 'ml_kem_1024_pk_b64', 'recipient_kid_hex', 'user_id'],
+    );
+    const aliceEk = b64urlDecode(aliceId.ml_kem_1024_pk_b64);
+    const aliceVk = b64urlDecode(aliceId.ml_dsa_87_pk_b64);
+    assert.equal(aliceEk.byteLength, ML_KEM_1024_PK_BYTES);
+    assert.equal(aliceVk.byteLength, ML_DSA_87_PK_BYTES);
+    assert.equal(aliceId.recipient_kid_hex, await sha384Hex(aliceEk));
+    assert.equal(aliceId.granter_kid_hex, await sha384Hex(aliceVk));
+    assert.equal(aliceId.user_id, 'u_alice_wave_e');
+    assert.equal(aliceId.key_version, 1);
+
+    const status = await aliceHost.handleRpc('vault_status');
+    assert.equal(status.bundleBytes, undefined);
+    assert.equal(status.ml_kem_1024_seed, undefined);
+    assert.equal(status.ml_dsa_87_seed, undefined);
+  });
+
+  await t.test('main-page isolation: DekWrapV2 ops are strictly unreachable via VAULT_HOST_RPCS and handleRpc', async () => {
+    const forbidden = [
+      'wrapVolumeDek',
+      'unwrapVolumeDek',
+      'getPublicVolumeIdentity',
+      'vault_wrap_volume_dek',
+      'vault_unwrap_volume_dek',
+      'vault_get_public_volume_identity',
+      'volume_dek_wrap',
+      'volume_dek_unwrap',
+      'volume_dek_identity',
+      'volume_members_keys',
+    ];
+    for (const name of forbidden) {
+      assert.equal(VAULT_HOST_RPCS.has(name), false, `${name} must NOT be in VAULT_HOST_RPCS`);
+      await assert.rejects(
+        () => aliceHost.handleRpc(name, {}),
+        err => err?.errno === 'ENOSYS',
+      );
+    }
+
+    // Verify client.js & vault-worker.js never expose volume DEK callbacks via RPC cases.
+    const [clientSrc, workerSrc] = await Promise.all([
+      readFile(join(REPO_ROOT, 'web', 'kernel', 'client.js'), 'utf8'),
+      readFile(join(REPO_ROOT, 'web', 'kernel', 'vault-worker.js'), 'utf8'),
+    ]);
+    assert.doesNotMatch(clientSrc, /case\s+['"](?:volume_dek_|vault_.*dek|wrapVolumeDek|unwrapVolumeDek)/);
+    assert.doesNotMatch(workerSrc, /wrapVolumeDek|unwrapVolumeDek|getPublicVolumeIdentity/);
+    assert.match(clientSrc, /onVaultLocked\s*:/);
+    assert.match(clientSrc, /clear_volume_key_material/);
+    assert.match(clientSrc, /onVaultUnlocked\s*:/);
+    assert.match(clientSrc, /unlock_same_identity_mounts/);
+    assert.match(clientSrc, /self\.volume_dek_identity\s*=/);
+    assert.match(clientSrc, /self\.volume_dek_unwrap\s*=/);
+    assert.match(clientSrc, /self\.volume_dek_wrap\s*=/);
+    assert.match(clientSrc, /self\.volume_members_keys\s*=/);
+  });
+
+  const lineageHex = '0123456789abcdef0123456789abcdef';
+  const dek1 = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+  let wrapAlice;
+  let wrapBob;
+
+  await t.test('real ML-KEM-1024 + ML-DSA-87 wrapVolumeDek / unwrapVolumeDek roundtrip + uniform dek_commit_b64', async () => {
+    wrapAlice = await aliceHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: lineageHex,
+      keyEpoch: 1,
+      recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+    });
+    wrapBob = await aliceHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: lineageHex,
+      keyEpoch: 1,
+      recipientEkB64: bobId.ml_kem_1024_pk_b64,
+    });
+
+    assert.equal(wrapAlice.recipient_kid_hex, aliceId.recipient_kid_hex);
+    assert.equal(wrapAlice.granter_kid_hex, aliceId.granter_kid_hex);
+    assert.equal(wrapAlice.origin_lineage_id, lineageHex);
+    assert.equal(wrapAlice.key_epoch, 1);
+
+    assert.equal(wrapBob.recipient_kid_hex, bobId.recipient_kid_hex);
+    assert.equal(wrapBob.granter_kid_hex, aliceId.granter_kid_hex);
+    assert.equal(wrapBob.origin_lineage_id, lineageHex);
+    assert.equal(wrapBob.key_epoch, 1);
+
+    const parsedA = JSON.parse(wrapAlice.wrap_json);
+    const parsedB = JSON.parse(wrapBob.wrap_json);
+    assert.equal(parsedA.version, 2);
+    assert.equal(parsedB.version, 2);
+    assert.equal(parsedA.dek_commit_b64, parsedB.dek_commit_b64, 'wraps for same DEK/epoch must share identical dek_commit_b64');
+    assert.notEqual(parsedA.kem_ct_b64, parsedB.kem_ct_b64);
+
+    // Server-side zero-knowledge signature verification succeeds under Alice's ML-DSA-87 VK.
+    const aliceVkBytes = b64urlDecode(aliceId.ml_dsa_87_pk_b64);
+    assert.equal(realWasm.wasm_verify_volume_dek_wrap_v2_signature(wrapAlice.wrap_json, aliceVkBytes), true);
+    assert.equal(realWasm.wasm_verify_volume_dek_wrap_v2_signature(wrapBob.wrap_json, aliceVkBytes), true);
+
+    const recoveredAlice = await aliceHost.unwrapVolumeDek({
+      wrapJson: wrapAlice.wrap_json,
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: lineageHex,
+      expectedKeyEpoch: 1,
+    });
+    const recoveredBob = await bobHost.unwrapVolumeDek({
+      wrapJson: wrapBob.wrap_json,
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: lineageHex,
+      expectedKeyEpoch: 1,
+    });
+    assert.ok(recoveredAlice instanceof Uint8Array);
+    assert.equal(recoveredAlice.byteLength, VOLUME_DEK_BYTES);
+    assert.deepEqual(recoveredAlice, dek1);
+    assert.deepEqual(recoveredBob, dek1);
+    recoveredAlice.fill(0);
+    recoveredBob.fill(0);
+
+    // Epoch 2 rotation wrapped by Bob and unwrapped by Alice.
+    const dek2 = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+    const wrapEp2 = await bobHost.wrapVolumeDek({
+      dekBytes: dek2,
+      originLineageIdHex: lineageHex,
+      keyEpoch: 2,
+      recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+    });
+    const recoveredEp2 = await aliceHost.unwrapVolumeDek({
+      wrapJson: wrapEp2.wrap_json,
+      expectedGranterVkB64: bobId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: lineageHex,
+      expectedKeyEpoch: 2,
+    });
+    assert.deepEqual(recoveredEp2, dek2);
+    recoveredEp2.fill(0);
+    dek2.fill(0);
+
+    assert.equal(aliceHost._debugActiveTransientBufferCountForTests(), 0);
+    assert.equal(bobHost._debugActiveTransientBufferCountForTests(), 0);
+  });
+
+  await t.test('fail-closed rejection for wrong granter, forged sig, replay, wrong recipient, and invalid args', async () => {
+    // Wrong expectedGranterVkB64 (Bob's VK on Alice-signed wrap).
+    await assert.rejects(
+      () => bobHost.unwrapVolumeDek({
+        wrapJson: wrapBob.wrap_json,
+        expectedGranterVkB64: bobId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'dek_unwrap_failed',
+    );
+
+    // 1-bit flip in ML-DSA-87 signature.
+    const forgedObj = JSON.parse(wrapBob.wrap_json);
+    const sigBytes = b64urlDecode(forgedObj.granter_sig_b64);
+    sigBytes[0] ^= 0x01;
+    forgedObj.granter_sig_b64 = b64urlEncode(sigBytes);
+    await assert.rejects(
+      () => bobHost.unwrapVolumeDek({
+        wrapJson: JSON.stringify(forgedObj),
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'dek_unwrap_failed',
+    );
+
+    // 1-bit flip in wrapped_dek_b64.
+    const tamperedCt = JSON.parse(wrapBob.wrap_json);
+    const ctBytes = b64urlDecode(tamperedCt.wrapped_dek_b64);
+    ctBytes[5] ^= 0x80;
+    tamperedCt.wrapped_dek_b64 = b64urlEncode(ctBytes);
+    await assert.rejects(
+      () => bobHost.unwrapVolumeDek({
+        wrapJson: JSON.stringify(tamperedCt),
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Cross-epoch replay rejected.
+    await assert.rejects(
+      () => bobHost.unwrapVolumeDek({
+        wrapJson: wrapBob.wrap_json,
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 2,
+      }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Cross-lineage replay rejected.
+    await assert.rejects(
+      () => bobHost.unwrapVolumeDek({
+        wrapJson: wrapBob.wrap_json,
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: 'fedcba9876543210fedcba9876543210',
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Wrong recipient (Bob attempting to unwrap Alice's wrap).
+    await assert.rejects(
+      () => bobHost.unwrapVolumeDek({
+        wrapJson: wrapAlice.wrap_json,
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Invalid parameters rejected with EINVAL.
+    await assert.rejects(
+      () => aliceHost.wrapVolumeDek({
+        dekBytes: new Uint8Array(31),
+        originLineageIdHex: lineageHex,
+        keyEpoch: 1,
+        recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+    await assert.rejects(
+      () => aliceHost.wrapVolumeDek({
+        dekBytes: dek1,
+        originLineageIdHex: '0'.repeat(32),
+        keyEpoch: 1,
+        recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+    await assert.rejects(
+      () => aliceHost.wrapVolumeDek({
+        dekBytes: dek1,
+        originLineageIdHex: lineageHex,
+        keyEpoch: 0,
+        recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+    await assert.rejects(
+      () => aliceHost.unwrapVolumeDek({
+        wrapJson: 'x'.repeat(MAX_DEK_WRAP_JSON_BYTES + 1),
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+    await assert.rejects(
+      () => aliceHost.unwrapVolumeDek({
+        wrapJson: wrapAlice.wrap_json,
+        expectedGranterVkB64: 'not+valid/b64=',
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+
+    assert.equal(aliceHost._debugActiveTransientBufferCountForTests(), 0);
+    assert.equal(bobHost._debugActiveTransientBufferCountForTests(), 0);
+  });
+
+  await t.test('transient seed/DEK zeroization & synchronous mid-call lock protection', async () => {
+    let observedKemSeed = null;
+    let observedRawDek = null;
+    let observedDsaSeed = null;
+    let observedDekCopy = null;
+    let countDuringUnwrap = 0;
+    let countDuringWrap = 0;
+    let lockDuringNextUnwrap = false;
+    let lockDuringNextWrap = false;
+
+    const spyHost = createVaultHost({
+      cryptoApi,
+      wasmModule: {
+        wasm_unwrap_and_verify_user_bundle_bytes: (...a) => realWasm.wasm_unwrap_and_verify_user_bundle_bytes(...a),
+        wasm_verify_bundle_bytes_against_public_keys: (...a) => realWasm.wasm_verify_bundle_bytes_against_public_keys(...a),
+        wasm_wrap_volume_dek_v2(lineage, epoch, dekCopy, ek, dsaSeed) {
+          observedDekCopy = dekCopy;
+          observedDsaSeed = dsaSeed;
+          countDuringWrap = spyHost._debugActiveTransientBufferCountForTests();
+          assert.equal(dekCopy.byteLength, VOLUME_DEK_BYTES);
+          assert.equal(dsaSeed.byteLength, ML_DSA_87_SEED_BYTES);
+          assert.equal(isAllZero(dsaSeed), false);
+          if (lockDuringNextWrap) {
+            lockDuringNextWrap = false;
+            spyHost.zeroizeCustody();
+            assert.equal(isAllZero(dsaSeed), true, 'zeroizeCustody must synchronously wipe tracked dsaSeed');
+            assert.equal(isAllZero(dekCopy), true, 'zeroizeCustody must synchronously wipe tracked dekCopy');
+          }
+          return realWasm.wasm_wrap_volume_dek_v2(lineage, epoch, dekCopy, ek, dsaSeed);
+        },
+        wasm_unwrap_volume_dek_v2(json, lineage, epoch, kemSeed, ek, vk) {
+          observedKemSeed = kemSeed;
+          countDuringUnwrap = spyHost._debugActiveTransientBufferCountForTests();
+          assert.equal(kemSeed.byteLength, ML_KEM_1024_SEED_BYTES);
+          assert.equal(isAllZero(kemSeed), false);
+          const out = realWasm.wasm_unwrap_volume_dek_v2(json, lineage, epoch, kemSeed, ek, vk);
+          observedRawDek = out;
+          if (lockDuringNextUnwrap) {
+            lockDuringNextUnwrap = false;
+            spyHost.zeroizeCustody();
+            assert.equal(isAllZero(kemSeed), true, 'zeroizeCustody must synchronously wipe tracked kemSeed');
+          }
+          return out;
+        },
+      },
+    });
+    t.after(() => spyHost.close());
+
+    const unlockAlice = () => spyHost.handleRpc('vault_unwrap_and_install', {
+      password: aliceCred.password,
+      userId: aliceCred.pub.user_id,
+      kdfParamsJson: JSON.stringify(aliceCred.pub.kdf_params),
+      pwWrappedJson: JSON.stringify(aliceCred.pub.pw_wrapped_keys),
+      keyVersion: aliceCred.pub.key_version,
+      expectedKemPkB64: aliceCred.pub.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: aliceCred.pub.ml_dsa_87_pk_b64,
+      persistReload: false,
+    });
+
+    await unlockAlice();
+
+    // Normal wrap wipes transient copies in finally.
+    await spyHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: lineageHex,
+      keyEpoch: 1,
+      recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+    });
+    assert.ok(countDuringWrap >= 2);
+    assert.equal(isAllZero(observedDsaSeed), true);
+    assert.equal(isAllZero(observedDekCopy), true);
+    assert.equal(spyHost._debugActiveTransientBufferCountForTests(), 0);
+
+    // Normal unwrap wipes kemSeed and raw WASM return buffer in finally.
+    const unwrapped = await spyHost.unwrapVolumeDek({
+      wrapJson: wrapAlice.wrap_json,
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: lineageHex,
+      expectedKeyEpoch: 1,
+    });
+    assert.ok(countDuringUnwrap >= 1);
+    assert.equal(isAllZero(observedKemSeed), true);
+    assert.equal(isAllZero(observedRawDek), true);
+    assert.deepEqual(unwrapped, dek1);
+    unwrapped.fill(0);
+    assert.equal(spyHost._debugActiveTransientBufferCountForTests(), 0);
+
+    // Mid-call lock during unwrap rejects with vault_locked and wipes rawDek.
+    lockDuringNextUnwrap = true;
+    await assert.rejects(
+      () => spyHost.unwrapVolumeDek({
+        wrapJson: wrapAlice.wrap_json,
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.code === 'vault_locked' && err?.errno === 'EACCES',
+    );
+    assert.equal(isAllZero(observedKemSeed), true);
+    assert.equal(isAllZero(observedRawDek), true);
+    assert.equal(spyHost._debugActiveTransientBufferCountForTests(), 0);
+
+    // Mid-call lock during wrap rejects with vault_locked and wipes dsaSeed + dekCopy.
+    await unlockAlice();
+    lockDuringNextWrap = true;
+    await assert.rejects(
+      () => spyHost.wrapVolumeDek({
+        dekBytes: dek1,
+        originLineageIdHex: lineageHex,
+        keyEpoch: 1,
+        recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.code === 'vault_locked' && err?.errno === 'EACCES',
+    );
+    assert.equal(isAllZero(observedDsaSeed), true);
+    assert.equal(isAllZero(observedDekCopy), true);
+    assert.equal(spyHost._debugActiveTransientBufferCountForTests(), 0);
+
+    // Locked vault rejects both wrap & unwrap immediately.
+    assert.equal(spyHost.getPublicVolumeIdentity(), null);
+    await assert.rejects(
+      () => spyHost.unwrapVolumeDek({
+        wrapJson: wrapAlice.wrap_json,
+        expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+        expectedLineageIdHex: lineageHex,
+        expectedKeyEpoch: 1,
+      }),
+      err => err?.code === 'vault_locked' && err?.errno === 'EACCES',
+    );
+    await assert.rejects(
+      () => spyHost.wrapVolumeDek({
+        dekBytes: dek1,
+        originLineageIdHex: lineageHex,
+        keyEpoch: 1,
+        recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.code === 'vault_locked' && err?.errno === 'EACCES',
+    );
+  });
+
+  await t.test('deferred WASM load locked mid-flight rejects with vault_locked and clears transient DEK', async () => {
+    let releaseLoad;
+    let loadCount = 0;
+    const asyncHost = createVaultHost({
+      cryptoApi,
+      loadPqcAuth: () => {
+        loadCount += 1;
+        if (loadCount === 1) return Promise.resolve(realWasm);
+        return new Promise(resolve => { releaseLoad = () => resolve(realWasm); });
+      },
+    });
+    t.after(() => asyncHost.close());
+
+    await asyncHost.handleRpc('vault_unwrap_and_install', {
+      password: aliceCred.password,
+      userId: aliceCred.pub.user_id,
+      kdfParamsJson: JSON.stringify(aliceCred.pub.kdf_params),
+      pwWrappedJson: JSON.stringify(aliceCred.pub.pw_wrapped_keys),
+      keyVersion: aliceCred.pub.key_version,
+      expectedKemPkB64: aliceCred.pub.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: aliceCred.pub.ml_dsa_87_pk_b64,
+      persistReload: false,
+    });
+
+    const wrapPromise = asyncHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: lineageHex,
+      keyEpoch: 1,
+      recipientEkB64: aliceId.ml_kem_1024_pk_b64,
+    });
+    assert.equal(asyncHost._debugActiveTransientBufferCountForTests(), 1);
+    await asyncHost.handleRpc('vault_lock', { reason: 'lock', wipeIdb: false, broadcast: false });
+    assert.equal(asyncHost._debugActiveTransientBufferCountForTests(), 0);
+    releaseLoad();
+    await assert.rejects(
+      () => wrapPromise,
+      err => err?.code === 'vault_locked' && err?.errno === 'EACCES',
+    );
+  });
+
+  await t.test('onVaultLocked fires on lock, logout, BroadcastChannel sync, user switch, and close (fault-isolated)', async () => {
+    const BroadcastChannel = createMockBroadcastChannelFactory();
+    const lockEvents = [];
+    let throwNext = false;
+    const hostA = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      BroadcastChannel,
+      onVaultLocked: info => {
+        lockEvents.push(info.reason);
+        if (throwNext) {
+          throwNext = false;
+          throw new Error('simulated listener fault');
+        }
+      },
+    });
+    const hostB = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      BroadcastChannel,
+    });
+    t.after(() => {
+      hostA.close();
+      hostB.close();
+    });
+
+    const install = (host, cred) => host.handleRpc('vault_unwrap_and_install', {
+      password: cred.password,
+      userId: cred.pub.user_id,
+      kdfParamsJson: JSON.stringify(cred.pub.kdf_params),
+      pwWrappedJson: JSON.stringify(cred.pub.pw_wrapped_keys),
+      keyVersion: cred.pub.key_version,
+      expectedKemPkB64: cred.pub.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: cred.pub.ml_dsa_87_pk_b64,
+      persistReload: false,
+    });
+
+    await install(hostA, aliceCred);
+    assert.equal(lockEvents.length, 0);
+
+    // Direct user switch Alice -> Bob triggers `identity_replaced` callback!
+    await install(hostA, bobCred);
+    assert.deepEqual(lockEvents, ['identity_replaced']);
+    assert.equal(hostA.getPublicVolumeIdentity().user_id, 'u_bob_wave_e');
+
+    // Listener exception must not stop custody zeroization.
+    throwNext = true;
+    await hostA.handleRpc('vault_lock', { reason: 'lock', wipeIdb: false, broadcast: false });
+    assert.equal(hostA.getPublicVolumeIdentity(), null);
+    assert.equal(hostA._debugGetBundleCopyForTests(), null);
+    assert.deepEqual(lockEvents, ['identity_replaced', 'zeroize']);
+
+    // Remote BroadcastChannel vault-locked from sibling tab triggers zeroization + onVaultLocked.
+    await install(hostA, aliceCred);
+    const ch = new BroadcastChannel(VAULT_SYNC_CHANNEL);
+    ch.postMessage({ type: 'vault-locked', senderId: 'sibling-tab' });
+    ch.close();
+    assert.equal(hostA.getPublicVolumeIdentity(), null);
+    assert.equal(lockEvents.length, 3);
+  });
+
+  await t.test('reload restore populates getPublicVolumeIdentity() immediately for volume mounts', async () => {
+    const idbFactory = createMockIdbFactory();
+    const shareB64 = b64urlEncode(new Uint8Array(randomBytes(32)));
+    const sessionId = 'sess-wave-e-1';
+    const fetchFn = async (url, init) => {
+      if (String(url).endsWith('/api/cloud-auth/status')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            signed_in: true,
+            keyless: false,
+            user_id: aliceCred.pub.user_id,
+            cloud_user: 'alice',
+            uid: 1000,
+          }),
+        };
+      }
+      if (String(url).endsWith('/api/cloud-auth/unlock-share') && (init?.method === 'POST' || init?.method === 'GET')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            unlock_share_b64: shareB64,
+            session_id: sessionId,
+            user_id: aliceCred.pub.user_id,
+            key_version: aliceCred.pub.key_version,
+            ml_kem_1024_pk_b64: aliceCred.pub.ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64: aliceCred.pub.ml_dsa_87_pk_b64,
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    };
+    const identityProvider = () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 });
+    const h1 = createVaultHost({ cryptoApi, wasmModule: realWasm, idbFactory, fetchFn, getKernelCloudIdentity: identityProvider });
+    const h2 = createVaultHost({ cryptoApi, wasmModule: realWasm, idbFactory, fetchFn, getKernelCloudIdentity: identityProvider });
+    t.after(() => { h1.close(); h2.close(); });
+
+    const installed = await h1.handleRpc('vault_unwrap_and_install', {
+      password: aliceCred.password,
+      userId: aliceCred.pub.user_id,
+      kdfParamsJson: JSON.stringify(aliceCred.pub.kdf_params),
+      pwWrappedJson: JSON.stringify(aliceCred.pub.pw_wrapped_keys),
+      keyVersion: aliceCred.pub.key_version,
+      expectedKemPkB64: aliceCred.pub.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: aliceCred.pub.ml_dsa_87_pk_b64,
+      persistReload: true,
+      origin: 'https://os.example',
+    });
+    assert.equal(installed.reload_persisted, true);
+
+    const restored = await h2.handleRpc('vault_restore_reload', {
+      expectedIdentity: { userId: aliceCred.pub.user_id, cloudUser: 'alice', uid: 1000 },
+      origin: 'https://os.example',
+    });
+    assert.equal(restored.unlocked, true);
+    assert.deepEqual(h2.getPublicVolumeIdentity(), aliceId);
+    const recovered = await h2.unwrapVolumeDek({
+      wrapJson: wrapAlice.wrap_json,
+      expectedGranterVkB64: aliceId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: lineageHex,
+      expectedKeyEpoch: 1,
+    });
+    assert.deepEqual(recovered, dek1);
+    recovered.fill(0);
+  });
+
+  await t.test('COWK v2 pure-WebCrypto keyring matches Rust cowtree::LineageKeyring::open_keyring byte-for-byte', async () => {
+    // Deterministic cross-language golden vector verified against `cowtree::LineageKeyring::open_keyring`
+    // in `crates/client-kernel/src/remote_volume_bridge.rs` (`b2_post_rotation_mount_unwraps_new_epoch_wrap_and_opens_js_cowk_v2_keyring`).
+    const linA = '11'.repeat(16);
+    const linB = '22'.repeat(16);
+    const dekAnc = new Uint8Array(32).fill(0xc3);
+    const dekE1 = new Uint8Array(32).fill(0xa1);
+    const dekE2 = new Uint8Array(32).fill(0xb2);
+    const fixedNonce = Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    const expectedHex = '434f574b020102030405060708090a0b0c000000b05cd1bfcedc6b280d1ca787c261d2423ed1879359150b8affc16d4501ac17dc76cc6f9f5dc8b4df7fed8a30d2dd4de958f3f5109018f1e39a7703cda1a0cf82350c001b02940e947fbe2106cd71981033057ad5e2954172eab446093671fa95cdf223c47820970fb87767b8b1327ad4d0af12d5c5dab698c97615bd75cf6f0c9348e33bfeb2c4a4afe1f2f93b5ba212ec0bac53784e2e7b3dfda5a493258f6866537b6ae0217cfae9546c7d503ff24f2e';
+
+    // Deliberately pass unsorted input entries; sealer must emit canonical ascending `(lineage, epoch)`.
+    const sealed = await sealLineageKeyringV2(
+      [
+        { lineageHex: linB, epoch: 2, dekBytes: dekE2 },
+        { lineageHex: linA, epoch: 5, dekBytes: dekAnc },
+        { lineageHex: linB, epoch: 1, dekBytes: dekE1 },
+      ],
+      linB,
+      2,
+      dekE2,
+      cryptoApi,
+      { nonceOverride: fixedNonce },
+    );
+    assert.equal(sealed.byteLength, 197);
+    assert.equal(Buffer.from(sealed).toString('hex'), expectedHex);
+
+    const opened = await openLineageKeyringV2(sealed, linB, 2, dekE2, cryptoApi);
+    assert.equal(opened.length, 3);
+    assert.equal(opened[0].lineageHex, linA);
+    assert.equal(opened[0].epoch, 5);
+    assert.deepEqual(opened[0].dekBytes, dekAnc);
+    assert.equal(opened[1].lineageHex, linB);
+    assert.equal(opened[1].epoch, 1);
+    assert.deepEqual(opened[1].dekBytes, dekE1);
+    assert.equal(opened[2].lineageHex, linB);
+    assert.equal(opened[2].epoch, 2);
+    assert.deepEqual(opened[2].dekBytes, dekE2);
+    for (const item of opened) item.dekBytes.fill(0);
+
+    // Wrong epoch, wrong lineage, wrong DEK, and single-bit ciphertext tamper all fail closed.
+    await assert.rejects(() => openLineageKeyringV2(sealed, linB, 1, dekE2, cryptoApi));
+    await assert.rejects(() => openLineageKeyringV2(sealed, linA, 2, dekE2, cryptoApi));
+    await assert.rejects(() => openLineageKeyringV2(sealed, linB, 2, dekE1, cryptoApi));
+    const tampered = new Uint8Array(sealed);
+    tampered[tampered.byteLength - 1] ^= 0x01;
+    await assert.rejects(() => openLineageKeyringV2(tampered, linB, 2, dekE2, cryptoApi));
+
+    // Zero lineage and duplicate (lineage, epoch) entries fail closed.
+    await assert.rejects(
+      () => sealLineageKeyringV2([{ lineageHex: '00'.repeat(16), epoch: 1, dekBytes: dekE1 }], linB, 2, dekE2, cryptoApi),
+      err => err?.errno === 'EINVAL',
+    );
+    await assert.rejects(
+      () => sealLineageKeyringV2([
+        { lineageHex: linB, epoch: 1, dekBytes: dekE1 },
+        { lineageHex: linB, epoch: 1, dekBytes: dekE1 },
+      ], linB, 2, dekE2, cryptoApi),
+      err => err?.errno === 'EINVAL',
+    );
+  });
+
+  await t.test('B2 vault_prepare_volume_handoffs fetches authoritative directory directly, rejects caller-injected inputs, and wraps strictly to staged new ML-KEM + active server members', async () => {
+    assert.equal(VAULT_HOST_RPCS.has('vault_prepare_volume_handoffs'), true);
+    let nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true, volumes: [] }),
+    });
+    const fetchCalls = [];
+    const mockAuthFetch = async (url, init) => {
+      fetchCalls.push({ url, init });
+      return nextDirectoryResp(url, init);
+    };
+    const rotHost = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      api: { fetch: mockAuthFetch },
+    });
+    t.after(() => rotHost.close());
+
+    // Locked vault fails closed with EACCES without calling fetch.
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: 'stg-missing' }),
+      err => err?.errno === 'EACCES' && err?.code === 'vault_locked',
+    );
+    assert.equal(fetchCalls.length, 0);
+
+    const { pub: enrolled } = await enrollAndUnlock(rotHost, 'u_rot_b2', 'Rot-Pass-1!');
+    const oldId = rotHost.getPublicVolumeIdentity();
+    const oldBundleSnap = rotHost._debugGetBundleCopyForTests();
+
+    const parentLin = 'a0'.repeat(16);
+    const childLin = 'b1'.repeat(16);
+    const parentDek = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+    const childEpoch1Dek = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+    const soloLin = 'c2'.repeat(16);
+    const soloEpoch1Dek = new Uint8Array(randomBytes(VOLUME_DEK_BYTES));
+
+    const existingChildKeyring = await sealLineageKeyringV2(
+      [
+        { lineageHex: parentLin, epoch: 5, dekBytes: parentDek },
+        { lineageHex: childLin, epoch: 1, dekBytes: childEpoch1Dek },
+      ],
+      childLin,
+      1,
+      childEpoch1Dek,
+      cryptoApi,
+    );
+    const childOldWrap = await rotHost.wrapVolumeDek({
+      dekBytes: childEpoch1Dek,
+      originLineageIdHex: childLin,
+      keyEpoch: 1,
+      recipientEkB64: oldId.ml_kem_1024_pk_b64,
+    });
+    const soloOldWrap = await rotHost.wrapVolumeDek({
+      dekBytes: soloEpoch1Dek,
+      originLineageIdHex: soloLin,
+      keyEpoch: 1,
+      recipientEkB64: oldId.ml_kem_1024_pk_b64,
+    });
+
+    // Wrong stage kind (enrollment stage) must be rejected before fetching.
+    const wrongStage = await rotHost.handleRpc('vault_prepare_enrollment', {
+      userId: 'u_other_kind',
+      password: 'Other-Pass-1!',
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+        stageId: wrongStage.stageId,
+      }),
+      err => err?.errno === 'ESTALE',
+    );
+    await rotHost.handleRpc('vault_discard_staged', { stageId: wrongStage.stageId });
+
+    // Wave E Round-4 Blocker: XSS script on an already-unlocked vault MUST NOT be able to stage a
+    // replacement rotation key (or obtain wrapped historical volume DEKs) without proving knowledge
+    // of the user's current password matching the Worker's own authoritative wrapped slot!
+    const recoverySaltB64 = enrolled.recovery_salt_b64;
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Attacker-Chosen-Pass-1!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'current_auth_required',
+      'missing currentPassword on unlocked vault must be rejected with EACCES',
+    );
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Attacker-Chosen-Pass-1!',
+        currentPassword: 'Wrong-Current-Pass-9!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'invalid_current_password',
+      'wrong currentPassword on unlocked vault must be rejected with EACCES',
+    );
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: 'u_wrong_user',
+        password: 'Rot-Pass-1!',
+        currentPassword: 'Rot-Pass-1!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'current_auth_required',
+      'mismatched userId on unlocked vault must be rejected with EACCES',
+    );
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Rot-Pass-1!',
+        currentPassword: 'Rot-Pass-1!',
+        pwWrappedKeys: enrolled.pw_wrapped_keys,
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EINVAL',
+      'caller-supplied pwWrappedKeys must be rejected with EINVAL',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0, 'failed currentPassword checks must leak zero transient buffers');
+    assert.equal(fetchCalls.length, 0, 'failed rotation auth checks must not fetch rotation-volumes');
+
+    // Stage identity rotation with verified currentPassword while old bundle remains unlocked in Worker memory!
+    const prep = await rotHost.handleRpc('vault_prepare_rotation', {
+      userId: enrolled.user_id,
+      password: 'Rot-Pass-1!',
+      currentPassword: 'Rot-Pass-1!',
+      recoveryKey: enrolled.recovery_key_display,
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      recoverySaltB64,
+      newKeyVersion: 2,
+    });
+    assert.equal(prep.currentAuthVerified, true);
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
+    const newKemPkB64 = prep.rotated.ml_kem_1024_pk_b64;
+    const newKemKidHex = await sha384Hex(b64urlDecode(newKemPkB64));
+    assert.notEqual(newKemKidHex, oldId.recipient_kid_hex);
+
+    // Wave E Round-3 Blocker: MUST reject ANY caller-supplied untrusted volume/recipient fields with EINVAL!
+    const untrustedInjections = [
+      { volumes: [] },
+      { members: [{ ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex }] },
+      { wraps: [soloOldWrap] },
+      { sealed_keyring_b64: b64urlEncode(existingChildKeyring) },
+      { replacement_kem_ek_b64: bobId.ml_kem_1024_pk_b64 },
+      { newMlKem1024PkB64: newKemPkB64 },
+      { granters: [{ dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 }] },
+      { origin: 'https://evil.example' },
+    ];
+    for (const extra of untrustedInjections) {
+      await assert.rejects(
+        () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+          stageId: prep.stageId,
+          ...extra,
+        }),
+        err => err?.errno === 'EINVAL',
+        `must reject untrusted caller parameter(s): ${Object.keys(extra).join(',')}`,
+      );
+    }
+    assert.equal(fetchCalls.length, 0, 'untrusted caller args must be rejected before any fetch');
+
+    // Mismatched expectedNewKemPkB64 fails closed (never used as authority).
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+        stageId: prep.stageId,
+        expectedNewKemPkB64: oldId.ml_kem_1024_pk_b64,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+
+    // Non-200 HTTP response or malformed `{ ok: false }` server directory fails closed.
+    nextDirectoryResp = async () => ({ ok: false, status: 503, json: async () => ({ error: 'unavailable' }) });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EIO' && err?.code === 'rotation_volumes_fetch_failed',
+    );
+    nextDirectoryResp = async () => ({ ok: false, status: 401, json: async () => ({ error: 'unauth' }) });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EACCES' && err?.code === 'rotation_volumes_fetch_failed',
+    );
+    nextDirectoryResp = async () => ({ ok: true, status: 200, json: async () => ({ ok: false, volumes: [] }) });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EIO' && err?.code === 'rotation_volumes_invalid',
+    );
+
+    // Wrap granter MUST be in authoritative `vol.granters` (never implicitly trusted via `members` or `expected_granter_vk_b64`).
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'missing-granter',
+            populated: true,
+            meta: {
+              mode: 'encrypted',
+              origin_lineage_id: soloLin,
+              key_epoch: 1,
+              min_write_epoch: 1,
+              rekey_required: false,
+              ancestor_lineages: [],
+            },
+            wraps: [soloOldWrap],
+            expected_granter_vk_b64: oldId.ml_dsa_87_pk_b64,
+            sealed_keyring_b64: null,
+            members: [
+              {
+                ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64,
+                kem_kid_hex: oldId.recipient_kid_hex,
+                ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64,
+                dsa_kid_hex: oldId.granter_kid_hex,
+              },
+            ],
+            granters: [],
+          },
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EACCES' && err?.code === 'unknown_granter',
+    );
+
+    const revGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_revoked_b2', 'Rev-Pass-1!');
+    revGen.bundle_bytes.fill(0);
+    const revokedMember = JSON.parse(revGen.public_json);
+    const revokedKemKid = await sha384Hex(b64urlDecode(revokedMember.ml_kem_1024_pk_b64));
+
+    const pendGen = realWasm.wasm_generate_user_enrollment_with_bundle_bytes('u_pending_b2', 'Pend-Pass-1!');
+    pendGen.bundle_bytes.fill(0);
+    const pendingMember = JSON.parse(pendGen.public_json);
+    const pendingKemKid = await sha384Hex(b64urlDecode(pendingMember.ml_kem_1024_pk_b64));
+
+    // Member kem_kid_hex mismatch rejected with EACCES.
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'bad-member-kid',
+            populated: true,
+            meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: [] },
+            wraps: [soloOldWrap],
+            sealed_keyring_b64: null,
+            members: [
+              { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: revokedKemKid },
+            ],
+            granters: [
+              { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+            ],
+          },
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', { stageId: prep.stageId }),
+      err => err?.errno === 'EACCES',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
+
+    fetchCalls.length = 0;
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'home',
+            populated: true,
+            meta: {
+              mode: 'encrypted',
+              origin_lineage_id: soloLin,
+              key_epoch: 1,
+              min_write_epoch: 1,
+              rekey_required: false,
+              ancestor_lineages: [],
+            },
+            wraps: [soloOldWrap],
+            sealed_keyring_b64: null,
+            members: [
+              { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+            ],
+            granters: [
+              { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+            ],
+          },
+          {
+            tenant: 'org-shared',
+            volume_id: 'project-fork',
+            populated: true,
+            meta: {
+              mode: 'encrypted',
+              origin_lineage_id: childLin,
+              key_epoch: 1,
+              min_write_epoch: 2,
+              rekey_required: true,
+              ancestor_lineages: [parentLin],
+            },
+            wraps: [childOldWrap],
+            sealed_keyring_b64: b64urlEncode(existingChildKeyring),
+            members: [
+              { ml_kem_1024_pk_b64: oldId.ml_kem_1024_pk_b64, kem_kid_hex: oldId.recipient_kid_hex },
+              { ml_kem_1024_pk_b64: bobId.ml_kem_1024_pk_b64, kem_kid_hex: bobId.recipient_kid_hex },
+              { ml_kem_1024_pk_b64: revokedMember.ml_kem_1024_pk_b64, kem_kid_hex: revokedKemKid, revoked: true },
+              { ml_kem_1024_pk_b64: pendingMember.ml_kem_1024_pk_b64, kem_kid_hex: pendingKemKid, pending_rotation_handoff: true },
+            ],
+            granters: [
+              { dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64, active: true },
+            ],
+          },
+          {
+            tenant: 'u42',
+            volume_id: 'empty-vol',
+            populated: false,
+            meta: { mode: 'encrypted', origin_lineage_id: 'd3'.repeat(16), key_epoch: 1, min_write_epoch: 1 },
+            wraps: [],
+            members: [],
+            granters: [],
+          },
+        ],
+      }),
+    });
+
+    const resp = await rotHost.handleRpc('vault_prepare_volume_handoffs', {
+      stageId: prep.stageId,
+      expectedEpoch: prep.epoch,
+      expectedNewKemPkB64: newKemPkB64,
+    });
+
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/cloud-auth/rotation-volumes');
+    assert.equal(fetchCalls[0].init.method, 'GET');
+    assert.equal(fetchCalls[0].init.credentials, 'same-origin');
+    assert.equal(fetchCalls[0].init.cache, 'no-store');
+    assert.deepEqual(fetchCalls[0].init.headers, { Accept: 'application/json' });
+
+    assert.equal(resp.workerAck, true);
+    assert.equal(resp.volume_handoffs.length, 2);
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0, 'all raw DEK/seed buffers must be released and zeroized');
+
+    // Duplicate target rejection from server response + zero leaked transient buffers.
+    nextDirectoryResp = async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        volumes: [
+          {
+            tenant: 'u42',
+            volume_id: 'home',
+            meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 },
+            wraps: [soloOldWrap],
+            members: [],
+            granters: [{ dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 }],
+          },
+          {
+            tenant: 'u42',
+            volume_id: 'home',
+            meta: { mode: 'encrypted', origin_lineage_id: soloLin, key_epoch: 1 },
+            wraps: [soloOldWrap],
+            members: [],
+            granters: [{ dsa_kid_hex: oldId.granter_kid_hex, ml_dsa_87_pk_b64: oldId.ml_dsa_87_pk_b64 }],
+          },
+        ],
+      }),
+    });
+    await assert.rejects(
+      () => rotHost.handleRpc('vault_prepare_volume_handoffs', {
+        stageId: prep.stageId,
+      }),
+      err => err?.errno === 'EINVAL',
+    );
+    assert.equal(rotHost._debugActiveTransientBufferCountForTests(), 0);
+
+    // Commit staged replacement identity inside Worker!
+    const committed = await rotHost.handleRpc('vault_commit_staged', {
+      stageId: prep.stageId,
+      expectedEpoch: prep.epoch,
+      persistReload: false,
+      serverEcho: {
+        user_id: enrolled.user_id,
+        key_version: 2,
+        ml_kem_1024_pk_b64: prep.rotated.ml_kem_1024_pk_b64,
+        ml_dsa_87_pk_b64: prep.rotated.ml_dsa_87_pk_b64,
+        pw_wrapped_keys: prep.rotated.pw_wrapped_keys,
+      },
+    });
+    assert.equal(committed.unlocked, true);
+    assert.equal(rotHost.getPublicVolumeIdentity().recipient_kid_hex, newKemKidHex);
+
+    // Verify `home` handoff: only `newKemKidHex` (NEVER `old_kem_kid`), signed by old ML-DSA-87, unwraps under new identity!
+    const homeH = resp.volume_handoffs[0];
+    assert.equal(homeH.tenant, 'u42');
+    assert.equal(homeH.volume_id, 'home');
+    assert.equal(homeH.update.origin_lineage_id, soloLin);
+    assert.equal(homeH.update.new_key_epoch, 2);
+    assert.deepEqual(homeH.update.wraps.map(w => w.recipient_kid_hex), [newKemKidHex]);
+    assert.equal(homeH.update.wraps[0].granter_kid_hex, oldId.granter_kid_hex);
+    const homeNewDek = await rotHost.unwrapVolumeDek({
+      wrapJson: homeH.update.wraps[0].wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: soloLin,
+      expectedKeyEpoch: 2,
+    });
+    assert.notDeepEqual(homeNewDek, soloEpoch1Dek, 'handoff must mint a fresh epoch-2 DEK');
+    const homeKr = await openLineageKeyringV2(Uint8Array.from(homeH.update.sealed_keyring), soloLin, 2, homeNewDek, cryptoApi);
+    assert.equal(homeKr.length, 2);
+    assert.deepEqual(homeKr[0], { lineageHex: soloLin, epoch: 1, dekBytes: soloEpoch1Dek });
+    assert.deepEqual(homeKr[1], { lineageHex: soloLin, epoch: 2, dekBytes: homeNewDek });
+
+    // Verify `project-fork` handoff: targets `newKemKidHex` + `bobId` (excludes old & revoked!), shares dek_commit_b64, preserves parent epoch 5 + epoch 1 + new epoch 2!
+    const forkH = resp.volume_handoffs[1];
+    assert.equal(forkH.tenant, 'org-shared');
+    assert.equal(forkH.volume_id, 'project-fork');
+    assert.equal(forkH.update.new_key_epoch, 2);
+    assert.deepEqual(
+      forkH.update.wraps.map(w => w.recipient_kid_hex).sort(),
+      [newKemKidHex, bobId.recipient_kid_hex].sort(),
+    );
+    assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === oldId.recipient_kid_hex), false);
+    assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === revokedKemKid), false);
+    assert.equal(forkH.update.wraps.some(w => w.recipient_kid_hex === pendingKemKid), false);
+    const newOwnerWrap = forkH.update.wraps.find(w => w.recipient_kid_hex === newKemKidHex);
+    const bobWrap = forkH.update.wraps.find(w => w.recipient_kid_hex === bobId.recipient_kid_hex);
+    assert.equal(JSON.parse(newOwnerWrap.wrap_json).dek_commit_b64, JSON.parse(bobWrap.wrap_json).dek_commit_b64);
+
+    const forkNewDek = await rotHost.unwrapVolumeDek({
+      wrapJson: newOwnerWrap.wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: childLin,
+      expectedKeyEpoch: 2,
+    });
+    const bobNewDek = await bobHost.unwrapVolumeDek({
+      wrapJson: bobWrap.wrap_json,
+      expectedGranterVkB64: oldId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: childLin,
+      expectedKeyEpoch: 2,
+    });
+    assert.deepEqual(bobNewDek, forkNewDek);
+    const forkKr = await openLineageKeyringV2(Uint8Array.from(forkH.update.sealed_keyring), childLin, 2, forkNewDek, cryptoApi);
+    assert.equal(forkKr.length, 3);
+    assert.deepEqual(forkKr[0], { lineageHex: parentLin, epoch: 5, dekBytes: parentDek });
+    assert.deepEqual(forkKr[1], { lineageHex: childLin, epoch: 1, dekBytes: childEpoch1Dek });
+    assert.deepEqual(forkKr[2], { lineageHex: childLin, epoch: 2, dekBytes: forkNewDek });
+
+    // Confirm zero plaintext DEKs or old/new seeds appear anywhere in the returned RPC JSON!
+    const serializedResp = JSON.stringify(resp);
+    for (const secret of [oldBundleSnap.subarray(0, 32), parentDek, childEpoch1Dek, soloEpoch1Dek, homeNewDek, forkNewDek]) {
+      assert.equal(serializedResp.includes(b64urlEncode(secret)), false, 'secret base64url leaked in RPC response');
+      assert.equal(serializedResp.includes(Buffer.from(secret).toString('hex')), false, 'secret hex leaked in RPC response');
+    }
+
+    oldBundleSnap.fill(0);
+    parentDek.fill(0);
+    childEpoch1Dek.fill(0);
+    soloEpoch1Dek.fill(0);
+    homeNewDek.fill(0);
+    forkNewDek.fill(0);
+    bobNewDek.fill(0);
+    for (const e of [...homeKr, ...forkKr]) e.dekBytes.fill(0);
+  });
+
+  await t.test('Wave E Round-4: rotation staged while locked carries currentAuthVerified=false and cannot prepare handoffs after lock/unlock', async () => {
+    let statusCalls = 0;
+    const lockedHost = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      api: {
+        fetch: async url => {
+          if (url === '/api/cloud-auth/status') {
+            statusCalls += 1;
+            return { ok: false, status: 401, json: async () => ({ signed_in: false }) };
+          }
+          throw new Error(`unexpected fetch: ${url}`);
+        },
+      },
+    });
+    t.after(() => lockedHost.close());
+
+    const { pub: enrolled } = await enrollAndUnlock(lockedHost, 'u_rot_locked_r4', 'Locked-Pass-1!');
+    await lockedHost.handleRpc('vault_lock', { wipeIdb: false, broadcast: false });
+
+    // While locked, vault_prepare_rotation succeeds for allowUnmigrated flows with currentAuthVerified=false.
+    const unverifiedPrep = await lockedHost.handleRpc('vault_prepare_rotation', {
+      userId: enrolled.user_id,
+      password: 'Attacker-Pass-2!',
+      recoveryKey: enrolled.recovery_key_display,
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      recoverySaltB64: enrolled.recovery_salt_b64,
+      newKeyVersion: 2,
+    });
+    assert.equal(unverifiedPrep.currentAuthVerified, false);
+
+    // Locked vault rejects vault_prepare_volume_handoffs with EACCES.
+    await assert.rejects(
+      () => lockedHost.handleRpc('vault_prepare_volume_handoffs', { stageId: unverifiedPrep.stageId }),
+      err => err?.errno === 'EACCES',
+    );
+
+    // Even after legitimate unlock, a pre-unlock unverified stage is rejected (never mints wraps).
+    const unlocked = await lockedHost.handleRpc('vault_unwrap_and_install', {
+      userId: enrolled.user_id,
+      password: 'Locked-Pass-1!',
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      pwWrappedJson: JSON.stringify(enrolled.pw_wrapped_keys),
+      keyVersion: 1,
+      expectedKemPkB64: enrolled.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: enrolled.ml_dsa_87_pk_b64,
+      persistReload: false,
+    });
+    assert.equal(unlocked.unlocked, true);
+    await assert.rejects(
+      () => lockedHost.handleRpc('vault_prepare_volume_handoffs', { stageId: unverifiedPrep.stageId }),
+      err => err?.errno === 'EACCES' || err?.errno === 'ESTALE',
+    );
+
+    // And while unlocked via vault_unwrap_and_install, wrong currentPassword is rejected with EACCES,
+    // without wiping the active unlocked vault custody.
+    await assert.rejects(
+      () => lockedHost.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'New-Attacker-Pass-3!',
+        currentPassword: 'Not-The-Real-Password!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64: enrolled.recovery_salt_b64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'invalid_current_password',
+    );
+    assert.equal((await lockedHost.handleRpc('vault_status', {})).unlocked, true);
+    assert.equal(statusCalls, 0);
+    assert.equal(lockedHost._debugActiveTransientBufferCountForTests(), 0);
+  });
+
+  await t.test('Wave E Round-4: vault_prepare_rotation falls back to same-origin /api/cloud-auth/status when reload left pwWrappedKeysJson unset', async () => {
+    const { pub: enrolled } = await (async () => {
+      const tmp = createVaultHost({ cryptoApi, wasmModule: realWasm });
+      try {
+        return await enrollAndUnlock(tmp, 'u_rot_status_fb', 'Reload-Pass-1!');
+      } finally {
+        tmp.close();
+      }
+    })();
+    // Simulate reload restore where initial /status omitted pw_wrapped_keys, then later /status returns it.
+    let serveWrappedSlot = false;
+    let statusFetches = 0;
+    const shareBytes = Buffer.from(randomBytes(32)).toString('base64url');
+    const idbData = new Map();
+    const mockIdb = {
+      open() {
+        const req = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null };
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore() {},
+          transaction() {
+            const tx = { oncomplete: null, onerror: null, onabort: null };
+            const store = {
+              get(k) {
+                const r = { result: idbData.get(k), onsuccess: null, onerror: null };
+                queueMicrotask(() => r.onsuccess?.());
+                return r;
+              },
+              put(v, k) {
+                idbData.set(k, v);
+                const r = { result: k, onsuccess: null, onerror: null };
+                queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                return r;
+              },
+              clear() {
+                idbData.clear();
+                const r = { result: undefined, onsuccess: null, onerror: null };
+                queueMicrotask(() => { r.onsuccess?.(); tx.oncomplete?.(); });
+                return r;
+              },
+            };
+            tx.objectStore = () => store;
+            return tx;
+          },
+          close() {},
+        };
+        req.result = db;
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+    };
+    const mkFetch = async (url, init = {}) => {
+      const path = new URL(url, 'https://vault.test').pathname;
+      if (path === '/api/cloud-auth/unlock-share') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            session_id: 'sess-r4',
+            unlock_share_b64: shareBytes,
+            user_id: enrolled.user_id,
+            key_version: 1,
+            ml_kem_1024_pk_b64: enrolled.ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64: enrolled.ml_dsa_87_pk_b64,
+            strict_volatile: false,
+            strict_volatile_ver: 0,
+          }),
+        };
+      }
+      if (path === '/api/cloud-auth/status') {
+        statusFetches += 1;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            signed_in: true,
+            cloud_user: 'reload_u',
+            uid: 42,
+            user_id: enrolled.user_id,
+            key_version: 1,
+            keyless: false,
+            ml_kem_1024_pk_b64: enrolled.ml_kem_1024_pk_b64,
+            ml_dsa_87_pk_b64: enrolled.ml_dsa_87_pk_b64,
+            ...(serveWrappedSlot ? { pw_wrapped_keys: enrolled.pw_wrapped_keys } : {}),
+            strict_volatile: false,
+            strict_volatile_ver: 0,
+          }),
+        };
+      }
+      throw new Error(`unexpected fetch ${init.method || 'GET'} ${url}`);
+    };
+    const host1 = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      fetchFn: mkFetch,
+      idbFactory: mockIdb,
+      origin: 'https://vault.test',
+      getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'reload_u', cloud_uid: 42 }),
+    });
+    t.after(() => host1.close());
+    const u1 = await host1.handleRpc('vault_unwrap_and_install', {
+      userId: enrolled.user_id,
+      password: 'Reload-Pass-1!',
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      pwWrappedJson: JSON.stringify(enrolled.pw_wrapped_keys),
+      keyVersion: 1,
+      expectedKemPkB64: enrolled.ml_kem_1024_pk_b64,
+      expectedDsaPkB64: enrolled.ml_dsa_87_pk_b64,
+      persistReload: true,
+      origin: 'https://vault.test',
+    });
+    assert.equal(u1.reload_persisted, true);
+
+    const host2 = createVaultHost({
+      cryptoApi,
+      wasmModule: realWasm,
+      fetchFn: mkFetch,
+      api: { fetch: mkFetch },
+      idbFactory: mockIdb,
+      origin: 'https://vault.test',
+      getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'reload_u', cloud_uid: 42 }),
+    });
+    t.after(() => host2.close());
+    const restored = await host2.handleRpc('vault_restore_reload', {
+      origin: 'https://vault.test',
+      expectedIdentity: { userId: enrolled.user_id, cloudUser: 'reload_u', uid: 42 },
+    });
+    assert.equal(restored.unlocked, true);
+
+    // Without pw_wrapped_keys on /status -> fails closed with EACCES.
+    await assert.rejects(
+      () => host2.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Reload-Pass-1!',
+        currentPassword: 'Reload-Pass-1!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64: enrolled.recovery_salt_b64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'current_auth_required',
+    );
+    assert.ok(statusFetches >= 2);
+
+    // With authoritative /status returning pw_wrapped_keys: wrong password fails EACCES, right password passes!
+    serveWrappedSlot = true;
+    await assert.rejects(
+      () => host2.handleRpc('vault_prepare_rotation', {
+        userId: enrolled.user_id,
+        password: 'Reload-Pass-1!',
+        currentPassword: 'Wrong-Reload-Pass!',
+        recoveryKey: enrolled.recovery_key_display,
+        kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+        recoverySaltB64: enrolled.recovery_salt_b64,
+        newKeyVersion: 2,
+      }),
+      err => err?.errno === 'EACCES' && err?.code === 'invalid_current_password',
+    );
+    const okPrep = await host2.handleRpc('vault_prepare_rotation', {
+      userId: enrolled.user_id,
+      password: 'Reload-Pass-1!',
+      currentPassword: 'Reload-Pass-1!',
+      recoveryKey: enrolled.recovery_key_display,
+      kdfParamsJson: JSON.stringify(enrolled.kdf_params),
+      recoverySaltB64: enrolled.recovery_salt_b64,
+      newKeyVersion: 2,
+    });
+    assert.equal(okPrep.currentAuthVerified, true);
+    assert.equal(host2._debugActiveTransientBufferCountForTests(), 0);
+  });
+
+  dek1.fill(0);
+});

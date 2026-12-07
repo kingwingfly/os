@@ -16,4 +16,17 @@ vfs = { package = "os-vfs", path = "../crates/vfs" }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
-ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+pqc-common = { path = "../crates/pqc-common" }
+pqc-auth = { path = "../crates/pqc-auth", default-features = false }
+pqc-tunnel.workspace = true
+slh-dsa = { version = "0.2.0", features = ["zeroize"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rustls.workspace = true
+rustls-pki-types.workspace = true
+rustls-webpki.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+aws-lc-rs.workspace = true

@@ -37,6 +37,8 @@ pub struct NbdExportConfig {
     pub export_name: String,
     pub handshake_timeout: Duration,
     pub max_io_bytes: u32,
+    /// Wave E encryption policy enforced before opening the underlying raw block volume.
+    pub encryption_policy: crate::volume_crypto::VolumeMountEncryptionPolicy,
 }
 
 impl NbdExportConfig {
@@ -45,7 +47,21 @@ impl NbdExportConfig {
             export_name: export_name.into(),
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
             max_io_bytes: MAX_NBD_IO_BYTES,
+            encryption_policy: crate::volume_crypto::VolumeMountEncryptionPolicy::default(),
         }
+    }
+
+    pub fn with_encryption_policy(
+        mut self,
+        policy: crate::volume_crypto::VolumeMountEncryptionPolicy,
+    ) -> Self {
+        self.encryption_policy = policy;
+        self
+    }
+
+    pub fn with_public_unencrypted_ro(mut self, allow: bool) -> Self {
+        self.encryption_policy.allow_public_unencrypted_ro = allow;
+        self
     }
 }
 
@@ -784,6 +800,52 @@ impl NbdServerHandle {
                             Rc::new(NativePackStore::open(&store_dir).map_err(|e| {
                                 io::Error::other(format!("open pack store: {e:?}"))
                             })?);
+                        // Wave E fail-closed encryption policy check BEFORE opening raw volume.
+                        let is_ro = matches!(
+                            mode,
+                            RawBlockOpenMode::ReadOnly | RawBlockOpenMode::Snapshot(_)
+                        );
+                        let head = hs.read_head(&volume_id).await.map_err(|e| match e {
+                            Errno::ENOENT => {
+                                io::Error::new(io::ErrorKind::NotFound, "raw volume not found")
+                            }
+                            other => io::Error::other(format!("read raw volume head: {other:?}")),
+                        })?;
+                        let raw_root = hs.get_node(&head.root).await.map_err(|e| {
+                            io::Error::other(format!("read raw volume root: {e:?}"))
+                        })?;
+                        let resolved_crypto = crate::volume_crypto::enforce_local_head_policy(
+                            &head,
+                            &raw_root,
+                            is_ro,
+                            &config.encryption_policy,
+                        )
+                        .map_err(|e| match e {
+                            Errno::EACCES | Errno::EPERM => io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("raw volume encryption policy denied ({e:?})"),
+                            ),
+                            Errno::ESTALE => io::Error::other(
+                                "ESTALE: raw volume requires key-epoch rotation (rekey_required)",
+                            ),
+                            Errno::EINVAL => io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "inconsistent raw volume encryption metadata",
+                            ),
+                            other => io::Error::other(format!("raw volume crypto error: {other:?}")),
+                        })?;
+                        if resolved_crypto
+                            .as_ref()
+                            .is_some_and(cowtree::VolumeCryptoContext::is_encrypted)
+                            || cowtree::is_encrypted_envelope(&raw_root)
+                        {
+                            // `RawBlockVolume` lacks an Option 2 decryption layer; fail closed
+                            // with EACCES rather than exposing ciphertext or falling back.
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "EACCES: encrypted raw block volume requires authenticated RawBlockVolume decryption",
+                            ));
+                        }
                         let clock: os_cowfs::CowFsClock = Rc::new(|| {
                             SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
@@ -1439,5 +1501,165 @@ mod socket_tests {
         let stale = bind_unix_socket_0600(&path).unwrap();
         drop(stale);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn nbd_server_enforces_wave_e_encryption_policy_fail_closed() {
+        let base = ensure_private_runtime_dir("nbd-wave-e").unwrap();
+        let dir = base.join(format!("run-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store_dir = dir.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let hs = NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let ps = NativePackStore::open(&store_dir).unwrap();
+        let vol_enc = VolumeId("raw-enc-vol".into());
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let mut kr = cowtree::LineageKeyring::new();
+        kr.insert(lin, 1, dek).unwrap();
+        let enc_ctx = cowtree::VolumeCryptoContext::encrypted_rw(lin, 1, Arc::new(kr)).unwrap();
+        let now = Timespec {
+            sec: 1_700_000_000,
+            nsec: 0,
+        };
+        vfs::now_or_never(os_cowfs::CowFs::format_volume_with_crypto(
+            &hs,
+            &ps,
+            vol_enc.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&enc_ctx),
+        ))
+        .unwrap()
+        .unwrap();
+        drop(hs);
+        drop(ps);
+
+        let sock = dir.join("enc.sock");
+        // Encrypted volume MUST fail closed with PermissionDenied (no plaintext fallback!).
+        let err = NbdServerHandle::start_unix_native_with_fence_validator(
+            sock.clone(),
+            store_dir.clone(),
+            vol_enc,
+            NbdExportConfig::new("raw-enc-vol"),
+            RawBlockOpenMode::ReadOnly,
+            None,
+            None,
+            None,
+        )
+        .err()
+        .expect("encrypted volume must fail closed on NBD");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // PublicUnencrypted volume without RO opt-in AND with RW opt-in MUST fail closed!
+        let vol_pub = VolumeId("raw-pub-vol".into());
+        let hs2 = NativeSqliteHeadStore::open(&store_dir).unwrap();
+        let ps2 = NativePackStore::open(&store_dir).unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        vfs::now_or_never(os_cowfs::CowFs::format_volume_with_crypto(
+            &hs2,
+            &ps2,
+            vol_pub.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&pub_ctx),
+        ))
+        .unwrap()
+        .unwrap();
+        drop(hs2);
+        drop(ps2);
+        // In strict encryption mode (matching remote StorageVolume DO where `head.encryption` is
+        // always persisted), an unencrypted volume without RO opt-in fails closed with
+        // PermissionDenied (`NativeSqliteHeadStore` does not persist `VolumeHead.encryption`).
+        let strict_policy = crate::volume_crypto::VolumeMountEncryptionPolicy {
+            strict_mode: true,
+            ..Default::default()
+        };
+        let err_no_opt = NbdServerHandle::start_unix_native_with_fence_validator(
+            sock.clone(),
+            store_dir.clone(),
+            vol_pub.clone(),
+            NbdExportConfig::new("raw-pub-vol").with_encryption_policy(strict_policy),
+            RawBlockOpenMode::ReadOnly,
+            None,
+            None,
+            None,
+        )
+        .err()
+        .expect("RO public_unencrypted without opt-in must fail closed");
+        assert_eq!(err_no_opt.kind(), io::ErrorKind::PermissionDenied);
+        // Also directly test `enforce_local_head_policy` when `head.encryption` is explicitly
+        // `Some(PublicUnencrypted)` (e.g. remote volume head): RO without opt-in -> EACCES,
+        // RW even with opt-in -> EACCES, RO with opt-in -> Ok.
+        let mut pub_head = vfs::now_or_never(
+            NativeSqliteHeadStore::open(&store_dir)
+                .unwrap()
+                .read_head(&vol_pub),
+        )
+        .unwrap()
+        .unwrap();
+        let pub_raw_root = vfs::now_or_never(
+            NativeSqliteHeadStore::open(&store_dir)
+                .unwrap()
+                .get_node(&pub_head.root),
+        )
+        .unwrap()
+        .unwrap();
+        pub_head.encryption = Some(cowtree::VolumeEncryptionMeta::public_unencrypted());
+        assert_eq!(
+            crate::volume_crypto::enforce_local_head_policy(
+                &pub_head,
+                &pub_raw_root,
+                true,
+                &crate::volume_crypto::VolumeMountEncryptionPolicy::default(),
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            crate::volume_crypto::enforce_local_head_policy(
+                &pub_head,
+                &pub_raw_root,
+                false,
+                &crate::volume_crypto::VolumeMountEncryptionPolicy {
+                    allow_public_unencrypted_ro: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        assert!(
+            crate::volume_crypto::enforce_local_head_policy(
+                &pub_head,
+                &pub_raw_root,
+                true,
+                &crate::volume_crypto::VolumeMountEncryptionPolicy {
+                    allow_public_unencrypted_ro: true,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        let err_rw = NbdServerHandle::start_unix_native_with_fence_validator(
+            sock,
+            store_dir,
+            vol_pub,
+            NbdExportConfig::new("raw-pub-vol").with_public_unencrypted_ro(true),
+            RawBlockOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+            None,
+            None,
+            None,
+        )
+        .err()
+        .expect("RW public_unencrypted must fail closed");
+        assert_eq!(err_rw.kind(), io::ErrorKind::PermissionDenied);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

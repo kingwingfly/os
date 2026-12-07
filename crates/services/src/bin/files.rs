@@ -23,7 +23,7 @@ use std::os::wasi::io::FromRawFd;
 use abi::contract::fs_magic;
 use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, FILES_BUNDLE, Rect, SOCKET, Size, SurfaceId,
-    SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
+    SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha384_hex, take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Dirent, Errno, IN_MODIFY, R_OK, Stat, X_OK};
@@ -1558,7 +1558,7 @@ fn run() -> Result<(), Errno> {
         eprintln!("files: failed to read {FILES_BUNDLE}: {e}");
         os_posix::errno_of(&e).unwrap_or(Errno::ENOENT)
     })?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
@@ -1577,7 +1577,7 @@ fn run() -> Result<(), Errno> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: FILES_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: initial_title.clone(),
             rect: Rect {

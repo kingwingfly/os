@@ -337,6 +337,7 @@ fn loopback_config(ports: &[u16], quota: NetQuota) -> NativeNetdConfig {
             quota,
         }),
         loopback_test_allowlist: allowlist,
+        tls_config: None,
     }
 }
 
@@ -554,7 +555,7 @@ async fn nt02_default_deny_policy_ssrf_and_tls_unsupported() {
                 }
             ));
 
-            // 2. Allowlisted config still rejects unlisted loopback, RFC1918, IMDS, mapped IPv6, localhost, and gateway TLS!
+            // 2. Allowlisted config still rejects unlisted loopback, RFC1918, IMDS, mapped IPv6, localhost, and StartTls!
             let mut cfg = loopback_config(&[allowed_port], NetQuota::default());
             cfg.policy.as_mut().unwrap().rules.push(EgressRule {
                 host: HostMatch::AnyPublic,
@@ -582,20 +583,238 @@ async fn nt02_default_deny_policy_ssrf_and_tls_unsupported() {
                 );
             }
 
-            // Native gateway NEVER fakes TLS -> returns EOPNOTSUPP!
-            for tls in [TlsMode::On, TlsMode::StartTls] {
-                let (_, _, _, _, resp) = h.open_stream("127.0.0.1", allowed_port, tls).await;
-                assert!(
-                    matches!(
-                        resp,
-                        HostNetResp::Error {
-                            errno: Errno::EOPNOTSUPP,
-                            ..
-                        }
-                    ),
-                    "expected EOPNOTSUPP for {tls:?}, got {resp:?}"
-                );
+            // Native gateway supports `TlsMode::On` (policy-gated: `PlainOnly` denies with EACCES),
+            // and NEVER fakes `TlsMode::StartTls` -> still returns EOPNOTSUPP!
+            let mut h_plain = Harness::new(loopback_config(&[allowed_port], NetQuota::default())).await;
+            let (_, _, _, _, resp_on) = h_plain
+                .open_stream("127.0.0.1", allowed_port, TlsMode::On)
+                .await;
+            assert!(
+                matches!(
+                    resp_on,
+                    HostNetResp::Error {
+                        errno: Errno::EACCES,
+                        ..
+                    }
+                ),
+                "expected EACCES for TlsMode::On under PlainOnly policy, got {resp_on:?}"
+            );
+            let (_, _, _, _, resp_starttls) = h
+                .open_stream("127.0.0.1", allowed_port, TlsMode::StartTls)
+                .await;
+            assert!(
+                matches!(
+                    resp_starttls,
+                    HostNetResp::Error {
+                        errno: Errno::EOPNOTSUPP,
+                        ..
+                    }
+                ),
+                "expected EOPNOTSUPP for TlsMode::StartTls, got {resp_starttls:?}"
+            );
+        })
+        .await;
+}
+
+fn gen_test_mldsa87_loopback_cert() -> (
+    rustls::RootCertStore,
+    Vec<rustls_pki_types::CertificateDer<'static>>,
+    rustls_pki_types::PrivateKeyDer<'static>,
+) {
+    use aws_lc_rs::signature::{KeyPair, ML_DSA_87_SIGNING, PqdsaKeyPair};
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, alg_id};
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        let len = body.len();
+        if len < 0x80 {
+            out.push(len as u8);
+        } else if len <= 0xff {
+            out.extend_from_slice(&[0x81, len as u8]);
+        } else {
+            out.push(0x82);
+            out.extend_from_slice(&(len as u16).to_be_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+    fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut b = Vec::new();
+        for p in parts {
+            b.extend_from_slice(p);
+        }
+        tlv(0x30, &b)
+    }
+    fn bits(data: &[u8], unused: u8) -> Vec<u8> {
+        let mut b = Vec::with_capacity(1 + data.len());
+        b.push(unused);
+        b.extend_from_slice(data);
+        tlv(0x03, &b)
+    }
+    fn cn(name: &str) -> Vec<u8> {
+        seq(&[tlv(
+            0x31,
+            &seq(&[vec![0x06, 0x03, 0x55, 0x04, 0x03], tlv(0x0c, name.as_bytes())]),
+        )])
+    }
+    fn ext(oid: &[u8], crit: bool, val: &[u8]) -> Vec<u8> {
+        let mut p = vec![oid.to_vec()];
+        if crit {
+            p.push(vec![0x01, 0x01, 0xff]);
+        }
+        p.push(tlv(0x04, val));
+        seq(&p)
+    }
+    fn sign(kp: &PqdsaKeyPair, tbs: &[u8]) -> Vec<u8> {
+        let mut s = vec![0u8; kp.algorithm().signature_len()];
+        let n = kp.sign(tbs, &mut s).unwrap();
+        s.truncate(n);
+        s
+    }
+    fn make_cert(
+        serial: u8,
+        issuer: &str,
+        subject: &str,
+        is_ca: bool,
+        pk: &[u8],
+        signer: &PqdsaKeyPair,
+    ) -> CertificateDer<'static> {
+        let alg = tlv(0x30, alg_id::ML_DSA_87.as_ref());
+        let exts = if is_ca {
+            vec![
+                ext(&[0x06, 0x03, 0x55, 0x1d, 0x13], true, &seq(&[vec![0x01, 0x01, 0xff]])),
+                ext(&[0x06, 0x03, 0x55, 0x1d, 0x0f], true, &bits(&[0x06], 1)),
+            ]
+        } else {
+            vec![
+                ext(&[0x06, 0x03, 0x55, 0x1d, 0x13], true, &seq(&[])),
+                ext(&[0x06, 0x03, 0x55, 0x1d, 0x0f], true, &bits(&[0x80], 7)),
+                ext(
+                    &[0x06, 0x03, 0x55, 0x1d, 0x25],
+                    false,
+                    &seq(&[vec![0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]]),
+                ),
+                ext(
+                    &[0x06, 0x03, 0x55, 0x1d, 0x11],
+                    false,
+                    &seq(&[tlv(0x82, b"localhost"), tlv(0x87, &[127, 0, 0, 1])]),
+                ),
+            ]
+        };
+        let tbs = seq(&[
+            tlv(0xa0, &[0x02, 0x01, 0x02]),
+            tlv(0x02, &[serial]),
+            alg.clone(),
+            cn(issuer),
+            seq(&[tlv(0x17, b"200101000000Z"), tlv(0x17, b"491231235959Z")]),
+            cn(subject),
+            seq(&[alg.clone(), bits(pk, 0)]),
+            tlv(0xa3, &seq(&exts)),
+        ]);
+        let sig = sign(signer, &tbs);
+        CertificateDer::from(seq(&[tbs, alg, bits(&sig, 0)]))
+    }
+
+    let ca_kp = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+    let leaf_kp = PqdsaKeyPair::generate(&ML_DSA_87_SIGNING).unwrap();
+    let ca_cert = make_cert(1, "netd-it-ca", "netd-it-ca", true, ca_kp.public_key().as_ref(), &ca_kp);
+    let leaf_cert = make_cert(2, "netd-it-ca", "localhost", false, leaf_kp.public_key().as_ref(), &ca_kp);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(ca_cert).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        leaf_kp.to_pkcs8v1().unwrap().as_ref().to_vec(),
+    ));
+    (roots, vec![leaf_cert], key)
+}
+
+#[tokio::test]
+async fn nt_tls_mode_on_os_strict_gateway_echo_and_half_close() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let (roots, chain, key) = gen_test_mldsa87_loopback_cert();
+            let (other_roots, _, _) = gen_test_mldsa87_loopback_cert();
+            let srv_cfg = os_native::tls::os_strict_server_config(chain, key).unwrap();
+            let cli_cfg = os_native::tls::os_strict_tls_config(roots).unwrap();
+            let bad_cli_cfg = os_native::tls::os_strict_tls_config(other_roots).unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(srv_cfg);
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                for _ in 0..2 {
+                    let Ok((sock, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let Ok(mut tls) = acceptor.accept(sock).await else {
+                        continue;
+                    };
+                    let mut buf = Vec::new();
+                    if tls.read_to_end(&mut buf).await.is_ok() {
+                        let _ = tls.write_all(&buf).await;
+                        let _ = tls.flush().await;
+                        let _ = tls.shutdown().await;
+                    }
+                }
+            });
+
+            let make_cfg = |tls_cfg| {
+                let mut allowlist = LoopbackTestAllowlist::new();
+                allowlist
+                    .insert(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
+                    .unwrap();
+                NativeNetdConfig {
+                    policy: Some(NetScope {
+                        rules: vec![EgressRule {
+                            host: HostMatch::Exact("127.0.0.1".into()),
+                            ports: vec![PortRange {
+                                start: port,
+                                end: port,
+                            }],
+                            tls: TlsPolicy::TlsOnly,
+                        }],
+                        quota: NetQuota::default(),
+                    }),
+                    loopback_test_allowlist: allowlist,
+                    tls_config: Some(tls_cfg),
+                }
+            };
+
+            let mut h = Harness::new(make_cfg(cli_cfg)).await;
+            let (host_sid, _c1, _c2, mut rx, resp) =
+                h.open_stream("127.0.0.1", port, TlsMode::On).await;
+            assert!(
+                matches!(resp, HostNetResp::Opened { .. }),
+                "expected Opened for TlsMode::On, got {resp:?}"
+            );
+            let msg = b"gateway-pqc-tls13-echo".to_vec();
+            assert!(h.try_send_data_frame(host_sid, &DataFrame::Data(msg.clone())));
+            assert!(h.try_send_data_frame(host_sid, &DataFrame::HalfClose));
+            let mut got = Vec::new();
+            let mut saw_half_close = false;
+            while let Some(frame) = h.recv_data_frame(host_sid, &mut rx).await {
+                match frame {
+                    DataFrame::Data(d) => got.extend_from_slice(&d),
+                    DataFrame::Credit(_) => {}
+                    DataFrame::HalfClose => saw_half_close = true,
+                    DataFrame::Closed(info) => {
+                        assert!(info.error.is_none(), "unexpected close error: {info:?}");
+                        break;
+                    }
+                    DataFrame::Cancel => panic!("unexpected cancel"),
+                }
             }
+            assert_eq!(got, msg);
+            assert!(saw_half_close);
+
+            // Untrusted CA must fail handshake!
+            let mut h_bad = Harness::new(make_cfg(bad_cli_cfg)).await;
+            let (_, _, _, _, bad_resp) =
+                h_bad.open_stream("127.0.0.1", port, TlsMode::On).await;
+            assert!(
+                matches!(bad_resp, HostNetResp::Error { .. }),
+                "expected handshake error for untrusted CA, got {bad_resp:?}"
+            );
         })
         .await;
 }

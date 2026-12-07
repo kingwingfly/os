@@ -125,6 +125,7 @@ pub struct ActiveRoomView {
 }
 
 /// Messages sent from `/usr/bin/present` (WASI) -> `web/gui/present/present.js` (WebView).
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum PresentHostMsg {

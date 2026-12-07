@@ -1,6 +1,7 @@
 //! Loopback HTTP fixtures with the isolation headers the browser OS requires.
+use base64::Engine as _;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
@@ -13,9 +14,9 @@ use std::time::{Duration, SystemTime};
 
 type EtagCache = Mutex<HashMap<(PathBuf, u64, SystemTime), String>>;
 
-/// Embedded test-only offline Release v2 installer & Stage 1 diagnostic harness (WEB-R2-P1-05).
+/// Embedded test-only offline Release v3 installer & Stage 1 diagnostic harness (WEB-R2-P1-05).
 pub const OFFLINE_BOOT_HTML: &str = r#"<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><title>OS Offline Test Fixture (Release v2)</title><link rel="icon" href="data:,"></head>
+<html lang="en"><head><meta charset="utf-8"><title>OS Offline Test Fixture (Release v3)</title><link rel="icon" href="data:,"></head>
 <body><pre id="status">Offline test fixture ready.</pre>
 <script src="/client_kernel.js"></script>
 <script type="module">
@@ -38,7 +39,7 @@ async function runStage1Check({ verifyAllBlobs = true, verifyCache = true } = {}
   const statusEl = document.getElementById('status');
   const state = await installer.getState();
   if (!state.active) {
-    statusEl.textContent = 'No offline Release v2 installed.';
+    statusEl.textContent = 'No offline Release v3 installed.';
     return { status: 'not-installed', state };
   }
   const boot = await installer.beginOfflineBoot({ verifyAllBlobs, verifyCache });
@@ -49,13 +50,35 @@ async function runStage1Check({ verifyAllBlobs = true, verifyCache = true } = {}
     throw new Error('Failed to load client kernel Wasm (HTTP ' + wasmRes.status + ')');
   }
   const wasmBytes = new Uint8Array(await wasmRes.arrayBuffer());
-  const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-256', wasmBytes));
-  if (actualWasmSha !== boot.release.loader.client_kernel_sha256) {
+  const expectedWasmSha384 = boot.release.loader.client_kernel_sha384;
+  if (typeof expectedWasmSha384 !== 'string' || !/^[a-f0-9]{96}$/.test(expectedWasmSha384)) {
     await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
-    throw new Error('Client kernel Wasm SHA-256 mismatch before instantiation.');
+    throw new Error('Missing or invalid loader.client_kernel_sha384.');
+  }
+  const actualWasmSha = hexOf(await crypto.subtle.digest('SHA-384', wasmBytes));
+  if (actualWasmSha !== expectedWasmSha384) {
+    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+    throw new Error('Client kernel Wasm SHA-384 mismatch before instantiation.');
+  }
+  const pqcWasmUrl = '/boot/releases/' + boot.releaseId + '/assets' + boot.release.loader.pqc_verify_wasm;
+  const pqcWasmRes = await fetch(pqcWasmUrl, { cache: 'no-store' });
+  if (!pqcWasmRes.ok) {
+    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+    throw new Error('Failed to load pqc-verify Wasm (HTTP ' + pqcWasmRes.status + ')');
+  }
+  const pqcWasmBytes = new Uint8Array(await pqcWasmRes.arrayBuffer());
+  const expectedPqcSha384 = boot.release.loader.pqc_verify_sha384;
+  if (typeof expectedPqcSha384 !== 'string' || !/^[a-f0-9]{96}$/.test(expectedPqcSha384)) {
+    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+    throw new Error('Missing or invalid loader.pqc_verify_sha384.');
+  }
+  const actualPqcSha = hexOf(await crypto.subtle.digest('SHA-384', pqcWasmBytes));
+  if (actualPqcSha !== expectedPqcSha384) {
+    await installer.abortOfflineBoot(boot.releaseId).catch(() => {});
+    throw new Error('pqc-verify Wasm SHA-384 mismatch before instantiation.');
   }
   await wasm_bindgen({ module_or_path: wasmBytes });
-  const bundleSummary = wasm_bindgen.verify_release_v2_bundle(
+  const bundleSummary = wasm_bindgen.verify_release_v3_bundle(
     boot.manifestText,
     boot.signatureText,
     boot.trustText,
@@ -407,7 +430,7 @@ fn file_etag(
     if let Some(tag) = cache.lock().unwrap().get(&key) {
         return Ok(tag.clone());
     }
-    let mut hash = Sha256::new();
+    let mut hash = Sha384::new();
     let mut buf = [0; 32 * 1024];
     loop {
         let len = file.read(&mut buf)?;
@@ -427,8 +450,8 @@ fn file_etag(
     Ok(etag)
 }
 
-fn is_sha256_hex(name: &str) -> bool {
-    name.len() == 64 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+fn is_content_digest_hex(name: &str) -> bool {
+    name.len() == 96 && name.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Default)]
@@ -577,16 +600,34 @@ fn serve(
             return writer.flush();
         }
         if pathname == "/boot/entries" {
-            let body = json!({
+            let raw_trust_bytes = fs::read(rv2.bundle_dir.join("trust.json"))
+                .ok()
+                .filter(|bytes| {
+                    serde_json::from_slice::<Value>(bytes)
+                        .ok()
+                        .as_ref()
+                        == Some(&rv2.trust_json)
+                })
+                .unwrap_or_else(|| {
+                    serde_json::to_vec(&rv2.trust_json).unwrap_or_else(|_| b"{}".to_vec())
+                });
+            let trust_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_trust_bytes);
+            let mut body_val = json!({
                 "format": "os.boot",
-                "version": 2,
+                "version": 3,
                 "default": rv2.release_id,
                 "protocol": 2,
                 "schema": 10,
                 "trust": rv2.trust_json,
-            })
-            .to_string()
-            .into_bytes();
+                "trust_b64": trust_b64,
+            });
+            if let Ok(rots_raw) = fs::read(rv2.bundle_dir.join("trust-rotations.json"))
+                && let Ok(rots_val) = serde_json::from_slice::<Value>(&rots_raw)
+                && rots_val.is_array()
+            {
+                body_val["trust_rotations"] = rots_val;
+            }
+            let body = body_val.to_string().into_bytes();
             let headers =
                 "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\n";
             response_headers(&mut writer, "200 OK", headers, body.len() as u64)?;
@@ -613,7 +654,7 @@ fn serve(
             let content_type = mime(&resolved);
             let etag = if let Ok(blob_rel) = rel_boot.strip_prefix("blobs")
                 && let Some(name) = blob_rel.to_str()
-                && is_sha256_hex(name)
+                && is_content_digest_hex(name)
             {
                 format!("\"{name}\"")
             } else {
@@ -626,7 +667,7 @@ fn serve(
     if path == Path::new("boot/entries")
         && let Some(entries) = boot_entries.as_deref()
     {
-        let etag = format!("\"{}\"", os_image::hex(&Sha256::digest(entries)));
+        let etag = format!("\"{}\"", os_image::hex(&Sha384::digest(entries)));
         return request.respond(
             writer,
             Cursor::new(entries),
@@ -686,7 +727,7 @@ mod tests {
     }
 
     #[test]
-    fn static_mime_sha256_etag_conditional_get_and_ranges() {
+    fn static_mime_sha384_etag_conditional_get_and_ranges() {
         let tmp = TempDir::new("os-static").unwrap();
         let root = tmp.path();
         fs::write(root.join("kernel.wasm"), b"abcdef").unwrap();
@@ -694,7 +735,7 @@ mod tests {
         assert!(headers.starts_with("HTTP/1.1 200 OK"));
         assert!(headers.contains("Content-Type: application/wasm"));
         assert_eq!(body, "abcdef");
-        let etag = "\"bef57ec7f53a6d40beb640a780a639c83bc29ac8a9816f1fc6c5c6dcd93c4721\"";
+        let etag = "\"c6a4c65b227e7387b9c3e839d44869c4cfca3ef583dea64117859b808c1e3d8ae689e1e314eeef52a6ffe22681aa11f5\"";
         assert!(headers.contains(&format!("ETag: {etag}")));
         let (headers, body) = request(
             root,
@@ -827,35 +868,62 @@ mod tests {
         let tmp = TempDir::new("os-release-v2-srv").unwrap();
         let dist = tmp.path().join("dist");
         let bundle = tmp.path().join("bundle");
-        let blob_sha = "a".repeat(64);
+        let blob_sha = "a".repeat(96);
         fs::create_dir_all(&dist).unwrap();
         fs::create_dir_all(bundle.join("releases/rel-a")).unwrap();
         fs::create_dir_all(bundle.join("images")).unwrap();
         fs::create_dir_all(bundle.join("blobs")).unwrap();
         fs::write(dist.join("index.html"), "<h1>desktop</h1>").unwrap();
+        fs::write(dist.join("pqc-verify.js"), "export function verify_ml_dsa_87(){}").unwrap();
+        fs::write(dist.join("pqc_verify_bg.wasm"), b"\0asm\x01\0\0\0").unwrap();
         fs::write(bundle.join("releases/rel-a/manifest.json"), r#"{"id":"rel-a"}"#).unwrap();
+        fs::write(bundle.join("releases/rel-a/kernel.json"), r#"{"kind":"os.wasm.kernel"}"#).unwrap();
+        fs::write(bundle.join("releases/rel-a/kernel.sig"), r#"{"alg":"ml-dsa-87"}"#).unwrap();
+        fs::write(
+            bundle.join("releases/rel-a/initramfs.json"),
+            r#"{"kind":"os.wasm.initramfs"}"#,
+        )
+        .unwrap();
+        fs::write(
+            bundle.join("releases/rel-a/initramfs.sig"),
+            r#"{"alg":"ml-dsa-87","scope":"initramfs"}"#,
+        )
+        .unwrap();
         fs::write(bundle.join("images/img1.sig"), r#"{"sig":"ok"}"#).unwrap();
         fs::write(bundle.join("blobs").join(&blob_sha), b"0123456789abcdef").unwrap();
 
-        let trust_a = json!({"keys": {"k1": "pub1"}, "revoked": []});
+        let trust_a = json!({"format": "os.trust", "version": 3, "epoch": 1, "min_release_seq": 0, "root_mldsa_keys": {}, "root_slh_keys": {}, "release_keys": {}, "revoked": []});
         let srv = StaticServer::start_release_v2(&dist, &bundle, "rel-a", trust_a).unwrap();
         let mut http = HttpClient::new(&srv.url()).unwrap();
 
-        // Embedded /offline-boot.html fixture with COOP/COEP
+        // Embedded /offline-boot.html fixture with COOP/COEP and SHA-384 only (no SHA-256 fallback)
         let fixture = http.get("/offline-boot.html", &[]).unwrap();
         assert_eq!(fixture.status, 200);
         assert_eq!(fixture.header("Cross-Origin-Opener-Policy"), Some("same-origin"));
         assert_eq!(fixture.header("Cross-Origin-Embedder-Policy"), Some("require-corp"));
-        assert!(fixture.text().contains("globalThis.osOffline"));
+        let fixture_text = fixture.text();
+        assert!(fixture_text.contains("globalThis.osOffline"));
+        assert!(fixture_text.contains("client_kernel_sha384"));
+        assert!(fixture_text.contains("pqc_verify_sha384"));
+        assert!(!fixture_text.contains("client_kernel_sha256"));
 
-        // /boot/entries returns active Release v2 JSON
+        // Serves pqc-verify assets with strict MIME + isolation headers
+        let pqc_js = http.get("/pqc-verify.js", &[]).unwrap();
+        assert_eq!(pqc_js.status, 200);
+        assert_eq!(pqc_js.header("Content-Type"), Some("text/javascript; charset=utf-8"));
+        let pqc_wasm = http.get("/pqc_verify_bg.wasm", &[]).unwrap();
+        assert_eq!(pqc_wasm.status, 200);
+        assert_eq!(pqc_wasm.header("Content-Type"), Some("application/wasm"));
+
+        // /boot/entries returns active Release v3 JSON + trust_b64
         let entries = http.get("/boot/entries", &[]).unwrap().json().unwrap();
         assert_eq!(entries["format"], "os.boot");
-        assert_eq!(entries["version"], 2);
+        assert_eq!(entries["version"], 3);
         assert_eq!(entries["default"], "rel-a");
-        assert_eq!(entries["trust"]["keys"]["k1"], "pub1");
+        assert_eq!(entries["trust"]["epoch"], 1);
+        assert!(entries["trust_b64"].as_str().is_some_and(|s| !s.is_empty()));
 
-        // /boot/releases, /boot/images, and /boot/blobs Range + If-Range
+        // /boot/releases (manifest + kernel.json + kernel.sig), /boot/images, and /boot/blobs Range + If-Range
         assert_eq!(
             http.get("/boot/releases/rel-a/manifest.json", &[])
                 .unwrap()
@@ -863,6 +931,34 @@ mod tests {
                 .unwrap()["id"],
             "rel-a"
         );
+        assert_eq!(
+            http.get("/boot/releases/rel-a/kernel.json", &[])
+                .unwrap()
+                .json()
+                .unwrap()["kind"],
+            "os.wasm.kernel"
+        );
+        assert_eq!(
+            http.get("/boot/releases/rel-a/kernel.sig", &[])
+                .unwrap()
+                .json()
+                .unwrap()["alg"],
+            "ml-dsa-87"
+        );
+        let initramfs_json = http.get("/boot/releases/rel-a/initramfs.json", &[]).unwrap();
+        assert_eq!(initramfs_json.status, 200);
+        assert_eq!(
+            initramfs_json.header("Content-Type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(initramfs_json.json().unwrap()["kind"], "os.wasm.initramfs");
+        let initramfs_sig = http.get("/boot/releases/rel-a/initramfs.sig", &[]).unwrap();
+        assert_eq!(initramfs_sig.status, 200);
+        assert_eq!(
+            initramfs_sig.header("Content-Type"),
+            Some("application/json; charset=utf-8")
+        );
+        assert_eq!(initramfs_sig.json().unwrap()["scope"], "initramfs");
         assert_eq!(
             http.get("/boot/images/img1.sig", &[]).unwrap().json().unwrap()["sig"],
             "ok"
@@ -877,11 +973,12 @@ mod tests {
         assert_eq!(blob_range.text(), "2345");
 
         // Live release switch updates /boot/entries atomically
-        let trust_b = json!({"keys": {"k1": "pub1", "k2": "pub2"}, "revoked": ["k1"]});
+        let trust_b = json!({"format": "os.trust", "version": 3, "epoch": 2, "min_release_seq": 1, "root_mldsa_keys": {}, "root_slh_keys": {}, "release_keys": {}, "revoked": ["b".repeat(96)]});
         srv.set_active_release("rel-b", trust_b);
         let switched = http.get("/boot/entries", &[]).unwrap().json().unwrap();
         assert_eq!(switched["default"], "rel-b");
-        assert_eq!(switched["trust"]["revoked"], json!(["k1"]));
+        assert_eq!(switched["trust"]["epoch"], 2);
+        assert_eq!(switched["trust"]["revoked"], json!(["b".repeat(96)]));
 
         // Mutable route override + clear
         srv.set_route_override("/offline-boot.html", 404, "text/plain", b"not found".to_vec());

@@ -26,8 +26,10 @@ use std::rc::Rc;
 /// Prefix carried in `Metadata::rdev` for `/dev/vdN` volume devices registered in `DevTmpFs`.
 pub const VBLK_RDEV_PREFIX: &str = "vblk:";
 
-/// Maximum JSON ioctl payload accepted by `/dev/vdN` (`64 KiB`, contract §2.16 bounded payloads).
-pub const VBLK_IOCTL_PAYLOAD_MAX: usize = 64 * 1024;
+/// Maximum JSON ioctl payload accepted by `/dev/vdN` (`10 MiB`, contract §2.16 bounded payloads;
+/// sized to carry full ABI-permitted 512-recipient PQC `KeyEpochUpdate` manifests plus a sealed
+/// keyring on `COWFS_IOC_OCI_PULL`).
+pub const VBLK_IOCTL_PAYLOAD_MAX: usize = 10 * 1024 * 1024;
 
 /// Format the `rdev` tag for a `/dev/vdN` node (`"vblk:vd0"`).
 pub fn vblk_rdev(name: &str) -> String {
@@ -102,7 +104,8 @@ pub fn is_non_block_tree_source(source: &str) -> bool {
     true
 }
 
-/// Validate `mount -t cowfs` options (`subvol=<name>`, `ro`, `excl`, `refresh`, contract §5).
+/// Validate `mount -t cowfs` options (`subvol=<name>`, `ro`, `excl`, `refresh`,
+/// `public_unencrypted`, contract §5).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CowfsMountOptions {
     pub subvol: String,
@@ -112,6 +115,10 @@ pub struct CowfsMountOptions {
     pub remote: bool,
     pub takeover: bool,
     pub tenant: Option<String>,
+    /// Explicit Wave E opt-in allowing read-only mount of an immutable signed
+    /// `VolumeEncryptionMode::PublicUnencrypted` volume (e.g. `cowfs:sr` sysroot).
+    /// Rejected unless `ro` is also set.
+    pub public_unencrypted: bool,
 }
 
 impl CowfsMountOptions {
@@ -133,6 +140,7 @@ impl CowfsMountOptions {
                 "remote" => opts.remote = true,
                 "takeover" => opts.takeover = true,
                 "refresh" => opts.refresh = true,
+                "public_unencrypted" => opts.public_unencrypted = true,
                 other => {
                     let Some((key, val)) = other.split_once('=') else {
                         return Err(Errno::EINVAL);
@@ -154,6 +162,9 @@ impl CowfsMountOptions {
                     }
                 }
             }
+        }
+        if opts.public_unencrypted && !opts.ro {
+            return Err(Errno::EINVAL);
         }
         Ok(opts)
     }
@@ -1301,5 +1312,136 @@ impl VblkRegistry {
             }
         })?;
         dev.mkfs(force).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct DummyVolDev;
+
+    impl VolumeDevice for DummyVolDev {
+        fn volume_id(&self) -> &str {
+            "vol-dummy"
+        }
+        fn is_read_only(&self) -> bool {
+            false
+        }
+        fn blk_info<'a>(&'a self, _dev_name: &'a str) -> BoxFuture<'a, BlkInfoResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn blk_lease(&self) -> BoxFuture<'_, BlkLeaseResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_info(&self) -> BoxFuture<'_, CowfsInfoResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_fsck<'a>(&'a self, _req: &'a CowfsFsckReq) -> BoxFuture<'a, CowfsFsckResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn mkfs(&self, _force: bool) -> BoxFuture<'_, CowfsInfoResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_snapshot<'a>(
+            &'a self,
+            _req: &'a CowfsSnapshotReq,
+        ) -> BoxFuture<'a, CowfsSnapshotResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_fork<'a>(&'a self, _req: &'a CowfsForkReq) -> BoxFuture<'a, CowfsForkResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_subvol<'a>(&'a self, _req: &'a CowfsSubvolReq) -> BoxFuture<'a, CowfsSubvolResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_snap_list(&self) -> BoxFuture<'_, CowfsSnapListResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_snap_delete<'a>(&'a self, _req: &'a CowfsSnapDeleteReq) -> BoxFuture<'a, ()> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+        fn cowfs_gc<'a>(&'a self, _req: &'a CowfsGcReq) -> BoxFuture<'a, CowfsGcResp> {
+            Box::pin(async { Err(Errno::EOPNOTSUPP) })
+        }
+    }
+
+    #[test]
+    fn h8_vblk_ioctl_payload_limit_accepts_512_wrap_initial_epoch_and_caps_at_10mib() {
+        assert_eq!(VBLK_IOCTL_PAYLOAD_MAX, 10 * 1024 * 1024);
+        let lin = abi::LineageId([0x42; 16]);
+        // Realistic ML-KEM-1024 ciphertext (2092 B b64) + ML-DSA-87 signature (6172 B b64) wraps
+        // for all 512 ABI-permitted recipients (~4.5 MiB total JSON payload).
+        let kem_ct_b64 = "k".repeat(2092);
+        let sig_b64 = "s".repeat(6172);
+        let wrap_json = format!(
+            r#"{{"v":2,"alg":"ML-KEM-1024+AES-256-GCM+ML-DSA-87","ct":"{kem_ct_b64}","sig":"{sig_b64}"}}"#
+        );
+        let wraps: Vec<abi::StoredDekWrap> = (0..abi::remote_volume::MAX_DEK_WRAPS_PER_UPDATE)
+            .map(|i| abi::StoredDekWrap {
+                recipient_kid_hex: format!("{i:096x}"),
+                granter_kid_hex: "b".repeat(96),
+                origin_lineage_id: lin,
+                key_epoch: 1,
+                wrap_json: wrap_json.clone(),
+            })
+            .collect();
+        let update = abi::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 1,
+            wraps,
+            sealed_keyring: vec![0xab; 4096],
+        };
+        assert!(update.validate().is_ok());
+        let req = CowfsOciPullReq {
+            reference: "org/app:v1".into(),
+            snapshot_name: None,
+            target_volume: None,
+            trust_json: None,
+            allow_unsigned_dev: true,
+            allow_public_unencrypted: false,
+            initial_epoch: Some(update),
+        };
+        let payload = serde_json::to_vec(&req).unwrap();
+        assert!(
+            payload.len() > 4 * 1024 * 1024 && payload.len() < VBLK_IOCTL_PAYLOAD_MAX,
+            "expected 512-wrap payload in (4 MiB, 10 MiB), got {}",
+            payload.len()
+        );
+
+        let dev = DummyVolDev;
+        crate::now_or_never(async {
+            // Passes size check & deserialization cleanly; fails ENOTCONN only because no OCI stream.
+            let err = VblkRegistry::dispatch_volume_ioctl(
+                &dev,
+                Some("vd0"),
+                None,
+                &Cred::root(),
+                true,
+                false,
+                cowfs_ioctl::COWFS_IOC_OCI_PULL,
+                &payload,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Errno::ENOTCONN);
+
+            // Payload strictly above 10 MiB fails closed with E2BIG.
+            let oversized = vec![b' '; VBLK_IOCTL_PAYLOAD_MAX + 1];
+            let err = VblkRegistry::dispatch_volume_ioctl(
+                &dev,
+                Some("vd0"),
+                None,
+                &Cred::root(),
+                true,
+                false,
+                cowfs_ioctl::COWFS_IOC_OCI_PULL,
+                &oversized,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Errno::E2BIG);
+        })
+        .unwrap();
     }
 }

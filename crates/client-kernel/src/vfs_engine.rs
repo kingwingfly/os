@@ -23,7 +23,7 @@ use abi::{
 use futures_util::lock::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
@@ -1628,7 +1628,7 @@ struct MountUserSpec {
 struct UploadDigest {
     expected: String,
     // None after a non-sequential change. Only the verifier may read the underlying bytes.
-    sequential: Mutex<Option<(u64, Sha256)>>,
+    sequential: Mutex<Option<(u64, Sha384)>>,
     fresh_contents: bool,
 }
 
@@ -2278,6 +2278,7 @@ impl cowtree::archive::ArchiveReader for DmCryptArchiveReader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_cowfs_mounter(
     factory: &vfs::DefaultFilesystemFactory,
     vblk: Rc<VblkRegistry>,
@@ -2340,11 +2341,11 @@ fn register_cowfs_mounter(
                 return Err(Errno::EINVAL);
             }
 
-            // 1. Read-only `.cowpack` (`OSCOWA1`) loop archive mount (`/dev/loopN`).
+            // 1. Read-only `.cowpack` (`OSCOWA2`) loop archive mount (`/dev/loopN`).
             if let Some(loop_idx) = parse_loop_device_path(&source) {
                 let (backing_file, _binding_ro, archive_format, loop_guard) =
                     loop_reg.acquire_mount(loop_idx, !ro)?;
-                if archive_format != "cowpack-v1" {
+                if archive_format != "cowpack-v2" {
                     drop(loop_guard);
                     return Err(Errno::EINVAL);
                 }
@@ -2692,6 +2693,7 @@ async fn construct_vfs(
     let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(js_now_timespec)));
     let vblk = Rc::new(VblkRegistry::new());
     let loop_reg = Rc::new(LoopRegistry::new());
+    #[allow(clippy::arc_with_non_send_sync)]
     let dm_reg = Arc::new(DmCryptRegistry::new());
     let cowfs_ctx = Rc::new(RefCell::new(CowfsMountContext::default()));
     // Stage 1 local `tmpfs` `/` seeded with FHS mountpoints, merged-`/usr` symlinks, and
@@ -3132,7 +3134,7 @@ async fn construct_vfs(
         FsId("devpts".to_string()),
         1,
         Box::new(js_now_timespec),
-        JsDeviceBackend::default(),
+        JsDeviceBackend,
     ));
     let pts_backing = Rc::new(MountBacking::new(
         Rc::clone(&dev_pts) as Rc<dyn Filesystem>,
@@ -5361,10 +5363,10 @@ impl Kernel {
 
         // Verify all referenced blobs are present when loaded via `spec.manifests`.
         for entry in composition.entries.values() {
-            if let image::Node::File { sha256, size, .. } = &entry.node {
+            if let image::Node::File { sha384, size, .. } = &entry.node {
                 let mut probe = [0u8; 1];
                 if *size > 0
-                    && now_or_never(blob_store.read_at(sha256, 0, &mut probe)) != Some(Ok(1))
+                    && now_or_never(blob_store.read_at(sha384, 0, &mut probe)) != Some(Ok(1))
                 {
                     return Err(vfs_js_err(Errno::EIO, "missing private package blob"));
                 }
@@ -5387,12 +5389,12 @@ impl Kernel {
                 node: match e.node {
                     image::Node::Directory => ImageNodeKind::Directory,
                     image::Node::File {
-                        sha256,
+                        sha384,
                         size,
                         chunk_size,
                         chunks,
                     } => ImageNodeKind::File {
-                        blob_id: sha256,
+                        blob_id: sha384,
                         size,
                         chunk_size: Some(chunk_size),
                         chunks,
@@ -6268,7 +6270,7 @@ impl Kernel {
             .map_err(map_errno)?;
         if let Some(state) = progress.as_deref_mut() {
             if size == 0 {
-                *state = Some((0, Sha256::new()));
+                *state = Some((0, Sha384::new()));
             } else if state.as_ref().is_none_or(|(n, _)| *n != size) {
                 *state = None;
             }
@@ -10543,9 +10545,9 @@ impl Kernel {
         file: &FileRef,
         length: u64,
         digest: &UploadDigest,
-        progress: &Option<(u64, Sha256)>,
+        progress: &Option<(u64, Sha384)>,
     ) -> vfs::Result<()> {
-        let mut hash = Sha256::new();
+        let mut hash = Sha384::new();
         if let Some((n, sequential)) = progress
             && *n == length
         {
@@ -10627,7 +10629,7 @@ impl Kernel {
                     meta.mtime.nsec
                 ));
             }
-            let mut hash = Sha256::new();
+            let mut hash = Sha384::new();
             let mut buf = vec![0u8; 256 * 1024];
             let mut off = 0u64;
             while off < meta.size {
@@ -10706,7 +10708,7 @@ impl Kernel {
                 return Err(Errno::EIO);
             }
             if let Some(exp_hex) = expected_sha256 {
-                let mut hash = Sha256::new();
+                let mut hash = Sha384::new();
                 let mut buf = vec![0u8; 256 * 1024];
                 let mut off = 0u64;
                 while off < meta.size {
@@ -10986,7 +10988,7 @@ impl Kernel {
             }
             if sha256
                 .as_ref()
-                .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 return Err(Errno::EINVAL.into());
             }
@@ -11012,7 +11014,7 @@ impl Kernel {
             }
             if sha256
                 .as_ref()
-                .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
             {
                 return Err(Errno::EINVAL.into());
             }
@@ -11148,7 +11150,7 @@ impl Kernel {
                     digest: sha256.map(|expected| {
                         Rc::new(UploadDigest {
                             expected,
-                            sequential: Mutex::new(Some((0, Sha256::new()))),
+                            sequential: Mutex::new(Some((0, Sha384::new()))),
                             fresh_contents: created || flags & abi::O_TRUNC != 0,
                         })
                     }),

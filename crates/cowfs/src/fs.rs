@@ -15,11 +15,13 @@ use abi::volume::CowfsInfoResp;
 use cowtree::store::CommitOutcome;
 use cowtree::{
     Arena, ArenaConfig, ArenaStats, BLOCK_SIZE, COWFS_FORMAT_VERSION, CommitRequest, CowTree,
-    Digest, ForkRequest, HeadStore, INLINE_MAX_BYTES, KIND_DIR_INDEX, KIND_DIR_ITEM,
-    KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF, KIND_XATTR_ITEM, Node, PackBuilder,
-    PackMeta, PackStore, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RoPinGuard, RootObject,
-    SnapshotRecord, TreeKey, TreeOverlay, VolumeHead, VolumeId, WriterLease, WriterMode,
-    digest_to_hex, sha256, verify_block_digest,
+    Digest, ENVELOPE_ROOT_NODE_LEVEL, EnvelopeKind, ForkRequest, HeadStore, INLINE_MAX_BYTES,
+    KIND_DIR_INDEX, KIND_DIR_ITEM, KIND_EXTENT_DATA, KIND_INODE_ITEM, KIND_INODE_REF,
+    KIND_XATTR_ITEM, Node, PACK_FLAG_ENC_AES256GCM, PackBuilder, PackMeta, PackStore, PackWriter,
+    ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK, RoPinGuard, RootObject, SnapshotRecord,
+    TreeKey, TreeOverlay, VolumeCryptoContext, VolumeEncryptionMeta, VolumeHead, VolumeId,
+    WriterLease, WriterMode, digest_to_hex, inspect_outer_envelope,
+    inspect_outer_envelope_verified, is_encrypted_envelope, sha384, verify_block_digest,
 };
 use os_core::acl::Entries;
 use os_core::inode;
@@ -83,6 +85,13 @@ pub struct CowFsConfig {
     /// can run `verify_head` on the exact acquired/forked head before any mutation, then call
     /// [`CowFs::reap_orphans`] once verification succeeds.
     pub defer_orphan_reap: bool,
+    /// Optional Wave E symmetric Option 2 encryption context (`mode`, active write
+    /// `(LineageId, KeyEpoch)`, and shared `Arc<LineageKeyring>`).
+    ///
+    /// When `None`, `CowFs` operates in unencrypted mode and refuses `COWE` v2 encrypted roots /
+    /// `PACK_FLAG_ENC_AES256GCM` blocks with `Errno::EACCES`. When `Some` with `Encrypted`,
+    /// `CowFs` fails closed against plaintext nodes or blocks (`Errno::EIO`).
+    pub crypto: Option<VolumeCryptoContext>,
 }
 
 impl CowFsConfig {
@@ -95,6 +104,7 @@ impl CowFsConfig {
             capacity_bytes: None,
             on_dirty: None,
             defer_orphan_reap: false,
+            crypto: None,
         }
     }
 
@@ -114,6 +124,7 @@ impl CowFsConfig {
             capacity_bytes: None,
             on_dirty: None,
             defer_orphan_reap: false,
+            crypto: None,
         }
     }
 
@@ -139,6 +150,13 @@ impl CowFsConfig {
 
     pub fn with_defer_orphan_reap(mut self, defer: bool) -> Self {
         self.defer_orphan_reap = defer;
+        self
+    }
+
+    /// Attach a Wave E [`VolumeCryptoContext`] for Option 2 encrypted (or explicitly
+    /// `PublicUnencrypted`) mounts.
+    pub fn with_crypto(mut self, crypto: VolumeCryptoContext) -> Self {
+        self.crypto = Some(crypto);
         self
     }
 }
@@ -270,9 +288,13 @@ impl AsyncMutex {
 
 struct PendingCommit {
     commit_req: CommitRequest,
-    next_root_obj: RootObject,
+    /// Decoded next root object for fast retirement while unlocked; scrubbed to `None` on
+    /// `lock_and_purge_plaintext_caches()` so zero decoded metadata remains while locked and
+    /// re-decoded from the committed ciphertext root node upon reconciliation after unlock.
+    next_root_obj: Option<RootObject>,
 }
 
+#[derive(Clone)]
 enum ViewPublication {
     Commit(CommitRequest),
     Receive(
@@ -282,12 +304,18 @@ enum ViewPublication {
     ),
 }
 
-struct PendingView {
-    publication: ViewPublication,
+struct DecodedPendingView {
     root: RootObject,
     generations: BTreeMap<String, u64>,
     allocated: u64,
     inodes: u64,
+}
+
+struct PendingView {
+    publication: ViewPublication,
+    /// Scrubbed to `None` on `lock_and_purge_plaintext_caches()` while retaining the non-secret
+    /// dispatched `publication` (`op_id` + encrypted envelopes) for receipt reconciliation.
+    decoded: Option<DecodedPendingView>,
 }
 
 struct CommittingGroup {
@@ -319,6 +347,9 @@ struct CowFsState {
     user_modified: bool,
     /// Timestamp when the live overlay first became dirty (drives the 5s dirty commit deadline).
     first_dirty_at: Option<Timespec>,
+    /// Nesting counter suppressing automatic backpressure/deadline commits during multi-file
+    /// atomic transactions (e.g., ESP default kernel+initramfs upgrades).
+    defer_auto_commit: u32,
     /// Live uncommitted B+tree mutations keyed by subvolume name (e.g., `"@"`, `"@home"`).
     overlays: BTreeMap<String, TreeOverlay>,
     /// Uncommitted data blocks keyed by SHA-256 digest: `(bytes, refcount)`.
@@ -327,6 +358,9 @@ struct CowFsState {
     /// Frozen transaction group currently committing to storage (or awaiting EIO reconciliation).
     committing: Option<CommittingGroup>,
     pending_view: Option<Rc<PendingView>>,
+    /// Set when a scrubbed dispatched commit/view settled (`Committed`) while the vault was locked
+    /// so `root_obj` could not yet be decoded; reloaded on first unlocked read/commit.
+    root_obj_needs_reload: bool,
     /// Open-file reference tracking (per-mount instance, isolated per `(subvol, ino)`).
     opens: HashMap<u64, OpenRecord>,
     open_counts: HashMap<SubvolIno, u32>,
@@ -511,6 +545,10 @@ struct CommitRollbackGuard<'a, H: HeadStore + 'static, P: PackStore + 'static> {
 impl<H: HeadStore + 'static, P: PackStore + 'static> Drop for CommitRollbackGuard<'_, H, P> {
     fn drop(&mut self) {
         if self.armed {
+            if self.fs.crypto_is_locked() {
+                self.fs.purge_plaintext_caches_and_overlays();
+                return;
+            }
             let restored_dirty = {
                 let mut st = self.fs.state.borrow_mut();
                 st.rollback_committing()
@@ -519,6 +557,24 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> Drop for CommitRollbackGuar
             if restored_dirty {
                 self.fs.notify_dirty();
             }
+        }
+    }
+}
+
+/// RAII guard that suppresses automatic backpressure and dirty-deadline commits while held.
+pub struct DeferredAutoCommitGuard<'a, H: HeadStore + 'static, P: PackStore + 'static> {
+    fs: &'a CowFs<H, P>,
+}
+
+impl<H: HeadStore + 'static, P: PackStore + 'static> Drop for DeferredAutoCommitGuard<'_, H, P> {
+    fn drop(&mut self) {
+        let resumed = {
+            let mut st = self.fs.state.borrow_mut();
+            st.defer_auto_commit = st.defer_auto_commit.saturating_sub(1);
+            st.defer_auto_commit == 0
+        };
+        if resumed {
+            self.fs.notify_dirty();
         }
     }
 }
@@ -538,6 +594,8 @@ pub struct CowFs<H: HeadStore + 'static, P: PackStore + 'static> {
     on_dirty: Option<Rc<dyn Fn()>>,
     head_store: Rc<H>,
     pack_store: Rc<P>,
+    crypto: RefCell<Option<VolumeCryptoContext>>,
+    crypto_lock_epoch: Cell<u64>,
     arena: RefCell<Arena>,
     state: RefCell<CowFsState>,
     /// Serializes mutating read-modify-stage windows (lock hierarchy: ALWAYS `op_lock` -> `commit_lock`).
@@ -557,22 +615,336 @@ struct EncodedAcls {
 }
 
 impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
-    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
-    /// `format_volume` and `mkfs --force` reformatting, with an optional volume label xattr
-    /// (`trusted.cowfs.label`).
-    pub fn build_initial_volume_nodes_with_label(
+    /// Return a cheap clone of this mount's active Wave E [`VolumeCryptoContext`], if configured.
+    pub fn crypto(&self) -> Option<VolumeCryptoContext> {
+        self.crypto.borrow().clone()
+    }
+
+    /// Update this mount's Wave E [`VolumeCryptoContext`] (e.g. after rotating to `key_epoch + 1`
+    /// via `RotateKeyEpoch` or merging newly unwrapped historical/parent lineage keys).
+    ///
+    /// If `crypto.is_locked()`, also immediately purges and zeroizes all decoded plaintext caches
+    /// and dirty uncommitted overlays/buffers via [`Self::lock_and_purge_plaintext_caches`].
+    pub fn set_crypto(&self, crypto: VolumeCryptoContext) {
+        if crypto.is_locked() {
+            self.crypto_lock_epoch
+                .set(self.crypto_lock_epoch.get().wrapping_add(1));
+            let prev = self
+                .crypto
+                .borrow_mut()
+                .replace(VolumeCryptoContext::locked_encrypted());
+            drop(prev);
+            self.purge_plaintext_caches_and_overlays();
+        } else {
+            *self.crypto.borrow_mut() = Some(crypto);
+        }
+    }
+
+    /// Returns `true` when this mount's encrypted Wave E context is locked (`mode == Encrypted`
+    /// with `keyring == None`).
+    pub fn crypto_is_locked(&self) -> bool {
+        self.crypto
+            .borrow()
+            .as_ref()
+            .is_some_and(VolumeCryptoContext::is_locked)
+    }
+
+    #[inline]
+    fn check_crypto_unlocked(&self) -> Result<()> {
+        if self.crypto_is_locked() {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn check_crypto_epoch(&self, start_epoch: u64) -> Result<()> {
+        if self.crypto_is_locked() || self.crypto_lock_epoch.get() != start_epoch {
+            return Err(Errno::EACCES);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn cow_tree(&self) -> CowTree<'_, H> {
+        CowTree::with_live_crypto(
+            &*self.head_store,
+            &self.arena,
+            &self.crypto,
+            Some(&self.crypto_lock_epoch),
+        )
+    }
+
+    /// Returns the non-secret idempotency `op_id` of an already-dispatched commit or view
+    /// publication awaiting receipt reconciliation (preserved across
+    /// [`Self::lock_and_purge_plaintext_caches`] so uncertain commits can reconcile after unlock).
+    pub fn pending_commit_op_id(&self) -> Option<[u8; 16]> {
+        let st = self.state.borrow();
+        if let Some(op_id) = st
+            .committing
+            .as_ref()
+            .and_then(|c| c.pending.as_ref())
+            .map(|p| p.commit_req.op_id)
+        {
+            return Some(op_id);
+        }
+        st.pending_view.as_ref().map(|pv| match &pv.publication {
+            ViewPublication::Commit(r) => r.op_id,
+            ViewPublication::Receive(r, ..) => r.op_id,
+        })
+    }
+
+    fn scrub_unencrypted_nodes(nodes: &mut Vec<(Digest, Vec<u8>)>) {
+        nodes.retain_mut(|(_, raw)| {
+            if is_encrypted_envelope(raw) {
+                true
+            } else {
+                cowtree::zeroize_bytes(raw);
+                false
+            }
+        });
+    }
+
+    async fn decode_committed_root_obj(
+        &self,
+        root_digest: &Digest,
+        put_nodes: &[(Digest, Vec<u8>)],
+    ) -> Result<RootObject> {
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        self.check_crypto_unlocked()?;
+        let raw = if let Some((_, bytes)) = put_nodes.iter().find(|(d, _)| d == root_digest) {
+            bytes.clone()
+        } else {
+            self.head_store.get_node(root_digest).await?
+        };
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            return Err(Errno::EACCES);
+        }
+        let guard = self.crypto.borrow();
+        Self::decode_root_bytes(guard.as_ref(), root_digest, &raw)
+    }
+
+    async fn ensure_root_obj_loaded(&self) -> Result<()> {
+        let root_digest = {
+            let st = self.state.borrow();
+            if !st.root_obj_needs_reload {
+                return Ok(());
+            }
+            st.head.root
+        };
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        let root_obj = self.decode_committed_root_obj(&root_digest, &[]).await?;
+        let gens = self.root_generations(&self.cow_tree(), &root_obj).await?;
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            return Err(Errno::EACCES);
+        }
+        let mut st = self.state.borrow_mut();
+        if st.root_obj_needs_reload && st.head.root == root_digest {
+            st.allocated_bytes = root_obj.allocated_bytes;
+            st.inode_count = root_obj.inode_count;
+            st.root_obj = root_obj;
+            st.subvol_root_generations = gens;
+            st.root_obj_needs_reload = false;
+        }
+        Ok(())
+    }
+
+    fn purge_plaintext_caches_and_overlays(&self) {
+        self.arena.borrow_mut().purge_and_zeroize_clean_caches();
+        {
+            let mut st = self.state.borrow_mut();
+            for (_, mut ov) in std::mem::take(&mut st.overlays) {
+                ov.clear_and_zeroize();
+            }
+            for (_, (mut bytes, _)) in std::mem::take(&mut st.dirty_blocks) {
+                if let Some(buf) = Rc::get_mut(&mut bytes) {
+                    cowtree::zeroize_bytes(buf);
+                }
+            }
+            st.dirty_block_bytes = 0;
+            st.first_dirty_at = None;
+            if let Some(mut committing) = st.committing.take() {
+                for (_, mut ov) in std::mem::take(&mut committing.overlays) {
+                    ov.clear_and_zeroize();
+                }
+                for (_, (mut bytes, _)) in std::mem::take(&mut committing.dirty_blocks) {
+                    if let Some(buf) = Rc::get_mut(&mut bytes) {
+                        cowtree::zeroize_bytes(buf);
+                    }
+                }
+                committing.dirty_block_bytes = 0;
+                committing.first_dirty_at = None;
+                // Preserve strictly non-secret reconciliation state (`op_id` + encrypted `COWE`
+                // envelopes) for an already-dispatched commit so an uncertain reply can still
+                // reconcile its receipt after unlock without self-fencing (`ESTALE`).
+                if let Some(mut pending) = committing.pending.take() {
+                    pending.next_root_obj = None;
+                    Self::scrub_unencrypted_nodes(&mut pending.commit_req.put_nodes);
+                    committing.pending = Some(pending);
+                    st.committing = Some(committing);
+                }
+            }
+            if let Some(pv) = st.pending_view.take() {
+                let mut publication = pv.publication.clone();
+                match &mut publication {
+                    ViewPublication::Commit(r) => Self::scrub_unencrypted_nodes(&mut r.put_nodes),
+                    ViewPublication::Receive(r, ..) => {
+                        Self::scrub_unencrypted_nodes(&mut r.put_nodes)
+                    }
+                }
+                st.pending_view = Some(Rc::new(PendingView {
+                    publication,
+                    decoded: None,
+                }));
+            }
+        }
+        self.arena.borrow_mut().set_dirty_bytes(0);
+    }
+
+    /// Lock an encrypted mount fail-closed (`VolumeCryptoContext::locked_encrypted()`), drop its
+    /// `Arc<LineageKeyring>` so `ZeroizeOnDrop` scrubs every DEK, and immediately purge & zeroize
+    /// all cached decoded B+tree nodes, cached plaintext data blocks, and dirty uncommitted
+    /// plaintext write overlays/buffers (both live and committing).
+    ///
+    /// No-op on unencrypted (`None` or `PublicUnencrypted`) mounts.
+    pub fn lock_and_purge_plaintext_caches(&self) {
+        let is_encrypted = self
+            .crypto
+            .borrow()
+            .as_ref()
+            .is_some_and(VolumeCryptoContext::is_encrypted);
+        if !is_encrypted {
+            return;
+        }
+        self.crypto_lock_epoch
+            .set(self.crypto_lock_epoch.get().wrapping_add(1));
+        let prev = self
+            .crypto
+            .borrow_mut()
+            .replace(VolumeCryptoContext::locked_encrypted());
+        drop(prev);
+        self.purge_plaintext_caches_and_overlays();
+    }
+
+    fn decode_root_bytes(
+        crypto: Option<&VolumeCryptoContext>,
+        digest: &Digest,
+        raw: &[u8],
+    ) -> Result<RootObject> {
+        match crypto {
+            Some(ctx) => ctx.decode_root(digest, raw),
+            None => {
+                if is_encrypted_envelope(raw) {
+                    return Err(Errno::EACCES);
+                }
+                RootObject::decode_verified(digest, raw)
+            }
+        }
+    }
+
+    fn encode_root_bytes_with_levels(
+        crypto: Option<&VolumeCryptoContext>,
+        root: &RootObject,
+        subvol_levels: &BTreeMap<String, u8>,
+    ) -> Result<(Digest, Vec<u8>)> {
+        match crypto {
+            Some(ctx) => ctx.encode_root_with_levels(root, subvol_levels),
+            None => root.encode(),
+        }
+    }
+
+    async fn resolve_subvol_levels(
+        &self,
+        is_encrypted: bool,
+        root: &RootObject,
+        pending_nodes: &[(Digest, Vec<u8>)],
+    ) -> Result<BTreeMap<String, u8>> {
+        let mut levels = BTreeMap::new();
+        if !is_encrypted {
+            return Ok(levels);
+        }
+        let pending_map: HashMap<Digest, &[u8]> = pending_nodes
+            .iter()
+            .map(|(d, b)| (*d, b.as_slice()))
+            .collect();
+        for (name, digest) in &root.subvols {
+            self.check_crypto_unlocked()?;
+            let level = if let Some(&raw) = pending_map.get(digest) {
+                if !is_encrypted_envelope(raw) {
+                    return Err(Errno::EIO);
+                }
+                let meta = inspect_outer_envelope(raw)?;
+                if meta.kind != EnvelopeKind::Node || meta.node_level == ENVELOPE_ROOT_NODE_LEVEL {
+                    return Err(Errno::EIO);
+                }
+                meta.node_level
+            } else if let Some(cached) = self.arena.borrow_mut().get_node(digest) {
+                let lvl = cached.level();
+                if lvl == ENVELOPE_ROOT_NODE_LEVEL {
+                    return Err(Errno::EIO);
+                }
+                lvl
+            } else {
+                let raw = self.head_store.get_node(digest).await?;
+                self.check_crypto_unlocked()?;
+                if !is_encrypted_envelope(&raw) {
+                    return Err(Errno::EIO);
+                }
+                let meta = inspect_outer_envelope_verified(digest, &raw)?;
+                if meta.kind != EnvelopeKind::Node || meta.node_level == ENVELOPE_ROOT_NODE_LEVEL {
+                    return Err(Errno::EIO);
+                }
+                meta.node_level
+            };
+            levels.insert(name.clone(), level);
+        }
+        Ok(levels)
+    }
+
+    fn encode_node_bytes(
+        crypto: Option<&VolumeCryptoContext>,
+        node: &Node,
+    ) -> Result<(Digest, Vec<u8>)> {
+        match crypto {
+            Some(ctx) => ctx.encode_node(node),
+            None => node.encode(),
+        }
+    }
+
+    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) with an
+    /// optional volume label xattr (`trusted.cowfs.label`) and optional Wave E
+    /// [`VolumeCryptoContext`].
+    pub fn build_initial_volume_nodes_with_crypto(
         volume: VolumeId,
         root_uid: u32,
         root_gid: u32,
         root_mode: u16,
         now: Timespec,
         label: Option<&str>,
+        crypto: Option<&VolumeCryptoContext>,
     ) -> Result<(VolumeHead, InitialVolumeNodes)> {
         if let Some(lbl) = label
             && (lbl.contains('\0') || lbl.len() > 64)
         {
             return Err(Errno::EINVAL);
         }
+        let encryption = match crypto {
+            None => None,
+            Some(ctx) if !ctx.is_encrypted() => Some(VolumeEncryptionMeta::public_unencrypted()),
+            Some(ctx) => {
+                let pctx = ctx.active_pack_ctx()?.ok_or(Errno::EACCES)?;
+                Some(VolumeEncryptionMeta::encrypted(
+                    pctx.origin_lineage_id,
+                    pctx.key_epoch,
+                )?)
+            }
+        };
         let root_inode = InodeItem {
             file_type: FileType::Dir,
             mode: root_mode & 0o7777,
@@ -603,7 +975,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             });
         }
         let leaf = Node::Leaf { entries };
-        let (leaf_digest, leaf_bytes) = leaf.encode()?;
+        let (leaf_digest, leaf_bytes) = Self::encode_node_bytes(crypto, &leaf)?;
 
         let mut subvols = BTreeMap::new();
         subvols.insert(DEFAULT_SUBVOL.to_string(), leaf_digest);
@@ -618,7 +990,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             allocated_bytes: 0,
             inode_count: 1,
         };
-        let (root_digest, root_bytes) = root_obj.encode()?;
+        let mut subvol_levels = BTreeMap::new();
+        subvol_levels.insert(DEFAULT_SUBVOL.to_string(), leaf.level());
+        let (root_digest, root_bytes) =
+            Self::encode_root_bytes_with_levels(crypto, &root_obj, &subvol_levels)?;
 
         let head = VolumeHead {
             format_version: COWFS_FORMAT_VERSION,
@@ -631,11 +1006,28 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: now,
+            encryption,
         };
         Ok((
             head,
             vec![(leaf_digest, leaf_bytes), (root_digest, root_bytes)],
         ))
+    }
+
+    /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
+    /// `format_volume` and `mkfs --force` reformatting, with an optional volume label xattr
+    /// (`trusted.cowfs.label`).
+    pub fn build_initial_volume_nodes_with_label(
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+    ) -> Result<(VolumeHead, InitialVolumeNodes)> {
+        Self::build_initial_volume_nodes_with_crypto(
+            volume, root_uid, root_gid, root_mode, now, label, None,
+        )
     }
 
     /// Build initial empty-volume metadata nodes (`RootObject` + root directory leaf) for
@@ -652,9 +1044,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         )
     }
 
-    /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with optional label and root dir inode `1`.
+    /// Initialize a brand-new `os-cowfs` volume with optional label and Wave E
+    /// [`VolumeCryptoContext`].
     #[allow(clippy::too_many_arguments)]
-    pub async fn format_volume_with_label(
+    pub async fn format_volume_with_crypto(
         head_store: &H,
         _pack_store: &P,
         volume: VolumeId,
@@ -663,16 +1056,35 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         root_mode: u16,
         now: Timespec,
         label: Option<&str>,
+        crypto: Option<&VolumeCryptoContext>,
     ) -> Result<VolumeHead> {
         if let Some(v) = head_store.format_version().await?
             && v != COWFS_FORMAT_VERSION
         {
             return Err(Errno::EPROTONOSUPPORT);
         }
-        let (head, nodes) = Self::build_initial_volume_nodes_with_label(
-            volume, root_uid, root_gid, root_mode, now, label,
+        let (head, nodes) = Self::build_initial_volume_nodes_with_crypto(
+            volume, root_uid, root_gid, root_mode, now, label, crypto,
         )?;
         head_store.create_volume(&head, &nodes).await
+    }
+
+    /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with optional label and root dir inode `1`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn format_volume_with_label(
+        head_store: &H,
+        pack_store: &P,
+        volume: VolumeId,
+        root_uid: u32,
+        root_gid: u32,
+        root_mode: u16,
+        now: Timespec,
+        label: Option<&str>,
+    ) -> Result<VolumeHead> {
+        Self::format_volume_with_crypto(
+            head_store, pack_store, volume, root_uid, root_gid, root_mode, now, label, None,
+        )
+        .await
     }
 
     /// Initialize a brand-new `os-cowfs` volume (`mkfs.cowfs`) with root directory inode `1`.
@@ -856,7 +1268,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 return Err(e);
             }
         };
-        let root_obj = match RootObject::decode_verified(&root_digest, &raw_root) {
+        let root_obj = match Self::decode_root_bytes(config.crypto.as_ref(), &root_digest, &raw_root) {
             Ok(r) => r,
             Err(e) => {
                 Self::release_open_handles(&*head_store, lease, ro_pin).await;
@@ -873,7 +1285,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         };
 
         let arena = RefCell::new(Arena::new(config.arena));
-        let tree = CowTree::new(&*head_store, &arena);
+        let tree = CowTree::with_crypto(&*head_store, &arena, config.crypto.as_ref());
         let root_raw = match tree.get(&subvol_root, &TreeKey::inode_item(ROOT_INO)).await {
             Ok(Some(b)) => b,
             Ok(None) => {
@@ -942,6 +1354,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             on_dirty: config.on_dirty,
             head_store,
             pack_store,
+            crypto: RefCell::new(config.crypto),
+            crypto_lock_epoch: Cell::new(0),
             arena,
             state: RefCell::new(CowFsState {
                 head,
@@ -957,11 +1371,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 closed: false,
                 user_modified: initial_modified,
                 first_dirty_at: None,
+                defer_auto_commit: 0,
                 overlays: BTreeMap::new(),
                 dirty_blocks: HashMap::new(),
                 dirty_block_bytes: 0,
                 committing: None,
                 pending_view: None,
+                root_obj_needs_reload: false,
                 opens: HashMap::new(),
                 open_counts: HashMap::new(),
                 locks: HashMap::new(),
@@ -981,11 +1397,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         // fork which must stay unmodified so `close_clean` can still auto-prune it, `KERNEL2-P2-14`),
         // reap any persisted `ORPHAN_ITEM`s left behind by an earlier crash while unlinked files
         // were still open (contract §2.15, §3).
-        let untouched_ephemeral = {
+        let (untouched_ephemeral, pending_rekey) = {
             let st = fs.state.borrow();
-            st.head.ephemeral_if_unmodified && !st.head.modified && !st.user_modified
+            let active_ep = fs
+                .crypto
+                .borrow()
+                .as_ref()
+                .and_then(|c| c.active_write.map(|(_, ep)| ep));
+            let untouched =
+                st.head.ephemeral_if_unmodified && !st.head.modified && !st.user_modified;
+            let needs_rekey = st.head.encryption.as_ref().is_some_and(|m| {
+                m.mode.is_encrypted()
+                    && (m.rekey_required
+                        || active_ep.is_some_and(|ep| m.min_write_epoch > ep || m.key_epoch > ep))
+            });
+            (untouched, needs_rekey)
         };
-        if !read_only && !defer_orphan_reap && !untouched_ephemeral {
+        if !read_only && !defer_orphan_reap && !untouched_ephemeral && !pending_rekey {
             let reap_res = async {
                 let reaped = fs.reap_orphans_on_mount(false).await?;
                 if reaped > 0 {
@@ -1011,7 +1439,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// Intended for callers that opened with `CowFsConfig::with_defer_orphan_reap(true)` so they
     /// could verify the exact mounted head via `fsck::verify_head` before mutating it.
     pub async fn reap_orphans(&self) -> Result<usize> {
+        self.check_crypto_unlocked()?;
         let _op = self.op_lock.lock().await;
+        self.check_crypto_unlocked()?;
         if self.read_only {
             return Ok(0);
         }
@@ -1020,6 +1450,34 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.commit_tx_group_with_lock_mode(true).await?;
         let reaped = self.reap_orphans_on_mount(true).await?;
         if reaped > 0 {
+            self.commit_tx_group_with_lock_mode(true).await?;
+        }
+        Ok(reaped)
+    }
+
+    /// Run deferred crash-recovery orphan reclamation immediately after opening an RW mount (e.g.,
+    /// after performing pending Wave E `rekey_required` rotation). Mirrors `CowFs::open`'s
+    /// mount-time orphan reap semantics (`mark_user_modified = false`, skipping untouched ephemeral
+    /// forks), and retries committing any staged orphan deletions rolled back by a prior
+    /// `rekey_required` retry.
+    pub async fn reap_orphans_after_open(&self) -> Result<usize> {
+        self.check_crypto_unlocked()?;
+        let _op = self.op_lock.lock().await;
+        self.check_crypto_unlocked()?;
+        if self.read_only {
+            return Ok(0);
+        }
+        let untouched_ephemeral = {
+            let st = self.state.borrow();
+            st.head.ephemeral_if_unmodified && !st.head.modified && !st.user_modified
+        };
+        if untouched_ephemeral {
+            return Ok(0);
+        }
+        self.check_rw()?;
+        let reaped = self.reap_orphans_on_mount(false).await?;
+        let has_staged_reap = self.state.borrow().is_dirty();
+        if reaped > 0 || has_staged_reap {
             self.commit_tx_group_with_lock_mode(true).await?;
         }
         Ok(reaped)
@@ -1109,7 +1567,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             (st.head.clone(), ro, rem_root)
         };
 
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let tree = self.cow_tree();
         let (freed_bytes, freed_inodes) =
             Self::scan_subvol_accounting(&tree, &removed_root).await?;
         next_root_obj.allocated_bytes = next_root_obj
@@ -1137,7 +1595,21 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     ) -> Result<()> {
         let now = (self.clock)();
         next_root_obj.parent_root = Some(head_snap.root);
-        let (new_root_digest, root_bytes) = next_root_obj.encode()?;
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        self.check_crypto_unlocked()?;
+        let is_encrypted = self
+            .crypto
+            .borrow()
+            .as_ref()
+            .is_some_and(VolumeCryptoContext::is_encrypted);
+        let subvol_levels = self
+            .resolve_subvol_levels(is_encrypted, &next_root_obj, &nodes)
+            .await?;
+        self.check_crypto_epoch(start_lock_epoch)?;
+        let (new_root_digest, root_bytes) = {
+            let guard = self.crypto.borrow();
+            Self::encode_root_bytes_with_levels(guard.as_ref(), &next_root_obj, &subvol_levels)?
+        };
 
         let mut op_seed = Vec::with_capacity(16 + self.volume_id.0.len() + 64);
         op_seed.extend_from_slice(b"os-cowfs-op-v1\0");
@@ -1146,7 +1618,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         op_seed.extend_from_slice(&head_snap.incarnation.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.fence.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.epoch.to_be_bytes());
-        op_seed.extend_from_slice(&new_root_digest);
+        op_seed.extend_from_slice(new_root_digest.as_slice());
         let op_id = self.next_publication_id(op_seed)?;
 
         nodes.push((new_root_digest, root_bytes));
@@ -1164,12 +1636,15 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         };
 
         self.head_store.prepare_publication(&mut commit_req).await?;
+        self.check_crypto_unlocked()?;
         self.state.borrow_mut().pending_view = Some(Rc::new(PendingView {
             publication: ViewPublication::Commit(commit_req),
-            allocated: next_root_obj.allocated_bytes,
-            inodes: next_root_obj.inode_count,
-            root: next_root_obj,
-            generations,
+            decoded: Some(DecodedPendingView {
+                allocated: next_root_obj.allocated_bytes,
+                inodes: next_root_obj.inode_count,
+                root: next_root_obj,
+                generations,
+            }),
         }));
         self.settle_view(false).await.map(|_| ())
     }
@@ -1177,11 +1652,45 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     // Called with both operation and commit locks. Keep the exact payload and the validated
     // replacement view across lost replies, failed status queries and cancelled futures.
     async fn settle_view(&self, retry: bool) -> Result<VolumeHead> {
+        self.check_crypto_unlocked()?;
         let pending = self.state.borrow().pending_view.clone().ok_or(Errno::EIO)?;
         let outcome = match &pending.publication {
             ViewPublication::Commit(r) => self.head_store.publish_commit(r, retry).await,
             ViewPublication::Receive(r, ..) => self.head_store.publish_receive(r, retry).await,
         };
+        if self.crypto_is_locked() {
+            self.purge_plaintext_caches_and_overlays();
+            return match outcome {
+                CommitOutcome::Committed(head) => {
+                    let mut st = self.state.borrow_mut();
+                    st.pending_view.take();
+                    st.head = head.clone();
+                    if let Some(dec) = pending.decoded.as_ref() {
+                        st.root_obj = dec.root.clone();
+                        st.subvol_root_generations = dec.generations.clone();
+                        st.allocated_bytes = dec.allocated;
+                        st.inode_count = dec.inodes;
+                        st.root_obj_needs_reload = false;
+                    } else {
+                        st.root_obj_needs_reload = true;
+                    }
+                    if let Some(lease) = st.lease.as_mut() {
+                        lease.epoch = head.epoch;
+                        lease.head = head.clone();
+                    }
+                    Ok(head)
+                }
+                CommitOutcome::Uncertain => Err(Errno::EIO),
+                CommitOutcome::Aborted(e) => {
+                    let mut st = self.state.borrow_mut();
+                    st.pending_view.take();
+                    if e == Errno::ESTALE && !self.head_store.last_rekey_required() {
+                        st.fenced = true;
+                    }
+                    Err(e)
+                }
+            };
+        }
         match outcome {
             CommitOutcome::Uncertain => {
                 self.notify_dirty();
@@ -1193,13 +1702,42 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 Err(e)
             }
             CommitOutcome::Committed(head) => {
+                let (root, generations, allocated, inodes) =
+                    if let Some(dec) = pending.decoded.as_ref() {
+                        (
+                            dec.root.clone(),
+                            dec.generations.clone(),
+                            dec.allocated,
+                            dec.inodes,
+                        )
+                    } else {
+                        let put_nodes = match &pending.publication {
+                            ViewPublication::Commit(r) => r.put_nodes.as_slice(),
+                            ViewPublication::Receive(r, ..) => r.put_nodes.as_slice(),
+                        };
+                        let start_lock_epoch = self.crypto_lock_epoch.get();
+                        let root_obj = self
+                            .decode_committed_root_obj(&head.root, put_nodes)
+                            .await?;
+                        let gens = self.root_generations(&self.cow_tree(), &root_obj).await?;
+                        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+                            if self.crypto_is_locked() {
+                                self.purge_plaintext_caches_and_overlays();
+                            }
+                            return Err(Errno::EACCES);
+                        }
+                        let alloc = root_obj.allocated_bytes;
+                        let ino_cnt = root_obj.inode_count;
+                        (root_obj, gens, alloc, ino_cnt)
+                    };
                 let mut st = self.state.borrow_mut();
                 st.pending_view.take();
                 st.head = head.clone();
-                st.root_obj = pending.root.clone();
-                st.subvol_root_generations = pending.generations.clone();
-                st.allocated_bytes = pending.allocated;
-                st.inode_count = pending.inodes;
+                st.root_obj = root;
+                st.subvol_root_generations = generations;
+                st.allocated_bytes = allocated;
+                st.inode_count = inodes;
+                st.root_obj_needs_reload = false;
                 st.user_modified = true;
                 if let Some(lease) = st.lease.as_mut() {
                     lease.epoch = head.epoch;
@@ -1213,6 +1751,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
 
     /// List all named snapshots for this volume.
     pub async fn list_snapshots(&self) -> Result<Vec<SnapshotRecord>> {
+        self.check_crypto_unlocked()?;
         if self.state.borrow().closed {
             return Err(Errno::EBADF);
         }
@@ -1309,9 +1848,15 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         )
         .await?;
         let digest = prepared.request.new_root;
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        self.check_crypto_unlocked()?;
         let raw_root = self.head_store.get_node(&digest).await?;
-        let root_obj = RootObject::decode_verified(&digest, &raw_root)?;
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        self.check_crypto_epoch(start_lock_epoch)?;
+        let root_obj = {
+            let guard = self.crypto.borrow();
+            Self::decode_root_bytes(guard.as_ref(), &digest, &raw_root)?
+        };
+        let tree = self.cow_tree();
         let new_gens = self.root_generations(&tree, &root_obj).await?;
         let (allocated_bytes, inode_count) = if (root_obj.features & ROOT_FEATURE_ACCOUNTING) != 0 {
             (root_obj.allocated_bytes, root_obj.inode_count.max(1))
@@ -1348,10 +1893,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 prepared.stream_hash,
                 resp.clone(),
             ),
-            root: root_obj,
-            generations: new_gens,
-            allocated: allocated_bytes,
-            inodes: inode_count,
+            decoded: Some(DecodedPendingView {
+                root: root_obj,
+                generations: new_gens,
+                allocated: allocated_bytes,
+                inodes: inode_count,
+            }),
         }));
         resp.epoch = self.settle_view(false).await?.epoch;
         Ok(resp)
@@ -1450,7 +1997,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 value: root_inode.encode(),
             }],
         };
-        let (leaf_digest, leaf_bytes) = leaf.encode()?;
+        let (leaf_digest, leaf_bytes) = {
+            let guard = self.crypto.borrow();
+            Self::encode_node_bytes(guard.as_ref(), &leaf)?
+        };
 
         next_root_obj.subvols.insert(name.to_string(), leaf_digest);
         let mut generations = self.state.borrow().subvol_root_generations.clone();
@@ -1488,7 +2038,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// deadline (`DIRTY_COMMIT_DEADLINE_SECS`) has elapsed (or an ambiguous `EIO` commit awaits
     /// idempotent retry).
     pub fn dirty_deadline_elapsed(&self) -> bool {
-        if self.read_only {
+        if self.read_only || self.crypto_is_locked() {
             return false;
         }
         let st = self.state.borrow();
@@ -1520,7 +2070,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// Milliseconds remaining until the 5-second dirty commit deadline fires, or `None` if clean /
     /// read-only / closed / unmodified ephemeral fork.
     pub fn ms_until_dirty_deadline(&self) -> Option<u64> {
-        if self.read_only {
+        if self.read_only || self.crypto_is_locked() {
             return None;
         }
         let st = self.state.borrow();
@@ -1557,11 +2107,20 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
 
     /// Commit dirty state if the 5-second dirty commit deadline has elapsed.
     pub async fn flush_if_dirty_deadline_elapsed(&self) -> Result<bool> {
-        if !self.dirty_deadline_elapsed() {
+        if self.state.borrow().defer_auto_commit > 0 || !self.dirty_deadline_elapsed() {
             return Ok(false);
         }
         self.commit_tx_group().await?;
         Ok(true)
+    }
+
+    /// Suppress automatic backpressure and 5-second dirty-deadline commits until the returned
+    /// guard drops, so callers can stage multiple file writes/renames and publish them atomically
+    /// with a single explicit [`Self::commit_tx_group`] call.
+    pub fn defer_auto_commit(&self) -> DeferredAutoCommitGuard<'_, H, P> {
+        let mut st = self.state.borrow_mut();
+        st.defer_auto_commit = st.defer_auto_commit.saturating_add(1);
+        DeferredAutoCommitGuard { fs: self }
     }
 
     pub fn head_store_rc(&self) -> Rc<H> {
@@ -1748,23 +2307,32 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let _op = self.op_lock.lock().await;
         let _views = self.view_change.lock().await;
         let _renewal = self.renewal_lock.lock().await;
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        self.check_crypto_unlocked()?;
         if self.state.borrow().closed {
             return Err(Errno::EBADF);
         }
         let (latest, new_pin) = self.head_store.pin_ro_root(&self.volume_id, None).await?;
         let prepared = async {
+            self.check_crypto_epoch(start_lock_epoch)?;
             if latest.format_version != COWFS_FORMAT_VERSION {
                 return Err(Errno::EPROTONOSUPPORT);
             }
-            let root = RootObject::decode_verified(
-                &latest.root,
-                &self.head_store.get_node(&latest.root).await?,
-            )?;
+            // Wave E H1: Fetch raw root bytes with NO cloned `VolumeCryptoContext` /
+            // `Arc<LineageKeyring>` held across `.await`, then re-check lock epoch before
+            // decoding or walking the tree into `self.arena`.
+            let raw_root = self.head_store.get_node(&latest.root).await?;
+            self.check_crypto_epoch(start_lock_epoch)?;
+            let root = {
+                let guard = self.crypto.borrow();
+                Self::decode_root_bytes(guard.as_ref(), &latest.root, &raw_root)?
+            };
             if !root.subvols.contains_key(&self.subvol) {
                 return Err(Errno::ENOENT);
             }
-            let tree = CowTree::new(&*self.head_store, &self.arena);
+            let tree = self.cow_tree();
             let gens = self.root_generations(&tree, &root).await?;
+            self.check_crypto_epoch(start_lock_epoch)?;
             if !self.can_replace_trees(&self.state.borrow(), &root, &gens) {
                 return Err(Errno::EBUSY);
             }
@@ -1774,10 +2342,22 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let (root, gens) = match prepared {
             Ok(v) => v,
             Err(err) => {
+                if self.crypto_is_locked() {
+                    self.purge_plaintext_caches_and_overlays();
+                    let _ = self.head_store.unpin_ro_root(new_pin).await;
+                    return Err(Errno::EACCES);
+                }
                 self.head_store.unpin_ro_root(new_pin).await?;
                 return Err(err);
             }
         };
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            let _ = self.head_store.unpin_ro_root(new_pin).await;
+            return Err(Errno::EACCES);
+        }
         let old_pin = {
             let mut st = self.state.borrow_mut();
             if root.features & ROOT_FEATURE_ACCOUNTING != 0 {
@@ -2058,9 +2638,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             self.commit_tx_group().await?;
         }
         let head_snap = self.current_head();
+        let start_lock_epoch = self.crypto_lock_epoch.get();
         let raw_root = self.head_store.get_node(&new_root).await?;
-        let root_obj = RootObject::decode_verified(&new_root, &raw_root)?;
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        self.check_crypto_epoch(start_lock_epoch)?;
+        let root_obj = {
+            let guard = self.crypto.borrow();
+            Self::decode_root_bytes(guard.as_ref(), &new_root, &raw_root)?
+        };
+        let tree = self.cow_tree();
         let new_gens = self.root_generations(&tree, &root_obj).await?;
         let (allocated_bytes, inode_count) = if (root_obj.features & ROOT_FEATURE_ACCOUNTING) != 0 {
             (root_obj.allocated_bytes, root_obj.inode_count.max(1))
@@ -2112,10 +2697,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         };
         self.state.borrow_mut().pending_view = Some(Rc::new(PendingView {
             publication: ViewPublication::Receive(req, new_root, resp),
-            root: root_obj,
-            generations: new_gens,
-            allocated: allocated_bytes,
-            inodes: inode_count,
+            decoded: Some(DecodedPendingView {
+                root: root_obj,
+                generations: new_gens,
+                allocated: allocated_bytes,
+                inodes: inode_count,
+            }),
         }));
         self.settle_view(false).await
     }
@@ -2123,6 +2710,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// Commit the current dirty transaction group atomically (`PackStore::write_pack` ->
     /// CoW B+tree node generation -> `HeadStore::commit_head` CAS).
     pub async fn commit_tx_group(&self) -> Result<VolumeHead> {
+        self.check_crypto_unlocked()?;
         if self.read_only {
             let st = self.state.borrow();
             if st.closed {
@@ -2134,6 +2722,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     }
 
     fn retire_committing_success(&self, committed_head: VolumeHead, next_root_obj: RootObject) {
+        let locked = self.crypto_is_locked();
         let mut st = self.state.borrow_mut();
         st.head = committed_head.clone();
         st.root_obj.format_version = next_root_obj.format_version;
@@ -2154,8 +2743,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let mut arena = self.arena.borrow_mut();
         arena.set_dirty_bytes(remaining_dirty);
         if let Some(c) = finished {
-            for (d, (bytes, _)) in c.dirty_blocks {
-                arena.put_data(d, bytes);
+            for (d, (mut bytes, _)) in c.dirty_blocks {
+                if locked {
+                    if let Some(buf) = Rc::get_mut(&mut bytes) {
+                        cowtree::zeroize_bytes(buf);
+                    }
+                } else {
+                    arena.put_data(d, bytes);
+                }
             }
         }
     }
@@ -2169,7 +2764,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.publication_attempt.set(attempt);
         seed.extend_from_slice(&attempt.to_be_bytes());
         let mut id = [0; 16];
-        id.copy_from_slice(&sha256(&seed)[..16]);
+        id.copy_from_slice(&sha384(&seed)[..16]);
         Ok(id)
     }
 
@@ -2180,42 +2775,176 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         dirty_blocks_snap: &[(Digest, Rc<Vec<u8>>)],
         subvol_ops: &[SubvolOverlayOps],
     ) -> Result<PendingCommit> {
-        // 1. Pack & flush any new dirty data blocks (skipping intra-store dedupe hits).
-        let mut builder = PackBuilder::new();
-        for (digest, bytes) in dirty_blocks_snap {
-            if self.head_store.lookup_block(digest).await?.is_none() {
-                builder.push(*digest, bytes)?;
+        self.check_crypto_unlocked()?;
+        let pack_ctx = {
+            let crypto = self.crypto();
+            crypto
+                .as_ref()
+                .map(VolumeCryptoContext::active_pack_ctx)
+                .transpose()?
+                .flatten()
+        };
+
+        // 1. Pack & flush any new dirty data blocks.
+        //    - Unencrypted: deduplicate by plaintext SHA-384 via `lookup_block`.
+        //    - Encrypted (Wave E): true IND-CPA encryption with per-pack random 256-bit
+        //      `pack_salt`, sequential `block_ordinal`, `raw_len == 0`, rewriting staged extent
+        //      digests to stored ciphertext SHA-384 digests while preserving CoW pointer reuse for
+        //      previously committed extents.
+        let mut rewritten_subvol_ops: Option<Vec<SubvolOverlayOps>> = None;
+        let mut warm_cache: Vec<(Digest, Rc<Vec<u8>>)> = Vec::new();
+        let built_packs = if let Some(pctx) = pack_ctx.as_ref() {
+            let dirty_map: HashMap<Digest, Rc<Vec<u8>>> = dirty_blocks_snap
+                .iter()
+                .map(|(d, b)| (*d, Rc::clone(b)))
+                .collect();
+            let mut writer = PackWriter::new(Some(pctx))?;
+            let mut split_remap: HashMap<Digest, Digest> = HashMap::new();
+            let mut next_ops = Vec::with_capacity(subvol_ops.len());
+            for (sv_name, sorted_ops) in subvol_ops {
+                let mut sv_rewritten = Vec::with_capacity(sorted_ops.len());
+                for (key, opt_val) in sorted_ops {
+                    let new_val = if let Some(val) = opt_val
+                        && key.kind == KIND_EXTENT_DATA
+                    {
+                        match ExtentDataValue::decode(val)? {
+                            ExtentDataValue::Extent {
+                                len,
+                                digest,
+                                block_offset,
+                            } if dirty_map.contains_key(&digest) => {
+                                let pt = &dirty_map[&digest];
+                                let ct_digest = if block_offset == 0 && len as usize == pt.len() {
+                                    let d = writer.push_block(pt)?;
+                                    warm_cache.push((d, Rc::clone(pt)));
+                                    d
+                                } else if let Some(&mapped) = split_remap.get(&digest) {
+                                    mapped
+                                } else {
+                                    let d = writer.push_block(pt)?;
+                                    split_remap.insert(digest, d);
+                                    warm_cache.push((d, Rc::clone(pt)));
+                                    d
+                                };
+                                Some(
+                                    ExtentDataValue::Extent {
+                                        len,
+                                        digest: ct_digest,
+                                        block_offset,
+                                    }
+                                    .encode()?,
+                                )
+                            }
+                            _ => Some(val.clone()),
+                        }
+                    } else {
+                        opt_val.clone()
+                    };
+                    sv_rewritten.push((key.clone(), new_val));
+                }
+                next_ops.push((sv_name.clone(), sv_rewritten));
             }
-        }
-        let built_packs = builder.finish()?;
+            rewritten_subvol_ops = Some(next_ops);
+            writer.finish()?
+        } else {
+            let mut builder = PackBuilder::new();
+            for (digest, bytes) in dirty_blocks_snap {
+                if self.head_store.lookup_block(digest).await?.is_none() {
+                    builder.push(*digest, bytes)?;
+                }
+            }
+            builder.finish()?
+        };
+        // Drop `PackEncryptionCtx` (and its DEK) BEFORE any async pack upload `.await`.
+        drop(pack_ctx);
         let now = (self.clock)();
         let mut put_packs: Vec<PackMeta> = Vec::with_capacity(built_packs.len());
         let mut put_blocks = Vec::new();
         for built in &built_packs {
+            if self.crypto_is_locked() {
+                for (_, mut pt) in warm_cache {
+                    if let Some(buf) = Rc::get_mut(&mut pt) {
+                        cowtree::zeroize_bytes(buf);
+                    }
+                }
+                return Err(Errno::EACCES);
+            }
             let mut meta = self
                 .pack_store
                 .write_pack(&built.pack_id, &built.bytes)
                 .await?;
+            if self.crypto_is_locked() {
+                for (_, mut pt) in warm_cache {
+                    if let Some(buf) = Rc::get_mut(&mut pt) {
+                        cowtree::zeroize_bytes(buf);
+                    }
+                }
+                return Err(Errno::EACCES);
+            }
             meta.created_at = now;
             put_packs.push(meta);
             put_blocks.extend(built.locations.iter().cloned());
         }
+        if !warm_cache.is_empty() {
+            if self.crypto_is_locked() {
+                for (_, mut pt) in warm_cache {
+                    if let Some(buf) = Rc::get_mut(&mut pt) {
+                        cowtree::zeroize_bytes(buf);
+                    }
+                }
+                return Err(Errno::EACCES);
+            }
+            let mut arena = self.arena.borrow_mut();
+            for (ct_digest, pt) in warm_cache {
+                arena.put_data(ct_digest, pt);
+            }
+        }
 
         // 2. Apply sorted mutations per dirty subvolume to their CoW B+trees in one atomic root.
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        //    Re-read crypto after pack upload so a vault lock during `write_pack` aborts immediately.
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        self.check_crypto_unlocked()?;
+        let effective_ops = rewritten_subvol_ops.as_deref().unwrap_or(subvol_ops);
+        let is_encrypted = self
+            .crypto
+            .borrow()
+            .as_ref()
+            .is_some_and(VolumeCryptoContext::is_encrypted);
         let mut put_nodes = Vec::new();
-        for (sv_name, sorted_ops) in subvol_ops {
-            if sorted_ops.is_empty() {
-                continue;
+        {
+            let tree = self.cow_tree();
+            for (sv_name, sorted_ops) in effective_ops {
+                if sorted_ops.is_empty() {
+                    continue;
+                }
+                self.check_crypto_epoch(start_lock_epoch)?;
+                let base_root = *next_root_obj.subvols.get(sv_name).ok_or(Errno::ENOENT)?;
+                let (new_sv_root, sv_nodes) = tree.apply_batch(&base_root, sorted_ops).await?;
+                if self.check_crypto_epoch(start_lock_epoch).is_err() {
+                    if self.crypto_is_locked() {
+                        self.purge_plaintext_caches_and_overlays();
+                    }
+                    return Err(Errno::EACCES);
+                }
+                put_nodes.extend(sv_nodes);
+                next_root_obj.subvols.insert(sv_name.clone(), new_sv_root);
             }
-            let base_root = *next_root_obj.subvols.get(sv_name).ok_or(Errno::ENOENT)?;
-            let (new_sv_root, sv_nodes) = tree.apply_batch(&base_root, sorted_ops).await?;
-            put_nodes.extend(sv_nodes);
-            next_root_obj.subvols.insert(sv_name.clone(), new_sv_root);
         }
 
         next_root_obj.parent_root = Some(head_snap.root);
-        let (new_root_digest, root_bytes) = next_root_obj.encode()?;
+        let subvol_levels = self
+            .resolve_subvol_levels(is_encrypted, &next_root_obj, &put_nodes)
+            .await?;
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            return Err(Errno::EACCES);
+        }
+        let (new_root_digest, root_bytes) = {
+            let guard = self.crypto.borrow();
+            Self::encode_root_bytes_with_levels(guard.as_ref(), &next_root_obj, &subvol_levels)?
+        };
         put_nodes.push((new_root_digest, root_bytes));
 
         // 3. Derive a globally collision-free idempotency key from
@@ -2227,7 +2956,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         op_seed.extend_from_slice(&head_snap.incarnation.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.fence.to_be_bytes());
         op_seed.extend_from_slice(&head_snap.epoch.to_be_bytes());
-        op_seed.extend_from_slice(&new_root_digest);
+        op_seed.extend_from_slice(new_root_digest.as_slice());
         let op_id = self.next_publication_id(op_seed)?;
 
         let mut commit_req = CommitRequest {
@@ -2242,10 +2971,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             put_blocks,
             committed_at: now,
         };
+        self.check_crypto_unlocked()?;
         self.head_store.prepare_publication(&mut commit_req).await?;
+        self.check_crypto_unlocked()?;
         Ok(PendingCommit {
             commit_req,
-            next_root_obj,
+            next_root_obj: Some(next_root_obj),
         })
     }
 
@@ -2259,12 +2990,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             };
             let commit_guard = self.commit_lock.lock().await;
 
+            self.check_crypto_unlocked()?;
             {
                 let st = self.state.borrow();
                 if st.closed {
                     return Err(Errno::EBADF);
                 }
             }
+            self.ensure_root_obj_loaded().await?;
 
             if self.state.borrow().pending_view.is_some() {
                 let _gc = self.head_store.acquire_gc_lock(false).await?;
@@ -2285,9 +3018,60 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             if let Some((commit_req, next_root_obj)) = pending_replay {
                 drop(op_guard.take());
                 let _gc_guard = self.head_store.acquire_gc_lock(false).await?;
-                match self.head_store.publish_commit(&commit_req, true).await {
+                self.check_crypto_unlocked()?;
+                let outcome = self.head_store.publish_commit(&commit_req, true).await;
+                if self.crypto_is_locked() {
+                    self.purge_plaintext_caches_and_overlays();
+                    return match outcome {
+                        CommitOutcome::Committed(committed_head) => {
+                            let mut st = self.state.borrow_mut();
+                            st.committing.take();
+                            st.head = committed_head.clone();
+                            if let Some(root) = next_root_obj {
+                                st.root_obj = root;
+                                st.root_obj_needs_reload = false;
+                            } else {
+                                st.root_obj_needs_reload = true;
+                            }
+                            if let Some(lease) = st.lease.as_mut() {
+                                lease.epoch = committed_head.epoch;
+                                lease.head = committed_head.clone();
+                            }
+                            Ok(committed_head)
+                        }
+                        CommitOutcome::Uncertain => Err(Errno::EIO),
+                        CommitOutcome::Aborted(e) => {
+                            let mut st = self.state.borrow_mut();
+                            st.committing.take();
+                            if e == Errno::ESTALE && !self.head_store.last_rekey_required() {
+                                st.fenced = true;
+                            }
+                            Err(e)
+                        }
+                    };
+                }
+                match outcome {
                     CommitOutcome::Committed(committed_head) => {
-                        self.retire_committing_success(committed_head.clone(), next_root_obj);
+                        let was_scrubbed = next_root_obj.is_none();
+                        let resolved_root = match next_root_obj {
+                            Some(root) => root,
+                            None => {
+                                self.decode_committed_root_obj(
+                                    &committed_head.root,
+                                    &commit_req.put_nodes,
+                                )
+                                .await?
+                            }
+                        };
+                        if was_scrubbed {
+                            let mut st = self.state.borrow_mut();
+                            if !st.is_live_dirty() {
+                                st.allocated_bytes = resolved_root.allocated_bytes;
+                                st.inode_count = resolved_root.inode_count;
+                            }
+                            st.root_obj_needs_reload = false;
+                        }
+                        self.retire_committing_success(committed_head.clone(), resolved_root);
                         let still_dirty = {
                             let st = self.state.borrow();
                             let ephemeral_atime_only = st.head.ephemeral_if_unmodified
@@ -2378,23 +3162,76 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
 
             // Acquire shared GC lock across pack write + head CAS so GC never sweeps in-flight packs.
             let _gc_guard = self.head_store.acquire_gc_lock(false).await?;
+            self.check_crypto_unlocked()?;
             let prepared = self
                 .build_commit_request(&head_snap, root_obj_snap, &dirty_blocks_snap, &subvol_ops)
                 .await;
-            if matches!(prepared, Err(Errno::ESTALE)) {
+            if self.crypto_is_locked() {
+                rollback.armed = false;
+                self.purge_plaintext_caches_and_overlays();
+                return Err(Errno::EACCES);
+            }
+            if matches!(prepared, Err(Errno::ESTALE)) && !self.head_store.last_rekey_required() {
                 self.state.borrow_mut().fenced = true;
                 self.retain_fenced_base().await;
             }
             let pending = prepared?;
 
-            // From dispatch onwards even cancellation must leave the exact payload available.
+            // From dispatch onwards even cancellation (or a vault lock mid-flight) must leave the
+            // exact non-secret `op_id` + ciphertext payload available for receipt reconciliation.
+            self.check_crypto_unlocked()?;
             let request = pending.commit_req.clone();
             let next_root = pending.next_root_obj.clone();
-            self.state.borrow_mut().committing.as_mut().unwrap().pending = Some(pending);
+            {
+                let mut st = self.state.borrow_mut();
+                let Some(committing) = st.committing.as_mut() else {
+                    rollback.armed = false;
+                    return Err(Errno::EACCES);
+                };
+                committing.pending = Some(pending);
+            }
             rollback.armed = false;
-            match self.head_store.publish_commit(&request, false).await {
+            let outcome = self.head_store.publish_commit(&request, false).await;
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+                return match outcome {
+                    CommitOutcome::Committed(head) => {
+                        let mut st = self.state.borrow_mut();
+                        st.committing.take();
+                        st.head = head.clone();
+                        if let Some(root) = next_root {
+                            st.root_obj = root;
+                            st.root_obj_needs_reload = false;
+                        } else {
+                            st.root_obj_needs_reload = true;
+                        }
+                        if let Some(lease) = st.lease.as_mut() {
+                            lease.epoch = head.epoch;
+                            lease.head = head.clone();
+                        }
+                        Ok(head)
+                    }
+                    CommitOutcome::Uncertain => Err(Errno::EIO),
+                    CommitOutcome::Aborted(e) => {
+                        let mut st = self.state.borrow_mut();
+                        st.committing.take();
+                        if e == Errno::ESTALE && !self.head_store.last_rekey_required() {
+                            st.fenced = true;
+                        }
+                        Err(e)
+                    }
+                };
+            }
+            match outcome {
                 CommitOutcome::Committed(head) => {
-                    self.retire_committing_success(head.clone(), next_root);
+                    let resolved_root = match next_root {
+                        Some(root) => root,
+                        None => {
+                            self.decode_committed_root_obj(&head.root, &request.put_nodes)
+                                .await?
+                        }
+                    };
+                    self.retire_committing_success(head.clone(), resolved_root);
                     return Ok(head);
                 }
                 CommitOutcome::Uncertain => {
@@ -2411,8 +3248,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     }
 
     async fn abort_publication(&self, error: Errno) {
+        if self.crypto_is_locked() {
+            self.purge_plaintext_caches_and_overlays();
+            return;
+        }
+        let rekey_required = self.head_store.last_rekey_required();
         self.state.borrow_mut().rollback_committing();
-        if error == Errno::ESTALE {
+        if error == Errno::ESTALE && !rekey_required {
             self.state.borrow_mut().fenced = true;
         }
         if error == Errno::EAGAIN
@@ -2455,6 +3297,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         let should_notify = {
             let st = self.state.borrow();
             !self.read_only
+                && st.defer_auto_commit == 0
                 && !st.closed
                 && !st.fenced
                 && st.lease.is_some()
@@ -2472,7 +3315,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     /// Flush when arena dirty budget is approached OR when the 5-second dirty commit deadline has
     /// elapsed. Caller MUST already hold `op_lock`.
     async fn maybe_backpressure_flush(&self, incoming_bytes: usize) -> Result<()> {
-        if self.read_only {
+        if self.read_only || self.state.borrow().defer_auto_commit > 0 {
             return Ok(());
         }
         let bp = self.arena.borrow().needs_backpressure_flush(incoming_bytes);
@@ -2494,7 +3337,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             .iter()
             .map(|(k, v)| (k.clone(), *v))
             .collect();
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let tree = self.cow_tree();
         let mut total_reaped = 0usize;
         let mut became_dirty = false;
         for (sv_name, sv_root) in subvols {
@@ -2546,6 +3389,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     // -------------------------------------------------------------------------
 
     async fn tree_get(&self, subvol: &str, key: &TreeKey) -> Result<Option<Vec<u8>>> {
+        self.check_crypto_unlocked()?;
+        self.ensure_root_obj_loaded().await?;
         let base_root = {
             let st = self.state.borrow();
             if let Some(ov) = st.overlays.get(subvol)
@@ -2561,8 +3406,15 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             }
             st.subvol_root(subvol)?
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
-        tree.get(&base_root, key).await
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        let res = self.cow_tree().get(&base_root, key).await;
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            return Err(Errno::EACCES);
+        }
+        res
     }
 
     async fn tree_scan(
@@ -2572,13 +3424,24 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         end: &TreeKey,
         limit: usize,
     ) -> Result<Vec<(TreeKey, Vec<u8>)>> {
+        self.check_crypto_unlocked()?;
+        self.ensure_root_obj_loaded().await?;
         let (base_root, overlay_clone) = {
             let st = self.state.borrow();
             (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
-        tree.scan_range_with_overlay(&base_root, &overlay_clone, start, end, limit)
-            .await
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        let res = self
+            .cow_tree()
+            .scan_range_with_overlay(&base_root, &overlay_clone, start, end, limit)
+            .await;
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            return Err(Errno::EACCES);
+        }
+        res
     }
 
     async fn tree_find_le(
@@ -2587,13 +3450,24 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         min_key: &TreeKey,
         max_key: &TreeKey,
     ) -> Result<Option<(TreeKey, Vec<u8>)>> {
+        self.check_crypto_unlocked()?;
+        self.ensure_root_obj_loaded().await?;
         let (base_root, overlay_clone) = {
             let st = self.state.borrow();
             (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
-        tree.find_le_with_overlay(&base_root, &overlay_clone, min_key, max_key)
-            .await
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        let res = self
+            .cow_tree()
+            .find_le_with_overlay(&base_root, &overlay_clone, min_key, max_key)
+            .await;
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            if self.crypto_is_locked() {
+                self.purge_plaintext_caches_and_overlays();
+            }
+            return Err(Errno::EACCES);
+        }
+        res
     }
 
     async fn load_inode(&self, subvol: &str, ino: u64) -> Result<Option<InodeItem>> {
@@ -2728,6 +3602,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     }
 
     async fn check_handle(&self, ctx: SubvolCtx<'_>, handle: &Handle) -> Result<(u64, InodeItem)> {
+        self.check_crypto_unlocked()?;
         if self.state.borrow().closed {
             return Err(Errno::EBADF);
         }
@@ -2754,6 +3629,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         ctx: SubvolCtx<'_>,
         open: &OpenRef,
     ) -> Result<(u64, u64, Access, Identity)> {
+        self.check_crypto_unlocked()?;
         if open.fs != *ctx.fs_id {
             return Err(Errno::EBADF);
         }
@@ -2806,6 +3682,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     }
 
     fn check_rw(&self) -> Result<()> {
+        self.check_crypto_unlocked()?;
         if self.read_only {
             return Err(Errno::EROFS);
         }
@@ -2967,7 +3844,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 let st = self.state.borrow();
                 (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
             };
-            let tree = CowTree::new(&*self.head_store, &self.arena);
+            let tree = self.cow_tree();
             let plan =
                 orphan::collect_inode_reclaim_plan(&tree, &base_root, &read_overlay, ino).await?;
             let now = (self.clock)();
@@ -3020,6 +3897,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     }
 
     async fn read_verified_block(&self, digest: &Digest) -> Result<Rc<Vec<u8>>> {
+        self.check_crypto_unlocked()?;
         // 1. Check live & committing dirty uncommitted blocks.
         if let Some(bytes) = self.state.borrow().dirty_block_bytes(digest) {
             return Ok(bytes);
@@ -3028,17 +3906,37 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         if let Some(hit) = self.arena.borrow_mut().get_data(digest) {
             return Ok(hit);
         }
-        // 3. Fetch from PackStore and SHA-256 verify BEFORE caching or returning bytes!
+        // 3. Fetch from PackStore, verify SHA-384, and decrypt when encrypted BEFORE caching.
+        let start_lock_epoch = self.crypto_lock_epoch.get();
         let loc = self
             .head_store
             .lookup_block(digest)
             .await?
             .ok_or(Errno::EIO)?;
-        let bytes = self
+        self.check_crypto_epoch(start_lock_epoch)?;
+        let stored = self
             .pack_store
             .read_pack_range(&loc.pack_id, loc.offset, loc.len)
             .await?;
-        verify_block_digest(digest, &bytes)?;
+        self.check_crypto_epoch(start_lock_epoch)?;
+        let bytes = {
+            let guard = self.crypto.borrow();
+            match guard.as_ref() {
+                Some(ctx) => ctx.open_block(digest, &loc, &stored, None)?,
+                None => {
+                    if loc.flags & PACK_FLAG_ENC_AES256GCM != 0 {
+                        return Err(Errno::EACCES);
+                    }
+                    verify_block_digest(digest, &stored)?;
+                    stored
+                }
+            }
+        };
+        if self.check_crypto_epoch(start_lock_epoch).is_err() {
+            let mut scrubbed = bytes;
+            cowtree::zeroize_bytes(&mut scrubbed);
+            return Err(Errno::EACCES);
+        }
         let rc = Rc::new(bytes);
         self.arena.borrow_mut().put_data(*digest, Rc::clone(&rc));
         Ok(rc)
@@ -3053,6 +3951,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         offset: u64,
         buf: &mut [u8],
     ) -> Result<usize> {
+        self.check_crypto_unlocked()?;
         if offset >= file_size || buf.is_empty() {
             return Ok(0);
         }
@@ -3148,7 +4047,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             let st = self.state.borrow();
             (st.subvol_root(subvol)?, st.combined_read_overlay(subvol))
         };
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let tree = self.cow_tree();
         loop {
             let batch = tree
                 .scan_range_with_overlay(&base_root, &read_overlay, &start, &end, 256)
@@ -3182,6 +4081,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             encoded: Vec<u8>,
         }
 
+        #[allow(clippy::large_enum_variant)]
         enum StraddlePlan {
             None,
             InlineReplace {
@@ -3254,7 +4154,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                                 let copy_len = keep_in_blk.min(avail);
                                 new_blk[..copy_len]
                                     .copy_from_slice(&block_bytes[src_off..src_off + copy_len]);
-                                let new_dig = sha256(&new_blk);
+                                let new_dig = sha384(&new_blk);
                                 let val = ExtentDataValue::Extent {
                                     len: BLOCK_SIZE,
                                     digest: new_dig,
@@ -3397,7 +4297,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.maybe_backpressure_flush(BLOCK_SIZE as usize).await?;
         let mut blk = vec![0u8; BLOCK_SIZE as usize];
         blk[..inline_bytes.len()].copy_from_slice(&inline_bytes);
-        let digest = sha256(&blk);
+        let digest = sha384(&blk);
         let enc = ExtentDataValue::Extent {
             len: BLOCK_SIZE,
             digest,
@@ -3530,7 +4430,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                 .arena
                 .borrow()
                 .needs_backpressure_flush(BLOCK_SIZE as usize + 256);
-            if bp || self.dirty_deadline_elapsed() {
+            if self.state.borrow().defer_auto_commit == 0 && (bp || self.dirty_deadline_elapsed()) {
                 if done > 0 {
                     inode_item.mode = stripped_mode;
                     inode_item.mtime = now;
@@ -3618,7 +4518,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             }
 
             blk[within..within + chunk].copy_from_slice(&data[done..done + chunk]);
-            let new_digest = sha256(&blk);
+            let new_digest = sha384(&blk);
             let enc = ExtentDataValue::Extent {
                 len: BLOCK_SIZE,
                 digest: new_digest,
@@ -4968,6 +5868,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
 
     fn fs_statfs<'a>(&'a self, _cred: &'a Cred) -> BoxFuture<'a, StatFs> {
         Box::pin(async move {
+            self.check_crypto_unlocked()?;
             let st = self.state.borrow();
             if st.closed {
                 return Err(Errno::EBADF);
@@ -5185,6 +6086,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
 
     fn fs_sync_fs<'a>(&'a self, _cred: &'a Cred) -> BoxFuture<'a, ()> {
         Box::pin(async move {
+            self.check_crypto_unlocked()?;
             if self.read_only {
                 if self.state.borrow().closed {
                     return Err(Errno::EBADF);
@@ -5239,7 +6141,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         start: u64,
         end: u64,
     ) -> Result<Vec<(u64, ExtentDataValue)>> {
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let tree = self.cow_tree();
         let mut result = Vec::new();
         let mut low = TreeKey::extent_data(ino, start);
         if let Some((key, value)) = tree
@@ -5404,7 +6306,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             }
         }
         let now = (self.clock)();
-        let mut packs = PackBuilder::new();
+        let start_lock_epoch = self.crypto_lock_epoch.get();
+        let pack_ctx = {
+            let guard = self.crypto.borrow();
+            guard
+                .as_ref()
+                .map(VolumeCryptoContext::active_pack_ctx)
+                .transpose()?
+                .flatten()
+        };
+        let mut packs = PackWriter::streaming(pack_ctx.as_ref())?;
         for blk in touched {
             let a = dest.max(blk);
             let b = end.min(blk + block);
@@ -5454,9 +6365,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                     bytes.truncate(item.size.max(end) as usize);
                     ExtentDataValue::Inline(bytes)
                 } else {
-                    let digest = sha256(&bytes);
-                    if self.head_store.lookup_block(&digest).await?.is_none() {
-                        packs.push(digest, &bytes)?;
+                    let digest = if packs.is_encrypted() {
+                        let d = packs.push_block(&bytes)?;
                         for built in packs.drain_finished() {
                             crate::send_recv::stage_pack(
                                 &*self.head_store,
@@ -5466,7 +6376,23 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                             )
                             .await?;
                         }
-                    }
+                        d
+                    } else {
+                        let d = sha384(&bytes);
+                        if self.head_store.lookup_block(&d).await?.is_none() {
+                            let _ = packs.push_block(&bytes)?;
+                            for built in packs.drain_finished() {
+                                crate::send_recv::stage_pack(
+                                    &*self.head_store,
+                                    &*self.pack_store,
+                                    built,
+                                    now,
+                                )
+                                .await?;
+                            }
+                        }
+                        d
+                    };
                     ExtentDataValue::Extent {
                         len: BLOCK_SIZE,
                         digest,
@@ -5483,14 +6409,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
             return Err(Errno::ENOSPC);
         }
         for built in packs.finish()? {
+            self.check_crypto_epoch(start_lock_epoch)?;
             crate::send_recv::stage_pack(&*self.head_store, &*self.pack_store, built, now).await?;
         }
+        drop(pack_ctx);
+        self.check_crypto_epoch(start_lock_epoch)?;
         item.size = item.size.max(end);
         item.ctime = now;
         item.mtime = now;
         item.apply_perm_node(&perm);
         ops.put(TreeKey::inode_item(ino), item.encode());
-        let tree = CowTree::new(&*self.head_store, &self.arena);
+        let tree = self.cow_tree();
         let mut next = original;
         for page in ops.take_sorted_ops().chunks(128) {
             let (digest, nodes) = tree.apply_batch(&next, page).await?;
@@ -5556,7 +6485,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                     st.combined_read_overlay(ctx.subvol),
                 )
             };
-            let tree = CowTree::new(&*self.head_store, &self.arena);
+            let tree = self.cow_tree();
 
             let mut streaming = false;
             let mut src_extent_bytes = 0u64;
@@ -5919,6 +6848,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
                     }
                 }
                 let can_reclaim = !self.read_only
+                    && !self.crypto_is_locked()
                     && !st.closed
                     && !st.fenced
                     && st.lease.is_some()
@@ -6769,7 +7699,7 @@ mod tests {
         multi_w[0..BLOCK_SIZE as usize].fill(0x11);
         multi_w[BLOCK_SIZE as usize..2 * BLOCK_SIZE as usize].fill(0x22);
         multi_w[2 * BLOCK_SIZE as usize..3 * BLOCK_SIZE as usize].fill(0x33);
-        let dig_w = sha256(&multi_w);
+        let dig_w = sha384(&multi_w);
         let ext_w = ExtentDataValue::Extent {
             len: 3 * BLOCK_SIZE,
             digest: dig_w,
@@ -6807,7 +7737,7 @@ mod tests {
         multi_t[0..BLOCK_SIZE as usize].fill(0x44);
         multi_t[BLOCK_SIZE as usize..2 * BLOCK_SIZE as usize].fill(0x55);
         multi_t[2 * BLOCK_SIZE as usize..3 * BLOCK_SIZE as usize].fill(0x66);
-        let dig_t = sha256(&multi_t);
+        let dig_t = sha384(&multi_t);
         let ext_t = ExtentDataValue::Extent {
             len: 3 * BLOCK_SIZE,
             digest: dig_t,
@@ -7423,6 +8353,808 @@ mod tests {
         block_on(proc2.get(p2_fd).unwrap().try_lock(LockFamily::Flock, LockKind::Exclusive, LockRange::WHOLE))
             .unwrap();
         block_on(proc2.close_all());
+        block_on(fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn encrypted_root_envelopes_emit_exact_subvolume_levels_not_wildcard() {
+        use cowtree::{
+            ENVELOPE_EDGE_LEVEL_ANY, LineageId, LineageKeyring, VolumeDek,
+            inspect_outer_envelope_verified,
+        };
+        use std::sync::Arc;
+
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("enc-levels-vol".into());
+        let now = Timespec { sec: 10, nsec: 0 };
+        let lineage = LineageId([0x71; 16]);
+        let dek = VolumeDek::from_bytes([0x82; 32]);
+        let mut kr = LineageKeyring::new();
+        kr.insert(lineage, 1, dek).unwrap();
+        let crypto = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr)).unwrap();
+
+        let init_head = block_on(CowFs::format_volume_with_crypto(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&crypto),
+        ))
+        .unwrap();
+        let init_raw = block_on(hs.get_node(&init_head.root)).unwrap();
+        let init_meta = inspect_outer_envelope_verified(&init_head.root, &init_raw).unwrap();
+        assert_eq!(init_meta.outer_edges.len(), 1);
+        assert_eq!(init_meta.outer_edges[0].1, 0);
+        assert_ne!(init_meta.outer_edges[0].1, ENVELOPE_EDGE_LEVEL_ANY);
+
+        let fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)).with_crypto(crypto),
+        ))
+        .unwrap();
+
+        // Populate enough inline files in "@" so the B+tree splits beyond leaf level 0 (>= 1).
+        let cred = Cred::root();
+        let root_h = fs.root();
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true).write(true).create(true);
+        let payload = vec![0x5au8; 512];
+        for i in 0..80u32 {
+            let (_, open) = block_on(fs.create(
+                &cred,
+                &root_h,
+                &format!("file_{i:03}_padding_to_split_cowe_leaf.bin"),
+                0o644,
+                &open_opts,
+            ))
+            .unwrap();
+            block_on(fs.write_at(&open, &payload, WriteAt::Offset(0))).unwrap();
+            block_on(fs.release(&open)).unwrap();
+        }
+        let split_head = block_on(fs.commit_tx_group()).unwrap();
+        let split_raw = block_on(hs.get_node(&split_head.root)).unwrap();
+        let split_meta = inspect_outer_envelope_verified(&split_head.root, &split_raw).unwrap();
+        assert_eq!(split_meta.outer_edges.len(), 1);
+        let (sv_digest, sv_lvl) = split_meta.outer_edges[0];
+        assert!(sv_lvl >= 1, "expected split tree level >= 1, got {sv_lvl}");
+        assert_ne!(sv_lvl, ENVELOPE_EDGE_LEVEL_ANY);
+        let sv_raw = block_on(hs.get_node(&sv_digest)).unwrap();
+        let sv_meta = inspect_outer_envelope_verified(&sv_digest, &sv_raw).unwrap();
+        assert_eq!(sv_lvl, sv_meta.node_level);
+
+        // Creating a second empty subvolume (`@home`, level 0) must keep exact levels for both!
+        block_on(fs.create_subvol("@home", 0o755)).unwrap();
+        let multi_head = fs.current_head();
+        let multi_raw = block_on(hs.get_node(&multi_head.root)).unwrap();
+        let multi_meta = inspect_outer_envelope_verified(&multi_head.root, &multi_raw).unwrap();
+        assert_eq!(multi_meta.outer_edges.len(), 2);
+        for (edge_digest, edge_lvl) in &multi_meta.outer_edges {
+            assert_ne!(*edge_lvl, ENVELOPE_EDGE_LEVEL_ANY);
+            let child_raw = block_on(hs.get_node(edge_digest)).unwrap();
+            let child_meta = inspect_outer_envelope_verified(edge_digest, &child_raw).unwrap();
+            assert_eq!(*edge_lvl, child_meta.node_level);
+        }
+
+        block_on(fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn lock_and_purge_blocks_cached_open_handle_and_dirty_reads() {
+        use cowtree::{LineageId, LineageKeyring, VolumeDek};
+        use std::sync::Arc;
+
+        let hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("enc-lock-vol".into());
+        let now = Timespec { sec: 20, nsec: 0 };
+        let lineage = LineageId([0x91; 16]);
+        let dek = VolumeDek::from_bytes([0xa2; 32]);
+        let mut kr = LineageKeyring::new();
+        kr.insert(lineage, 1, dek).unwrap();
+        let keyring_arc = Arc::new(kr);
+        let weak_kr = Arc::downgrade(&keyring_arc);
+        let crypto = VolumeCryptoContext::encrypted_rw(lineage, 1, keyring_arc).unwrap();
+
+        block_on(CowFs::format_volume_with_crypto(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&crypto),
+        ))
+        .unwrap();
+        let fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)).with_crypto(crypto),
+        ))
+        .unwrap();
+
+        let cred = Cred::root();
+        let root_h = fs.root();
+        let mut open_opts = OpenOptions::new();
+        open_opts.read(true).write(true).create(true);
+
+        // 1. Committed outline file (cached in clean_data + tree_lru after read).
+        let committed_data = vec![0x33u8; 70 * 1024];
+        let (committed_entry, committed_open) =
+            block_on(fs.create(&cred, &root_h, "committed.bin", 0o600, &open_opts)).unwrap();
+        block_on(fs.write_at(&committed_open, &committed_data, WriteAt::Offset(0))).unwrap();
+        block_on(fs.commit_tx_group()).unwrap();
+        let mut buf = vec![0u8; 64];
+        assert_eq!(
+            block_on(fs.read_at(&committed_open, &mut buf, 0)).unwrap(),
+            64
+        );
+        assert_eq!(&buf[..], &[0x33u8; 64]);
+
+        // 2. Dirty uncommitted inline + outline file kept open across lock.
+        let dirty_data = vec![0x77u8; 68 * 1024];
+        let (dirty_entry, dirty_open) =
+            block_on(fs.create(&cred, &root_h, "dirty.bin", 0o600, &open_opts)).unwrap();
+        block_on(fs.write_at(&dirty_open, &dirty_data, WriteAt::Offset(0))).unwrap();
+        assert!(fs.arena_stats().dirty_bytes > 0);
+
+        // Lock & purge plaintext caches + dirty overlays + DEKs.
+        fs.lock_and_purge_plaintext_caches();
+        assert!(fs.crypto_is_locked());
+        assert_eq!(weak_kr.strong_count(), 0);
+        let stats = fs.arena_stats();
+        assert_eq!(stats.tree_lru_bytes, 0);
+        assert_eq!(stats.clean_data_bytes, 0);
+        assert_eq!(stats.dirty_bytes, 0);
+
+        // (a) Lookup/stat/readdir/getxattr/statfs on cached paths return EACCES.
+        assert_eq!(
+            block_on(fs.lookup(&cred, &root_h, "committed.bin")),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            block_on(fs.metadata(&cred, &committed_entry.handle)),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(block_on(fs.read_dir(&cred, &root_h)), Err(Errno::EACCES));
+        assert_eq!(
+            block_on(fs.getxattr(&cred, &committed_entry.handle, "user.secret")),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(block_on(fs.statfs(&cred)), Err(Errno::EACCES));
+
+        // (b) Existing open handle reads & metadata fail closed with EACCES.
+        assert_eq!(
+            block_on(fs.read_at(&committed_open, &mut buf, 0)),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            block_on(fs.open_metadata(&committed_open)),
+            Err(Errno::EACCES)
+        );
+
+        // (c) Dirty uncommitted write handle & lookup fail closed with EACCES.
+        assert_eq!(
+            block_on(fs.read_at(&dirty_open, &mut buf, 0)),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            block_on(fs.metadata(&cred, &dirty_entry.handle)),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            block_on(fs.write_at(&dirty_open, b"more", WriteAt::Offset(0))),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(block_on(fs.commit_tx_group()), Err(Errno::EACCES));
+
+        // Releasing handles and closing mount cleanly still works without leaking or panicking.
+        block_on(fs.release(&committed_open)).unwrap();
+        block_on(fs.release(&dirty_open)).unwrap();
+        block_on(fs.close_clean()).unwrap();
+    }
+
+    #[test]
+    fn refresh_ro_locked_mid_await_drops_keyring_and_never_repopulates_arena() {
+        use cowtree::{
+            BlockLoc, GcLockGuard, GcRoot, LineageId, LineageKeyring, PackId, RoPinGuard,
+            VolumeDek,
+        };
+        use std::collections::HashSet;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        struct GatedHeadStore {
+            inner: Rc<MemoryHeadStore>,
+            gate: Rc<Cell<bool>>,
+            gate_get_node: Rc<Cell<bool>>,
+            gate_on_digest: Rc<RefCell<Option<Digest>>>,
+        }
+        struct WaitBytes {
+            gate: Rc<Cell<bool>>,
+            bytes: Vec<u8>,
+        }
+        impl Future for WaitBytes {
+            type Output = Result<Vec<u8>>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.gate.get() {
+                    Poll::Ready(Ok(self.bytes.clone()))
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl HeadStore for GatedHeadStore {
+            fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
+                self.inner.format_version()
+            }
+            fn grace_window_secs(&self) -> u64 {
+                self.inner.grace_window_secs()
+            }
+            fn read_head<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, VolumeHead> {
+                self.inner.read_head(v)
+            }
+            fn create_volume<'a>(
+                &'a self,
+                h: &'a VolumeHead,
+                n: &'a [(Digest, Vec<u8>)],
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner.create_volume(h, n)
+            }
+            fn acquire_writer<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                m: WriterMode,
+            ) -> BoxFuture<'a, WriterLease> {
+                self.inner.acquire_writer(v, m)
+            }
+            fn renew_writer<'a>(&'a self, l: &'a mut WriterLease) -> BoxFuture<'a, ()> {
+                self.inner.renew_writer(l)
+            }
+            fn release_writer<'a>(&'a self, l: WriterLease) -> BoxFuture<'a, ()> {
+                self.inner.release_writer(l)
+            }
+            fn commit_head<'a>(&'a self, r: &'a CommitRequest) -> BoxFuture<'a, VolumeHead> {
+                self.inner.commit_head(r)
+            }
+            fn get_node<'a>(&'a self, d: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
+                let bytes = block_on(self.inner.get_node(d)).unwrap();
+                let should_gate = self.gate_get_node.get()
+                    && self
+                        .gate_on_digest
+                        .borrow()
+                        .is_none_or(|target| target == *d);
+                if should_gate {
+                    let gate = Rc::clone(&self.gate);
+                    Box::pin(WaitBytes { gate, bytes })
+                } else {
+                    Box::pin(async move { Ok(bytes) })
+                }
+            }
+            fn lookup_block<'a>(&'a self, d: &'a Digest) -> BoxFuture<'a, Option<BlockLoc>> {
+                self.inner.lookup_block(d)
+            }
+            fn pin_ro_root<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                s: Option<&'a str>,
+            ) -> BoxFuture<'a, (VolumeHead, Box<dyn RoPinGuard>)> {
+                self.inner.pin_ro_root(v, s)
+            }
+            fn unpin_ro_root<'a>(&'a self, p: Box<dyn RoPinGuard>) -> BoxFuture<'a, ()> {
+                self.inner.unpin_ro_root(p)
+            }
+            fn create_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+                h: &'a VolumeHead,
+                t: Timespec,
+            ) -> BoxFuture<'a, SnapshotRecord> {
+                self.inner.create_snapshot(v, n, h, t)
+            }
+            fn get_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+            ) -> BoxFuture<'a, SnapshotRecord> {
+                self.inner.get_snapshot(v, n)
+            }
+            fn list_snapshots<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, Vec<SnapshotRecord>> {
+                self.inner.list_snapshots(v)
+            }
+            fn delete_snapshot<'a>(&'a self, v: &'a VolumeId, n: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.delete_snapshot(v, n)
+            }
+            fn fork_volume<'a>(&'a self, r: &'a ForkRequest) -> BoxFuture<'a, VolumeHead> {
+                self.inner.fork_volume(r)
+            }
+            fn delete_volume<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, ()> {
+                self.inner.delete_volume(v)
+            }
+            fn delete_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                only_if_unmodified_ephemeral: bool,
+            ) -> BoxFuture<'a, bool> {
+                self.inner
+                    .delete_volume_with_lease(lease, only_if_unmodified_ephemeral)
+            }
+            fn reformat_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                new_head: &'a VolumeHead,
+                initial_nodes: &'a [(Digest, Vec<u8>)],
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner
+                    .reformat_volume_with_lease(lease, new_head, initial_nodes)
+            }
+            fn acquire_gc_lock(&self, exclusive: bool) -> BoxFuture<'_, Box<dyn GcLockGuard>> {
+                self.inner.acquire_gc_lock(exclusive)
+            }
+            fn list_all_roots(&self) -> BoxFuture<'_, Vec<GcRoot>> {
+                self.inner.list_all_roots()
+            }
+            fn list_indexed_packs(&self) -> BoxFuture<'_, HashSet<PackId>> {
+                self.inner.list_indexed_packs()
+            }
+            fn prune_abandoned_ephemeral_forks(
+                &self,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> BoxFuture<'_, usize> {
+                self.inner
+                    .prune_abandoned_ephemeral_forks(now, grace_window_secs)
+            }
+            fn sweep_metadata<'a>(
+                &'a self,
+                keep_nodes: &'a HashSet<Digest>,
+                keep_packs: &'a HashSet<PackId>,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> BoxFuture<'a, Vec<PackId>> {
+                self.inner
+                    .sweep_metadata(keep_nodes, keep_packs, now, grace_window_secs)
+            }
+        }
+
+        let inner_hs = Rc::new(MemoryHeadStore::new());
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("enc-ro-refresh-lock".into());
+        let now = Timespec { sec: 30, nsec: 0 };
+        let lineage = LineageId([0x81; 16]);
+        let dek = VolumeDek::from_bytes([0x82; 32]);
+        let mut kr_rw = LineageKeyring::new();
+        kr_rw.insert(lineage, 1, dek.clone()).unwrap();
+        let crypto_rw = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr_rw)).unwrap();
+
+        block_on(CowFs::format_volume_with_crypto(
+            &*inner_hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&crypto_rw),
+        ))
+        .unwrap();
+
+        let gate = Rc::new(Cell::new(true));
+        let gate_get_node = Rc::new(Cell::new(false));
+        let gate_on_digest = Rc::new(RefCell::new(None));
+        let ro_hs = Rc::new(GatedHeadStore {
+            inner: Rc::clone(&inner_hs),
+            gate: Rc::clone(&gate),
+            gate_get_node: Rc::clone(&gate_get_node),
+            gate_on_digest: Rc::clone(&gate_on_digest),
+        });
+
+        // Open RO mount with its own tracked `Arc<LineageKeyring>`.
+        let mut kr_ro = LineageKeyring::new();
+        kr_ro.insert(lineage, 1, dek).unwrap();
+        let ro_kr_arc = Arc::new(kr_ro);
+        let weak_ro_kr = Arc::downgrade(&ro_kr_arc);
+        let crypto_ro = VolumeCryptoContext::encrypted_ro(ro_kr_arc);
+        let ro_fs = block_on(CowFs::open(
+            ro_hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_browser(Rc::new(move || now)).with_crypto(crypto_ro),
+        ))
+        .unwrap();
+        let initial_epoch = ro_fs.current_head().epoch;
+
+        // Commit a new version via a separate RW mount so `refresh_ro` must fetch new nodes.
+        let rw_fs = block_on(CowFs::open(
+            inner_hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)).with_crypto(crypto_rw),
+        ))
+        .unwrap();
+        let cred = Cred::root();
+        let mut wopts = OpenOptions::new();
+        wopts.write(true).create(true);
+        let (_, fh) = block_on(rw_fs.create(&cred, &rw_fs.root(), "new.txt", 0o600, &wopts)).unwrap();
+        block_on(rw_fs.write_at(&fh, b"top-secret-refresh", WriteAt::Offset(0))).unwrap();
+        block_on(rw_fs.release(&fh)).unwrap();
+        let new_head = block_on(rw_fs.commit_tx_group()).unwrap();
+        let new_sv_root = *rw_fs.state.borrow().root_obj.subvols.get("@").unwrap();
+        block_on(rw_fs.close_clean()).unwrap();
+        assert_ne!(new_head.epoch, initial_epoch);
+
+        // Suspend `refresh_ro` specifically during the subvolume tree node fetch inside `root_generations`!
+        gate.set(false);
+        gate_get_node.set(true);
+        *gate_on_digest.borrow_mut() = Some(new_sv_root);
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = Box::pin(ro_fs.refresh_ro());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        // Lock mid-refresh: NO cloned `Arc<LineageKeyring>` may remain alive across `.await`!
+        ro_fs.lock_and_purge_plaintext_caches();
+        assert!(ro_fs.crypto_is_locked());
+        assert_eq!(weak_ro_kr.strong_count(), 0);
+
+        // Resume `refresh_ro`: MUST fail closed with EACCES and leave `arena` completely empty!
+        gate.set(true);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(Errno::EACCES)));
+        assert_eq!(ro_fs.arena_stats().tree_lru_bytes, 0);
+        assert_eq!(ro_fs.arena_stats().clean_data_bytes, 0);
+        assert_eq!(ro_fs.current_head().epoch, initial_epoch);
+    }
+
+    #[test]
+    fn lock_during_uncertain_commit_zeroizes_plaintext_and_preserves_op_id_for_reconciliation() {
+        use cowtree::store::{CommitOutcome, Publication};
+        use cowtree::{
+            BlockLoc, GcLockGuard, GcRoot, LineageId, LineageKeyring, PackId, RoPinGuard,
+            VolumeDek,
+        };
+        use std::collections::HashSet;
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::task::{Context, Poll, Waker};
+
+        struct UncertainHeadStore {
+            inner: Rc<MemoryHeadStore>,
+            gate: Rc<Cell<bool>>,
+            /// `(op_id, retry)` for every `publish_commit` call.
+            calls: Rc<RefCell<Vec<([u8; 16], bool)>>>,
+            /// Next mode: `0` = apply on server then return Uncertain, `1` = return receipt on matching op_id, `2` = return Aborted(EAGAIN).
+            mode: Rc<Cell<u8>>,
+            committed_receipts: Rc<RefCell<HashMap<[u8; 16], VolumeHead>>>,
+        }
+        struct WaitOutcome {
+            gate: Rc<Cell<bool>>,
+            outcome: Option<CommitOutcome>,
+        }
+        impl Future for WaitOutcome {
+            type Output = CommitOutcome;
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                if self.gate.get() {
+                    Poll::Ready(self.outcome.take().unwrap())
+                } else {
+                    Poll::Pending
+                }
+            }
+        }
+        impl HeadStore for UncertainHeadStore {
+            fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
+                self.inner.format_version()
+            }
+            fn grace_window_secs(&self) -> u64 {
+                self.inner.grace_window_secs()
+            }
+            fn create_volume<'a>(
+                &'a self,
+                h: &'a VolumeHead,
+                n: &'a [(Digest, Vec<u8>)],
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner.create_volume(h, n)
+            }
+            fn read_head<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, VolumeHead> {
+                self.inner.read_head(v)
+            }
+            fn commit_head<'a>(&'a self, r: &'a CommitRequest) -> BoxFuture<'a, VolumeHead> {
+                self.inner.commit_head(r)
+            }
+            fn publish_commit<'a>(&'a self, r: &'a CommitRequest, retry: bool) -> Publication<'a> {
+                self.calls.borrow_mut().push((r.op_id, retry));
+                let mode = self.mode.get();
+                let gate = self.gate.clone();
+                let inner = self.inner.clone();
+                let receipts = self.committed_receipts.clone();
+                let req = r.clone();
+                Box::pin(async move {
+                    if mode == 2 {
+                        return WaitOutcome {
+                            gate,
+                            outcome: Some(CommitOutcome::Aborted(Errno::EAGAIN)),
+                        }
+                        .await;
+                    }
+                    if retry && let Some(prev) = receipts.borrow().get(&req.op_id).cloned() {
+                        return WaitOutcome {
+                            gate,
+                            outcome: Some(CommitOutcome::Committed(prev)),
+                        }
+                        .await;
+                    }
+                    let applied = inner.commit_head(&req).await;
+                    let outcome = match applied {
+                        Ok(head) => {
+                            receipts.borrow_mut().insert(req.op_id, head.clone());
+                            if mode == 0 {
+                                CommitOutcome::Uncertain
+                            } else {
+                                CommitOutcome::Committed(head)
+                            }
+                        }
+                        Err(e) => CommitOutcome::Aborted(e),
+                    };
+                    WaitOutcome {
+                        gate,
+                        outcome: Some(outcome),
+                    }
+                    .await
+                })
+            }
+            fn acquire_writer<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                m: WriterMode,
+            ) -> BoxFuture<'a, WriterLease> {
+                self.inner.acquire_writer(v, m)
+            }
+            fn renew_writer<'a>(&'a self, l: &'a mut WriterLease) -> BoxFuture<'a, ()> {
+                self.inner.renew_writer(l)
+            }
+            fn release_writer<'a>(&'a self, l: WriterLease) -> BoxFuture<'a, ()> {
+                self.inner.release_writer(l)
+            }
+            fn get_node<'a>(&'a self, d: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
+                self.inner.get_node(d)
+            }
+            fn lookup_block<'a>(&'a self, d: &'a Digest) -> BoxFuture<'a, Option<BlockLoc>> {
+                self.inner.lookup_block(d)
+            }
+            fn pin_ro_root<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                s: Option<&'a str>,
+            ) -> BoxFuture<'a, (VolumeHead, Box<dyn RoPinGuard>)> {
+                self.inner.pin_ro_root(v, s)
+            }
+            fn unpin_ro_root<'a>(&'a self, p: Box<dyn RoPinGuard>) -> BoxFuture<'a, ()> {
+                self.inner.unpin_ro_root(p)
+            }
+            fn create_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+                h: &'a VolumeHead,
+                t: Timespec,
+            ) -> BoxFuture<'a, SnapshotRecord> {
+                self.inner.create_snapshot(v, n, h, t)
+            }
+            fn get_snapshot<'a>(
+                &'a self,
+                v: &'a VolumeId,
+                n: &'a str,
+            ) -> BoxFuture<'a, SnapshotRecord> {
+                self.inner.get_snapshot(v, n)
+            }
+            fn list_snapshots<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, Vec<SnapshotRecord>> {
+                self.inner.list_snapshots(v)
+            }
+            fn delete_snapshot<'a>(&'a self, v: &'a VolumeId, n: &'a str) -> BoxFuture<'a, ()> {
+                self.inner.delete_snapshot(v, n)
+            }
+            fn fork_volume<'a>(&'a self, r: &'a ForkRequest) -> BoxFuture<'a, VolumeHead> {
+                self.inner.fork_volume(r)
+            }
+            fn delete_volume<'a>(&'a self, v: &'a VolumeId) -> BoxFuture<'a, ()> {
+                self.inner.delete_volume(v)
+            }
+            fn delete_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                only_if_unmodified_ephemeral: bool,
+            ) -> BoxFuture<'a, bool> {
+                self.inner
+                    .delete_volume_with_lease(lease, only_if_unmodified_ephemeral)
+            }
+            fn reformat_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                new_head: &'a VolumeHead,
+                initial_nodes: &'a [(Digest, Vec<u8>)],
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner
+                    .reformat_volume_with_lease(lease, new_head, initial_nodes)
+            }
+            fn acquire_gc_lock(&self, ex: bool) -> BoxFuture<'_, Box<dyn GcLockGuard>> {
+                self.inner.acquire_gc_lock(ex)
+            }
+            fn list_all_roots(&self) -> BoxFuture<'_, Vec<GcRoot>> {
+                self.inner.list_all_roots()
+            }
+            fn list_indexed_packs(&self) -> BoxFuture<'_, HashSet<PackId>> {
+                self.inner.list_indexed_packs()
+            }
+            fn prune_abandoned_ephemeral_forks(
+                &self,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> BoxFuture<'_, usize> {
+                self.inner
+                    .prune_abandoned_ephemeral_forks(now, grace_window_secs)
+            }
+            fn sweep_metadata<'a>(
+                &'a self,
+                keep_nodes: &'a HashSet<Digest>,
+                keep_packs: &'a HashSet<PackId>,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> BoxFuture<'a, Vec<PackId>> {
+                self.inner
+                    .sweep_metadata(keep_nodes, keep_packs, now, grace_window_secs)
+            }
+        }
+
+        let inner_hs = Rc::new(MemoryHeadStore::new());
+        let gate = Rc::new(Cell::new(true));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mode = Rc::new(Cell::new(0u8));
+        let hs = Rc::new(UncertainHeadStore {
+            inner: inner_hs,
+            gate: gate.clone(),
+            calls: calls.clone(),
+            mode: mode.clone(),
+            committed_receipts: Rc::new(RefCell::new(HashMap::new())),
+        });
+        let ps = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("h1-uncertain-reconcile".into());
+        let now = Timespec { sec: 500, nsec: 0 };
+        let lineage = LineageId([0x44; 16]);
+        let dek = VolumeDek::from_bytes([0x55; 32]);
+        let make_ctx = || {
+            let mut kr = LineageKeyring::new();
+            kr.insert(lineage, 1, dek.clone()).unwrap();
+            let arc = Arc::new(kr);
+            let weak = Arc::downgrade(&arc);
+            let ctx = VolumeCryptoContext::encrypted_rw(lineage, 1, arc).unwrap();
+            (ctx, weak)
+        };
+        let (ctx1, weak_kr1) = make_ctx();
+        block_on(CowFs::format_volume_with_crypto(
+            &*hs,
+            &*ps,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            now,
+            None,
+            Some(&ctx1),
+        ))
+        .unwrap();
+        let fs = block_on(CowFs::open(
+            hs.clone(),
+            ps.clone(),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_browser(Rc::new(move || now)).with_crypto(ctx1),
+        ))
+        .unwrap();
+
+        let cred = Cred::root();
+        let mut wopts = OpenOptions::new();
+        wopts.read(true).write(true).create(true);
+        let secret = b"TOP-SECRET-UNCERTAIN-COMMIT-PAYLOAD-9876543210";
+        let (ent, fh) = block_on(fs.create(&cred, &fs.root(), "receipt.txt", 0o600, &wopts)).unwrap();
+        block_on(fs.write_at(&fh, secret, WriteAt::Offset(0))).unwrap();
+        block_on(fs.release(&fh)).unwrap();
+
+        // Suspend `publish_commit` while in flight (server applies commit, reply will be Uncertain).
+        gate.set(false);
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = Box::pin(fs.commit_tx_group());
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert_eq!(calls.borrow().len(), 1);
+        let (dispatched_op_id, first_retry) = calls.borrow()[0];
+        assert!(!first_retry);
+
+        // Lock mid-await: DEKs and ALL plaintext caches/overlays MUST be dropped & zeroized,
+        // while the non-secret `op_id` reconciliation state is preserved!
+        fs.lock_and_purge_plaintext_caches();
+        assert!(fs.crypto_is_locked());
+        assert_eq!(weak_kr1.strong_count(), 0);
+        assert_eq!(fs.arena_stats().tree_lru_bytes, 0);
+        assert_eq!(fs.arena_stats().clean_data_bytes, 0);
+        assert_eq!(fs.arena_stats().dirty_bytes, 0);
+        assert_eq!(fs.pending_commit_op_id(), Some(dispatched_op_id));
+        assert!(!fs.dirty_deadline_elapsed());
+        assert_eq!(fs.ms_until_dirty_deadline(), None);
+
+        // Resume `publish_commit` -> Uncertain (`EIO`): `op_id` remains preserved, zero plaintext retained.
+        gate.set(true);
+        assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(Err(Errno::EIO)));
+        drop(fut);
+        assert_eq!(fs.pending_commit_op_id(), Some(dispatched_op_id));
+        {
+            let st = fs.state.borrow();
+            let c = st.committing.as_ref().expect("pending reconciliation must survive lock");
+            assert!(c.overlays.is_empty());
+            assert!(c.dirty_blocks.is_empty());
+            let p = c.pending.as_ref().unwrap();
+            assert!(p.next_root_obj.is_none(), "decoded next_root_obj must be scrubbed while locked");
+            for (_, raw) in &p.commit_req.put_nodes {
+                assert!(is_encrypted_envelope(raw));
+                assert!(!raw.windows(secret.len()).any(|w| w == secret));
+                assert!(!raw.windows(b"receipt.txt".len()).any(|w| w == b"receipt.txt"));
+            }
+        }
+
+        // Calling commit while still locked returns EACCES without dropping the pending `op_id`.
+        assert_eq!(block_on(fs.commit_tx_group()), Err(Errno::EACCES));
+        assert_eq!(fs.pending_commit_op_id(), Some(dispatched_op_id));
+
+        // Unlock vault and reconcile: MUST replay the exact same `op_id` with `retry = true`!
+        let (ctx2, _weak_kr2) = make_ctx();
+        fs.set_crypto(ctx2);
+        mode.set(1);
+        let reconciled = block_on(fs.commit_tx_group()).expect("uncertain commit must reconcile cleanly via preserved op_id");
+        assert_eq!(reconciled.epoch, 1);
+        assert_eq!(calls.borrow().len(), 2);
+        assert_eq!(calls.borrow()[1], (dispatched_op_id, true));
+        assert_eq!(fs.pending_commit_op_id(), None);
+        assert!(!fs.state.borrow().fenced);
+
+        // Verify committed file is readable after re-decoding root_obj from ciphertext!
+        let mut ropts = OpenOptions::new();
+        ropts.read(true);
+        let rfh = block_on(fs.open(&cred, &ent.handle, &ropts)).unwrap();
+        let mut buf = vec![0u8; 64];
+        let n = block_on(fs.read_at(&rfh, &mut buf, 0)).unwrap();
+        assert_eq!(&buf[..n], secret);
+        block_on(fs.release(&rfh)).unwrap();
+
+        // A definitively aborted commit while locked MUST clear `pending_commit_op_id()`.
+        let (_, fh2) = block_on(fs.create(&cred, &fs.root(), "abort.txt", 0o600, &wopts)).unwrap();
+        block_on(fs.write_at(&fh2, b"aborted-secret", WriteAt::Offset(0))).unwrap();
+        block_on(fs.release(&fh2)).unwrap();
+        mode.set(2);
+        gate.set(false);
+        let mut fut2 = Box::pin(fs.commit_tx_group());
+        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+        fs.lock_and_purge_plaintext_caches();
+        assert!(fs.pending_commit_op_id().is_some());
+        gate.set(true);
+        assert_eq!(fut2.as_mut().poll(&mut cx), Poll::Ready(Err(Errno::EAGAIN)));
+        assert_eq!(fs.pending_commit_op_id(), None);
         block_on(fs.close_clean()).unwrap();
     }
 }

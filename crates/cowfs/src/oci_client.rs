@@ -1,5 +1,5 @@
 //! Portable OCI Distribution v1.1 HTTP client, generic recursive artifact mirror, and
-//! Ed25519 detached signature referrer publisher/verifier (`docs/architecture/contract.md` §2.15,
+//! ML-DSA-87 / SLH-DSA-SHA2-256s detached signature referrer publisher/verifier (`docs/architecture/contract.md` §2.15,
 //! §6; #81).
 //!
 //! Zero DOM, `web-sys`, or `wasm-bindgen` types: runs identically in browser kernel Workers,
@@ -12,7 +12,7 @@ use os_oci::{
     OciDescriptor, OciImageIndex, OciImageManifest, OciTagsList, OciTokenResponse,
     parse_sha256_digest, valid_repo_name,
 };
-use cowtree::{digest_from_hex, digest_to_hex, sha256};
+use cowtree::{oci_sha256, oci_sha256_from_hex, oci_sha256_to_hex};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -527,7 +527,7 @@ impl<T: OciTransport> OciClient<T> {
             return Err(Errno::EINVAL);
         }
         let expected_hex = parse_sha256_digest(digest).ok_or(Errno::EINVAL)?;
-        let expected = digest_from_hex(expected_hex)?;
+        let expected = oci_sha256_from_hex(expected_hex)?;
         let scopes = vec![format!("repository:{repo}:pull")];
         let reply = self
             .send_authed(
@@ -541,7 +541,7 @@ impl<T: OciTransport> OciClient<T> {
         if reply.status != 200 {
             return Err(map_http_status(reply.status));
         }
-        if sha256(&reply.body) != expected {
+        if oci_sha256(&reply.body) != expected {
             return Err(Errno::EIO);
         }
         Ok(reply.body)
@@ -600,7 +600,7 @@ impl<T: OciTransport> OciClient<T> {
             return Err(Errno::EINVAL);
         }
         let expected_hex = parse_sha256_digest(digest).ok_or(Errno::EINVAL)?;
-        if digest_to_hex(&sha256(bytes)) != expected_hex {
+        if oci_sha256_to_hex(&oci_sha256(bytes)) != expected_hex {
             return Err(Errno::EINVAL);
         }
         let scopes = vec![format!("repository:{repo}:pull,push")];
@@ -651,7 +651,7 @@ impl<T: OciTransport> OciClient<T> {
             return Err(Errno::EINVAL);
         }
         let expected_hex = parse_sha256_digest(digest).ok_or(Errno::EINVAL)?;
-        if digest_to_hex(&sha256(bytes)) != expected_hex {
+        if oci_sha256_to_hex(&oci_sha256(bytes)) != expected_hex {
             return Err(Errno::EINVAL);
         }
         let scopes = vec![format!("repository:{repo}:pull,push")];
@@ -802,7 +802,7 @@ impl<T: OciTransport> OciClient<T> {
         if reply.status != 200 {
             return Err(map_http_status(reply.status));
         }
-        let actual = format!("sha256:{}", digest_to_hex(&sha256(&reply.body)));
+        let actual = oci_sha256(&reply.body).to_prefixed();
         if parse_sha256_digest(reference).is_some() && actual != reference {
             return Err(Errno::EIO);
         }
@@ -842,7 +842,7 @@ impl<T: OciTransport> OciClient<T> {
         if reply.status != 201 {
             return Err(map_http_status(reply.status));
         }
-        let actual = format!("sha256:{}", digest_to_hex(&sha256(body)));
+        let actual = oci_sha256(body).to_prefixed();
         let digest = reply
             .header("Docker-Content-Digest")
             .map(str::to_string)
@@ -1231,10 +1231,10 @@ fn mirror_manifest_recursive<'a, S: OciTransport, D: OciTransport>(
     })
 }
 
-/// Publish a detached Ed25519 signature (`os_image::Detached` JSON bytes signed over
-/// `os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V1`) as an OCI 1.1 referrer manifest targeting
+/// Publish a detached ML-DSA-87 signature (`os_image::Detached` v3 JSON bytes signed over
+/// `os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3`) as an OCI 1.1 referrer manifest targeting
 /// `subject_digest`.
-pub async fn attach_ed25519_signature<T: OciTransport>(
+pub async fn attach_pqc_signature<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
     subject_digest: &str,
@@ -1244,7 +1244,11 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
 ) -> Result<(String, Option<String>)> {
     let parsed: os_image::Detached =
         os_image::parse(detached_signature_json).map_err(|_| Errno::EINVAL)?;
-    if parsed.format != "os.signature" || parsed.version != 1 {
+    if parsed.format != "os.signature"
+        || parsed.version != os_image::SIGNATURE_VERSION
+        || parsed.alg != os_image::ALG_ML_DSA_87
+        || os_image::unhex::<48>(&parsed.key).is_err()
+    {
         return Err(Errno::EINVAL);
     }
     if parse_sha256_digest(subject_digest).is_none() {
@@ -1260,7 +1264,7 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
             .put_blob_monolithic(repo, OCI_EMPTY_JSON_DIGEST, OCI_EMPTY_JSON_BYTES)
             .await?;
     }
-    let sig_digest = format!("sha256:{}", digest_to_hex(&sha256(detached_signature_json)));
+    let sig_digest = oci_sha256(detached_signature_json).to_prefixed();
     if client.head_blob(repo, &sig_digest).await?.is_none() {
         client
             .put_blob_monolithic(repo, &sig_digest, detached_signature_json)
@@ -1268,6 +1272,7 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
     }
 
     let mut annotations = BTreeMap::new();
+    annotations.insert("org.os.signature.alg".into(), parsed.alg);
     annotations.insert("org.os.signature.key".into(), parsed.key);
     let referrer_manifest = OciImageManifest {
         schema_version: 2,
@@ -1306,7 +1311,7 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
         annotations: Some(annotations),
     };
     let manifest_bytes = serde_json::to_vec(&referrer_manifest).map_err(|_| Errno::EIO)?;
-    let manifest_digest = format!("sha256:{}", digest_to_hex(&sha256(&manifest_bytes)));
+    let manifest_digest = oci_sha256(&manifest_bytes).to_prefixed();
     client
         .put_manifest(
             repo,
@@ -1317,10 +1322,10 @@ pub async fn attach_ed25519_signature<T: OciTransport>(
         .await
 }
 
-/// Verify at least one trusted, non-revoked Ed25519 referrer signature (`os.oci.artifact.v1`)
+/// Verify at least one trusted, non-revoked ML-DSA-87 referrer signature (`os.oci.artifact.v3`)
 /// for the exact subject manifest bytes resolved at `repo`/`reference`. Fails closed (`EACCES`)
 /// if no valid signature exists or all signatures are tampered/untrusted/revoked.
-pub async fn verify_ed25519_referrers<T: OciTransport>(
+pub async fn verify_pqc_referrers<T: OciTransport>(
     client: &OciClient<T>,
     repo: &str,
     reference: &str,
@@ -1349,7 +1354,7 @@ pub async fn verify_ed25519_referrers<T: OciTransport>(
                 continue;
             };
             if let Ok(key_id) = trust.verify(
-                os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V1,
+                os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V3,
                 &subject_bytes,
                 &sig_bytes,
             ) {
@@ -1699,7 +1704,7 @@ mod tests {
     #[test]
     fn blob_uploads_reject_cross_origin_and_malformed_location_headers() {
         let payload = b"secret-layer-payload";
-        let digest = format!("sha256:{}", digest_to_hex(&sha256(payload)));
+        let digest = oci_sha256(payload).to_prefixed();
         let bad_locations = [
             "https://evil.invalid/v2/org/app/blobs/uploads/u1",
             "http://evil.invalid/v2/org/app/blobs/uploads/u1",

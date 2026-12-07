@@ -341,14 +341,17 @@ fn run<const PIXEL: bool>() -> Result<()> {
             js: include_str!("../../../web/gui/samples/doc-view.js").into(),
         })
         .unwrap();
-        let digest = if args.first().is_some_and(|s| s == "--sha256") {
+        let digest = if args
+            .first()
+            .is_some_and(|s| s == "--sha384" || s == "--sha256")
+        {
             args.get(1).ok_or(Errno::EINVAL)?.clone()
         } else {
-            sha256_hex(&bytes)
+            sha384_hex(&bytes)
         };
         SurfaceKind::Document(DocumentSource {
             bundle_path: SAMPLE_BUNDLE.into(),
-            expected_sha256: digest,
+            expected_sha384: digest,
         })
     };
     let rect = if PIXEL {

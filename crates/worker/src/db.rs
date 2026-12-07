@@ -34,14 +34,24 @@ const ROLLBACK: &str = "rollback";
 /// The version of the tables below, which local state made by an older one does not have.
 pub const SCHEMA_VERSION: &str = "11";
 
+/// Durable transactional outbox for IAM / SA / identity-rotation volume key revocations
+/// delivered from `OsAuthority` to per-tenant `StorageVolume` Durable Objects.
+pub(crate) const PENDING_VOLUME_REVOCATIONS_TABLE: &str = "CREATE TABLE IF NOT EXISTS pending_volume_revocations(id TEXT PRIMARY KEY, tenant TEXT NOT NULL, volume_id TEXT, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL)";
+pub(crate) const PENDING_VOLUME_REVOCATIONS_INDEX: &str = "CREATE INDEX IF NOT EXISTS pending_volume_revocations_tenant ON pending_volume_revocations(tenant, created_at)";
+
 const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS execution_owners(lineage TEXT PRIMARY KEY, uid INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS device_tasks(id TEXT PRIMARY KEY, lineage TEXT NOT NULL, request TEXT NOT NULL, device TEXT NOT NULL, digest TEXT NOT NULL, sid TEXT NOT NULL, fd INTEGER NOT NULL, owner INTEGER NOT NULL, detached INTEGER NOT NULL DEFAULT 0, grants TEXT NOT NULL, UNIQUE(lineage, request))",
     "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS observations(name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
     "CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, gid INTEGER NOT NULL, groups TEXT NOT NULL, home TEXT NOT NULL, locked INTEGER NOT NULL, salt TEXT NOT NULL, hash TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS user_pqc_keys(uid INTEGER PRIMARY KEY, user_id TEXT NOT NULL UNIQUE, key_version INTEGER NOT NULL DEFAULT 1, kdf_json TEXT, recovery_salt_b64 TEXT, auth_pk_b64 TEXT, recovery_pk_b64 TEXT, ml_kem_1024_pk_b64 TEXT, ml_dsa_87_pk_b64 TEXT, pw_wrapped_at_rest TEXT, recovery_wrapped_at_rest TEXT, keyless INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS auth_challenges(challenge_id TEXT PRIMARY KEY, username TEXT NOT NULL, user_id TEXT NOT NULL, purpose TEXT NOT NULL, action TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL, nonce_b64 TEXT NOT NULL, expires_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS auth_challenges_exp ON auth_challenges(expires_at)",
+    "CREATE TABLE IF NOT EXISTS personal_access_tokens(id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, uid INTEGER NOT NULL, label TEXT NOT NULL DEFAULT '', scope_json TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER, revoked INTEGER NOT NULL DEFAULT 0)",
+    "CREATE INDEX IF NOT EXISTS pat_uid ON personal_access_tokens(uid)",
     "CREATE TABLE IF NOT EXISTS unix_groups(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE)",
-    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS sessions(key TEXT PRIMARY KEY, uid INTEGER NOT NULL, expires INTEGER NOT NULL, sudo_until INTEGER NOT NULL, unlock_share TEXT, oidc_provider_id TEXT, strict_volatile INTEGER NOT NULL DEFAULT 0, strict_volatile_ver INTEGER NOT NULL DEFAULT 0)",
     // Names, and the inodes they name: hard links are names of one inode. The root's parent is
     // the empty string, so that it is nobody's child.
     "CREATE TABLE IF NOT EXISTS nodes(path TEXT PRIMARY KEY, parent TEXT NOT NULL, ino INTEGER NOT NULL)",
@@ -106,6 +116,8 @@ const SCHEMA: &[&str] = &[
     // process table is each browser's own Durable Object's (machine.rs).
     "CREATE TABLE IF NOT EXISTS credentials(token TEXT PRIMARY KEY, ns TEXT NOT NULL, pid INTEGER NOT NULL, uid INTEGER NOT NULL, gid INTEGER NOT NULL, groups TEXT NOT NULL, umask INTEGER NOT NULL, started INTEGER NOT NULL, owner TEXT NOT NULL, expires INTEGER NOT NULL, placement TEXT NOT NULL, generation TEXT, cloud_access INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS credentials_ns ON credentials(ns, pid)",
+    PENDING_VOLUME_REVOCATIONS_TABLE,
+    PENDING_VOLUME_REVOCATIONS_INDEX,
 ];
 
 thread_local! {
@@ -188,6 +200,32 @@ fn fail(error: Error) {
     });
 }
 
+/// Mark the active SQLite transaction failed so `transact` rolls back all writes and returns an
+/// error instead of committing partially (used when a mandatory durable outbox row cannot fit).
+pub(crate) fn abort_transaction(message: &str) {
+    fail(Error::RustError(message.to_owned()));
+}
+
+#[cfg(test)]
+pub(crate) fn take_failed_transaction_for_test() -> Option<String> {
+    FAILED.with(|f| f.borrow_mut().take())
+}
+
+/// Idempotently add `column` (`decl`) to `table` if it does not already exist.
+pub(crate) fn ensure_column(sql: &SqlStorage, table: &str, column: &str, decl: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Col {
+        name: String,
+    }
+    let cols: Vec<Col> = sql
+        .exec(&format!("PRAGMA table_info({table})"), None)?
+        .to_array()?;
+    if !cols.iter().any(|c| c.name == column) {
+        sql.exec(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl}"), None)?;
+    }
+    Ok(())
+}
+
 /// Create the tables, if they do not exist yet; refuse tables an older version made, which
 /// nothing migrates, as nothing is deployed.
 pub fn create(sql: &SqlStorage) -> Result<()> {
@@ -217,6 +255,11 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     for &statement in SCHEMA {
         sql.exec(statement, None)?;
     }
+    ensure_column(sql, "sessions", "unlock_share", "TEXT")?;
+    ensure_column(sql, "sessions", "oidc_provider_id", "TEXT")?;
+    ensure_column(sql, "sessions", "strict_volatile", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(sql, "sessions", "strict_volatile_ver", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(sql, "user_pqc_keys", "recovery_salt_b64", "TEXT")?;
     crate::provider_policy::create(sql)?;
     crate::cloudfs::schema(sql)?;
     crate::system::schema(sql)?;
@@ -370,6 +413,8 @@ struct SessionRow {
     uid: u32,
     expires: u64,
     sudo_until: u64,
+    #[serde(default)]
+    oidc_provider_id: Option<String>,
 }
 #[derive(Deserialize)]
 struct Value {
@@ -1136,6 +1181,10 @@ impl Db {
             args,
         );
         for session in &ended {
+            self.run(
+                "DELETE FROM session_auth_meta WHERE session_key = ?",
+                vec![text(&session.key)],
+            );
             self.clear_expiry("session", &session.key);
             for fd in self.fds_of(&session.key) {
                 self.close_fd(&session.key, fd.fd);
@@ -2015,6 +2064,14 @@ impl Store for Db {
             "DELETE FROM meta WHERE k=(SELECT 'relay_principal:' || id FROM users WHERE name=?)",
             vec![text(name)],
         );
+        self.run(
+            "DELETE FROM user_pqc_keys WHERE uid=(SELECT id FROM users WHERE name=?)",
+            vec![text(name)],
+        );
+        self.run(
+            "DELETE FROM personal_access_tokens WHERE uid=(SELECT id FROM users WHERE name=?)",
+            vec![text(name)],
+        );
         self.run("DELETE FROM users WHERE name = ?", vec![text(name)]);
     }
 
@@ -2051,12 +2108,16 @@ impl Store for Db {
     }
 
     fn session(&self, key: &str) -> Option<Session> {
-        self.rows::<SessionRow>(
-            "SELECT uid, expires, sudo_until FROM sessions WHERE key = ?",
-            vec![text(key)],
-        )
-        .pop()
-        .map(|s| Session {
+        let s = self
+            .rows::<SessionRow>(
+                "SELECT uid, expires, sudo_until, oidc_provider_id FROM sessions WHERE key = ?",
+                vec![text(key)],
+            )
+            .pop()?;
+        if self.oidc_session_revoked(key, s.uid, s.oidc_provider_id.as_deref()) {
+            return None;
+        }
+        Some(Session {
             user: s.uid,
             expires: s.expires,
             sudo_until: s.sudo_until,
@@ -2112,6 +2173,468 @@ impl Store for Db {
             .unwrap_or(1000);
         self.set_meta(key, &(next + 1).to_string());
         next
+    }
+}
+
+/// Per-user post-quantum authentication & zero-knowledge key-vault custody record.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct UserPqcKeys {
+    pub uid: u32,
+    pub user_id: String,
+    pub key_version: u32,
+    pub kdf_json: Option<String>,
+    pub recovery_salt_b64: Option<String>,
+    pub auth_pk_b64: Option<String>,
+    pub recovery_pk_b64: Option<String>,
+    pub ml_kem_1024_pk_b64: Option<String>,
+    pub ml_dsa_87_pk_b64: Option<String>,
+    pub pw_wrapped_at_rest: Option<String>,
+    pub recovery_wrapped_at_rest: Option<String>,
+    #[serde(deserialize_with = "flag")]
+    pub keyless: bool,
+    pub updated_at: u64,
+}
+
+/// Single-use ML-DSA-87 authentication / reauth / recovery challenge stored in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AuthChallenge {
+    pub challenge_id: String,
+    pub username: String,
+    pub user_id: String,
+    pub purpose: String,
+    pub action: String,
+    pub origin: String,
+    pub nonce_b64: String,
+    pub expires_at: u64,
+}
+
+/// Personal Access Token (`os_pat_*`) row stored hashed by SHA-384 in SQLite.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct PatRow {
+    pub id: String,
+    pub token_hash: String,
+    pub uid: u32,
+    pub label: String,
+    pub scope_json: String,
+    pub created_at: u64,
+    pub expires_at: Option<u64>,
+    #[serde(deserialize_with = "flag")]
+    pub revoked: bool,
+}
+
+const USER_PQC_COLS: &str = "uid, user_id, key_version, kdf_json, recovery_salt_b64, auth_pk_b64, recovery_pk_b64, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, pw_wrapped_at_rest, recovery_wrapped_at_rest, keyless, updated_at";
+
+impl Db {
+    pub fn user_pqc_keys(&self, uid: u32) -> Option<UserPqcKeys> {
+        self.rows::<UserPqcKeys>(
+            &format!("SELECT {USER_PQC_COLS} FROM user_pqc_keys WHERE uid = ?"),
+            vec![int(uid)],
+        )
+        .pop()
+    }
+
+    pub fn user_pqc_keys_by_user_id(&self, user_id: &str) -> Option<UserPqcKeys> {
+        self.rows::<UserPqcKeys>(
+            &format!("SELECT {USER_PQC_COLS} FROM user_pqc_keys WHERE user_id = ?"),
+            vec![text(user_id)],
+        )
+        .pop()
+    }
+
+    pub fn set_user_pqc_keys(&mut self, k: &UserPqcKeys) {
+        self.run(
+            "INSERT INTO user_pqc_keys(uid, user_id, key_version, kdf_json, recovery_salt_b64, auth_pk_b64, recovery_pk_b64, ml_kem_1024_pk_b64, ml_dsa_87_pk_b64, pw_wrapped_at_rest, recovery_wrapped_at_rest, keyless, updated_at) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(uid) DO UPDATE SET \
+               user_id = excluded.user_id, \
+               key_version = excluded.key_version, \
+               kdf_json = excluded.kdf_json, \
+               recovery_salt_b64 = excluded.recovery_salt_b64, \
+               auth_pk_b64 = excluded.auth_pk_b64, \
+               recovery_pk_b64 = excluded.recovery_pk_b64, \
+               ml_kem_1024_pk_b64 = excluded.ml_kem_1024_pk_b64, \
+               ml_dsa_87_pk_b64 = excluded.ml_dsa_87_pk_b64, \
+               pw_wrapped_at_rest = excluded.pw_wrapped_at_rest, \
+               recovery_wrapped_at_rest = excluded.recovery_wrapped_at_rest, \
+               keyless = excluded.keyless, \
+               updated_at = excluded.updated_at",
+            vec![
+                int(k.uid),
+                text(&k.user_id),
+                int(k.key_version),
+                k.kdf_json.as_deref().into(),
+                k.recovery_salt_b64.as_deref().into(),
+                k.auth_pk_b64.as_deref().into(),
+                k.recovery_pk_b64.as_deref().into(),
+                k.ml_kem_1024_pk_b64.as_deref().into(),
+                k.ml_dsa_87_pk_b64.as_deref().into(),
+                k.pw_wrapped_at_rest.as_deref().into(),
+                k.recovery_wrapped_at_rest.as_deref().into(),
+                int(u8::from(k.keyless)),
+                int(k.updated_at),
+            ],
+        );
+    }
+
+    pub fn init_keyless_pqc_user(&mut self, uid: u32, user_id: &str, now: u64) {
+        self.set_user_pqc_keys(&UserPqcKeys {
+            uid,
+            user_id: user_id.to_owned(),
+            key_version: 1,
+            kdf_json: None,
+            recovery_salt_b64: None,
+            auth_pk_b64: None,
+            recovery_pk_b64: None,
+            ml_kem_1024_pk_b64: None,
+            ml_dsa_87_pk_b64: None,
+            pw_wrapped_at_rest: None,
+            recovery_wrapped_at_rest: None,
+            keyless: true,
+            updated_at: now,
+        });
+    }
+
+    pub fn is_root_bootstrapped(&self) -> bool {
+        self.user_pqc_keys(0).is_some_and(|k| {
+            !k.keyless
+                && k.auth_pk_b64
+                    .as_deref()
+                    .is_some_and(|pk| !pk.is_empty())
+        })
+    }
+
+    pub fn prune_expired_challenges(&mut self, now: u64) {
+        self.run(
+            "DELETE FROM auth_challenges WHERE expires_at <= ?",
+            vec![int(now)],
+        );
+    }
+
+    pub fn create_auth_challenge(&mut self, ch: &AuthChallenge, now: u64) {
+        self.prune_expired_challenges(now);
+        self.run(
+            "INSERT INTO auth_challenges(challenge_id, username, user_id, purpose, action, origin, nonce_b64, expires_at) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            vec![
+                text(&ch.challenge_id),
+                text(&ch.username),
+                text(&ch.user_id),
+                text(&ch.purpose),
+                text(&ch.action),
+                text(&ch.origin),
+                text(&ch.nonce_b64),
+                int(ch.expires_at),
+            ],
+        );
+    }
+
+    /// Atomically prune expired challenges and consume `challenge_id` (single-use).
+    pub fn consume_auth_challenge(&mut self, challenge_id: &str, now: u64) -> Option<AuthChallenge> {
+        self.prune_expired_challenges(now);
+        self.rows::<AuthChallenge>(
+            "DELETE FROM auth_challenges WHERE challenge_id = ? \
+             RETURNING challenge_id, username, user_id, purpose, action, origin, nonce_b64, expires_at",
+            vec![text(challenge_id)],
+        )
+        .pop()
+    }
+
+    fn org_oidc_provider_enabled(&self, provider_id: &str) -> bool {
+        #[derive(Deserialize)]
+        struct One {
+            #[allow(dead_code)]
+            one: u8,
+        }
+        !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM org_oidc_providers WHERE id = ? AND enabled = 1 LIMIT 1",
+                vec![text(provider_id)],
+            )
+            .is_empty()
+    }
+
+    /// Fail closed on any OIDC browser session whose org provider was disabled, rotated, or
+    /// deleted — including legacy/existing stores where an earlier revocation removed
+    /// `session_auth_meta` (or both `session_auth_meta` and `user_oidc_links`) while leaving an
+    /// unattributed `sessions` row (`oidc_provider_id IS NULL`, no `session_auth_meta`) for EITHER
+    /// a vault-enrolled user OR a keyless user with another enabled OIDC link (Additional High 4).
+    ///
+    /// Current sessions always carry explicit `session_auth_meta` (`"pqc"` for password/challenge
+    /// logins, `"oidc"` + `provider` for OIDC exchanges) and `sessions.oidc_provider_id`, so valid
+    /// non-OIDC sessions and live sessions from other enabled providers are never falsely revoked.
+    fn oidc_session_revoked(&self, key: &str, uid: u32, oidc_provider_id: Option<&str>) -> bool {
+        #[derive(Deserialize)]
+        struct AuthMetaRow {
+            auth_method: String,
+            provider: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct KeylessRow {
+            keyless: u8,
+        }
+        #[derive(Deserialize)]
+        struct One {
+            #[allow(dead_code)]
+            one: u8,
+        }
+
+        if let Some(prov) = oidc_provider_id
+            && !prov.starts_with("instance:")
+            && !self.org_oidc_provider_enabled(prov)
+        {
+            return true;
+        }
+
+        if let Some(meta) = self
+            .rows::<AuthMetaRow>(
+                "SELECT auth_method, provider FROM session_auth_meta WHERE session_key = ?",
+                vec![text(key)],
+            )
+            .pop()
+        {
+            if meta.auth_method == "oidc" {
+                let Some(prov) = meta.provider.as_deref() else {
+                    return true;
+                };
+                if !prov.starts_with("instance:") && !self.org_oidc_provider_enabled(prov) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Explicitly attributed to a still-enabled OIDC provider (verified above) even if
+        // `session_auth_meta` was absent.
+        if oidc_provider_id.is_some() {
+            return false;
+        }
+
+        // Unattributed legacy session (`oidc_provider_id IS NULL` AND no `session_auth_meta`):
+        // 1. Fail closed for BOTH vault-enrolled and keyless users if `uid` has ANY link to a
+        //    disabled or missing org OIDC provider — even if `uid` ALSO has another enabled link!
+        let has_revoked_user_link = !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM user_oidc_links l \
+                 WHERE l.uid = ? \
+                   AND l.provider_scope NOT LIKE 'instance:%' \
+                   AND NOT EXISTS ( \
+                     SELECT 1 FROM org_oidc_providers p \
+                     WHERE p.id = l.provider_scope AND p.enabled = 1 \
+                   ) \
+                 LIMIT 1",
+                vec![int(uid)],
+            )
+            .is_empty();
+        if has_revoked_user_link {
+            return true;
+        }
+
+        // 2. Fail closed on unattributed legacy cookies whenever ANY org OIDC provider has been
+        //    disabled, rotated, or deleted in this store (covers vault-enrolled and multi-provider
+        //    users even after provider deletion/rotation removed `user_oidc_links`!). Current
+        //    PQC sessions carry `auth_method = 'pqc'` and current OIDC sessions carry `provider`,
+        //    so neither reaches this legacy fallback.
+        let has_oidc_revocation_history = !self
+            .rows::<One>(
+                "SELECT 1 AS one FROM org_oidc_providers WHERE enabled = 0 LIMIT 1",
+                vec![],
+            )
+            .is_empty()
+            || !self
+                .rows::<One>(
+                    "SELECT 1 AS one FROM iam_audit_events \
+                     WHERE action LIKE 'oidc.provider.%' LIMIT 1",
+                    vec![],
+                )
+                .is_empty();
+        if has_oidc_revocation_history {
+            return true;
+        }
+
+        // 3. Keyless fallback when a provider row was deleted without an audit record.
+        let pqc_row = self
+            .rows::<KeylessRow>(
+                "SELECT keyless FROM user_pqc_keys WHERE uid = ?",
+                vec![int(uid)],
+            )
+            .pop();
+        if pqc_row.is_some_and(|r| r.keyless != 0) {
+            let has_enabled_link = !self
+                .rows::<One>(
+                    "SELECT 1 AS one FROM user_oidc_links l \
+                     JOIN org_oidc_providers p ON p.id = l.provider_scope \
+                     WHERE l.uid = ? AND p.enabled = 1 LIMIT 1",
+                    vec![int(uid)],
+                )
+                .is_empty()
+                || !self
+                    .rows::<One>(
+                        "SELECT 1 AS one FROM user_oidc_links \
+                         WHERE uid = ? AND provider_scope LIKE 'instance:%' LIMIT 1",
+                        vec![int(uid)],
+                    )
+                    .is_empty();
+            let has_any_org_provider = !self
+                .rows::<One>("SELECT 1 AS one FROM org_oidc_providers LIMIT 1", vec![])
+                .is_empty();
+            if !has_enabled_link && has_any_org_provider {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_session_oidc_provider(&mut self, key: &str, provider_id: Option<&str>) {
+        self.run(
+            "UPDATE sessions SET oidc_provider_id = ? WHERE key = ?",
+            vec![provider_id.into(), text(key)],
+        );
+    }
+
+    /// Whether an existing session row was explicitly issued via non-OIDC PQC authentication
+    /// (`sessions.oidc_provider_id IS NULL` and `session_auth_meta.auth_method == "pqc"`).
+    /// OIDC and unattributed legacy sessions MUST NEVER be reused on PQC password login so an
+    /// OIDC bearer can never be relabeled as PQC and survive provider revocation.
+    pub fn session_is_pqc_reusable(&self, key: &str) -> bool {
+        #[derive(Deserialize)]
+        struct One {
+            #[allow(dead_code)]
+            one: u8,
+        }
+        !self
+            .rows::<One>(
+                "SELECT 1 AS one \
+                 FROM sessions s \
+                 JOIN session_auth_meta m ON m.session_key = s.key \
+                 WHERE s.key = ? \
+                   AND s.oidc_provider_id IS NULL \
+                   AND m.auth_method = 'pqc' \
+                   AND m.provider IS NULL \
+                 LIMIT 1",
+                vec![text(key)],
+            )
+            .is_empty()
+    }
+
+    pub fn session_strict_volatile_state(&self, key: &str) -> (bool, u64) {
+        #[derive(Deserialize)]
+        struct FlagRow {
+            strict_volatile: u8,
+            strict_volatile_ver: u64,
+        }
+        self.rows::<FlagRow>(
+            "SELECT strict_volatile, strict_volatile_ver FROM sessions WHERE key = ?",
+            vec![text(key)],
+        )
+        .pop()
+        .map(|r| (r.strict_volatile != 0, r.strict_volatile_ver))
+        .unwrap_or((false, 0))
+    }
+
+    #[cfg(test)]
+    pub fn session_strict_volatile(&self, key: &str) -> bool {
+        self.session_strict_volatile_state(key).0
+    }
+
+    pub fn set_session_strict_volatile(&mut self, key: &str, strict: bool) -> u64 {
+        self.run(
+            "UPDATE sessions SET strict_volatile = ?, strict_volatile_ver = strict_volatile_ver + 1 WHERE key = ?",
+            vec![int(u8::from(strict)), text(key)],
+        );
+        self.session_strict_volatile_state(key).1
+    }
+
+    pub fn session_unlock_share(&self, key: &str, now: u64) -> Option<String> {
+        if self.session(key).is_none_or(|s| s.expires <= now) {
+            return None;
+        }
+        #[derive(Deserialize)]
+        struct ShareRow {
+            unlock_share: Option<String>,
+        }
+        self.rows::<ShareRow>(
+            "SELECT unlock_share FROM sessions WHERE key = ? AND expires > ?",
+            vec![text(key), int(now)],
+        )
+        .pop()
+        .and_then(|r| r.unlock_share)
+        .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_session_unlock_share(&mut self, key: &str, share: Option<&str>) {
+        self.run(
+            "UPDATE sessions SET unlock_share = ? WHERE key = ?",
+            vec![share.into(), text(key)],
+        );
+    }
+
+    pub fn ensure_session_unlock_share(&mut self, key: &str, now: u64) -> Option<String> {
+        if self.session(key).is_none_or(|s| s.expires <= now) {
+            return None;
+        }
+        if let Some(existing) = self.session_unlock_share(key, now) {
+            return Some(existing);
+        }
+        let fresh = crate::auth::random_b64url_32();
+        self.set_session_unlock_share(key, Some(&fresh));
+        Some(fresh)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pat(
+        &mut self,
+        id: &str,
+        token_hash: &str,
+        uid: u32,
+        label: &str,
+        scope_json: &str,
+        created_at: u64,
+        expires_at: Option<u64>,
+    ) {
+        self.run(
+            "INSERT INTO personal_access_tokens(id, token_hash, uid, label, scope_json, created_at, expires_at, revoked) \
+             VALUES(?, ?, ?, ?, ?, ?, ?, 0)",
+            vec![
+                text(id),
+                text(token_hash),
+                int(uid),
+                text(label),
+                text(scope_json),
+                int(created_at),
+                expires_at.map(int).unwrap_or(SqlStorageValue::Null),
+            ],
+        );
+    }
+
+    pub fn list_pats(&self, uid: u32) -> Vec<PatRow> {
+        self.rows::<PatRow>(
+            "SELECT id, token_hash, uid, label, scope_json, created_at, expires_at, revoked \
+             FROM personal_access_tokens WHERE uid = ? ORDER BY created_at DESC",
+            vec![int(uid)],
+        )
+    }
+
+    pub fn pat_by_hash(&self, token_hash: &str) -> Option<PatRow> {
+        self.rows::<PatRow>(
+            "SELECT id, token_hash, uid, label, scope_json, created_at, expires_at, revoked \
+             FROM personal_access_tokens WHERE token_hash = ?",
+            vec![text(token_hash)],
+        )
+        .pop()
+    }
+
+    pub fn revoke_pat(&mut self, id: &str, uid: u32) -> bool {
+        #[derive(Deserialize)]
+        struct Rev {
+            #[allow(dead_code)]
+            id: String,
+        }
+        !self
+            .rows::<Rev>(
+                "UPDATE personal_access_tokens SET revoked = 1 WHERE id = ? AND uid = ? RETURNING id",
+                vec![text(id), int(uid)],
+            )
+            .is_empty()
     }
 }
 

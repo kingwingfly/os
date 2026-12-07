@@ -10,10 +10,12 @@ use cowtree::pack::{
     PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer, decode_pack_trailer_bytes,
 };
 use cowtree::{
-    BlockLoc, COWFS_FORMAT_VERSION, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot,
-    HeadStore, PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer, ReceiveCommitRequest,
-    RoPinGuard, SnapshotRecord, VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode,
-    digest_to_hex, sha256,
+    BlockLoc, COWFS_FORMAT_VERSION, CommitRequest, Digest, ERRNO_REKEY_REQUIRED, ForkRequest,
+    GcLockGuard, GcRoot, HeadStore, KEY_EPOCH_INITIAL, KeyEpoch, KeyEpochUpdate, LineageId,
+    MAX_ANCESTOR_LINEAGES, PACK_MAX_BYTES, PackId, PackMeta, PackStore, PackTrailer,
+    ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeEncryptionMeta, VolumeEncryptionMode,
+    VolumeHead, VolumeId, WriterLease, WriterLockGuard, WriterMode, digest_to_hex,
+    generate_lineage_id, inspect_outer_envelope_verified, is_encrypted_envelope, sha384,
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -293,7 +295,8 @@ impl Stmt {
         }
     }
 
-    fn bind_blob(&self, idx: c_int, bytes: &[u8]) -> Result<()> {
+    fn bind_blob(&self, idx: c_int, bytes: impl AsRef<[u8]>) -> Result<()> {
+        let bytes = bytes.as_ref();
         let ptr = if bytes.is_empty() {
             ptr::null()
         } else {
@@ -371,12 +374,7 @@ impl Stmt {
 
     fn col_digest(&self, col: c_int) -> Result<Digest> {
         let blob = self.col_blob(col);
-        if blob.len() != 32 {
-            return Err(Errno::EIO);
-        }
-        let mut d = [0u8; 32];
-        d.copy_from_slice(&blob);
-        Ok(d)
+        cowtree::CasDigest::from_slice(&blob).map_err(|_| Errno::EIO)
     }
 }
 
@@ -637,6 +635,21 @@ CREATE TABLE IF NOT EXISTS ro_pins (
     volume TEXT NOT NULL,
     root BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS volume_encryption (
+    volume TEXT PRIMARY KEY,
+    meta_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS volume_nodes (
+    volume TEXT NOT NULL,
+    digest BLOB NOT NULL,
+    PRIMARY KEY (volume, digest)
+);
+
+CREATE TABLE IF NOT EXISTS indexed_volumes (
+    volume TEXT PRIMARY KEY
+);
 "#;
 
 impl NativeSqliteHeadStore {
@@ -722,7 +735,7 @@ impl NativeSqliteHeadStore {
     }
 
     fn lock_path(&self, volume: &VolumeId, incarnation: u64, fence: u64) -> PathBuf {
-        let vol_hash = digest_to_hex(&sha256(volume.0.as_bytes()));
+        let vol_hash = digest_to_hex(&sha384(volume.0.as_bytes()));
         self.locks_dir.join(format!(
             "vol-{}-{}-i{incarnation}-f{fence}.lock",
             sanitize_name(&volume.0),
@@ -764,10 +777,383 @@ impl NativeSqliteHeadStore {
         d_rec.bind_str(1, &volume.0)?;
         d_rec.step_done()?;
 
+        let d_enc = self
+            .db
+            .prepare("DELETE FROM volume_encryption WHERE volume = ?1")?;
+        d_enc.bind_str(1, &volume.0)?;
+        d_enc.step_done()?;
+
+        self.invalidate_volume_node_index_in_txn(volume)?;
+
         let d_head = self.db.prepare("DELETE FROM heads WHERE volume = ?1")?;
         d_head.bind_str(1, &volume.0)?;
         d_head.step_done()?;
         Ok(())
+    }
+
+    fn read_volume_encryption_sync(
+        &self,
+        volume: &VolumeId,
+    ) -> Result<Option<VolumeEncryptionMeta>> {
+        let stmt = self
+            .db
+            .prepare("SELECT meta_json FROM volume_encryption WHERE volume = ?1")?;
+        stmt.bind_str(1, &volume.0)?;
+        if !stmt.step_row()? {
+            return Ok(None);
+        }
+        let json = stmt.col_str(0)?;
+        let meta: VolumeEncryptionMeta = serde_json::from_str(&json).map_err(|_| Errno::EIO)?;
+        meta.validate()?;
+        Ok(Some(meta))
+    }
+
+    fn write_volume_encryption_in_txn(
+        &self,
+        volume: &VolumeId,
+        meta: Option<&VolumeEncryptionMeta>,
+    ) -> Result<()> {
+        match meta {
+            Some(m) => {
+                m.validate()?;
+                let json = serde_json::to_string(m).map_err(|_| Errno::EIO)?;
+                let stmt = self.db.prepare(
+                    "INSERT OR REPLACE INTO volume_encryption (volume, meta_json) VALUES (?1, ?2)",
+                )?;
+                stmt.bind_str(1, &volume.0)?;
+                stmt.bind_str(2, &json)?;
+                stmt.step_done()
+            }
+            None => {
+                let stmt = self
+                    .db
+                    .prepare("DELETE FROM volume_encryption WHERE volume = ?1")?;
+                stmt.bind_str(1, &volume.0)?;
+                stmt.step_done()
+            }
+        }
+    }
+
+    fn find_root_bytes_in_txn(
+        &self,
+        root: &Digest,
+        staged_nodes: &[(Digest, Vec<u8>)],
+    ) -> Result<Option<Vec<u8>>> {
+        if let Some((_, bytes)) = staged_nodes.iter().find(|(d, _)| d == root) {
+            return Ok(Some(bytes.clone()));
+        }
+        let stmt = self
+            .db
+            .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
+        stmt.bind_blob(1, root)?;
+        if stmt.step_row()? {
+            Ok(Some(stmt.col_blob(0)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn validate_explicit_head_encryption(
+        &self,
+        root: &Digest,
+        staged_nodes: &[(Digest, Vec<u8>)],
+        encryption: Option<&VolumeEncryptionMeta>,
+    ) -> Result<()> {
+        let Some(meta) = encryption else {
+            return Ok(());
+        };
+        meta.validate()?;
+        if let Some(raw_root) = self.find_root_bytes_in_txn(root, staged_nodes)? {
+            let root_is_cowe = is_encrypted_envelope(&raw_root);
+            match (meta.mode, root_is_cowe) {
+                (VolumeEncryptionMode::Encrypted, false) => return Err(Errno::EACCES),
+                (VolumeEncryptionMode::PublicUnencrypted, true) => return Err(Errno::EINVAL),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_next_encryption_in_txn(
+        &self,
+        cur: Option<VolumeEncryptionMeta>,
+        new_root: &Digest,
+        staged_nodes: &[(Digest, Vec<u8>)],
+        allow_public_upgrade: bool,
+    ) -> Result<Option<VolumeEncryptionMeta>> {
+        let Some(raw_root) = self.find_root_bytes_in_txn(new_root, staged_nodes)? else {
+            return Ok(cur);
+        };
+        if is_encrypted_envelope(&raw_root) {
+            let env = inspect_outer_envelope_verified(new_root, &raw_root)?;
+            match cur {
+                Some(mut m) if m.mode == VolumeEncryptionMode::Encrypted => {
+                    if env.origin_lineage_id == m.origin_lineage_id {
+                        if env.key_epoch < m.min_write_epoch {
+                            return Err(ERRNO_REKEY_REQUIRED);
+                        }
+                        if env.key_epoch > m.key_epoch {
+                            m.key_epoch = env.key_epoch;
+                            m.min_write_epoch = m.min_write_epoch.max(env.key_epoch);
+                            m.rekey_required = false;
+                        }
+                        Ok(Some(m))
+                    } else if m.ancestor_lineages.contains(&env.origin_lineage_id)
+                        || !allow_public_upgrade
+                    {
+                        // Never allow committing a new root under an ancestor/parent lineage DEK
+                        // (Wave E H5), nor receiving an unrelated lineage onto an existing volume.
+                        Err(Errno::EACCES)
+                    } else {
+                        // Full volume re-encryption (`cowfs re-encrypt`) transitions to a brand-new
+                        // lineage rewriting every node and block.
+                        Ok(Some(VolumeEncryptionMeta::encrypted(
+                            env.origin_lineage_id,
+                            env.key_epoch,
+                        )?))
+                    }
+                }
+                Some(m) if m.mode == VolumeEncryptionMode::PublicUnencrypted => {
+                    if !allow_public_upgrade {
+                        return Err(Errno::EINVAL);
+                    }
+                    Ok(Some(VolumeEncryptionMeta::encrypted(
+                        env.origin_lineage_id,
+                        env.key_epoch,
+                    )?))
+                }
+                _ => Ok(Some(VolumeEncryptionMeta::encrypted(
+                    env.origin_lineage_id,
+                    env.key_epoch,
+                )?)),
+            }
+        } else {
+            if cur
+                .as_ref()
+                .is_some_and(|m| m.mode == VolumeEncryptionMode::Encrypted)
+            {
+                return Err(Errno::EACCES);
+            }
+            Ok(cur)
+        }
+    }
+
+    fn invalidate_volume_node_index_in_txn(&self, volume: &VolumeId) -> Result<()> {
+        let d_vn = self
+            .db
+            .prepare("DELETE FROM volume_nodes WHERE volume = ?1")?;
+        d_vn.bind_str(1, &volume.0)?;
+        d_vn.step_done()?;
+
+        let d_iv = self
+            .db
+            .prepare("DELETE FROM indexed_volumes WHERE volume = ?1")?;
+        d_iv.bind_str(1, &volume.0)?;
+        d_iv.step_done()
+    }
+
+    fn lookup_node_bytes_in_txn(&self, digest: &Digest) -> Result<Option<Vec<u8>>> {
+        let s = self
+            .db
+            .prepare("SELECT data FROM nodes WHERE digest = ?1")?;
+        s.bind_blob(1, digest)?;
+        if s.step_row()? {
+            Ok(Some(s.col_blob(0)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn is_volume_node_in_txn(&self, volume: &VolumeId, digest: &Digest) -> Result<bool> {
+        let s = self
+            .db
+            .prepare("SELECT 1 FROM volume_nodes WHERE volume = ?1 AND digest = ?2")?;
+        s.bind_str(1, &volume.0)?;
+        s.bind_blob(2, digest)?;
+        s.step_row()
+    }
+
+    fn record_volume_nodes_in_txn(&self, volume: &VolumeId, digests: &[Digest]) -> Result<()> {
+        for digest in digests {
+            let s = self
+                .db
+                .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
+            s.bind_str(1, &volume.0)?;
+            s.bind_blob(2, digest)?;
+            s.step_done()?;
+        }
+        Ok(())
+    }
+
+    /// Lazily materialize `volume_nodes` strictly from `volume`'s committed roots (`heads`,
+    /// `snapshots`, and `ro_pins`). Uncommitted rows inserted into `nodes` via `stage_objects`
+    /// and nodes belonging only to sibling/other volumes are NEVER included.
+    fn ensure_volume_nodes_indexed_in_txn(&self, volume: &VolumeId) -> Result<()> {
+        let check = self
+            .db
+            .prepare("SELECT 1 FROM indexed_volumes WHERE volume = ?1")?;
+        check.bind_str(1, &volume.0)?;
+        if check.step_row()? {
+            return Ok(());
+        }
+        drop(check);
+
+        let mut stack: Vec<Digest> = Vec::new();
+        for sql in [
+            "SELECT root FROM heads WHERE volume = ?1",
+            "SELECT root FROM snapshots WHERE volume = ?1",
+            "SELECT root FROM ro_pins WHERE volume = ?1",
+        ] {
+            let s = self.db.prepare(sql)?;
+            s.bind_str(1, &volume.0)?;
+            while s.step_row()? {
+                stack.push(s.col_digest(0)?);
+            }
+        }
+
+        let mut visited: HashSet<Digest> = HashSet::new();
+        while let Some(digest) = stack.pop() {
+            if !visited.insert(digest) {
+                continue;
+            }
+            let data = self
+                .lookup_node_bytes_in_txn(&digest)?
+                .ok_or(Errno::EIO)?;
+            let ins = self
+                .db
+                .prepare("INSERT OR IGNORE INTO volume_nodes (volume, digest) VALUES (?1, ?2)")?;
+            ins.bind_str(1, &volume.0)?;
+            ins.bind_blob(2, &digest)?;
+            ins.step_done()?;
+            if is_encrypted_envelope(&data) {
+                let env = inspect_outer_envelope_verified(&digest, &data)?;
+                for &(child, _) in &env.outer_edges {
+                    stack.push(child);
+                }
+            }
+        }
+
+        let mark = self
+            .db
+            .prepare("INSERT OR IGNORE INTO indexed_volumes (volume) VALUES (?1)")?;
+        mark.bind_str(1, &volume.0)?;
+        mark.step_done()
+    }
+
+    /// Wave E H5-native: on ordinary (non-restore) encrypted commits, validate that:
+    /// - Only nodes already committed / inherited inside `volume`'s own `volume_nodes` scope
+    ///   (NEVER globally uncommitted `stage_objects` nodes or sibling-volume nodes) may carry an
+    ///   allowed ancestor lineage (`meta.allows_lineage`).
+    /// - Every node not already in `volume_nodes` (whether supplied in `put_nodes` or staged prior
+    ///   to `commit_head`) carries exact `origin_lineage_id == meta.origin_lineage_id` and
+    ///   `key_epoch >= meta.min_write_epoch`, and has all of its `outer_edges` recursively checked.
+    /// - Any missing root or child digest referenced by `outer_edges` is rejected with `EINVAL`.
+    ///
+    /// Returns the newly validated digests reachable from `new_root` so `commit_head` can record
+    /// them into `volume_nodes` after advancing the head.
+    fn validate_commit_nodes_in_txn(
+        &self,
+        volume: &VolumeId,
+        new_root: &Digest,
+        next_enc: Option<&VolumeEncryptionMeta>,
+        put_nodes: &[(Digest, Vec<u8>)],
+    ) -> Result<Vec<Digest>> {
+        let Some(meta) = next_enc else {
+            return Ok(Vec::new());
+        };
+        meta.validate()?;
+        match meta.mode {
+            VolumeEncryptionMode::Encrypted => {
+                self.ensure_volume_nodes_indexed_in_txn(volume)?;
+                let mut supplied: HashMap<Digest, &[u8]> = HashMap::with_capacity(put_nodes.len());
+                for (digest, bytes) in put_nodes {
+                    if let Some(prev) = supplied.insert(*digest, bytes.as_slice())
+                        && prev != bytes.as_slice()
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                let mut visited: HashSet<Digest> = HashSet::new();
+                let mut reachable_new: Vec<Digest> = Vec::new();
+                let validate_pass = |seeds: Vec<Digest>,
+                                     record_reachable: bool,
+                                     visited: &mut HashSet<Digest>,
+                                     reachable_new: &mut Vec<Digest>|
+                 -> Result<()> {
+                    let mut stack = seeds;
+                    while let Some(digest) = stack.pop() {
+                        if !visited.insert(digest) {
+                            continue;
+                        }
+                        if self.is_volume_node_in_txn(volume, &digest)? {
+                            let existing = self
+                                .lookup_node_bytes_in_txn(&digest)?
+                                .ok_or(Errno::EINVAL)?;
+                            if let Some(&sup) = supplied.get(&digest)
+                                && sup != existing.as_slice()
+                            {
+                                return Err(Errno::EINVAL);
+                            }
+                            if !is_encrypted_envelope(&existing) {
+                                return Err(Errno::EINVAL);
+                            }
+                            let existing_env =
+                                inspect_outer_envelope_verified(&digest, &existing)?;
+                            if !meta.allows_lineage(&existing_env.origin_lineage_id) {
+                                return Err(Errno::EINVAL);
+                            }
+                            continue;
+                        }
+                        let sup = supplied.get(&digest).copied();
+                        let stored = self.lookup_node_bytes_in_txn(&digest)?;
+                        let bytes: &[u8] = match (sup, stored.as_deref()) {
+                            (Some(s), Some(e)) => {
+                                if s != e {
+                                    return Err(Errno::EINVAL);
+                                }
+                                s
+                            }
+                            (Some(s), None) => s,
+                            (None, Some(e)) => e,
+                            (None, None) => return Err(Errno::EINVAL),
+                        };
+                        if !is_encrypted_envelope(bytes) {
+                            return Err(Errno::EINVAL);
+                        }
+                        let env = inspect_outer_envelope_verified(&digest, bytes)?;
+                        if env.origin_lineage_id.is_zero()
+                            || env.origin_lineage_id != meta.origin_lineage_id
+                        {
+                            return Err(Errno::EINVAL);
+                        }
+                        if env.key_epoch < meta.min_write_epoch {
+                            return Err(ERRNO_REKEY_REQUIRED);
+                        }
+                        if record_reachable {
+                            reachable_new.push(digest);
+                        }
+                        for &(child, _) in &env.outer_edges {
+                            stack.push(child);
+                        }
+                    }
+                    Ok(())
+                };
+                // Walk reachable graph from `new_root` first so only actually committed nodes are
+                // recorded in `volume_nodes`, then strictly validate any extra nodes in `put_nodes`.
+                validate_pass(vec![*new_root], true, &mut visited, &mut reachable_new)?;
+                let extra_seeds: Vec<Digest> = put_nodes.iter().map(|(d, _)| *d).collect();
+                validate_pass(extra_seeds, false, &mut visited, &mut reachable_new)?;
+                Ok(reachable_new)
+            }
+            VolumeEncryptionMode::PublicUnencrypted => {
+                for (_, bytes) in put_nodes {
+                    if is_encrypted_envelope(bytes) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                Ok(Vec::new())
+            }
+        }
     }
 
     fn put_received_objects(
@@ -852,6 +1238,43 @@ impl NativeSqliteHeadStore {
         Ok(())
     }
 
+    /// Atomically advance a local `Encrypted` volume's persisted `key_epoch` (requiring
+    /// `new_key_epoch >= max(cur.key_epoch + 1, cur.min_write_epoch)` and matching
+    /// `expected_lineage`), clearing `rekey_required` while preserving `ancestor_lineages`.
+    pub fn complete_local_key_rotation(
+        &self,
+        volume: &VolumeId,
+        expected_lineage: LineageId,
+        new_key_epoch: KeyEpoch,
+    ) -> Result<VolumeEncryptionMeta> {
+        self.ensure_format_compatible()?;
+        self.with_txn(|| {
+            let mut meta = self
+                .read_volume_encryption_sync(volume)?
+                .ok_or(Errno::ENOENT)?;
+            meta.validate()?;
+            if meta.mode != VolumeEncryptionMode::Encrypted
+                || meta.origin_lineage_id != expected_lineage
+            {
+                return Err(Errno::EACCES);
+            }
+            let min_next = meta
+                .key_epoch
+                .checked_add(1)
+                .ok_or(Errno::EFBIG)?
+                .max(meta.min_write_epoch);
+            if new_key_epoch < min_next {
+                return Err(Errno::EINVAL);
+            }
+            meta.key_epoch = new_key_epoch;
+            meta.min_write_epoch = new_key_epoch;
+            meta.rekey_required = false;
+            meta.validate()?;
+            self.write_volume_encryption_in_txn(volume, Some(&meta))?;
+            Ok(meta)
+        })
+    }
+
     fn read_head_sync(&self, volume: &VolumeId) -> Result<VolumeHead> {
         self.ensure_format_compatible()?;
         let stmt = self.db.prepare(
@@ -877,6 +1300,7 @@ impl NativeSqliteHeadStore {
                 sec: stmt.col_u64(8),
                 nsec: stmt.col_u32(9),
             },
+            encryption: self.read_volume_encryption_sync(volume)?,
         })
     }
 
@@ -904,7 +1328,82 @@ impl NativeSqliteHeadStore {
     }
 }
 
+fn derive_fork_encryption_meta(
+    src_meta: Option<VolumeEncryptionMeta>,
+    src_root: &Digest,
+    src_root_bytes: &[u8],
+) -> Result<Option<VolumeEncryptionMeta>> {
+    let resolved = match src_meta {
+        Some(m) => m,
+        None if is_encrypted_envelope(src_root_bytes) => {
+            let env = inspect_outer_envelope_verified(src_root, src_root_bytes)?;
+            VolumeEncryptionMeta::encrypted(env.origin_lineage_id, env.key_epoch)?
+        }
+        None => return Ok(None),
+    };
+    resolved.validate()?;
+    match resolved.mode {
+        VolumeEncryptionMode::PublicUnencrypted => Ok(Some(resolved)),
+        VolumeEncryptionMode::Encrypted => {
+            let mut ancestor_lineages = Vec::with_capacity(resolved.ancestor_lineages.len() + 1);
+            ancestor_lineages.push(resolved.origin_lineage_id);
+            for &anc in &resolved.ancestor_lineages {
+                if !ancestor_lineages.contains(&anc) {
+                    ancestor_lineages.push(anc);
+                }
+            }
+            if ancestor_lineages.len() > MAX_ANCESTOR_LINEAGES {
+                return Err(Errno::ENOSPC);
+            }
+            let mut child_lineage = generate_lineage_id()?;
+            while child_lineage == resolved.origin_lineage_id
+                || ancestor_lineages.contains(&child_lineage)
+            {
+                child_lineage = generate_lineage_id()?;
+            }
+            let child = VolumeEncryptionMeta {
+                mode: VolumeEncryptionMode::Encrypted,
+                origin_lineage_id: child_lineage,
+                key_epoch: KEY_EPOCH_INITIAL,
+                min_write_epoch: KEY_EPOCH_INITIAL + 1,
+                rekey_required: true,
+                ancestor_lineages,
+            };
+            child.validate()?;
+            Ok(Some(child))
+        }
+    }
+}
+
 impl HeadStore for NativeSqliteHeadStore {
+    fn adopt_receive_initial_epoch<'a>(
+        &'a self,
+        volume: &'a VolumeId,
+        update: &'a KeyEpochUpdate,
+    ) -> BoxFuture<'a, VolumeEncryptionMeta> {
+        Box::pin(async move {
+            update.validate()?;
+            self.ensure_format_compatible()?;
+            self.with_txn(|| {
+                if self.read_head_sync(volume).is_ok() {
+                    return Err(Errno::EEXIST);
+                }
+                if let Some(existing) = self.read_volume_encryption_sync(volume)? {
+                    if existing.mode == VolumeEncryptionMode::PublicUnencrypted {
+                        return Err(Errno::EINVAL);
+                    }
+                    if !existing.allows_lineage(&update.origin_lineage_id)
+                        || existing.key_epoch < update.new_key_epoch
+                    {
+                        return Err(Errno::EACCES);
+                    }
+                    return Ok(existing);
+                }
+                VolumeEncryptionMeta::encrypted(update.origin_lineage_id, update.new_key_epoch)
+            })
+        })
+    }
+
     fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
         Box::pin(async move { self.db.read_stored_format_version() })
     }
@@ -939,6 +1438,11 @@ impl HeadStore for NativeSqliteHeadStore {
                     s.step_done()?;
                 }
 
+                self.validate_explicit_head_encryption(
+                    &head.root,
+                    initial_nodes,
+                    head.encryption.as_ref(),
+                )?;
                 let ins = self.db.prepare(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
                      parent_volume, ephemeral_if_unmodified, modified, updated_sec, updated_nsec) \
@@ -956,6 +1460,7 @@ impl HeadStore for NativeSqliteHeadStore {
                 ins.bind_u64(10, head.updated_at.sec)?;
                 ins.bind_u64(11, u64::from(head.updated_at.nsec))?;
                 ins.step_done()?;
+                self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
                 Ok(head.clone())
             })
         })
@@ -975,8 +1480,10 @@ impl HeadStore for NativeSqliteHeadStore {
             )?;
             let mut out = Vec::new();
             while stmt.step_row()? {
+                let vol = VolumeId(stmt.col_str(0)?);
+                let encryption = self.read_volume_encryption_sync(&vol)?;
                 out.push(VolumeHead {
-                    volume: VolumeId(stmt.col_str(0)?),
+                    volume: vol,
                     format_version: stmt.col_u32(1),
                     incarnation: stmt.col_u64(2),
                     fence: stmt.col_u64(3),
@@ -989,6 +1496,7 @@ impl HeadStore for NativeSqliteHeadStore {
                         sec: stmt.col_u64(9),
                         nsec: stmt.col_u32(10),
                     },
+                    encryption,
                 });
             }
             Ok(out)
@@ -1076,6 +1584,12 @@ impl HeadStore for NativeSqliteHeadStore {
                             pin.bind_u64(4, u64::from(req.committed_at.nsec))?;
                             pin.step_done()?;
                         }
+                        let next_enc = self.resolve_next_encryption_in_txn(
+                            cur.encryption,
+                            &req.new_root,
+                            &req.put_nodes,
+                            false,
+                        )?;
                         VolumeHead {
                             format_version: COWFS_FORMAT_VERSION,
                             volume: req.volume.clone(),
@@ -1087,12 +1601,19 @@ impl HeadStore for NativeSqliteHeadStore {
                             ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                             modified: true,
                             updated_at: req.committed_at,
+                            encryption: next_enc,
                         }
                     }
                     None => {
                         if self.read_head_sync(&req.volume).is_ok() {
                             return Err(Errno::EEXIST);
                         }
+                        let next_enc = self.resolve_next_encryption_in_txn(
+                            None,
+                            &req.new_root,
+                            &req.put_nodes,
+                            false,
+                        )?;
                         VolumeHead {
                             format_version: COWFS_FORMAT_VERSION,
                             volume: req.volume.clone(),
@@ -1104,6 +1625,7 @@ impl HeadStore for NativeSqliteHeadStore {
                             ephemeral_if_unmodified: false,
                             modified: true,
                             updated_at: req.committed_at,
+                            encryption: next_enc,
                         }
                     }
                 };
@@ -1136,6 +1658,11 @@ impl HeadStore for NativeSqliteHeadStore {
                     ins.bind_u64(8, u64::from(next_head.updated_at.nsec))?;
                     ins.step_done()?;
                 }
+                self.write_volume_encryption_in_txn(
+                    &next_head.volume,
+                    next_head.encryption.as_ref(),
+                )?;
+                self.invalidate_volume_node_index_in_txn(&next_head.volume)?;
 
                 if let Some(ref snap) = req.snapshot_name {
                     let s = self.db.prepare(
@@ -1294,12 +1821,18 @@ impl HeadStore for NativeSqliteHeadStore {
                             let inserted = self.with_txn(|| {
                                 let latest = self.read_head_sync(volume)?;
                                 let check =
-                                    self.db.prepare("SELECT 1 FROM nodes WHERE digest = ?1")?;
+                                    self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
                                 check.bind_blob(1, &latest.root)?;
                                 if !check.step_row()? {
                                     return Err(Errno::ENOENT);
                                 }
+                                let src_root_bytes = check.col_blob(0);
                                 drop(check);
+                                let child_enc = derive_fork_encryption_meta(
+                                    latest.encryption.clone(),
+                                    &latest.root,
+                                    &src_root_bytes,
+                                )?;
                                 let fh = VolumeHead {
                                     format_version: COWFS_FORMAT_VERSION,
                                     volume: fork_vol.clone(),
@@ -1311,6 +1844,7 @@ impl HeadStore for NativeSqliteHeadStore {
                                     ephemeral_if_unmodified: true,
                                     modified: false,
                                     updated_at: latest.updated_at,
+                                    encryption: child_enc,
                                 };
                                 let ins = self.db.prepare(
                                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, \
@@ -1327,6 +1861,10 @@ impl HeadStore for NativeSqliteHeadStore {
                                 ins.bind_u64(8, fh.updated_at.sec)?;
                                 ins.bind_u64(9, u64::from(fh.updated_at.nsec))?;
                                 ins.step_done()?;
+                                self.write_volume_encryption_in_txn(
+                                    &fh.volume,
+                                    fh.encryption.as_ref(),
+                                )?;
                                 Ok(fh)
                             });
                             match inserted {
@@ -1476,7 +2014,25 @@ impl HeadStore for NativeSqliteHeadStore {
                     return Err(Errno::ESTALE);
                 }
 
-                // 3. Insert put_nodes, put_packs, put_blocks.
+                // 3. Resolve & enforce Wave E encryption policy BEFORE inserting any supplied
+                //    nodes/packs/blocks so rejected commits never admit unchecked child nodes.
+                let prev_lineage = cur.encryption.as_ref().map(|m| m.origin_lineage_id);
+                let next_enc = self.resolve_next_encryption_in_txn(
+                    cur.encryption,
+                    &req.new_root,
+                    &req.put_nodes,
+                    true,
+                )?;
+                let lineage_changed =
+                    prev_lineage != next_enc.as_ref().map(|m| m.origin_lineage_id);
+                let newly_committed_nodes = self.validate_commit_nodes_in_txn(
+                    &req.volume,
+                    &req.new_root,
+                    next_enc.as_ref(),
+                    &req.put_nodes,
+                )?;
+
+                // 4. Insert put_nodes, put_packs, put_blocks.
                 for (digest, bytes) in &req.put_nodes {
                     let s = self.db.prepare(
                         "INSERT OR IGNORE INTO nodes (digest, data, created_sec, created_nsec) \
@@ -1528,7 +2084,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     pin.step_done()?;
                 }
 
-                // 4. Advance head atomically.
+                // 5. Advance head atomically (preserving/upgrading Wave E encryption metadata).
                 let next_head = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
                     volume: req.volume.clone(),
@@ -1540,6 +2096,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                     modified: true,
                     updated_at: req.committed_at,
+                    encryption: next_enc,
                 };
                 let upd = self.db.prepare(
                     "UPDATE heads SET epoch = ?1, root = ?2, modified = 1, \
@@ -1551,6 +2108,15 @@ impl HeadStore for NativeSqliteHeadStore {
                 upd.bind_u64(4, u64::from(next_head.updated_at.nsec))?;
                 upd.bind_str(5, &req.volume.0)?;
                 upd.step_done()?;
+                self.write_volume_encryption_in_txn(
+                    &next_head.volume,
+                    next_head.encryption.as_ref(),
+                )?;
+                if lineage_changed {
+                    self.invalidate_volume_node_index_in_txn(&next_head.volume)?;
+                } else if !newly_committed_nodes.is_empty() {
+                    self.record_volume_nodes_in_txn(&next_head.volume, &newly_committed_nodes)?;
+                }
 
                 let head_json = serde_json::to_string(&next_head).map_err(|_| Errno::EIO)?;
                 let rec_ins = self.db.prepare(
@@ -1692,7 +2258,8 @@ impl HeadStore for NativeSqliteHeadStore {
                     .prepare("DELETE FROM snapshots WHERE volume = ?1 AND name = ?2")?;
                 del.bind_str(1, &volume.0)?;
                 del.bind_str(2, name)?;
-                del.step_done()
+                del.step_done()?;
+                self.invalidate_volume_node_index_in_txn(volume)
             })
         })
     }
@@ -1701,12 +2268,46 @@ impl HeadStore for NativeSqliteHeadStore {
         Box::pin(async move {
             self.ensure_format_compatible()?;
             self.with_txn(|| {
-                let check = self.db.prepare("SELECT 1 FROM nodes WHERE digest = ?1")?;
+                // Wave E Round-4b (#6): Only allow forking a committed root belonging to
+                // `req.source_volume` (`snapshots` when `source_snapshot` is set; otherwise
+                // `heads`, `snapshots`, or `ro_pins`). Never allow selecting a globally
+                // uncommitted staged root from `nodes` or another volume's root.
+                let root_authorized = if let Some(ref snap) = req.source_snapshot {
+                    let s = self.db.prepare(
+                        "SELECT 1 FROM snapshots WHERE volume = ?1 AND name = ?2 AND root = ?3",
+                    )?;
+                    s.bind_str(1, &req.source_volume.0)?;
+                    s.bind_str(2, snap)?;
+                    s.bind_blob(3, &req.source_root)?;
+                    s.step_row()?
+                } else {
+                    let s = self.db.prepare(
+                        "SELECT 1 FROM heads WHERE volume = ?1 AND root = ?2 \
+                         UNION ALL \
+                         SELECT 1 FROM snapshots WHERE volume = ?1 AND root = ?2 \
+                         UNION ALL \
+                         SELECT 1 FROM ro_pins WHERE volume = ?1 AND root = ?2 \
+                         LIMIT 1",
+                    )?;
+                    s.bind_str(1, &req.source_volume.0)?;
+                    s.bind_blob(2, &req.source_root)?;
+                    s.step_row()?
+                };
+                if !root_authorized {
+                    return Err(Errno::ENOENT);
+                }
+                let check = self.db.prepare("SELECT data FROM nodes WHERE digest = ?1")?;
                 check.bind_blob(1, &req.source_root)?;
                 if !check.step_row()? {
                     return Err(Errno::ENOENT);
                 }
+                let src_root_bytes = check.col_blob(0);
                 drop(check);
+                let inherited_enc = derive_fork_encryption_meta(
+                    self.read_volume_encryption_sync(&req.source_volume)?,
+                    &req.source_root,
+                    &src_root_bytes,
+                )?;
                 let head = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
                     volume: req.new_volume.clone(),
@@ -1718,6 +2319,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                     modified: false,
                     updated_at: req.created_at,
+                    encryption: inherited_enc,
                 };
                 let ins = self.db.prepare(
                     "INSERT INTO heads (volume, format_version, incarnation, fence, epoch, root, \
@@ -1732,6 +2334,8 @@ impl HeadStore for NativeSqliteHeadStore {
                 ins.bind_u64(6, head.updated_at.sec)?;
                 ins.bind_u64(7, u64::from(head.updated_at.nsec))?;
                 ins.step_done()?;
+                self.write_volume_encryption_in_txn(&head.volume, head.encryption.as_ref())?;
+                self.invalidate_volume_node_index_in_txn(&head.volume)?;
                 Ok(head)
             })
         })
@@ -1816,6 +2420,11 @@ impl HeadStore for NativeSqliteHeadStore {
                     s.step_done()?;
                 }
 
+                self.validate_explicit_head_encryption(
+                    &new_head.root,
+                    initial_nodes,
+                    new_head.encryption.as_ref(),
+                )?;
                 let next_incarnation = cur.incarnation.saturating_add(1);
                 let replaced = VolumeHead {
                     format_version: COWFS_FORMAT_VERSION,
@@ -1828,6 +2437,7 @@ impl HeadStore for NativeSqliteHeadStore {
                     ephemeral_if_unmodified: false,
                     modified: false,
                     updated_at: new_head.updated_at,
+                    encryption: new_head.encryption.clone(),
                 };
                 let upd = self.db.prepare(
                     "UPDATE heads SET format_version = ?1, incarnation = ?2, fence = 1, \
@@ -1841,6 +2451,11 @@ impl HeadStore for NativeSqliteHeadStore {
                 upd.bind_u64(5, u64::from(replaced.updated_at.nsec))?;
                 upd.bind_str(6, &replaced.volume.0)?;
                 upd.step_done()?;
+                self.write_volume_encryption_in_txn(
+                    &replaced.volume,
+                    replaced.encryption.as_ref(),
+                )?;
+                self.invalidate_volume_node_index_in_txn(&replaced.volume)?;
                 Ok(replaced)
             });
             drop(lease);
@@ -2037,6 +2652,11 @@ impl HeadStore for NativeSqliteHeadStore {
                 }
                 drop(sn);
                 for d in &dead_nodes {
+                    let del_vn = self
+                        .db
+                        .prepare("DELETE FROM volume_nodes WHERE digest = ?1")?;
+                    del_vn.bind_blob(1, d)?;
+                    del_vn.step_done()?;
                     let del = self.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
                     del.bind_blob(1, d)?;
                     del.step_done()?;
@@ -2222,7 +2842,7 @@ impl PackStore for NativePackStore {
             if let Some(err) = self.fail_next_write.take() {
                 return Err(err);
             }
-            if digest_to_hex(&sha256(bytes)) != pack_id.0 {
+            if digest_to_hex(&sha384(bytes)) != pack_id.0 {
                 return Err(Errno::EINVAL);
             }
             let trailer = decode_pack_trailer(bytes)?;
@@ -2233,13 +2853,13 @@ impl PackStore for NativePackStore {
                 entry_count: trailer.entries.len() as u32,
                 created_at: Timespec { sec: 0, nsec: 0 },
             };
-            // Verify full length + SHA-256 before reusing an existing file on disk so a corrupt or
+            // Verify full length + SHA-384 before reusing an existing file on disk so a corrupt or
             // truncated file is atomically replaced rather than indexed. Always complete the
             // pack-directory durability barrier on reuse so a retry after a post-rename `sync_dir`
             // failure cannot acknowledge an unsynced directory entry (`KERNEL2-P2-12`).
             if let Ok(existing) = fs::read(&final_path)
                 && existing.len() == bytes.len()
-                && digest_to_hex(&sha256(&existing)) == pack_id.0
+                && digest_to_hex(&sha384(&existing)) == pack_id.0
             {
                 self.sync_packs_dir()?;
                 return Ok(meta);
@@ -2445,11 +3065,11 @@ mod tests {
         let tmp = StateDir::new();
         let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
         let ps = NativePackStore::open(&tmp.0).unwrap();
-        for invalid in ["../escape", "a/b", "a\0b", &"AA".repeat(32)] {
+        for invalid in ["../escape", "a/b", "a\0b", &"AA".repeat(48), &"aa".repeat(32)] {
             assert_eq!(ps.pack_path(&PackId(invalid.to_owned())), Err(Errno::EIO));
             hs.db.exec("DELETE FROM blocks; DELETE FROM packs").unwrap();
             for sql in [
-                "INSERT INTO blocks VALUES(zeroblob(32),CAST(?1 AS TEXT),0,1,1,0)",
+                "INSERT INTO blocks VALUES(zeroblob(48),CAST(?1 AS TEXT),0,1,1,0)",
                 "INSERT INTO packs VALUES(CAST(?1 AS TEXT),1,1,0,0)",
             ] {
                 let stmt = hs.db.prepare(sql).unwrap();
@@ -2457,7 +3077,7 @@ mod tests {
                 stmt.step_done().unwrap();
             }
             assert_eq!(
-                vfs::now_or_never(hs.lookup_block(&[0; 32])).unwrap(),
+                vfs::now_or_never(hs.lookup_block(&cowtree::CasDigest::ZERO)).unwrap(),
                 Err(Errno::EIO)
             );
             assert_eq!(
@@ -2473,7 +3093,7 @@ mod tests {
         let ps = NativePackStore::open(&tmp.0).unwrap();
         let mut builder = cowtree::PackBuilder::new();
         builder
-            .push(cowtree::sha256(b"durable-retry-payload"), b"durable-retry-payload")
+            .push(cowtree::sha384(b"durable-retry-payload"), b"durable-retry-payload")
             .unwrap();
         let pack = builder.finish().unwrap().pop().unwrap();
 
@@ -2500,5 +3120,804 @@ mod tests {
             .unwrap();
         assert_eq!(meta.pack_id, pack.pack_id);
         assert_eq!(ps.sync_dir_calls(), 1);
+    }
+
+    #[test]
+    fn sqlite_persists_volume_encryption_meta_across_reopen_fork_and_reformat() {
+        vfs::now_or_never(async {
+            let tmp = StateDir::new();
+            let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+            let ps = NativePackStore::open(&tmp.0).unwrap();
+            let now = Timespec { sec: 100, nsec: 0 };
+
+            let lin1 = cowtree::generate_lineage_id().unwrap();
+            let dek1 = cowtree::VolumeDek::generate().unwrap();
+            let mut kr1 = cowtree::LineageKeyring::new();
+            kr1.insert(lin1, 1, dek1).unwrap();
+            let enc1 = cowtree::VolumeCryptoContext::encrypted_rw(lin1, 1, std::sync::Arc::new(kr1))
+                .unwrap();
+
+            let vol = VolumeId("enc-sqlite".into());
+            let created = crate::CowFs::format_volume_with_crypto(
+                &hs,
+                &ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&enc1),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                created.encryption.as_ref().map(|m| (m.mode, m.origin_lineage_id, m.key_epoch)),
+                Some((VolumeEncryptionMode::Encrypted, lin1, 1))
+            );
+            drop(hs);
+
+            // Reopen SQLite store: `read_head` and `list_volumes` return persisted encryption meta!
+            let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+            let reread = hs.read_head(&vol).await.unwrap();
+            assert_eq!(reread.encryption, created.encryption);
+            let listed = hs.list_volumes().await.unwrap();
+            assert_eq!(listed[0].encryption, created.encryption);
+
+            // Fork of an Encrypted volume mints a fresh CSPRNG lineage, moves parent into
+            // `ancestor_lineages`, and enforces `key_epoch = 1, min_write_epoch = 2, rekey_required = true`
+            // (Wave E H5-native, matching `storage_do.rs`).
+            let forked_id = VolumeId("enc-sqlite-fork".into());
+            let forked = hs
+                .fork_volume(&ForkRequest {
+                    source_volume: vol.clone(),
+                    source_snapshot: None,
+                    source_root: reread.root,
+                    new_volume: forked_id.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            let fork_meta = forked.encryption.clone().expect("forked encrypted meta");
+            assert_eq!(fork_meta.mode, VolumeEncryptionMode::Encrypted);
+            assert_ne!(fork_meta.origin_lineage_id, lin1);
+            assert!(!fork_meta.origin_lineage_id.is_zero());
+            assert_eq!(fork_meta.key_epoch, KEY_EPOCH_INITIAL);
+            assert_eq!(fork_meta.min_write_epoch, KEY_EPOCH_INITIAL + 1);
+            assert!(fork_meta.rekey_required);
+            assert_eq!(fork_meta.ancestor_lineages, vec![lin1]);
+            assert_eq!(
+                hs.read_head(&forked_id).await.unwrap().encryption,
+                Some(fork_meta.clone())
+            );
+
+            // Grandchild fork chains ancestor lineages `[fork_lin, lin1]` with another fresh lineage.
+            let grand_id = VolumeId("enc-sqlite-grandfork".into());
+            let grand = hs
+                .fork_volume(&ForkRequest {
+                    source_volume: forked_id.clone(),
+                    source_snapshot: None,
+                    source_root: forked.root,
+                    new_volume: grand_id.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            let grand_meta = grand.encryption.expect("grandchild encrypted meta");
+            assert_ne!(grand_meta.origin_lineage_id, lin1);
+            assert_ne!(grand_meta.origin_lineage_id, fork_meta.origin_lineage_id);
+            assert_eq!(
+                grand_meta.ancestor_lineages,
+                vec![fork_meta.origin_lineage_id, lin1]
+            );
+            assert_eq!(grand_meta.key_epoch, 1);
+            assert_eq!(grand_meta.min_write_epoch, 2);
+            assert!(grand_meta.rekey_required);
+
+            // Forked child refuses commits under parent lineage DEK (EACCES) and under child epoch 1
+            // before rekey (ERRNO_REKEY_REQUIRED / ESTALE).
+            let fork_lease = hs
+                .acquire_writer(&forked_id, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let (parent_root_head, parent_root_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes_with_crypto(
+                    forked_id.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    None,
+                    Some(&enc1),
+                )
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x51; 16],
+                    volume: forked_id.clone(),
+                    expected_incarnation: fork_lease.incarnation,
+                    expected_fence: fork_lease.fence,
+                    expected_epoch: fork_lease.epoch,
+                    new_root: parent_root_head.root,
+                    put_nodes: parent_root_nodes,
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EACCES
+            );
+            let child_dek1 = cowtree::VolumeDek::generate().unwrap();
+            let mut ckr1 = cowtree::LineageKeyring::new();
+            ckr1.insert(fork_meta.origin_lineage_id, 1, child_dek1).unwrap();
+            let child_enc1 = cowtree::VolumeCryptoContext::encrypted_rw(
+                fork_meta.origin_lineage_id,
+                1,
+                std::sync::Arc::new(ckr1),
+            )
+            .unwrap();
+            let (ce1_head, ce1_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes_with_crypto(
+                    forked_id.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    None,
+                    Some(&child_enc1),
+                )
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x52; 16],
+                    volume: forked_id.clone(),
+                    expected_incarnation: fork_lease.incarnation,
+                    expected_fence: fork_lease.fence,
+                    expected_epoch: fork_lease.epoch,
+                    new_root: ce1_head.root,
+                    put_nodes: ce1_nodes,
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                ERRNO_REKEY_REQUIRED
+            );
+            // Completing local key rotation to epoch 2 clears `rekey_required` while keeping parent ancestor.
+            let rotated = hs
+                .complete_local_key_rotation(&forked_id, fork_meta.origin_lineage_id, 2)
+                .unwrap();
+            assert_eq!(rotated.key_epoch, 2);
+            assert_eq!(rotated.min_write_epoch, 2);
+            assert!(!rotated.rekey_required);
+            assert_eq!(rotated.ancestor_lineages, vec![lin1]);
+            hs.release_writer(fork_lease).await.unwrap();
+
+            // `WriterMode::ForkOnBusy` also isolates the ephemeral fork with a fresh lineage + rekey_required.
+            let busy_holder = hs
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let busy_fork = hs
+                .acquire_writer(&vol, WriterMode::ForkOnBusy)
+                .await
+                .unwrap();
+            let busy_meta = busy_fork.head.encryption.clone().expect("busy fork meta");
+            assert_ne!(busy_meta.origin_lineage_id, lin1);
+            assert_eq!(busy_meta.ancestor_lineages, vec![lin1]);
+            assert_eq!(busy_meta.key_epoch, 1);
+            assert_eq!(busy_meta.min_write_epoch, 2);
+            assert!(busy_meta.rekey_required);
+            hs.release_writer(busy_fork).await.unwrap();
+            hs.release_writer(busy_holder).await.unwrap();
+
+            // Ancestor lineage list capped at MAX_ANCESTOR_LINEAGES (`ENOSPC`).
+            let capped_meta = VolumeEncryptionMeta {
+                mode: VolumeEncryptionMode::Encrypted,
+                origin_lineage_id: LineageId([0xaa; 16]),
+                key_epoch: 1,
+                min_write_epoch: 1,
+                rekey_required: false,
+                ancestor_lineages: (1..=MAX_ANCESTOR_LINEAGES)
+                    .map(|i| {
+                        let mut b = [0u8; 16];
+                        b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                        LineageId(b)
+                    })
+                    .collect(),
+            };
+            assert_eq!(
+                derive_fork_encryption_meta(Some(capped_meta), &reread.root, &[]).unwrap_err(),
+                Errno::ENOSPC
+            );
+
+            // Plaintext commit onto an Encrypted volume is rejected with EACCES.
+            let lease = hs
+                .acquire_writer(&vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let (plain_head, plain_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes(
+                    vol.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                )
+                .unwrap();
+            let bad_commit = CommitRequest {
+                op_id: [0x55; 16],
+                volume: vol.clone(),
+                expected_incarnation: lease.incarnation,
+                expected_fence: lease.fence,
+                expected_epoch: lease.epoch,
+                new_root: plain_head.root,
+                put_nodes: plain_nodes,
+                put_packs: vec![],
+                put_blocks: vec![],
+                committed_at: now,
+            };
+            assert_eq!(hs.commit_head(&bad_commit).await.unwrap_err(), Errno::EACCES);
+
+            // Reformat updates persisted encryption metadata atomically.
+            let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+            let (pub_head, pub_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes_with_crypto(
+                    vol.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    None,
+                    Some(&pub_ctx),
+                )
+                .unwrap();
+            let reformatted = hs
+                .reformat_volume_with_lease(lease, &pub_head, &pub_nodes)
+                .await
+                .unwrap();
+            assert_eq!(
+                reformatted.encryption.as_ref().map(|m| m.mode),
+                Some(VolumeEncryptionMode::PublicUnencrypted)
+            );
+            assert_eq!(
+                hs.read_head(&vol).await.unwrap().encryption.as_ref().map(|m| m.mode),
+                Some(VolumeEncryptionMode::PublicUnencrypted)
+            );
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn h5_native_commit_enforces_child_node_lineage_after_fork() {
+        vfs::now_or_never(async {
+            let tmp = StateDir::new();
+            let hs = NativeSqliteHeadStore::open(&tmp.0).unwrap();
+            let now = Timespec { sec: 500, nsec: 0 };
+
+            let parent_lin = generate_lineage_id().unwrap();
+            let parent_dek = cowtree::VolumeDek::generate().unwrap();
+            let mut pkr = cowtree::LineageKeyring::new();
+            pkr.insert(parent_lin, 1, parent_dek.clone()).unwrap();
+            let parent_enc = cowtree::VolumeCryptoContext::encrypted_rw(
+                parent_lin,
+                1,
+                std::sync::Arc::new(pkr),
+            )
+            .unwrap();
+
+            let parent_vol = VolumeId("h5-parent".into());
+            let (parent_head, parent_nodes) =
+                crate::CowFs::<NativeSqliteHeadStore, NativePackStore>::build_initial_volume_nodes_with_crypto(
+                    parent_vol.clone(),
+                    0,
+                    0,
+                    0o755,
+                    now,
+                    None,
+                    Some(&parent_enc),
+                )
+                .unwrap();
+            let inherited_leaf_digest = parent_nodes
+                .iter()
+                .find(|(d, _)| *d != parent_head.root)
+                .map(|(d, _)| *d)
+                .expect("parent subvol leaf node");
+            hs.create_volume(&parent_head, &parent_nodes).await.unwrap();
+
+            // Fork parent -> child and rotate child to its fresh lineage at epoch 2.
+            let child_vol = VolumeId("h5-child".into());
+            let forked = hs
+                .fork_volume(&ForkRequest {
+                    source_volume: parent_vol.clone(),
+                    source_snapshot: None,
+                    source_root: parent_head.root,
+                    new_volume: child_vol.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap();
+            let child_lin = forked.encryption.as_ref().unwrap().origin_lineage_id;
+            assert_ne!(child_lin, parent_lin);
+            hs.complete_local_key_rotation(&child_vol, child_lin, 2)
+                .unwrap();
+
+            let child_dek = cowtree::VolumeDek::generate().unwrap();
+            let mut ckr = cowtree::LineageKeyring::new();
+            ckr.insert(parent_lin, 1, parent_dek.clone()).unwrap();
+            ckr.insert(child_lin, 2, child_dek).unwrap();
+            let child_enc = cowtree::VolumeCryptoContext::encrypted_rw(
+                child_lin,
+                2,
+                std::sync::Arc::new(ckr),
+            )
+            .unwrap();
+
+            // (a) Referencing the ALREADY-STORED inherited ancestor leaf node via `outer_edges`
+            //     from a new child root (`child_lin`, epoch 2) MUST succeed.
+            let mk_root = |leaf: Digest, next_ino: u64, generation: u64| {
+                let mut subvols = std::collections::BTreeMap::new();
+                subvols.insert("@".to_string(), leaf);
+                cowtree::RootObject {
+                    format_version: COWFS_FORMAT_VERSION,
+                    features: 0,
+                    volume_uuid: child_vol.0.clone(),
+                    subvols,
+                    next_ino,
+                    generation,
+                    parent_root: None,
+                    allocated_bytes: 0,
+                    inode_count: 1,
+                }
+            };
+            let mut subvol_levels = std::collections::BTreeMap::new();
+            subvol_levels.insert("@".to_string(), 0u8);
+            let reuse_root_obj = mk_root(inherited_leaf_digest, 2, 1);
+            let (reuse_root_digest, reuse_root_bytes) = child_enc
+                .encode_root_with_levels(&reuse_root_obj, &subvol_levels)
+                .unwrap();
+            let lease = hs
+                .acquire_writer(&child_vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let committed = hs
+                .commit_head(&CommitRequest {
+                    op_id: [0x61; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: lease.epoch,
+                    new_root: reuse_root_digest,
+                    put_nodes: vec![(reuse_root_digest, reuse_root_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap();
+            assert_eq!(committed.root, reuse_root_digest);
+            assert_eq!(committed.epoch, 1);
+
+            // (b) Uploading a BRAND-NEW child node carrying the ancestor's `origin_lineage_id`
+            //     (`parent_lin`) alongside a valid `child_lin` epoch-2 root MUST fail with EINVAL
+            //     and MUST NOT persist the smuggled node in `nodes`.
+            let (forged_anc_digest, forged_anc_bytes) = parent_enc
+                .encode_node(&cowtree::Node::empty_leaf())
+                .unwrap();
+            assert!(hs.get_node(&forged_anc_digest).await.is_err());
+            let bad_root_obj = mk_root(forged_anc_digest, 3, 2);
+            let (bad_root_digest, bad_root_bytes) = child_enc
+                .encode_root_with_levels(&bad_root_obj, &subvol_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x62; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: bad_root_digest,
+                    put_nodes: vec![
+                        (forged_anc_digest, forged_anc_bytes),
+                        (bad_root_digest, bad_root_bytes.clone()),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(
+                hs.get_node(&forged_anc_digest).await.unwrap_err(),
+                Errno::ENOENT
+            );
+            assert_eq!(hs.read_head(&child_vol).await.unwrap().root, reuse_root_digest);
+
+            // (c) Uploading a BRAND-NEW child node carrying a foreign unrelated lineage also fails
+            //     with EINVAL, even at epoch 2.
+            let foreign_lin = generate_lineage_id().unwrap();
+            let foreign_dek = cowtree::VolumeDek::generate().unwrap();
+            let mut fkr = cowtree::LineageKeyring::new();
+            fkr.insert(foreign_lin, 2, foreign_dek).unwrap();
+            let foreign_enc = cowtree::VolumeCryptoContext::encrypted_rw(
+                foreign_lin,
+                2,
+                std::sync::Arc::new(fkr),
+            )
+            .unwrap();
+            let (foreign_digest, foreign_bytes) = foreign_enc
+                .encode_node(&cowtree::Node::empty_leaf())
+                .unwrap();
+            let (froot_digest, froot_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(foreign_digest, 4, 2), &subvol_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x63; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: froot_digest,
+                    put_nodes: vec![
+                        (foreign_digest, foreign_bytes),
+                        (froot_digest, froot_bytes),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(hs.get_node(&foreign_digest).await.unwrap_err(), Errno::ENOENT);
+
+            // (d) Uploading a BRAND-NEW plaintext child node under an encrypted root fails EINVAL.
+            let (plain_digest, plain_bytes) = cowtree::Node::empty_leaf().encode().unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x64; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: bad_root_digest,
+                    put_nodes: vec![
+                        (plain_digest, plain_bytes),
+                        (bad_root_digest, bad_root_bytes),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(hs.get_node(&plain_digest).await.unwrap_err(), Errno::ENOENT);
+
+            // (e) H5-native Round 4: globally uncommitted ancestor node staged via `stage_objects`
+            //     (e.g., from a sibling volume's in-flight write) MUST NOT count as an inherited
+            //     ancestor node — rejected with EINVAL both when referenced solely via `outer_edges`
+            //     and when re-supplied in `put_nodes`.
+            let (staged_anc_digest, staged_anc_bytes) = parent_enc
+                .encode_node(&cowtree::Node::Leaf {
+                    entries: vec![cowtree::LeafEntry {
+                        key: cowtree::TreeKey::inode_item(99),
+                        value: b"sibling-staged-ancestor".to_vec(),
+                    }],
+                })
+                .unwrap();
+            hs.stage_objects(
+                &[(staged_anc_digest, staged_anc_bytes.clone())],
+                &[],
+                &[],
+                now,
+            )
+            .await
+            .unwrap();
+            let (sroot_digest, sroot_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(staged_anc_digest, 5, 2), &subvol_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x65; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: sroot_digest,
+                    put_nodes: vec![(sroot_digest, sroot_bytes.clone())],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x66; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: sroot_digest,
+                    put_nodes: vec![
+                        (staged_anc_digest, staged_anc_bytes.clone()),
+                        (sroot_digest, sroot_bytes.clone()),
+                    ],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(hs.get_node(&sroot_digest).await.unwrap_err(), Errno::ENOENT);
+
+            // (f) Even a node committed on `parent_vol` AFTER `child_vol` forked is outside
+            //     `child_vol`'s inherited scope and MUST be rejected with EINVAL.
+            let parent_lease = hs
+                .acquire_writer(&parent_vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let mut p_subvols = std::collections::BTreeMap::new();
+            p_subvols.insert("@".to_string(), staged_anc_digest);
+            let p_next_root = cowtree::RootObject {
+                format_version: COWFS_FORMAT_VERSION,
+                features: 0,
+                volume_uuid: parent_vol.0.clone(),
+                subvols: p_subvols,
+                next_ino: 100,
+                generation: 2,
+                parent_root: None,
+                allocated_bytes: 0,
+                inode_count: 2,
+            };
+            let (p_next_digest, p_next_bytes) = parent_enc
+                .encode_root_with_levels(&p_next_root, &subvol_levels)
+                .unwrap();
+            hs.commit_head(&CommitRequest {
+                op_id: [0x67; 16],
+                volume: parent_vol.clone(),
+                expected_incarnation: parent_lease.incarnation,
+                expected_fence: parent_lease.fence,
+                expected_epoch: parent_lease.epoch,
+                new_root: p_next_digest,
+                put_nodes: vec![(p_next_digest, p_next_bytes)],
+                put_packs: vec![],
+                put_blocks: vec![],
+                committed_at: now,
+            })
+            .await
+            .unwrap();
+            hs.release_writer(parent_lease).await.unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x68; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: sroot_digest,
+                    put_nodes: vec![(sroot_digest, sroot_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+
+            // (g) Missing child digest referenced by `outer_edges` (neither in `put_nodes` nor in
+            //     committed `volume_nodes`) MUST be rejected with EINVAL.
+            let missing_child = Digest::from_slice(&[0xee; 48]).unwrap();
+            assert_eq!(hs.get_node(&missing_child).await.unwrap_err(), Errno::ENOENT);
+            let (mroot_digest, mroot_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(missing_child, 6, 2), &subvol_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x69; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: mroot_digest,
+                    put_nodes: vec![(mroot_digest, mroot_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            assert_eq!(hs.get_node(&mroot_digest).await.unwrap_err(), Errno::ENOENT);
+
+            // (h) Multi-hop staged write (streaming `stage_objects` pattern): a staged `child_lin`
+            //     epoch-2 internal node referencing a staged `parent_lin` leaf is rejected with
+            //     EINVAL, while one referencing the truly inherited committed `parent_lin` leaf
+            //     succeeds.
+            let mut int_levels = std::collections::BTreeMap::new();
+            int_levels.insert("@".to_string(), 1u8);
+            let (bad_int_dig, bad_int_bytes) = child_enc
+                .encode_node(&cowtree::Node::Internal {
+                    level: 1,
+                    entries: vec![cowtree::InternalEntry {
+                        key: cowtree::TreeKey::inode_item(1),
+                        child: staged_anc_digest,
+                    }],
+                })
+                .unwrap();
+            hs.stage_objects(&[(bad_int_dig, bad_int_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+            let (bi_root_dig, bi_root_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(bad_int_dig, 7, 2), &int_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x6a; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: bi_root_dig,
+                    put_nodes: vec![(bi_root_dig, bi_root_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EINVAL
+            );
+            let (ok_int_dig, ok_int_bytes) = child_enc
+                .encode_node(&cowtree::Node::Internal {
+                    level: 1,
+                    entries: vec![cowtree::InternalEntry {
+                        key: cowtree::TreeKey::inode_item(1),
+                        child: inherited_leaf_digest,
+                    }],
+                })
+                .unwrap();
+            hs.stage_objects(&[(ok_int_dig, ok_int_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+            let (oi_root_dig, oi_root_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(ok_int_dig, 8, 2), &int_levels)
+                .unwrap();
+            let committed2 = hs
+                .commit_head(&CommitRequest {
+                    op_id: [0x6b; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease.incarnation,
+                    expected_fence: lease.fence,
+                    expected_epoch: committed.epoch,
+                    new_root: oi_root_dig,
+                    put_nodes: vec![(oi_root_dig, oi_root_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap();
+            assert_eq!(committed2.root, oi_root_dig);
+
+            hs.release_writer(lease).await.unwrap();
+
+            // Wave E Round-4b (#6a): `fork_volume` MUST reject selecting a globally uncommitted
+            // staged root sitting in `nodes` (and also reject a root belonging to a sibling volume
+            // or a mismatched `source_snapshot` name).
+            let (staged_only_dig, staged_only_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(ok_int_dig, 9, 2), &int_levels)
+                .unwrap();
+            hs.stage_objects(&[(staged_only_dig, staged_only_bytes)], &[], &[], now)
+                .await
+                .unwrap();
+            assert_eq!(
+                hs.fork_volume(&ForkRequest {
+                    source_volume: child_vol.clone(),
+                    source_snapshot: None,
+                    source_root: staged_only_dig,
+                    new_volume: VolumeId("h5-bad-staged-fork".into()),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::ENOENT,
+                "fork_volume must reject uncommitted staged root"
+            );
+            assert_eq!(
+                hs.fork_volume(&ForkRequest {
+                    source_volume: parent_vol.clone(),
+                    source_snapshot: None,
+                    source_root: committed2.root,
+                    new_volume: VolumeId("h5-bad-sibling-fork".into()),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::ENOENT,
+                "fork_volume must reject root owned only by a different volume"
+            );
+            assert_eq!(
+                hs.fork_volume(&ForkRequest {
+                    source_volume: child_vol.clone(),
+                    source_snapshot: Some("nonexistent-snap".into()),
+                    source_root: committed2.root,
+                    new_volume: VolumeId("h5-bad-snap-fork".into()),
+                    ephemeral_if_unmodified: false,
+                    created_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::ENOENT
+            );
+
+            // Wave E Round-4b (#6b): `ensure_volume_nodes_indexed_in_txn` MUST fail closed with
+            // `Errno::EIO` (without marking `indexed_volumes`) if a committed descendant is missing!
+            hs.with_txn(|| {
+                hs.invalidate_volume_node_index_in_txn(&child_vol)?;
+                let del = hs.db.prepare("DELETE FROM nodes WHERE digest = ?1")?;
+                del.bind_blob(1, &inherited_leaf_digest)?;
+                del.step_done()
+            })
+            .unwrap();
+            let lease2 = hs
+                .acquire_writer(&child_vol, WriterMode::Exclusive)
+                .await
+                .unwrap();
+            let (next_root_dig, next_root_bytes) = child_enc
+                .encode_root_with_levels(&mk_root(ok_int_dig, 10, 2), &int_levels)
+                .unwrap();
+            assert_eq!(
+                hs.commit_head(&CommitRequest {
+                    op_id: [0x6c; 16],
+                    volume: child_vol.clone(),
+                    expected_incarnation: lease2.incarnation,
+                    expected_fence: lease2.fence,
+                    expected_epoch: committed2.epoch,
+                    new_root: next_root_dig,
+                    put_nodes: vec![(next_root_dig, next_root_bytes)],
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now,
+                })
+                .await
+                .unwrap_err(),
+                Errno::EIO,
+                "missing descendant during volume_nodes indexing must fail closed with EIO"
+            );
+            let is_indexed = hs
+                .with_txn(|| {
+                    let s = hs
+                        .db
+                        .prepare("SELECT 1 FROM indexed_volumes WHERE volume = ?1")?;
+                    s.bind_str(1, &child_vol.0)?;
+                    s.step_row()
+                })
+                .unwrap();
+            assert!(
+                !is_indexed,
+                "failed indexing must roll back and NOT mark volume indexed"
+            );
+        })
+        .unwrap();
     }
 }

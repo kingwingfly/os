@@ -321,6 +321,7 @@ record!(BindSurface {
     socket_fd: u32
 });
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientReq {
@@ -447,6 +448,7 @@ pub enum ClientReq {
         control: SessionEventOp,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientEvent {
@@ -576,6 +578,7 @@ pub enum ClientEvent {
         event_json: String,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum InputEvent {
@@ -742,6 +745,7 @@ pub enum DisplayEvent {
         height: u32,
     },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SeatEvent {
@@ -749,6 +753,7 @@ pub enum SeatEvent {
     Display(DisplayEvent),
     ClientGone { pid: u32 },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DisplayCmd {
@@ -960,11 +965,11 @@ mod tests {
         let raw = br#"{"html":"","css":"","js":""}"#;
         let source = DocumentSource {
             bundle_path: SAMPLE_BUNDLE.into(),
-            expected_sha256: sha256_hex(raw),
+            expected_sha384: sha384_hex(raw),
         };
         assert_eq!(
-            verify_document(&source, raw).unwrap().script_sha256,
-            sha256_hex(b"")
+            verify_document(&source, raw).unwrap().script_sha384,
+            sha384_hex(b"")
         );
         assert_eq!(verify_document(&source, b"changed"), Err(Errno::EIO));
         assert_eq!(
@@ -1314,6 +1319,13 @@ mod tests {
                         attached_devices: vec![],
                         context: None,
                         boot_pref: None,
+                        user_id: Some("u-0123456789abcdef0123456789abcdef".into()),
+                        key_version: Some(1),
+                        keyless: false,
+                        vault_unlocked: true,
+                        strict_volatile: false,
+                        vault_status_error: Some("stored key slot corrupted".into()),
+                        vault_status_code: Some("vault_storage_integrity_error".into()),
                     },
                     notice: None,
                 },
@@ -1336,6 +1348,61 @@ mod tests {
         assert!(
             serde_json::from_str::<AccountPortalAction>(r#"{"action":"status","extra":1}"#)
                 .is_err()
+        );
+        let sa_act: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"create_sa_key","org_slug":"default","sa_id":"ci","label":"deploy"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sa_act,
+            AccountPortalAction::CreateSaKey {
+                org_slug: "default".into(),
+                sa_id: "ci".into(),
+                label: Some("deploy".into()),
+                expires_at: None,
+            }
+        );
+        assert!(PortalRequest::Account { action: sa_act }.is_mutating());
+        let fin_act: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"finalize_sa_key","key_request_id":"req-1","committed":true,"kid":"kid-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fin_act,
+            AccountPortalAction::FinalizeSaKey {
+                key_request_id: "req-1".into(),
+                committed: true,
+                kid: "kid-1".into(),
+                error: None,
+            }
+        );
+        assert!(!PortalRequest::Account { action: fin_act }.is_mutating());
+        let gen_out: AccountPortalOutcome = serde_json::from_str(
+            r#"{"status":"sa_key_generated","key_request_id":"req-1","kid":"kid-1","public_jwk_json":"{}","kem_public_key_b64":"AAAA"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            gen_out,
+            AccountPortalOutcome::SaKeyGenerated {
+                key_request_id: "req-1".into(),
+                kid: "kid-1".into(),
+                public_jwk_json: "{}".into(),
+                kem_public_key_b64: "AAAA".into(),
+            }
+        );
+        let vault_act: AccountPortalAction =
+            serde_json::from_str(r#"{"action":"vault_action","op":"lock"}"#).unwrap();
+        assert_eq!(
+            vault_act,
+            AccountPortalAction::VaultAction {
+                op: "lock".into(),
+                enabled: None,
+                password: None,
+                new_password: None,
+                recovery_key: None,
+                username: None,
+                user_id: None,
+            }
         );
         assert!(
             serde_json::from_str::<DesktopPortalAction>(

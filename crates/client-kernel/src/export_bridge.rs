@@ -566,6 +566,7 @@ impl Kernel {
                     Some(kernel::accounts::hash_password(password, random_bytes()?))
                 };
                 let mut account = None;
+                let mut exporter_key_id = None;
                 if transports.iter().any(|t| *t != TransportKind::Ipc) {
                     let registration = json!({
                         "op": "publish", "publisher_pid": publisher_pid, "owner_uid": root.cred().identity.id, "id": id, "name": name, "expires_at": expires_at,
@@ -577,7 +578,15 @@ impl Kernel {
                         None => Err(Errno::ENOTCONN),
                     };
                     match registered {
-                        Ok(r) if r["id"] == id => account = Some(from_value(r["uid"].clone())?),
+                        Ok(r) if r["id"] == id => {
+                            let kid = r["exporter_key_id"]
+                                .as_str()
+                                .filter(|k| valid_key_id_hex(k))
+                                .ok_or(Errno::EACCES)?
+                                .to_owned();
+                            account = Some(from_value(r["uid"].clone())?);
+                            exporter_key_id = Some(kid);
+                        }
                         Err(Errno::EACCES | Errno::ENOTCONN | Errno::ENODEV | Errno::ETIMEDOUT)
                             if default_routes =>
                         {
@@ -620,7 +629,10 @@ impl Kernel {
                         password_sockets: RefCell::default(),
                     }),
                 );
-                value(transports)
+                value(abi::export_ctl::ExportPublishResult {
+                    transports,
+                    exporter_key_id,
+                })
             }
             ExportDirCall::AdmitLocal { id, socket_fd } => {
                 let e = bridge.binding(&id, unit, fd, &root)?;
@@ -707,15 +719,177 @@ struct RelayClaim {
     rule: ExportRule,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PeerAuthMode {
+    Pinned,
+    Sas,
+}
+
+/// Exact peer principal authenticated during the `pqc-tunnel` handshake (either
+/// via out-of-band ML-DSA-87 pin lookup or explicit owner SAS confirmation
+/// displaying that principal). Must strictly match `/admit`'s returned claim so
+/// an active relay cannot swap one verified mounter into another account's ACLs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthenticatedPeerBinding {
+    pub expected_peer_uid: u32,
+    pub expected_mounter_id: String,
+    pub expected_peer_user: Option<String>,
+    pub peer_key_id_hex: String,
+    pub auth_mode: PeerAuthMode,
+    /// Explicitly bound trusted cloud UID from the owner's pin configuration
+    /// (required when `auth_mode == PeerAuthMode::Pinned`; never sourced from an
+    /// unverified relay announcement).
+    pub pinned_uid: Option<u32>,
+    pub sas_fingerprint: Option<String>,
+    pub sas_confirmed_uid: Option<u32>,
+}
+
 /// An admission ticket comes from the private publisher listener. The worker
-/// independently redeems it at the authenticated relay. Port data cannot
-/// supply a peer identity or a password verdict.
+/// independently redeems it at the authenticated relay strictly AFTER the
+/// `pqc-tunnel` `ClientFinished` handshake verifies, the peer ML-DSA-87
+/// identity is pinned or explicitly SAS-confirmed, and (for password-protected
+/// exports) the in-tunnel mutual `PSK_PROOF`/`PSK_ACK` exchange completes.
+/// Port data cannot supply a peer identity or a password verdict.
 pub struct RemotePort {
     pub export_id: String,
     pub session: String,
     pub ticket: String,
     pub transport: TransportKind,
+    pub authenticated_peer: AuthenticatedPeerBinding,
     pub port: JsValue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortMessagePolicy {
+    /// Explicit local same-host IPC MessagePort (never relay or WebRTC).
+    ExplicitLocalIpc,
+    /// Negotiated remote tunnel port (`pqc-tunnel` over WebRTC or relay).
+    NegotiatedRemote,
+}
+
+impl PortMessagePolicy {
+    fn for_transport(transport: TransportKind) -> Self {
+        match transport {
+            TransportKind::Ipc => Self::ExplicitLocalIpc,
+            TransportKind::P2p | TransportKind::Relay => Self::NegotiatedRemote,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PortMessageAction {
+    BinaryFrame,
+    JsonMessage,
+    Closed,
+    Reject(Errno),
+    Ignore,
+}
+
+fn classify_port_message(policy: PortMessagePolicy, kind: Option<&str>) -> PortMessageAction {
+    match kind {
+        Some("frame") => PortMessageAction::BinaryFrame,
+        Some("message") => match policy {
+            PortMessagePolicy::ExplicitLocalIpc => PortMessageAction::JsonMessage,
+            PortMessagePolicy::NegotiatedRemote => PortMessageAction::Reject(Errno::EACCES),
+        },
+        Some("send") => PortMessageAction::Reject(Errno::EACCES),
+        Some("closed") => PortMessageAction::Closed,
+        _ => PortMessageAction::Ignore,
+    }
+}
+
+fn valid_key_id_hex(value: &str) -> bool {
+    value.len() == 96 && value.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_mounter_endpoint_uid(mounter_id: &str) -> Option<u32> {
+    let rest = mounter_id.strip_prefix("mounter:")?;
+    let (uid_str, principal_part) = rest.split_once(':')?;
+    if principal_part.contains(':') || uid_str.is_empty() {
+        return None;
+    }
+    if uid_str.len() > 1 && uid_str.starts_with('0') {
+        return None;
+    }
+    if !uid_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let uid: u32 = uid_str.parse().ok()?;
+    if uid >= kernel::accounts::RELAY_ID_BASE {
+        return None;
+    }
+    Some(uid)
+}
+
+fn validate_authenticated_peer_binding(binding: &AuthenticatedPeerBinding) -> Result<()> {
+    if binding.expected_peer_uid >= kernel::accounts::RELAY_ID_BASE
+        || !valid_key_id_hex(&binding.peer_key_id_hex)
+        || parse_mounter_endpoint_uid(&binding.expected_mounter_id)
+            != Some(binding.expected_peer_uid)
+    {
+        return Err(Errno::EACCES);
+    }
+    if let Some(user) = binding.expected_peer_user.as_deref()
+        && (user.is_empty() || user.len() > 128)
+    {
+        return Err(Errno::EACCES);
+    }
+    if binding.auth_mode == PeerAuthMode::Pinned
+        && binding.pinned_uid != Some(binding.expected_peer_uid)
+    {
+        return Err(Errno::EACCES);
+    }
+    if binding.auth_mode == PeerAuthMode::Sas {
+        if binding.sas_confirmed_uid != Some(binding.expected_peer_uid) {
+            return Err(Errno::EACCES);
+        }
+        if !binding
+            .sas_fingerprint
+            .as_deref()
+            .is_some_and(|fp| !fp.is_empty())
+        {
+            return Err(Errno::EACCES);
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_remote_claim(
+    claim: &RelayClaim,
+    expected_export_id: &str,
+    expected_session: &str,
+    expected_transport: TransportKind,
+    expected_publisher_account: Option<u32>,
+    expected_password_auth: bool,
+    authenticated_peer: &AuthenticatedPeerBinding,
+    revoked: bool,
+) -> Result<()> {
+    validate_authenticated_peer_binding(authenticated_peer)?;
+    if revoked
+        || expected_transport == TransportKind::Ipc
+        || claim.export_id != expected_export_id
+        || claim.session != expected_session
+        || claim.transport != expected_transport
+        || expected_publisher_account != Some(claim.publisher_account)
+        || claim.password_auth != expected_password_auth
+        || claim.peer_identity.uid >= kernel::accounts::RELAY_ID_BASE
+        || claim.peer_identity.uid != authenticated_peer.expected_peer_uid
+    {
+        return Err(Errno::EACCES);
+    }
+    if authenticated_peer.auth_mode == PeerAuthMode::Pinned
+        && authenticated_peer.pinned_uid != Some(claim.peer_identity.uid)
+    {
+        return Err(Errno::EACCES);
+    }
+    if authenticated_peer.auth_mode == PeerAuthMode::Sas
+        && authenticated_peer.sas_confirmed_uid != Some(claim.peer_identity.uid)
+    {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
 }
 
 impl ExportBridge {
@@ -726,25 +900,37 @@ impl ExportBridge {
         relay: &Function,
         socket_op: &Function,
     ) -> Result<()> {
+        if remote.transport == TransportKind::Ipc {
+            return Err(Errno::EACCES);
+        }
+        validate_authenticated_peer_binding(&remote.authenticated_peer)?;
         let e = self
             .exports
             .borrow()
             .get(&remote.export_id)
             .cloned()
             .ok_or(Errno::ESTALE)?;
+        if crate::now_ms() >= e.expires_at {
+            return Err(Errno::ESTALE);
+        }
         let revoked = self.relay_revocation();
+        if revoked.get() {
+            return Err(Errno::EACCES);
+        }
         let admission = json!({
             "op": "admit", "id": remote.export_id, "session": remote.session, "ticket": remote.ticket,
         });
         let claim: RelayClaim = from_value(js_call(relay, admission).await?)?;
-        if revoked.get()
-            || claim.export_id != remote.export_id
-            || claim.session != remote.session
-            || claim.transport != remote.transport
-            || e.publisher_account != Some(claim.publisher_account)
-        {
-            return Err(Errno::EACCES);
-        }
+        validate_remote_claim(
+            &claim,
+            &remote.export_id,
+            &remote.session,
+            remote.transport,
+            e.publisher_account,
+            e.password_hash.is_some(),
+            &remote.authenticated_peer,
+            revoked.get(),
+        )?;
 
         let header = self.mint(
             &remote.export_id,
@@ -761,6 +947,7 @@ impl ExportBridge {
             op: socket_op.clone(),
             pid: proxy,
         };
+        let policy = PortMessagePolicy::for_transport(remote.transport);
         let setup = async {
             let (a, b) = sock.pair().await?;
             let handed = sock.handoff(b, &header).await;
@@ -772,7 +959,7 @@ impl ExportBridge {
             let bridge = self.clone();
             let cap = header.cap.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let _ = pump_port(&sock, a, &remote.port, header.expires_at, &revoked).await;
+                let _ = pump_port(&sock, a, &remote.port, header.expires_at, &revoked, policy).await;
                 sock.close(a).await;
                 bridge.remove_cap(&cap).await;
             });
@@ -970,6 +1157,7 @@ async fn pump_port(
     port: &JsValue,
     expires: u64,
     revoked: &Cell<bool>,
+    policy: PortMessagePolicy,
 ) -> Result<()> {
     const QUEUE_LIMIT: usize = (OSFS_MAX_FRAME_BYTES + 4) * OSFS_MAX_INFLIGHT;
     let queue = Rc::new(RefCell::new(VecDeque::<u8>::new()));
@@ -985,8 +1173,8 @@ async fn pump_port(
             let kind = Reflect::get(&data, &"type".into())
                 .ok()
                 .and_then(|v| v.as_string());
-            match kind.as_deref() {
-                Some("frame") => {
+            match classify_port_message(policy, kind.as_deref()) {
+                PortMessageAction::BinaryFrame => {
                     let bytes = Reflect::get(&data, &"bytes".into()).unwrap_or_default();
                     if !bytes.is_instance_of::<js_sys::ArrayBuffer>()
                         && !bytes.is_instance_of::<Uint8Array>()
@@ -1002,7 +1190,7 @@ async fn pump_port(
                     }
                     queue.borrow_mut().extend(a.to_vec());
                 }
-                Some("message") => {
+                PortMessageAction::JsonMessage => {
                     let msg = Reflect::get(&data, &"message".into()).unwrap_or_default();
                     let parsed = js_sys::JSON::stringify(&msg)
                         .ok()
@@ -1016,8 +1204,9 @@ async fn pump_port(
                         terminal.set(Some(Errno::EIO));
                     }
                 }
-                Some("closed") => terminal.set(Some(js_errno(data))),
-                _ => {}
+                PortMessageAction::Reject(errno) => terminal.set(Some(errno)),
+                PortMessageAction::Closed => terminal.set(Some(js_errno(data))),
+                PortMessageAction::Ignore => {}
             }
         }
     }) as Box<dyn FnMut(JsValue)>);
@@ -1274,8 +1463,11 @@ impl ExportBridge {
     }
 }
 
-/// Receiver for a negotiated WebRTC, relay or cross-tab stream. The host
-/// transfers the port from connectExportTransport().takePort() before any RPC.
+/// Receiver for a negotiated WebRTC, relay, or explicit cross-tab binary stream.
+/// The host transfers the port from `connectExportTransport().takePort()` before
+/// any RPC. Plaintext `{ type: "message" }` JSON fallback is strictly rejected
+/// (`EACCES`) on negotiated remote tunnel ports; binary `{ type: "frame" }`
+/// framing is mandatory.
 pub async fn connect_share_port(
     revoked: Rc<Cell<bool>>,
     proxy: u32,
@@ -1294,7 +1486,15 @@ pub async fn connect_share_port(
     let (a, b) = socket.pair().await?;
     let pump = socket.clone();
     wasm_bindgen_futures::spawn_local(async move {
-        let _ = pump_port(&pump, a, &port, expires_at, &revoked).await;
+        let _ = pump_port(
+            &pump,
+            a,
+            &port,
+            expires_at,
+            &revoked,
+            PortMessagePolicy::NegotiatedRemote,
+        )
+        .await;
         pump.close(a).await;
     });
     mount_stream(socket, b, rule, expires_at).await
@@ -1533,6 +1733,340 @@ mod tests {
                 export_impersonate: true
             }),
             Err(Errno::EPERM)
+        );
+    }
+
+    #[test]
+    fn negotiated_remote_ports_reject_plaintext_json_message_fallback() {
+        for transport in [TransportKind::Relay, TransportKind::P2p] {
+            let policy = PortMessagePolicy::for_transport(transport);
+            assert_eq!(policy, PortMessagePolicy::NegotiatedRemote);
+            assert_eq!(
+                classify_port_message(policy, Some("message")),
+                PortMessageAction::Reject(Errno::EACCES)
+            );
+            assert_eq!(
+                classify_port_message(policy, Some("send")),
+                PortMessageAction::Reject(Errno::EACCES)
+            );
+            assert_eq!(
+                classify_port_message(policy, Some("frame")),
+                PortMessageAction::BinaryFrame
+            );
+            assert_eq!(
+                classify_port_message(policy, Some("closed")),
+                PortMessageAction::Closed
+            );
+            assert_eq!(
+                classify_port_message(policy, Some("transport")),
+                PortMessageAction::Ignore
+            );
+            assert_eq!(
+                classify_port_message(policy, Some("rekey")),
+                PortMessageAction::Ignore
+            );
+        }
+
+        let ipc_policy = PortMessagePolicy::for_transport(TransportKind::Ipc);
+        assert_eq!(ipc_policy, PortMessagePolicy::ExplicitLocalIpc);
+        assert_eq!(
+            classify_port_message(ipc_policy, Some("message")),
+            PortMessageAction::JsonMessage
+        );
+        assert_eq!(
+            classify_port_message(ipc_policy, Some("send")),
+            PortMessageAction::Reject(Errno::EACCES)
+        );
+    }
+
+    #[test]
+    fn validate_remote_claim_enforces_transport_account_password_and_principal_binding() {
+        let valid_kid = "0123456789abcdef".repeat(6);
+        let pinned_peer = AuthenticatedPeerBinding {
+            expected_peer_uid: 88,
+            expected_mounter_id: format!("mounter:88:{}", "b".repeat(64)),
+            expected_peer_user: None,
+            peer_key_id_hex: valid_kid.clone(),
+            auth_mode: PeerAuthMode::Pinned,
+            pinned_uid: Some(88),
+            sas_fingerprint: None,
+            sas_confirmed_uid: None,
+        };
+        let base = RelayClaim {
+            export_id: "00000000-0000-0000-0000-000000000001".into(),
+            session: "00000000-0000-0000-0000-000000000002".into(),
+            transport: TransportKind::Relay,
+            publisher_account: 77,
+            peer_identity: PeerIdentity {
+                uid: 88,
+                gid: 88,
+                groups: vec![],
+            },
+            password_auth: false,
+            expires_at: 999_999,
+            rule: ExportRule {
+                writable: false,
+                execute: false,
+            },
+        };
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &pinned_peer,
+                false,
+            ),
+            Ok(())
+        );
+        // B1: Pinned principal UID mismatch vs `/admit` claim UID MUST fail closed with EACCES.
+        let swapped_claim = RelayClaim {
+            export_id: base.export_id.clone(),
+            session: base.session.clone(),
+            peer_identity: PeerIdentity {
+                uid: 42,
+                gid: 42,
+                groups: vec![],
+            },
+            ..base
+        };
+        assert_eq!(
+            validate_remote_claim(
+                &swapped_claim,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &pinned_peer,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        // B1: Mismatched mounter_id UID, malformed key ID, or overflow UID fails closed with EACCES.
+        let mut bad_mounter = pinned_peer.clone();
+        bad_mounter.expected_mounter_id = format!("mounter:42:{}", "b".repeat(64));
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &bad_mounter,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        let mut bad_kid = pinned_peer.clone();
+        bad_kid.peer_key_id_hex = "ABCD".repeat(24);
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &bad_kid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        // B1: Pinned mode without an explicit trusted `pinned_uid` (or with mismatched `pinned_uid`)
+        // MUST fail closed with EACCES so a key-only pin can never adopt a relay-announced UID.
+        let mut missing_pinned_uid = pinned_peer.clone();
+        missing_pinned_uid.pinned_uid = None;
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &missing_pinned_uid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        let mut wrong_pinned_uid = pinned_peer.clone();
+        wrong_pinned_uid.pinned_uid = Some(42);
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &wrong_pinned_uid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        // B1: SAS-confirmed mounts must carry both fingerprint and matching confirmed UID.
+        let sas_peer = AuthenticatedPeerBinding {
+            expected_peer_uid: 88,
+            expected_mounter_id: "mounter:88:".into(),
+            expected_peer_user: Some("alice".into()),
+            peer_key_id_hex: valid_kid,
+            auth_mode: PeerAuthMode::Sas,
+            pinned_uid: None,
+            sas_fingerprint: Some("ABCD-EF01-2345-6789-ABCD-EF01".into()),
+            sas_confirmed_uid: Some(88),
+        };
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &sas_peer,
+                false,
+            ),
+            Ok(())
+        );
+        let mut sas_missing_uid = sas_peer.clone();
+        sas_missing_uid.sas_confirmed_uid = None;
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &sas_missing_uid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        let mut sas_wrong_uid = sas_peer.clone();
+        sas_wrong_uid.sas_confirmed_uid = Some(99);
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &sas_wrong_uid,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        let mut sas_empty_fp = sas_peer.clone();
+        sas_empty_fp.sas_fingerprint = Some(String::new());
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &sas_empty_fp,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        // Relay flipping password_auth on an ACL-only export MUST fail closed with EACCES.
+        let mut forged_pw = RelayClaim {
+            password_auth: true,
+            export_id: base.export_id.clone(),
+            session: base.session.clone(),
+            peer_identity: base.peer_identity.clone(),
+            ..base
+        };
+        assert_eq!(
+            validate_remote_claim(
+                &forged_pw,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &pinned_peer,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        // Matching password-protected export succeeds.
+        assert_eq!(
+            validate_remote_claim(
+                &forged_pw,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                true,
+                &pinned_peer,
+                false,
+            ),
+            Ok(())
+        );
+        // Revoked relay credential or IPC transport MUST fail closed with EACCES.
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(77),
+                false,
+                &pinned_peer,
+                true,
+            ),
+            Err(Errno::EACCES)
+        );
+        forged_pw.transport = TransportKind::Ipc;
+        assert_eq!(
+            validate_remote_claim(
+                &forged_pw,
+                &base.export_id,
+                &base.session,
+                TransportKind::Ipc,
+                Some(77),
+                true,
+                &pinned_peer,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        // Wrong publisher account or mismatched transport fails closed with EACCES.
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::Relay,
+                Some(99),
+                false,
+                &pinned_peer,
+                false,
+            ),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            validate_remote_claim(
+                &base,
+                &base.export_id,
+                &base.session,
+                TransportKind::P2p,
+                Some(77),
+                false,
+                &pinned_peer,
+                false,
+            ),
+            Err(Errno::EACCES)
         );
     }
 }

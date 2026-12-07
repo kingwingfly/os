@@ -12,6 +12,7 @@ export const BOOT_PROFILE_STORE = 'profile';
 export const BOOT_PROFILE_KEY = 'default';
 export const BOOT_PROFILE_VERSION = 1;
 
+const HEX96 = /^[a-f0-9]{96}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 const VALID_WRITER_MODES = new Set(['fork_on_busy', 'exclusive']);
 const VALID_USERS = new Set(['user', 'root']);
@@ -116,8 +117,16 @@ export function validateBootProfile(input) {
     throw new Error(`Invalid default_user: ${defaultUser}`);
   }
   const generation = input.generation ?? null;
-  if (generation !== null && (typeof generation !== 'string' || !HEX64.test(generation))) {
-    throw new Error('Invalid pinned Release v2 generation digest.');
+  if (generation !== null) {
+    if (typeof generation === 'string' && HEX64.test(generation)) {
+      throw Object.assign(
+        new Error('Legacy pre-PQC pinned generation (SHA-256) detected in boot profile. Reset legacy profile in Stage 0 recovery.'),
+        { errno: 'EPROTONOSUPPORT', legacyProfile: true, legacyReason: 'legacy_pinned_generation' },
+      );
+    }
+    if (typeof generation !== 'string' || !HEX96.test(generation)) {
+      throw new Error('Invalid pinned Release v3 generation digest.');
+    }
   }
   const recovery = Boolean(input.recovery);
 
@@ -340,8 +349,62 @@ export function createBootProfileStore(options = {}) {
     });
   }
 
+  async function resetLegacyGeneration() {
+    const db = await openProfileDb(idbFactory, dbName);
+    try {
+      let next;
+      await new Promise((resolve, reject) => {
+        const tx = openStrictWriteTransaction(db, BOOT_PROFILE_STORE);
+        const store = tx.objectStore(BOOT_PROFILE_STORE);
+        const getReq = store.get(BOOT_PROFILE_KEY);
+        getReq.onsuccess = () => {
+          try {
+            const raw = getReq.result;
+            if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+              const candidate = structuredClone(raw);
+              candidate.version = BOOT_PROFILE_VERSION;
+              candidate.generation = null;
+              candidate.recovery = false;
+              try {
+                next = validateBootProfile(candidate);
+              } catch {
+                next = defaultBootProfile();
+              }
+            } else {
+              next = defaultBootProfile();
+            }
+            store.put(next, BOOT_PROFILE_KEY);
+          } catch (err) {
+            reject(err);
+            try { tx.abort(); } catch {}
+          }
+        };
+        getReq.onerror = () => reject(getReq.error ?? new Error('Failed to read boot profile for legacy reset.'));
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to reset legacy boot profile.'));
+        tx.onabort = () => reject(tx.error ?? new Error('Legacy boot profile reset aborted.'));
+      });
+      return next;
+    } finally {
+      db.close();
+    }
+  }
+
   async function reset() {
-    return save(defaultBootProfile());
+    const db = await openProfileDb(idbFactory, dbName);
+    try {
+      const fresh = defaultBootProfile();
+      await new Promise((resolve, reject) => {
+        const tx = openStrictWriteTransaction(db, BOOT_PROFILE_STORE);
+        tx.objectStore(BOOT_PROFILE_STORE).put(fresh, BOOT_PROFILE_KEY);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error ?? new Error('Failed to reset boot profile.'));
+        tx.onabort = () => reject(tx.error ?? new Error('Boot profile reset aborted.'));
+      });
+      return fresh;
+    } finally {
+      db.close();
+    }
   }
 
   return {
@@ -356,6 +419,7 @@ export function createBootProfileStore(options = {}) {
     setDefaultUser,
     setGeneration,
     setRecovery,
+    resetLegacyGeneration,
     reset,
   };
 }

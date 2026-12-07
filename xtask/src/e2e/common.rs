@@ -5,16 +5,26 @@
 use crate::cdp::{
     Browser, BrowserContext, CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result,
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signer, SigningKey};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use os_image::{
-    Detached, Image, Release, SIGNING_DOMAIN_IMAGE_V2, SIGNING_DOMAIN_RELEASE_V2, Trust, digest,
-    hex, signing_message,
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Image, Release, SIGNING_DOMAIN_IMAGE_V3,
+    SIGNING_DOMAIN_KERNEL_V3, SIGNING_DOMAIN_RELEASE_V3, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust,
+    TrustKeyEntry, key_id_hex, mldsa87_public_key_from_seed, sign_mldsa87, slh_dsa_keygen,
+    slh_dsa_public_key_from_secret,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha384};
+use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const READY: Duration = Duration::from_secs(60);
@@ -47,8 +57,39 @@ impl SuiteContext<'_> {
         Ok(client)
     }
 
+    pub fn bootstrap_secret(&self) -> Result<String> {
+        bootstrap_secret(self.repo_root)
+    }
+
     pub fn root_password(&self) -> Result<String> {
-        root_password(self.repo_root)
+        root_password_for_url(self.repo_root, self.base_url)
+    }
+
+    pub fn login_root(&self, client: &mut HttpClient) -> Result<HttpResponse> {
+        let bs = self.bootstrap_secret()?;
+        let pw = self.root_password()?;
+        api_login_root_in_dir(client, &bs, &pw, Some(self.repo_root))
+    }
+
+    pub fn ensure_root_bootstrapped(&self) -> Result<()> {
+        let mut client = self.http_client()?;
+        if let Ok(status_resp) = client.get("/api/cloud-auth/status", &[])
+            && status_resp.ok()
+            && let Ok(status_json) = status_resp.json()
+            && status_json["root_bootstrapped"].as_bool() == Some(false)
+        {
+            let bs = self.bootstrap_secret()?;
+            let pw = self.root_password()?;
+            let boot = api_bootstrap_root_in_dir(&mut client, &bs, &pw, Some(self.repo_root))?;
+            if !boot.ok() && boot.status() != 409 {
+                return Err(CdpError::Message(format!(
+                    "root bootstrap failed ({}): {}",
+                    boot.status(),
+                    boot.text()
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -505,22 +546,318 @@ pub fn cloud_status(page: &Page<'_>) -> Result<Value> {
     page.evaluate_async("window.os.cloudStatus()")
 }
 
+pub const ROOT_USER_ID: &str = "u-root-0000000000000000000000000000";
+
+pub fn random_user_id() -> Result<String> {
+    let rand = pqc_auth::UserSecretBundle::generate()
+        .map_err(|e| CdpError::Message(format!("generate random user_id: {e}")))?;
+    let mut out = String::with_capacity(34);
+    out.push_str("u-");
+    for byte in &rand.ml_dsa_87_seed[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    Ok(out)
+}
+
+/// Check whether an HTTP(S) base URL targets loopback local dev (`127.0.0.1`, `localhost`, or `[::1]`).
+pub fn is_loopback_base_url(base_url: &str) -> bool {
+    let Some(rest) = base_url
+        .strip_prefix("http://")
+        .or_else(|| base_url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    if let Some(ipv6_rest) = authority.strip_prefix('[') {
+        let Some((host, tail)) = ipv6_rest.split_once(']') else {
+            return false;
+        };
+        if !tail.is_empty() && !tail.starts_with(':') {
+            return false;
+        }
+        return host.eq_ignore_ascii_case("::1");
+    }
+    let host = authority.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+fn write_secret_file_exclusive(path: &Path, secret: &str) -> std::io::Result<()> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(secret.trim().as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+fn persist_loopback_recovery_key(dir: &Path, recovery_key: &str) -> Result<PathBuf> {
+    let primary = dir.join(".local-recovery-key");
+    match write_secret_file_exclusive(&primary, recovery_key) {
+        Ok(()) => return Ok(primary),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => {
+            return Err(CdpError::Message(format!(
+                "failed to durably write root recovery key {}: {e}",
+                primary.display()
+            )));
+        }
+    }
+    let fallback = dir.join(format!(".local-recovery-key.{}", unique_suffix()));
+    write_secret_file_exclusive(&fallback, recovery_key).map_err(|e| {
+        CdpError::Message(format!(
+            "failed to durably write root recovery key {}: {e}",
+            fallback.display()
+        ))
+    })?;
+    Ok(fallback)
+}
+
+fn attach_enrollment_recovery_salt(payload: &mut Value, enrolled: &pqc_auth::EnrollmentOutput) {
+    if let Ok(enrolled_json) = serde_json::to_value(enrolled)
+        && let Some(salt) = enrolled_json
+            .get("recovery_salt_b64")
+            .and_then(Value::as_str)
+        && !salt.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("recovery_salt_b64".into(), Value::String(salt.to_owned()));
+    }
+}
+
+pub fn api_bootstrap_root_in_dir(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+    repo_root: Option<&Path>,
+) -> Result<HttpResponse> {
+    if bootstrap_secret.is_empty() || root_password.is_empty() {
+        return Err(CdpError::Message(
+            "api_bootstrap_root requires non-empty bootstrap_secret and root_password".into(),
+        ));
+    }
+    if bootstrap_secret == root_password {
+        return Err(CdpError::Message(
+            "Codex B2: root_password must differ from deployment bootstrap_secret".into(),
+        ));
+    }
+    let origin = client.origin();
+    let loopback = is_loopback_base_url(&origin);
+    let explicit_recovery_out = std::env::var("OS_E2E_RECOVERY_OUT")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+
+    // Codex New High 2: NEVER silently discard the one-time root recovery key when bootstrapping
+    // an unbootstrapped persistent/remote store!
+    if !loopback && explicit_recovery_out.is_none() {
+        let already_bootstrapped = client
+            .get("/api/cloud-auth/status", &[])
+            .ok()
+            .filter(|r| r.ok())
+            .and_then(|r| r.json().ok())
+            .and_then(|v| v["root_bootstrapped"].as_bool());
+        if already_bootstrapped != Some(true) {
+            return Err(CdpError::Message(format!(
+                "refusing to bootstrap unbootstrapped non-loopback target '{origin}' without durable recovery key storage; bootstrap root manually or set OS_E2E_RECOVERY_OUT=<path>"
+            )));
+        }
+    }
+
+    let enrolled = pqc_auth::generate_enrollment(ROOT_USER_ID, root_password)
+        .map_err(|e| CdpError::Message(format!("pqc_auth root enrollment failed: {e}")))?;
+
+    // Write & fsync the generated recovery key (`0o600 O_EXCL`) BEFORE sending POST /bootstrap-root!
+    let written_recovery_path: Option<PathBuf> = if let Some(out_path) = explicit_recovery_out {
+        let p = PathBuf::from(out_path);
+        write_secret_file_exclusive(&p, &enrolled.recovery_key_display).map_err(|e| {
+            CdpError::Message(format!(
+                "failed to durably write root recovery key to {}: {e}",
+                p.display()
+            ))
+        })?;
+        Some(p)
+    } else if loopback {
+        let dir = repo_root
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok())
+            .ok_or_else(|| {
+                CdpError::Message(
+                    "could not determine directory to persist .local-recovery-key".into(),
+                )
+            })?;
+        Some(persist_loopback_recovery_key(&dir, &enrolled.recovery_key_display)?)
+    } else {
+        None
+    };
+
+    let mut payload = json!({
+        "bootstrap_secret": bootstrap_secret,
+        "user_id": ROOT_USER_ID,
+        "kdf": enrolled.kdf_params,
+        "auth_pk_b64": enrolled.auth_pk_b64,
+        "recovery_pk_b64": enrolled.recovery_pk_b64,
+        "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": enrolled.pw_wrapped_keys,
+        "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
+    });
+    attach_enrollment_recovery_salt(&mut payload, &enrolled);
+
+    let resp = client.post_json(
+        "/api/cloud-auth/bootstrap-root",
+        &[("Origin", &origin)],
+        &payload,
+    )?;
+    // ONLY remove the pre-fsynced recovery key if the server explicitly returned a 4xx rejection
+    // proving root was NOT bootstrapped (e.g., 409 already bootstrapped or 401 bad secret).
+    if (400..500).contains(&resp.status())
+        && let Some(ref p) = written_recovery_path
+    {
+        let _ = fs::remove_file(p);
+    }
+    Ok(resp)
+}
+
+pub fn api_bootstrap_root(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+) -> Result<HttpResponse> {
+    api_bootstrap_root_in_dir(client, bootstrap_secret, root_password, None)
+}
+
+pub fn api_register_user_with_enrollment(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+    create_home: bool,
+) -> Result<(HttpResponse, pqc_auth::EnrollmentOutput)> {
+    let origin = client.origin();
+    let user_id = random_user_id()?;
+    let enrolled = pqc_auth::generate_enrollment(&user_id, password)
+        .map_err(|e| CdpError::Message(format!("pqc_auth enrollment failed: {e}")))?;
+    let mut payload = json!({
+        "username": username,
+        "user_id": user_id,
+        "kdf": enrolled.kdf_params,
+        "auth_pk_b64": enrolled.auth_pk_b64,
+        "recovery_pk_b64": enrolled.recovery_pk_b64,
+        "ml_kem_1024_pk_b64": enrolled.ml_kem_1024_pk_b64,
+        "ml_dsa_87_pk_b64": enrolled.ml_dsa_87_pk_b64,
+        "pw_wrapped_keys": enrolled.pw_wrapped_keys,
+        "recovery_wrapped_keys": enrolled.recovery_wrapped_keys,
+        "create_home": create_home,
+    });
+    attach_enrollment_recovery_salt(&mut payload, &enrolled);
+    let resp = client.post_json("/api/cloud-auth/register", &[("Origin", &origin)], &payload)?;
+    Ok((resp, enrolled))
+}
+
 pub fn api_register_user(
     client: &mut HttpClient,
     username: &str,
     password: &str,
     create_home: bool,
 ) -> Result<HttpResponse> {
+    Ok(api_register_user_with_enrollment(client, username, password, create_home)?.0)
+}
+
+pub fn api_login_with_opts(
+    client: &mut HttpClient,
+    username: &str,
+    password: &str,
+    sudo: bool,
+    switch: bool,
+) -> Result<HttpResponse> {
     let origin = client.origin();
-    client.post_json(
-        "/api/cloud-auth/register",
-        &[("Origin", &origin)],
-        &json!({
+    let challenge_body = if sudo {
+        json!({
             "username": username,
-            "password": password,
-            "create_home": create_home,
-        }),
-    )
+            "purpose": "reauth",
+            "action": "sudo",
+        })
+    } else {
+        json!({
+            "username": username,
+            "purpose": "login",
+        })
+    };
+    let challenge_resp = client.post_json(
+        "/api/cloud-auth/challenge",
+        &[("Origin", &origin)],
+        &challenge_body,
+    )?;
+    if !challenge_resp.ok() {
+        return Ok(challenge_resp);
+    }
+    let ch: Value = challenge_resp.json()?;
+    let user_id = ch["user_id"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("challenge missing user_id: {ch}")))?;
+    let challenge_id = ch["challenge_id"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("challenge missing challenge_id: {ch}")))?;
+    let nonce_b64 = ch["nonce_b64"]
+        .as_str()
+        .ok_or_else(|| CdpError::Message(format!("challenge missing nonce_b64: {ch}")))?;
+    let kdf: pqc_auth::KdfParams = serde_json::from_value(ch["kdf"].clone())
+        .map_err(|e| CdpError::Message(format!("challenge invalid kdf: {e} ({ch})")))?;
+    let nonce = URL_SAFE_NO_PAD
+        .decode(nonce_b64)
+        .map_err(|e| CdpError::Message(format!("challenge invalid nonce_b64: {e}")))?;
+
+    let keys = pqc_auth::derive_password_keys(password, user_id, &kdf)
+        .map_err(|e| CdpError::Message(format!("pqc_auth derive_password_keys failed: {e}")))?;
+    let sig = if sudo {
+        let empty_sha384: [u8; 48] = Sha384::digest(b"").into();
+        pqc_auth::sign_reauth_challenge(
+            &keys.auth_sign_seed,
+            &origin,
+            user_id,
+            "sudo",
+            challenge_id,
+            &nonce,
+            &empty_sha384,
+        )
+        .map_err(|e| CdpError::Message(format!("pqc_auth sign_reauth_challenge failed: {e}")))?
+    } else {
+        pqc_auth::sign_login_challenge(
+            &keys.auth_sign_seed,
+            &origin,
+            user_id,
+            challenge_id,
+            &nonce,
+        )
+        .map_err(|e| CdpError::Message(format!("pqc_auth sign_login_challenge failed: {e}")))?
+    };
+
+    let mut payload = json!({
+        "username": username,
+        "challenge_id": challenge_id,
+        "signature_b64": URL_SAFE_NO_PAD.encode(&sig),
+    });
+    if sudo {
+        payload["sudo"] = json!(true);
+    }
+    if switch {
+        payload["switch"] = json!(true);
+    }
+    client.post_json("/api/cloud-auth/login", &[("Origin", &origin)], &payload)
 }
 
 pub fn api_login(
@@ -528,19 +865,67 @@ pub fn api_login(
     username: &str,
     password: &str,
 ) -> Result<HttpResponse> {
-    let origin = client.origin();
-    client.post_json(
-        "/api/cloud-auth/login",
-        &[("Origin", &origin)],
-        &json!({
-            "username": username,
-            "password": password,
-        }),
-    )
+    api_login_with_opts(client, username, password, false, false)
 }
 
-pub fn api_login_root(client: &mut HttpClient, password: &str) -> Result<HttpResponse> {
-    api_login(client, "root", password)
+pub fn api_login_root_in_dir(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+    repo_root: Option<&Path>,
+) -> Result<HttpResponse> {
+    if let Ok(status_resp) = client.get("/api/cloud-auth/status", &[])
+        && status_resp.ok()
+        && let Ok(status_json) = status_resp.json()
+        && status_json["root_bootstrapped"].as_bool() == Some(false)
+    {
+        let boot_resp =
+            api_bootstrap_root_in_dir(client, bootstrap_secret, root_password, repo_root)?;
+        if boot_resp.status() != 409 {
+            return Ok(boot_resp);
+        }
+    }
+    api_login(client, "root", root_password)
+}
+
+pub fn api_login_root(
+    client: &mut HttpClient,
+    bootstrap_secret: &str,
+    root_password: &str,
+) -> Result<HttpResponse> {
+    api_login_root_in_dir(client, bootstrap_secret, root_password, None)
+}
+
+/// Perform PQC challenge-response login inside a browser page (`/` or `/login`)
+/// using `window.os.pqcCloudLogin` or `window.osGreeter.pqcCloudLogin` (auto-bootstrapping
+/// root if needed; never posts raw passwords to `/api/cloud-auth/login`).
+pub fn browser_cloud_login(page: &Page<'_>, username: &str, password: &str) -> Result<Value> {
+    page.wait_for(
+        READY,
+        POLL,
+        "Boolean(window.os?.pqcCloudLogin || window.osGreeter?.pqcCloudLogin)",
+    )?;
+    let ip = format!("e2e-browser-{}", unique_suffix());
+    page.evaluate_async(&format!(
+        r#"(async () => {{
+            const fn = window.os?.pqcCloudLogin || window.osGreeter?.pqcCloudLogin;
+            if (typeof fn !== 'function') {{
+                throw new Error('pqcCloudLogin helper unavailable on page');
+            }}
+            const res = await fn({username}, {password}, {{
+                headers: {{ 'CF-Connecting-IP': {ip} }},
+            }});
+            return {{
+                ok: true,
+                user_id: res?.user_id ?? null,
+                username: res?.username ?? res?.cloud_user ?? {username},
+                bootstrapped: Boolean(res?.bootstrapped),
+            }};
+        }})()"#,
+        username = json!(username),
+        password = json!(password),
+        ip = json!(ip),
+    ))
 }
 
 pub fn unique_suffix() -> String {
@@ -554,46 +939,260 @@ pub fn unique_suffix() -> String {
     format!("{:04x}{:02x}{:02x}", nanos & 0xFFFF, pid & 0xFF, seq & 0xFF)
 }
 
-pub fn root_password(repo_root: &Path) -> Result<String> {
-    for key in ["OS_TEST_ADMIN_PASSWORD", "OS_PASSWORD"] {
+fn candidate_repo_roots(repo_root: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![repo_root.to_path_buf()];
+    let dot_git = repo_root.join(".git");
+    if let Ok(text) = fs::read_to_string(&dot_git)
+        && let Some(gitdir) = text.trim().strip_prefix("gitdir:")
+    {
+        let gitdir = PathBuf::from(gitdir.trim());
+        let resolved = if gitdir.is_absolute() {
+            gitdir
+        } else {
+            repo_root.join(gitdir)
+        };
+        if let Some(common_git) = resolved.parent().and_then(|p| p.parent())
+            && let Some(main_root) = common_git.parent()
+            && main_root != repo_root
+        {
+            roots.push(main_root.to_path_buf());
+        }
+    }
+    roots
+}
+
+/// Resolve the one-time deployment bootstrap secret (`ADMIN_PASSWORD` in `.dev.vars` or env).
+pub fn bootstrap_secret(repo_root: &Path) -> Result<String> {
+    for key in [
+        "OS_TEST_BOOTSTRAP_SECRET",
+        "BOOTSTRAP_SECRET",
+        "OS_TEST_ADMIN_PASSWORD",
+    ] {
         if let Ok(val) = std::env::var(key)
             && !val.trim().is_empty()
         {
             return Ok(val.trim().to_owned());
         }
     }
-    let dev_vars = repo_root.join(".dev.vars");
-    if let Ok(text) = fs::read_to_string(&dev_vars) {
-        for line in text.lines() {
-            if let Some(val) = line.strip_prefix("ADMIN_PASSWORD=") {
-                let val = val.trim();
-                if !val.is_empty() {
-                    return Ok(val.to_owned());
+    for root in candidate_repo_roots(repo_root) {
+        let dev_vars = root.join(".dev.vars");
+        if let Ok(text) = fs::read_to_string(&dev_vars) {
+            for line in text.lines() {
+                if let Some(val) = line.strip_prefix("ADMIN_PASSWORD=") {
+                    let val = val.trim();
+                    if !val.is_empty() {
+                        return Ok(val.to_owned());
+                    }
                 }
             }
         }
     }
-    let local_pw = repo_root.join(".local-password");
-    if let Ok(text) = fs::read_to_string(&local_pw) {
-        let val = text.trim();
-        if !val.is_empty() {
-            return Ok(val.to_owned());
-        }
-    }
     Err(CdpError::Message(
-        "could not determine root admin password from OS_TEST_ADMIN_PASSWORD, OS_PASSWORD, .dev.vars, or .local-password".into(),
+        "could not determine deployment bootstrap secret from OS_TEST_BOOTSTRAP_SECRET, BOOTSTRAP_SECRET, OS_TEST_ADMIN_PASSWORD, or .dev.vars".into(),
     ))
 }
+
+static LOCAL_PASSWORD_INIT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Generate a cryptographically random 256-bit CSPRNG root passphrase for fresh local dev
+/// stores (Codex B2: NEVER deterministically derived from `bootstrap_secret`).
+pub fn generate_random_root_password() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        let mut f = fs::File::open("/dev/urandom").map_err(|e| {
+            CdpError::Message(format!(
+                "failed to open /dev/urandom for E2E root password: {e}"
+            ))
+        })?;
+        f.read_exact(&mut bytes).map_err(|e| {
+            CdpError::Message(format!(
+                "failed to read CSPRNG bytes for E2E root password: {e}"
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        return Err(CdpError::Message(
+            "OS_E2E_ROOT_PASSWORD, ROOT_PASSWORD, or .local-password is required on non-Unix hosts"
+                .into(),
+        ));
+    }
+    Ok(format!("pqc-e2e-{}", URL_SAFE_NO_PAD.encode(bytes)))
+}
+
+fn read_configured_root_password(
+    repo_root: &Path,
+    bs: Option<&str>,
+) -> Result<Option<String>> {
+    for key in [
+        "OS_E2E_ROOT_PASSWORD",
+        "OS_TEST_ROOT_PASSWORD",
+        "ROOT_PASSWORD",
+        "OS_PASSWORD",
+    ] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                if bs == Some(trimmed) {
+                    return Err(CdpError::Message(format!(
+                        "Codex B2: {key} MUST differ from deployment bootstrap secret (ADMIN_PASSWORD)"
+                    )));
+                }
+                return Ok(Some(trimmed.to_owned()));
+            }
+        }
+    }
+    for root in candidate_repo_roots(repo_root) {
+        let local_pw = root.join(".local-password");
+        if let Ok(text) = fs::read_to_string(&local_pw) {
+            let val = text.trim();
+            if !val.is_empty() {
+                if bs == Some(val) {
+                    return Err(CdpError::Message(format!(
+                        "Codex B2: {} MUST differ from deployment bootstrap secret (ADMIN_PASSWORD)",
+                        local_pw.display()
+                    )));
+                }
+                return Ok(Some(val.to_owned()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve the independent root passphrase for a given E2E target URL (Codex B2 + New High 2).
+///
+/// Order:
+/// 1. Explicit env (`OS_E2E_ROOT_PASSWORD`, `OS_TEST_ROOT_PASSWORD`, `ROOT_PASSWORD`, `OS_PASSWORD`) —
+///    REJECTED if equal to `bootstrap_secret`.
+/// 2. `.local-password` in the repo/main worktree root — REJECTED if equal to `bootstrap_secret`.
+/// 3. If no configured root passphrase exists:
+///    - For non-loopback / remote `--url`: FAIL LOUDLY instead of generating ephemeral credentials
+///      that would lock out a persistent store!
+///    - For loopback local dev (`127.0.0.1` / `localhost` / `[::1]`): generate a 256-bit CSPRNG
+///      root passphrase AND durably write & fsync it to `.local-password` (`0o600 O_EXCL`) BEFORE
+///      any bootstrap request is sent!
+pub fn root_password_for_url(repo_root: &Path, base_url: &str) -> Result<String> {
+    let bs = bootstrap_secret(repo_root).ok();
+    if let Some(configured) = read_configured_root_password(repo_root, bs.as_deref())? {
+        return Ok(configured);
+    }
+    if !is_loopback_base_url(base_url) {
+        return Err(CdpError::Message(format!(
+            "refusing to auto-generate a root passphrase for non-loopback target '{base_url}'; configure an independent root passphrase via OS_E2E_ROOT_PASSWORD, OS_TEST_ROOT_PASSWORD, ROOT_PASSWORD, OS_PASSWORD, or .local-password (distinct from ADMIN_PASSWORD)"
+        )));
+    }
+    let _guard = LOCAL_PASSWORD_INIT_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(configured) = read_configured_root_password(repo_root, bs.as_deref())? {
+        return Ok(configured);
+    }
+    let generated = generate_random_root_password()?;
+    if bs.as_deref() == Some(generated.as_str()) {
+        return Err(CdpError::Message(
+            "Codex B2: generated root password collided with bootstrap_secret".into(),
+        ));
+    }
+    let local_pw_path = repo_root.join(".local-password");
+    match write_secret_file_exclusive(&local_pw_path, &generated) {
+        Ok(()) => Ok(generated),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_configured_root_password(repo_root, bs.as_deref())?
+                .ok_or_else(|| {
+                    CdpError::Message(format!(
+                        "{} existed but was empty",
+                        local_pw_path.display()
+                    ))
+                })
+        }
+        Err(e) => Err(CdpError::Message(format!(
+            "failed to durably write generated root passphrase to {}: {e}",
+            local_pw_path.display()
+        ))),
+    }
+}
+
+/// Resolve the independent root passphrase for local loopback E2E runs (Codex B2 + New High 2).
+pub fn root_password(repo_root: &Path) -> Result<String> {
+    root_password_for_url(repo_root, "http://127.0.0.1:8787")
+}
+
+/// Deterministic SHA-384 counter DRBG for repeatable E2E-only root SLH-DSA-SHA2-256s keygen.
+struct E2eDrbg {
+    seed: [u8; 32],
+    counter: u64,
+    buf: [u8; 48],
+    pos: usize,
+}
+
+impl E2eDrbg {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            counter: 0,
+            buf: [0u8; 48],
+            pos: 48,
+        }
+    }
+
+    fn refill(&mut self) {
+        let mut h = Sha384::new();
+        h.update(b"os-xtask-e2e-slh-drbg-v1");
+        h.update(self.seed);
+        h.update(self.counter.to_be_bytes());
+        self.counter += 1;
+        self.buf.copy_from_slice(&h.finalize());
+        self.pos = 0;
+    }
+}
+
+impl TryRng for E2eDrbg {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        let mut off = 0;
+        while off < dst.len() {
+            if self.pos >= self.buf.len() {
+                self.refill();
+            }
+            let take = (dst.len() - off).min(self.buf.len() - self.pos);
+            dst[off..off + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            off += take;
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for E2eDrbg {}
 
 #[derive(Clone, Debug)]
 pub struct SignedReleaseV2 {
     pub release_id: String,
     pub key_id: String,
     pub trust_json: Value,
+    pub raw_trust_bytes: Vec<u8>,
+    pub root_mldsa_seed: [u8; 32],
+    pub root_slh_sk: [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
 }
 
-/// Build and sign a complete Release v2 bundle directly in-process using `crate::package`
-/// and `ed25519-dalek` (zero subprocess invocations).
+/// Build and sign a complete pure-PQC Release v3 bundle directly in-process using `crate::package`
+/// and `os_image` ML-DSA-87 + SLH-DSA-SHA2-256s root keys (zero subprocess invocations).
 pub fn build_signed_release_v2(
     dist_dir: &Path,
     out_dir: &Path,
@@ -618,15 +1217,24 @@ pub fn build_signed_release_v2_with_options(
     sign_release_v2_bundle(out_dir, &release_id, key_seed)
 }
 
-/// Sign an already-packaged Release v2 bundle directory in-process and verify its signatures.
+/// Sign an already-packaged Release v3 bundle directory in-process and verify its signatures.
 pub fn sign_release_v2_bundle(
     bundle_dir: &Path,
     release_id: &str,
     key_seed: [u8; 32],
 ) -> Result<SignedReleaseV2> {
-    let key = SigningKey::from_bytes(&key_seed);
-    let pub_bytes = key.verifying_key().to_bytes();
-    let key_id = digest(&pub_bytes);
+    let pub_bytes = mldsa87_public_key_from_seed(&key_seed);
+    let key_id = key_id_hex(ALG_ML_DSA_87, &pub_bytes);
+
+    let mut root_mldsa_seed = key_seed;
+    root_mldsa_seed[0] ^= 0xa5;
+    let root_mldsa_pk = mldsa87_public_key_from_seed(&root_mldsa_seed);
+    let mut slh_seed = key_seed;
+    slh_seed[0] ^= 0x5a;
+    let mut drbg = E2eDrbg::new(slh_seed);
+    let root_slh_sk = slh_dsa_keygen(&mut drbg);
+    let root_slh_pk = slh_dsa_public_key_from_secret(&root_slh_sk)
+        .map_err(|e| CdpError::Message(format!("derive root slh pk: {e}")))?;
 
     let release_path = bundle_dir.join(format!("releases/{release_id}/manifest.json"));
     let release_bytes = fs::read(&release_path)?;
@@ -634,14 +1242,8 @@ pub fn sign_release_v2_bundle(
         .map_err(|e| CdpError::Message(format!("parse release manifest: {e}")))?;
 
     let make_sig = |domain: &str, data: &[u8]| -> Result<Vec<u8>> {
-        let msg = signing_message(domain, data)
-            .map_err(|e| CdpError::Message(format!("signing_message: {e}")))?;
-        let det = Detached {
-            format: "os.signature".into(),
-            version: 1,
-            key: key_id.clone(),
-            signature: hex(&key.sign(&msg).to_bytes()),
-        };
+        let det = sign_mldsa87(domain, data, &key_seed)
+            .map_err(|e| CdpError::Message(format!("sign_mldsa87: {e}")))?;
         serde_json::to_vec(&det).map_err(|e| CdpError::Message(format!("serialize sig: {e}")))
     };
 
@@ -651,18 +1253,40 @@ pub fn sign_release_v2_bundle(
             .map_err(|e| CdpError::Message(format!("parse image {image}: {e}")))?;
         crate::package::replace(
             &bundle_dir.join(format!("images/{image}.sig")),
-            &make_sig(SIGNING_DOMAIN_IMAGE_V2, &img_bytes)?,
+            &make_sig(SIGNING_DOMAIN_IMAGE_V3, &img_bytes)?,
         )
         .map_err(|e| CdpError::Message(format!("write image sig: {e}")))?;
     }
     crate::package::replace(
         &bundle_dir.join(format!("releases/{release_id}/signature.json")),
-        &make_sig(SIGNING_DOMAIN_RELEASE_V2, &release_bytes)?,
+        &make_sig(SIGNING_DOMAIN_RELEASE_V3, &release_bytes)?,
     )
     .map_err(|e| CdpError::Message(format!("write release sig: {e}")))?;
+    let kernel_bytes = fs::read(bundle_dir.join(format!("releases/{release_id}/kernel.json")))?;
+    crate::package::replace(
+        &bundle_dir.join(format!("releases/{release_id}/kernel.sig")),
+        &make_sig(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes)?,
+    )
+    .map_err(|e| CdpError::Message(format!("write kernel sig: {e}")))?;
+    let initramfs_desc_bytes =
+        fs::read(bundle_dir.join(format!("releases/{release_id}/initramfs.json")))?;
+    crate::package::replace(
+        &bundle_dir.join(format!("releases/{release_id}/initramfs.sig")),
+        &make_sig(SIGNING_DOMAIN_KERNEL_V3, &initramfs_desc_bytes)?,
+    )
+    .map_err(|e| CdpError::Message(format!("write initramfs sig: {e}")))?;
 
     let mut trust = Trust::default();
-    trust.keys.insert(key_id.clone(), hex(&pub_bytes));
+    let (rk_id, rk_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &pub_bytes)
+        .map_err(|e| CdpError::Message(format!("release trust key: {e}")))?;
+    trust.release_keys.insert(rk_id, rk_entry);
+    let (rm_id, rm_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &root_mldsa_pk)
+        .map_err(|e| CdpError::Message(format!("root mldsa trust key: {e}")))?;
+    trust.root_mldsa_keys.insert(rm_id, rm_entry);
+    let (rs_id, rs_entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, &root_slh_pk)
+        .map_err(|e| CdpError::Message(format!("root slh trust key: {e}")))?;
+    trust.root_slh_keys.insert(rs_id, rs_entry);
+
     let publisher_bytes = serde_json::to_vec(&trust)
         .map_err(|e| CdpError::Message(format!("serialize publisher trust: {e}")))?;
     crate::package::replace(&bundle_dir.join("publisher.json"), &publisher_bytes)
@@ -674,14 +1298,15 @@ pub fn sign_release_v2_bundle(
     crate::package::verify(bundle_dir, Some(&trust))
         .map_err(|e| CdpError::Message(format!("verify signed bundle: {e}")))?;
 
-    let trust_json = json!({
-        "keys": trust.keys,
-        "revoked": [],
-    });
+    let trust_json: Value = serde_json::from_slice(&publisher_bytes)
+        .map_err(|e| CdpError::Message(format!("parse publisher trust json: {e}")))?;
     Ok(SignedReleaseV2 {
         release_id: release_id.to_owned(),
         key_id,
         trust_json,
+        raw_trust_bytes: publisher_bytes,
+        root_mldsa_seed,
+        root_slh_sk,
     })
 }
 
@@ -759,15 +1384,116 @@ mod tests {
     fn root_password_reads_dev_vars_and_local_password() {
         let tmp = std::env::temp_dir().join(format!("os-e2e-pw-{}", unique_suffix()));
         fs::create_dir_all(&tmp).unwrap();
-        // Only exercise file fallback when env vars aren't overriding.
-        if std::env::var("OS_TEST_ADMIN_PASSWORD").is_err()
+        // Only exercise file/CSPRNG fallback when env vars aren't overriding.
+        if std::env::var("OS_E2E_ROOT_PASSWORD").is_err()
+            && std::env::var("OS_TEST_BOOTSTRAP_SECRET").is_err()
+            && std::env::var("BOOTSTRAP_SECRET").is_err()
+            && std::env::var("OS_TEST_ADMIN_PASSWORD").is_err()
+            && std::env::var("OS_TEST_ROOT_PASSWORD").is_err()
+            && std::env::var("ROOT_PASSWORD").is_err()
             && std::env::var("OS_PASSWORD").is_err()
         {
             fs::write(tmp.join(".local-password"), "local-secret\n").unwrap();
             assert_eq!(root_password(&tmp).unwrap(), "local-secret");
             fs::write(tmp.join(".dev.vars"), "OTHER=1\nADMIN_PASSWORD=dev-secret\n").unwrap();
-            assert_eq!(root_password(&tmp).unwrap(), "dev-secret");
+            assert_eq!(bootstrap_secret(&tmp).unwrap(), "dev-secret");
+            // Distinct .local-password is preserved as root_password.
+            assert_eq!(root_password(&tmp).unwrap(), "local-secret");
+            assert_ne!(root_password(&tmp).unwrap(), bootstrap_secret(&tmp).unwrap());
+            // Codex B2: When .local-password equals ADMIN_PASSWORD, MUST reject (never silently derive!).
+            fs::write(tmp.join(".local-password"), "dev-secret\n").unwrap();
+            let err = root_password(&tmp).unwrap_err().to_string();
+            assert!(
+                err.contains("MUST differ from deployment bootstrap secret"),
+                "expected B2 rejection when .local-password equals ADMIN_PASSWORD, got: {err}"
+            );
+            // Codex New High 2: Remote / non-loopback URL with no configured root passphrase MUST
+            // FAIL LOUDLY without generating unpersisted credentials or writing .local-password!
+            fs::remove_file(tmp.join(".local-password")).unwrap();
+            let remote_err = root_password_for_url(&tmp, "https://prod.example.com")
+                .unwrap_err()
+                .to_string();
+            assert!(
+                remote_err.contains("non-loopback"),
+                "expected loud failure for remote URL without configured root password, got: {remote_err}"
+            );
+            assert!(
+                !tmp.join(".local-password").exists(),
+                "remote URL failure must not create .local-password"
+            );
+
+            // Loopback local dev with no .local-password durably writes & fsyncs .local-password
+            // (0600 O_EXCL) and reuses it across subsequent calls (never ephemeral in-memory only).
+            let persisted1 = root_password_for_url(&tmp, "http://127.0.0.1:8787").unwrap();
+            assert!(persisted1.starts_with("pqc-e2e-"));
+            assert_ne!(persisted1, "dev-secret");
+            let on_disk = fs::read_to_string(tmp.join(".local-password")).unwrap();
+            assert_eq!(on_disk.trim(), persisted1);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(tmp.join(".local-password"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600, ".local-password must be 0600");
+            }
+            fs::write(tmp.join(".dev.vars"), "ADMIN_PASSWORD=another-secret\n").unwrap();
+            let persisted2 = root_password_for_url(&tmp, "http://localhost:8787").unwrap();
+            assert_eq!(
+                persisted1, persisted2,
+                "persisted .local-password must be reused and must not depend on ADMIN_PASSWORD"
+            );
+
+            // Verify loopback recovery key persistence uses 0600 O_EXCL and never overwrites.
+            let rk_path1 = persist_loopback_recovery_key(&tmp, "RK-FIRST-1111").unwrap();
+            assert_eq!(rk_path1, tmp.join(".local-recovery-key"));
+            assert_eq!(fs::read_to_string(&rk_path1).unwrap().trim(), "RK-FIRST-1111");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = fs::metadata(&rk_path1).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, ".local-recovery-key must be 0600");
+            }
+            let rk_path2 = persist_loopback_recovery_key(&tmp, "RK-SECOND-2222").unwrap();
+            assert_ne!(rk_path2, rk_path1, "must never overwrite existing .local-recovery-key");
+            assert_eq!(fs::read_to_string(&rk_path1).unwrap().trim(), "RK-FIRST-1111");
+            assert_eq!(fs::read_to_string(&rk_path2).unwrap().trim(), "RK-SECOND-2222");
+
+            let r1 = generate_random_root_password().unwrap();
+            let r2 = generate_random_root_password().unwrap();
+            assert_ne!(r1, r2, "CSPRNG generator must produce fresh random passphrases");
+            assert!(r1.starts_with("pqc-e2e-") && r1.len() >= 48);
         }
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn loopback_base_url_classification_is_strict() {
+        assert!(is_loopback_base_url("http://127.0.0.1:8787"));
+        assert!(is_loopback_base_url("http://127.0.0.1"));
+        assert!(is_loopback_base_url("https://localhost:8443/app"));
+        assert!(is_loopback_base_url("http://[::1]:8787"));
+        assert!(!is_loopback_base_url("https://prod.example.com"));
+        assert!(!is_loopback_base_url("http://127.0.0.1.evil.test:8787"));
+        assert!(!is_loopback_base_url("http://localhost.evil.test:8787"));
+        assert!(!is_loopback_base_url("http://user@127.0.0.1:8787"));
+        assert!(!is_loopback_base_url("https://10.0.0.1:8787"));
+    }
+
+    #[test]
+    fn remote_bootstrap_without_recovery_out_fails_loudly_without_bootstrapping() {
+        if std::env::var("OS_E2E_RECOVERY_OUT").is_ok() {
+            return;
+        }
+        let mut client = HttpClient::new("https://remote-unbootstrapped.invalid").unwrap();
+        let err = api_bootstrap_root_in_dir(&mut client, "bootstrap-secret-1", "root-pass-2", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("non-loopback") && err.contains("OS_E2E_RECOVERY_OUT"),
+            "expected remote bootstrap refusal without OS_E2E_RECOVERY_OUT, got: {err}"
+        );
     }
 }

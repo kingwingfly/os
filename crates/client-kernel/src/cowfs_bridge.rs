@@ -1733,14 +1733,14 @@ pub async fn seed_root_template_fs<
                 handles.insert(entry.path.clone(), created.handle);
             }
             image::Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let bytes = crate::release_v2::read_verified_image_file(
                     blobs,
-                    sha256,
+                    sha384,
                     *size,
                     *chunk_size,
                     chunks,
@@ -2995,6 +2995,7 @@ mod tests {
                                 ephemeral_if_unmodified: true,
                                 modified: false,
                                 updated_at: parent.updated_at,
+                                encryption: None,
                             };
                             st.heads.insert(fork_id.clone(), fork_head.clone());
                             st.next_lock_token += 1;
@@ -3189,6 +3190,7 @@ mod tests {
                     ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                     modified: false,
                     updated_at: req.created_at,
+                    encryption: None,
                 };
                 st.heads.insert(req.new_volume.clone(), head.clone());
                 Ok(head)

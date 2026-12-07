@@ -1,6 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { rm, mkdir, readFile, writeFile, readdir, stat, realpath } from 'node:fs/promises';
+import { rm, mkdir, readFile, writeFile, readdir, stat, realpath, rename } from 'node:fs/promises';
 import { resolve, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -35,7 +35,8 @@ for (const [entry, path] of Object.entries(config.games || {})) {
 }
 const run = (command, args) => execFileSync(command, args, { stdio: 'inherit' });
 const copy = async (from, to) => writeFile(to, await readFile(from));
-const fileVersion = async relPath => createHash('sha256').update(await readFile(join(out, relPath))).digest('hex').slice(0, 16);
+const fileSha384 = async relPath => createHash('sha384').update(await readFile(join(out, relPath))).digest('hex');
+const fileVersion = async relPath => (await fileSha384(relPath)).slice(0, 16);
 async function copyTree(from, to) {
   await mkdir(to, { recursive: true });
   for (const item of await readdir(from, { withFileTypes: true })) {
@@ -89,7 +90,7 @@ async function cleanOwnedOutput(dir, keepSet = new Set()) {
   } catch {
     throw new Error(`Refusing to overwrite non-empty output directory without valid build-provenance.json: ${dir}`);
   }
-  if (!record || record.format !== 'os.build' || record.version !== 1 || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) {
+  if (!record || record.format !== 'os.build' || (record.version !== 1 && record.version !== 2) || !record.files || typeof record.files !== 'object' || Array.isArray(record.files)) {
     throw new Error(`Refusing to overwrite non-empty output directory with invalid build-provenance.json: ${dir}`);
   }
   const existing = await collectRelFiles(dir);
@@ -109,6 +110,9 @@ async function cleanOwnedOutput(dir, keepSet = new Set()) {
 if (webOnly) {
   const required = [
     'pkg/frontend.js', 'pkg/frontend_bg.wasm', 'client_kernel.js', 'client_kernel_bg.wasm',
+    'pqc-verify.js', 'pqc_verify_bg.wasm',
+    'pqc-auth.js', 'pqc_auth_bg.wasm',
+    'pqc-tunnel.js', 'pqc_tunnel_bg.wasm',
     'usr/bin/early_init.wasm', ...systemAssets.flatMap(asset => [asset.slice(1), asset.slice(1) + '.rv1']),
     ...previews.flatMap(([, , bins]) => bins.flatMap(bin => [bin + '.js', bin + '_bg.wasm'])),
   ];
@@ -184,7 +188,34 @@ if (webOnly) {
   }
   run(process.execPath, ['scripts/build-shell.mjs', '--out-dir', out]);
   run('cargo', ['build', '--locked', '-p', 'os-client-kernel', '--target', 'wasm32-unknown-unknown', '--release']);
-  run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
+  run('wasm-bindgen', ['--target', 'no-modules', '--no-typescript', '--remove-name-section', '--out-dir', out, '--out-name', 'client_kernel', join(target, 'wasm32-unknown-unknown/release/os_client_kernel.wasm')]);
+  run('cargo', ['build', '--locked', '-p', 'pqc-verify', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_verify', join(target, 'wasm32-unknown-unknown/size/pqc_verify.wasm')]);
+  const pqcVerifyWasmPath = join(out, 'pqc_verify_bg.wasm');
+  const wasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcVerifyWasmPath, pqcVerifyWasmPath], { stdio: 'inherit' });
+  if (wasmOpt.error && wasmOpt.error.code !== 'ENOENT') throw wasmOpt.error;
+  if (!wasmOpt.error && wasmOpt.status !== 0) {
+    throw new Error(`wasm-opt failed on pqc_verify_bg.wasm (status ${wasmOpt.status})`);
+  }
+  await rename(join(out, 'pqc_verify.js'), join(out, 'pqc-verify.js'));
+  run('cargo', ['build', '--locked', '-p', 'pqc-auth', '--target', 'wasm32-unknown-unknown', '--profile', 'size']);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_auth', join(target, 'wasm32-unknown-unknown/size/pqc_auth.wasm')]);
+  const pqcAuthWasmPath = join(out, 'pqc_auth_bg.wasm');
+  const pqcAuthWasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcAuthWasmPath, pqcAuthWasmPath], { stdio: 'inherit' });
+  if (pqcAuthWasmOpt.error && pqcAuthWasmOpt.error.code !== 'ENOENT') throw pqcAuthWasmOpt.error;
+  if (!pqcAuthWasmOpt.error && pqcAuthWasmOpt.status !== 0) {
+    throw new Error(`wasm-opt failed on pqc_auth_bg.wasm (status ${pqcAuthWasmOpt.status})`);
+  }
+  await rename(join(out, 'pqc_auth.js'), join(out, 'pqc-auth.js'));
+  run('cargo', ['build', '--locked', '-p', 'pqc-tunnel', '--target', 'wasm32-unknown-unknown', '--profile', 'size', '--features', 'wasm']);
+  run('wasm-bindgen', ['--target', 'web', '--no-typescript', '--out-dir', out, '--out-name', 'pqc_tunnel', join(target, 'wasm32-unknown-unknown/size/pqc_tunnel.wasm')]);
+  const pqcTunnelWasmPath = join(out, 'pqc_tunnel_bg.wasm');
+  const pqcTunnelWasmOpt = spawnSync('wasm-opt', ['-Oz', '-o', pqcTunnelWasmPath, pqcTunnelWasmPath], { stdio: 'inherit' });
+  if (pqcTunnelWasmOpt.error && pqcTunnelWasmOpt.error.code !== 'ENOENT') throw pqcTunnelWasmOpt.error;
+  if (!pqcTunnelWasmOpt.error && pqcTunnelWasmOpt.status !== 0) {
+    throw new Error(`wasm-opt failed on pqc_tunnel_bg.wasm (status ${pqcTunnelWasmOpt.status})`);
+  }
+  await rename(join(out, 'pqc_tunnel.js'), join(out, 'pqc-tunnel.js'));
 
   const { default: binaryen } = await import('binaryen');
   for (const asset of systemAssets) {
@@ -199,28 +230,85 @@ for (const [, , bins] of previews) {
     await writeFile(join(out, bin + '_loader.js'), `importScripts('./${bin}.js');wasm_bindgen('./${bin}_bg.wasm').catch(e=>postMessage([0,false,String(e&&e.message||e)]));\n`);
   }
 }
+const pqcVerifyJsSha384 = await fileSha384('pqc-verify.js');
+const pqcVerifyWasmSha384 = await fileSha384('pqc_verify_bg.wasm');
+const pqcVerifyJsV = pqcVerifyJsSha384.slice(0, 16);
+const pqcVerifyWasmV = pqcVerifyWasmSha384.slice(0, 16);
+const pqcVerifyDefine = {
+  __OS_PQC_VERIFY_JS_V__: JSON.stringify(pqcVerifyJsV),
+  __OS_PQC_VERIFY_WASM_V__: JSON.stringify(pqcVerifyWasmV),
+  __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify(pqcVerifyJsSha384),
+  __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify(pqcVerifyWasmSha384),
+  __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+};
+const pqcAuthJsSha384 = await fileSha384('pqc-auth.js');
+const pqcAuthWasmSha384 = await fileSha384('pqc_auth_bg.wasm');
+const pqcAuthJsV = pqcAuthJsSha384.slice(0, 16);
+const pqcAuthWasmV = pqcAuthWasmSha384.slice(0, 16);
+const pqcAuthDefine = {
+  __OS_PQC_AUTH_JS_V__: JSON.stringify(pqcAuthJsV),
+  __OS_PQC_AUTH_WASM_V__: JSON.stringify(pqcAuthWasmV),
+  __OS_PQC_AUTH_JS_SHA384__: JSON.stringify(pqcAuthJsSha384),
+  __OS_PQC_AUTH_WASM_SHA384__: JSON.stringify(pqcAuthWasmSha384),
+};
+const pqcTunnelJsSha384 = await fileSha384('pqc-tunnel.js');
+const pqcTunnelWasmSha384 = await fileSha384('pqc_tunnel_bg.wasm');
+const pqcTunnelJsV = pqcTunnelJsSha384.slice(0, 16);
+const pqcTunnelWasmV = pqcTunnelWasmSha384.slice(0, 16);
+const pqcTunnelDefine = {
+  __OS_PQC_TUNNEL_JS_V__: JSON.stringify(pqcTunnelJsV),
+  __OS_PQC_TUNNEL_WASM_V__: JSON.stringify(pqcTunnelWasmV),
+  __OS_PQC_TUNNEL_JS_SHA384__: JSON.stringify(pqcTunnelJsSha384),
+  __OS_PQC_TUNNEL_WASM_SHA384__: JSON.stringify(pqcTunnelWasmSha384),
+};
 // The WASI engine's process, a Worker of its own (web/wasi/process.js), and /usr/bin's binary:
 // uutils' coreutils, built for wasm32-wasip1 (rustup target add wasm32-wasip1).
-await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'wasi-process': 'web/wasi/process.js' }, bundle: true, format: 'iife', outdir: out, minify: true, define: { ...pqcVerifyDefine, 'import.meta.url': 'self.location.href' } });
 const wasiProcessV = await fileVersion('wasi-process.js');
 // Local-only images must never use the container compiler. Binaryen is embedded in this
 // separate Worker and loaded only for a local launch, not by the page or cloud loader.
 await build({ absWorkingDir: root, entryPoints: { 'local-compiler': 'web/kernel/local-compiler.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'login-session': 'web/kernel/login.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
 const loginSessionV = await fileVersion('login-session.js');
-await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true });
-await build({ absWorkingDir: root, entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' }, bundle: true, format: 'iife', outdir: out, minify: true });
+const pqcVerifyIife = await build({
+  absWorkingDir: root,
+  entryPoints: [join(out, 'pqc-verify.js')],
+  bundle: true,
+  format: 'iife',
+  globalName: '__OS_BUNDLED_PQC_VERIFY_GLUE',
+  minify: true,
+  write: false,
+  define: { 'import.meta.url': 'self.location.href' },
+});
+const rawPqcVerifyIife = pqcVerifyIife.outputFiles[0].text.trim();
+const pqcIifePrefix = 'var __OS_BUNDLED_PQC_VERIFY_GLUE=';
+if (!rawPqcVerifyIife.startsWith(pqcIifePrefix)) {
+  throw new Error('Expected esbuild IIFE output for pqc-verify.js to start with var __OS_BUNDLED_PQC_VERIFY_GLUE=');
+}
+// Bind bundled PQC glue as an immutable lexical script-scope const (NEVER on mutable globalThis!).
+const pqcVerifySwBanner = `const __OS_BUNDLED_PQC_VERIFY_GLUE=Object.freeze(${rawPqcVerifyIife.slice(pqcIifePrefix.length).replace(/;$/, '')});\n`;
+await build({ absWorkingDir: root, entryPoints: { 'image-pager': 'web/kernel/image-pager.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
+await build({ absWorkingDir: root, entryPoints: { 'offline-installer': 'web/kernel/offline-installer.js' }, bundle: true, format: 'esm', outdir: out, minify: true, define: pqcVerifyDefine });
+await build({
+  absWorkingDir: root,
+  entryPoints: { 'offline-sw': 'web/kernel/offline-installer.js' },
+  bundle: true,
+  format: 'iife',
+  outdir: out,
+  minify: true,
+  banner: { js: pqcVerifySwBanner },
+  define: { ...pqcVerifyDefine, __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'true', 'import.meta.url': 'self.location.href' },
+});
 await build({ absWorkingDir: root, entryPoints: { 'sandbox-worker': 'web/kernel/sandbox-worker.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'kubelet-agent': 'web/kernel/kubelet-agent.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'netd-host': 'web/kernel/netd-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 await build({ absWorkingDir: root, entryPoints: { 'ws-host': 'web/kernel/ws-host.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
 const wsHostV = await fileVersion('ws-host.js');
-await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true });
+await build({ absWorkingDir: root, entryPoints: { 'overlay-transport': 'web/kernel/overlay-transport.js' }, external: ['node:*'], bundle: true, format: 'esm', outdir: out, minify: true, define: pqcTunnelDefine });
 // Digest the actual sidecars in both full and web-only builds.
 const transformedDigests = {};
 for (const asset of systemAssets) {
-  transformedDigests[asset] = createHash('sha256').update(await readFile(join(out, asset + '.rv1'))).digest('hex');
+  transformedDigests[asset] = createHash('sha384').update(await readFile(join(out, asset + '.rv1'))).digest('hex');
 }
 const docAsset = '/usr/share/gui/samples/doc-view.json';
 await mkdir(dirname(join(out, docAsset)), { recursive: true });
@@ -304,6 +392,8 @@ await build({
   define: {
     __OS_BUILD_TRANSFORMED__: JSON.stringify(transformed),
     __OS_WASI_PROCESS_V__: JSON.stringify(wasiProcessV),
+    ...pqcVerifyDefine,
+    ...pqcTunnelDefine,
   },
 });
 const executorHostV = await fileVersion('executor-host.js');
@@ -325,10 +415,45 @@ await build({
     __OS_EXECUTOR_HOST_V__: JSON.stringify(executorHostV),
     __OS_WS_HOST_V__: JSON.stringify(wsHostV),
     __OS_LOGIN_SESSION_V__: JSON.stringify(loginSessionV),
+    'import.meta.url': 'self.location.href',
+    ...pqcVerifyDefine,
+    ...pqcAuthDefine,
+    ...pqcTunnelDefine,
   },
 });
+await build({
+  absWorkingDir: root,
+  entryPoints: { 'vault-worker': 'web/kernel/vault-worker.js' },
+  bundle: true,
+  format: 'iife',
+  outdir: out,
+  minify: true,
+  define: {
+    'import.meta.url': 'self.location.href',
+    ...pqcAuthDefine,
+  },
+});
+await build({
+  absWorkingDir: root,
+  entryPoints: { 'sframe-transform': 'web/gui/sframe-transform.js' },
+  bundle: true,
+  format: 'esm',
+  outdir: out,
+  minify: true,
+});
+const sframeWorkerSha384 = await fileSha384('sframe-transform.js');
+const sframeWorkerV = sframeWorkerSha384.slice(0, 16);
+const vaultWorkerV = await fileVersion('vault-worker.js');
 const clientKernelWorkerV = await fileVersion('client-kernel.js');
-const pageWorkerDefine = { __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV) };
+const pageWorkerDefine = {
+  __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(clientKernelWorkerV),
+  __OS_VAULT_WORKER_V__: JSON.stringify(vaultWorkerV),
+  __OS_SFRAME_WORKER_V__: JSON.stringify(sframeWorkerV),
+  __OS_SFRAME_WORKER_SHA384__: JSON.stringify(sframeWorkerSha384),
+  ...pqcVerifyDefine,
+  ...pqcAuthDefine,
+  ...pqcTunnelDefine,
+};
 await build({ absWorkingDir: root, entryPoints: { bridge: 'web/app.js' },
   splitting: true,
   chunkNames: 'chunks/[name]-[hash]', bundle: true, format: 'esm', outdir: out, minify: true, define: pageWorkerDefine });

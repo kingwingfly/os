@@ -1,20 +1,20 @@
-//! Release v2 chunk-verified [`BlobStore`] and offline Stage 0 / Stage 1 verification bindings
-//! (`#78` L2.5b, Blueprint §2.4).
+//! Release v3 chunk-verified [`BlobStore`] and offline Stage 0 / Stage 1 verification bindings
+//! (`#78` L2.5b, Blueprint §2.4, CNSA 2.0 / PQC v3).
 //!
 //! `VerifiedAssetBlobStore` never buffers whole image blobs in `wasm32` linear memory: every read
 //! passes the file's [`ChunkManifest`] directly to `self.imageBlobRead(blobId, offset, len, manifest)`
 //! (backed by `web/kernel/image-pager.js`: OPFS-first local read with zero network when installed,
 //! or bounded `<= 1 MiB` streaming range fetch with `Range` + strong `If-Range`, max 4 concurrent
-//! fetches, in-flight coalescing, and per-chunk SHA-256 verification before exposing any byte).
+//! fetches, in-flight coalescing, and per-chunk SHA-384 verification before exposing any byte).
 
 use crate::cloudfs::installed;
 use abi::Errno;
 use image::{
-    Composition, Image, Kind, Node, ReleaseV2, SIGNING_DOMAIN_IMAGE_V2, SIGNING_DOMAIN_RELEASE_V2,
+    Composition, Image, Kind, Node, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_RELEASE_V3,
     Trust,
 };
 use serde_json::json;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use vfs::imagefs::{BlobStore, ChunkManifest, ImageEntry, ImageFs, ImageNodeKind};
 use vfs::{BoxFuture, Cred, Filesystem, FsId, OpenOptions, Timespec};
 use wasm_bindgen::JsCast;
@@ -52,7 +52,7 @@ fn manifest_to_js(manifest: &ChunkManifest) -> vfs::Result<JsValue> {
     for (i, c) in manifest.chunks.iter().enumerate() {
         chunks.set(i as u32, JsValue::from_str(c));
     }
-    js_sys::Reflect::set(&obj, &"sha256".into(), &JsValue::from_str(&manifest.sha256))
+    js_sys::Reflect::set(&obj, &"sha384".into(), &JsValue::from_str(&manifest.sha384))
         .map_err(|_| Errno::EIO)?;
     js_sys::Reflect::set(
         &obj,
@@ -70,8 +70,8 @@ fn manifest_to_js(manifest: &ChunkManifest) -> vfs::Result<JsValue> {
     Ok(obj.into())
 }
 
-fn is_lower_hex_sha256(s: &str) -> bool {
-    s.len() == 64
+fn is_lower_hex_sha384(s: &str) -> bool {
+    s.len() == 96
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
@@ -168,8 +168,8 @@ impl BlobStore for VerifiedAssetBlobStore {
             }
             if let Ok((global, reader)) = installed("imageBlobRead") {
                 if let Some(m) = manifest {
-                    let effective_id = if is_lower_hex_sha256(blob_id) {
-                        format!("sha256:{blob_id}")
+                    let effective_id = if is_lower_hex_sha384(blob_id) {
+                        format!("sha384:{blob_id}")
                     } else {
                         blob_id.to_string()
                     };
@@ -261,7 +261,7 @@ pub fn verify_chunk_bytes(
     if bytes.len() != expected_len {
         return Err(Errno::EIO);
     }
-    let actual = image::hex(&Sha256::digest(bytes));
+    let actual = image::hex(&Sha384::digest(bytes));
     if actual != *expected_digest {
         return Err(Errno::EIO);
     }
@@ -274,10 +274,12 @@ fn verify_bundle_core(
     trust_bytes: &[u8],
     images: &[(Vec<u8>, Vec<u8>)],
 ) -> std::result::Result<serde_json::Value, image::Error> {
-    let trust: Trust = image::parse(trust_bytes)?;
+    let trust = Trust::parse(trust_bytes)?;
     let release_id = image::digest(release_bytes);
-    let signer = trust.verify(SIGNING_DOMAIN_RELEASE_V2, release_bytes, release_sig)?;
-    let release = ReleaseV2::parse(release_bytes)?;
+    let signer = trust.verify(SIGNING_DOMAIN_RELEASE_V3, release_bytes, release_sig)?;
+    let release = Release::parse(release_bytes)?;
+    trust.check_release_seq(&release)?;
+    let effective_seq = release.effective_release_seq()?;
     let expected_ids: Vec<&str> = release.images().collect();
     if images.len() != expected_ids.len() {
         return Err(image::Error("release image count mismatch".into()));
@@ -289,7 +291,7 @@ fn verify_bundle_core(
         if image::digest(img_bytes) != *expected_id {
             return Err(image::Error("image manifest digest mismatch".into()));
         }
-        trust.verify(SIGNING_DOMAIN_IMAGE_V2, img_bytes, img_sig)?;
+        trust.verify(SIGNING_DOMAIN_IMAGE_V3, img_bytes, img_sig)?;
         let img = Image::parse(img_bytes)?;
         let expected_kind = match idx {
             0 => Kind::Boot,
@@ -310,15 +312,25 @@ fn verify_bundle_core(
     let sys_comp = Composition::new(&parsed_images[3], &parsed_images[4..])?;
 
     let mut initramfs_bins = Vec::new();
-    for required in ReleaseV2::REQUIRED_INITRAMFS_BINS {
+    for required in Release::REQUIRED_INITRAMFS_BINS {
         let resolved = initramfs_comp.resolve(required)?;
         initramfs_bins.push(json!({ "path": required, "resolved": resolved }));
     }
-    Ok(json!({
+    let initramfs_descriptor_sha384 = serde_json::from_slice::<serde_json::Value>(release_bytes)
+        .ok()
+        .and_then(|v| {
+            v.get("initramfs_descriptor_sha384")
+                .and_then(|s| s.as_str())
+                .filter(|s| is_lower_hex_sha384(s))
+                .map(str::to_owned)
+        });
+    let mut summary = json!({
         "id": release_id,
         "name": release.name,
         "version": release.version,
         "signer": signer,
+        "kernel_descriptor_sha384": release.kernel_descriptor_sha384,
+        "release_seq": effective_seq,
         "boot": release.boot,
         "initramfs": release.initramfs,
         "root_template": release.root_template,
@@ -327,7 +339,11 @@ fn verify_bundle_core(
         "confext": release.confext,
         "initramfs_bins": initramfs_bins,
         "composition_entries": sys_comp.entries.len(),
-    }))
+    });
+    if let Some(desc_sha) = initramfs_descriptor_sha384 {
+        summary["initramfs_descriptor_sha384"] = json!(desc_sha);
+    }
+    Ok(summary)
 }
 
 fn js_err(msg: impl Into<String>) -> JsValue {
@@ -350,9 +366,9 @@ fn read_string_array(val: &JsValue, label: &str) -> std::result::Result<Vec<Vec<
     Ok(out)
 }
 
-/// Offline Stage 0 Release v2 cryptographic & structural verifier executed inside `client_kernel_bg.wasm`.
+/// Offline Stage 0 Release v3 cryptographic & structural verifier executed inside `client_kernel_bg.wasm`.
 #[wasm_bindgen]
-pub fn verify_release_v2_bundle(
+pub fn verify_release_v3_bundle(
     release_json: &str,
     release_sig: &str,
     trust_json: &str,
@@ -388,12 +404,12 @@ pub fn image_to_vfs_entries(img: &Image) -> Vec<ImageEntry> {
             node: match &e.node {
                 Node::Directory => ImageNodeKind::Directory,
                 Node::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => ImageNodeKind::File {
-                    blob_id: sha256.clone(),
+                    blob_id: sha384.clone(),
                     size: *size,
                     chunk_size: Some(*chunk_size),
                     chunks: chunks.clone(),
@@ -424,12 +440,12 @@ pub fn compose_system_image_entries(
             node: match &e.node {
                 Node::Directory => ImageNodeKind::Directory,
                 Node::File {
-                    sha256,
+                    sha384,
                     size,
                     chunk_size,
                     chunks,
                 } => ImageNodeKind::File {
-                    blob_id: sha256.clone(),
+                    blob_id: sha384.clone(),
                     size: *size,
                     chunk_size: Some(*chunk_size),
                     chunks: chunks.clone(),
@@ -446,13 +462,13 @@ pub fn compose_system_image_entries(
 /// and verify its exact total byte length before returning.
 pub async fn read_verified_image_file<B: BlobStore>(
     blobs: &B,
-    sha256: &str,
+    sha384: &str,
     size: u64,
     chunk_size: u32,
     chunks: &[String],
 ) -> vfs::Result<Vec<u8>> {
     let manifest = ChunkManifest {
-        sha256: sha256.to_string(),
+        sha384: sha384.to_string(),
         size,
         chunk_size,
         chunks: chunks.to_vec(),
@@ -467,7 +483,7 @@ pub async fn read_verified_image_file<B: BlobStore>(
         let step = (total - offset).min(chunk_size as usize);
         let n = blobs
             .read_verified_at(
-                sha256,
+                sha384,
                 Some(&manifest),
                 offset as u64,
                 &mut out[offset..offset + step],
@@ -504,7 +520,7 @@ pub async fn boot_stage1_initramfs(
     .map_err(|e| js_err(format!("initramfs mount failed: {e:?}")))?;
     let cred = Cred::root();
     let mut verified_bins = Vec::new();
-    for required in ReleaseV2::REQUIRED_INITRAMFS_BINS {
+    for required in Release::REQUIRED_INITRAMFS_BINS {
         let resolved = comp
             .resolve(required)
             .map_err(|e| js_err(format!("resolve {required}: {e}")))?;
@@ -536,7 +552,7 @@ pub async fn boot_stage1_initramfs(
             "path": required,
             "resolved": resolved,
             "size": manifest.size,
-            "sha256": manifest.sha256,
+            "sha384": manifest.sha384,
             "chunk_size": manifest.chunk_size,
             "chunks": manifest.chunks.len(),
             "wasm": true,
@@ -563,7 +579,7 @@ mod tests {
             *b = (i % 251) as u8;
         }
         let manifest = ChunkManifest {
-            sha256: digest(&payload),
+            sha384: digest(&payload),
             size: payload.len() as u64,
             chunk_size: CHUNK_SIZE_MIN,
             chunks: chunk_digests(&payload, CHUNK_SIZE_MIN).unwrap(),
@@ -600,7 +616,7 @@ mod tests {
             *b = ((i * 19 + 3) & 0xff) as u8;
         }
         let manifest = ChunkManifest {
-            sha256: digest(&payload),
+            sha384: digest(&payload),
             size: payload.len() as u64,
             chunk_size: CHUNK_SIZE_MIN,
             chunks: chunk_digests(&payload, CHUNK_SIZE_MIN).unwrap(),
@@ -695,5 +711,161 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(res_short, Err(Errno::EIO));
+    }
+
+    #[test]
+    fn verify_bundle_core_enforces_min_release_seq_floor_with_same_publisher_key() {
+        use std::collections::BTreeMap;
+
+        let seed = [0x77u8; 32];
+        let pk = image::mldsa87_public_key_from_seed(&seed);
+        let mut trust_floor1 = Trust {
+            epoch: 1,
+            min_release_seq: 1,
+            ..Trust::default()
+        };
+        trust_floor1.add_release_key(&pk).unwrap();
+
+        let sign = |domain: &str, bytes: &[u8]| {
+            serde_json::to_vec(&image::sign_mldsa87(domain, bytes, &seed).unwrap()).unwrap()
+        };
+        let mk_entry = |path: &str, mode: u16, node: Node| image::Entry {
+            path: path.into(),
+            uid: 0,
+            gid: 0,
+            mode,
+            node,
+        };
+        let mk_file = |path: &str, mode: u16, bytes: &[u8]| {
+            mk_entry(
+                path,
+                mode,
+                Node::File {
+                    sha384: digest(bytes),
+                    size: bytes.len() as u64,
+                    chunk_size: image::CHUNK_SIZE_DEFAULT,
+                    chunks: chunk_digests(bytes, image::CHUNK_SIZE_DEFAULT).unwrap(),
+                },
+            )
+        };
+        let mk_img = |kind: Kind, mut entries: Vec<image::Entry>| -> (String, (Vec<u8>, Vec<u8>)) {
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let img = Image {
+                format: "os.image".into(),
+                version: image::IMAGE_VERSION,
+                kind,
+                name: "ck-test".into(),
+                revision: "1".into(),
+                abi: image::ABI,
+                features: vec![],
+                level: image::LEVEL,
+                provenance: BTreeMap::new(),
+                entries,
+            };
+            let raw = serde_json::to_vec(&img).unwrap();
+            let id = digest(&raw);
+            let sig = sign(SIGNING_DOMAIN_IMAGE_V3, &raw);
+            (id, (raw, sig))
+        };
+
+        let kernel_wasm = b"\0asm\x01\0\0\0kernel";
+        let pqc_wasm = b"\0asm\x01\0\0\0pqc";
+        let (boot_id, boot_pair) = mk_img(
+            Kind::Boot,
+            vec![
+                mk_entry("/", 0o755, Node::Directory),
+                mk_file("/index.html", 0o644, b"<html></html>"),
+                mk_file("/client-kernel.js", 0o644, b"// ck"),
+                mk_file("/client_kernel_bg.wasm", 0o644, kernel_wasm),
+                mk_file("/pqc-verify.js", 0o644, b"// pqc"),
+                mk_file("/pqc_verify_bg.wasm", 0o644, pqc_wasm),
+            ],
+        );
+        let (initramfs_id, initramfs_pair) = mk_img(
+            Kind::Initramfs,
+            vec![
+                mk_entry("/", 0o755, Node::Directory),
+                mk_entry("/bin", 0o755, Node::Directory),
+                mk_file("/init", 0o755, b"\0asm\x01\0\0\0init"),
+                mk_file("/bin/mount", 0o755, b"\0asm\x01\0\0\0m"),
+                mk_file("/bin/switch_root", 0o755, b"\0asm\x01\0\0\0sr"),
+                mk_file("/bin/cowfsck", 0o755, b"\0asm\x01\0\0\0fsck"),
+                mk_file("/bin/sh", 0o755, b"\0asm\x01\0\0\0sh"),
+            ],
+        );
+        let (root_tpl_id, root_tpl_pair) = mk_img(
+            Kind::RootTemplate,
+            vec![
+                mk_entry("/", 0o755, Node::Directory),
+                mk_entry("/etc", 0o755, Node::Directory),
+                mk_entry("/var", 0o755, Node::Directory),
+                mk_entry("/root", 0o700, Node::Directory),
+                mk_file("/etc/passwd", 0o644, b"root:x:0:0:root:/root:/bin/sh\n"),
+                mk_file("/etc/group", 0o644, b"root:x:0:\n"),
+            ],
+        );
+        let (base_id, base_pair) = mk_img(Kind::Base, vec![mk_entry("/", 0o755, Node::Directory)]);
+        let images = vec![boot_pair, initramfs_pair, root_tpl_pair, base_pair];
+        let range = |v| image::Range { min: v, max: v };
+
+        let make_rel = |release_seq: Option<u64>, prov_seq: Option<&str>| {
+            let mut provenance = BTreeMap::new();
+            if let Some(s) = prov_seq {
+                provenance.insert("release_seq".into(), s.into());
+            }
+            let rel = Release {
+                format: "os.release".into(),
+                version: image::RELEASE_VERSION,
+                name: "ck-test".into(),
+                loader: image::LoaderMeta {
+                    entry: "/index.html".into(),
+                    client_kernel_js: "/client-kernel.js".into(),
+                    client_kernel_wasm: "/client_kernel_bg.wasm".into(),
+                    client_kernel_sha384: digest(kernel_wasm),
+                    pqc_verify_js: "/pqc-verify.js".into(),
+                    pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
+                    pqc_verify_sha384: digest(pqc_wasm),
+                    host_adapter: range(image::HOST_ADAPTER),
+                },
+                kernel_descriptor_sha384: digest(b"kernel-descriptor"),
+                initramfs_descriptor_sha384: digest(b"initramfs-descriptor"),
+                boot: boot_id.clone(),
+                initramfs: initramfs_id.clone(),
+                root_template: root_tpl_id.clone(),
+                base: base_id.clone(),
+                sysext: vec![],
+                confext: vec![],
+                protocol: range(image::PROTOCOL),
+                schema: range(image::SCHEMA),
+                release_seq,
+                provenance,
+            };
+            let raw = serde_json::to_vec(&rel).unwrap();
+            let sig = sign(SIGNING_DOMAIN_RELEASE_V3, &raw);
+            (raw, sig)
+        };
+
+        let trust1_bytes = serde_json::to_vec(&trust_floor1).unwrap();
+        let (rel1_bytes, rel1_sig) = make_rel(Some(1), None);
+        let ok = verify_bundle_core(&rel1_bytes, &rel1_sig, &trust1_bytes, &images).unwrap();
+        assert_eq!(ok["release_seq"], 1);
+        assert_eq!(ok["kernel_descriptor_sha384"], digest(b"kernel-descriptor"));
+
+        // Raising floor to 2 while keeping the SAME publisher key retires seq=1!
+        let mut trust_floor2 = trust_floor1.clone();
+        trust_floor2.epoch = 2;
+        trust_floor2.min_release_seq = 2;
+        let trust2_bytes = serde_json::to_vec(&trust_floor2).unwrap();
+        assert!(verify_bundle_core(&rel1_bytes, &rel1_sig, &trust2_bytes, &images).is_err());
+
+        // Missing sequence fails when floor > 0!
+        let (rel_unseq, rel_unseq_sig) = make_rel(None, None);
+        assert!(verify_bundle_core(&rel_unseq, &rel_unseq_sig, &trust1_bytes, &images).is_err());
+
+        // Conflicting release_seq and provenance["release_seq"] fails!
+        let (rel_conflict, rel_conflict_sig) = make_rel(Some(2), Some("3"));
+        assert!(
+            verify_bundle_core(&rel_conflict, &rel_conflict_sig, &trust1_bytes, &images).is_err()
+        );
     }
 }

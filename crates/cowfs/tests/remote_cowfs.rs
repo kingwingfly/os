@@ -184,7 +184,7 @@ fn self_fence_is_relative_to_renewal_send_and_prevents_every_put() {
         fs.renew_lease().await.unwrap();
         let mut builder = PackBuilder::new();
         let bytes = vec![42u8; 65536];
-        builder.push(cowtree::sha256(&bytes), &bytes).unwrap();
+        builder.push(cowtree::sha384(&bytes), &bytes).unwrap();
         let pack = builder.finish().unwrap().pop().unwrap();
         p.time.set(69);
         fs.pack_store_rc()
@@ -319,7 +319,7 @@ fn metadata_larger_than_control_body_stages_in_bounded_requests() {
         let cred = Cred::root();
         let root = fs.root();
         let data = vec![211; 2048];
-        for i in 0..1100 {
+        for i in 0..1500 {
             let dir = fs
                 .mkdir(&cred, &root, &format!("dir{i:04}"), 0o755)
                 .await
@@ -338,7 +338,7 @@ fn metadata_larger_than_control_body_stages_in_bounded_requests() {
         assert!(p.staged_bytes.get() > abi::remote_volume::CONTROL_BODY_MAX);
         assert!(p.stage_batches.get() > 4);
         let ro = p.mount("metadata", CowFsOpenMode::ReadOnly, false).await;
-        let dir = ro.lookup(&cred, &ro.root(), "dir1099").await.unwrap();
+        let dir = ro.lookup(&cred, &ro.root(), "dir1499").await.unwrap();
         assert_eq!(
             ro.getxattr(&cred, &dir.handle, "user.data").await.unwrap(),
             data
@@ -658,7 +658,7 @@ fn rejected_upload_and_staging_immediately_clear_writer_lease() {
                 .await;
             let result = if volume == "put" {
                 let mut builder = PackBuilder::new();
-                builder.push(cowtree::sha256(b"bytes"), b"bytes").unwrap();
+                builder.push(cowtree::sha384(b"bytes"), b"bytes").unwrap();
                 let pack = builder.finish().unwrap().pop().unwrap();
                 fs.pack_store_rc()
                     .write_pack(&pack.pack_id, &pack.bytes)

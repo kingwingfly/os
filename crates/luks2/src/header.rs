@@ -7,8 +7,8 @@
 
 use crate::Luks2Error;
 use crate::af::{AfHash, DEFAULT_AF_STRIPES, MAX_AF_STRIPES, af_split_len};
-use crate::cipher::{CIPHER_AES_XTS_PLAIN64, KEYSLOT_SECTOR_SIZE, XTS_AES128_KEY_LEN, XTS_AES256_KEY_LEN};
-use crate::kdf::KdfParams;
+use crate::cipher::{CIPHER_AES_XTS_PLAIN64, KEYSLOT_SECTOR_SIZE, XTS_AES256_KEY_LEN};
+use crate::kdf::{KdfParams, validate_pbkdf2_hash};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -912,9 +912,9 @@ pub fn validate_keyslot_support(slot_id: &str, ks: &Keyslot) -> Result<(), Luks2
             ks.area.area_type
         )));
     }
-    if !matches!(ks.key_size, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
+    if ks.key_size != XTS_AES256_KEY_LEN {
         return Err(Luks2Error::Unsupported(format!(
-            "keyslot {slot_id} unsupported key_size {} (expected 32 or 64)",
+            "keyslot {slot_id} unsupported key_size {} (only 64-byte / 512-bit AES-256-XTS is supported)",
             ks.key_size
         )));
     }
@@ -939,10 +939,13 @@ pub fn validate_keyslot_support(slot_id: &str, ks: &Keyslot) -> Result<(), Luks2
     let area_key_size = ks.area.key_size.ok_or_else(|| {
         Luks2Error::InvalidHeader(format!("keyslot {slot_id} missing area.key_size"))
     })?;
-    if !matches!(area_key_size, XTS_AES128_KEY_LEN | XTS_AES256_KEY_LEN) {
+    if area_key_size != XTS_AES256_KEY_LEN {
         return Err(Luks2Error::Unsupported(format!(
-            "keyslot {slot_id} unsupported area.key_size {area_key_size}"
+            "keyslot {slot_id} unsupported area.key_size {area_key_size} (only 64-byte / 512-bit AES-256-XTS is supported)"
         )));
+    }
+    if let Some(KeyslotKdf::Pbkdf2 { hash, .. }) = &ks.kdf {
+        validate_pbkdf2_hash(hash)?;
     }
     Ok(())
 }
@@ -1040,6 +1043,40 @@ pub fn validate_metadata_support(metadata: &Luks2Metadata) -> Result<(), Luks2Er
         return Err(Luks2Error::Unsupported(
             "LUKS2 container has no supported 'luks2' keyslots".into(),
         ));
+    }
+
+    // Check volume-key digest support for the primary segment: at least one bound digest must use
+    // supported PBKDF2-HMAC-SHA512 (rejecting SHA-256 digests cleanly on inspect/isLuks/open).
+    let mut saw_seg_digest = false;
+    let mut supported_seg_digest = 0usize;
+    let mut first_dig_unsupported: Option<Luks2Error> = None;
+    for (dig_id, dig) in &metadata.digests {
+        if !dig.segments.iter().any(|s| s == seg_id) {
+            continue;
+        }
+        saw_seg_digest = true;
+        if dig.digest_type != "pbkdf2" {
+            if first_dig_unsupported.is_none() {
+                first_dig_unsupported = Some(Luks2Error::Unsupported(format!(
+                    "digest {dig_id} unsupported type '{}'",
+                    dig.digest_type
+                )));
+            }
+            continue;
+        }
+        match validate_pbkdf2_hash(&dig.hash) {
+            Ok(()) => supported_seg_digest += 1,
+            Err(err) => {
+                if first_dig_unsupported.is_none() {
+                    first_dig_unsupported = Some(err);
+                }
+            }
+        }
+    }
+    if saw_seg_digest && supported_seg_digest == 0
+        && let Some(err) = first_dig_unsupported
+    {
+        return Err(err);
     }
 
     Ok(())
@@ -1249,12 +1286,12 @@ fn probe_secondary_header<R: Read + Seek>(reader: &mut R) -> Result<ParsedHeader
     Err(last_err)
 }
 
-/// Helper to construct default `KeyslotAf` (`luks1`, `4000` stripes, `sha256`).
+/// Helper to construct default `KeyslotAf` (`luks1`, `4000` stripes, `sha512`).
 pub fn default_luks1_af() -> KeyslotAf {
     KeyslotAf {
         af_type: "luks1".to_string(),
         stripes: DEFAULT_AF_STRIPES,
-        hash: AfHash::Sha256.as_str().to_string(),
+        hash: AfHash::Sha512.as_str().to_string(),
     }
 }
 

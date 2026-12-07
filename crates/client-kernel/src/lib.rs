@@ -73,6 +73,72 @@ pub const VERSION: &str = "2";
 /// Linux's init PID.
 pub(crate) const INIT: u32 = 1;
 
+#[derive(Clone, Default)]
+pub(crate) struct OciTrustConfig {
+    pub(crate) trust: Option<image::Trust>,
+    pub(crate) allow_unsigned_dev: bool,
+}
+
+thread_local! {
+    static BOOT_OCI_TRUST: RefCell<Option<image::Trust>> = const { RefCell::new(None) };
+    static INSTANCE_OCI_TRUST: RefCell<HashMap<String, OciTrustConfig>> =
+        RefCell::new(HashMap::new());
+}
+
+pub(crate) fn current_boot_trust() -> Option<image::Trust> {
+    BOOT_OCI_TRUST.with(|slot| slot.borrow().clone())
+}
+
+pub(crate) fn set_boot_trust_slot(trust: Option<image::Trust>) {
+    BOOT_OCI_TRUST.with(|slot| *slot.borrow_mut() = trust);
+}
+
+pub(crate) fn oci_trust_for_instance(instance_id: &str) -> OciTrustConfig {
+    let instance_cfg = INSTANCE_OCI_TRUST.with(|map| map.borrow().get(instance_id).cloned());
+    match instance_cfg {
+        Some(mut cfg) => {
+            if cfg.trust.is_none() {
+                cfg.trust = current_boot_trust();
+            }
+            cfg
+        }
+        None => OciTrustConfig {
+            trust: current_boot_trust(),
+            allow_unsigned_dev: false,
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_instance_oci_trust(
+    instance_id: &str,
+    trust: Option<image::Trust>,
+    allow_unsigned_dev: bool,
+) {
+    INSTANCE_OCI_TRUST.with(|map| {
+        map.borrow_mut().insert(
+            instance_id.to_string(),
+            OciTrustConfig {
+                trust,
+                allow_unsigned_dev,
+            },
+        );
+    });
+}
+
+/// Set the worker-wide production Trust v3 anchor used by OCI snapshot pulls and lazy OCI mounts.
+#[wasm_bindgen]
+pub fn set_boot_trust(trust_json: &str) -> Result<(), JsValue> {
+    let trust = image::Trust::parse(trust_json.as_bytes()).map_err(|e| {
+        fail(Error::because(
+            Errno::EINVAL,
+            format!("invalid trust anchor: {e}"),
+        ))
+    })?;
+    set_boot_trust_slot(Some(trust));
+    Ok(())
+}
+
 /// Monotonic wall clock in whole milliseconds (works on both `wasm32` and native host tests).
 pub(crate) fn now_ms() -> u64 {
     #[cfg(target_arch = "wasm32")]
@@ -1105,7 +1171,7 @@ fn validate_local_exec(local: &LocalExecutable) -> std::result::Result<(), Error
             "invalid local executable size",
         ));
     }
-    if local.digest.len() != 64 || !local.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if local.digest.len() != 96 || !local.digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::because(
             Errno::EINVAL,
             "invalid local executable digest",
@@ -1131,6 +1197,27 @@ pub struct Kernel {
     tun_pending: tun_bridge::TunReservations,
     optional_cloud_mounts: RefCell<Vec<(std::rc::Weak<vfs::MountBacking>, vfs::Handle)>>,
     exports: Rc<export_bridge::ExportBridge>,
+}
+
+impl Drop for Kernel {
+    fn drop(&mut self) {
+        let instance_id = self.state.borrow().instance_id.clone();
+        INSTANCE_OCI_TRUST.with(|map| {
+            map.borrow_mut().remove(&instance_id);
+        });
+    }
+}
+
+impl Kernel {
+    pub(crate) fn install_boot_trust(&self, trust: image::Trust) {
+        let instance_id = self.state.borrow().instance_id.clone();
+        INSTANCE_OCI_TRUST.with(|map| {
+            let mut m = map.borrow_mut();
+            let entry = m.entry(instance_id).or_default();
+            entry.trust = Some(trust.clone());
+        });
+        set_boot_trust_slot(Some(trust));
+    }
 }
 
 #[wasm_bindgen]
@@ -1231,6 +1318,46 @@ impl Kernel {
     /// Instance-local account credentials for workspace binding (ZERO network RPCs).
     pub fn workspace_credentials(&self) -> String {
         self.state.borrow().account.to_creds_json().to_string()
+    }
+
+    /// Configure the production Trust v3 anchor for OCI snapshot pulls and lazy OCI mounts.
+    /// Also updates the worker's boot trust slot so `SandboxKernel::boot` inherits it.
+    pub fn set_trust(&self, trust_json: &str) -> Result<(), JsValue> {
+        let trust = image::Trust::parse(trust_json.as_bytes()).map_err(|e| {
+            fail(Error::because(
+                Errno::EINVAL,
+                format!("invalid trust anchor: {e}"),
+            ))
+        })?;
+        self.install_boot_trust(trust);
+        Ok(())
+    }
+
+    /// Invalidate active OCI trust state for this kernel instance and the worker's boot
+    /// trust slot (fail-closed when a trust-rotation sync cannot reread committed IDB).
+    pub fn clear_trust(&self) {
+        let instance_id = self.state.borrow().instance_id.clone();
+        INSTANCE_OCI_TRUST.with(|map| {
+            let mut m = map.borrow_mut();
+            let entry = m.entry(instance_id).or_default();
+            entry.trust = None;
+            entry.allow_unsigned_dev = false;
+        });
+        set_boot_trust_slot(None);
+    }
+
+    /// Explicitly opt this kernel instance into unsigned OCI development/test mode.
+    /// Production boots MUST leave this `false` (the default).
+    pub fn set_allow_unsigned_oci_dev(&self, allow: bool) {
+        let instance_id = self.state.borrow().instance_id.clone();
+        INSTANCE_OCI_TRUST.with(|map| {
+            let mut m = map.borrow_mut();
+            let entry = m.entry(instance_id).or_insert_with(|| OciTrustConfig {
+                trust: current_boot_trust(),
+                allow_unsigned_dev: false,
+            });
+            entry.allow_unsigned_dev = allow;
+        });
     }
 
     /// Update the instance-local account snapshot (ZERO network RPCs).

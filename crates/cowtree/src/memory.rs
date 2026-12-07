@@ -10,7 +10,7 @@ use crate::store::{
     PackStore, PackTrailer, ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeHead, VolumeId,
     WriterLease, WriterLockGuard, WriterMode,
 };
-use crate::{COWFS_FORMAT_VERSION, PACK_MAX_BYTES, digest_to_hex, sha256};
+use crate::{COWFS_FORMAT_VERSION, PACK_MAX_BYTES, digest_to_hex, sha384};
 use abi::Errno;
 use abi::fs::Timespec;
 use std::cell::RefCell;
@@ -370,6 +370,7 @@ impl HeadStore for MemoryHeadStore {
                         ephemeral_if_unmodified: false,
                         modified: true,
                         updated_at: req.committed_at,
+                        encryption: cur.encryption,
                     }
                 }
                 None => {
@@ -388,6 +389,7 @@ impl HeadStore for MemoryHeadStore {
                         ephemeral_if_unmodified: false,
                         modified: true,
                         updated_at: req.committed_at,
+                        encryption: None,
                     }
                 }
             };
@@ -534,6 +536,7 @@ impl HeadStore for MemoryHeadStore {
                         ephemeral_if_unmodified: true,
                         modified: false,
                         updated_at: existing.updated_at,
+                        encryption: existing.encryption.clone(),
                     };
                     st.heads.insert(fork_vol.clone(), fork_head.clone());
                     let token = st.next_lock_token;
@@ -688,6 +691,7 @@ impl HeadStore for MemoryHeadStore {
                 ephemeral_if_unmodified: cur.ephemeral_if_unmodified,
                 modified: true,
                 updated_at: req.committed_at,
+                encryption: cur.encryption,
             };
             st.heads.insert(req.volume.clone(), next_head.clone());
             st.receipts.insert(
@@ -816,6 +820,10 @@ impl HeadStore for MemoryHeadStore {
                 ephemeral_if_unmodified: req.ephemeral_if_unmodified,
                 modified: false,
                 updated_at: req.created_at,
+                encryption: st
+                    .heads
+                    .get(&req.source_volume)
+                    .and_then(|s| s.encryption.clone()),
             };
             st.heads.insert(req.new_volume.clone(), head.clone());
             Ok(head)
@@ -1133,7 +1141,7 @@ impl PackStore for MemoryPackStore {
             if let Some(err) = st.fail_next_write.take() {
                 return Err(err);
             }
-            if digest_to_hex(&sha256(bytes)) != pack_id.0 {
+            if digest_to_hex(&sha384(bytes)) != pack_id.0 {
                 return Err(Errno::EINVAL);
             }
             let trailer = decode_pack_trailer(bytes)?;
@@ -1144,7 +1152,7 @@ impl PackStore for MemoryPackStore {
                 created_at: Timespec { sec: 0, nsec: 0 },
             };
             let existing_valid = st.packs.get(pack_id).is_some_and(|existing| {
-                existing.len() == bytes.len() && digest_to_hex(&sha256(existing)) == pack_id.0
+                existing.len() == bytes.len() && digest_to_hex(&sha384(existing)) == pack_id.0
             });
             if !existing_valid {
                 if let Some(quota) = st.quota_bytes {

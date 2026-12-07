@@ -2,17 +2,21 @@
 //! An upload holds a quota reservation until the DO accepts the trailer under a live lease.
 use crate::{
     resources::{self, IoRequest},
-    storage_do::{self, Action, Command, Grant, VResult, pack_key},
+    storage_do::{
+        self, Action, BeginReply, Command, Grant, VResult, VolErr, VolResult, pack_key,
+        validate_pack_for_encryption_with_lineage,
+    },
 };
 use abi::{Errno, remote_volume as w};
 use cowtree::{
-    PackId, PackIndexEntry, VolumeId, digest_from_hex,
+    CasDigest, LineageId, PACK_ENC_ORDINAL_BYTES, PACK_ENC_SALT_BYTES, PACK_FLAG_ENC_AES256GCM,
+    PackId, PackIndexEntry, VolumeEncryptionMeta, VolumeId, digest_from_hex, lineage_id_from_hex,
     pack::{PACK_FOOTER_BYTES, decode_pack_footer, decode_pack_trailer_bytes},
 };
 use futures_util::{StreamExt, TryStreamExt};
-use serde::de::DeserializeOwned;
-use sha2::{Digest as _, Sha256};
-use std::{cell::RefCell, rc::Rc};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest as _, Sha384};
+use std::{cell::RefCell, collections::HashSet, rc::Rc};
 use worker::*;
 
 fn io(_: worker::Error) -> Errno {
@@ -51,6 +55,11 @@ fn internal(
         .with_body(body.map(Into::into));
     Request::new_with_init(url, &init).map_err(io)
 }
+pub(crate) enum RevalidateErr {
+    DrainRequired,
+    Errno(Errno),
+}
+
 pub(crate) async fn verify(req: &Request, env: &Env) -> VResult<Grant> {
     verify_with_volume(req, env, None).await
 }
@@ -59,33 +68,75 @@ pub(crate) async fn verify_with_volume(
     env: &Env,
     volume_override: Option<&str>,
 ) -> VResult<Grant> {
-    let sub = internal(
+    verify_volume_inner(req, env, volume_override, false)
+        .await
+        .map_err(|e| match e {
+            RevalidateErr::DrainRequired => Errno::EIO,
+            RevalidateErr::Errno(err) => err,
+        })
+}
+pub(crate) async fn verify_for_storage_revalidate(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+) -> std::result::Result<Grant, RevalidateErr> {
+    verify_volume_inner(req, env, volume_override, true).await
+}
+async fn verify_volume_inner(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    no_drain: bool,
+) -> std::result::Result<Grant, RevalidateErr> {
+    let mut sub = internal(
         req,
         "https://authority/internal/service-auth/verify-volume",
         None,
         volume_override,
-    )?;
+    )
+    .map_err(RevalidateErr::Errno)?;
+    if no_drain {
+        sub.headers_mut()
+            .map_err(|e| RevalidateErr::Errno(io(e)))?
+            .set("X-OS-Storage-Revalidate", "1")
+            .map_err(|e| RevalidateErr::Errno(io(e)))?;
+    }
     let mut resp = env
         .durable_object("AUTHORITY")
-        .map_err(io)?
+        .map_err(|e| RevalidateErr::Errno(io(e)))?
         .get_by_name("filesystem")
-        .map_err(io)?
+        .map_err(|e| RevalidateErr::Errno(io(e)))?
         .fetch_with_request(sub)
         .await
-        .map_err(io)?;
+        .map_err(|e| RevalidateErr::Errno(io(e)))?;
+    if resp.status_code() == 503 {
+        let drain_required = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("drain_required").and_then(|b| b.as_bool()))
+            .unwrap_or(false);
+        return Err(if drain_required {
+            RevalidateErr::DrainRequired
+        } else {
+            RevalidateErr::Errno(Errno::EIO)
+        });
+    }
     if resp.status_code() == 403 {
-        return Err(Errno::EACCES);
+        return Err(RevalidateErr::Errno(Errno::EACCES));
     }
     if resp.status_code() != 200 {
-        return Err(Errno::EIO);
+        return Err(RevalidateErr::Errno(Errno::EIO));
     }
-    let grant: Grant = resp.json().await.map_err(io)?;
+    let grant: Grant = resp.json().await.map_err(|e| RevalidateErr::Errno(io(e)))?;
     resources::checked_io(
         env,
         IoRequest {
             batch_id: None,
             ns: grant.ns.clone(),
-            token: header(req, "X-Process-Token")?.ok_or(Errno::EACCES)?,
+            token: header(req, "X-Process-Token")
+                .map_err(RevalidateErr::Errno)?
+                .ok_or(RevalidateErr::Errno(Errno::EACCES))?,
             token_is_hash: false,
             pid: None,
             write: false,
@@ -96,11 +147,11 @@ pub(crate) async fn verify_with_volume(
     )
     .await
     .map_err(|e| {
-        if e.errno == Errno::EPERM {
+        RevalidateErr::Errno(if e.errno == Errno::EPERM {
             Errno::EACCES
         } else {
             e.errno
-        }
+        })
     })?;
     Ok(grant)
 }
@@ -110,7 +161,7 @@ async fn storage(
     g: &Grant,
     v: &VolumeId,
     action: Action,
-) -> VResult<Response> {
+) -> VolResult<Response> {
     let cmd = Command {
         grant: g.clone(),
         volume: v.clone(),
@@ -131,11 +182,11 @@ async fn storage(
         .await
         .map_err(io)?;
     if r.status_code() >= 400 {
-        return Err(r
+        let err = r
             .json::<w::VolumeError>()
             .await
-            .map(|e| e.errno)
-            .unwrap_or(Errno::EIO));
+            .unwrap_or_else(|_| w::VolumeError::new(Errno::EIO));
+        return Err(VolErr(err));
     }
     Ok(r)
 }
@@ -145,12 +196,149 @@ async fn meta<T: DeserializeOwned>(
     g: &Grant,
     v: &VolumeId,
     action: Action,
-) -> VResult<T> {
+) -> VolResult<T> {
     storage(req, env, g, v, action)
         .await?
         .json()
         .await
-        .map_err(io)
+        .map_err(|e| VolErr::new(io(e)))
+}
+
+/// Active authorized member public key entry returned by `GET /api/volumes/members-keys`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeMemberKey {
+    pub uid: u32,
+    pub user_id: String,
+    pub principal_kind: String,
+    pub key_version: u32,
+    pub ml_kem_1024_pk_b64: String,
+    pub kem_kid_hex: String,
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sa_kid: Option<String>,
+}
+
+/// Signing-only (`ML-DSA-87`) granter entry for verifying active or pre-revocation `DekWrapV2`
+/// signatures before rotating a volume's key epoch. Never carries an `ML-KEM-1024` encapsulation
+/// key so writers cannot accidentally wrap a new DEK to a revoked principal.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeGranterKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
+    pub user_id: String,
+    pub principal_kind: String,
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    pub active: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct VolumeMembersKeysResponse {
+    pub volume: String,
+    pub tenant: String,
+    pub members: Vec<VolumeMemberKey>,
+    #[serde(default)]
+    pub granters: Vec<VolumeGranterKey>,
+}
+
+pub(crate) fn filter_revoked_member_keys(
+    mut payload: VolumeMembersKeysResponse,
+    revoked_kids: &[String],
+) -> VolumeMembersKeysResponse {
+    let revoked: HashSet<&str> = revoked_kids.iter().map(String::as_str).collect();
+    let mut active_members = Vec::with_capacity(payload.members.len());
+    let mut newly_revoked_granters = Vec::new();
+    for m in payload.members {
+        if revoked.contains(m.kem_kid_hex.as_str()) {
+            newly_revoked_granters.push(VolumeGranterKey {
+                uid: Some(m.uid),
+                user_id: m.user_id,
+                principal_kind: m.principal_kind,
+                ml_dsa_87_pk_b64: m.ml_dsa_87_pk_b64,
+                dsa_kid_hex: m.dsa_kid_hex,
+                active: false,
+            });
+        } else {
+            active_members.push(m);
+        }
+    }
+    let active_dsa_kids: HashSet<String> = active_members
+        .iter()
+        .map(|m| m.dsa_kid_hex.clone())
+        .collect();
+    let mut seen_granters: HashSet<String> = HashSet::new();
+    let mut granters = Vec::with_capacity(payload.granters.len() + newly_revoked_granters.len());
+    for mut g in payload.granters {
+        if !active_dsa_kids.contains(&g.dsa_kid_hex) {
+            g.active = false;
+        }
+        if seen_granters.insert(g.dsa_kid_hex.clone()) {
+            granters.push(g);
+        }
+    }
+    for g in newly_revoked_granters {
+        if seen_granters.insert(g.dsa_kid_hex.clone()) {
+            granters.push(g);
+        }
+    }
+    payload.members = active_members;
+    payload.granters = granters;
+    payload
+}
+
+async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
+    let url = req.url().map_err(io)?;
+    let volume = url
+        .query_pairs()
+        .find_map(|(k, v)| (k == "volume" && !v.is_empty()).then(|| v.into_owned()))
+        .ok_or(Errno::EINVAL)?;
+    if !abi::auth_v2::valid_id(&volume) {
+        return Err(Errno::EINVAL.into());
+    }
+    if let Some(hdr_vol) = header(req, "X-OS-Volume")?.filter(|s| !s.is_empty())
+        && hdr_vol != volume
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    let grant = verify_with_volume(req, env, Some(&volume)).await?;
+    if (!grant.can_read && !grant.can_write) || !grant.scope.allows_volume(&volume, false) {
+        return Err(Errno::EACCES.into());
+    }
+    let sub = internal(
+        req,
+        "https://authority/internal/service-auth/volume-members-keys",
+        None,
+        Some(&volume),
+    )?;
+    let mut resp = env
+        .durable_object("AUTHORITY")
+        .map_err(io)?
+        .get_by_name("filesystem")
+        .map_err(io)?
+        .fetch_with_request(sub)
+        .await
+        .map_err(io)?;
+    if resp.status_code() == 403 {
+        return Err(Errno::EACCES.into());
+    }
+    if resp.status_code() == 400 {
+        return Err(Errno::EINVAL.into());
+    }
+    if resp.status_code() != 200 {
+        return Err(Errno::EIO.into());
+    }
+    let directory: VolumeMembersKeysResponse = resp.json().await.map_err(io)?;
+    let revoked_kids: Vec<String> = meta(
+        req,
+        env,
+        &grant,
+        &VolumeId(volume),
+        Action::RevokedKids,
+    )
+    .await?;
+    let filtered = filter_revoked_member_keys(directory, &revoked_kids);
+    Response::from_json(&filtered).map_err(|e| VolErr::new(io(e)))
 }
 const IO_SLICE: u64 = 64 * 1024;
 
@@ -225,24 +413,30 @@ async fn paced_stream(
 pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
     match route(&mut req, env).await {
         Ok(r) => Ok(r),
-        Err(e) => storage_do::error(e),
+        Err(e) => storage_do::volume_error(e.0),
     }
 }
-async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
+async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
     let path = req.path();
+    if path == "/api/volumes/members-keys" {
+        if req.method() != Method::Get {
+            return Err(Errno::EINVAL.into());
+        }
+        return members_keys(req, env).await;
+    }
     if path == "/api/volumes/rpc" && req.method() == Method::Post {
         if header(req, "Content-Length")?
             .and_then(|s| s.parse::<usize>().ok())
             .is_some_and(|n| n > w::CONTROL_BODY_MAX)
         {
-            return Err(Errno::EFBIG);
+            return Err(Errno::EFBIG.into());
         }
         let mut stream = req.stream().map_err(|_| Errno::EINVAL)?;
         let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(io)?;
             if buf.len() + chunk.len() > w::CONTROL_BODY_MAX {
-                return Err(Errno::EFBIG);
+                return Err(Errno::EFBIG.into());
             }
             buf.extend(chunk);
         }
@@ -250,7 +444,7 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
         let mut grant = verify_with_volume(req, env, Some(&rpc.volume.0)).await?;
         let destination = match &rpc.call {
             w::Operation::Fork { .. } if !grant.can_read || !grant.can_write => {
-                return Err(Errno::EACCES);
+                return Err(Errno::EACCES.into());
             }
             w::Operation::Fork { request } => Some(request.new_volume.0.clone()),
             w::Operation::AttachRw {
@@ -271,13 +465,13 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
                 }
                 Err(Errno::EACCES) | Ok(_) if matches!(rpc.call, w::Operation::AttachRw { .. }) => {
                 }
-                Err(e) => return Err(e),
-                Ok(_) => return Err(Errno::EACCES),
+                Err(e) => return Err(e.into()),
+                Ok(_) => return Err(Errno::EACCES.into()),
             }
         }
         let action = Action::Rpc(rpc.call);
         if !grant.permits(&rpc.volume, &action) {
-            return Err(Errno::EACCES);
+            return Err(Errno::EACCES.into());
         }
         return storage(req, env, &grant, &rpc.volume, action).await;
     }
@@ -293,12 +487,12 @@ async fn route(req: &mut Request, env: &Env) -> VResult<Response> {
         || (matches!(req.method(), Method::Get | Method::Head) && !grant.can_read)
         || !grant.scope.allows_volume(&v.0, req.method() == Method::Put)
     {
-        return Err(Errno::EACCES);
+        return Err(Errno::EACCES.into());
     }
     match req.method() {
         Method::Put => upload(req, env, &grant, &v, &id).await,
         Method::Get | Method::Head => download(req, env, &grant, &v, &id).await,
-        _ => Err(Errno::EINVAL),
+        _ => Err(Errno::EINVAL.into()),
     }
 }
 async fn upload(
@@ -307,13 +501,13 @@ async fn upload(
     g: &Grant,
     v: &VolumeId,
     p: &PackId,
-) -> VResult<Response> {
+) -> VolResult<Response> {
     let size = header(req, "Content-Length")?
         .ok_or(Errno::EINVAL)?
         .parse::<u64>()
         .map_err(|_| Errno::EINVAL)?;
     if size > w::PACK_MAX_BYTES as u64 {
-        return Err(Errno::EFBIG);
+        return Err(Errno::EFBIG.into());
     }
     let fence = |name| {
         header(req, name)?
@@ -325,7 +519,17 @@ async fn upload(
         incarnation: fence("X-OS-Incarnation")?,
         fence: fence("X-OS-Fence")?,
     };
-    let id: String = meta(
+    let origin_lineage_id = match header(req, "X-OS-Origin-Lineage")?.filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let lin = lineage_id_from_hex(&raw).map_err(|_| Errno::EINVAL)?;
+            if lin.is_zero() {
+                return Err(Errno::EINVAL.into());
+            }
+            Some(lin)
+        }
+        None => None,
+    };
+    let begin: BeginReply = meta(
         req,
         env,
         g,
@@ -337,11 +541,14 @@ async fn upload(
         },
     )
     .await?;
-    let result = async {
+    let id = begin.id;
+    let encryption = begin.encryption;
+    let allow_historical = begin.allow_historical_restore_epochs;
+    let result: VolResult<Response> = async {
         let bucket = env.bucket("FILES").map_err(io)?;
         let key = pack_key(&g.tenant, p);
         let expected = digest_from_hex(&p.0)?;
-        let hash = Rc::new(RefCell::new(Sha256::new()));
+        let hash = Rc::new(RefCell::new(Sha384::new()));
         let update = hash.clone();
         let input = req.stream().map_err(io)?;
         let stream = paced_stream(req, env, g, true, input, size)
@@ -349,15 +556,23 @@ async fn upload(
             .inspect_ok(move |chunk| update.borrow_mut().update(chunk));
         let object = bucket
             .put(&key, FixedLengthStream::wrap(stream, size))
-            .sha256(expected.to_vec())
+            .sha384(expected.0.to_vec())
             .execute()
             .await
             .map_err(io)?;
-        let actual: [u8; 32] = hash.take().finalize().into();
-        if actual != expected {
-            return Err(Errno::EIO);
+        let actual: [u8; 48] = hash.take().finalize().into();
+        if CasDigest(actual) != expected {
+            return Err(Errno::EIO.into());
         }
-        let entries = verified_entries(&bucket, &key, size as u32).await?;
+        let (key_epoch, effective_lineage_id, entries) = verified_entries(
+            &bucket,
+            &key,
+            size as u32,
+            &encryption,
+            origin_lineage_id,
+            allow_historical,
+        )
+        .await?;
         storage(
             req,
             env,
@@ -367,6 +582,8 @@ async fn upload(
                 pack_id: p.clone(),
                 id: id.clone(),
                 lease,
+                key_epoch,
+                origin_lineage_id: effective_lineage_id,
                 entries,
                 etag: object.ok_or(Errno::EIO)?.etag(),
             },
@@ -375,6 +592,10 @@ async fn upload(
     }
     .await;
     if result.is_err() {
+        // SAFETY: Never call `bucket.delete(&key)` directly on the canonical `t/{t}/cas/{pack_id}`
+        // key on upload error — another live writer or committed head may reference the same
+        // immutable pack. Only release our reservation via `Action::Abandon` so DO-owned
+        // reference-counted GC removes truly unreferenced objects safely.
         let _ = storage(
             req,
             env,
@@ -413,7 +634,7 @@ async fn verified_trailer(
     bucket: &Bucket,
     key: &str,
     size: u32,
-) -> VResult<(u32, Vec<PackIndexEntry>)> {
+) -> VResult<(u32, cowtree::KeyEpoch, Option<LineageId>, Vec<PackIndexEntry>)> {
     let footer = size
         .checked_sub(PACK_FOOTER_BYTES as u32)
         .ok_or(Errno::EIO)?;
@@ -422,50 +643,177 @@ async fn verified_trailer(
     let payload = footer.checked_sub(len).ok_or(Errno::EIO)?;
     let trailer =
         decode_pack_trailer_bytes(&range_bytes(bucket, key, payload, len).await?, sha, payload)?;
-    Ok((payload, trailer.entries))
+    let trailer_lineage =
+        (!trailer.origin_lineage_id.is_zero()).then_some(trailer.origin_lineage_id);
+    Ok((payload, trailer.key_epoch, trailer_lineage, trailer.entries))
 }
-async fn verified_entries(bucket: &Bucket, key: &str, size: u32) -> VResult<Vec<PackIndexEntry>> {
-    let (payload, entries) = verified_trailer(bucket, key, size).await?;
-    // The index authenticates locations. Independently authenticate the actual block content
-    // before admitting those locations. Read the payload in a single streaming R2 request.
+
+/// Reconcile optional client `X-OS-Origin-Lineage` header against the authoritative `COWP` v2 wire
+/// `PackTrailer::origin_lineage_id`. Always fails closed (`EINVAL`) when:
+/// - either lineage is `LineageId::ZERO`,
+/// - an unencrypted pack carries any lineage, or
+/// - `X-OS-Origin-Lineage` contradicts the wire trailer's `origin_lineage_id`.
+pub(crate) fn reconcile_pack_origin_lineage(
+    header_lineage: Option<LineageId>,
+    trailer_lineage: Option<LineageId>,
+    encrypted: bool,
+) -> VolResult<Option<LineageId>> {
+    if let Some(hl) = header_lineage
+        && hl.is_zero()
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    if let Some(tl) = trailer_lineage
+        && tl.is_zero()
+    {
+        return Err(Errno::EINVAL.into());
+    }
+    if !encrypted {
+        if header_lineage.is_some() || trailer_lineage.is_some() {
+            return Err(Errno::EINVAL.into());
+        }
+        return Ok(None);
+    }
+    match trailer_lineage {
+        Some(tl) => {
+            if let Some(hl) = header_lineage
+                && hl != tl
+            {
+                return Err(Errno::EINVAL.into());
+            }
+            Ok(Some(tl))
+        }
+        // Encrypted `COWP` v2 packs MUST carry a non-zero wire `PackTrailer::origin_lineage_id`;
+        // never trust an optional client `X-OS-Origin-Lineage` header on its own.
+        None => Err(Errno::EINVAL.into()),
+    }
+}
+const PACK_ENC_HDR_BYTES: usize =
+    PACK_ENC_SALT_BYTES as usize + PACK_ENC_ORDINAL_BYTES as usize;
+
+/// Incremental payload verifier enforcing per-entry SHA-384 integrity plus (for encrypted
+/// `PACK_FLAG_ENC_AES256GCM` entries) one uniform 32-byte `pack_salt` across the entire pack and
+/// an embedded big-endian `block_ordinal` equal to each entry's exact 0-based index (`EINVAL`).
+pub(crate) struct PackPayloadVerifier<'a> {
+    entries: &'a [PackIndexEntry],
+    index: usize,
+    seen: usize,
+    block: Sha384,
+    hdr: [u8; PACK_ENC_HDR_BYTES],
+    expected_salt: Option<[u8; PACK_ENC_SALT_BYTES as usize]>,
+}
+
+impl<'a> PackPayloadVerifier<'a> {
+    pub(crate) fn new(entries: &'a [PackIndexEntry]) -> Self {
+        Self {
+            entries,
+            index: 0,
+            seen: 0,
+            block: Sha384::new(),
+            hdr: [0u8; PACK_ENC_HDR_BYTES],
+            expected_salt: None,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut input: &[u8]) -> VolResult<()> {
+        while !input.is_empty() {
+            let e = self.entries.get(self.index).ok_or(Errno::EIO)?;
+            let n = input.len().min(e.len as usize - self.seen);
+            if self.seen < PACK_ENC_HDR_BYTES {
+                let copy = n.min(PACK_ENC_HDR_BYTES - self.seen);
+                self.hdr[self.seen..self.seen + copy].copy_from_slice(&input[..copy]);
+            }
+            self.block.update(&input[..n]);
+            self.seen += n;
+            input = &input[n..];
+            if self.seen == e.len as usize {
+                let actual: [u8; 48] = std::mem::take(&mut self.block).finalize().into();
+                if CasDigest(actual) != e.digest {
+                    return Err(Errno::EIO.into());
+                }
+                if (e.flags & PACK_FLAG_ENC_AES256GCM) != 0 {
+                    if (e.len as usize) < PACK_ENC_HDR_BYTES {
+                        return Err(Errno::EINVAL.into());
+                    }
+                    let mut salt = [0u8; PACK_ENC_SALT_BYTES as usize];
+                    salt.copy_from_slice(&self.hdr[..PACK_ENC_SALT_BYTES as usize]);
+                    match self.expected_salt {
+                        None => self.expected_salt = Some(salt),
+                        Some(prev) if prev != salt => return Err(Errno::EINVAL.into()),
+                        Some(_) => {}
+                    }
+                    let mut ord_bytes = [0u8; PACK_ENC_ORDINAL_BYTES as usize];
+                    ord_bytes.copy_from_slice(
+                        &self.hdr[PACK_ENC_SALT_BYTES as usize..PACK_ENC_HDR_BYTES],
+                    );
+                    let ordinal = u64::from_be_bytes(ord_bytes);
+                    if ordinal != self.index as u64 {
+                        return Err(Errno::EINVAL.into());
+                    }
+                }
+                self.index += 1;
+                self.seen = 0;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> VolResult<()> {
+        if self.index != self.entries.len() || self.seen != 0 {
+            return Err(Errno::EIO.into());
+        }
+        Ok(())
+    }
+}
+
+async fn verified_entries(
+    bucket: &Bucket,
+    key: &str,
+    size: u32,
+    encryption: &VolumeEncryptionMeta,
+    header_origin_lineage_id: Option<LineageId>,
+    allow_historical_restore: bool,
+) -> VolResult<(cowtree::KeyEpoch, Option<LineageId>, Vec<PackIndexEntry>)> {
+    let (payload, key_epoch, trailer_lineage, entries) =
+        verified_trailer(bucket, key, size).await?;
+    let effective_lineage = reconcile_pack_origin_lineage(
+        header_origin_lineage_id,
+        trailer_lineage,
+        encryption.mode.is_encrypted(),
+    )?;
+    // Enforce Wave E IND-CPA `COWP` v2 entry flags, `raw_len == 0`, payload bounds, authoritative
+    // `origin_lineage_id`, and writer `key_epoch` BEFORE streaming the payload back from R2
+    // (`Action::Seal` also re-checks under the authoritative DO SQLite lock).
+    validate_pack_for_encryption_with_lineage(
+        encryption,
+        key_epoch,
+        effective_lineage,
+        &entries,
+        allow_historical_restore,
+    )?;
+    // The index authenticates locations. Independently authenticate the actual block content,
+    // shared per-pack salt, and exact 0-based entry ordinals before admitting those locations.
     let mut offset = 0;
     for e in &entries {
         if e.offset != offset || e.len == 0 {
-            return Err(Errno::EIO);
+            return Err(Errno::EIO.into());
         }
         offset = offset.checked_add(e.len).ok_or(Errno::EIO)?;
     }
     if offset != payload {
-        return Err(Errno::EIO);
+        return Err(Errno::EIO.into());
     }
     if payload > 0 {
         let obj = range(bucket, key, 0, payload).await?;
         let mut stream = obj.body().ok_or(Errno::EIO)?.stream().map_err(io)?;
-        let (mut index, mut seen, mut block) = (0, 0usize, Sha256::new());
+        let mut verifier = PackPayloadVerifier::new(&entries);
         while let Some(bytes) = stream.next().await {
             let bytes = bytes.map_err(io)?;
-            let mut input = bytes.as_slice();
-            while !input.is_empty() {
-                let e = entries.get(index).ok_or(Errno::EIO)?;
-                let n = input.len().min(e.len as usize - seen);
-                block.update(&input[..n]);
-                seen += n;
-                input = &input[n..];
-                if seen == e.len as usize {
-                    let actual: [u8; 32] = std::mem::take(&mut block).finalize().into();
-                    if actual != e.digest {
-                        return Err(Errno::EIO);
-                    }
-                    index += 1;
-                    seen = 0;
-                }
-            }
+            verifier.update(&bytes)?;
         }
-        if index != entries.len() || seen != 0 {
-            return Err(Errno::EIO);
-        }
+        verifier.finish()?;
     }
-    Ok(entries)
+    Ok((key_epoch, effective_lineage, entries))
 }
 async fn download(
     req: &Request,
@@ -473,7 +821,7 @@ async fn download(
     g: &Grant,
     v: &VolumeId,
     p: &PackId,
-) -> VResult<Response> {
+) -> VolResult<Response> {
     let requested_range = header(req, "Range")?;
     let size: u64 = meta(
         req,
@@ -535,4 +883,148 @@ async fn download(
         Response::from_stream(paced_stream(req, env, g, false, input, len).await?).map_err(io)?
     };
     Ok(body.with_status(status).with_headers(headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_enc_entry(
+        offset: u32,
+        salt: [u8; 32],
+        ordinal: u64,
+        body: &[u8],
+    ) -> (PackIndexEntry, Vec<u8>) {
+        let mut stored = Vec::with_capacity(40 + body.len());
+        stored.extend_from_slice(&salt);
+        stored.extend_from_slice(&ordinal.to_be_bytes());
+        stored.extend_from_slice(body);
+        let digest = CasDigest(Sha384::digest(&stored).into());
+        let entry = PackIndexEntry {
+            digest,
+            offset,
+            len: stored.len() as u32,
+            raw_len: 0,
+            flags: PACK_FLAG_ENC_AES256GCM,
+        };
+        (entry, stored)
+    }
+
+    fn verify_chunked(entries: &[PackIndexEntry], payload: &[u8], chunk_sz: usize) -> VolResult<()> {
+        let mut v = PackPayloadVerifier::new(entries);
+        for chunk in payload.chunks(chunk_sz) {
+            v.update(chunk)?;
+        }
+        v.finish()
+    }
+
+    #[test]
+    fn encrypted_pack_verifier_checks_shared_salt_and_exact_ordinals() {
+        let salt_a = [0x11u8; 32];
+        let salt_b = [0x22u8; 32];
+        let body = [0xABu8; 24];
+
+        let (e0, b0) = make_enc_entry(0, salt_a, 0, &body);
+        let (e1, b1) = make_enc_entry(e0.len, salt_a, 1, &body);
+        let mut ok_payload = Vec::new();
+        ok_payload.extend_from_slice(&b0);
+        ok_payload.extend_from_slice(&b1);
+        for chunk_sz in [1, 7, 13, 40, ok_payload.len()] {
+            assert_eq!(verify_chunked(&[e0.clone(), e1.clone()], &ok_payload, chunk_sz), Ok(()));
+        }
+
+        // Mismatched pack_salt on entry 1 (with valid SHA-384 digest) -> EINVAL!
+        let (bad_salt_e1, bad_salt_b1) = make_enc_entry(e0.len, salt_b, 1, &body);
+        let mut bad_salt_payload = b0.clone();
+        bad_salt_payload.extend_from_slice(&bad_salt_b1);
+        assert_eq!(
+            verify_chunked(&[e0.clone(), bad_salt_e1], &bad_salt_payload, 9),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+
+        // Wrong ordinal on entry 0 (1 instead of 0) -> EINVAL!
+        let (bad_ord0, bad_ord0_b) = make_enc_entry(0, salt_a, 1, &body);
+        assert_eq!(
+            verify_chunked(&[bad_ord0], &bad_ord0_b, 5),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+
+        // Wrong ordinal on entry 1 (0 or 2 instead of 1) -> EINVAL!
+        for bad_ord in [0u64, 2u64] {
+            let (bad_e1, bad_b1) = make_enc_entry(e0.len, salt_a, bad_ord, &body);
+            let mut p = b0.clone();
+            p.extend_from_slice(&bad_b1);
+            assert_eq!(
+                verify_chunked(&[e0.clone(), bad_e1], &p, 11),
+                Err(VolErr::new(Errno::EINVAL))
+            );
+        }
+
+        // Corrupt byte (SHA-384 mismatch) -> EIO!
+        let mut corrupt = ok_payload.clone();
+        corrupt[45] ^= 0xFF;
+        assert_eq!(
+            verify_chunked(&[e0, e1], &corrupt, 16),
+            Err(VolErr::new(Errno::EIO))
+        );
+
+        // Plaintext entry unaffected.
+        let pt = b"hello-plaintext-sysroot-block";
+        let pt_entry = PackIndexEntry {
+            digest: CasDigest(Sha384::digest(pt).into()),
+            offset: 0,
+            len: pt.len() as u32,
+            raw_len: pt.len() as u32,
+            flags: 0,
+        };
+        assert_eq!(verify_chunked(&[pt_entry], pt, 4), Ok(()));
+    }
+
+    #[test]
+    fn wer4_h5_reconcile_pack_origin_lineage_fails_closed() {
+        let lin_a = lineage_id_from_hex("0102030405060708090a0b0c0d0e0f10").unwrap();
+        let lin_b = lineage_id_from_hex("1112131415161718191a1b1c1d1e1f20").unwrap();
+        // Wire trailer lineage is authoritative when supplied; matching header succeeds.
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, Some(lin_a), true),
+            Ok(Some(lin_a))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_a), Some(lin_a), true),
+            Ok(Some(lin_a))
+        );
+        // Contradicting X-OS-Origin-Lineage header MUST fail closed with EINVAL.
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_b), Some(lin_a), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        // Zero lineage rejected in either position.
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(LineageId::ZERO), Some(lin_a), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, Some(LineageId::ZERO), true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        // Missing wire trailer lineage on encrypted pack MUST fail closed even with header set.
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, None, true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_a), None, true),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        // Unencrypted packs reject any lineage.
+        assert_eq!(reconcile_pack_origin_lineage(None, None, false), Ok(None));
+        assert_eq!(
+            reconcile_pack_origin_lineage(None, Some(lin_a), false),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+        assert_eq!(
+            reconcile_pack_origin_lineage(Some(lin_a), None, false),
+            Err(VolErr::new(Errno::EINVAL))
+        );
+    }
 }

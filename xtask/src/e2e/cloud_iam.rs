@@ -3,15 +3,18 @@
 
 use super::SuiteContext;
 use super::common::{
-    ExecOpts, POLL, READY, api_login_root, api_register_user, cloud_sign_in, cloud_sign_out,
+    ExecOpts, POLL, READY, api_bootstrap_root, api_login, api_register_user,
+    api_register_user_with_enrollment, browser_cloud_login, cloud_sign_in, cloud_sign_out,
     cloud_status, default_cloud_scope, exec_cmd, exec_cmd_ok, exec_sh, no_exceptions, open_app,
     page_call, page_errno, settings_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
 };
 use super::suites::Suite;
 use crate::cdp::{
-    CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result, ed25519_public_jwk,
-    sign_ed25519_jwt, sign_ed25519_jwt_from_jwk,
+    CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result, generate_ml_dsa_87_sa_keypair,
+    ml_dsa_87_public_jwk, rsa_test_public_jwk, sign_ml_dsa_87_jwt, sign_ml_dsa_87_jwt_from_jwk,
+    sign_rs256_test_jwt,
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 use std::fmt;
 use std::fs::File;
@@ -40,6 +43,10 @@ pub fn suites() -> Vec<Suite> {
         Suite {
             name: "cloud-track-b3-sa-oidc",
             run: cloud_track_b3_sa_oidc,
+        },
+        Suite {
+            name: "volume-e2ee-wave-e",
+            run: volume_e2ee_wave_e,
         },
     ]
 }
@@ -797,19 +804,7 @@ fn dedicated_kernel_err(page: &Page<'_>, tag: &str, call_type: &str, args: Value
 }
 
 fn browser_cloud_login_root(page: &Page<'_>, password: &str) -> Result<()> {
-    let ip = format!("e2e-br-{}", unique_suffix());
-    let res = page.evaluate_async(&format!(
-        r#"(async () => {{
-            const r = await fetch('/api/cloud-auth/login', {{
-                method: 'POST',
-                headers: {{ 'Content-Type': 'application/json', 'CF-Connecting-IP': {ip} }},
-                body: JSON.stringify({{ username: 'root', password: {pw} }}),
-            }});
-            return {{ ok: r.ok, status: r.status, text: await r.text() }};
-        }})()"#,
-        ip = json!(ip),
-        pw = json!(password),
-    ))?;
+    let res = browser_cloud_login(page, "root", password)?;
     ensure(
         res["ok"] == true,
         format!("browser root cloud login failed: {res}"),
@@ -847,7 +842,47 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
     if !ctx.is_wrangler {
         return Ok(());
     }
+    let bootstrap_secret = ctx.bootstrap_secret()?;
     let root_pw = ctx.root_password()?;
+    ensure(
+        bootstrap_secret != root_pw,
+        "Codex B2: E2E root_password must be distinct from deployment bootstrap_secret",
+    )?;
+
+    // Codex B2: Bootstrap root with an independent root_password != bootstrap_secret, verify
+    // re-bootstrap returns 409, and verify bootstrap_secret CANNOT be used for ordinary root login.
+    {
+        let mut root_b2 = ctx.http_client()?;
+        let boot_or_login = ctx.login_root(&mut root_b2)?;
+        ensure(
+            boot_or_login.ok(),
+            format!("root bootstrap/login failed ({}): {}", boot_or_login.status(), boot_or_login.text()),
+        )?;
+
+        let mut second_bs = ctx.http_client()?;
+        let second_resp = api_bootstrap_root(&mut second_bs, &bootstrap_secret, &root_pw)?;
+        ensure_eq(
+            second_resp.status(),
+            409,
+            &format!("second bootstrap-root must return 409: {}", second_resp.text()),
+        )?;
+
+        let mut bs_as_pw = ctx.http_client()?;
+        let bs_login = api_login(&mut bs_as_pw, "root", &bootstrap_secret)?;
+        ensure_eq(
+            bs_login.status(),
+            401,
+            &format!("bootstrap_secret must fail 401 on ordinary root login: {}", bs_login.text()),
+        )?;
+
+        let mut rp_login_cli = ctx.http_client()?;
+        let rp_login = api_login(&mut rp_login_cli, "root", &root_pw)?;
+        ensure_eq(
+            rp_login.status(),
+            200,
+            &format!("independent root_password login failed: {}", rp_login.text()),
+        )?;
+    }
 
     // Phase A: Live `/api/service-auth` v2 negotiation, host-proof fencing, and retired `/api/sys` refusal.
     {
@@ -1208,7 +1243,7 @@ fn cloud_signin_auth(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Prepare a test cloud file for immediate `/api/file` revocation check.
         let mut root_http = ctx.http_client()?;
-        ensure(api_login_root(&mut root_http, &root_pw)?.ok(), "root http login")?;
+        ensure(ctx.login_root(&mut root_http)?.ok(), "root http login")?;
         let rev_file = format!("/guest/sigkill-rev-{}.txt", unique_suffix());
         let reexec_file = format!("/guest/reexec-rot-{}.txt", unique_suffix());
         sys_put(&mut root_http, &rev_file, b"SECRET_SIGKILL")?;
@@ -1443,7 +1478,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     {
         let mut client = ctx.http_client()?;
         sys_call(&mut client, json!("getcreds"))?;
-        ensure(api_login_root(&mut client, &root_pw)?.ok(), "root login failed")?;
+        ensure(ctx.login_root(&mut client)?.ok(), "root login failed")?;
 
         let inst = AttachedInstance::attach(&mut client)?;
         let p = inst.mint(&mut client, full_scope(), true, "/user", false)?;
@@ -1710,7 +1745,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     // Phase B: Browser `/mnt/cloud` + `ENOTCONN` reconnect via CDP Fetch interception on dedicated client-kernel Worker.
     {
         let mut root_http = ctx.http_client()?;
-        ensure(api_login_root(&mut root_http, &root_pw)?.ok(), "root login for phase B")?;
+        ensure(ctx.login_root(&mut root_http)?.ok(), "root login for phase B")?;
         let base = format!("/cloudfs-ck-{}", unique_suffix());
         sys_mkdirp(&mut root_http, &base, 0o755)?;
         sys_put(&mut root_http, &format!("{base}/ok.txt"), b"ok-reconnect")?;
@@ -1858,7 +1893,7 @@ fn cloudfs_instance_isolation(ctx: &SuiteContext<'_>) -> Result<()> {
     // Phase C: 2-tab `/mnt/cloud` sharing with isolated PIDs, `/proc`, `/run`, and `/tmp`.
     {
         let mut cleanup_http = ctx.http_client()?;
-        ensure(api_login_root(&mut cleanup_http, &root_pw)?.ok(), "cleanup root login")?;
+        ensure(ctx.login_root(&mut cleanup_http)?.ok(), "cleanup root login")?;
         let shared_file = format!("/guest/shared-inst-{}.txt", unique_suffix());
 
         let tab_a = ctx.page;
@@ -2000,22 +2035,10 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut alice_cli = ctx.http_client()?;
         let mut bob_cli = ctx.http_client()?;
 
-        let (st, _, txt) = api_json(
-            &mut alice_cli,
-            "POST",
-            "/api/cloud-auth/register",
-            Some(&json!({ "username": alice_name, "password": user_pass })),
-            &[],
-        )?;
-        ensure_eq(st, 201, &format!("register alice: {txt}"))?;
-        let (st, _, txt) = api_json(
-            &mut bob_cli,
-            "POST",
-            "/api/cloud-auth/register",
-            Some(&json!({ "username": bob_name, "password": user_pass })),
-            &[],
-        )?;
-        ensure_eq(st, 201, &format!("register bob: {txt}"))?;
+        let reg_a = api_register_user(&mut alice_cli, &alice_name, &user_pass, false)?;
+        ensure_eq(reg_a.status(), 201, &format!("register alice: {}", reg_a.text()))?;
+        let reg_b = api_register_user(&mut bob_cli, &bob_name, &user_pass, false)?;
+        ensure_eq(reg_b.status(), 201, &format!("register bob: {}", reg_b.text()))?;
 
         let (st, alice_ctx, _) = api_json(&mut alice_cli, "GET", "/api/cloud/context", None, &[])?;
         ensure_eq(st, 200, "alice /api/cloud/context")?;
@@ -2162,15 +2185,37 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             "forked sysroot id",
         )?;
 
-        // Break-glass root lockout & guaranteed recovery!
-        let (st, _, txt) = api_json(
-            &mut root_cli,
-            "POST",
-            "/api/cloud-auth/login",
-            Some(&json!({ "username": "root", "password": root_pw })),
-            &[],
+        // Wave E sysroot boot target policy: `cowfs:sr` defaults to Encrypted; immutable signed
+        // public sysroots explicitly opt in via `ro rootflags=subvol=@,public_unencrypted` (RW rejected!).
+        let enc_rt = abi::boot::parse_root_target_from_cmdline(&format!(
+            "root=cowfs:sr:{org_slug}:prod:app-vol ro rootflags=subvol=@"
+        ))
+        .map_err(|e| fail(format!("parse encrypted cowfs:sr root target: {e}")))?;
+        ensure_eq(
+            enc_rt.encryption_mode(),
+            abi::remote_volume::VolumeEncryptionMode::Encrypted,
+            "default cowfs:sr root target encryption mode",
         )?;
-        ensure_eq(st, 200, &format!("root login: {txt}"))?;
+        let pub_rt = abi::boot::parse_root_target_from_cmdline(&format!(
+            "root=cowfs:sr:{org_slug}:prod:app-vol ro rootflags=subvol=@,public_unencrypted"
+        ))
+        .map_err(|e| fail(format!("parse public_unencrypted cowfs:sr root target: {e}")))?;
+        ensure_eq(
+            pub_rt.encryption_mode(),
+            abi::remote_volume::VolumeEncryptionMode::PublicUnencrypted,
+            "explicit public_unencrypted,ro cowfs:sr root target encryption mode",
+        )?;
+        ensure(
+            abi::boot::parse_root_target_from_cmdline(&format!(
+                "root=cowfs:sr:{org_slug}:prod:app-vol rw rootflags=public_unencrypted"
+            ))
+            .is_err(),
+            "rw rootflags=public_unencrypted on cowfs:sr must be rejected",
+        )?;
+
+        // Break-glass root lockout & guaranteed recovery!
+        let root_resp = ctx.login_root(&mut root_cli)?;
+        ensure_eq(root_resp.status(), 200, &format!("root login: {}", root_resp.text()))?;
 
         let (_, members_before, _) = api_json(&mut root_cli, "GET", "/api/cloud/orgs/default/members", None, &[])?;
         let had_other_admin = members_before["members"].as_array().is_some_and(|arr| {
@@ -2197,14 +2242,10 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
             ensure_val(&dis["break_glass_disabled"], json!(true), "break_glass_disabled true")?;
 
             let mut locked_root = ctx.http_client()?;
-            let (st, blocked, txt) = api_json(
-                &mut locked_root,
-                "POST",
-                "/api/cloud-auth/login",
-                Some(&json!({ "username": "root", "password": root_pw })),
-                &[],
-            )?;
-            ensure_eq(st, 403, &format!("locked root login: {txt}"))?;
+            let locked_resp = api_login(&mut locked_root, "root", &root_pw)?;
+            let txt = locked_resp.text().to_owned();
+            let blocked: Value = serde_json::from_str(&txt).unwrap_or(Value::Null);
+            ensure_eq(locked_resp.status(), 403, &format!("locked root login: {txt}"))?;
             ensure(
                 blocked["error"].as_str().is_some_and(|s| s.contains("Break-glass")),
                 format!("expected Break-glass error: {blocked}"),
@@ -2227,14 +2268,8 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_val(&en_body["break_glass_disabled"], json!(false), "break_glass_disabled false")?;
         ensure_eq(st_dem, 200, &format!("demote alice: {txt_dem}"))?;
 
-        let (st_retry, _, txt_retry) = api_json(
-            &mut root_cli,
-            "POST",
-            "/api/cloud-auth/login",
-            Some(&json!({ "username": "root", "password": root_pw })),
-            &[],
-        )?;
-        ensure_eq(st_retry, 200, &format!("root retry login: {txt_retry}"))?;
+        let retry_resp = ctx.login_root(&mut root_cli)?;
+        ensure_eq(retry_resp.status(), 200, &format!("root retry login: {}", retry_resp.text()))?;
     }
 
     // B1-02: `sysrootctl` CLI creates & attaches isolated multi-DO CloudFS + org-scoped CowFS sysroots with O(1) fork.
@@ -2471,6 +2506,7 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
     if !ctx.is_wrangler {
         return Ok(());
     }
+    ctx.ensure_root_bootstrapped()?;
     let root_pw = ctx.root_password()?;
 
     // B2-01: Governed Tags inheritance, Custom Roles, CEL Conditional Allow, Explicit Deny override & IAM-filtered listings.
@@ -2487,14 +2523,8 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut carol = ctx.http_client()?;
 
         for (cli, name) in [(&mut alice, &alice_name), (&mut bob, &bob_name), (&mut carol, &carol_name)] {
-            let (st, _, txt) = api_json(
-                cli,
-                "POST",
-                "/api/cloud-auth/register",
-                Some(&json!({ "username": name, "password": pass })),
-                &[],
-            )?;
-            ensure_eq(st, 201, &format!("register {name}: {txt}"))?;
+            let reg = api_register_user(cli, name, &pass, false)?;
+            ensure_eq(reg.status(), 201, &format!("register {name}: {}", reg.text()))?;
         }
 
         ensure_eq(api_json(&mut alice, "POST", "/api/cloud/orgs", Some(&json!({ "slug": org_slug })), &[])?.0, 201, "create org")?;
@@ -2636,14 +2666,8 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
         let org_slug = format!("posix-{suffix}");
 
         let mut alice_api = ctx.http_client()?;
-        let (st, _, txt) = api_json(
-            &mut alice_api,
-            "POST",
-            "/api/cloud-auth/register",
-            Some(&json!({ "username": alice_name, "password": alice_pass })),
-            &[],
-        )?;
-        ensure_eq(st, 201, &format!("register oslogin alice: {txt}"))?;
+        let reg = api_register_user(&mut alice_api, &alice_name, &alice_pass, false)?;
+        ensure_eq(reg.status(), 201, &format!("register oslogin alice: {}", reg.text()))?;
 
         let page = ctx.page;
         page.navigate(&format!("{}/", ctx.base_url))?;
@@ -2776,8 +2800,8 @@ fn cloud_track_b2_iam(ctx: &SuiteContext<'_>) -> Result<()> {
 
         let mut alice_api = ctx.http_client()?;
         let mut bob_api = ctx.http_client()?;
-        ensure_eq(api_json(&mut alice_api, "POST", "/api/cloud-auth/register", Some(&json!({ "username": alice_name, "password": pass })), &[])?.0, 201, "reg alice b2-03")?;
-        ensure_eq(api_json(&mut bob_api, "POST", "/api/cloud-auth/register", Some(&json!({ "username": bob_name, "password": pass })), &[])?.0, 201, "reg bob b2-03")?;
+        ensure_eq(api_register_user(&mut alice_api, &alice_name, &pass, false)?.status(), 201, "reg alice b2-03")?;
+        ensure_eq(api_register_user(&mut bob_api, &bob_name, &pass, false)?.status(), 201, "reg bob b2-03")?;
 
         ensure_eq(api_json(&mut alice_api, "POST", "/api/cloud/orgs", Some(&json!({ "slug": org_slug })), &[])?.0, 201, "org b2-03")?;
         ensure_eq(api_json(&mut alice_api, "POST", &format!("/api/cloud/orgs/{org_slug}/namespaces"), Some(&json!({ "slug": "prod" })), &[])?.0, 201, "ns b2-03")?;
@@ -2867,7 +2891,8 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
     }
     let root_pw = ctx.root_password()?;
 
-    // B3-01: Service Accounts, Ed25519 JWT exchange, JTI replay defense, `actAs`, key policy & revocation.
+    // B3-01: Service Accounts, client-generated ML-DSA-87 + ML-KEM-1024 keys, RFC 9964 JWT exchange,
+    // JTI replay defense, `actAs`, key policy & revocation.
     {
         let suffix = unique_suffix();
         let alice_name = format!("sa{suffix}");
@@ -2879,8 +2904,8 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut bob = ctx.http_client()?;
         let mut anon = ctx.http_client()?;
 
-        ensure_eq(api_json(&mut alice, "POST", "/api/cloud-auth/register", Some(&json!({ "username": alice_name, "password": pass })), &[])?.0, 201, "reg alice b3-01")?;
-        ensure_eq(api_json(&mut bob, "POST", "/api/cloud-auth/register", Some(&json!({ "username": bob_name, "password": pass })), &[])?.0, 201, "reg bob b3-01")?;
+        ensure_eq(api_register_user(&mut alice, &alice_name, &pass, false)?.status(), 201, "reg alice b3-01")?;
+        ensure_eq(api_register_user(&mut bob, &bob_name, &pass, false)?.status(), 201, "reg bob b3-01")?;
         ensure_eq(api_json(&mut alice, "POST", "/api/cloud/orgs", Some(&json!({ "slug": org_slug })), &[])?.0, 201, "org b3-01")?;
         ensure_eq(api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/namespaces"), Some(&json!({ "slug": "prod" })), &[])?.0, 201, "ns prod b3-01")?;
         ensure_eq(api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/namespaces/prod/sysroots"), Some(&json!({ "slug": "box", "backing": "cloudfs" })), &[])?.0, 201, "sr box b3-01")?;
@@ -2909,23 +2934,53 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             "bind sa reader",
         )?;
 
+        // Client-generated ML-DSA-87 + ML-KEM-1024 SA keypair (private material NEVER uploaded!).
+        let sa_kp = generate_ml_dsa_87_sa_keypair()?;
+        let now = now_secs();
+
+        // Server MUST reject any key upload that includes a `priv` field (HTTP 400)!
+        let (bad_priv_st, _, bad_priv_txt) = api_json(
+            &mut alice,
+            "POST",
+            &format!("/api/cloud/orgs/{org_slug}/service-accounts/ci-bot/keys"),
+            Some(&json!({
+                "public_jwk": sa_kp.private_jwk,
+                "kem_public_key_b64": sa_kp.kem_public_key_b64,
+                "label": "must-reject-priv",
+                "expires_at": now + 3600,
+            })),
+            &[],
+        )?;
+        ensure_eq(
+            bad_priv_st,
+            400,
+            &format!("SA key upload containing priv must fail 400: {bad_priv_txt}"),
+        )?;
+
+        // Valid public-only upload succeeds (201) and NEVER echoes private_jwk.
         let (st, mk_key, txt) = api_json(
             &mut alice,
             "POST",
             &format!("/api/cloud/orgs/{org_slug}/service-accounts/ci-bot/keys"),
-            Some(&json!({ "ttl_secs": 3600 })),
+            Some(&json!({
+                "public_jwk": sa_kp.public_jwk,
+                "kem_public_key_b64": sa_kp.kem_public_key_b64,
+                "label": "ci-pqc-key",
+                "expires_at": now + 3600,
+            })),
             &[],
         )?;
         ensure_eq(st, 201, &format!("create sa key: {txt}"))?;
-        ensure_eq(mk_key["key"]["algorithm"].as_str(), Some("EdDSA"), "key algorithm")?;
-        let kid = mk_key["key"]["kid"].as_str().ok_or_else(|| fail("missing key.kid"))?;
-        let private_jwk = &mk_key["private_jwk"];
+        ensure_eq(mk_key["key"]["algorithm"].as_str(), Some("ML-DSA-87"), "key algorithm")?;
+        ensure_eq(mk_key["key"]["kid"].as_str(), Some(sa_kp.kid.as_str()), "key kid matches client")?;
+        ensure(
+            mk_key.get("private_jwk").is_none() || mk_key["private_jwk"].is_null(),
+            format!("server must never return private_jwk: {mk_key}"),
+        )?;
         let sa_email = sa["email"].as_str().unwrap();
 
-        let now = now_secs();
-        let assertion = sign_ed25519_jwt_from_jwk(
-            private_jwk,
-            &json!({ "alg": "EdDSA", "typ": "JWT", "kid": kid }),
+        let assertion = sign_ml_dsa_87_jwt_from_jwk(
+            &sa_kp.private_jwk,
             &json!({
                 "iss": sa_email,
                 "sub": sa_email,
@@ -3006,8 +3061,18 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         ensure_eq(st, 200, &format!("set disable_sa_key_creation: {txt}"))?;
         ensure_val(&no_keys["security_policy"]["disable_sa_key_creation"], json!(true), "disable_sa_key_creation true")?;
+        let sa_kp2 = generate_ml_dsa_87_sa_keypair()?;
         ensure_eq(
-            api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/service-accounts/ci-bot/keys"), Some(&json!({})), &[])?.0,
+            api_json(
+                &mut alice,
+                "POST",
+                &format!("/api/cloud/orgs/{org_slug}/service-accounts/ci-bot/keys"),
+                Some(&json!({
+                    "public_jwk": sa_kp2.public_jwk,
+                    "kem_public_key_b64": sa_kp2.kem_public_key_b64,
+                })),
+                &[],
+            )?.0,
             403,
             "blocked static key creation",
         )?;
@@ -3032,7 +3097,8 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(st, 401, "revoked SA token rejected")?;
     }
 
-    // B3-02: Workload Identity Federation (`k8s` JWT), Layer-2 Org OIDC + group sync + `sso_only`, and Immutable Audit Log.
+    // B3-02: Workload Identity Federation (ML-DSA-87 `k8s` JWT), Layer-2 Org OIDC (default pure ML-DSA-87,
+    // unconditional classical ECC rejection, explicit `allow_classical_rsa` opt-in), group sync + `sso_only`, Audit Log.
     {
         let suffix = unique_suffix();
         let alice_name = format!("oa{suffix}");
@@ -3043,20 +3109,21 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         let mut alice = ctx.http_client()?;
         let mut bob = ctx.http_client()?;
         let mut sso = ctx.http_client()?;
+        let mut sso_rsa = ctx.http_client()?;
         let mut anon = ctx.http_client()?;
 
-        ensure_eq(api_json(&mut alice, "POST", "/api/cloud-auth/register", Some(&json!({ "username": alice_name, "password": pass })), &[])?.0, 201, "reg alice b3-02")?;
-        ensure_eq(api_json(&mut bob, "POST", "/api/cloud-auth/register", Some(&json!({ "username": bob_name, "password": pass })), &[])?.0, 201, "reg bob b3-02")?;
+        ensure_eq(api_register_user(&mut alice, &alice_name, &pass, false)?.status(), 201, "reg alice b3-02")?;
+        ensure_eq(api_register_user(&mut bob, &bob_name, &pass, false)?.status(), 201, "reg bob b3-02")?;
         ensure_eq(api_json(&mut alice, "POST", "/api/cloud/orgs", Some(&json!({ "slug": org_slug })), &[])?.0, 201, "org b3-02")?;
         ensure_eq(api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/members"), Some(&json!({ "username": bob_name, "role": "member" })), &[])?.0, 200, "bob b3-02")?;
         ensure_eq(api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/groups"), Some(&json!({ "slug": "sre", "display_name": "SRE" })), &[])?.0, 201, "grp sre")?;
         ensure_eq(api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/service-accounts"), Some(&json!({ "slug": "pod-runner" })), &[])?.0, 201, "sa pod-runner")?;
         ensure_eq(api_json(&mut alice, "POST", &format!("/api/cloud/orgs/{org_slug}/iam/bindings"), Some(&json!({ "resource_id": format!("org:{org_slug}"), "principal": format!("serviceAccount:{org_slug}:pod-runner"), "role": "roles/sysroot.reader" })), &[])?.0, 201, "bind pod-runner")?;
 
-        // 1. Workload Identity binding (`k8s` Pod SA JWT -> org SA).
+        // 1. Workload Identity binding (`k8s` Pod SA ML-DSA-87 JWT -> org SA).
         let k8s_seed = rand_bytes_32()?;
         let k8s_kid = format!("k8s-{suffix}");
-        let k8s_pub = ed25519_public_jwk(&k8s_seed, &k8s_kid);
+        let k8s_pub = ml_dsa_87_public_jwk(&k8s_seed, Some(&k8s_kid));
         let (st, _, txt) = api_json(
             &mut alice,
             "POST",
@@ -3073,9 +3140,9 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(st, 201, &format!("bind workload identity: {txt}"))?;
 
         let now = now_secs();
-        let good_pod_jwt = sign_ed25519_jwt(
+        let good_pod_jwt = sign_ml_dsa_87_jwt(
             &k8s_seed,
-            &json!({ "alg": "EdDSA", "kid": k8s_kid }),
+            &json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": k8s_kid }),
             &json!({
                 "iss": "https://k8s.acme.internal",
                 "sub": "system:serviceaccount:prod:worker-1",
@@ -3084,7 +3151,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
                 "iat": now,
                 "exp": now + 300,
             }),
-        );
+        )?;
         let (st, wi_ex, txt) = api_json(
             &mut anon,
             "POST",
@@ -3097,9 +3164,9 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(wi_ex["workload_subject"].as_str(), Some("system:serviceaccount:prod:worker-1"), "wi subject")?;
 
         // Wrong namespace subject MUST fail 403!
-        let bad_pod_jwt = sign_ed25519_jwt(
+        let bad_pod_jwt = sign_ml_dsa_87_jwt(
             &k8s_seed,
-            &json!({ "alg": "EdDSA", "kid": k8s_kid }),
+            &json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": k8s_kid }),
             &json!({
                 "iss": "https://k8s.acme.internal",
                 "sub": "system:serviceaccount:evil:worker-1",
@@ -3108,17 +3175,19 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
                 "iat": now,
                 "exp": now + 300,
             }),
-        );
+        )?;
         ensure_eq(
             api_json(&mut anon, "POST", "/api/cloud/auth/workload-token", Some(&json!({ "org_slug": org_slug, "sa_slug": "pod-runner", "subject_token": bad_pod_jwt })), &[])?.0,
             403,
             "wrong namespace workload subject",
         )?;
 
-        // 2. Layer-2 Org Custom OIDC IdP + verified_domain + group sync + `sso_only`.
+        // 2. Layer-2 Org Custom OIDC IdP (default `allow_classical_rsa: false` -> pure ML-DSA-87).
         let idp_seed = rand_bytes_32()?;
         let idp_kid = format!("idp-{suffix}");
-        let idp_pub = ed25519_public_jwk(&idp_seed, &idp_kid);
+        let idp_pub = ml_dsa_87_public_jwk(&idp_seed, Some(&idp_kid));
+        let rsa_kid = format!("rsa-{suffix}");
+        let rsa_pub = rsa_test_public_jwk(&rsa_kid);
         let idp_issuer = format!("https://idp.{org_slug}.example");
         let (st, _, txt) = api_json(
             &mut alice,
@@ -3133,7 +3202,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
                 "group_claim": "groups",
                 "sync_groups": true,
                 "auto_provision": true,
-                "static_jwks": { "keys": [idp_pub] },
+                "static_jwks": { "keys": [idp_pub, rsa_pub.clone()] },
             })),
             &[],
         )?;
@@ -3146,9 +3215,9 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
             "corp-sso in public discovery",
         )?;
 
-        let wrong_dom_jwt = sign_ed25519_jwt(
+        let wrong_dom_jwt = sign_ml_dsa_87_jwt(
             &idp_seed,
-            &json!({ "alg": "EdDSA", "kid": idp_kid }),
+            &json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": idp_kid }),
             &json!({
                 "iss": idp_issuer,
                 "sub": format!("outsider-{suffix}"),
@@ -3158,16 +3227,16 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
                 "iat": now,
                 "exp": now + 300,
             }),
-        );
+        )?;
         ensure_eq(
             api_json(&mut anon, "POST", "/api/cloud/oidc/exchange", Some(&json!({ "provider_slug": "corp-sso", "org_slug": org_slug, "id_token": wrong_dom_jwt })), &[])?.0,
             403,
             "wrong email domain rejected",
         )?;
 
-        let dana_jwt = sign_ed25519_jwt(
+        let dana_jwt = sign_ml_dsa_87_jwt(
             &idp_seed,
-            &json!({ "alg": "EdDSA", "kid": idp_kid }),
+            &json!({ "alg": "ML-DSA-87", "typ": "JWT", "kid": idp_kid }),
             &json!({
                 "iss": idp_issuer,
                 "sub": format!("dana-{suffix}"),
@@ -3179,7 +3248,7 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
                 "iat": now,
                 "exp": now + 300,
             }),
-        );
+        )?;
         let (st, sso_login, txt) = api_json(
             &mut sso,
             "POST",
@@ -3191,6 +3260,128 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         ensure_eq(sso_login["auth_method"].as_str(), Some("oidc"), "auth_method")?;
         ensure_val(&sso_login["provisioned"], json!(true), "provisioned")?;
         ensure_val(&sso_login["synced_groups"], json!(["sre"]), "synced_groups")?;
+
+        // OIDC-provisioned user starts in `keyless: true` state until enrolling a PQC vault!
+        let (st_dana, dana_status, _) = api_json(&mut sso, "GET", "/api/cloud-auth/status", None, &[])?;
+        ensure_eq(st_dana, 200, "dana cloud-auth status")?;
+        ensure_val(&dana_status["keyless"], json!(true), "oidc user starts keyless")?;
+
+        // Classical ECC (`EdDSA` & `ES256`) MUST be rejected unconditionally (401)!
+        let dummy_claims_b64 = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": idp_issuer,
+                "sub": format!("ecc-{suffix}"),
+                "aud": "os-web-client",
+                "email": format!("ecc-{suffix}@acme.example"),
+                "email_verified": true,
+                "iat": now,
+                "exp": now + 300,
+            }))
+            .unwrap(),
+        );
+        let dummy_sig_b64 = URL_SAFE_NO_PAD.encode([0u8; 64]);
+        for banned_alg in ["EdDSA", "ES256"] {
+            let hdr_b64 = URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&json!({ "alg": banned_alg, "typ": "JWT", "kid": idp_kid }))
+                    .unwrap(),
+            );
+            let bad_ecc_jwt = format!("{hdr_b64}.{dummy_claims_b64}.{dummy_sig_b64}");
+            let (ecc_st, _, ecc_txt) = api_json(
+                &mut anon,
+                "POST",
+                "/api/cloud/oidc/exchange",
+                Some(&json!({ "provider_slug": "corp-sso", "org_slug": org_slug, "id_token": bad_ecc_jwt })),
+                &[],
+            )?;
+            ensure_eq(
+                ecc_st,
+                401,
+                &format!("classical ECC {banned_alg} OIDC token must be rejected 401: {ecc_txt}"),
+            )?;
+        }
+
+        // Classical `RS256` MUST be rejected (401) when `allow_classical_rsa` is false (default)!
+        let rsa_claims = json!({
+            "iss": idp_issuer,
+            "sub": format!("erin-{suffix}"),
+            "aud": "os-web-client",
+            "email": format!("erin-{suffix}@acme.example"),
+            "email_verified": true,
+            "preferred_username": format!("erin{suffix}"),
+            "iat": now,
+            "exp": now + 300,
+        });
+        let rs256_jwt_default = sign_rs256_test_jwt(&rsa_kid, &rsa_claims)?;
+        let (rsa_def_st, _, rsa_def_txt) = api_json(
+            &mut anon,
+            "POST",
+            "/api/cloud/oidc/exchange",
+            Some(&json!({ "provider_slug": "corp-sso", "org_slug": org_slug, "id_token": rs256_jwt_default })),
+            &[],
+        )?;
+        ensure_eq(
+            rsa_def_st,
+            401,
+            &format!("RS256 must fail 401 while allow_classical_rsa is false: {rsa_def_txt}"),
+        )?;
+
+        // Explicit `allow_classical_rsa: true` opt-in accepts RS256 (200), while still rejecting classical ECC (401)!
+        let rsa_issuer = format!("https://rsa-idp.{org_slug}.example");
+        let (st, _, txt) = api_json(
+            &mut alice,
+            "POST",
+            &format!("/api/cloud/orgs/{org_slug}/oidc/providers"),
+            Some(&json!({
+                "slug": "corp-rsa-optin",
+                "display_name": "Legacy RSA IdP",
+                "issuer": rsa_issuer,
+                "client_id": "os-web-client",
+                "verified_domain": "acme.example",
+                "auto_provision": true,
+                "allow_classical_rsa": true,
+                "static_jwks": { "keys": [rsa_pub] },
+            })),
+            &[],
+        )?;
+        ensure_eq(st, 201, &format!("create allow_classical_rsa oidc provider: {txt}"))?;
+        let rs256_optin_jwt = sign_rs256_test_jwt(
+            &rsa_kid,
+            &json!({
+                "iss": rsa_issuer,
+                "sub": format!("erin-{suffix}"),
+                "aud": "os-web-client",
+                "email": format!("erin-{suffix}@acme.example"),
+                "email_verified": true,
+                "preferred_username": format!("erin{suffix}"),
+                "iat": now,
+                "exp": now + 300,
+            }),
+        )?;
+        let (st, rsa_login, txt) = api_json(
+            &mut sso_rsa,
+            "POST",
+            "/api/cloud/oidc/exchange",
+            Some(&json!({ "provider_slug": "corp-rsa-optin", "org_slug": org_slug, "id_token": rs256_optin_jwt })),
+            &[],
+        )?;
+        ensure_eq(st, 200, &format!("RS256 opt-in oidc login: {txt}"))?;
+        ensure_eq(rsa_login["auth_method"].as_str(), Some("oidc"), "rsa optin auth_method")?;
+
+        let ecc_hdr_b64 = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({ "alg": "EdDSA", "typ": "JWT", "kid": rsa_kid })).unwrap(),
+        );
+        let ecc_on_rsa_jwt = format!("{ecc_hdr_b64}.{dummy_claims_b64}.{dummy_sig_b64}");
+        ensure_eq(
+            api_json(
+                &mut anon,
+                "POST",
+                "/api/cloud/oidc/exchange",
+                Some(&json!({ "provider_slug": "corp-rsa-optin", "org_slug": org_slug, "id_token": ecc_on_rsa_jwt })),
+                &[],
+            )?.0,
+            401,
+            "classical ECC remains rejected even with allow_classical_rsa: true",
+        )?;
 
         // 3. Enforce `sso_only: true` -> blocks password Bob (403), allows SSO Dana (200).
         let (st, _, txt) = api_json(
@@ -3228,14 +3419,8 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Prune stale `guard-*`/`exempt-*` deny policies left in `default` org by earlier interrupted runs.
         let mut root_api = ctx.http_client()?;
-        let (st, _, txt) = api_json(
-            &mut root_api,
-            "POST",
-            "/api/cloud-auth/login",
-            Some(&json!({ "username": "root", "password": root_pw })),
-            &[],
-        )?;
-        ensure_eq(st, 200, &format!("root login for b3-03 cleanup: {txt}"))?;
+        let root_resp = ctx.login_root(&mut root_api)?;
+        ensure_eq(root_resp.status(), 200, &format!("root login for b3-03 cleanup: {}", root_resp.text()))?;
         let (st, denies, _) = api_json(&mut root_api, "GET", "/api/cloud/orgs/default/iam/deny", None, &[])?;
         if st == 200 {
             for p in denies["policies"].as_array().into_iter().flatten() {
@@ -3613,6 +3798,1266 @@ fn cloud_track_b3_sa_oidc(ctx: &SuiteContext<'_>) -> Result<()> {
         no_exceptions(page)?;
     }
 
+    // B3-04: Reload unlock-share lifecycle + 2-step signed PQC password recovery + session invalidation.
+    {
+        let suffix = unique_suffix();
+        let rec_user = format!("rc{suffix}");
+        let old_pass = format!("OldPass-{suffix}-11!");
+        let new_pass = format!("NewPass-{suffix}-22!");
+
+        let mut rec_cli = ctx.http_client()?;
+        let origin = rec_cli.origin();
+        let (reg_resp, enrolled) =
+            api_register_user_with_enrollment(&mut rec_cli, &rec_user, &old_pass, false)?;
+        ensure_eq(
+            reg_resp.status(),
+            201,
+            &format!("register recovery user: {}", reg_resp.text()),
+        )?;
+
+        // 1. Codex H6 unlock-share lifecycle: NOT pre-minted on register (GET -> 404),
+        //    explicit POST { create: true } mints -> read-only GET returns same share ->
+        //    DELETE -> GET returns 404 -> POST { create: true } re-mints fresh share.
+        let (st_pre, _, txt_pre) = api_json(
+            &mut rec_cli,
+            "GET",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(
+            st_pre,
+            404,
+            &format!("unlock-share must not be pre-minted on register (GET -> 404): {txt_pre}"),
+        )?;
+
+        let (st, sh1, txt) = api_json(
+            &mut rec_cli,
+            "POST",
+            "/api/cloud-auth/unlock-share",
+            Some(&json!({ "create": true })),
+            &[],
+        )?;
+        ensure_eq(st, 200, &format!("mint unlock-share: {txt}"))?;
+        let share1_b64 = sh1["unlock_share_b64"]
+            .as_str()
+            .ok_or_else(|| fail(format!("missing unlock_share_b64: {sh1}")))?;
+        let share1_bytes = URL_SAFE_NO_PAD
+            .decode(share1_b64)
+            .map_err(|e| fail(format!("decode share1: {e}")))?;
+        ensure_eq(share1_bytes.len(), 32, "unlock_share must be 32 bytes")?;
+        ensure_eq(
+            sh1["user_id"].as_str(),
+            Some(enrolled.user_id.as_str()),
+            "unlock-share user_id",
+        )?;
+        ensure(
+            sh1["session_id"].as_str().is_some_and(|s| !s.is_empty()),
+            format!("unlock-share missing session_id: {sh1}"),
+        )?;
+
+        let (st_get1, sh1_get, txt_get1) = api_json(
+            &mut rec_cli,
+            "GET",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(st_get1, 200, &format!("read-only GET unlock-share: {txt_get1}"))?;
+        ensure_eq(
+            sh1_get["unlock_share_b64"].as_str(),
+            Some(share1_b64),
+            "read-only GET unlock-share returns minted share",
+        )?;
+
+        let (st_del, _, txt_del) = api_json(
+            &mut rec_cli,
+            "DELETE",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(st_del, 200, &format!("delete unlock-share: {txt_del}"))?;
+
+        let (st_gone, _, _) = api_json(
+            &mut rec_cli,
+            "GET",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(st_gone, 404, "deleted unlock-share returns 404 on read-only GET")?;
+
+        let (st_remint, sh2, txt_remint) = api_json(
+            &mut rec_cli,
+            "POST",
+            "/api/cloud-auth/unlock-share",
+            Some(&json!({ "create": true })),
+            &[],
+        )?;
+        ensure_eq(st_remint, 200, &format!("re-mint unlock-share: {txt_remint}"))?;
+        let share2_b64 = sh2["unlock_share_b64"]
+            .as_str()
+            .ok_or_else(|| fail(format!("missing re-minted unlock_share_b64: {sh2}")))?;
+        ensure(
+            share2_b64 != share1_b64,
+            "re-minted unlock_share must be fresh random bytes",
+        )?;
+
+        // 2. Full 2-step signed PQC password recovery from an unauthenticated client.
+        let mut anon_rec = ctx.http_client()?;
+        let (st_ch, ch1, txt_ch) = api_json(
+            &mut anon_rec,
+            "POST",
+            "/api/cloud-auth/challenge",
+            Some(&json!({ "username": rec_user, "purpose": "recovery" })),
+            &[],
+        )?;
+        ensure_eq(st_ch, 200, &format!("recovery challenge: {txt_ch}"))?;
+        let ch1_uid = ch1["user_id"]
+            .as_str()
+            .ok_or_else(|| fail(format!("recovery challenge missing user_id: {ch1}")))?;
+        ensure_eq(ch1_uid, enrolled.user_id.as_str(), "recovery challenge user_id")?;
+        let ch1_id = ch1["challenge_id"]
+            .as_str()
+            .ok_or_else(|| fail(format!("recovery challenge missing challenge_id: {ch1}")))?;
+        let ch1_nonce = URL_SAFE_NO_PAD
+            .decode(
+                ch1["nonce_b64"]
+                    .as_str()
+                    .ok_or_else(|| fail(format!("recovery challenge missing nonce_b64: {ch1}")))?,
+            )
+            .map_err(|e| fail(format!("decode recovery ch1 nonce: {e}")))?;
+        let rk_salt_vec = URL_SAFE_NO_PAD
+            .decode(
+                ch1["kdf"]["salt_b64"]
+                    .as_str()
+                    .ok_or_else(|| fail(format!("recovery challenge missing kdf.salt_b64: {ch1}")))?,
+            )
+            .map_err(|e| fail(format!("decode recovery salt: {e}")))?;
+        let rk_salt: [u8; 32] = rk_salt_vec
+            .try_into()
+            .map_err(|_| fail("recovery kdf salt must be 32 bytes"))?;
+
+        let rk = pqc_auth::parse_recovery_key(&enrolled.recovery_key_display)
+            .map_err(|e| fail(format!("parse recovery key: {e}")))?;
+        let rk_keys = pqc_auth::derive_recovery_keys(&rk, ch1_uid, &rk_salt);
+        let unlock_sig = pqc_auth::sign_recovery_unlock_challenge(
+            &rk_keys.recovery_sign_seed,
+            &origin,
+            ch1_uid,
+            ch1_id,
+            &ch1_nonce,
+        )
+        .map_err(|e| fail(format!("sign recovery unlock: {e}")))?;
+
+        let (st_un, unlocked, txt_un) = api_json(
+            &mut anon_rec,
+            "POST",
+            "/api/cloud-auth/recover/unlock",
+            Some(&json!({
+                "username": rec_user,
+                "challenge_id": ch1_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&unlock_sig),
+            })),
+            &[],
+        )?;
+        ensure_eq(st_un, 200, &format!("recover/unlock: {txt_un}"))?;
+
+        let recovery_wrapped: pqc_auth::WrappedKeySlot =
+            serde_json::from_value(unlocked["recovery_wrapped_keys"].clone())
+                .map_err(|e| fail(format!("parse recovery_wrapped_keys: {e} ({unlocked})")))?;
+        let key_version = unlocked["key_version"]
+            .as_u64()
+            .ok_or_else(|| fail(format!("recover/unlock missing key_version: {unlocked}")))?
+            as u32;
+        let expected_kem_pk = unlocked["ml_kem_1024_pk_b64"]
+            .as_str()
+            .ok_or_else(|| fail(format!("recover/unlock missing ml_kem_1024_pk_b64: {unlocked}")))?;
+        let expected_dsa_pk = unlocked["ml_dsa_87_pk_b64"]
+            .as_str()
+            .ok_or_else(|| fail(format!("recover/unlock missing ml_dsa_87_pk_b64: {unlocked}")))?;
+        let next_ch_id = unlocked["next_challenge_id"]
+            .as_str()
+            .ok_or_else(|| fail(format!("recover/unlock missing next_challenge_id: {unlocked}")))?;
+        let next_nonce = URL_SAFE_NO_PAD
+            .decode(
+                unlocked["next_nonce_b64"]
+                    .as_str()
+                    .ok_or_else(|| fail(format!("recover/unlock missing next_nonce_b64: {unlocked}")))?,
+            )
+            .map_err(|e| fail(format!("decode next_nonce_b64: {e}")))?;
+
+        let bundle = pqc_auth::unwrap_and_verify_user_bundle(
+            &rk_keys.rk_wrap_key,
+            ch1_uid,
+            pqc_auth::SLOT_RECOVERY,
+            key_version,
+            &recovery_wrapped,
+            expected_kem_pk,
+            expected_dsa_pk,
+        )
+        .map_err(|e| fail(format!("unwrap recovery bundle: {e}")))?;
+
+        let new_salt = rand_bytes_32()?;
+        let new_kdf = pqc_auth::default_kdf_params(new_salt);
+        let rewrapped = pqc_auth::rewrap_bundle_for_new_password(
+            ch1_uid,
+            key_version,
+            &bundle,
+            &new_pass,
+            new_kdf,
+        )
+        .map_err(|e| fail(format!("rewrap for new password: {e}")))?;
+
+        let new_auth_pk_sha384: [u8; 48] = URL_SAFE_NO_PAD
+            .decode(&rewrapped.new_auth_pk_sha384_b64)
+            .map_err(|e| fail(format!("decode new_auth_pk_sha384: {e}")))?
+            .try_into()
+            .map_err(|_| fail("new_auth_pk_sha384 must be 48 bytes"))?;
+        let new_pw_wrapped_sha384: [u8; 48] = URL_SAFE_NO_PAD
+            .decode(&rewrapped.new_pw_wrapped_sha384_b64)
+            .map_err(|e| fail(format!("decode new_pw_wrapped_sha384: {e}")))?
+            .try_into()
+            .map_err(|_| fail("new_pw_wrapped_sha384 must be 48 bytes"))?;
+
+        let new_kdf_sha384: [u8; 48] = URL_SAFE_NO_PAD
+            .decode(&rewrapped.new_kdf_sha384_b64)
+            .map_err(|e| fail(format!("decode new_kdf_sha384: {e}")))?
+            .try_into()
+            .map_err(|_| fail("new_kdf_sha384 must be 48 bytes"))?;
+
+        let commit_sig = pqc_auth::sign_recovery_challenge(
+            &rk_keys.recovery_sign_seed,
+            &origin,
+            ch1_uid,
+            next_ch_id,
+            &next_nonce,
+            &new_auth_pk_sha384,
+            &new_pw_wrapped_sha384,
+            &new_kdf_sha384,
+        )
+        .map_err(|e| fail(format!("sign recovery commit: {e}")))?;
+
+        let (st_cm, _, txt_cm) = api_json(
+            &mut anon_rec,
+            "POST",
+            "/api/cloud-auth/recover/commit",
+            Some(&json!({
+                "username": rec_user,
+                "challenge_id": next_ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(&commit_sig),
+                "new_kdf": rewrapped.new_kdf_params,
+                "new_auth_pk_b64": rewrapped.new_auth_pk_b64,
+                "new_pw_wrapped_keys": rewrapped.new_pw_wrapped_keys,
+            })),
+            &[],
+        )?;
+        ensure_eq(st_cm, 200, &format!("recover/commit: {txt_cm}"))?;
+
+        // 3. Post-recovery invariants: old session & unlock share invalidated, old password fails,
+        //    new password logs in and unwraps the identical PQC identity bundle!
+        let (st_old_st, old_status, _) =
+            api_json(&mut rec_cli, "GET", "/api/cloud-auth/status", None, &[])?;
+        ensure_eq(st_old_st, 200, "post-recovery status on old session")?;
+        ensure_val(
+            &old_status["signed_in"],
+            json!(false),
+            "old session invalidated by recovery",
+        )?;
+        let (st_old_sh, _, _) = api_json(
+            &mut rec_cli,
+            "GET",
+            "/api/cloud-auth/unlock-share",
+            None,
+            &[],
+        )?;
+        ensure_eq(st_old_sh, 401, "old unlock-share rejected after recovery")?;
+
+        let mut old_pw_cli = ctx.http_client()?;
+        let old_login = api_login(&mut old_pw_cli, &rec_user, &old_pass)?;
+        ensure_eq(
+            old_login.status(),
+            401,
+            &format!("old password must fail 401 after recovery: {}", old_login.text()),
+        )?;
+
+        let mut new_pw_cli = ctx.http_client()?;
+        let new_login = api_login(&mut new_pw_cli, &rec_user, &new_pass)?;
+        ensure_eq(
+            new_login.status(),
+            200,
+            &format!("new password login after recovery: {}", new_login.text()),
+        )?;
+        let new_login_json: Value = new_login.json()?;
+        ensure_eq(
+            new_login_json["ml_kem_1024_pk_b64"].as_str(),
+            Some(enrolled.ml_kem_1024_pk_b64.as_str()),
+            "recovered identity preserves ML-KEM-1024 public key",
+        )?;
+        ensure_eq(
+            new_login_json["ml_dsa_87_pk_b64"].as_str(),
+            Some(enrolled.ml_dsa_87_pk_b64.as_str()),
+            "recovered identity preserves ML-DSA-87 public key",
+        )?;
+        let new_pw_wrapped: pqc_auth::WrappedKeySlot =
+            serde_json::from_value(new_login_json["pw_wrapped_keys"].clone())
+                .map_err(|e| fail(format!("parse post-recovery pw_wrapped_keys: {e}")))?;
+        let new_pw_keys =
+            pqc_auth::derive_password_keys(&new_pass, ch1_uid, &rewrapped.new_kdf_params)
+                .map_err(|e| fail(format!("derive new pw keys: {e}")))?;
+        let unwrapped_after = pqc_auth::unwrap_and_verify_user_bundle(
+            &new_pw_keys.key_wrap_key,
+            ch1_uid,
+            pqc_auth::SLOT_PASSWORD,
+            key_version,
+            &new_pw_wrapped,
+            &enrolled.ml_kem_1024_pk_b64,
+            &enrolled.ml_dsa_87_pk_b64,
+        )
+        .map_err(|e| fail(format!("unwrap post-recovery bundle: {e}")))?;
+        ensure(
+            unwrapped_after == bundle,
+            "post-recovery password slot must decrypt to the exact original UserSecretBundle",
+        )?;
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: volume-e2ee-wave-e (Live Wrangler StorageVolume DO + PackGateway)
+// ---------------------------------------------------------------------------
+
+struct LiveVolumeTransport {
+    base_url: String,
+    origin: String,
+    instance_id: String,
+    token: String,
+    tenant: String,
+    started: std::time::Instant,
+}
+
+impl cowfs::RemoteVolumeTransport for LiveVolumeTransport {
+    fn monotonic_seconds(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    fn fetch<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+        headers: &'a [(String, String)],
+        body: &'a [u8],
+    ) -> vfs::BoxFuture<'a, cowfs::RemoteHttpReply> {
+        let base_url = self.base_url.clone();
+        let origin = self.origin.clone();
+        let instance_id = self.instance_id.clone();
+        let token = self.token.clone();
+        let tenant = self.tenant.clone();
+        let method = method.to_string();
+        let path = path.to_string();
+        let headers = headers.to_vec();
+        let body = body.to_vec();
+        Box::pin(async move {
+            let mut client = HttpClient::new(&base_url).map_err(|_| abi::Errno::EIO)?;
+            let mut hdrs: Vec<(String, String)> = vec![
+                ("Origin".into(), origin),
+                ("X-OS-Instance".into(), instance_id),
+                ("X-Process-Token".into(), token),
+                ("X-OS-Tenant".into(), tenant),
+            ];
+            for (k, v) in headers {
+                hdrs.push((k, v));
+            }
+            if method == "POST"
+                && !hdrs
+                    .iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                hdrs.push(("Content-Type".into(), "application/json".into()));
+            }
+            let hrefs: Vec<(&str, &str)> =
+                hdrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let resp = client
+                .request(&method, &path, &hrefs, (!body.is_empty()).then_some(body.as_slice()))
+                .map_err(|_| abi::Errno::EIO)?;
+            let content_length = resp
+                .header("content-length")
+                .and_then(|s| s.parse::<u64>().ok());
+            Ok(cowfs::RemoteHttpReply {
+                status: resp.status,
+                body: resp.body,
+                content_length,
+            })
+        })
+    }
+}
+
+fn unwrap_enrolled_bundle(
+    enrolled: &pqc_auth::EnrollmentOutput,
+    password: &str,
+) -> Result<pqc_auth::UserSecretBundle> {
+    let derived =
+        pqc_auth::derive_password_keys(password, &enrolled.user_id, &enrolled.kdf_params)
+            .map_err(|e| fail(format!("derive_password_keys: {e}")))?;
+    pqc_auth::unwrap_and_verify_user_bundle(
+        &derived.key_wrap_key,
+        &enrolled.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        enrolled.key_version,
+        &enrolled.pw_wrapped_keys,
+        &enrolled.ml_kem_1024_pk_b64,
+        &enrolled.ml_dsa_87_pk_b64,
+    )
+    .map_err(|e| fail(format!("unwrap_and_verify_user_bundle: {e}")))
+}
+
+fn build_signed_dek_wrap(
+    lineage: cowtree::LineageId,
+    key_epoch: cowtree::KeyEpoch,
+    dek: &cowtree::VolumeDek,
+    recipient_ek: &[u8],
+    granter_dsa_seed: &[u8; pqc_auth::ML_DSA_87_SEED_LEN],
+) -> Result<cowtree::StoredDekWrap> {
+    let wrap = pqc_auth::wrap_volume_dek_v2(
+        lineage.as_bytes(),
+        key_epoch,
+        dek.as_bytes(),
+        recipient_ek,
+        granter_dsa_seed,
+    )
+    .map_err(|e| fail(format!("wrap_volume_dek_v2: {e}")))?;
+    let wrap_json =
+        serde_json::to_string(&wrap).map_err(|e| fail(format!("serialize DekWrapV2: {e}")))?;
+    Ok(cowtree::StoredDekWrap {
+        recipient_kid_hex: wrap.recipient_kid_hex,
+        granter_kid_hex: wrap.granter_kid_hex,
+        origin_lineage_id: lineage,
+        key_epoch,
+        wrap_json,
+    })
+}
+
+fn volume_e2ee_wave_e(ctx: &SuiteContext<'_>) -> Result<()> {
+    if !ctx.is_wrangler {
+        eprintln!(
+            "SKIP volume-e2ee-wave-e (requires live Wrangler --url, skipping under --dist)"
+        );
+        return Ok(());
+    }
+    use abi::fs::{OpenOptions, Timespec, WriteAt};
+    use abi::remote_volume::{
+        Fence, Operation as Op, Request as VolReq, Response as VolReply, VolumeEncryptionMode,
+        VolumeError,
+    };
+    use cowfs::{CowFs, CowFsConfig, CowFsOpenMode, RemoteVolumeStore};
+    use cowtree::pack::decode_pack_trailer;
+    use cowtree::{
+        HeadStore, KeyEpochUpdate, LineageKeyring, PACK_FLAG_ENC_AES256GCM, PackBuilder, PackStore,
+        VolumeCryptoContext, VolumeDek, VolumeId, WriterMode, generate_lineage_id,
+        inspect_outer_envelope_verified, is_encrypted_envelope,
+    };
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use vfs::{Cred, Filesystem};
+
+    let suffix = unique_suffix();
+    let org_slug = format!("e2ee-{suffix}");
+    let tenant = format!("org-{org_slug}");
+    let alice_name = format!("alice-{suffix}");
+    let bob_name = format!("bob-{suffix}");
+    let pass = format!("WaveE-Strong!Pass-{suffix}");
+
+    let mut alice_cli = ctx.http_client()?;
+    let mut bob_cli = ctx.http_client()?;
+    let origin = alice_cli.origin();
+
+    let (ra, alice_enrolled) =
+        api_register_user_with_enrollment(&mut alice_cli, &alice_name, &pass, false)?;
+    ensure_eq(ra.status(), 201, &format!("register alice: {}", ra.text()))?;
+    let (rb, bob_enrolled) =
+        api_register_user_with_enrollment(&mut bob_cli, &bob_name, &pass, false)?;
+    ensure_eq(rb.status(), 201, &format!("register bob: {}", rb.text()))?;
+
+    let alice_bundle = unwrap_enrolled_bundle(&alice_enrolled, &pass)?;
+    let alice_ek = pqc_auth::ml_kem_1024_public_from_seed(&alice_bundle.ml_kem_1024_seed);
+    let alice_vk = pqc_auth::ml_dsa_87_public_from_seed(&alice_bundle.ml_dsa_87_seed);
+    let alice_kem_kid = pqc_auth::volume_key_id_hex(&alice_ek);
+    let alice_dsa_kid = pqc_auth::volume_key_id_hex(&alice_vk);
+
+    let bob_bundle = unwrap_enrolled_bundle(&bob_enrolled, &pass)?;
+    let bob_ek = pqc_auth::ml_kem_1024_public_from_seed(&bob_bundle.ml_kem_1024_seed);
+    let bob_kem_kid = pqc_auth::volume_key_id_hex(&bob_ek);
+
+    // Create org, namespace, private cowfs volume, and add Bob as member.
+    let (st, _, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/cloud/orgs",
+        Some(&json!({ "slug": org_slug, "display_name": "Wave E E2EE Org" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create org: {txt}"))?;
+    let (st, _, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces"),
+        Some(&json!({ "slug": "prod" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create ns: {txt}"))?;
+    let (st, sr_cow, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/prod/sysroots"),
+        Some(&json!({ "slug": "priv", "backing": "cowfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create cowfs sr: {txt}"))?;
+    let vol_str = sr_cow["sysroot"]["volume_id"]
+        .as_str()
+        .ok_or_else(|| fail(format!("missing volume_id: {sr_cow}")))?
+        .to_owned();
+    let fork_str = format!("vol-e2ee-fork-{suffix}");
+    let (st, _, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/members"),
+        Some(&json!({ "username": bob_name, "role": "member" })),
+        &[],
+    )?;
+    ensure_eq(st, 200, &format!("add bob member: {txt}"))?;
+
+    let inst = AttachedInstance::attach(&mut alice_cli)?;
+    let vol_scope = json!({
+        "cloud_fs": true,
+        "devices": [],
+        "containers": false,
+        "relay": false,
+        "volumes": true,
+        "volume_ids": [vol_str, fork_str],
+        "volumes_ro": false,
+    });
+    let cred_tok = inst.mint(&mut alice_cli, vol_scope, true, "/user", false)?;
+
+    let make_store = |vol_name: &str| {
+        Rc::new(RemoteVolumeStore::new(
+            VolumeId(vol_name.to_string()),
+            LiveVolumeTransport {
+                base_url: ctx.base_url.to_owned(),
+                origin: origin.clone(),
+                instance_id: inst.instance_id.clone(),
+                token: cred_tok.token.clone(),
+                tenant: tenant.clone(),
+                started: std::time::Instant::now(),
+            },
+        ))
+    };
+    let raw_rpc = |vol_name: &str, call: Op| -> Result<(u16, Vec<u8>)> {
+        let mut c = HttpClient::new(ctx.base_url)?;
+        let body = serde_json::to_vec(&VolReq {
+            version: abi::remote_volume::REMOTE_VOLUME_PROTOCOL,
+            volume: VolumeId(vol_name.to_string()),
+            call,
+        })
+        .map_err(|e| fail(format!("encode rpc: {e}")))?;
+        let r = c.request(
+            "POST",
+            "/api/volumes/rpc",
+            &[
+                ("Origin", &origin),
+                ("Content-Type", "application/json"),
+                ("X-OS-Instance", &inst.instance_id),
+                ("X-Process-Token", &cred_tok.token),
+                ("X-OS-Tenant", &tenant),
+            ],
+            Some(&body),
+        )?;
+        Ok((r.status, r.body))
+    };
+
+    // 1. Verify GET /api/volumes/members-keys?volume=<id> returns both Alice & Bob!
+    let mut mk_cli = HttpClient::new(ctx.base_url)?;
+    let mk_resp = mk_cli.get(
+        &format!("/api/volumes/members-keys?volume={}", url_encode(&vol_str)),
+        &[
+            ("Origin", &origin),
+            ("X-OS-Instance", &inst.instance_id),
+            ("X-Process-Token", &cred_tok.token),
+            ("X-OS-Tenant", &tenant),
+        ],
+    )?;
+    ensure_eq(
+        mk_resp.status,
+        200,
+        &format!("members-keys status: {}", mk_resp.text()),
+    )?;
+    let mk_json: Value =
+        serde_json::from_slice(&mk_resp.body).map_err(|e| fail(format!("parse members-keys: {e}")))?;
+    let members = mk_json["members"]
+        .as_array()
+        .ok_or_else(|| fail(format!("missing members array: {mk_json}")))?;
+    ensure(
+        members.iter().any(|m| m["kem_kid_hex"] == alice_kem_kid)
+            && members.iter().any(|m| m["kem_kid_hex"] == bob_kem_kid),
+        format!("members-keys missing Alice or Bob: {mk_json}"),
+    )?;
+
+    // 2. Initialize private volume with Option 2 Encrypted mode + signed epoch-1 DekWrapV2s.
+    let now_ts = Timespec {
+        sec: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(1_700_000_000),
+        nsec: 0,
+    };
+    let clock: cowfs::CowFsClock = Rc::new(move || now_ts);
+    let vol_id = VolumeId(vol_str.clone());
+    let store = make_store(&vol_str);
+    let lineage = generate_lineage_id().map_err(|e| fail(format!("lineage: {e:?}")))?;
+    let dek1 = VolumeDek::generate().map_err(|e| fail(format!("dek1: {e:?}")))?;
+    let mut kr1 = LineageKeyring::new();
+    kr1.insert(lineage, 1, dek1.clone())
+        .map_err(|e| fail(format!("kr1 insert: {e:?}")))?;
+    let sealed1 = kr1
+        .seal_keyring(lineage, 1, &dek1)
+        .map_err(|e| fail(format!("seal1: {e:?}")))?;
+    let wrap_a1 = build_signed_dek_wrap(lineage, 1, &dek1, &alice_ek, &alice_bundle.ml_dsa_87_seed)?;
+    let wrap_b1 = build_signed_dek_wrap(lineage, 1, &dek1, &bob_ek, &alice_bundle.ml_dsa_87_seed)?;
+    let init_upd = KeyEpochUpdate {
+        origin_lineage_id: lineage,
+        new_key_epoch: 1,
+        wraps: vec![wrap_a1, wrap_b1],
+        sealed_keyring: sealed1,
+    };
+    let crypto1 = VolumeCryptoContext::encrypted_rw(lineage, 1, Arc::new(kr1))
+        .map_err(|e| fail(format!("crypto1: {e:?}")))?;
+    let (init_head, init_nodes) = CowFs::<
+        RemoteVolumeStore<LiveVolumeTransport>,
+        RemoteVolumeStore<LiveVolumeTransport>,
+    >::build_initial_volume_nodes_with_crypto(
+        vol_id.clone(),
+        0,
+        0,
+        0o755,
+        now_ts,
+        Some("WAVE_E_VOL_LABEL_SECRET"),
+        Some(&crypto1),
+    )
+    .map_err(|e| fail(format!("build_initial_volume_nodes_with_crypto: {e:?}")))?;
+
+    let created_head = vfs::now_or_never(store.create_volume_with_encryption(
+        &init_head,
+        &init_nodes,
+        Some(VolumeEncryptionMode::Encrypted),
+        Some(init_upd),
+    ))
+    .ok_or_else(|| fail("create_volume_with_encryption pending"))?
+    .map_err(|e| fail(format!("create_volume_with_encryption: {e:?}")))?;
+    ensure_eq(
+        created_head.encryption.as_ref().map(|m| m.mode),
+        Some(VolumeEncryptionMode::Encrypted),
+        "created volume must be Encrypted",
+    )?;
+    // Confirm downgrading an already-initialized Encrypted volume to PublicUnencrypted is rejected!
+    let (downgrade_st, _) = raw_rpc(
+        &vol_str,
+        Op::InitVolumeMode {
+            mode: VolumeEncryptionMode::PublicUnencrypted,
+            initial_epoch: None,
+        },
+    )?;
+    ensure(
+        downgrade_st >= 400,
+        format!("downgrading Encrypted volume to PublicUnencrypted must fail, got {downgrade_st}"),
+    )?;
+
+    // 3. Commit inline <= 2 KiB secret, xattr secret, and outline 96 KiB secret.
+    let inline_name = format!("WAVE_E_INLINE_NAME_{suffix}.txt");
+    let inline_secret = format!("WAVE_E_INLINE_PAYLOAD_UNDER_2KIB_{suffix}");
+    let xattr_name = "user.wave_e_secret_attr";
+    let xattr_val = format!("WAVE_E_XATTR_CONFIDENTIAL_{suffix}");
+    let outline_name = format!("WAVE_E_OUTLINE_FILE_{suffix}.bin");
+    let outline_needle = format!("WAVE_E_OUTLINE_SECRET_MARKER_{suffix}");
+    let mut outline_data = vec![0x5Au8; 96 * 1024];
+    outline_data[64..64 + outline_needle.len()].copy_from_slice(outline_needle.as_bytes());
+
+    let fs = vfs::now_or_never(CowFs::open(
+        store.clone(),
+        store.clone(),
+        vol_id.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        CowFsConfig::remote(clock.clone()).with_crypto(crypto1.clone()),
+    ))
+    .ok_or_else(|| fail("CowFs::open pending"))?
+    .map_err(|e| fail(format!("CowFs::open rw: {e:?}")))?;
+
+    let root_cred = Cred::root();
+    let rh = fs.root();
+    let mut wopts = OpenOptions::new();
+    wopts.write(true).create(true);
+    let (inline_entry, fi) = vfs::now_or_never(fs.create(&root_cred, &rh, &inline_name, 0o600, &wopts))
+        .unwrap()
+        .map_err(|e| fail(format!("create inline: {e:?}")))?;
+    vfs::now_or_never(fs.write_at(&fi, inline_secret.as_bytes(), WriteAt::Offset(0)))
+        .unwrap()
+        .map_err(|e| fail(format!("write inline: {e:?}")))?;
+    vfs::now_or_never(fs.release(&fi))
+        .unwrap()
+        .map_err(|e| fail(format!("release inline: {e:?}")))?;
+    vfs::now_or_never(fs.setxattr(
+        &root_cred,
+        &inline_entry.handle,
+        xattr_name,
+        xattr_val.as_bytes(),
+        abi::fs::XattrFlags::empty(),
+    ))
+    .unwrap()
+    .map_err(|e| fail(format!("setxattr: {e:?}")))?;
+
+    let (_, fo) = vfs::now_or_never(fs.create(&root_cred, &rh, &outline_name, 0o600, &wopts))
+        .unwrap()
+        .map_err(|e| fail(format!("create outline: {e:?}")))?;
+    vfs::now_or_never(fs.write_at(&fo, &outline_data, WriteAt::Offset(0)))
+        .unwrap()
+        .map_err(|e| fail(format!("write outline: {e:?}")))?;
+    vfs::now_or_never(fs.release(&fo))
+        .unwrap()
+        .map_err(|e| fail(format!("release outline: {e:?}")))?;
+
+    let head1 = vfs::now_or_never(fs.commit_tx_group())
+        .unwrap()
+        .map_err(|e| fail(format!("commit epoch 1: {e:?}")))?;
+
+    // Inspect raw stored COWE v2 nodes and COWP v2 packs from StorageVolume DO + PackGateway.
+    let secrets: Vec<&[u8]> = vec![
+        inline_name.as_bytes(),
+        inline_secret.as_bytes(),
+        xattr_name.as_bytes(),
+        xattr_val.as_bytes(),
+        outline_name.as_bytes(),
+        outline_needle.as_bytes(),
+        b"WAVE_E_VOL_LABEL_SECRET",
+    ];
+    let mut stack = vec![head1.root];
+    let mut seen_nodes = std::collections::HashSet::new();
+    let mut seen_packs = std::collections::HashSet::new();
+    while let Some(d) = stack.pop() {
+        if !seen_nodes.insert(d) {
+            continue;
+        }
+        let raw = vfs::now_or_never(store.get_node(&d))
+            .unwrap()
+            .map_err(|e| fail(format!("get_node: {e:?}")))?;
+        ensure(
+            is_encrypted_envelope(&raw),
+            format!("node {d} must be a COWE v2 envelope"),
+        )?;
+        for s in &secrets {
+            ensure(
+                !raw.windows(s.len()).any(|w| w == *s),
+                format!("plaintext secret leaked into stored node {d}"),
+            )?;
+        }
+        let meta = inspect_outer_envelope_verified(&d, &raw)
+            .map_err(|e| fail(format!("inspect_outer_envelope_verified: {e:?}")))?;
+        for (child, _) in meta.outer_edges {
+            stack.push(child);
+        }
+        for bdig in meta.outer_blocks {
+            let loc = vfs::now_or_never(store.lookup_block(&bdig))
+                .unwrap()
+                .map_err(|e| fail(format!("lookup_block: {e:?}")))?
+                .ok_or_else(|| fail("missing block loc"))?;
+            ensure_eq(
+                loc.flags,
+                PACK_FLAG_ENC_AES256GCM,
+                "outline block flags must be PACK_FLAG_ENC_AES256GCM (0x0002)",
+            )?;
+            ensure_eq(loc.raw_len, 0, "outline block raw_len must be 0")?;
+            seen_packs.insert(loc.pack_id);
+        }
+    }
+    ensure(!seen_packs.is_empty(), "expected at least one encrypted COWP v2 pack")?;
+    for pid in &seen_packs {
+        let plen = vfs::now_or_never(store.stat_pack(pid))
+            .unwrap()
+            .map_err(|e| fail(format!("stat_pack: {e:?}")))?
+            .ok_or_else(|| fail("pack missing"))?;
+        let raw_pack = vfs::now_or_never(store.read_pack_range(pid, 0, plen as u32))
+            .unwrap()
+            .map_err(|e| fail(format!("read_pack_range: {e:?}")))?;
+        for s in &secrets {
+            ensure(
+                !raw_pack.windows(s.len()).any(|w| w == *s),
+                format!("plaintext secret leaked into stored pack {}", pid.0),
+            )?;
+        }
+        let trailer = decode_pack_trailer(&raw_pack)
+            .map_err(|e| fail(format!("decode_pack_trailer: {e:?}")))?;
+        ensure_eq(trailer.key_epoch, 1, "pack trailer key_epoch == 1")?;
+        let rpc_trailer = vfs::now_or_never(store.read_pack_trailer(pid))
+            .unwrap()
+            .map_err(|e| fail(format!("read_pack_trailer: {e:?}")))?;
+        ensure_eq(rpc_trailer.key_epoch, 1, "read_pack_trailer key_epoch == 1")?;
+        ensure_eq(
+            rpc_trailer.entries.len(),
+            trailer.entries.len(),
+            "read_pack_trailer entry count matches full-pack trailer",
+        )?;
+        let mut shared_salt: Option<&[u8]> = None;
+        for (idx, e) in trailer.entries.iter().enumerate() {
+            ensure_eq(e.flags, PACK_FLAG_ENC_AES256GCM, "trailer entry flags == 0x0002")?;
+            ensure_eq(e.raw_len, 0, "trailer entry raw_len == 0")?;
+            let off = e.offset as usize;
+            let salt = &raw_pack[off..off + 32];
+            let ord = u64::from_be_bytes(raw_pack[off + 32..off + 40].try_into().unwrap());
+            ensure_eq(ord, idx as u64, "pack entry embedded block_ordinal == index")?;
+            match shared_salt {
+                Some(prev) => ensure_eq(salt, prev, "all pack entries share one 32-byte pack_salt")?,
+                None => shared_salt = Some(salt),
+            }
+        }
+    }
+
+    // 4. IND-CPA check: identical 64 KiB blocks written in separate commits/packs yield distinct
+    //    ciphertext digests & bytes!
+    let identical = vec![0xCDu8; 64 * 1024];
+    let (_, fa) = vfs::now_or_never(fs.create(&root_cred, &rh, "indcpa_a.bin", 0o600, &wopts))
+        .unwrap()
+        .map_err(|e| fail(format!("create indcpa_a: {e:?}")))?;
+    vfs::now_or_never(fs.write_at(&fa, &identical, WriteAt::Offset(0)))
+        .unwrap()
+        .map_err(|e| fail(format!("write indcpa_a: {e:?}")))?;
+    vfs::now_or_never(fs.release(&fa)).unwrap().unwrap();
+    let head_a = vfs::now_or_never(fs.commit_tx_group())
+        .unwrap()
+        .map_err(|e| fail(format!("commit indcpa_a: {e:?}")))?;
+    let packs_after_a: std::collections::HashSet<_> = vfs::now_or_never(store.list_indexed_packs())
+        .unwrap()
+        .map_err(|e| fail(format!("list_indexed_packs a: {e:?}")))?;
+
+    let (_, fb) = vfs::now_or_never(fs.create(&root_cred, &rh, "indcpa_b.bin", 0o600, &wopts))
+        .unwrap()
+        .map_err(|e| fail(format!("create indcpa_b: {e:?}")))?;
+    vfs::now_or_never(fs.write_at(&fb, &identical, WriteAt::Offset(0)))
+        .unwrap()
+        .map_err(|e| fail(format!("write indcpa_b: {e:?}")))?;
+    vfs::now_or_never(fs.release(&fb)).unwrap().unwrap();
+    let _head_b = vfs::now_or_never(fs.commit_tx_group())
+        .unwrap()
+        .map_err(|e| fail(format!("commit indcpa_b: {e:?}")))?;
+    let packs_after_b: std::collections::HashSet<_> = vfs::now_or_never(store.list_indexed_packs())
+        .unwrap()
+        .map_err(|e| fail(format!("list_indexed_packs b: {e:?}")))?;
+
+    let pack_a = packs_after_a
+        .difference(&seen_packs)
+        .next()
+        .cloned()
+        .ok_or_else(|| fail("missing pack for indcpa_a.bin"))?;
+    let pack_b = packs_after_b
+        .difference(&packs_after_a)
+        .next()
+        .cloned()
+        .ok_or_else(|| fail("missing distinct pack for indcpa_b.bin (IND-CPA violation!)"))?;
+    ensure(
+        pack_a != pack_b,
+        "identical blocks in separate packs must produce distinct PackIds (IND-CPA)",
+    )?;
+    let tr_a = vfs::now_or_never(store.read_pack_trailer(&pack_a))
+        .unwrap()
+        .map_err(|e| fail(format!("trailer a: {e:?}")))?;
+    let tr_b = vfs::now_or_never(store.read_pack_trailer(&pack_b))
+        .unwrap()
+        .map_err(|e| fail(format!("trailer b: {e:?}")))?;
+    ensure(
+        tr_a.entries[0].digest != tr_b.entries[0].digest,
+        "identical 64 KiB plaintexts in separate packs must yield distinct ciphertext digests",
+    )?;
+    let _ = head_a;
+
+    // 5. Plaintext node and plaintext pack MUST be rejected on an Encrypted volume!
+    let live_head = vfs::now_or_never(store.read_head(&vol_id))
+        .unwrap()
+        .map_err(|e| fail(format!("read_head before plaintext test: {e:?}")))?;
+    let (plain_nd, plain_nb) = cowtree::Node::empty_leaf()
+        .encode()
+        .map_err(|e| fail(format!("plain leaf encode: {e:?}")))?;
+    let (plain_node_st, _) = raw_rpc(
+        &vol_str,
+        Op::StageObjects {
+            lease: Fence {
+                incarnation: live_head.incarnation,
+                fence: live_head.fence,
+            },
+            nodes: vec![(plain_nd, plain_nb)],
+            packs: vec![],
+            blocks: vec![],
+        },
+    )?;
+    ensure(
+        plain_node_st >= 400,
+        format!("plaintext node upload on encrypted volume must be rejected, got {plain_node_st}"),
+    )?;
+
+    let mut plain_pb = PackBuilder::new();
+    let plain_bd = cowtree::sha384(b"plaintext-pack-not-allowed");
+    plain_pb
+        .push(plain_bd, b"plaintext-pack-not-allowed")
+        .map_err(|e| fail(format!("plain_pb push: {e:?}")))?;
+    let plain_built = plain_pb.finish().unwrap().pop().unwrap();
+    let mut put_cli = HttpClient::new(ctx.base_url)?;
+    let inc_s = live_head.incarnation.to_string();
+    let fence_s = live_head.fence.to_string();
+    let len_s = plain_built.bytes.len().to_string();
+    let plain_pack_resp = put_cli.request(
+        "PUT",
+        &format!("/api/volumes/packs/{}", plain_built.pack_id.0),
+        &[
+            ("Origin", &origin),
+            ("X-OS-Instance", &inst.instance_id),
+            ("X-Process-Token", &cred_tok.token),
+            ("X-OS-Tenant", &tenant),
+            ("X-OS-Volume", &vol_str),
+            ("X-OS-Incarnation", &inc_s),
+            ("X-OS-Fence", &fence_s),
+            ("Content-Length", &len_s),
+        ],
+        Some(&plain_built.bytes),
+    )?;
+    ensure(
+        plain_pack_resp.status >= 400,
+        format!(
+            "plaintext COWP v2 pack on encrypted volume must be rejected, got {}",
+            plain_pack_resp.status
+        ),
+    )?;
+
+    // 6. Op::Fork isolates child write keys (`rekey_required = true`, `min_write_epoch = key_epoch + 1`,
+    //    fresh child `origin_lineage_id`, parent retained in `ancestor_lineages` per Wave E H5)
+    //    while inherited parent encrypted reads succeed immediately!
+    let (fork_st, fork_body) = raw_rpc(
+        &vol_str,
+        Op::Fork {
+            request: cowtree::ForkRequest {
+                source_volume: vol_id.clone(),
+                source_snapshot: None,
+                source_root: live_head.root,
+                new_volume: VolumeId(fork_str.clone()),
+                ephemeral_if_unmodified: false,
+                created_at: now_ts,
+            },
+        },
+    )?;
+    ensure_eq(
+        fork_st,
+        200,
+        &format!("Op::Fork failed ({fork_st}): {}", String::from_utf8_lossy(&fork_body)),
+    )?;
+    let fork_store = make_store(&fork_str);
+    let fork_meta = vfs::now_or_never(fork_store.get_encryption_meta())
+        .unwrap()
+        .map_err(|e| fail(format!("fork get_encryption_meta: {e:?}")))?;
+    ensure_eq(
+        fork_meta.mode,
+        VolumeEncryptionMode::Encrypted,
+        "forked child volume must stay Encrypted",
+    )?;
+    ensure(
+        fork_meta.origin_lineage_id != lineage,
+        "forked encrypted child must receive a fresh origin_lineage_id (H5)",
+    )?;
+    ensure(
+        fork_meta.ancestor_lineages.contains(&lineage),
+        "forked encrypted child must preserve parent origin_lineage_id in ancestor_lineages (H5)",
+    )?;
+    ensure(
+        fork_meta.rekey_required,
+        "forked encrypted child must set rekey_required = true before post-fork writes (H5)",
+    )?;
+    ensure_eq(
+        fork_meta.min_write_epoch,
+        fork_meta.key_epoch + 1,
+        "forked encrypted child must set min_write_epoch = key_epoch + 1 (H5)",
+    )?;
+    let fork_fs = vfs::now_or_never(CowFs::open(
+        fork_store.clone(),
+        fork_store.clone(),
+        VolumeId(fork_str.clone()),
+        CowFsOpenMode::ReadOnly,
+        CowFsConfig::remote(clock.clone()).with_crypto(crypto1.clone()),
+    ))
+    .unwrap()
+    .map_err(|e| fail(format!("open forked volume ro: {e:?}")))?;
+    let mut ropts = OpenOptions::new();
+    ropts.read(true);
+    let fe = vfs::now_or_never(fork_fs.lookup(&root_cred, &fork_fs.root(), &inline_name))
+        .unwrap()
+        .map_err(|e| fail(format!("fork lookup inline: {e:?}")))?;
+    let foh = vfs::now_or_never(fork_fs.open(&root_cred, &fe.handle, &ropts))
+        .unwrap()
+        .unwrap();
+    let mut fbuf = vec![0u8; 256];
+    let fn_read = vfs::now_or_never(fork_fs.read_at(&foh, &mut fbuf, 0))
+        .unwrap()
+        .unwrap();
+    ensure_eq(
+        std::str::from_utf8(&fbuf[..fn_read]).unwrap_or(""),
+        inline_secret.as_str(),
+        "fork reads inherited encrypted inline file",
+    )?;
+    let fx = vfs::now_or_never(fork_fs.getxattr(&root_cred, &fe.handle, xattr_name))
+        .unwrap()
+        .map_err(|e| fail(format!("fork getxattr: {e:?}")))?;
+    ensure_eq(fx.as_slice(), xattr_val.as_bytes(), "fork reads inherited xattr")?;
+    vfs::now_or_never(fork_fs.release(&foh)).unwrap().unwrap();
+    vfs::now_or_never(fork_fs.close_clean()).unwrap().unwrap();
+
+    // Confirm post-fork writes on the child are rejected under the parent DEK until rekeyed!
+    let fork_rw = vfs::now_or_never(CowFs::open(
+        fork_store.clone(),
+        fork_store.clone(),
+        VolumeId(fork_str.clone()),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        CowFsConfig::remote(clock.clone()).with_crypto(crypto1.clone()),
+    ))
+    .unwrap();
+    if let Ok(frw) = fork_rw {
+        let (_, fw) = vfs::now_or_never(frw.create(
+            &root_cred,
+            &frw.root(),
+            "post_fork_unrekeyed.txt",
+            0o600,
+            &wopts,
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(frw.write_at(&fw, b"must-require-rekey", WriteAt::Offset(0)))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(frw.release(&fw)).unwrap().unwrap();
+        let fork_write_err = vfs::now_or_never(frw.commit_tx_group())
+            .unwrap()
+            .expect_err("post-fork commit with stale parent key must be rejected (H5)");
+        ensure(
+            fork_write_err == abi::Errno::ESTALE || fork_write_err == abi::Errno::EACCES,
+            format!("expected ESTALE or EACCES on unrekeyed fork commit, got {fork_write_err:?}"),
+        )?;
+        let _ = vfs::now_or_never(frw.close_clean());
+    }
+
+    // 7. RevokeMemberRequireRekey rejects stale epoch-1 Seal/Commit with HTTP 412 ESTALE
+    //    (`rekey_required: true`), and RotateKeyEpoch (epoch 2) unblocks writes while keeping
+    //    epoch-1 data readable!
+    let (rev_st, rev_body) = raw_rpc(
+        &vol_str,
+        Op::RevokeMemberRequireRekey {
+            revoked_recipient_kids: vec![bob_kem_kid.clone()],
+        },
+    )?;
+    ensure_eq(
+        rev_st,
+        200,
+        &format!("RevokeMemberRequireRekey failed: {}", String::from_utf8_lossy(&rev_body)),
+    )?;
+    let rev_reply: VolReply = serde_json::from_slice(&rev_body)
+        .map_err(|e| fail(format!("decode revoke reply: {e}")))?;
+    let VolReply::EncryptionMeta(rev_meta) = rev_reply else {
+        return Err(fail("expected EncryptionMeta from RevokeMemberRequireRekey"));
+    };
+    ensure(rev_meta.rekey_required, "rekey_required must be true after revoke")?;
+    ensure(
+        rev_meta.min_write_epoch >= 2,
+        format!("min_write_epoch must be >= 2, got {}", rev_meta.min_write_epoch),
+    )?;
+
+    // Confirm Bob is now excluded from active `members` in GET /api/volumes/members-keys.
+    let mk_after = mk_cli.get(
+        &format!("/api/volumes/members-keys?volume={}", url_encode(&vol_str)),
+        &[
+            ("Origin", &origin),
+            ("X-OS-Instance", &inst.instance_id),
+            ("X-Process-Token", &cred_tok.token),
+            ("X-OS-Tenant", &tenant),
+        ],
+    )?;
+    ensure_eq(mk_after.status, 200, "members-keys after revoke")?;
+    let mk_after_json: Value = serde_json::from_slice(&mk_after.body).unwrap_or(Value::Null);
+    ensure(
+        !mk_after_json["members"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|m| m["kem_kid_hex"] == bob_kem_kid)),
+        format!("revoked Bob must be excluded from members-keys: {mk_after_json}"),
+    )?;
+
+    // Stale epoch-1 pack PUT returns HTTP 412 ESTALE + rekey_required: true!
+    let cur_head = vfs::now_or_never(store.read_head(&vol_id))
+        .unwrap()
+        .map_err(|e| fail(format!("read_head before stale seal: {e:?}")))?;
+    let stale_pctx = cowtree::PackEncryptionCtx::new(lineage, 1, dek1.clone()).unwrap();
+    let mut stale_pb = PackBuilder::with_encryption(Some(&stale_pctx)).unwrap();
+    stale_pb.push_block(b"stale-epoch-1-block").unwrap();
+    let stale_pack = stale_pb.finish().unwrap().pop().unwrap();
+    let stale_inc = cur_head.incarnation.to_string();
+    let stale_fence = cur_head.fence.to_string();
+    let stale_len = stale_pack.bytes.len().to_string();
+    let stale_put = put_cli.request(
+        "PUT",
+        &format!("/api/volumes/packs/{}", stale_pack.pack_id.0),
+        &[
+            ("Origin", &origin),
+            ("X-OS-Instance", &inst.instance_id),
+            ("X-Process-Token", &cred_tok.token),
+            ("X-OS-Tenant", &tenant),
+            ("X-OS-Volume", &vol_str),
+            ("X-OS-Incarnation", &stale_inc),
+            ("X-OS-Fence", &stale_fence),
+            ("Content-Length", &stale_len),
+        ],
+        Some(&stale_pack.bytes),
+    )?;
+    ensure_eq(
+        stale_put.status,
+        412,
+        &format!("stale epoch-1 pack PUT must return 412: {}", stale_put.text()),
+    )?;
+    let stale_err: VolumeError = serde_json::from_slice(&stale_put.body)
+        .map_err(|e| fail(format!("parse 412 VolumeError: {e}")))?;
+    ensure(
+        stale_err.errno == abi::Errno::ESTALE && stale_err.rekey_required,
+        format!("expected ESTALE + rekey_required=true, got {stale_err:?}"),
+    )?;
+
+    // Stale epoch-1 Commit via live CowFs mount ALSO fails with ESTALE + last_rekey_required!
+    let (_, fs_stale) = vfs::now_or_never(fs.create(&root_cred, &rh, "epoch2_after_rekey.txt", 0o600, &wopts))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(fs.write_at(&fs_stale, b"epoch-2-data-after-rotation", WriteAt::Offset(0)))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(fs.release(&fs_stale)).unwrap().unwrap();
+    let stale_commit_err = vfs::now_or_never(fs.commit_tx_group())
+        .unwrap()
+        .expect_err("stale epoch-1 commit must fail while rekey_required");
+    ensure_eq(
+        stale_commit_err,
+        abi::Errno::ESTALE,
+        "stale epoch-1 commit must return ESTALE",
+    )?;
+    ensure(
+        store.last_rekey_required(),
+        "RemoteVolumeStore::last_rekey_required() must be true after 412 ESTALE",
+    )?;
+
+    // RotateKeyEpoch to epoch 2 (wrapped solely to Alice, retaining epoch 1 in sealed keyring!).
+    let dek2 = VolumeDek::generate().map_err(|e| fail(format!("dek2: {e:?}")))?;
+    let mut kr2 = LineageKeyring::new();
+    kr2.insert(lineage, 1, dek1).unwrap();
+    kr2.insert(lineage, 2, dek2.clone()).unwrap();
+    let sealed2 = kr2.seal_keyring(lineage, 2, &dek2).unwrap();
+    let wrap_a2 = build_signed_dek_wrap(lineage, 2, &dek2, &alice_ek, &alice_bundle.ml_dsa_87_seed)?;
+    ensure_eq(wrap_a2.granter_kid_hex.as_str(), alice_dsa_kid.as_str(), "granter kid")?;
+    let rot_upd = KeyEpochUpdate {
+        origin_lineage_id: lineage,
+        new_key_epoch: 2,
+        wraps: vec![wrap_a2],
+        sealed_keyring: sealed2,
+    };
+    let rotated_meta = vfs::now_or_never(store.rotate_key_epoch(
+        Fence {
+            incarnation: cur_head.incarnation,
+            fence: cur_head.fence,
+        },
+        rot_upd,
+    ))
+    .unwrap()
+    .map_err(|e| fail(format!("rotate_key_epoch: {e:?}")))?;
+    ensure_eq(rotated_meta.key_epoch, 2, "rotated key_epoch == 2")?;
+    ensure(!rotated_meta.rekey_required, "rekey_required cleared after rotation")?;
+
+    // Re-open with epoch-2 crypto context (in case the prior 412 ESTALE self-fenced `fs`),
+    // write & commit an epoch-2 file, and confirm BOTH epoch-1 and epoch-2 data read cleanly!
+    vfs::now_or_never(fs.abort_close())
+        .unwrap()
+        .map_err(|e| fail(format!("abort_close epoch 1: {e:?}")))?;
+    let crypto2 = VolumeCryptoContext::encrypted_rw(lineage, 2, Arc::new(kr2)).unwrap();
+    let fs2 = vfs::now_or_never(CowFs::open(
+        store.clone(),
+        store.clone(),
+        vol_id.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        CowFsConfig::remote(clock.clone()).with_crypto(crypto2.clone()),
+    ))
+    .unwrap()
+    .map_err(|e| fail(format!("reopen rw epoch 2: {e:?}")))?;
+    let rh2 = fs2.root();
+    let (_, f_e2) =
+        vfs::now_or_never(fs2.create(&root_cred, &rh2, "epoch2_after_rekey.txt", 0o600, &wopts))
+            .unwrap()
+            .map_err(|e| fail(format!("create epoch2 file: {e:?}")))?;
+    vfs::now_or_never(fs2.write_at(&f_e2, b"epoch-2-data-after-rotation", WriteAt::Offset(0)))
+        .unwrap()
+        .map_err(|e| fail(format!("write epoch2 file: {e:?}")))?;
+    vfs::now_or_never(fs2.release(&f_e2)).unwrap().unwrap();
+    let head2 = vfs::now_or_never(fs2.commit_tx_group())
+        .unwrap()
+        .map_err(|e| fail(format!("commit epoch 2 after rekey: {e:?}")))?;
+    let raw_h2 = vfs::now_or_never(store.get_node(&head2.root))
+        .unwrap()
+        .unwrap();
+    ensure_eq(
+        inspect_outer_envelope_verified(&head2.root, &raw_h2)
+            .unwrap()
+            .key_epoch,
+        2,
+        "committed root after rotation must be key_epoch == 2",
+    )?;
+    vfs::now_or_never(fs2.close_clean()).unwrap().unwrap();
+
+    // Verify fresh RO mount reads BOTH epoch-1 inline/outline data AND epoch-2 data!
+    let verify_fs = vfs::now_or_never(CowFs::open(
+        store.clone(),
+        store.clone(),
+        vol_id,
+        CowFsOpenMode::ReadOnly,
+        CowFsConfig::remote(clock).with_crypto(crypto2),
+    ))
+    .unwrap()
+    .map_err(|e| fail(format!("reopen ro after rotation: {e:?}")))?;
+    let e1_entry = vfs::now_or_never(verify_fs.lookup(&root_cred, &verify_fs.root(), &outline_name))
+        .unwrap()
+        .unwrap();
+    let e1_h = vfs::now_or_never(verify_fs.open(&root_cred, &e1_entry.handle, &ropts))
+        .unwrap()
+        .unwrap();
+    let mut e1_out = vec![0u8; outline_data.len()];
+    let e1_n = vfs::now_or_never(verify_fs.read_at(&e1_h, &mut e1_out, 0))
+        .unwrap()
+        .unwrap();
+    ensure_eq(&e1_out[..e1_n], outline_data.as_slice(), "epoch-1 outline readable after rekey")?;
+    vfs::now_or_never(verify_fs.release(&e1_h)).unwrap().unwrap();
+
+    let e2_entry = vfs::now_or_never(verify_fs.lookup(&root_cred, &verify_fs.root(), "epoch2_after_rekey.txt"))
+        .unwrap()
+        .unwrap();
+    let e2_h = vfs::now_or_never(verify_fs.open(&root_cred, &e2_entry.handle, &ropts))
+        .unwrap()
+        .unwrap();
+    let mut e2_out = vec![0u8; 64];
+    let e2_n = vfs::now_or_never(verify_fs.read_at(&e2_h, &mut e2_out, 0))
+        .unwrap()
+        .unwrap();
+    ensure_eq(
+        &e2_out[..e2_n],
+        b"epoch-2-data-after-rotation",
+        "epoch-2 file readable after rekey",
+    )?;
+    vfs::now_or_never(verify_fs.release(&e2_h)).unwrap().unwrap();
+    vfs::now_or_never(verify_fs.close_clean()).unwrap().unwrap();
+
+    let _ = inst.detach(&mut alice_cli);
     Ok(())
 }
 
@@ -3631,7 +5076,34 @@ mod tests {
                 "cloud-track-b1-sysroots",
                 "cloud-track-b2-iam",
                 "cloud-track-b3-sa-oidc",
+                "volume-e2ee-wave-e",
             ]
+        );
+    }
+
+    #[test]
+    fn cowfs_sr_boot_target_public_unencrypted_policy() {
+        let def = abi::boot::parse_root_target_from_cmdline(
+            "root=cowfs:sr:acme:prod:base ro rootflags=subvol=@",
+        )
+        .unwrap();
+        assert_eq!(
+            def.encryption_mode(),
+            abi::remote_volume::VolumeEncryptionMode::Encrypted
+        );
+        let pub_ro = abi::boot::parse_root_target_from_cmdline(
+            "root=cowfs:sr:acme:prod:base ro rootflags=subvol=@,public_unencrypted",
+        )
+        .unwrap();
+        assert_eq!(
+            pub_ro.encryption_mode(),
+            abi::remote_volume::VolumeEncryptionMode::PublicUnencrypted
+        );
+        assert!(
+            abi::boot::parse_root_target_from_cmdline(
+                "root=cowfs:sr:acme:prod:base rw rootflags=public_unencrypted",
+            )
+            .is_err()
         );
     }
 

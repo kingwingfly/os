@@ -12,6 +12,7 @@ import { imageStore } from './storage.mjs';
 import { RunRecord, recoverInterrupted, runPrefix } from './recovery.mjs';
 import { performance } from 'node:perf_hooks';
 import { run, targetDir, jsonLines, requireProbeSuccess, ok, ports, start, stop, sourceEvidence, filesystems, operations, probeOperations } from './common.mjs';
+import { pqcCloudRegister } from '../../web/pqc-auth-client.js';
 
 // Local VFS batch routed through `web/local-files.js` into the tab's client-kernel `MountNamespace`.
 async function batch(page, calls, options = {}) {
@@ -106,19 +107,14 @@ async function probe(page, mode, root, alias, cross, creds, extra = []) {
   return jsonLines(await exec(page, tool, [mode, root, alias, cross, String(creds.uid), String(creds.gid), ...extra]));
 }
 
-// Register a Cloud/Cluster account via `/api/cloud-auth/register` (decoupled from local `/etc/passwd`).
+// Register a Cloud/Cluster account via PQC enrollment `/api/cloud-auth/register` (zero raw passwords sent).
 async function registerCloudAccount(url, name, password) {
-  const response = await fetch(url + '/api/cloud-auth/register', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Origin: url,
-      'CF-Connecting-IP': 'register-' + name,
-    },
-    body: JSON.stringify({ username: name, password, create_home: true }),
+  const body = await pqcCloudRegister(name, password, {
+    origin: url,
+    createHome: true,
+    persistReload: false,
+    headers: { 'CF-Connecting-IP': 'register-' + name },
   });
-  if (!response.ok) throw new Error(`cloud registration failed (${response.status}): ${await response.text()}`);
-  const body = await response.json();
   const uid = Number(body.uid);
   const gid = Number(body.gid ?? body.uid);
   const groups = Array.isArray(body.groups) && body.groups.length ? body.groups : [gid, 65534];

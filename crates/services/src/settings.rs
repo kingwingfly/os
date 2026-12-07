@@ -249,6 +249,7 @@ impl SettingsSection {
 }
 
 /// Wire message sent by the sealed Settings Document iframe to `/usr/bin/settings`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SettingsUiMsg {
@@ -335,6 +336,29 @@ pub enum SettingsUiMsg {
     SetBootTimeout {
         timeout: String,
     },
+    CreateSaKey {
+        org_slug: String,
+        sa_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        expires_at: Option<u64>,
+    },
+    VaultAction {
+        op: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        new_password: Option<String>,
+        #[serde(default)]
+        recovery_key: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        user_id: Option<String>,
+    },
 }
 
 /// Control request accepted on `/run/user/<uid>/settings.sock`.
@@ -366,6 +390,7 @@ pub struct SettingsControlReply {
 }
 
 /// Wire snapshot pushed from `/usr/bin/settings` to its sealed Document iframe.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum SettingsHostMsg {
@@ -394,12 +419,139 @@ pub enum SettingsHostMsg {
     },
 }
 
+/// Live Cloud identity probed through this process's scoped `/dev/cloud-ctl` (`GET /api/cloud/context`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CloudCtlIdentity {
+    pub uid: u32,
+    pub username: String,
+}
+
+/// Captured initiating Cloud account + session generation for a pending Service Account key
+/// creation (Codex H1). Re-verified immediately before submitting the registration POST to
+/// `/dev/cloud-ctl` so a mid-flight Cloud account switch can NEVER commit under another account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingSaKeyBinding {
+    pub cloud_identity_gen: u64,
+    pub cloud_user: String,
+    pub user_id: Option<String>,
+    pub ctl_identity: CloudCtlIdentity,
+}
+
+/// Parse a `GET /api/cloud/context` reply from `/dev/cloud-ctl` into an authenticated `CloudCtlIdentity`.
+pub fn parse_cloud_ctl_identity(
+    status: u16,
+    body: &serde_json::Value,
+) -> Result<CloudCtlIdentity, String> {
+    if !(200..300).contains(&status) {
+        let msg = body
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        return Err(format!("Cloud session probe failed: {msg}"));
+    }
+    if body.get("signed_in").and_then(serde_json::Value::as_bool) != Some(true) {
+        return Err("Sign in to Cloud before creating a Service Account key.".into());
+    }
+    let uid = body
+        .get("uid")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| "Cloud context response omitted numeric uid.".to_owned())?;
+    let username = body
+        .get("username")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Cloud context response omitted username.".to_owned())?
+        .to_owned();
+    Ok(CloudCtlIdentity { uid, username })
+}
+
+/// Capture the initiating Cloud account identity binding at SA key generation request time (Codex H1).
+pub fn capture_sa_key_binding(
+    cloud_identity_gen: u64,
+    cloud: &CloudAccountSummary,
+    ctl_probe: Result<CloudCtlIdentity, String>,
+) -> Result<PendingSaKeyBinding, String> {
+    if !cloud.signed_in {
+        return Err("Sign in to Cloud before creating a Service Account key.".into());
+    }
+    let ctl_identity = ctl_probe?;
+    let cloud_user = cloud
+        .cloud_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(ctl_identity.username.as_str())
+        .to_owned();
+    if cloud_user != ctl_identity.username {
+        return Err(
+            "Settings Cloud account no longer matches active /dev/cloud-ctl session; refresh and try again."
+                .into(),
+        );
+    }
+    if let Some(ctx) = cloud.context.as_ref()
+        && (!ctx.signed_in || ctx.uid != ctl_identity.uid || ctx.username != ctl_identity.username)
+    {
+        return Err(
+            "Settings Cloud context does not match active /dev/cloud-ctl session; refresh and try again."
+                .into(),
+        );
+    }
+    Ok(PendingSaKeyBinding {
+        cloud_identity_gen,
+        cloud_user,
+        user_id: cloud.user_id.clone(),
+        ctl_identity,
+    })
+}
+
+/// Re-verify that BOTH Settings' Cloud state/generation AND live `/dev/cloud-ctl` identity still
+/// match the initiating account immediately BEFORE committing SA key registration (Codex H1).
+pub fn verify_sa_key_commit_binding(
+    expected: &PendingSaKeyBinding,
+    current_cloud_gen: u64,
+    current_cloud: &CloudAccountSummary,
+    current_ctl_probe: Result<CloudCtlIdentity, String>,
+) -> Result<(), String> {
+    if current_cloud_gen != expected.cloud_identity_gen || !current_cloud.signed_in {
+        return Err(
+            "Cloud account changed during Service Account key generation; registration aborted and pending private key discarded."
+                .into(),
+        );
+    }
+    let cur_user = current_cloud
+        .cloud_user
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("");
+    if cur_user != expected.cloud_user || current_cloud.user_id != expected.user_id {
+        return Err(
+            "Cloud account identity changed during Service Account key generation; registration aborted and pending private key discarded."
+                .into(),
+        );
+    }
+    let current_ctl = current_ctl_probe.map_err(|_| {
+        "Cloud /dev/cloud-ctl session became unavailable during Service Account key generation; registration aborted and pending private key discarded."
+            .to_owned()
+    })?;
+    if current_ctl != expected.ctl_identity {
+        return Err(
+            "Active /dev/cloud-ctl session switched to a different account during Service Account key generation; registration aborted and pending private key discarded."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
 /// Pure portable state machine for `/usr/bin/settings`.
 #[derive(Clone, Debug)]
 pub struct SettingsCore {
     pub section: SettingsSection,
     pub local: LocalIdentitySummary,
     pub cloud: CloudAccountSummary,
+    pub cloud_identity_gen: u64,
     pub boot: BootSummary,
     pub theme: String,
     pub dock_autohide: bool,
@@ -442,6 +594,7 @@ impl SettingsCore {
                 root_fstype: "cowfs".into(),
             },
             cloud: CloudAccountSummary::default(),
+            cloud_identity_gen: 0,
             boot: BootSummary::default(),
             theme: prefs.theme,
             dock_autohide: prefs.dock_autohide,
@@ -481,6 +634,23 @@ impl SettingsCore {
                 cloud,
                 notice,
             } => {
+                let prev_ctx_id = self
+                    .cloud
+                    .context
+                    .as_ref()
+                    .map(|c| (c.signed_in, c.uid, c.username.as_str()));
+                let next_ctx_id = cloud
+                    .context
+                    .as_ref()
+                    .map(|c| (c.signed_in, c.uid, c.username.as_str()));
+                if self.account_loaded
+                    && (self.cloud.signed_in != cloud.signed_in
+                        || self.cloud.cloud_user != cloud.cloud_user
+                        || self.cloud.user_id != cloud.user_id
+                        || prev_ctx_id != next_ctx_id)
+                {
+                    self.cloud_identity_gen = self.cloud_identity_gen.wrapping_add(1);
+                }
                 self.account_loaded = true;
                 self.local = local;
                 self.cloud = cloud;
@@ -494,6 +664,10 @@ impl SettingsCore {
                 if notice.is_some() {
                     self.notice = notice;
                 }
+            }
+            AccountPortalOutcome::SaKeyGenerated { .. } => {
+                // Handled directly in `bin/settings.rs` via scoped `/dev/cloud-ctl` + `FinalizeSaKey`.
+                self.busy = true;
             }
             AccountPortalOutcome::Canceled { .. } => {
                 self.error = None;
@@ -636,6 +810,13 @@ mod tests {
                 attached_devices: vec!["archive".into()],
                 context: None,
                 boot_pref: None,
+                user_id: None,
+                key_version: None,
+                keyless: false,
+                vault_unlocked: false,
+                strict_volatile: false,
+                vault_status_error: None,
+                vault_status_code: None,
             },
             notice: Some("Cloud credentials active.".into()),
         });
@@ -687,6 +868,35 @@ mod tests {
                 timeout: "menu-force".into()
             }
         );
+        let sa_key: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"create_sa_key","org_slug":"acme","sa_id":"bot","label":"ci"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            sa_key,
+            SettingsUiMsg::CreateSaKey {
+                org_slug: "acme".into(),
+                sa_id: "bot".into(),
+                label: Some("ci".into()),
+                expires_at: None,
+            }
+        );
+        let vault: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"vault_action","op":"set_strict_volatile","enabled":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            vault,
+            SettingsUiMsg::VaultAction {
+                op: "set_strict_volatile".into(),
+                enabled: Some(true),
+                password: None,
+                new_password: None,
+                recovery_key: None,
+                username: None,
+                user_id: None,
+            }
+        );
 
         // Round-trip serialization preserves tagged wire representation.
         let encoded = serde_json::to_string(&to).unwrap();
@@ -696,6 +906,97 @@ mod tests {
         assert!(
             serde_json::from_str::<SettingsUiMsg>(
                 r#"{"t":"set_boot_default","entry_id":"os-local.conf","extra":1}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn h1_sa_key_binding_rejects_mid_flight_account_or_generation_change() {
+        let mut core = SettingsCore::new(
+            SettingsSection::Iam,
+            "/home/alice/.config/os/settings.json".into(),
+            SettingsLoadOutcome::Missing,
+        );
+        let mk_cloud = |user: &str, uid_str: &str| CloudAccountSummary {
+            signed_in: true,
+            cloud_user: Some(user.into()),
+            user_id: Some(uid_str.into()),
+            ..Default::default()
+        };
+        core.apply_account_outcome(AccountPortalOutcome::State {
+            local: core.local.clone(),
+            cloud: mk_cloud("alice", "u-aaaa"),
+            notice: None,
+        });
+        let init_ctl = parse_cloud_ctl_identity(
+            200,
+            &serde_json::json!({ "signed_in": true, "uid": 1001, "username": "alice" }),
+        );
+        let binding = capture_sa_key_binding(core.cloud_identity_gen, &core.cloud, init_ctl)
+            .expect("matching alice identity should capture binding");
+
+        // Matching identity and generation succeeds pre-commit check.
+        assert!(
+            verify_sa_key_commit_binding(
+                &binding,
+                core.cloud_identity_gen,
+                &core.cloud,
+                Ok(CloudCtlIdentity {
+                    uid: 1001,
+                    username: "alice".into(),
+                }),
+            )
+            .is_ok()
+        );
+
+        // Live `/dev/cloud-ctl` switching to bob (even before Settings receives a state probe!) MUST abort!
+        let err_ctl_switch = verify_sa_key_commit_binding(
+            &binding,
+            core.cloud_identity_gen,
+            &core.cloud,
+            Ok(CloudCtlIdentity {
+                uid: 1002,
+                username: "bob".into(),
+            }),
+        )
+        .unwrap_err();
+        assert!(err_ctl_switch.contains("switched to a different account"));
+
+        // Live `/dev/cloud-ctl` signing out MUST abort!
+        let signed_out_ctl =
+            parse_cloud_ctl_identity(200, &serde_json::json!({ "signed_in": false }));
+        assert!(
+            verify_sa_key_commit_binding(
+                &binding,
+                core.cloud_identity_gen,
+                &core.cloud,
+                signed_out_ctl,
+            )
+            .is_err()
+        );
+
+        // Settings state switching to bob and back to alice bumps `cloud_identity_gen`, so stale binding MUST abort!
+        core.apply_account_outcome(AccountPortalOutcome::State {
+            local: core.local.clone(),
+            cloud: mk_cloud("bob", "u-bbbb"),
+            notice: None,
+        });
+        core.apply_account_outcome(AccountPortalOutcome::State {
+            local: core.local.clone(),
+            cloud: mk_cloud("alice", "u-aaaa"),
+            notice: None,
+        });
+        assert!(core.cloud_identity_gen > binding.cloud_identity_gen);
+        assert!(
+            verify_sa_key_commit_binding(
+                &binding,
+                core.cloud_identity_gen,
+                &core.cloud,
+                Ok(CloudCtlIdentity {
+                    uid: 1001,
+                    username: "alice".into(),
+                }),
             )
             .is_err()
         );

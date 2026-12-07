@@ -39,6 +39,10 @@ pub use contract::{
 };
 pub use gui::gui_ioctl;
 pub use overlay::tun_ioctl;
+pub use remote_volume::{
+    CasDigest, KeyEpoch, KeyEpochUpdate, LineageId, OciSha256, StoredDekWrap, VolumeEncryptionMeta,
+    VolumeEncryptionMode,
+};
 
 /// Why a call failed, as Linux's errno says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -387,7 +391,7 @@ impl LocalExecutable {
     pub fn valid(&self) -> bool {
         self.size >= 8
             && self.size <= EXEC_MAX
-            && self.digest.len() == 64
+            && self.digest.len() == 96
             && self
                 .digest
                 .bytes()

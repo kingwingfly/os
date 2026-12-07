@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-os-sha256 = { path = "../sha256" }
 serde.workspace = true
 serde_json.workspace = true
 base64 = "0.23"
 bitflags = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+os-sha256 = { path = "../sha256" }

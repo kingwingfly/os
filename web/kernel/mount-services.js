@@ -1,6 +1,14 @@
 // Worker-side ownership of browser grants, authenticated page sockets and transferred ports.
 import { SourceRegistry, mountPageRequest, startMountHost } from './source-registry.js';
-import { connectExportTransport, exportRelayAdapter, mountConnector, mountListener } from '../mount-transport.js';
+import {
+  KEY_ID_HEX_RE,
+  connectExportTransport,
+  exportRelayAdapter,
+  formatShareAddress,
+  mountConnector,
+  mountListener,
+  parseShareAddress,
+} from '../mount-transport.js';
 import { mountSocketOp } from '../wasi/exec.mjs';
 import { currentWorkspace } from './workspaces.js';
 
@@ -10,6 +18,90 @@ let table, registry, starting, joining, epoch = 0;
 const incarnation = crypto.randomUUID();
 const publishers = new Map(), connectors = new Map();
 const reached = new Set();
+// Explicit, fail-closed worker-side hooks (NEVER auto-accept in production default).
+let mountSasConfirmer = null;
+let mountClientKeyResolver = null;
+
+export function setMountSasConfirmer(fn) {
+  if (fn !== null && typeof fn !== 'function') throw fail('EINVAL');
+  mountSasConfirmer = fn;
+}
+
+export function setMountClientKeyResolver(fn) {
+  if (fn !== null && typeof fn !== 'function') throw fail('EINVAL');
+  mountClientKeyResolver = fn;
+}
+
+function activeSasConfirmer() {
+  return typeof mountSasConfirmer === 'function' ? mountSasConfirmer : null;
+}
+
+function activeClientKeyResolver() {
+  return typeof mountClientKeyResolver === 'function' ? mountClientKeyResolver : null;
+}
+
+async function requestHostMountSasConfirm(detail, { signal } = {}) {
+  if (!detail || (detail.role !== 'owner' && detail.role !== 'target') || signal?.aborted) return false;
+  if (typeof globalThis.openWindowMountTransport !== 'function') return false;
+  let bridgePort = null;
+  try {
+    bridgePort = await globalThis.openWindowMountTransport('sas-confirm');
+  } catch {
+    return false;
+  }
+  if (!bridgePort || signal?.aborted) {
+    try { bridgePort?.postMessage?.({ type: 'close' }); bridgePort?.close?.(); } catch {}
+    return false;
+  }
+  return await new Promise(resolve => {
+    let settled = false;
+    const finish = value => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener?.('abort', onAbort);
+      try { bridgePort.onmessage = null; bridgePort.onmessageerror = null; bridgePort.close(); } catch {}
+      resolve(value === true);
+    };
+    const onAbort = () => {
+      try {
+        bridgePort.postMessage({
+          type: 'dismiss',
+          shareId: detail.shareId,
+          sessionId: detail.sessionId,
+          role: detail.role,
+        });
+      } catch {}
+      finish(false);
+    };
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    bridgePort.onmessage = ({ data }) => {
+      if (data?.type === 'sas-decision' && data.requestId === 1) {
+        finish(data.confirmed === true);
+      }
+    };
+    bridgePort.onmessageerror = () => finish(false);
+    bridgePort.addEventListener?.('close', () => finish(false), { once: true });
+    bridgePort.start?.();
+    try {
+      bridgePort.postMessage({ type: 'confirm-sas', requestId: 1, ...detail });
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function annotateExportGrant(entry) {
+  if (!entry || typeof entry !== 'object' || typeof entry.id !== 'string') return entry;
+  const exporterKeyId = (typeof entry.exporter_key_id === 'string' && KEY_ID_HEX_RE.test(entry.exporter_key_id)
+    ? entry.exporter_key_id
+    : null) ?? globalThis.exportRelayCall?.exporterKeyId?.(entry.id) ?? null;
+  if (!exporterKeyId) return entry;
+  return {
+    ...entry,
+    exporter_key_id: exporterKeyId,
+    pinned_address: formatShareAddress(entry.id, exporterKeyId),
+  };
+}
 
 function checkedSession(id) {
   const s = registry?.session;
@@ -65,14 +157,32 @@ async function exportsFor(uid) {
     const { exports, errno } = await serviceCall(s, socket, fallback, { op: 'list' });
     if (!exports) throw fail(errno);
     const { exports: routes } = await serviceCall(s, socket, fallback, { op: 'transports' });
-    return exports.map(e => ({ id: e.id, name: e.name, address: 'osfs:' + e.id, source_path: e.source_path,
-      owner_uid: e.owner_uid, writable: e.rule.writable, execute: e.rule.execute, password_protected: e.password,
-      expires_at: e.expires_at, active_clients: routes.find(r => r.id === e.id)?.clients.length ?? 0, transports: e.transports }));
+    return exports.map(e => {
+      const exporterKeyId = (typeof e.exporter_key_id === 'string' && KEY_ID_HEX_RE.test(e.exporter_key_id)
+        ? e.exporter_key_id
+        : null) ?? globalThis.exportRelayCall?.exporterKeyId?.(e.id) ?? null;
+      return {
+        id: e.id, name: e.name, address: formatShareAddress(e.id, exporterKeyId), source_path: e.source_path,
+        owner_uid: e.owner_uid, writable: e.rule.writable, execute: e.rule.execute, password_protected: e.password,
+        expires_at: e.expires_at, active_clients: routes.find(r => r.id === e.id)?.clients.length ?? 0, transports: e.transports,
+      };
+    });
   } catch (e) { if (missing(e)) return []; throw e; }
 }
 
 async function connectShare(op, s) {
-  const id = op.address.slice(5), options = new URLSearchParams((op.options ?? '').replaceAll(',', '&'));
+  const { id, exporterKeyIdHex: addressKeyId } = parseShareAddress(op.address);
+  const options = new URLSearchParams((op.options ?? '').replaceAll(',', '&'));
+  let optionKeyId = null;
+  for (const param of ['exporter_key_id', 'peer_key_id', 'expected_peer_key_id']) {
+    for (const val of options.getAll(param)) {
+      if (!KEY_ID_HEX_RE.test(val)) throw fail('EINVAL');
+      if (optionKeyId !== null && optionKeyId !== val) throw fail('EACCES');
+      optionKeyId = val;
+    }
+  }
+  if (addressKeyId && optionKeyId && addressKeyId !== optionKeyId) throw fail('EACCES');
+  const expectedPeerKeyId = addressKeyId ?? optionKeyId ?? undefined;
   const supplied = connectors.get(op.pid)?.get(op.target);
   const rule = { writable: !(op.flags & 1), execute: !(op.flags & 8) };
   const selected = options.get('transport');
@@ -87,9 +197,28 @@ async function connectShare(op, s) {
       throw fail('ENOTCONN', 'Not found in this tab. Sign in to Cloud with Shared-mount relay enabled to connect across tabs.');
     }
   }
-  const broker = supplied ?? (await globalThis.openWindowMountTransport?.('connector').catch(() => null)) ?? mountConnector().port;
-  const client = await connectExportTransport(broker, { id, ...rule,
-    password, transport: selected }, () => relayCredential(s));
+  let expectedLocalUid;
+  if (selected !== 'ipc') {
+    try {
+      const cloud = JSON.parse(globalThis.kernel.cloud_status());
+      if (cloud?.signed_in && cloud?.scope?.relay && Number.isSafeInteger(cloud.cloud_uid)
+        && cloud.cloud_uid >= 0 && cloud.cloud_uid < 0x80000000) {
+        expectedLocalUid = cloud.cloud_uid;
+      }
+    } catch { /* relayCredential check below enforces signed-in relay session */ }
+  }
+  const windowBroker = supplied ?? (await globalThis.openWindowMountTransport?.('connector').catch(() => null));
+  const broker = windowBroker ?? mountConnector().port;
+  const confirmSas = activeSasConfirmer() ?? (windowBroker ? null : requestHostMountSasConfirm);
+  const client = await connectExportTransport(broker, {
+    id,
+    ...rule,
+    password,
+    transport: selected,
+    ...(expectedLocalUid !== undefined ? { expectedLocalUid } : {}),
+    ...(expectedPeerKeyId ? { expectedPeerKeyId } : {}),
+    ...(confirmSas ? { onConfirmSas: confirmSas } : {}),
+  }, () => relayCredential(s));
   checkedSession(s.id);
   connectors.get(op.pid)?.delete(op.target);
   return { description: JSON.stringify({ ...description, transport: client.mode,
@@ -111,11 +240,24 @@ function ensureRegistry() {
       const s = registry.session;
       if (!s || s.uid !== owner_uid) throw fail('EACCES');
       relayCredential(s);
-      const port = publishers.get(publisher_pid) ?? (await globalThis.openWindowMountTransport?.('listener').catch(() => null)) ?? mountListener().port;
-      return { port, session: s.id, credential: () => relayCredential(s) };
+      const suppliedPort = publishers.get(publisher_pid);
+      const windowPort = suppliedPort ?? (await globalThis.openWindowMountTransport?.('listener').catch(() => null));
+      const port = windowPort ?? mountListener().port;
+      return {
+        port,
+        session: s.id,
+        credential: () => relayCredential(s),
+        // Window-hosted listeners run `os:mount-sas-confirm` and the default host
+        // confirmation modal directly on `window`. If publication fell back to a
+        // Worker-local listener, bridge owner SAS prompts to the host page here.
+        ...(windowPort ? {} : { onConfirmSas: requestHostMountSasConfirm }),
+      };
     }, ({ port, publisherSession, ...header }) => {
       checkedSession(publisherSession);
       return globalThis.kernel.accept_export_port(publisherSession, JSON.stringify(header), port);
+    }, {
+      getExpectedClientKeyId: info => activeClientKeyResolver()?.(info) ?? null,
+      get onConfirmSas() { return activeSasConfirmer() ?? undefined; },
     });
   }
 }
@@ -196,6 +338,14 @@ export async function mountServiceRequest(type, args) {
     } else if (port && tracked !== 'publish') throw fail('EINVAL');
     const reply = await serviceCall(s, socket, args.fallbackSocket, request, fd);
     if (tracked === 'publish' && reply.export?.transports.some(t => t !== 'ipc')) publishers.delete(proxyPid);
+    if (reply && typeof reply === 'object') {
+      if (reply.export && (request.op === 'publish' || request.op === 'status')) {
+        return { ...reply, export: annotateExportGrant(reply.export) };
+      }
+      if (Array.isArray(reply.exports) && request.op === 'list') {
+        return { ...reply, exports: reply.exports.map(annotateExportGrant) };
+      }
+    }
     return reply;
   } finally {
     if (fd != null) await k.kfd_close(proxyPid, fd);

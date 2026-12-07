@@ -7,6 +7,7 @@ mod accelerator;
 mod bootctl;
 mod chroot;
 mod cowfs;
+mod cowfs_crypto;
 mod cowfsck;
 mod cryptsetup;
 mod exportctl;

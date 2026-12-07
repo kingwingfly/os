@@ -15,23 +15,24 @@
 //!   invariants.
 
 use super::common::{
-    ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_login, api_login_root,
-    api_register_user, build_signed_release_v2_with_options, build_valid_wasi_exit1_wasm,
-    cloud_sign_in, exec_cmd, exec_cmd_ok, files_frame, no_exceptions, page_call, page_put,
-    settings_frame, terminal_frame, unique_suffix, wait_for_desktop_ready, wait_visible,
+    ExecOpts, POLL, READY, SignedReleaseV2, SuiteContext, api_login,
+    api_register_user, browser_cloud_login, build_signed_release_v2_with_options,
+    build_valid_wasi_exit1_wasm, cloud_sign_in, exec_cmd, exec_cmd_ok, files_frame, no_exceptions,
+    page_call, page_put, settings_frame, terminal_frame, unique_suffix, wait_for_desktop_ready,
+    wait_visible,
 };
 use super::suites::Suite;
 use crate::cdp::{
-    CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result, server::StaticServer,
+    Browser, BrowserConfig, CdpError, HttpClient, HttpResponse, OpaqueFrame, Page, Result,
+    server::StaticServer,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ed25519_dalek::{Signer, SigningKey};
 use os_image::{
-    CHUNK_SIZE_DEFAULT, Detached, Image, Release, SIGNING_DOMAIN_IMAGE_V2,
-    SIGNING_DOMAIN_RELEASE_V2, digest, hex, signing_message,
+    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,
+    SIGNING_DOMAIN_RELEASE_V3, Trust, b64url_encode, digest, sign_mldsa87, sign_trust_rotation,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::fs;
 use std::io;
 use std::os::unix::fs::DirBuilderExt;
@@ -109,8 +110,8 @@ fn parse_json(text: &str, label: &str) -> Result<Value> {
         .map_err(|err| fail(format!("invalid JSON for {label}: {err} ({text})")))
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    os_image::hex(&Sha256::digest(bytes))
+fn sha384_hex(bytes: &[u8]) -> String {
+    os_image::hex(&Sha384::digest(bytes))
 }
 
 fn resolve_dist_dir(ctx: &SuiteContext<'_>) -> Result<PathBuf> {
@@ -130,15 +131,8 @@ fn resolve_dist_dir(ctx: &SuiteContext<'_>) -> Result<PathBuf> {
 }
 
 fn sign_detached(domain: &str, data: &[u8], key_seed: [u8; 32]) -> Result<Vec<u8>> {
-    let key = SigningKey::from_bytes(&key_seed);
-    let key_id = digest(key.verifying_key().as_bytes());
-    let msg = signing_message(domain, data).map_err(|e| fail(format!("signing_message: {e}")))?;
-    let det = Detached {
-        format: "os.signature".into(),
-        version: 1,
-        key: key_id,
-        signature: hex(&key.sign(&msg).to_bytes()),
-    };
+    let det = sign_mldsa87(domain, data, &key_seed)
+        .map_err(|e| fail(format!("sign_mldsa87: {e}")))?;
     serde_json::to_vec(&det).map_err(|e| fail(format!("serialize detached sig: {e}")))
 }
 
@@ -149,11 +143,19 @@ fn link_release_assets(bundle_dir: &Path, base_id: &str, new_id: &str) -> Result
     if !link.exists() {
         std::os::unix::fs::symlink(format!("../{base_id}/assets"), &link)?;
     }
+    for kfile in ["kernel.json", "kernel.sig", "initramfs.json", "initramfs.sig"] {
+        let src = bundle_dir.join(format!("releases/{base_id}/{kfile}"));
+        let dst = new_dir.join(kfile);
+        if src.is_file() && !dst.exists() {
+            fs::copy(&src, &dst)?;
+        }
+    }
     Ok(())
 }
 
-/// Derive a second signed Release v2 generation (e.g. `release_seq = 2`) in milliseconds by
-/// reusing all content-addressed images and blobs already packaged into `bundle_dir`.
+/// Derive a second signed Release v3 generation (e.g. `release_seq = 2`) with a genuinely
+/// distinct `Kind::Initramfs` image manifest digest and updated/resigned `kernel.{json,sig}` and
+/// `initramfs.{json,sig}` descriptors so upgrades exercise real ESP descriptor replacement (F3).
 fn derive_sequenced_release(
     bundle_dir: &Path,
     base: &SignedReleaseV2,
@@ -164,17 +166,106 @@ fn derive_sequenced_release(
     let raw = fs::read(bundle_dir.join(format!("releases/{}/manifest.json", base.release_id)))?;
     let mut manifest: Value =
         serde_json::from_slice(&raw).map_err(|e| fail(format!("parse base release: {e}")))?;
+
+    // Derive a distinct signed Kind::Initramfs image (changing revision keeps all binaries valid
+    // while giving Release B a genuinely different initramfs SHA-384 from Release A).
+    let base_initramfs_id = manifest["initramfs"]
+        .as_str()
+        .ok_or_else(|| fail("base release missing initramfs image id"))?
+        .to_owned();
+    let raw_img = fs::read(bundle_dir.join(format!("images/{base_initramfs_id}.json")))?;
+    let mut img: Value = serde_json::from_slice(&raw_img)
+        .map_err(|e| fail(format!("parse base initramfs image: {e}")))?;
+    img["revision"] = json!(format!("{new_name}-seq-{release_seq}"));
+    let new_img_bytes =
+        serde_json::to_vec(&img).map_err(|e| fail(format!("encode derived initramfs: {e}")))?;
+    Image::parse(&new_img_bytes)
+        .map_err(|e| fail(format!("validate derived initramfs: {e}")))?;
+    let new_img_id = digest(&new_img_bytes);
+    check(
+        new_img_id != base_initramfs_id,
+        "derived release must have a genuinely distinct initramfs digest",
+    )?;
+    fs::write(
+        bundle_dir.join(format!("images/{new_img_id}.json")),
+        &new_img_bytes,
+    )?;
+    let new_img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &new_img_bytes, key_seed)?;
+    fs::write(
+        bundle_dir.join(format!("images/{new_img_id}.sig")),
+        &new_img_sig,
+    )?;
+
     manifest["name"] = json!(new_name);
     manifest["release_seq"] = json!(release_seq);
+    manifest["initramfs"] = json!(new_img_id);
+
+    let base_kernel_path = bundle_dir.join(format!("releases/{}/kernel.json", base.release_id));
+    let new_kernel_pair = if base_kernel_path.is_file() {
+        let raw_kernel = fs::read(&base_kernel_path)?;
+        let mut kernel_val: Value = serde_json::from_slice(&raw_kernel)
+            .map_err(|e| fail(format!("parse base kernel.json: {e}")))?;
+        kernel_val["version"] = json!(new_name);
+        kernel_val["initramfs_sha384"] = json!(new_img_id);
+        let kernel_bytes = serde_json::to_vec(&kernel_val)
+            .map_err(|e| fail(format!("encode derived kernel.json: {e}")))?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        if manifest.get("kernel_descriptor_sha384").is_some() {
+            manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
+        }
+        Some((kernel_bytes, kernel_sig))
+    } else {
+        None
+    };
+
+    let base_initramfs_desc_path =
+        bundle_dir.join(format!("releases/{}/initramfs.json", base.release_id));
+    let new_initramfs_desc_pair = if base_initramfs_desc_path.is_file() {
+        let raw_init_desc = fs::read(&base_initramfs_desc_path)?;
+        let mut init_desc_val: Value = serde_json::from_slice(&raw_init_desc)
+            .map_err(|e| fail(format!("parse base initramfs.json: {e}")))?;
+        init_desc_val["version"] = json!(new_name);
+        init_desc_val["sha384"] = json!(new_img_id);
+        let init_desc_bytes = serde_json::to_vec(&init_desc_val)
+            .map_err(|e| fail(format!("encode derived initramfs.json: {e}")))?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        if manifest.get("initramfs_descriptor_sha384").is_some() {
+            manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
+        }
+        Some((init_desc_bytes, init_desc_sig))
+    } else {
+        None
+    };
+
     let bytes = serde_json::to_vec(&manifest).map_err(|e| fail(format!("encode release: {e}")))?;
     Release::parse(&bytes).map_err(|e| fail(format!("validate derived release: {e}")))?;
     let new_id = digest(&bytes);
     link_release_assets(bundle_dir, &base.release_id, &new_id)?;
+    if let Some((kernel_bytes, kernel_sig)) = new_kernel_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/kernel.json")),
+            &kernel_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/kernel.sig")),
+            &kernel_sig,
+        )?;
+    }
+    if let Some((init_desc_bytes, init_desc_sig)) = new_initramfs_desc_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/initramfs.json")),
+            &init_desc_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{new_id}/initramfs.sig")),
+            &init_desc_sig,
+        )?;
+    }
     fs::write(
         bundle_dir.join(format!("releases/{new_id}/manifest.json")),
         &bytes,
     )?;
-    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V2, &bytes, key_seed)?;
+    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{new_id}/signature.json")),
         &sig,
@@ -183,10 +274,13 @@ fn derive_sequenced_release(
         release_id: new_id,
         key_id: base.key_id.clone(),
         trust_json: base.trust_json.clone(),
+        raw_trust_bytes: base.raw_trust_bytes.clone(),
+        root_mldsa_seed: base.root_mldsa_seed,
+        root_slh_sk: base.root_slh_sk,
     })
 }
 
-/// Derive a signed Release v2 bundle whose Stage 1 initramfs `/init` is replaced with a minimal
+/// Derive a signed Release v3 bundle whose Stage 1 initramfs `/init` is replaced with a minimal
 /// valid-WASM binary that calls `proc_exit(1)` (WEB-R3-P1-02), while Stage 2 `/usr/bin/init` stays valid.
 fn derive_bad_stage1_init_release(
     bundle_dir: &Path,
@@ -220,7 +314,7 @@ fn derive_bad_stage1_init_release(
         if entry["path"] == "/init" {
             entry["node"] = json!({
                 "type": "file",
-                "sha256": bad_sha,
+                "sha384": bad_sha,
                 "size": bad_wasm.len(),
                 "chunk_size": CHUNK_SIZE_DEFAULT,
                 "chunks": [bad_sha],
@@ -239,7 +333,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("images/{bad_img_id}.json")),
         &bad_img_bytes,
     )?;
-    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V2, &bad_img_bytes, key_seed)?;
+    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &bad_img_bytes, key_seed)?;
     fs::write(bundle_dir.join(format!("images/{bad_img_id}.sig")), &img_sig)?;
 
     manifest["name"] = json!("bad-stage1-init");
@@ -247,16 +341,69 @@ fn derive_bad_stage1_init_release(
     if let Some(obj) = manifest.as_object_mut() {
         obj.remove("release_seq");
     }
+    let base_kernel_path = bundle_dir.join(format!("releases/{}/kernel.json", base.release_id));
+    let bad_kernel_pair = if base_kernel_path.is_file() {
+        let raw_kernel = fs::read(&base_kernel_path)?;
+        let mut kernel_val: Value = serde_json::from_slice(&raw_kernel)
+            .map_err(|e| fail(format!("parse base kernel.json: {e}")))?;
+        kernel_val["initramfs_sha384"] = json!(bad_img_id);
+        let kernel_bytes = serde_json::to_vec(&kernel_val)
+            .map_err(|e| fail(format!("encode bad kernel.json: {e}")))?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        if manifest.get("kernel_descriptor_sha384").is_some() {
+            manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
+        }
+        Some((kernel_bytes, kernel_sig))
+    } else {
+        None
+    };
+    let base_initramfs_desc_path =
+        bundle_dir.join(format!("releases/{}/initramfs.json", base.release_id));
+    let bad_initramfs_desc_pair = if base_initramfs_desc_path.is_file() {
+        let raw_init_desc = fs::read(&base_initramfs_desc_path)?;
+        let mut init_desc_val: Value = serde_json::from_slice(&raw_init_desc)
+            .map_err(|e| fail(format!("parse base initramfs.json: {e}")))?;
+        init_desc_val["sha384"] = json!(bad_img_id);
+        let init_desc_bytes = serde_json::to_vec(&init_desc_val)
+            .map_err(|e| fail(format!("encode bad initramfs.json: {e}")))?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        if manifest.get("initramfs_descriptor_sha384").is_some() {
+            manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
+        }
+        Some((init_desc_bytes, init_desc_sig))
+    } else {
+        None
+    };
     let bad_rel_bytes =
         serde_json::to_vec(&manifest).map_err(|e| fail(format!("encode bad release: {e}")))?;
     Release::parse(&bad_rel_bytes).map_err(|e| fail(format!("validate bad release: {e}")))?;
     let bad_rel_id = digest(&bad_rel_bytes);
     link_release_assets(bundle_dir, &base.release_id, &bad_rel_id)?;
+    if let Some((kernel_bytes, kernel_sig)) = bad_kernel_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/kernel.json")),
+            &kernel_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/kernel.sig")),
+            &kernel_sig,
+        )?;
+    }
+    if let Some((init_desc_bytes, init_desc_sig)) = bad_initramfs_desc_pair {
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/initramfs.json")),
+            &init_desc_bytes,
+        )?;
+        fs::write(
+            bundle_dir.join(format!("releases/{bad_rel_id}/initramfs.sig")),
+            &init_desc_sig,
+        )?;
+    }
     fs::write(
         bundle_dir.join(format!("releases/{bad_rel_id}/manifest.json")),
         &bad_rel_bytes,
     )?;
-    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V2, &bad_rel_bytes, key_seed)?;
+    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bad_rel_bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{bad_rel_id}/signature.json")),
         &rel_sig,
@@ -266,6 +413,9 @@ fn derive_bad_stage1_init_release(
         release_id: bad_rel_id,
         key_id: base.key_id.clone(),
         trust_json: base.trust_json.clone(),
+        raw_trust_bytes: base.raw_trust_bytes.clone(),
+        root_mldsa_seed: base.root_mldsa_seed,
+        root_slh_sk: base.root_slh_sk,
     })
 }
 
@@ -566,6 +716,10 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
                 "/var/lib/unpriv.img",
                 "--size",
                 "2M",
+                "--hash",
+                "sha512",
+                "--key-size",
+                "512",
                 "--key-file",
                 "-",
                 "--pbkdf",
@@ -621,6 +775,10 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "/var/lib/vault.img",
             "--size",
             "2M",
+            "--hash",
+            "sha512",
+            "--key-size",
+            "512",
             "--key-file",
             "/etc/cryptsetup-keys.d/vault.key",
             "--label",
@@ -751,6 +909,10 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "/var/lib/pass-vault.img",
             "--size",
             "2M",
+            "--hash",
+            "sha512",
+            "--key-size",
+            "512",
             "--key-file",
             "-",
             "--pbkdf",
@@ -969,7 +1131,8 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         ExecOpts::default(),
     )?;
 
-    // Install custom raw WASM kernel + BLS entry + oneshot + timeout 3.
+    // Negative check: raw `\0asm` bytes without a JSON `WasmKernelDescriptor` fail closed
+    // (`kernel_valid: false` in bootctl and ENOEXEC in Stage 1).
     exec_cmd_ok(
         page,
         &[
@@ -995,6 +1158,43 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
             "root=cowfs:UUID=auto rw custom_kernel=1",
         ],
         sudo.clone(),
+    )?;
+    let raw_list = parse_json(
+        &exec_cmd_ok(page, &["bootctl", "list", "--json"], ExecOpts::default())?.stdout,
+        "bootctl list after raw wasm kernel",
+    )?;
+    let raw_custom = raw_list["entries"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["id"] == "os-custom.conf"))
+        .cloned()
+        .unwrap_or_default();
+    check(
+        raw_custom["kernel_valid"] == false,
+        format!("raw \\0asm kernel must fail closed (kernel_valid=false): {raw_custom}"),
+    )?;
+
+    // Install a valid JSON `WasmKernelDescriptor` (and detached `.sig` if present) + oneshot + timeout 3.
+    exec_cmd_ok(
+        page,
+        &[
+            "sh",
+            "-c",
+            "cp /boot/vmlinuz-os-wasm /boot/vmlinuz-custom-wasm && if [ -f /boot/vmlinuz-os-wasm.sig ]; then cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-custom-wasm.sig; fi",
+        ],
+        sudo.clone(),
+    )?;
+    let valid_list = parse_json(
+        &exec_cmd_ok(page, &["bootctl", "list", "--json"], ExecOpts::default())?.stdout,
+        "bootctl list after valid json kernel descriptor",
+    )?;
+    let valid_custom = valid_list["entries"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|e| e["id"] == "os-custom.conf"))
+        .cloned()
+        .unwrap_or_default();
+    check(
+        valid_custom["kernel_valid"] == true,
+        format!("valid JSON WasmKernelDescriptor must report kernel_valid=true: {valid_custom}"),
     )?;
     exec_cmd_ok(
         page,
@@ -1201,17 +1401,85 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     let prep = kbd_page.evaluate_async(
         r#"(async () => {
             const c = window.osStandaloneConsole;
-            const mk = await c.exec("sudo sh -c \"printf '\\000asm\\001\\000\\000\\000' > /boot/vmlinuz-alt-wasm\"");
-            const add = await c.exec("sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'");
-            const to = await c.exec('sudo bootctl set-timeout menu-force');
+            const hasSig = await c.exec("test -f /boot/vmlinuz-os-wasm.sig");
+            const hasInitrdSig = await c.exec("test -f /boot/initramfs-os.img.sig");
+            const initrdText = await c.readText('/boot/initramfs-os.img');
+            // Negative B2 checks: custom kernel WITHOUT .sig and TAMPERED custom kernel with copied .sig
+            const mkUnsigned = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm");
+            const addUnsigned = await c.exec("sudo bootctl add os-unsigned --title 'Unsigned Kernel' --linux /vmlinuz-unsigned-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw unsigned_kernel=1'");
+            const mkTampered = await c.exec("sudo sh -c 'cp /boot/vmlinuz-os-wasm /boot/vmlinuz-tampered-wasm && printf \" \" >> /boot/vmlinuz-tampered-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-tampered-wasm.sig'");
+            const addTampered = await c.exec("sudo bootctl add os-tampered --title 'Tampered Kernel' --linux /vmlinuz-tampered-wasm --version 3.1.0 --options 'root=cowfs:UUID=auto rw tampered_kernel=1'");
+            // Positive B2 check: copy BOTH vmlinuz-os-wasm AND its .sig sidecar (and initramfs-os.img + .sig if copied)
+            const mk = await c.exec("sudo cp /boot/vmlinuz-os-wasm /boot/vmlinuz-alt-wasm && sudo cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-alt-wasm.sig && sudo cp /boot/initramfs-os.img /boot/initramfs-alt.img && sudo cp /boot/initramfs-os.img.sig /boot/initramfs-alt.img.sig");
+            const add = await c.exec("sudo bootctl add os-alt --title 'Alt Stage0 Kernel' --linux /vmlinuz-alt-wasm --initrd /initramfs-alt.img --version 3.1.0 --options 'root=cowfs:UUID=auto rw alt_entry=1'");
             await c.syncFs();
-            return { mk, add, to };
+            return { hasSig, hasInitrdSig, initrdText, mkUnsigned, addUnsigned, mkTampered, addTampered, mk, add };
         })()"#,
     )?;
-    for key in ["mk", "add", "to"] {
+    for key in [
+        "hasSig",
+        "hasInitrdSig",
+        "mkUnsigned",
+        "addUnsigned",
+        "mkTampered",
+        "addTampered",
+        "mk",
+        "add",
+    ] {
         check(
             prep[key]["code"] == 0,
             format!("console stage0 prep {key} failed: {prep}"),
+        )?;
+    }
+    let initrd_desc: Value = parse_json(
+        prep["initrdText"].as_str().unwrap_or_default(),
+        "ESP initramfs-os.img descriptor",
+    )?;
+    check(
+        initrd_desc["kind"] == "os.wasm.initramfs"
+            && initrd_desc["sha384"]
+                .as_str()
+                .is_some_and(|s| s.len() == 96 && s != abi::boot::EMPTY_SHA384),
+        format!("ESP initramfs-os.img must carry real release.initramfs digest: {initrd_desc}"),
+    )?;
+
+    // Negative B2 checks on standalone boot: unsigned & tampered kernel descriptors MUST fail closed into stage1_recovery!
+    let neg_unsigned = kbd_page.evaluate_async(
+        "window.osStandaloneConsole.rebootWithBootEntry('os-unsigned.conf')",
+    )?;
+    check(
+        neg_unsigned["status"]["stage"] == "stage1_recovery",
+        format!("unsigned custom kernel descriptor MUST NOT boot (expected stage1_recovery): {neg_unsigned}"),
+    )?;
+    let neg_tampered = kbd_page.evaluate_async(
+        "window.osStandaloneConsole.rebootWithBootEntry('os-tampered.conf')",
+    )?;
+    check(
+        neg_tampered["status"]["stage"] == "stage1_recovery",
+        format!("tampered custom kernel descriptor MUST NOT boot (expected stage1_recovery): {neg_tampered}"),
+    )?;
+    // Recover back to valid signed default entry, clean up negative entries so keyboard index order is deterministic, and set menu-force.
+    let recovered_local = kbd_page.evaluate_async(
+        "window.osStandaloneConsole.rebootWithBootEntry('os-local.conf')",
+    )?;
+    check(
+        recovered_local["status"]["stage"] == "stage2",
+        format!("recovery reboot into signed os-local.conf failed: {recovered_local}"),
+    )?;
+    let prep_menu = kbd_page.evaluate_async(
+        r#"(async () => {
+            const c = window.osStandaloneConsole;
+            const rm1 = await c.exec("sudo bootctl remove os-unsigned");
+            const rm2 = await c.exec("sudo bootctl remove os-tampered");
+            const to = await c.exec('sudo bootctl set-timeout menu-force');
+            await c.syncFs();
+            return { rm1, rm2, to };
+        })()"#,
+    )?;
+    for key in ["rm1", "rm2", "to"] {
+        check(
+            prep_menu[key]["code"] == 0,
+            format!("console stage0 prep_menu {key} failed: {prep_menu}"),
         )?;
     }
 
@@ -1318,6 +1586,124 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let _ = close_clean_standalone(&kbd_page);
     no_sw_page_exceptions(&kbd_page)?;
+
+    // 10. Normal desktop (`boot_cowfs_root`) B2 check under signed Release v3:
+    //     valid custom descriptor + `.sig` boots via oneshot; unsigned custom descriptor (no `.sig`)
+    //     fails closed into Stage 0 menu (`not_bootable`) and recovers to signed `os-local.conf`.
+    let desk_ctx = ctx.browser.new_context()?;
+    let desk_page = desk_ctx.new_page()?;
+    install_release_v2(&desk_page, &s0_origin, &rel.release_id)?;
+    desk_page.navigate(&format!("{s0_origin}/"))?;
+    wait_for_desktop_ready(&desk_page)?;
+    exec_cmd_ok(
+        &desk_page,
+        &["test", "-f", "/boot/vmlinuz-os-wasm.sig"],
+        ExecOpts::default(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &["test", "-f", "/boot/initramfs-os.img.sig"],
+        ExecOpts::default(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &[
+            "sh",
+            "-c",
+            "cp /boot/vmlinuz-os-wasm /boot/vmlinuz-custom-wasm && cp /boot/vmlinuz-os-wasm.sig /boot/vmlinuz-custom-wasm.sig && cp /boot/initramfs-os.img /boot/initramfs-custom.img && cp /boot/initramfs-os.img.sig /boot/initramfs-custom.img.sig && cp /boot/vmlinuz-os-wasm /boot/vmlinuz-unsigned-wasm",
+        ],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &[
+            "bootctl",
+            "add",
+            "os-custom",
+            "--title",
+            "Signed Custom Desktop Kernel",
+            "--linux",
+            "/vmlinuz-custom-wasm",
+            "--initrd",
+            "/initramfs-custom.img",
+            "--version",
+            "3.1.0",
+            "--options",
+            "root=cowfs:UUID=auto rw signed_custom=1",
+        ],
+        sudo.clone(),
+    )?;
+    exec_cmd_ok(
+        &desk_page,
+        &[
+            "bootctl",
+            "add",
+            "os-unsigned",
+            "--title",
+            "Unsigned Desktop Kernel",
+            "--linux",
+            "/vmlinuz-unsigned-wasm",
+            "--version",
+            "3.1.0",
+            "--options",
+            "root=cowfs:UUID=auto rw unsigned_custom=1",
+        ],
+        sudo.clone(),
+    )?;
+    // Positive: signed custom entry + .sig boots to Stage 2 desktop.
+    exec_cmd_ok(
+        &desk_page,
+        &["bootctl", "set-oneshot", "os-custom.conf"],
+        sudo.clone(),
+    )?;
+    desk_page.evaluate_async("window.os.closeCleanRoot()")?;
+    desk_page.reload()?;
+    wait_for_desktop_ready(&desk_page)?;
+    let signed_desk_status = parse_json(
+        &exec_cmd_ok(
+            &desk_page,
+            &["bootctl", "status", "--json"],
+            ExecOpts::default(),
+        )?
+        .stdout,
+        "signed desktop post-oneshot status",
+    )?;
+    check(
+        signed_desk_status["active"]["entry_id"] == "os-custom.conf"
+            && signed_desk_status["active"]["linux"] == "/boot/vmlinuz-custom-wasm",
+        format!("signed custom desktop kernel did not boot: {signed_desk_status}"),
+    )?;
+    // Negative: unsigned custom descriptor (NO .sig) MUST NOT boot; falls to Stage 0 menu and recovers via default os-local.conf.
+    exec_cmd_ok(
+        &desk_page,
+        &["bootctl", "set-oneshot", "os-unsigned.conf"],
+        sudo.clone(),
+    )?;
+    desk_page.evaluate_async("window.os.closeCleanRoot()")?;
+    desk_page.reload()?;
+    wait_visible(&desk_page, "[data-stage0-menu]")?;
+    wait_visible(&desk_page, r#"[data-stage0-failure="not_bootable"]"#)?;
+    desk_page.click_selector("[data-stage0-boot-local]")?;
+    desk_page.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('[data-stage0-menu]') === null",
+    )?;
+    wait_for_desktop_ready(&desk_page)?;
+    let recovered_desk_status = parse_json(
+        &exec_cmd_ok(
+            &desk_page,
+            &["bootctl", "status", "--json"],
+            ExecOpts::default(),
+        )?
+        .stdout,
+        "recovered signed desktop status",
+    )?;
+    check(
+        recovered_desk_status["active"]["entry_id"] == "os-local.conf",
+        format!("expected recovery to os-local.conf after unsigned kernel rejection: {recovered_desk_status}"),
+    )?;
+    no_sw_page_exceptions(&desk_page)?;
     drop(server);
     Ok(())
 }
@@ -1342,9 +1728,26 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     let bad_rel = derive_bad_stage1_init_release(&bundle_dir, &rel_a, key_seed)?;
     let rel_b = derive_sequenced_release(&bundle_dir, &rel_a, "gen-b", 2, key_seed)?;
+    let rel_c = derive_sequenced_release(&bundle_dir, &rel_b, "gen-c", 3, key_seed)?;
+    let rel_initramfs_id = |id: &str| -> Result<String> {
+        let raw = fs::read(bundle_dir.join(format!("releases/{id}/manifest.json")))?;
+        let val: Value =
+            serde_json::from_slice(&raw).map_err(|e| fail(format!("parse manifest {id}: {e}")))?;
+        val["initramfs"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| fail(format!("release {id} missing initramfs")))
+    };
+    let initramfs_a = rel_initramfs_id(&rel_a.release_id)?;
+    let initramfs_b = rel_initramfs_id(&rel_b.release_id)?;
+    let initramfs_c = rel_initramfs_id(&rel_c.release_id)?;
     check(
-        rel_a.release_id != rel_b.release_id && rel_a.release_id != bad_rel.release_id,
-        "derived releases must have distinct IDs",
+        rel_a.release_id != rel_b.release_id
+            && rel_b.release_id != rel_c.release_id
+            && rel_a.release_id != bad_rel.release_id
+            && initramfs_a != initramfs_b
+            && initramfs_b != initramfs_c,
+        "derived releases must have distinct IDs and genuinely distinct initramfs digests",
     )?;
 
     // --- Phase 1: B-01..03 & B-08 zero-network offline /console.html boot + persistence ---
@@ -1358,8 +1761,9 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let origin = server.url();
 
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        // Dedicated disk-backed profile avoids Chromium's RAM-capped incognito quota.
+        let browser = Browser::launch(BrowserConfig::default())?;
+        let page = browser.new_default_page()?;
         let inst = install_release_v2(&page, &origin, &rel.release_id)?;
         check(
             inst["releaseId"] == rel.release_id
@@ -1370,7 +1774,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
 
         // Sever network completely: clear cookies and shut down the loopback HTTP server so
         // outbound network access is physically impossible (ECONNREFUSED on any uncached fetch).
-        bctx.clear_cookies()?;
+        page.clear_cookies()?;
         drop(server);
 
         let boot1 = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
@@ -1572,8 +1976,8 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let bad_origin = bad_srv.url();
 
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        let browser = Browser::launch(BrowserConfig::default())?;
+        let page = browser.new_default_page()?;
         install_release_v2(&page, &bad_origin, &bad_rel.release_id)?;
 
         page.navigate(&format!("{bad_origin}/"))?;
@@ -1602,37 +2006,89 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         drop(bad_srv);
     }
 
-    // --- Phase 3: Release v2 upgrade + crash-before-healthy auto-rollback + authorized minReleaseSeq ---
+    // --- Phase 3: Release v3 upgrade + crash-before-healthy auto-rollback + dual-signed trust rotation ---
     {
+        let mut trust_v1 = Trust::parse(&rel_a.raw_trust_bytes)
+            .map_err(|e| fail(format!("parse trust_v1: {e}")))?;
+        trust_v1.epoch = 1;
+        trust_v1.min_release_seq = 1;
+        let trust_v1_bytes = serde_json::to_vec(&trust_v1)
+            .map_err(|e| fail(format!("serialize trust_v1: {e}")))?;
+        let trust_v1_json: Value = serde_json::from_slice(&trust_v1_bytes)
+            .map_err(|e| fail(format!("trust_v1 json: {e}")))?;
+
+        let mut trust_v2 = trust_v1.clone();
+        trust_v2.epoch = 2;
+        trust_v2.min_release_seq = 1;
+        let trust_v2_bytes = serde_json::to_vec(&trust_v2)
+            .map_err(|e| fail(format!("serialize trust_v2: {e}")))?;
+        let trust_v2_json: Value = serde_json::from_slice(&trust_v2_bytes)
+            .map_err(|e| fail(format!("trust_v2 json: {e}")))?;
+        let (rot_payload_bytes, rot_sig_bytes) = sign_trust_rotation(
+            &trust_v1_bytes,
+            &trust_v2_bytes,
+            &rel_a.root_mldsa_seed,
+            &rel_a.root_slh_sk,
+        )
+        .map_err(|e| fail(format!("sign_trust_rotation v1->v2: {e}")))?;
+        let rot_sig_json: Value = serde_json::from_slice(&rot_sig_bytes)
+            .map_err(|e| fail(format!("parse rot sig json: {e}")))?;
+
+        let mut trust_v3 = trust_v2.clone();
+        trust_v3.epoch = 3;
+        trust_v3.min_release_seq = 1;
+        let trust_v3_bytes = serde_json::to_vec(&trust_v3)
+            .map_err(|e| fail(format!("serialize trust_v3: {e}")))?;
+        let trust_v3_json: Value = serde_json::from_slice(&trust_v3_bytes)
+            .map_err(|e| fail(format!("trust_v3 json: {e}")))?;
+        let (rot_payload_v3_bytes, rot_sig_v3_bytes) = sign_trust_rotation(
+            &trust_v2_bytes,
+            &trust_v3_bytes,
+            &rel_a.root_mldsa_seed,
+            &rel_a.root_slh_sk,
+        )
+        .map_err(|e| fail(format!("sign_trust_rotation v2->v3: {e}")))?;
+        let rot_sig_v3_json: Value = serde_json::from_slice(&rot_sig_v3_bytes)
+            .map_err(|e| fail(format!("parse rot v3 sig json: {e}")))?;
+
         let server = StaticServer::start_release_v2(
             &dist_dir,
             &bundle_dir,
             &rel_a.release_id,
-            rel_a.trust_json.clone(),
+            trust_v1_json.clone(),
         )?;
-        let entries_body = |default_id: &str, min_seq: u64, trust: &Value| -> Vec<u8> {
-            json!({
+        let entries_body = |default_id: &str,
+                            trust: &Value,
+                            trust_raw: &[u8],
+                            rotations: Option<Value>|
+         -> Vec<u8> {
+            let mut obj = json!({
                 "format": "os.boot",
-                "version": 2,
+                "version": 3,
                 "default": default_id,
                 "protocol": 2,
                 "schema": 10,
-                "min_release_seq": min_seq,
                 "trust": trust,
-            })
-            .to_string()
-            .into_bytes()
+                "trust_b64": b64url_encode(trust_raw),
+            });
+            if let Some(rots) = rotations {
+                obj["trust_rotations"] = rots;
+            }
+            obj.to_string().into_bytes()
         };
         server.set_route_override(
             "/boot/entries",
             200,
             "application/json; charset=utf-8",
-            entries_body(&rel_a.release_id, 1, &rel_a.trust_json),
+            entries_body(&rel_a.release_id, &trust_v1_json, &trust_v1_bytes, None),
         );
         let origin = server.url();
 
-        let bctx = ctx.browser.new_context()?;
-        let page = bctx.new_page()?;
+        // Use a dedicated non-incognito disk-backed Chromium profile for multi-generation
+        // upgrades so CacheStorage + OPFS for >= 2 releases stay well within origin quota
+        // (Chromium incognito contexts cap storage in RAM).
+        let browser_a = Browser::launch(BrowserConfig::default())?;
+        let page = browser_a.new_default_page()?;
 
         // 1. Install generation A (seq 1) + verify Stage 1 check alone does NOT mark healthy.
         let inst_a = install_release_v2(&page, &origin, &rel_a.release_id)?;
@@ -1662,7 +2118,20 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         // Boot generation A via /console.html -> PID 1 writes /run/os/boot-healthy -> marks A healthy!
         let boot_a = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
         let state_a = page.evaluate_async(
-            "(async () => ({ href: location.href, state: await window.osStandaloneConsole.installer.getState() }))()",
+            r#"(async () => {
+                const c = window.osStandaloneConsole;
+                const initrdA = JSON.parse(await c.readText('/boot/initramfs-os.img'));
+                const hasInitrdSigA = await c.exec("test -f /boot/initramfs-os.img.sig");
+                const addKeep = await c.exec("sudo bootctl add os-user-keep --title 'Keep User Entry' --linux /vmlinuz-os-wasm --version 1.0.0 --options 'root=cowfs:UUID=auto rw keep=1'");
+                await c.syncFs();
+                return {
+                    href: location.href,
+                    state: await c.installer.getState(),
+                    initrdA,
+                    hasInitrdSigA,
+                    addKeep,
+                };
+            })()"#,
         )?;
         check(
             boot_a["error"].is_null()
@@ -1673,18 +2142,31 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                     .is_some_and(|h| h.contains(&format!("/boot/releases/{}/assets/console.html", rel_a.release_id)))
                 && state_a["state"]["activeBootVerified"] == true
                 && state_a["state"]["generations"][&rel_a.release_id]["healthy"] == true
-                && state_a["state"]["trustRoot"]["minReleaseSeq"] == 1,
+                && state_a["state"]["trustRoot"]["minReleaseSeq"] == 1
+                && state_a["initrdA"]["sha384"] == initramfs_a
+                && state_a["hasInitrdSigA"]["code"] == 0
+                && state_a["addKeep"]["code"] == 0,
             format!("gen-a boot failed to mark healthy: boot={boot_a} state={state_a}"),
         )?;
         let _ = close_clean_standalone(&page);
 
-        // 2. Upgrade to generation B (seq 2): ratchets trustRoot.minReleaseSeq = 2, previous = A!
-        server.set_active_release(&rel_b.release_id, rel_b.trust_json.clone());
+        // 2. Upgrade to generation B (seq 2, genuinely DIFFERENT initramfs & kernel descriptors!):
+        //    dual-signed trust rotation advances epoch 1 -> 2, ratcheting minReleaseSeq = 2,
+        //    and boots cleanly against Release A's existing ESP (F3) while preserving os-user-keep.conf!
+        server.set_active_release(&rel_b.release_id, trust_v2_json.clone());
         server.set_route_override(
             "/boot/entries",
             200,
             "application/json; charset=utf-8",
-            entries_body(&rel_b.release_id, 2, &rel_b.trust_json),
+            entries_body(
+                &rel_b.release_id,
+                &trust_v2_json,
+                &trust_v2_bytes,
+                Some(json!([{
+                    "payload_b64": b64url_encode(&rot_payload_bytes),
+                    "signature": rot_sig_json,
+                }])),
+            ),
         );
         page.navigate(&format!("{origin}/offline-boot.html"))?;
         page.wait_for(READY, POLL, "Boolean(window.osOffline?.installer)")?;
@@ -1707,11 +2189,113 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("unexpected state after installing gen-b: {state_b}"),
         )?;
 
-        // 3. Sever network completely, simulate crash of B before PID 1 markBootHealthy!
-        bctx.clear_cookies()?;
+        let boot_b = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
+        let state_b_live = page.evaluate_async(
+            r#"(async () => {
+                const c = window.osStandaloneConsole;
+                const initrdB = JSON.parse(await c.readText('/boot/initramfs-os.img'));
+                const hasInitrdSigB = await c.exec("test -f /boot/initramfs-os.img.sig");
+                const keptEntry = await c.readText('/boot/loader/entries/os-user-keep.conf');
+                return {
+                    state: await c.installer.getState(),
+                    initrdB,
+                    hasInitrdSigB,
+                    keptEntry,
+                };
+            })()"#,
+        )?;
+        check(
+            boot_b["error"].is_null()
+                && boot_b["releaseId"] == rel_b.release_id
+                && boot_b["status"]["stage"] == "stage2"
+                && state_b_live["state"]["active"] == rel_b.release_id
+                && state_b_live["state"]["activeBootVerified"] == true
+                && state_b_live["state"]["generations"][&rel_b.release_id]["healthy"] == true
+                && state_b_live["initrdB"]["sha384"] == initramfs_b
+                && state_b_live["hasInitrdSigB"]["code"] == 0
+                && state_b_live["keptEntry"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("Keep User Entry")),
+            format!("F3 ESP upgrade to gen-b failed: boot={boot_b} live={state_b_live}"),
+        )?;
+        let _ = close_clean_standalone(&page);
+        no_sw_page_exceptions(&page)?;
+        drop(page);
+        drop(browser_a);
+
+        // 3. Fresh non-incognito disk-backed profile: boot healthy generation B (seq 2, trust
+        //    epoch 2), install generation C (seq 3, distinct initramfs) via chained
+        //    `[v1->v2, v2->v3]` rotation (also exercising H5 intermediate-head suffix
+        //    resumption), sever network, simulate crash before PID 1 markBootHealthy ->
+        //    auto-rollback to healthy generation B!
+        server.set_route_override(
+            "/boot/entries",
+            200,
+            "application/json; charset=utf-8",
+            entries_body(&rel_b.release_id, &trust_v2_json, &trust_v2_bytes, None),
+        );
+        let browser_b = Browser::launch(BrowserConfig::default())?;
+        let page = browser_b.new_default_page()?;
+        let inst_b2 = install_release_v2(&page, &origin, &rel_b.release_id)?;
+        check(
+            inst_b2["active"] == rel_b.release_id && inst_b2["activeBootVerified"] == false,
+            format!("unexpected gen-b fresh install: {inst_b2}"),
+        )?;
+        let boot_b2 = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
+        check(
+            boot_b2["error"].is_null()
+                && boot_b2["releaseId"] == rel_b.release_id
+                && boot_b2["status"]["stage"] == "stage2",
+            format!("gen-b fresh boot failed to mark healthy: {boot_b2}"),
+        )?;
+        let _ = close_clean_standalone(&page);
+
+        server.set_active_release(&rel_c.release_id, trust_v3_json.clone());
+        server.set_route_override(
+            "/boot/entries",
+            200,
+            "application/json; charset=utf-8",
+            entries_body(
+                &rel_c.release_id,
+                &trust_v3_json,
+                &trust_v3_bytes,
+                Some(json!([
+                    {
+                        "payload_b64": b64url_encode(&rot_payload_bytes),
+                        "signature": rot_sig_json,
+                    },
+                    {
+                        "payload_b64": b64url_encode(&rot_payload_v3_bytes),
+                        "signature": rot_sig_v3_json,
+                    },
+                ])),
+            ),
+        );
+        page.navigate(&format!("{origin}/offline-boot.html"))?;
+        page.wait_for(READY, POLL, "Boolean(window.osOffline?.installer)")?;
+        let state_c = evaluate_long_async(
+            &page,
+            Duration::from_secs(120),
+            &format!(
+                r#"(async () => {{
+                    await window.osOffline.installer.install({id});
+                    return window.osOffline.installer.getState();
+                }})()"#,
+                id = json!(rel_c.release_id)
+            ),
+        )?;
+        check(
+            state_c["active"] == rel_c.release_id
+                && state_c["previous"] == rel_b.release_id
+                && state_c["activeBootVerified"] == false
+                && state_c["trustRoot"]["minReleaseSeq"] == 3,
+            format!("unexpected state after installing gen-c: {state_c}"),
+        )?;
+
+        page.clear_cookies()?;
         drop(server);
 
-        let crashed_b = evaluate_long_async(
+        let crashed_c = evaluate_long_async(
             &page,
             Duration::from_secs(90),
             r#"(async () => {
@@ -1721,27 +2305,27 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
             })()"#,
         )?;
         check(
-            crashed_b["releaseId"] == rel_b.release_id
-                && crashed_b["state"]["activeBootVerified"] == false
-                && crashed_b["state"]["bootAttempts"].as_u64().unwrap_or(0) >= 1,
-            format!("unexpected crashed_b state: {crashed_b}"),
+            crashed_c["releaseId"] == rel_c.release_id
+                && crashed_c["state"]["activeBootVerified"] == false
+                && crashed_c["state"]["bootAttempts"].as_u64().unwrap_or(0) >= 1,
+            format!("unexpected crashed_c state: {crashed_c}"),
         )?;
 
-        // 4. Next offline navigation to /console.html auto-rolls back to healthy A (seq 1 < minReleaseSeq 2)!
+        // 4. Next offline navigation to /console.html auto-rolls back to healthy B (seq 2 < minReleaseSeq 3)!
         let rolled = boot_standalone_console(&page, &format!("{origin}/console.html"))?;
         let rolled_state = page.evaluate_async("window.osStandaloneConsole.installer.getState()")?;
         check(
             rolled["error"].is_null()
-                && rolled["releaseId"] == rel_a.release_id
+                && rolled["releaseId"] == rel_b.release_id
                 && rolled["status"]["stage"] == "stage2"
-                && rolled_state["active"] == rel_a.release_id
+                && rolled_state["active"] == rel_b.release_id
                 && rolled_state["activeBootVerified"] == true
-                && rolled_state["trustRoot"]["minReleaseSeq"] == 2,
-            format!("authorized minReleaseSeq rollback to gen-a failed: boot={rolled} state={rolled_state}"),
+                && rolled_state["trustRoot"]["minReleaseSeq"] == 3,
+            format!("authorized minReleaseSeq rollback to gen-b failed: boot={rolled} state={rolled_state}"),
         )?;
 
         // 5. Verify SW serves bounded 206 OPFS Range slice offline + F2-02 Cache Storage tamper fails 409!
-        let first_blob = rolled_state["generations"][&rel_a.release_id]["blobs"][0]
+        let first_blob = rolled_state["generations"][&rel_b.release_id]["blobs"][0]
             .as_str()
             .ok_or_else(|| fail(format!("missing blob in rolled_state: {rolled_state}")))?
             .to_owned();
@@ -1768,7 +2352,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
         let tamper_status = page.evaluate_async(&format!(
             r#"(async () => {{
                 const id = {id};
-                const cache = await caches.open('os-release-v2:' + id);
+                const cache = await caches.open('os-release-v3:' + id);
                 const bad = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0xff]);
                 await cache.put('/boot/releases/' + id + '/assets/client_kernel_bg.wasm', new Response(bad, {{
                     status: 200,
@@ -1782,7 +2366,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
                 const swRes = await fetch('/boot/releases/' + id + '/assets/client_kernel_bg.wasm', {{ cache: 'no-store' }});
                 return swRes.status;
             }})()"#,
-            id = json!(rel_a.release_id)
+            id = json!(rel_b.release_id)
         ))?;
         check(
             tamper_status == 409,
@@ -2201,7 +2785,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
         )?;
         let lo_json = parse_json(res["loList"]["output"].as_str().unwrap_or_default(), "loList")?;
         check(
-            lo_json["loopdevices"][0]["archive_format"] == "cowpack-v1"
+            lo_json["loopdevices"][0]["archive_format"] == "cowpack-v2"
                 && lo_json["loopdevices"][0]["read_only"] == true,
             format!("unexpected losetup -a -J: {lo_json}"),
         )?;
@@ -2435,11 +3019,11 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
             format!("B-06 format_version refusal mismatch: {ver_boot}"),
         )?;
 
-        // Restore format_version = 1 and corrupt root B+tree node -> Stage 1 cowfsck recovery -> click rollback!
+        // Restore format_version = COWFS_FORMAT_VERSION (2) and corrupt root B+tree node -> Stage 1 cowfsck recovery -> click rollback!
         tab1.evaluate_async(&format!(
             r#"(async () => {{
                 const db = await new Promise((res, rej) => {{ const r = indexedDB.open('os-cowfs-v1'); r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }});
-                await new Promise((res, rej) => {{ const tx = db.transaction(['meta'], 'readwrite', {{ durability: 'strict' }}); tx.objectStore('meta').put(1, 'format_version'); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }});
+                await new Promise((res, rej) => {{ const tx = db.transaction(['meta'], 'readwrite', {{ durability: 'strict' }}); tx.objectStore('meta').put({fmt_ver}, 'format_version'); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }});
                 const head = await new Promise((res, rej) => {{ const tx = db.transaction(['heads'], 'readonly'); const req = tx.objectStore('heads').get({uuid}); req.onsuccess = () => res(req.result); req.onerror = () => rej(req.error); }});
                 const rootHex = typeof head.root === 'string' ? head.root : Array.from(head.root, b => b.toString(16).padStart(2, '0')).join('');
                 await new Promise((res, rej) => {{
@@ -2456,6 +3040,7 @@ fn cowfs_tools_offline(ctx: &SuiteContext<'_>) -> Result<()> {
                 }});
                 db.close();
             }})()"#,
+            fmt_ver = cowtree::COWFS_FORMAT_VERSION,
             uuid = json!(primary_uuid)
         ))?;
 
@@ -2520,9 +3105,9 @@ fn file_url(path: &str) -> String {
     format!("/api/file?path={}", url_encode_path(path))
 }
 
-fn http_root_client(ctx: &SuiteContext<'_>, password: &str) -> Result<HttpClient> {
+fn http_root_client(ctx: &SuiteContext<'_>, _password: &str) -> Result<HttpClient> {
     let mut client = ctx.http_client()?;
-    let login = api_login_root(&mut client, password)?;
+    let login = ctx.login_root(&mut client)?;
     check(
         login.status == 200,
         format!("root login failed ({}): {}", login.status, login.text()),
@@ -2724,7 +3309,7 @@ fn pwrite_chunk(
     client.put_bytes(
         &format!("/api/pwrite?fd={fd}&index={index}"),
         &[
-            ("X-Chunk-SHA256", sha),
+            ("X-Chunk-SHA384", sha),
             ("Content-Type", "application/octet-stream"),
         ],
         bytes,
@@ -2945,13 +3530,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 "stale version open must return ESTALE",
             )?;
 
-            // A3. Chunked 20 MiB SHA-256 verification, EBUSY, cross-session resume, late chunk 409, unlink invalidation.
+            // A3. Chunked 20 MiB SHA-384 verification, EBUSY, cross-session resume, late chunk 409, unlink invalidation.
             http_mkdirp(&mut admin, &uploads_base)?;
             let data_path = format!("{uploads_base}/data.bin");
             let bytes = build_chunked_bytes();
             let parts: Vec<&[u8]> = bytes.chunks(CHUNK_SIZE).collect();
-            let whole_sha = sha256_hex(&bytes);
-            let shas: Vec<String> = parts.iter().map(|p| sha256_hex(p)).collect();
+            let whole_sha = sha384_hex(&bytes);
+            let shas: Vec<String> = parts.iter().map(|p| sha384_hex(p)).collect();
 
             let open_data = |client: &mut HttpClient| -> Result<Value> {
                 http_sys_one(
@@ -2970,7 +3555,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             // Wrong SHA, wrong length, out-of-range index -> 400.
             check(
                 pwrite_chunk(&mut admin, fd, 0, parts[0], &shas[1])?.status == 400,
-                "wrong X-Chunk-SHA256 must return 400",
+                "wrong X-Chunk-SHA384 must return 400",
             )?;
             check(
                 pwrite_chunk(&mut admin, fd, 2, parts[1], &shas[1])?.status == 400,
@@ -3095,7 +3680,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             let ten = [0u8; 10];
             check(
-                pwrite_chunk(&mut admin, gone_fd, 0, &ten, &sha256_hex(&ten))?.status == 409,
+                pwrite_chunk(&mut admin, gone_fd, 0, &ten, &sha384_hex(&ten))?.status == 409,
                 "pwrite after unlink must return 409",
             )?;
 
@@ -3405,6 +3990,7 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             let io_page = io_ctx.new_page()?;
             io_page.navigate(&format!("{}/login", ctx.base_url))?;
             io_page.wait_for(READY, POLL, "document.readyState === 'complete'")?;
+            browser_cloud_login(&io_page, "root", &root_pw)?;
 
             let outcome = evaluate_long_async(
                 &io_page,
@@ -3412,12 +3998,6 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 &format!(
                     r#"(async () => {{
                     const origin = location.origin;
-                    const loginRes = await fetch('/api/cloud-auth/login', {{
-                        method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json', Origin: origin }},
-                        body: JSON.stringify({{ username: 'root', password: {pw} }}),
-                    }});
-                    if (!loginRes.ok) throw new Error('login failed: ' + loginRes.status);
 
                     const worker = new Worker('/client-kernel.js?io-e2e-' + Date.now());
                     const pending = new Map();
@@ -3578,7 +4158,6 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                         worker.terminate();
                     }}
                 }})()"#,
-                pw = json!(root_pw),
                 tag = json!(tag),
                 io_file = json!(io_file),
                 io_out = json!(io_out),

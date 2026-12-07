@@ -670,7 +670,17 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 slug,
                 subvol,
                 read_only,
+                public_unencrypted,
             } => {
+                if public_unencrypted && !read_only {
+                    return enter_recovery_outcome(
+                        backend,
+                        format!(
+                            "remote cowfs root sr:{org_slug}:{namespace_slug}:{slug} cannot mount public_unencrypted read-write"
+                        ),
+                        Some(Errno::EACCES),
+                    );
+                }
                 let vol_id = format!("sr_{org_slug}_{namespace_slug}_{slug}");
                 let src = format!("remote:volume:{vol_id}");
                 let mut opts = vec![
@@ -680,6 +690,9 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
                 ];
                 if read_only {
                     opts.push("ro".to_string());
+                }
+                if public_unencrypted {
+                    opts.push("public_unencrypted".to_string());
                 }
                 let data = opts.join(",");
                 let flags = if read_only { mount_flags::MS_RDONLY } else { 0 };
@@ -969,21 +982,21 @@ pub fn run_early_init(backend: &mut impl EarlyInitBackend) -> io::Result<EarlyBo
             None => Some("release-v2".to_string()),
         },
     };
-    if let Some(usr_spec) = usr_mount_spec {
-        if let Err(err) = backend.mount(
+    if let Some(usr_spec) = usr_mount_spec
+        && let Err(err) = backend.mount(
             Some(&usr_spec),
             "/sysroot/usr",
             Some("image"),
             mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
             None,
-        ) {
-            let errno = os_posix::errno_of(&err);
-            return enter_recovery_outcome(
-                backend,
-                format!("failed to mount Stage 2 /sysroot/usr ({usr_spec}): {err}"),
-                errno,
-            );
-        }
+        )
+    {
+        let errno = os_posix::errno_of(&err);
+        return enter_recovery_outcome(
+            backend,
+            format!("failed to mount Stage 2 /sysroot/usr ({usr_spec}): {err}"),
+            errno,
+        );
     }
     if let Err(err) = backend.mount(
         Some("tmpfs"),

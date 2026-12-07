@@ -1,4 +1,4 @@
-//! Conformance tests for OCI-03 (Ed25519 signature referrers), OCI-05 (sharded `cowfs` snapshot
+//! Conformance tests for OCI-03 (PQC signature referrers), OCI-05 (sharded `cowfs` snapshot
 //! artifact v1, zero byte-format conversion, generic mirror to an independent registry, offline
 //! origin shutdown + lazy RO range-verified mount + corruption detection + pull/fork/mutate), and
 //! OCI-08 (zero new `abi::Call` variants; `COWFS_IOC_OCI_*` ioctl round-trip) (`contract.md` §2.15; #81).
@@ -16,14 +16,15 @@ use os_oci::{
 };
 use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
 use cowtree::{PackId, WriterMode};
-use ed25519_dalek::{Signer, SigningKey};
 use os_cowfs::{
-    CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, OciClient, OciHttpReply, OciPushOptions,
-    OciTransport, PackStore, VolumeId, attach_ed25519_signature, digest_to_hex,
-    mirror_oci_artifact, open_oci_snapshot_cowfs, pull_cowfs_snapshot, push_cowfs_snapshot, sha256,
-    verify_ed25519_referrers, verify_volume, verify_volume_strict,
+    COWFS_PACK_ID_ANNOTATION, CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, OciClient,
+    OciHttpReply, OciPushOptions, OciTransport, PackStore, VolumeId, attach_pqc_signature,
+    mirror_oci_artifact, oci_sha256, open_oci_snapshot_cowfs, pull_cowfs_snapshot,
+    push_cowfs_snapshot, verify_pqc_referrers, verify_volume, verify_volume_strict,
 };
-use os_image::{Detached, SIGNING_DOMAIN_OCI_ARTIFACT_V1, Trust, digest, hex, signing_message};
+use os_image::{
+    SIGNING_DOMAIN_OCI_ARTIFACT_V3, Trust, mldsa87_public_key_from_seed, sign_mldsa87,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -214,7 +215,7 @@ impl OciTransport for RegTransport {
                 && method == "POST"
             {
                 let expected = parse_query_param(query, "digest").ok_or(Errno::EINVAL)?;
-                let actual = format!("sha256:{}", digest_to_hex(&sha256(body)));
+                let actual = oci_sha256(body).to_prefixed();
                 if actual != expected {
                     return Ok(reply(400, vec![], b"digest mismatch".to_vec()));
                 }
@@ -353,7 +354,7 @@ impl OciTransport for RegTransport {
             // Manifests HEAD/GET/PUT /v2/<repo>/manifests/<ref>
             if let Some((repo, reference)) = rest.rsplit_once("/manifests/") {
                 if method == "PUT" {
-                    let digest = format!("sha256:{}", digest_to_hex(&sha256(body)));
+                    let digest = oci_sha256(body).to_prefixed();
                     if reference.starts_with("sha256:") && reference != digest {
                         return Ok(reply(400, vec![], b"digest mismatch".to_vec()));
                     }
@@ -440,21 +441,13 @@ impl OciTransport for RegTransport {
     }
 }
 
-fn sign_bytes(key: &SigningKey, subject_bytes: &[u8]) -> (Vec<u8>, Trust, String) {
-    let key_id = digest(key.verifying_key().as_bytes());
-    let sig_json = serde_json::to_vec(&Detached {
-        format: "os.signature".into(),
-        version: 1,
-        key: key_id.clone(),
-        signature: hex(&key
-            .sign(&signing_message(SIGNING_DOMAIN_OCI_ARTIFACT_V1, subject_bytes).unwrap())
-            .to_bytes()),
-    })
-    .unwrap();
+fn sign_bytes(seed: &[u8; 32], subject_bytes: &[u8]) -> (Vec<u8>, Trust, String) {
+    let pk = mldsa87_public_key_from_seed(seed);
+    let sig_json =
+        serde_json::to_vec(&sign_mldsa87(SIGNING_DOMAIN_OCI_ARTIFACT_V3, subject_bytes, seed).unwrap())
+            .unwrap();
     let mut trust = Trust::default();
-    trust
-        .keys
-        .insert(key_id.clone(), hex(key.verifying_key().as_bytes()));
+    let key_id = trust.add_release_key(&pk).unwrap();
     (sig_json, trust, key_id)
 }
 
@@ -499,16 +492,27 @@ async fn write_new_file<H: cowtree::HeadStore + 'static, P: PackStore + 'static>
 }
 
 #[test]
-fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
+fn oci_03_pqc_mldsa87_referrer_sign_verify_tamper_and_revoke() {
     run(async {
         let reg = MockRegistry::new();
         let client = reg.client("origin");
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("signed-vol".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = CowFs::open(
             Rc::clone(&head),
             Rc::clone(&packs),
@@ -522,6 +526,26 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         fs.commit_tx_group().await.unwrap();
         fs.close_clean().await.unwrap();
 
+        let pub_push = OciPushOptions {
+            allow_public_unencrypted: true,
+            ..OciPushOptions::default()
+        };
+        // Default push rejects PublicUnencrypted without explicit opt-in (Wave E H6).
+        assert_eq!(
+            push_cowfs_snapshot(
+                &*head,
+                &*packs,
+                &vol,
+                None,
+                &client,
+                "org/app",
+                "v1",
+                OciPushOptions::default(),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
         let pushed = push_cowfs_snapshot(
             &*head,
             &*packs,
@@ -530,7 +554,7 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
             &client,
             "org/app",
             "v1",
-            OciPushOptions::default(),
+            pub_push.clone(),
         )
         .await
         .unwrap();
@@ -538,9 +562,9 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         let (sub_dig, sub_mt, sub_bytes) = client.get_manifest("org/app", "v1").await.unwrap();
         assert_eq!(sub_dig, pushed.manifest_digest);
 
-        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let key = [7u8; 32];
         let (sig_json, mut trust, key_id) = sign_bytes(&key, &sub_bytes);
-        attach_ed25519_signature(
+        attach_pqc_signature(
             &client,
             "org/app",
             &sub_dig,
@@ -551,19 +575,38 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         .await
         .unwrap();
 
-        // Trusted verification succeeds.
+        // Trusted ML-DSA-87 verification succeeds.
         let (verified_digest, verified_key) =
-            verify_ed25519_referrers(&client, "org/app", "v1", &trust)
+            verify_pqc_referrers(&client, "org/app", "v1", &trust)
                 .await
                 .unwrap();
         assert_eq!(verified_digest, sub_dig);
         assert_eq!(verified_key, key_id);
 
+        // Production pull without trust or explicit allow_unsigned_dev fails closed (EACCES).
+        assert_eq!(
+            pull_cowfs_snapshot(
+                &client,
+                "org/app",
+                "v1",
+                &*Rc::new(MemoryHeadStore::new()),
+                &*Rc::new(MemoryPackStore::new()),
+                &VolumeId("untrusted-pull".into()),
+                None,
+                (test_clock())(),
+                None,
+                false,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
         // Untrusted key set fails closed.
-        let other_key = SigningKey::from_bytes(&[9u8; 32]);
+        let other_key = [9u8; 32];
         let (_, other_trust, _) = sign_bytes(&other_key, &sub_bytes);
         assert!(
-            verify_ed25519_referrers(&client, "org/app", "v1", &other_trust)
+            verify_pqc_referrers(&client, "org/app", "v1", &other_trust)
                 .await
                 .is_err()
         );
@@ -571,7 +614,7 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         // Revoked key fails closed.
         trust.revoked.insert(key_id.clone());
         assert!(
-            verify_ed25519_referrers(&client, "org/app", "v1", &trust)
+            verify_pqc_referrers(&client, "org/app", "v1", &trust)
                 .await
                 .is_err()
         );
@@ -587,12 +630,12 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
             &client_t,
             "org/app",
             "v1",
-            OciPushOptions::default(),
+            pub_push,
         )
         .await
         .unwrap();
         let (bad_sig, clean_trust, _) = sign_bytes(&key, b"different-manifest-bytes");
-        attach_ed25519_signature(
+        attach_pqc_signature(
             &client_t,
             "org/app",
             &sub_dig,
@@ -603,7 +646,7 @@ fn oci_03_ed25519_referrer_sign_verify_tamper_and_revoke() {
         .await
         .unwrap();
         assert!(
-            verify_ed25519_referrers(&client_t, "org/app", "v1", &clean_trust)
+            verify_pqc_referrers(&client_t, "org/app", "v1", &clean_trust)
                 .await
                 .is_err()
         );
@@ -616,9 +659,20 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("multi-pack-vol".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = CowFs::open(
             Rc::clone(&head),
             Rc::clone(&packs),
@@ -663,6 +717,7 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             "v1",
             OciPushOptions {
                 max_layers_per_shard: 2,
+                allow_public_unencrypted: true,
                 ..OciPushOptions::default()
             },
         )
@@ -675,15 +730,18 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             pushed.shards
         );
 
-        // Verify ZERO byte-format conversion: pack blobs stored in Registry A equal exact raw COWP packs!
+        // Verify ZERO byte-format conversion: pack blobs stored in Registry A equal exact raw COWP
+        // v2 packs addressed by their real OCI SHA-256 digest (distinct from 96-hex CasDigest)!
         let sample_pid: &PackId = &local_packs[0];
+        assert_eq!(sample_pid.0.len(), 96);
         let local_pack_len = packs.stat_pack(sample_pid).await.unwrap().unwrap();
         let local_pack_bytes = packs
             .read_pack_range(sample_pid, 0, local_pack_len as u32)
             .await
             .unwrap();
+        let sample_oci_digest = oci_sha256(&local_pack_bytes).to_prefixed();
         let remote_pack_bytes = client_a
-            .get_blob("team/snap", &format!("sha256:{}", sample_pid.0))
+            .get_blob("team/snap", &sample_oci_digest)
             .await
             .unwrap();
         assert_eq!(
@@ -693,9 +751,9 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
 
         // Sign the sharded OCI Image Index on Origin A.
         let (idx_dig, idx_mt, idx_bytes) = client_a.get_manifest("team/snap", "v1").await.unwrap();
-        let key = SigningKey::from_bytes(&[42u8; 32]);
+        let key = [42u8; 32];
         let (sig_json, trust, key_id) = sign_bytes(&key, &idx_bytes);
-        attach_ed25519_signature(
+        attach_pqc_signature(
             &client_a,
             "team/snap",
             &idx_dig,
@@ -729,9 +787,9 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             Errno::ENOTCONN
         );
 
-        // Verify Ed25519 referrer signature directly on Mirror B while Origin A is offline!
+        // Verify ML-DSA-87 referrer signature directly on Mirror B while Origin A is offline!
         let (ver_dig, ver_key) =
-            verify_ed25519_referrers(&client_b, "mirror/snap", "mirrored", &trust)
+            verify_pqc_referrers(&client_b, "mirror/snap", "mirrored", &trust)
                 .await
                 .unwrap();
         assert_eq!(ver_dig, idx_dig);
@@ -739,19 +797,32 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
 
         // Reset Mirror B blob-get telemetry and open lazy RO mount from Mirror B ONLY.
         reg_b.blob_gets.borrow_mut().clear();
-        let pack_digest_set: HashSet<String> = local_packs
-            .iter()
-            .map(|p| format!("sha256:{}", p.0))
-            .collect();
+        let mut pack_digest_set: HashSet<String> = HashSet::new();
+        for p in &local_packs {
+            let plen = packs.stat_pack(p).await.unwrap().unwrap();
+            let raw = packs.read_pack_range(p, 0, plen as u32).await.unwrap();
+            pack_digest_set.insert(oci_sha256(&raw).to_prefixed());
+        }
 
-        let mounted = open_oci_snapshot_cowfs(
+        let pub_pull_opts = os_cowfs::oci_snapshot::OciPullOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        let mounted = os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
             reg_b.client("mirror-b"),
             "mirror/snap",
             "mirrored",
             CowFsConfig::local_native(test_clock()),
+            Some(&trust),
+            false,
+            pub_pull_opts.clone(),
         )
         .await
         .expect("lazy mount from independent mirror succeeds while origin is offline");
+        assert_eq!(
+            mounted.head_store_rc().verified_key(),
+            Some(key_id.as_str())
+        );
 
         // ZERO COWP data packs downloaded at mount time!
         let pack_fetches_at_mount = reg_b
@@ -820,11 +891,11 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             .unwrap();
         assert!(fsck.ok, "fsck errors: {:?}", fsck.errors);
 
-        // Pull into a fresh local cowfs store with Ed25519 trust verification -> O(1) fork -> mutate!
+        // Pull into a fresh local cowfs store with ML-DSA-87 trust verification -> O(1) fork -> mutate!
         let local_head = Rc::new(MemoryHeadStore::new());
         let local_packs_store = Rc::new(MemoryPackStore::new());
         let pulled_vol = VolumeId("pulled-local".into());
-        let pull_resp = pull_cowfs_snapshot(
+        let pull_resp = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
             &client_b,
             "mirror/snap",
             "mirrored",
@@ -834,6 +905,8 @@ fn oci_05_sharded_cowfs_snapshot_mirror_offline_lazy_mount_corruption_and_fork()
             Some("base"),
             (test_clock())(),
             Some(&trust),
+            false,
+            pub_pull_opts,
         )
         .await
         .expect("verified pull from mirror succeeds");
@@ -946,9 +1019,20 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
         let head = Rc::new(MemoryHeadStore::new());
         let packs = Rc::new(MemoryPackStore::new());
         let vol = VolumeId("ioctl-src".into());
-        CowFs::format_volume(&*head, &*packs, vol.clone(), 0, 0, 0o755, (test_clock())())
-            .await
-            .unwrap();
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
         let fs = Rc::new(
             CowFs::open(
                 Rc::clone(&head),
@@ -1016,11 +1100,26 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
 
         // 3. Push via VolumeDevice::cowfs_oci_push and pull via VolumeDevice::cowfs_oci_pull
         let reg = MockRegistry::new();
+        // Default ioctl push without explicit allow_public_unencrypted fails closed (Wave E H6).
+        let push_denied = CowfsOciPushReq {
+            reference: "ioctl/test:v1".into(),
+            snapshot: None,
+            tar: false,
+            max_layers_per_shard: None,
+            allow_public_unencrypted: false,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &push_denied, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
         let push_req = CowfsOciPushReq {
             reference: "ioctl/test:v1".into(),
             snapshot: None,
             tar: false,
             max_layers_per_shard: None,
+            allow_public_unencrypted: true,
         };
         let push_resp: CowfsOciPushResp =
             vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &push_req, reg.transport("reg"))
@@ -1038,11 +1137,51 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             Durability::TreeCommit,
             test_clock(),
         );
+        // Unsigned pull without allow_unsigned_dev fails closed with EACCES.
+        let denied_req = CowfsOciPullReq {
+            reference: "ioctl/test:v1".into(),
+            snapshot_name: Some("pulled".into()),
+            target_volume: None,
+            trust_json: None,
+            allow_unsigned_dev: false,
+            allow_public_unencrypted: true,
+            initial_epoch: None,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_pull(&pull_dev, &denied_req, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        // Plaintext pull without explicit allow_public_unencrypted fails closed with EACCES (H6).
+        let denied_plain_req = CowfsOciPullReq {
+            reference: "ioctl/test:v1".into(),
+            snapshot_name: Some("pulled".into()),
+            target_volume: None,
+            trust_json: None,
+            allow_unsigned_dev: true,
+            allow_public_unencrypted: false,
+            initial_epoch: None,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_pull(
+                &pull_dev,
+                &denied_plain_req,
+                reg.transport("reg"),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
         let pull_req = CowfsOciPullReq {
             reference: "ioctl/test:v1".into(),
             snapshot_name: Some("pulled".into()),
             target_volume: None,
             trust_json: None,
+            allow_unsigned_dev: true,
+            allow_public_unencrypted: true,
+            initial_epoch: None,
         };
         let pull_resp: CowfsOciPullResp =
             vfs::vblk::VolumeDevice::cowfs_oci_pull(&pull_dev, &pull_req, reg.transport("reg"))
@@ -1079,5 +1218,995 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
         .await
         .unwrap_err();
         assert_eq!(err, Errno::EPERM);
+    });
+}
+
+#[test]
+fn oci_snapshot_cas_pack_id_to_oci_sha256_mapping_and_tamper_rejection() {
+    run(async {
+        let head = Rc::new(MemoryHeadStore::new());
+        let packs = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("vol-cas-oci-map".into());
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
+        let fs = CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&packs),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(test_clock()),
+        )
+        .await
+        .unwrap();
+        let big = vec![0x5cu8; 96 * 1024];
+        write_new_file(&fs, "blob.bin", &big).await;
+        fs.commit_tx_group().await.unwrap();
+        fs.close_clean().await.unwrap();
+
+        let reg = MockRegistry::new();
+        let client = reg.client("map-test");
+        let pushed = push_cowfs_snapshot(
+            &*head,
+            &*packs,
+            &vol,
+            None,
+            &client,
+            "org/map",
+            "v2",
+            OciPushOptions {
+                allow_public_unencrypted: true,
+                ..OciPushOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // Inspect manifest: every COWP pack layer must carry real OciSha256 + 96-hex CasDigest annotation.
+        let (_mdig, _mt, mbytes) = client.get_manifest("org/map", "v2").await.unwrap();
+        let mut manifest: OciImageManifest = serde_json::from_slice(&mbytes).unwrap();
+        let pack_layers: Vec<_> = manifest
+            .layers
+            .iter()
+            .filter(|l| l.media_type == COWFS_PACK_LAYER_MEDIA_TYPE)
+            .collect();
+        assert!(!pack_layers.is_empty());
+        for layer in &pack_layers {
+            assert!(parse_sha256_digest(&layer.digest).is_some());
+            let pid = layer
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get(COWFS_PACK_ID_ANNOTATION))
+                .expect("COWP layer must carry org.os.cowfs.pack_id");
+            assert_eq!(pid.len(), 96);
+            assert_ne!(layer.digest, format!("sha256:{pid}"));
+        }
+
+        // Valid pull verifies both OciSha256 and CasDigest (SHA-384).
+        let dst_head = Rc::new(MemoryHeadStore::new());
+        let dst_packs = Rc::new(MemoryPackStore::new());
+        let pub_pull_opts = os_cowfs::oci_snapshot::OciPullOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        let pulled = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
+            &client,
+            "org/map",
+            &pushed.manifest_digest,
+            &*dst_head,
+            &*dst_packs,
+            &VolumeId("vol-pulled-ok".into()),
+            None,
+            test_clock()(),
+            None,
+            true,
+            pub_pull_opts.clone(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pulled.packs_pulled, pack_layers.len() as u64);
+
+        // Tamper 1: missing `org.os.cowfs.pack_id` annotation -> EIO.
+        let mut missing_ann = manifest.clone();
+        for layer in &mut missing_ann.layers {
+            if layer.media_type == COWFS_PACK_LAYER_MEDIA_TYPE {
+                layer.annotations = None;
+            }
+        }
+        let missing_bytes = serde_json::to_vec(&missing_ann).unwrap();
+        client
+            .put_manifest(
+                "org/map",
+                "missing-ann",
+                "application/vnd.oci.image.manifest.v1+json",
+                &missing_bytes,
+            )
+            .await
+            .unwrap();
+        let err = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
+            &client,
+            "org/map",
+            "missing-ann",
+            &*Rc::new(MemoryHeadStore::new()),
+            &*Rc::new(MemoryPackStore::new()),
+            &VolumeId("vol-missing-ann".into()),
+            None,
+            test_clock()(),
+            None,
+            true,
+            pub_pull_opts.clone(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, Errno::EIO);
+
+        // Tamper 2: point a valid pack_id to a DIFFERENT valid OCI blob (mismatched CasDigest vs OciSha256) -> EIO!
+        let decoy = b"valid-oci-blob-but-wrong-cowp-sha384".to_vec();
+        let decoy_digest = oci_sha256(&decoy).to_prefixed();
+        client
+            .put_blob_monolithic("org/map", &decoy_digest, &decoy)
+            .await
+            .unwrap();
+        for layer in &mut manifest.layers {
+            if layer.media_type == COWFS_PACK_LAYER_MEDIA_TYPE {
+                layer.digest = decoy_digest.clone();
+                layer.size = decoy.len() as u64;
+            }
+        }
+        let bad_bytes = serde_json::to_vec(&manifest).unwrap();
+        client
+            .put_manifest(
+                "org/map",
+                "mismatch-cas",
+                "application/vnd.oci.image.manifest.v1+json",
+                &bad_bytes,
+            )
+            .await
+            .unwrap();
+        let err2 = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
+            &client,
+            "org/map",
+            "mismatch-cas",
+            &*Rc::new(MemoryHeadStore::new()),
+            &*Rc::new(MemoryPackStore::new()),
+            &VolumeId("vol-mismatch".into()),
+            None,
+            test_clock()(),
+            None,
+            true,
+            pub_pull_opts,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err2, Errno::EIO);
+    });
+}
+
+#[test]
+fn oci_06_lazy_mount_and_pull_enforce_trust_revocation_and_explicit_dev_flag() {
+    run(async {
+        let head = Rc::new(MemoryHeadStore::new());
+        let packs = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("trust-mount-vol".into());
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
+        let fs = CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&packs),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(test_clock()),
+        )
+        .await
+        .unwrap();
+        write_new_file(&fs, "hello.txt", b"signed-lazy-mount").await;
+        fs.commit_tx_group().await.unwrap();
+        fs.close_clean().await.unwrap();
+
+        let reg = MockRegistry::new();
+        let client = reg.client("origin");
+        let pushed = push_cowfs_snapshot(
+            &*head,
+            &*packs,
+            &vol,
+            None,
+            &client,
+            "org/sysroot",
+            "v1",
+            OciPushOptions {
+                allow_public_unencrypted: true,
+                ..OciPushOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (sub_dig, sub_mt, sub_bytes) = client.get_manifest("org/sysroot", "v1").await.unwrap();
+        assert_eq!(sub_dig, pushed.manifest_digest);
+
+        let key = [0x33u8; 32];
+        let (sig_json, mut trust, key_id) = sign_bytes(&key, &sub_bytes);
+
+        // 1. Unsigned snapshot (no referrer attached) MUST fail closed in prod mode
+        //    both when a trust anchor is supplied AND when trust is None with allow_unsigned_dev=false.
+        assert_eq!(
+            open_oci_snapshot_cowfs(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                Some(&trust),
+                false,
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            open_oci_snapshot_cowfs(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                None,
+                false,
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            pull_cowfs_snapshot(
+                &client,
+                "org/sysroot",
+                "v1",
+                &*Rc::new(MemoryHeadStore::new()),
+                &*Rc::new(MemoryPackStore::new()),
+                &VolumeId("unsigned-prod".into()),
+                None,
+                (test_clock())(),
+                Some(&trust),
+                false,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // 2. Explicit dev flag (trust=None, allow_unsigned_dev=true) still permits unsigned mount & pull
+        //    when the caller also explicitly opts in to `allow_public_unencrypted: true`.
+        let pub_pull_opts = os_cowfs::oci_snapshot::OciPullOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        let dev_mounted = os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
+            reg.client("origin"),
+            "org/sysroot",
+            "v1",
+            CowFsConfig::local_native(test_clock()),
+            None,
+            true,
+            pub_pull_opts.clone(),
+        )
+        .await
+        .expect("explicit dev flag allows unsigned lazy mount");
+        assert_eq!(dev_mounted.head_store_rc().verified_key(), None);
+        assert_eq!(
+            read_file_from_fs(&dev_mounted, "hello.txt").await.unwrap(),
+            b"signed-lazy-mount"
+        );
+        let dev_pull = os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
+            &client,
+            "org/sysroot",
+            "v1",
+            &*Rc::new(MemoryHeadStore::new()),
+            &*Rc::new(MemoryPackStore::new()),
+            &VolumeId("unsigned-dev".into()),
+            None,
+            (test_clock())(),
+            None,
+            true,
+            pub_pull_opts.clone(),
+        )
+        .await
+        .expect("explicit dev flag allows unsigned pull");
+        assert_eq!(dev_pull.verified_key, None);
+
+        // 3. Attach ML-DSA-87 referrer signature -> verified lazy mount succeeds with explicit opt-in.
+        attach_pqc_signature(
+            &client,
+            "org/sysroot",
+            &sub_dig,
+            &sub_mt,
+            sub_bytes.len() as u64,
+            &sig_json,
+        )
+        .await
+        .unwrap();
+        let prod_mounted = os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
+            reg.client("origin"),
+            "org/sysroot",
+            "v1",
+            CowFsConfig::local_native(test_clock()),
+            Some(&trust),
+            false,
+            pub_pull_opts.clone(),
+        )
+        .await
+        .expect("signed lazy mount succeeds with matching trust");
+        assert_eq!(
+            prod_mounted.head_store_rc().verified_key(),
+            Some(key_id.as_str())
+        );
+        assert_eq!(
+            read_file_from_fs(&prod_mounted, "hello.txt").await.unwrap(),
+            b"signed-lazy-mount"
+        );
+
+        // 4. Untrusted anchor rejects even if allow_unsigned_dev=true (trust anchor always enforced).
+        let (_, other_trust, _) = sign_bytes(&[0x99u8; 32], &sub_bytes);
+        assert_eq!(
+            os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                Some(&other_trust),
+                true,
+                pub_pull_opts.clone(),
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+
+        // 5. Revoking the signing key immediately rejects both lazy mount and pull.
+        trust.revoked.insert(key_id);
+        assert_eq!(
+            os_cowfs::oci_snapshot::open_oci_snapshot_cowfs_with_options(
+                reg.client("origin"),
+                "org/sysroot",
+                "v1",
+                CowFsConfig::local_native(test_clock()),
+                Some(&trust),
+                false,
+                pub_pull_opts.clone(),
+            )
+            .await
+            .err(),
+            Some(Errno::EACCES)
+        );
+        assert_eq!(
+            os_cowfs::oci_snapshot::pull_cowfs_snapshot_with_options(
+                &client,
+                "org/sysroot",
+                "v1",
+                &*Rc::new(MemoryHeadStore::new()),
+                &*Rc::new(MemoryPackStore::new()),
+                &VolumeId("revoked-pull".into()),
+                None,
+                (test_clock())(),
+                Some(&trust),
+                false,
+                pub_pull_opts,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+    });
+}
+
+#[test]
+fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
+    run(async {
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let mut kr = cowtree::LineageKeyring::new();
+        kr.insert(lin, 1, dek).unwrap();
+        let enc_ctx =
+            cowtree::VolumeCryptoContext::encrypted_rw(lin, 1, std::sync::Arc::new(kr)).unwrap();
+
+        let enc_head = Rc::new(MemoryHeadStore::new());
+        let enc_packs = Rc::new(MemoryPackStore::new());
+        let enc_vol = VolumeId("enc-tar-block".into());
+        CowFs::format_volume_with_crypto(
+            &*enc_head,
+            &*enc_packs,
+            enc_vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&enc_ctx),
+        )
+        .await
+        .unwrap();
+        let enc_fs = Rc::new(
+            CowFs::open(
+                Rc::clone(&enc_head),
+                Rc::clone(&enc_packs),
+                enc_vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(test_clock()).with_crypto(enc_ctx.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        write_new_file(&enc_fs, "secret.txt", b"top-secret-plaintext").await;
+        enc_fs.commit_tx_group().await.unwrap();
+        enc_fs.create_snapshot("s1").await.unwrap();
+
+        let enc_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&enc_fs));
+        let reg = MockRegistry::new();
+        // Unlocked encrypted mount MUST reject tar push with EACCES whether allow_public_unencrypted is false or true!
+        for allow_pub in [false, true] {
+            for snap in [None, Some("s1".to_string())] {
+                let req = CowfsOciPushReq {
+                    reference: "leak/enc:v1".into(),
+                    snapshot: snap,
+                    tar: true,
+                    max_layers_per_shard: None,
+                    allow_public_unencrypted: allow_pub,
+                };
+                assert_eq!(
+                    vfs::vblk::VolumeDevice::cowfs_oci_push(&enc_dev, &req, reg.transport("reg"))
+                        .await
+                        .unwrap_err(),
+                    Errno::EACCES,
+                    "tar push on encrypted mount must fail closed (allow_pub={allow_pub})"
+                );
+            }
+        }
+        // Unmounted encrypted volume device MUST also reject tar push with EACCES.
+        let unmounted_enc = CowFsVolumeDevice::unmounted(
+            enc_vol,
+            enc_head,
+            enc_packs,
+            WriterModel::Local,
+            Durability::TreeCommit,
+            test_clock(),
+        );
+        let unm_req = CowfsOciPushReq {
+            reference: "leak/enc-unm:v1".into(),
+            snapshot: None,
+            tar: true,
+            max_layers_per_shard: None,
+            allow_public_unencrypted: true,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(&unmounted_enc, &unm_req, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+        assert!(
+            reg.inner.borrow().blobs.is_empty() && reg.inner.borrow().manifests.is_empty(),
+            "zero blobs or manifests may be uploaded when tar push is rejected"
+        );
+
+        // PublicUnencrypted mount requires explicit `allow_public_unencrypted: true` for tar push.
+        let pub_head = Rc::new(MemoryHeadStore::new());
+        let pub_packs = Rc::new(MemoryPackStore::new());
+        let pub_vol = VolumeId("pub-tar-ok".into());
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*pub_head,
+            &*pub_packs,
+            pub_vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
+        let pub_fs = Rc::new(
+            CowFs::open(
+                Rc::clone(&pub_head),
+                Rc::clone(&pub_packs),
+                pub_vol,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(test_clock()),
+            )
+            .await
+            .unwrap(),
+        );
+        write_new_file(&pub_fs, "readme.txt", b"public-layer").await;
+        pub_fs.commit_tx_group().await.unwrap();
+        let pub_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&pub_fs));
+
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(
+                &pub_dev,
+                &CowfsOciPushReq {
+                    reference: "pub/tar:v1".into(),
+                    snapshot: None,
+                    tar: true,
+                    max_layers_per_shard: None,
+                    allow_public_unencrypted: false,
+                },
+                reg.transport("reg"),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        let ok_resp = vfs::vblk::VolumeDevice::cowfs_oci_push(
+            &pub_dev,
+            &CowfsOciPushReq {
+                reference: "pub/tar:v1".into(),
+                snapshot: None,
+                tar: true,
+                max_layers_per_shard: None,
+                allow_public_unencrypted: true,
+            },
+            reg.transport("reg"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_resp.repo, "pub/tar");
+
+        // Unannotated plaintext volume (encryption: None) also fails closed on tar push.
+        let leg_head = Rc::new(MemoryHeadStore::new());
+        let leg_packs = Rc::new(MemoryPackStore::new());
+        let leg_vol = VolumeId("legacy-plain-tar".into());
+        CowFs::format_volume(&*leg_head, &*leg_packs, leg_vol.clone(), 0, 0, 0o755, (test_clock())())
+            .await
+            .unwrap();
+        let leg_dev = CowFsVolumeDevice::unmounted(
+            leg_vol,
+            leg_head,
+            leg_packs,
+            WriterModel::Local,
+            Durability::TreeCommit,
+            test_clock(),
+        );
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(
+                &leg_dev,
+                &CowfsOciPushReq {
+                    reference: "pub/legacy:v1".into(),
+                    snapshot: None,
+                    tar: true,
+                    max_layers_per_shard: None,
+                    allow_public_unencrypted: true,
+                },
+                reg.transport("reg"),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+    });
+}
+
+#[test]
+fn wave_e_h8_ioctl_pull_forwards_initial_epoch_and_adopts_lineage() {
+    use cowtree::{
+        BlockLoc, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, HeadStore,
+        KeyEpochUpdate, PackId, PackMeta, ReceiveCommitRequest, RoPinGuard, SnapshotRecord,
+        StoredDekWrap, VolumeEncryptionMeta, VolumeHead, WriterLease, WriterLockGuard,
+    };
+    use std::collections::HashSet;
+    use vfs::BoxFuture;
+
+    struct DummyGuard;
+    impl WriterLockGuard for DummyGuard {}
+
+    struct RemoteAdoptHeadStore {
+        inner: MemoryHeadStore,
+        adopted_meta: RefCell<Option<VolumeEncryptionMeta>>,
+        ops: RefCell<Vec<&'static str>>,
+    }
+
+    impl RemoteAdoptHeadStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryHeadStore::new(),
+                adopted_meta: RefCell::new(None),
+                ops: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HeadStore for RemoteAdoptHeadStore {
+        fn adopt_receive_initial_epoch<'a>(
+            &'a self,
+            _volume: &'a VolumeId,
+            update: &'a KeyEpochUpdate,
+        ) -> BoxFuture<'a, VolumeEncryptionMeta> {
+            Box::pin(async move {
+                self.ops.borrow_mut().push("adopt_receive_initial_epoch");
+                update.validate()?;
+                let meta =
+                    VolumeEncryptionMeta::encrypted(update.origin_lineage_id, update.new_key_epoch)?;
+                *self.adopted_meta.borrow_mut() = Some(meta.clone());
+                Ok(meta)
+            })
+        }
+        fn reserve_receive<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, Option<WriterLease>> {
+            Box::pin(async move {
+                self.ops.borrow_mut().push("reserve_receive");
+                let enc = self.adopted_meta.borrow().clone().unwrap_or_else(|| {
+                    VolumeEncryptionMeta::encrypted(cowtree::generate_lineage_id().unwrap(), 1)
+                        .unwrap()
+                });
+                let head = VolumeHead {
+                    format_version: cowtree::COWFS_FORMAT_VERSION,
+                    volume: volume.clone(),
+                    incarnation: 1,
+                    fence: 1,
+                    epoch: 0,
+                    root: Digest::ZERO,
+                    parent_volume: None,
+                    ephemeral_if_unmodified: false,
+                    modified: false,
+                    updated_at: abi::fs::Timespec { sec: 0, nsec: 0 },
+                    encryption: Some(enc),
+                };
+                Ok(Some(WriterLease {
+                    volume: volume.clone(),
+                    incarnation: 1,
+                    fence: 1,
+                    epoch: 0,
+                    head,
+                    forked_from: None,
+                    expires_at: None,
+                    guard: Rc::new(DummyGuard),
+                }))
+            })
+        }
+        fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
+            self.inner.format_version()
+        }
+        fn create_volume<'a>(
+            &'a self,
+            head: &'a VolumeHead,
+            initial_nodes: &'a [(Digest, Vec<u8>)],
+        ) -> BoxFuture<'a, VolumeHead> {
+            self.inner.create_volume(head, initial_nodes)
+        }
+        fn grace_window_secs(&self) -> u64 {
+            self.inner.grace_window_secs()
+        }
+        fn read_head<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, VolumeHead> {
+            self.inner.read_head(volume)
+        }
+        fn stage_objects<'a>(
+            &'a self,
+            nodes: &'a [(Digest, Vec<u8>)],
+            packs: &'a [PackMeta],
+            blocks: &'a [(Digest, BlockLoc)],
+            now: abi::fs::Timespec,
+        ) -> BoxFuture<'a, ()> {
+            self.ops.borrow_mut().push("stage_objects");
+            self.inner.stage_objects(nodes, packs, blocks, now)
+        }
+        fn commit_received_root<'a>(
+            &'a self,
+            req: &'a ReceiveCommitRequest,
+        ) -> BoxFuture<'a, VolumeHead> {
+            Box::pin(async move {
+                self.ops.borrow_mut().push("commit_received_root");
+                let mut local_req = req.clone();
+                local_req.expected_lease = None;
+                self.inner.commit_received_root(&local_req).await
+            })
+        }
+        fn pin_ro_root<'a>(
+            &'a self,
+            volume: &'a VolumeId,
+            snapshot: Option<&'a str>,
+        ) -> BoxFuture<'a, (VolumeHead, Box<dyn RoPinGuard>)> {
+            self.inner.pin_ro_root(volume, snapshot)
+        }
+        fn unpin_ro_root<'a>(&'a self, pin: Box<dyn RoPinGuard>) -> BoxFuture<'a, ()> {
+            self.inner.unpin_ro_root(pin)
+        }
+        fn acquire_writer<'a>(
+            &'a self,
+            volume: &'a VolumeId,
+            mode: WriterMode,
+        ) -> BoxFuture<'a, WriterLease> {
+            self.inner.acquire_writer(volume, mode)
+        }
+        fn renew_writer<'a>(&'a self, lease: &'a mut WriterLease) -> BoxFuture<'a, ()> {
+            self.inner.renew_writer(lease)
+        }
+        fn release_writer<'a>(&'a self, _lease: WriterLease) -> BoxFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn get_node<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
+            self.inner.get_node(digest)
+        }
+        fn lookup_block<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Option<BlockLoc>> {
+            self.inner.lookup_block(digest)
+        }
+        fn commit_head<'a>(&'a self, req: &'a CommitRequest) -> BoxFuture<'a, VolumeHead> {
+            self.inner.commit_head(req)
+        }
+        fn create_snapshot<'a>(
+            &'a self,
+            volume: &'a VolumeId,
+            name: &'a str,
+            head: &'a VolumeHead,
+            now: abi::fs::Timespec,
+        ) -> BoxFuture<'a, SnapshotRecord> {
+            self.inner.create_snapshot(volume, name, head, now)
+        }
+        fn get_snapshot<'a>(
+            &'a self,
+            volume: &'a VolumeId,
+            name: &'a str,
+        ) -> BoxFuture<'a, SnapshotRecord> {
+            self.inner.get_snapshot(volume, name)
+        }
+        fn list_snapshots<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, Vec<SnapshotRecord>> {
+            self.inner.list_snapshots(volume)
+        }
+        fn delete_snapshot<'a>(&'a self, volume: &'a VolumeId, name: &'a str) -> BoxFuture<'a, ()> {
+            self.inner.delete_snapshot(volume, name)
+        }
+        fn fork_volume<'a>(&'a self, req: &'a ForkRequest) -> BoxFuture<'a, VolumeHead> {
+            self.inner.fork_volume(req)
+        }
+        fn delete_volume<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, ()> {
+            self.inner.delete_volume(volume)
+        }
+        fn delete_volume_with_lease<'a>(
+            &'a self,
+            lease: WriterLease,
+            only_if_unmodified_ephemeral: bool,
+        ) -> BoxFuture<'a, bool> {
+            self.inner
+                .delete_volume_with_lease(lease, only_if_unmodified_ephemeral)
+        }
+        fn reformat_volume_with_lease<'a>(
+            &'a self,
+            lease: WriterLease,
+            new_head: &'a VolumeHead,
+            initial_nodes: &'a [(Digest, Vec<u8>)],
+        ) -> BoxFuture<'a, VolumeHead> {
+            self.inner
+                .reformat_volume_with_lease(lease, new_head, initial_nodes)
+        }
+        fn acquire_gc_lock(&self, exclusive: bool) -> BoxFuture<'_, Box<dyn GcLockGuard>> {
+            self.inner.acquire_gc_lock(exclusive)
+        }
+        fn list_all_roots(&self) -> BoxFuture<'_, Vec<GcRoot>> {
+            self.inner.list_all_roots()
+        }
+        fn list_indexed_packs(&self) -> BoxFuture<'_, HashSet<PackId>> {
+            self.inner.list_indexed_packs()
+        }
+        fn prune_abandoned_ephemeral_forks(
+            &self,
+            now: abi::fs::Timespec,
+            grace_window_secs: u64,
+        ) -> BoxFuture<'_, usize> {
+            self.inner
+                .prune_abandoned_ephemeral_forks(now, grace_window_secs)
+        }
+        fn sweep_metadata<'a>(
+            &'a self,
+            keep_nodes: &'a HashSet<Digest>,
+            keep_packs: &'a HashSet<PackId>,
+            now: abi::fs::Timespec,
+            grace_window_secs: u64,
+        ) -> BoxFuture<'a, Vec<PackId>> {
+            self.inner
+                .sweep_metadata(keep_nodes, keep_packs, now, grace_window_secs)
+        }
+    }
+
+    run(async {
+        let lin = cowtree::generate_lineage_id().unwrap();
+        let dek = cowtree::VolumeDek::generate().unwrap();
+        let mut kr = cowtree::LineageKeyring::new();
+        kr.insert(lin, 2, dek.clone()).unwrap();
+        let sealed_kr = kr.seal_keyring(lin, 2, &dek).unwrap();
+        let enc_ctx =
+            cowtree::VolumeCryptoContext::encrypted_rw(lin, 2, std::sync::Arc::new(kr)).unwrap();
+
+        let src_head = Rc::new(MemoryHeadStore::new());
+        let src_packs = Rc::new(MemoryPackStore::new());
+        let src_vol = VolumeId("enc-src-h8".into());
+        CowFs::format_volume_with_crypto(
+            &*src_head,
+            &*src_packs,
+            src_vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&enc_ctx),
+        )
+        .await
+        .unwrap();
+        let src_fs = Rc::new(
+            CowFs::open(
+                Rc::clone(&src_head),
+                Rc::clone(&src_packs),
+                src_vol,
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(test_clock()).with_crypto(enc_ctx.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        write_new_file(&src_fs, "restored.txt", b"encrypted-ioctl-restore").await;
+        src_fs.commit_tx_group().await.unwrap();
+        let src_dev = CowFsVolumeDevice::from_mounted(Rc::clone(&src_fs));
+        let reg = MockRegistry::new();
+        let pushed = vfs::vblk::VolumeDevice::cowfs_oci_push(
+            &src_dev,
+            &CowfsOciPushReq {
+                reference: "org/h8:v2".into(),
+                snapshot: None,
+                tar: false,
+                max_layers_per_shard: None,
+                allow_public_unencrypted: false,
+            },
+            reg.transport("reg"),
+        )
+        .await
+        .unwrap();
+
+        let mk_upd = |u_lin: cowtree::LineageId, u_ep: u32| KeyEpochUpdate {
+            origin_lineage_id: u_lin,
+            new_key_epoch: u_ep,
+            wraps: vec![StoredDekWrap {
+                recipient_kid_hex: "a".repeat(96),
+                granter_kid_hex: "b".repeat(96),
+                origin_lineage_id: u_lin,
+                key_epoch: u_ep,
+                wrap_json: r#"{"v":2}"#.into(),
+            }],
+            sealed_keyring: sealed_kr.clone(),
+        };
+
+        // 1. Pull ioctl without `initial_epoch` onto an empty remote destination with unrelated
+        //    random lineage fails closed with EACCES before `stage_objects`!
+        let hs_missing = Rc::new(RemoteAdoptHeadStore::new());
+        let dev_missing = CowFsVolumeDevice::unmounted(
+            VolumeId("dst-missing".into()),
+            Rc::clone(&hs_missing),
+            Rc::new(MemoryPackStore::new()),
+            WriterModel::Fenced,
+            Durability::FencedCommit,
+            test_clock(),
+        );
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_pull(
+                &dev_missing,
+                &CowfsOciPullReq {
+                    reference: "org/h8:v2".into(),
+                    snapshot_name: None,
+                    target_volume: None,
+                    trust_json: None,
+                    allow_unsigned_dev: true,
+                    allow_public_unencrypted: false,
+                    initial_epoch: None,
+                },
+                reg.transport("reg"),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        assert!(!hs_missing.ops.borrow().contains(&"stage_objects"));
+
+        // 2. Pull ioctl with mismatched `initial_epoch` fails closed with EINVAL before adoption!
+        let hs_bad = Rc::new(RemoteAdoptHeadStore::new());
+        let dev_bad = CowFsVolumeDevice::unmounted(
+            VolumeId("dst-bad".into()),
+            Rc::clone(&hs_bad),
+            Rc::new(MemoryPackStore::new()),
+            WriterModel::Fenced,
+            Durability::FencedCommit,
+            test_clock(),
+        );
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_pull(
+                &dev_bad,
+                &CowfsOciPullReq {
+                    reference: "org/h8:v2".into(),
+                    snapshot_name: None,
+                    target_volume: None,
+                    trust_json: None,
+                    allow_unsigned_dev: true,
+                    allow_public_unencrypted: false,
+                    initial_epoch: Some(mk_upd(cowtree::generate_lineage_id().unwrap(), 2)),
+                },
+                reg.transport("reg"),
+            )
+            .await
+            .unwrap_err(),
+            Errno::EINVAL
+        );
+        assert!(!hs_bad.ops.borrow().contains(&"adopt_receive_initial_epoch"));
+
+        // 3. Pull ioctl with matching `initial_epoch` calls `adopt_receive_initial_epoch` strictly
+        //    BEFORE `reserve_receive` and `stage_objects`, restoring the encrypted snapshot cleanly!
+        let hs_ok = Rc::new(RemoteAdoptHeadStore::new());
+        let ps_ok = Rc::new(MemoryPackStore::new());
+        let dst_vol = VolumeId("dst-h8-ok".into());
+        let dev_ok = CowFsVolumeDevice::unmounted(
+            dst_vol.clone(),
+            Rc::clone(&hs_ok),
+            Rc::clone(&ps_ok),
+            WriterModel::Fenced,
+            Durability::FencedCommit,
+            test_clock(),
+        );
+        let ok_req = CowfsOciPullReq {
+            reference: "org/h8:v2".into(),
+            snapshot_name: Some("restored".into()),
+            target_volume: None,
+            trust_json: None,
+            allow_unsigned_dev: true,
+            allow_public_unencrypted: false,
+            initial_epoch: Some(mk_upd(lin, 2)),
+        };
+        let ok_req_json = serde_json::to_vec(&ok_req).unwrap();
+        let decoded_req: CowfsOciPullReq = serde_json::from_slice(&ok_req_json).unwrap();
+        let pull_resp: CowfsOciPullResp = vfs::vblk::VolumeDevice::cowfs_oci_pull(
+            &dev_ok,
+            &decoded_req,
+            reg.transport("reg"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pull_resp.manifest_digest, pushed.manifest_digest);
+        let ops = hs_ok.ops.borrow();
+        let adopt_idx = ops.iter().position(|&o| o == "adopt_receive_initial_epoch").unwrap();
+        let reserve_idx = ops.iter().position(|&o| o == "reserve_receive").unwrap();
+        let stage_idx = ops.iter().position(|&o| o == "stage_objects").unwrap();
+        let commit_idx = ops.iter().position(|&o| o == "commit_received_root").unwrap();
+        assert!(
+            adopt_idx < reserve_idx && reserve_idx < stage_idx && stage_idx < commit_idx,
+            "unexpected op order: {ops:?}"
+        );
+        drop(ops);
+        let restored_fs = CowFs::open(
+            hs_ok,
+            ps_ok,
+            dst_vol,
+            CowFsOpenMode::ReadOnly,
+            CowFsConfig::local_native(test_clock()).with_crypto(enc_ctx),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_file_from_fs(&restored_fs, "restored.txt").await.unwrap(),
+            b"encrypted-ioctl-restore"
+        );
     });
 }

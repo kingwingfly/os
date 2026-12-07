@@ -4,6 +4,7 @@
 pub mod client;
 pub mod proto;
 pub mod server;
+pub mod volume_crypto;
 
 pub use client::{NbdClient, NbdClientError, NbdExportInfo};
 pub use proto::{

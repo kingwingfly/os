@@ -20,7 +20,7 @@ use cowtree::{
     ExtentDataValue, ForkRequest, HeadStore, KIND_EXTENT_DATA, LeafEntry, Node, PackBuilder,
     PackMeta, PackStore, RAW_BLOCK_INO, ROOT_FEATURE_ACCOUNTING, ROOT_FEATURE_RAW_BLOCK,
     RawVolumeMeta, RoPinGuard, RootObject, SnapshotRecord, TreeKey, TreeOverlay, VolumeHead,
-    VolumeId, WriterLease, WriterMode, digest_to_hex, sha256, verify_block_digest,
+    VolumeId, WriterLease, WriterMode, digest_to_hex, sha384, verify_block_digest,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -254,6 +254,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             ephemeral_if_unmodified: false,
             modified: false,
             updated_at: now,
+            encryption: None,
         };
         Ok((
             head,
@@ -345,6 +346,14 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             }
         };
 
+        if head
+            .encryption
+            .as_ref()
+            .is_some_and(|e| e.mode.is_encrypted())
+        {
+            Self::release_handles(&*head_store, lease, ro_pin).await;
+            return Err(Errno::EACCES);
+        }
         let raw_root = match head_store.get_node(&head.root).await {
             Ok(b) => b,
             Err(e) => {
@@ -352,6 +361,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
                 return Err(e);
             }
         };
+        if cowtree::is_encrypted_envelope(&raw_root) {
+            Self::release_handles(&*head_store, lease, ro_pin).await;
+            return Err(Errno::EACCES);
+        }
         let root_obj = match RootObject::decode_verified(&head.root, &raw_root) {
             Ok(r) => r,
             Err(e) => {
@@ -548,7 +561,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
             .lookup_block(digest)
             .await?
             .ok_or(Errno::EIO)?;
-        loc.validate_v1()?;
+        loc.validate()?;
         let raw = self
             .pack_store
             .read_pack_range(&loc.pack_id, loc.offset, loc.len)
@@ -820,7 +833,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
                 .await?;
             // Sparse elision: all-zero chunks remain unmapped holes (read back as zeroes).
             if non_zero {
-                let digest = sha256(chunk);
+                let digest = sha384(chunk);
                 let val = ExtentDataValue::Extent {
                     len: u32::try_from(take).map_err(|_| Errno::EFBIG)?,
                     digest,
@@ -1112,8 +1125,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> RawBlockVolume<H, P> {
         op_seed.extend_from_slice(&lease_triple.1.to_be_bytes());
         op_seed.extend_from_slice(&lease_triple.2.to_be_bytes());
         op_seed.extend_from_slice(&seq.to_be_bytes());
-        op_seed.extend_from_slice(&new_root_digest);
-        let op_hash = sha256(&op_seed);
+        op_seed.extend_from_slice(new_root_digest.as_slice());
+        let op_hash = sha384(&op_seed);
         let mut op_id = [0u8; 16];
         op_id.copy_from_slice(&op_hash[..16]);
 

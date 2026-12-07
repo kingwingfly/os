@@ -399,7 +399,7 @@ fn check_local_boot(page: &Page<'_>, url: &str) -> Result<()> {
     let missing = page.evaluate(
         r#"(() => [
         ...['bootStatus','exec','cloudSignIn'].filter(k => typeof window.os?.[k] !== 'function'),
-        ...(typeof window.osUploads?.sha256 !== 'function' ? ['osUploads.sha256'] : [])
+        ...(typeof window.osUploads?.sha384 !== 'function' ? ['osUploads.sha384'] : [])
     ])()"#,
     )?;
     if missing != json!([]) {

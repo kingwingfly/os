@@ -156,6 +156,16 @@ impl<V> LruPool<V> {
         self.order.clear();
         self.bytes = 0;
     }
+
+    fn clear_and_zeroize(&mut self, mut zeroize_val: impl FnMut(&mut V)) {
+        for (_, (_, _, mut val)) in self.entries.drain() {
+            if let Some(inner) = Rc::get_mut(&mut val) {
+                zeroize_val(inner);
+            }
+        }
+        self.order.clear();
+        self.bytes = 0;
+    }
 }
 
 /// Bounded three-pool storage cache arena (`tree_lru` + `clean_data` + `dirty` accounting).
@@ -254,6 +264,13 @@ impl Arena {
         self.clean_data.clear();
     }
 
+    /// Drop and zeroize every uniquely-held decoded B+tree node and clean plaintext data block.
+    pub fn purge_and_zeroize_clean_caches(&mut self) {
+        use zeroize::Zeroize;
+        self.tree_lru.clear_and_zeroize(Node::zeroize_plaintext);
+        self.clean_data.clear_and_zeroize(|buf| buf.zeroize());
+    }
+
     pub fn stats(&self) -> ArenaStats {
         ArenaStats {
             tree_lru_bytes: self.tree_lru.bytes,
@@ -276,7 +293,7 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sha256;
+    use crate::sha384;
 
     #[test]
     fn arena_evicts_clean_pools_within_strict_32mib_bounds() {
@@ -284,7 +301,7 @@ mod tests {
         for i in 0u32..400 {
             let mut block = vec![0u8; 64 * 1024];
             block[0..4].copy_from_slice(&i.to_le_bytes());
-            let d = sha256(&block);
+            let d = sha384(&block);
             arena.put_data(d, Rc::new(block));
         }
         let st = arena.stats();

@@ -1,0 +1,16 @@
+[package]
+name = "pqc-verify"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc"] }
+pqc-common = { path = "../pqc-common" }
+sha2 = "0.11"
+slh-dsa = { version = "0.2.0" }
+wasm-bindgen = { workspace = true }

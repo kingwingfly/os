@@ -155,7 +155,7 @@ pub fn browser(db: &mut crate::db::Db, uid: u32, scope: &abi::auth_v2::RemoteSco
     use crate::db::{int, text};
     let now = crate::auth::now();
     db.run(
-        "INSERT OR REPLACE INTO sessions VALUES('sid',?,?,0)",
+        "INSERT OR REPLACE INTO sessions(key, uid, expires, sudo_until) VALUES('sid', ?, ?, 0)",
         vec![int(uid), int(now + 300)],
     );
     let placement = json!({"kind":"browser","instance_id":"inst","cgroup":"/","scope":scope});

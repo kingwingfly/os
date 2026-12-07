@@ -11,7 +11,12 @@ use abi::Errno;
 use abi::contract::{Boundary, Hello};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use std::collections::HashMap;
+use pqc_tunnel::{
+    CLIENT_FINISHED_LEN, CLIENT_HELLO_MAX_LEN, CLIENT_HELLO_MIN_LEN, FRAME_OVERHEAD, FramingMode,
+    IdentityKeypair, MAX_FRAME_PLAINTEXT_LEN, ML_DSA_87_SEED_LEN, NonceReplayCache, PeerAuth,
+    ReceivedFrame, TunnelConfig, TunnelResponder, TunnelSession, build_prologue,
+};
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -22,10 +27,34 @@ use tokio::io::{
 };
 use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio::sync::{mpsc, watch};
+use zeroize::Zeroizing;
 
 pub(crate) const CTL_LINE_MAX: usize = 64 * 1024;
 pub(crate) const WS_HDR_LINE_MAX: usize = 8 * 1024;
 pub(crate) const FRAME_TEXT_MAX: usize = 16 * 1024 * 1024;
+pub(crate) const SEAT_PROLOGUE_KIND: &str = "seat";
+pub(crate) const SEAT_CHANNEL_TCP: &str = "host-adapter-v2/tcp";
+pub(crate) const SEAT_CHANNEL_WS: &str = "host-adapter-v2/ws";
+pub(crate) const SEAT_INITIATOR_ID: &str = "seat-client";
+pub(crate) const SEAT_RESPONDER_ID: &str = "seat-server";
+pub(crate) const SEAT_TUNNEL_MAX_RECORD: usize = MAX_FRAME_PLAINTEXT_LEN + FRAME_OVERHEAD;
+pub(crate) const SEAT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Build the canonical `pqc-tunnel` prologue for remote native seat TCP / WebSocket connections.
+pub(crate) fn seat_tunnel_prologue(is_ws: bool) -> Vec<u8> {
+    let channel_id = if is_ws {
+        SEAT_CHANNEL_WS
+    } else {
+        SEAT_CHANNEL_TCP
+    };
+    build_prologue(
+        SEAT_PROLOGUE_KIND,
+        channel_id,
+        b"",
+        SEAT_INITIATOR_ID,
+        SEAT_RESPONDER_ID,
+    )
+}
 
 /// Read a single UTF-8 newline-delimited line with a strict upper bound to prevent OOM DoS.
 pub(crate) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -76,6 +105,11 @@ pub struct SeatServerConfig {
     pub state_dir: PathBuf,
     pub unix_seat_path: Option<PathBuf>,
     pub tcp_listen: Option<SocketAddr>,
+    /// Optional path to persisted 32-byte ML-DSA-87 host key seed (`0600`).
+    /// When `None` and `ephemeral_host_key == false`, defaults to `$STATE/seat-host-key`.
+    pub host_key_path: Option<PathBuf>,
+    /// When `true`, generates a fresh in-memory ML-DSA-87 host keypair without persisting to disk.
+    pub ephemeral_host_key: bool,
 }
 
 impl SeatServerConfig {
@@ -85,7 +119,122 @@ impl SeatServerConfig {
             state_dir,
             unix_seat_path,
             tcp_listen: None,
+            host_key_path: None,
+            ephemeral_host_key: false,
         }
+    }
+}
+
+/// Load or atomically generate a persisted 32-byte ML-DSA-87 host keypair seed with mode `0600`.
+///
+/// Enforces `O_NOFOLLOW`, owner UID match, regular file type, `flock` exclusion, and refuses any
+/// existing seed file with group or world permission bits (`mode & 0o077 != 0`).
+pub fn load_or_create_host_keypair(path: &Path) -> Result<IdentityKeypair, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create host key dir {}: {e}", parent.display()))?;
+    }
+
+    let lock_path = lock_path_for(path);
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&lock_path)
+        .map_err(|e| format!("open host key lock {}: {e}", lock_path.display()))?;
+    let lock_meta = lock_file
+        .metadata()
+        .map_err(|e| format!("stat host key lock {}: {e}", lock_path.display()))?;
+    let euid = unsafe { libc::geteuid() };
+    if !lock_meta.file_type().is_file() || lock_meta.uid() != euid {
+        return Err(format!(
+            "refusing to use host key lock {}: expected an owned regular file",
+            lock_path.display()
+        ));
+    }
+    let lock_fd = lock_file.as_raw_fd();
+    let _ = unsafe { libc::fchmod(lock_fd, 0o600) };
+    loop {
+        let rc = unsafe { libc::flock(lock_fd, libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(format!("flock {}: {err}", lock_path.display()));
+    }
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "refusing to load seat host key {}: expected a regular file (not symlink)",
+                    path.display()
+                ));
+            }
+            if meta.uid() != euid {
+                return Err(format!(
+                    "refusing to load seat host key {}: owned by uid {}, expected {euid}",
+                    path.display(),
+                    meta.uid()
+                ));
+            }
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "refusing to load seat host key {}: insecure mode {mode:04o} (expected 0600)",
+                    path.display()
+                ));
+            }
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .map_err(|e| format!("open seat host key {}: {e}", path.display()))?;
+            let fmeta = file
+                .metadata()
+                .map_err(|e| format!("fstat seat host key {}: {e}", path.display()))?;
+            if !fmeta.file_type().is_file() || fmeta.uid() != euid || (fmeta.mode() & 0o077) != 0 {
+                return Err(format!(
+                    "refusing to load seat host key {}: unsafe metadata",
+                    path.display()
+                ));
+            }
+            let mut raw = Zeroizing::new(Vec::with_capacity(ML_DSA_87_SEED_LEN + 1));
+            file.by_ref()
+                .take((ML_DSA_87_SEED_LEN + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("read seat host key {}: {e}", path.display()))?;
+            if raw.len() != ML_DSA_87_SEED_LEN {
+                return Err(format!(
+                    "invalid seat host key {}: expected {ML_DSA_87_SEED_LEN} bytes, got {}",
+                    path.display(),
+                    raw.len()
+                ));
+            }
+            IdentityKeypair::from_seed_slice(raw.as_slice())
+                .map_err(|e| format!("decode seat host key {}: {e}", path.display()))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let identity = IdentityKeypair::generate()
+                .map_err(|e| format!("generate ML-DSA-87 seat host keypair: {e}"))?;
+            crate::dev_backend::atomic_replace(path, identity.seed())
+                .map_err(|e| format!("persist seat host key {}: {e:?}", path.display()))?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
+            Ok(identity)
+        }
+        Err(e) => Err(format!("inspect seat host key {}: {e}", path.display())),
     }
 }
 
@@ -155,6 +304,9 @@ pub struct SeatServerHandle {
     pub ctl_sock_path: PathBuf,
     pub unix_seat_path: Option<PathBuf>,
     pub tcp_addr: Option<SocketAddr>,
+    pub host_key_path: Option<PathBuf>,
+    host_identity: Arc<IdentityKeypair>,
+    nonce_cache: Arc<Mutex<NonceReplayCache>>,
     ctl_socket: Mutex<Option<BoundUnixSocket>>,
     unix_seat_socket: Mutex<Option<BoundUnixSocket>>,
     sessions: Arc<Mutex<LiveSessions>>,
@@ -163,7 +315,7 @@ pub struct SeatServerHandle {
 
 impl SeatServerHandle {
     /// Start `$STATE/host-ctl.sock` (`0600`), optional `$STATE/seat.sock` (`0600`), and optional
-    /// TCP/WebSocket listener on the current Tokio runtime.
+    /// Pure-PQC (`pqc-tunnel` `Stream` mode) TCP/WebSocket listener on the current Tokio runtime.
     pub async fn start(
         host: Arc<NativeOsHost>,
         cfg: SeatServerConfig,
@@ -171,8 +323,23 @@ impl SeatServerHandle {
         std::fs::create_dir_all(&cfg.state_dir)
             .map_err(|e| format!("create state dir {}: {e}", cfg.state_dir.display()))?;
 
+        let (host_key_path, host_identity) = if cfg.ephemeral_host_key {
+            let id = IdentityKeypair::generate()
+                .map_err(|e| format!("generate ephemeral ML-DSA-87 host key: {e}"))?;
+            (None, Arc::new(id))
+        } else {
+            let kp_path = cfg
+                .host_key_path
+                .clone()
+                .unwrap_or_else(|| cfg.state_dir.join("seat-host-key"));
+            let id = load_or_create_host_keypair(&kp_path)?;
+            (Some(kp_path), Arc::new(id))
+        };
+        let host_key_id_hex = host_identity.key_id_hex();
+
         let tokens = Arc::new(TokenStore::new(&cfg.state_dir));
         let sessions = Arc::new(Mutex::new(LiveSessions::default()));
+        let nonce_cache = Arc::new(Mutex::new(NonceReplayCache::with_default_capacity()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let ctl_sock_path = cfg.state_dir.join("host-ctl.sock");
@@ -194,6 +361,9 @@ impl SeatServerHandle {
                 let bound = listener
                     .local_addr()
                     .map_err(|e| format!("local_addr: {e}"))?;
+                eprintln!(
+                    "os-native: seat server ML-DSA-87 host key_id={host_key_id_hex} listen={bound}"
+                );
                 (Some(bound), Some(listener))
             }
             None => (None, None),
@@ -205,6 +375,9 @@ impl SeatServerHandle {
             ctl_sock_path,
             unix_seat_path: cfg.unix_seat_path,
             tcp_addr,
+            host_key_path,
+            host_identity,
+            nonce_cache,
             ctl_socket: Mutex::new(Some(ctl_guard)),
             unix_seat_socket: Mutex::new(unix_guard),
             sessions,
@@ -231,7 +404,7 @@ impl SeatServerHandle {
             });
         }
 
-        // 2. Spawn Unix seat listener (if configured).
+        // 2. Spawn local Unix seat listener (0600 local IPC, if configured).
         if let Some((_path, listener)) = unix_listener {
             let h = Arc::clone(&handle);
             let mut stop = shutdown_rx.clone();
@@ -245,7 +418,7 @@ impl SeatServerHandle {
                             tokio::spawn(async move {
                                 let (r, w) = tokio::io::split(stream);
                                 let reader: BufReader<DynRead> = BufReader::new(Box::new(r));
-                                let (rx, reader_task) = spawn_frame_reader(reader, false);
+                                let (rx, reader_task) = spawn_unix_frame_reader(reader);
                                 serve_seat_client(
                                     h2,
                                     rx,
@@ -281,6 +454,11 @@ impl SeatServerHandle {
         }
 
         Ok(handle)
+    }
+
+    /// Return this seat server's 96-hex-character SHA-384 ML-DSA-87 host `key_id`.
+    pub fn host_key_id_hex(&self) -> String {
+        self.host_identity.key_id_hex()
     }
 
     /// Revoke token(s) persistently AND immediately sever every active connection using them.
@@ -527,22 +705,555 @@ async fn handle_ctl_conn(handle: Arc<SeatServerHandle>, stream: tokio::net::Unix
 }
 
 // ---------------------------------------------------------------------------
-// Dual-mode Transport: Cancel-Safe Reader Task + Writer (JSON-lines / WS)
+// Dual-mode Transport: Local Unix JSON-lines + Pure-PQC `Stream` TCP / WS
 // ---------------------------------------------------------------------------
 
-type DynRead = Box<dyn AsyncRead + Unpin + Send>;
-type DynWrite = Box<dyn AsyncWrite + Unpin + Send>;
+pub(crate) type DynRead = Box<dyn AsyncRead + Unpin + Send>;
+pub(crate) type DynWrite = Box<dyn AsyncWrite + Unpin + Send>;
 
-enum ReaderEvent {
+pub(crate) enum ReaderEvent {
     Text(String),
     Ping(Vec<u8>),
     Closed,
     Err(String),
 }
 
+/// Strictly bounded `[len: u32 BE][payload]` binary record read (validates bounds BEFORE allocating).
+pub(crate) async fn read_tcp_record<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    min_len: usize,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    let mut len_buf = [0u8; 4];
+    let mut read = 0usize;
+    while read < 4 {
+        let n = reader
+            .read(&mut len_buf[read..])
+            .await
+            .map_err(|e| format!("pqc tcp record header read: {e}"))?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err("unexpected eof mid pqc tcp record header".into());
+        }
+        read += n;
+    }
+    let len = u32::from_be_bytes(len_buf) as usize;
+    if len < min_len || len > max_len {
+        return Err(format!(
+            "pqc tcp record length {len} outside allowed range {min_len}..={max_len}"
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .await
+        .map_err(|e| format!("pqc tcp record payload read: {e}"))?;
+    Ok(Some(payload))
+}
+
+/// Write a `[len: u32 BE][payload]` binary record for TCP `pqc-tunnel` framing.
+pub(crate) async fn write_tcp_record<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> Result<(), String> {
+    if payload.len() > SEAT_TUNNEL_MAX_RECORD {
+        return Err(format!(
+            "pqc tcp record length {} exceeds max {SEAT_TUNNEL_MAX_RECORD}",
+            payload.len()
+        ));
+    }
+    let len_be = (payload.len() as u32).to_be_bytes();
+    writer
+        .write_all(&len_be)
+        .await
+        .map_err(|e| format!("pqc tcp record header write: {e}"))?;
+    writer
+        .write_all(payload)
+        .await
+        .map_err(|e| format!("pqc tcp record payload write: {e}"))?;
+    writer.flush().await.map_err(|e| e.to_string())
+}
+
+/// Read a single bounded binary WebSocket record during a `pqc-tunnel` handshake.
+/// Strictly rejects plaintext RFC-6455 Text (`0x1`) frames (zero backwards compatibility).
+pub(crate) async fn read_ws_binary_record<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
+    mut writer: Option<&mut W>,
+    require_masked: bool,
+    frag_buf: &mut Option<WsFragState>,
+    min_len: usize,
+    max_len: usize,
+) -> Result<Option<Vec<u8>>, String> {
+    loop {
+        match ws_read_event_bounded(reader, require_masked, frag_buf, max_len).await? {
+            Some(WsEvent::Binary(data)) => {
+                if data.len() < min_len || data.len() > max_len {
+                    return Err(format!(
+                        "pqc ws record length {} outside allowed range {min_len}..={max_len}",
+                        data.len()
+                    ));
+                }
+                return Ok(Some(data));
+            }
+            Some(WsEvent::Text(_)) => {
+                return Err(
+                    "plaintext ws text frame rejected; pqc-tunnel binary framing required".into(),
+                );
+            }
+            Some(WsEvent::Ping(p)) => {
+                if let Some(ref mut w) = writer {
+                    let _ = ws_write_frame(*w, 0xA, &p, !require_masked).await;
+                }
+            }
+            Some(WsEvent::Close) | None => return Ok(None),
+        }
+    }
+}
+
+pub(crate) enum RawRecordWriter {
+    Tcp(DynWrite),
+    WebSocket { writer: DynWrite, mask: bool },
+}
+
+impl RawRecordWriter {
+    async fn write_record(&mut self, data: &[u8]) -> Result<(), String> {
+        match self {
+            Self::Tcp(w) => write_tcp_record(w, data).await,
+            Self::WebSocket { writer, mask } => ws_write_frame(writer, 0x2, data, *mask).await,
+        }
+    }
+
+    async fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
+        if let Self::WebSocket { writer, mask } = self {
+            ws_write_frame(writer, 0xA, payload, *mask).await?;
+        }
+        Ok(())
+    }
+
+    async fn close_graceful(&mut self) {
+        if let Self::WebSocket { writer, mask } = self {
+            let _ = ws_write_frame(writer, 0x8, &[], *mask).await;
+        }
+    }
+}
+
+/// Bounded queue limits for outbound seat plaintext chunks retained while an automatic
+/// PCS rekey completes at an epoch record/byte boundary.
+const MAX_PENDING_APP_CHUNKS: usize = 64;
+const MAX_PENDING_APP_BYTES: usize = 32 * 1024 * 1024; // 32 MiB (2x FRAME_TEXT_MAX)
+
+pub(crate) struct SharedTunnelState {
+    pub(crate) session: TunnelSession,
+    pub(crate) pending_control: VecDeque<Vec<u8>>,
+    pub(crate) pending_data: VecDeque<Vec<u8>>,
+    pub(crate) pending_data_bytes: usize,
+}
+
+impl SharedTunnelState {
+    pub(crate) fn new(session: TunnelSession) -> Self {
+        Self {
+            session,
+            pending_control: VecDeque::new(),
+            pending_data: VecDeque::new(),
+            pending_data_bytes: 0,
+        }
+    }
+
+    /// Drain all queued control records (`RekeyResponse` / `RekeyInit`) FIRST, then seal as many
+    /// retained FIFO application data chunks as fit inside the active epoch.
+    ///
+    /// Never drops an already-sequenced control frame or a queued data chunk behind a failing
+    /// `seal()`: when `would_exceed_epoch(chunk.len())` or `EpochLimitReached` hits, emits
+    /// `RekeyInit` independently and leaves the chunk in `pending_data` until rotation completes.
+    fn drain_ready_records(&mut self) -> (Vec<Vec<u8>>, Option<String>) {
+        let mut out: Vec<Vec<u8>> = self.pending_control.drain(..).collect();
+        while let Some(chunk_len) = self.pending_data.front().map(Vec::len) {
+            if !self.session.is_established() {
+                return (out, Some("pqc-tunnel is not established".into()));
+            }
+            let at_hard_limit = self.session.would_exceed_epoch(chunk_len);
+            if (self.session.needs_rekey() || at_hard_limit) && !self.session.has_pending_rekey() {
+                match self.session.initiate_rekey() {
+                    Ok(rk) => out.push(rk),
+                    Err(e) => return (out, Some(format!("pqc-tunnel rekey init: {e}"))),
+                }
+            }
+            if at_hard_limit {
+                // Leave `chunk` at the head of `pending_data`; it will be flushed automatically
+                // once `RekeyCompleted` (or `RekeyResponse`) rotates `send` to `new_epoch`.
+                break;
+            }
+            let seal_res = {
+                let chunk = self.pending_data.front().expect("checked front");
+                self.session.seal(chunk)
+            };
+            match seal_res {
+                Ok(sealed) => {
+                    if let Some(done) = self.pending_data.pop_front() {
+                        self.pending_data_bytes =
+                            self.pending_data_bytes.saturating_sub(done.len());
+                    }
+                    out.push(sealed);
+                }
+                Err(pqc_tunnel::TunnelError::EpochLimitReached(_)) => {
+                    if !self.session.has_pending_rekey() {
+                        match self.session.initiate_rekey() {
+                            Ok(rk) => out.push(rk),
+                            Err(e) => return (out, Some(format!("pqc-tunnel rekey init: {e}"))),
+                        }
+                    }
+                    break;
+                }
+                Err(e) => return (out, Some(format!("pqc-tunnel seal: {e}"))),
+            }
+        }
+        (out, None)
+    }
+}
+
+/// Thread-safe ordered `pqc-tunnel` `Stream` writer guaranteeing that `RekeyResponse` /
+/// `RekeyInit` control frames are ALWAYS written BEFORE any subsequent higher-epoch frame,
+/// retaining application chunks across hard epoch-cap rekeys without stalling or reordering,
+/// with strict lock ordering (`raw` async mutex -> `state` sync mutex) and zero deadlock risk.
+#[derive(Clone)]
+pub(crate) struct PqcStreamWriter {
+    raw: Arc<tokio::sync::Mutex<RawRecordWriter>>,
+    state: Arc<Mutex<SharedTunnelState>>,
+}
+
+impl PqcStreamWriter {
+    pub(crate) fn new(raw: RawRecordWriter, state: Arc<Mutex<SharedTunnelState>>) -> Self {
+        Self {
+            raw: Arc::new(tokio::sync::Mutex::new(raw)),
+            state,
+        }
+    }
+
+    pub(crate) async fn flush_pending(&self) -> Result<(), String> {
+        let mut raw = self.raw.lock().await;
+        let (frames, err) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.drain_ready_records()
+        };
+        for f in frames {
+            raw.write_record(&f).await?;
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn send_json_line(&self, json: &str) -> Result<(), String> {
+        let mut payload = Vec::with_capacity(json.len() + 1);
+        payload.extend_from_slice(json.as_bytes());
+        payload.push(b'\n');
+        if payload.len() > FRAME_TEXT_MAX {
+            return Err("seat frame exceeds maximum length".into());
+        }
+        let num_chunks = payload.len().div_ceil(MAX_FRAME_PLAINTEXT_LEN);
+        let mut raw = self.raw.lock().await;
+        let (records, err): (Vec<Vec<u8>>, Option<String>) = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.session.is_established() {
+                return Err("pqc-tunnel is not established".into());
+            }
+            if st.pending_data.len().saturating_add(num_chunks) > MAX_PENDING_APP_CHUNKS
+                || st.pending_data_bytes.saturating_add(payload.len()) > MAX_PENDING_APP_BYTES
+            {
+                let (mut flushed, _) = st.drain_ready_records();
+                if st.pending_data.len().saturating_add(num_chunks) > MAX_PENDING_APP_CHUNKS
+                    || st.pending_data_bytes.saturating_add(payload.len()) > MAX_PENDING_APP_BYTES
+                {
+                    // Ensure any pending rekey control is still flushed even on queue full.
+                    if (st.session.needs_rekey() || st.session.would_exceed_epoch(payload.len()))
+                        && !st.session.has_pending_rekey()
+                        && let Ok(rk) = st.session.initiate_rekey()
+                    {
+                        flushed.push(rk);
+                    }
+                    (flushed, Some("pqc-tunnel pending rekey queue full".into()))
+                } else {
+                    for chunk in payload.chunks(MAX_FRAME_PLAINTEXT_LEN) {
+                        st.pending_data.push_back(chunk.to_vec());
+                        st.pending_data_bytes += chunk.len();
+                    }
+                    let (more, err) = st.drain_ready_records();
+                    flushed.extend(more);
+                    (flushed, err)
+                }
+            } else {
+                for chunk in payload.chunks(MAX_FRAME_PLAINTEXT_LEN) {
+                    st.pending_data.push_back(chunk.to_vec());
+                    st.pending_data_bytes += chunk.len();
+                }
+                st.drain_ready_records()
+            }
+        };
+        for rec in records {
+            raw.write_record(&rec).await?;
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) async fn initiate_rekey(&self) -> Result<(), String> {
+        let mut raw = self.raw.lock().await;
+        let records: Vec<Vec<u8>> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut out: Vec<Vec<u8>> = st.pending_control.drain(..).collect();
+            let rk = st
+                .session
+                .initiate_rekey()
+                .map_err(|e| format!("pqc-tunnel rekey init: {e}"))?;
+            out.push(rk);
+            out
+        };
+        for rec in records {
+            raw.write_record(&rec).await?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn epochs(&self) -> (u32, u32) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.session.send_epoch(), st.session.recv_epoch())
+    }
+
+    pub(crate) async fn send_pong(&self, payload: &[u8]) -> Result<(), String> {
+        let mut raw = self.raw.lock().await;
+        raw.send_pong(payload).await
+    }
+
+    pub(crate) async fn close_graceful(&self) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.session.close();
+            st.pending_control.clear();
+            st.pending_data.clear();
+            st.pending_data_bytes = 0;
+        }
+        let mut raw = self.raw.lock().await;
+        raw.close_graceful().await;
+    }
+}
+
+/// Spawn a cancel-safe reader task decrypting `pqc-tunnel` `Stream` binary records into UTF-8
+/// newline-delimited JSON frames (`<= FRAME_TEXT_MAX`). Rejects plaintext WS text frames!
+pub(crate) fn spawn_pqc_stream_reader(
+    mut reader: BufReader<DynRead>,
+    is_ws: bool,
+    require_masked: bool,
+    mut frag_buf: Option<WsFragState>,
+    state: Arc<Mutex<SharedTunnelState>>,
+    pqc_writer: PqcStreamWriter,
+) -> (mpsc::Receiver<ReaderEvent>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel(32);
+    let task = tokio::spawn(async move {
+        let mut line_buf: Vec<u8> = Vec::new();
+        loop {
+            let record = if !is_ws {
+                match read_tcp_record(&mut reader, FRAME_OVERHEAD, SEAT_TUNNEL_MAX_RECORD).await {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        let _ = tx.send(ReaderEvent::Closed).await;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ReaderEvent::Err(e)).await;
+                        break;
+                    }
+                }
+            } else {
+                match ws_read_event_bounded(
+                    &mut reader,
+                    require_masked,
+                    &mut frag_buf,
+                    SEAT_TUNNEL_MAX_RECORD,
+                )
+                .await
+                {
+                    Ok(Some(WsEvent::Binary(rec))) => rec,
+                    Ok(Some(WsEvent::Text(_))) => {
+                        let _ = tx
+                            .send(ReaderEvent::Err(
+                                "plaintext ws text frame rejected on pqc-tunnel seat socket".into(),
+                            ))
+                            .await;
+                        break;
+                    }
+                    Ok(Some(WsEvent::Ping(p))) => {
+                        if tx.send(ReaderEvent::Ping(p)).await.is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(Some(WsEvent::Close)) | Ok(None) => {
+                        let _ = tx.send(ReaderEvent::Closed).await;
+                        break;
+                    }
+                    Err(e) => {
+                        let _ = tx.send(ReaderEvent::Err(e)).await;
+                        break;
+                    }
+                }
+            };
+
+            let open_res = {
+                let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
+                match st.session.open(&record) {
+                    Ok(ReceivedFrame::Data(pt)) => Ok(Some((pt, false))),
+                    Ok(ReceivedFrame::RekeyResponse { response_frame, .. }) => {
+                        st.pending_control.push_back(response_frame);
+                        Ok(Some((Vec::new(), true)))
+                    }
+                    Ok(ReceivedFrame::RekeyCompleted { .. }) => {
+                        let need_flush =
+                            !st.pending_control.is_empty() || !st.pending_data.is_empty();
+                        if need_flush {
+                            Ok(Some((Vec::new(), true)))
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    Ok(ReceivedFrame::RekeyIgnored) => Ok(None),
+                    Err(e) => Err(format!("pqc-tunnel open failed: {e}")),
+                }
+            };
+
+            match open_res {
+                Ok(None) => {}
+                Ok(Some((_, true))) => {
+                    let w = pqc_writer.clone();
+                    tokio::spawn(async move {
+                        let _ = w.flush_pending().await;
+                    });
+                }
+                Ok(Some((pt, false))) => {
+                    if line_buf.len().saturating_add(pt.len()) > FRAME_TEXT_MAX {
+                        let _ = tx
+                            .send(ReaderEvent::Err("decrypted seat frame exceeds 16 MiB".into()))
+                            .await;
+                        break;
+                    }
+                    line_buf.extend_from_slice(&pt);
+                    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+                        let raw_line: Vec<u8> = line_buf.drain(..=pos).collect();
+                        let Ok(s) = String::from_utf8(raw_line) else {
+                            let _ = tx
+                                .send(ReaderEvent::Err("invalid utf-8 in seat frame".into()))
+                                .await;
+                            return;
+                        };
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if tx.send(ReaderEvent::Text(trimmed.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(ReaderEvent::Err(e)).await;
+                    break;
+                }
+            }
+        }
+    });
+    (rx, task)
+}
+
+/// Complete the mandatory 3-flight Pure-PQC responder handshake (`ClientHello` -> `ServerHello` ->
+/// `ClientFinished`) on a remote TCP or WebSocket seat connection.
+///
+/// Strictly refuses to return until `ClientFinished` verifies in constant time
+/// (`session.is_established() == true`). Any plaintext frame or pre-`ClientFinished` data frame
+/// fails closed immediately!
+pub(crate) async fn server_pqc_handshake(
+    host_identity: &IdentityKeypair,
+    nonce_cache: &Mutex<NonceReplayCache>,
+    reader: &mut BufReader<DynRead>,
+    writer: &mut DynWrite,
+    is_ws: bool,
+    frag_buf: &mut Option<WsFragState>,
+) -> Result<TunnelSession, String> {
+    let client_hello = if is_ws {
+        read_ws_binary_record(
+            reader,
+            Some(writer),
+            true,
+            frag_buf,
+            CLIENT_HELLO_MIN_LEN,
+            CLIENT_HELLO_MAX_LEN,
+        )
+        .await?
+        .ok_or_else(|| "eof before pqc ClientHello".to_string())?
+    } else {
+        read_tcp_record(reader, CLIENT_HELLO_MIN_LEN, CLIENT_HELLO_MAX_LEN)
+            .await?
+            .ok_or_else(|| "eof before pqc ClientHello".to_string())?
+    };
+
+    let cfg = TunnelConfig {
+        prologue: seat_tunnel_prologue(is_ws),
+        mode: FramingMode::Stream,
+        // Seat client authorization is enforced strictly via scoped bearer token transmitted
+        // INSIDE the established tunnel after ClientFinished verifies.
+        peer_auth: PeerAuth::Tofu,
+        include_local_pk: true,
+        psk: None,
+    };
+    let (mut responder, server_hello) = {
+        let mut cache = nonce_cache.lock().unwrap_or_else(|e| e.into_inner());
+        TunnelResponder::accept(host_identity, cfg, &client_hello, &mut cache)
+            .map_err(|e| format!("pqc ClientHello rejected: {e}"))?
+    };
+    debug_assert!(!responder.is_established());
+
+    if is_ws {
+        ws_write_frame(writer, 0x2, &server_hello, false).await?;
+    } else {
+        write_tcp_record(writer, &server_hello).await?;
+    }
+
+    // Flight 3: mandatory standalone 49-byte `ClientFinished` (`[0x03][confirm_i: 48B]`).
+    // Any bare `FRAME_DATA` (`0x10`) or plaintext token sent before `ClientFinished` fails closed!
+    let client_finished = if is_ws {
+        read_ws_binary_record(
+            reader,
+            Some(writer),
+            true,
+            frag_buf,
+            CLIENT_FINISHED_LEN,
+            CLIENT_FINISHED_LEN,
+        )
+        .await?
+        .ok_or_else(|| "eof before pqc ClientFinished".to_string())?
+    } else {
+        read_tcp_record(reader, CLIENT_FINISHED_LEN, CLIENT_FINISHED_LEN)
+            .await?
+            .ok_or_else(|| "eof before pqc ClientFinished".to_string())?
+    };
+
+    let session = responder
+        .finish(&client_finished)
+        .map_err(|e| format!("pqc ClientFinished rejected: {e}"))?;
+    if !session.is_established() {
+        return Err("pqc session failed to establish".into());
+    }
+    Ok(session)
+}
+
 enum FrameWriter {
     JsonLines(DynWrite),
-    WebSocket(DynWrite),
+    PqcStream(PqcStreamWriter),
 }
 
 impl FrameWriter {
@@ -557,82 +1268,47 @@ impl FrameWriter {
                 writer.write_all(b"\n").await.map_err(|e| e.to_string())?;
                 writer.flush().await.map_err(|e| e.to_string())
             }
-            Self::WebSocket(writer) => ws_write_frame(writer, 0x1, json.as_bytes(), false).await,
+            Self::PqcStream(pqc) => pqc.send_json_line(&json).await,
         }
     }
 
     async fn send_pong(&mut self, payload: &[u8]) -> Result<(), String> {
-        if let Self::WebSocket(writer) = self {
-            ws_write_frame(writer, 0xA, payload, false).await?;
+        if let Self::PqcStream(pqc) = self {
+            pqc.send_pong(payload).await?;
         }
         Ok(())
     }
 
     async fn close_graceful(&mut self) {
-        if let Self::WebSocket(writer) = self {
-            let _ = ws_write_frame(writer, 0x8, &[], false).await;
+        if let Self::PqcStream(pqc) = self {
+            pqc.close_graceful().await;
         }
     }
 }
 
-fn spawn_frame_reader(
+fn spawn_unix_frame_reader(
     mut reader: BufReader<DynRead>,
-    is_ws: bool,
 ) -> (mpsc::Receiver<ReaderEvent>, tokio::task::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(32);
     let task = tokio::spawn(async move {
-        if !is_ws {
-            loop {
-                match read_bounded_line(&mut reader, FRAME_TEXT_MAX).await {
-                    Ok(Some(line)) => {
-                        let t = line.trim();
-                        if t.is_empty() {
-                            continue;
-                        }
-                        if tx.send(ReaderEvent::Text(t.to_string())).await.is_err() {
-                            break;
-                        }
+        loop {
+            match read_bounded_line(&mut reader, FRAME_TEXT_MAX).await {
+                Ok(Some(line)) => {
+                    let t = line.trim();
+                    if t.is_empty() {
+                        continue;
                     }
-                    Ok(None) => {
-                        let _ = tx.send(ReaderEvent::Closed).await;
-                        break;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(ReaderEvent::Err(format!("read error: {e}"))).await;
+                    if tx.send(ReaderEvent::Text(t.to_string())).await.is_err() {
                         break;
                     }
                 }
-            }
-        } else {
-            let mut frag_buf: Option<WsFragState> = None;
-            loop {
-                match ws_read_event(&mut reader, true, &mut frag_buf).await {
-                    Ok(Some(WsEvent::Text(t))) => {
-                        if tx.send(ReaderEvent::Text(t)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(WsEvent::Binary(_))) => {
-                        let _ = tx
-                            .send(ReaderEvent::Err(
-                                "unexpected binary ws frame on seat control socket".into(),
-                            ))
-                            .await;
-                        break;
-                    }
-                    Ok(Some(WsEvent::Ping(p))) => {
-                        if tx.send(ReaderEvent::Ping(p)).await.is_err() {
-                            break;
-                        }
-                    }
-                    Ok(Some(WsEvent::Close)) | Ok(None) => {
-                        let _ = tx.send(ReaderEvent::Closed).await;
-                        break;
-                    }
-                    Err(e) => {
-                        let _ = tx.send(ReaderEvent::Err(e)).await;
-                        break;
-                    }
+                Ok(None) => {
+                    let _ = tx.send(ReaderEvent::Closed).await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(ReaderEvent::Err(format!("read error: {e}"))).await;
+                    break;
                 }
             }
         }
@@ -688,9 +1364,10 @@ async fn serve_tcp_or_ws(handle: Arc<SeatServerHandle>, stream: TcpStream) {
     let mut reader: BufReader<DynRead> = BufReader::new(Box::new(r));
     let mut writer: DynWrite = Box::new(w);
 
+    let mut frag_buf: Option<WsFragState> = None;
     if is_http_ws {
         match tokio::time::timeout(
-            Duration::from_secs(10),
+            SEAT_HANDSHAKE_TIMEOUT,
             ws_server_handshake(&mut reader, &mut writer),
         )
         .await
@@ -698,12 +1375,51 @@ async fn serve_tcp_or_ws(handle: Arc<SeatServerHandle>, stream: TcpStream) {
             Ok(Ok(())) => {}
             _ => return,
         }
-        let (rx, reader_task) = spawn_frame_reader(reader, true);
-        serve_seat_client(handle, rx, FrameWriter::WebSocket(writer), reader_task).await;
-    } else {
-        let (rx, reader_task) = spawn_frame_reader(reader, false);
-        serve_seat_client(handle, rx, FrameWriter::JsonLines(writer), reader_task).await;
     }
+
+    // Mandatory Pure-PQC 3-flight handshake (`ClientHello` -> `ServerHello` -> `ClientFinished`).
+    // Server MUST NOT accept or process bearer tokens or any seat RPC before `is_established()`.
+    let session = match tokio::time::timeout(
+        SEAT_HANDSHAKE_TIMEOUT,
+        server_pqc_handshake(
+            &handle.host_identity,
+            &handle.nonce_cache,
+            &mut reader,
+            &mut writer,
+            is_http_ws,
+            &mut frag_buf,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(sess)) if sess.is_established() => sess,
+        _ => {
+            if is_http_ws {
+                let _ = ws_write_frame(&mut writer, 0x8, &[], false).await;
+            }
+            return;
+        }
+    };
+
+    let state = Arc::new(Mutex::new(SharedTunnelState::new(session)));
+    let raw_writer = if is_http_ws {
+        RawRecordWriter::WebSocket {
+            writer,
+            mask: false,
+        }
+    } else {
+        RawRecordWriter::Tcp(writer)
+    };
+    let pqc_writer = PqcStreamWriter::new(raw_writer, Arc::clone(&state));
+    let (rx, reader_task) = spawn_pqc_stream_reader(
+        reader,
+        is_http_ws,
+        true,
+        frag_buf,
+        state,
+        pqc_writer.clone(),
+    );
+    serve_seat_client(handle, rx, FrameWriter::PqcStream(pqc_writer), reader_task).await;
 }
 
 async fn serve_seat_client(
@@ -1237,7 +1953,7 @@ pub(crate) fn ws_accept_key(sec_ws_key: &str) -> String {
     B64.encode(sha1_rfc3174(&input))
 }
 
-async fn ws_server_handshake(
+pub(crate) async fn ws_server_handshake(
     reader: &mut BufReader<DynRead>,
     writer: &mut DynWrite,
 ) -> Result<(), String> {
@@ -1307,9 +2023,18 @@ pub(crate) struct WsFragState {
     pub buf: Vec<u8>,
 }
 
+#[cfg(test)]
 pub(crate) async fn ws_read_raw_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
     require_masked: bool,
+) -> Result<Option<WsRawFrame>, String> {
+    ws_read_raw_frame_bounded(reader, require_masked, FRAME_TEXT_MAX).await
+}
+
+pub(crate) async fn ws_read_raw_frame_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    require_masked: bool,
+    max_payload_len: usize,
 ) -> Result<Option<WsRawFrame>, String> {
     let mut hdr = [0u8; 2];
     match reader.read_exact(&mut hdr).await {
@@ -1329,7 +2054,21 @@ pub(crate) async fn ws_read_raw_frame<R: AsyncRead + Unpin>(
     if !require_masked && masked {
         return Err("RFC 6455 violation: masked server ws frame".into());
     }
+    let is_control = opcode >= 0x8;
+    if is_control {
+        if !matches!(opcode, 0x8 | 0x9 | 0xA) {
+            return Err(format!("unsupported ws control opcode 0x{opcode:x}"));
+        }
+        if !fin {
+            return Err("RFC 6455 violation: fragmented ws control frame".into());
+        }
+    } else if !matches!(opcode, 0x0 | 0x1 | 0x2) {
+        return Err(format!("unsupported ws opcode 0x{opcode:x}"));
+    }
     let len_code = hdr[1] & 0x7f;
+    if is_control && len_code > 125 {
+        return Err("RFC 6455 violation: ws control frame > 125 bytes or extended length".into());
+    }
     let payload_len: usize = match len_code {
         0..=125 => usize::from(len_code),
         126 => {
@@ -1338,7 +2077,11 @@ pub(crate) async fn ws_read_raw_frame<R: AsyncRead + Unpin>(
                 .read_exact(&mut b)
                 .await
                 .map_err(|e| format!("ws len16: {e}"))?;
-            usize::from(u16::from_be_bytes(b))
+            let n = u16::from_be_bytes(b);
+            if n < 126 {
+                return Err("RFC 6455 violation: nonminimal 16-bit ws payload length".into());
+            }
+            usize::from(n)
         }
         127 => {
             let mut b = [0u8; 8];
@@ -1347,20 +2090,25 @@ pub(crate) async fn ws_read_raw_frame<R: AsyncRead + Unpin>(
                 .await
                 .map_err(|e| format!("ws len64: {e}"))?;
             let n = u64::from_be_bytes(b);
-            if n > FRAME_TEXT_MAX as u64 {
-                return Err("ws frame exceeds 16 MiB".into());
+            if (n & (1u64 << 63)) != 0 {
+                return Err("RFC 6455 violation: 64-bit ws payload length MSB must be 0".into());
+            }
+            if n < 65_536 {
+                return Err("RFC 6455 violation: nonminimal 64-bit ws payload length".into());
+            }
+            if n > max_payload_len as u64 {
+                return Err(format!("ws frame exceeds {max_payload_len} bytes"));
             }
             n as usize
         }
         _ => unreachable!(),
     };
-    if opcode >= 0x8 {
-        if !fin {
-            return Err("RFC 6455 violation: fragmented ws control frame".into());
+    if is_control {
+        if opcode == 0x8 && payload_len == 1 {
+            return Err("RFC 6455 violation: ws close frame payload cannot be 1 byte".into());
         }
-        if payload_len > 125 {
-            return Err("RFC 6455 violation: ws control frame > 125 bytes".into());
-        }
+    } else if payload_len > max_payload_len {
+        return Err(format!("ws frame exceeds {max_payload_len} bytes"));
     }
     let mut mask = [0u8; 4];
     if masked {
@@ -1381,6 +2129,14 @@ pub(crate) async fn ws_read_raw_frame<R: AsyncRead + Unpin>(
             }
         }
     }
+    if opcode == 0x8 {
+        if payload.len() == 1 {
+            return Err("RFC 6455 violation: ws close frame payload cannot be 1 byte".into());
+        }
+        if payload.len() >= 2 && std::str::from_utf8(&payload[2..]).is_err() {
+            return Err("RFC 6455 violation: invalid utf-8 in ws close reason".into());
+        }
+    }
     Ok(Some(WsRawFrame {
         fin,
         opcode,
@@ -1393,12 +2149,32 @@ pub(crate) async fn ws_read_event<R: AsyncRead + Unpin>(
     require_masked: bool,
     frag_buf: &mut Option<WsFragState>,
 ) -> Result<Option<WsEvent>, String> {
+    ws_read_event_bounded(reader, require_masked, frag_buf, FRAME_TEXT_MAX).await
+}
+
+pub(crate) async fn ws_read_event_bounded<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    require_masked: bool,
+    frag_buf: &mut Option<WsFragState>,
+    max_msg_len: usize,
+) -> Result<Option<WsEvent>, String> {
     loop {
-        let Some(frame) = ws_read_raw_frame(reader, require_masked).await? else {
+        let Some(frame) = ws_read_raw_frame_bounded(reader, require_masked, max_msg_len).await?
+        else {
             return Ok(None);
         };
         match frame.opcode {
-            0x8 => return Ok(Some(WsEvent::Close)),
+            0x8 => {
+                if frame.payload.len() == 1 {
+                    return Err(
+                        "RFC 6455 violation: ws close frame payload cannot be 1 byte".into(),
+                    );
+                }
+                if frame.payload.len() >= 2 && std::str::from_utf8(&frame.payload[2..]).is_err() {
+                    return Err("RFC 6455 violation: invalid utf-8 in ws close reason".into());
+                }
+                return Ok(Some(WsEvent::Close));
+            }
             0x9 => return Ok(Some(WsEvent::Ping(frame.payload))),
             0xA => {}
             0x1 => {
@@ -1431,8 +2207,8 @@ pub(crate) async fn ws_read_event<R: AsyncRead + Unpin>(
                 let Some(state) = frag_buf.as_mut() else {
                     return Err("unexpected ws continuation frame".into());
                 };
-                if state.buf.len().saturating_add(frame.payload.len()) > FRAME_TEXT_MAX {
-                    return Err("fragmented ws message exceeds 16 MiB".into());
+                if state.buf.len().saturating_add(frame.payload.len()) > max_msg_len {
+                    return Err(format!("fragmented ws message exceeds {max_msg_len} bytes"));
                 }
                 state.buf.extend_from_slice(&frame.payload);
                 if frame.fin {
@@ -1684,4 +2460,274 @@ async fn concurrent_unix_listener_preserves_live_socket_and_checks_bound_inode()
     assert!(!sock.exists(), "dropping active guard removes its own bound socket");
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn seat_ws_allows_125b_ping_during_49b_client_finished_and_rejects_nonminimal_lengths() {
+    use pqc_tunnel::{CLIENT_FINISHED_LEN, TunnelInitiator};
+
+    // 1. Valid 100-byte and 125-byte Ping control frames during 49-byte ClientFinished flight!
+    let (mut client_end, server_end) = tokio::io::duplex(4096);
+    let (srv_r, srv_w) = tokio::io::split(server_end);
+    let mut srv_reader = BufReader::new(srv_r);
+    let mut srv_writer = srv_w;
+    let mut frag = None;
+
+    let ping_payload = vec![0xABu8; 125];
+    let cf_payload = vec![0x03u8; CLIENT_FINISHED_LEN];
+    let ping_copy = ping_payload.clone();
+    let cf_copy = cf_payload.clone();
+    let client_task = tokio::spawn(async move {
+        // Send 125-byte masked Ping (> 49B ClientFinished data cap), then 49-byte ClientFinished.
+        ws_write_frame(&mut client_end, 0x9, &ping_copy, true)
+            .await
+            .unwrap();
+        ws_write_frame(&mut client_end, 0x2, &cf_copy, true)
+            .await
+            .unwrap();
+        // Verify server replied with an unmasked 125-byte Pong!
+        let mut r = BufReader::new(client_end);
+        let pong = ws_read_raw_frame_bounded(&mut r, false, 0)
+            .await
+            .unwrap()
+            .expect("pong");
+        assert_eq!(pong.opcode, 0xA);
+        assert_eq!(pong.payload, ping_copy);
+    });
+
+    let got_cf = read_ws_binary_record(
+        &mut srv_reader,
+        Some(&mut srv_writer),
+        true,
+        &mut frag,
+        CLIENT_FINISHED_LEN,
+        CLIENT_FINISHED_LEN,
+    )
+    .await
+    .expect("125B ping must be allowed during 49B ClientFinished")
+    .expect("ClientFinished bytes");
+    assert_eq!(got_cf, cf_payload);
+    client_task.await.unwrap();
+
+    // 2. Data frame of 50 bytes during 49-byte ClientFinished flight MUST still reject!
+    let (mut c2, s2) = tokio::io::duplex(1024);
+    ws_write_frame(&mut c2, 0x2, &[0x03u8; CLIENT_FINISHED_LEN + 1], true)
+        .await
+        .unwrap();
+    let mut r2 = BufReader::new(s2);
+    let mut frag2 = None;
+    let mut sink: Option<&mut tokio::io::DuplexStream> = None;
+    assert!(
+        read_ws_binary_record(
+            &mut r2,
+            sink.as_deref_mut(),
+            true,
+            &mut frag2,
+            CLIENT_FINISHED_LEN,
+            CLIENT_FINISHED_LEN,
+        )
+        .await
+        .is_err()
+    );
+
+    // 3. Nonminimal 16-bit length encoding (len_code=126 with length=125) rejected per RFC 6455 §5.2!
+    let mut nonmin16 = vec![0x82u8, 0x80 | 126, 0x00, 125, 0, 0, 0, 0];
+    nonmin16.resize(nonmin16.len() + 125, 0);
+    let Err(err16) = ws_read_raw_frame_bounded(&mut &nonmin16[..], true, 1024).await else {
+        panic!("expected nonminimal 16-bit ws length rejection");
+    };
+    assert!(err16.contains("nonminimal 16-bit"), "got: {err16}");
+
+    // 4. Nonminimal 64-bit length encoding (len_code=127 with length=65535) rejected per RFC 6455 §5.2!
+    let mut nonmin64 = vec![0x82u8, 0x80 | 127];
+    nonmin64.extend_from_slice(&65_535u64.to_be_bytes());
+    let Err(err64) = ws_read_raw_frame_bounded(&mut &nonmin64[..], true, 128 * 1024).await else {
+        panic!("expected nonminimal 64-bit ws length rejection");
+    };
+    assert!(err64.contains("nonminimal 64-bit"), "got: {err64}");
+
+    // 5. 64-bit length with MSB set rejected per RFC 6455 §5.2!
+    let mut msb_set = vec![0x82u8, 0x80 | 127];
+    msb_set.extend_from_slice(&(1u64 << 63).to_be_bytes());
+    let Err(err_msb) = ws_read_raw_frame_bounded(&mut &msb_set[..], true, 128 * 1024).await else {
+        panic!("expected 64-bit MSB ws length rejection");
+    };
+    assert!(err_msb.contains("MSB"), "got: {err_msb}");
+
+    // 6. Control frame using 16-bit extended length (even for len=10) rejected per RFC 6455 §5.5!
+    let ctrl_ext = vec![0x89u8, 0x80 | 126, 0x00, 10, 0, 0, 0, 0];
+    assert!(
+        ws_read_raw_frame_bounded(&mut &ctrl_ext[..], true, 1024)
+            .await
+            .is_err()
+    );
+
+    // 6b. L3 regression (RFC 6455 §5.5.1): Close frames with length 1 or invalid UTF-8 reason
+    //     in `payload[2..]` MUST be rejected; empty Close, 2-byte status code, and valid UTF-8
+    //     reason MUST be accepted.
+    let mask_frame = |opcode: u8, payload: &[u8]| -> Vec<u8> {
+        let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+        let mut out = Vec::with_capacity(6 + payload.len());
+        out.push(0x80 | opcode);
+        out.push(0x80 | (payload.len() as u8));
+        out.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i & 3]);
+        }
+        out
+    };
+    let mut frag = None;
+    let close_empty = mask_frame(0x8, &[]);
+    assert!(matches!(
+        ws_read_event_bounded(&mut &close_empty[..], true, &mut frag, 1024).await,
+        Ok(Some(WsEvent::Close))
+    ));
+    let close_code_only = mask_frame(0x8, &1000u16.to_be_bytes());
+    assert!(matches!(
+        ws_read_event_bounded(&mut &close_code_only[..], true, &mut frag, 1024).await,
+        Ok(Some(WsEvent::Close))
+    ));
+    let mut close_valid_utf8_payload = 1000u16.to_be_bytes().to_vec();
+    close_valid_utf8_payload.extend_from_slice("normal goodbye ✓".as_bytes());
+    let close_valid_utf8 = mask_frame(0x8, &close_valid_utf8_payload);
+    assert!(matches!(
+        ws_read_event_bounded(&mut &close_valid_utf8[..], true, &mut frag, 1024).await,
+        Ok(Some(WsEvent::Close))
+    ));
+    let close_len_1 = mask_frame(0x8, &[0x03]);
+    assert!(
+        ws_read_event_bounded(&mut &close_len_1[..], true, &mut frag, 1024)
+            .await
+            .is_err(),
+        "1-byte Close payload must be rejected"
+    );
+    let close_bad_utf8 = mask_frame(0x8, &[0x03, 0xe8, 0xff, 0xfe]);
+    assert!(
+        ws_read_raw_frame_bounded(&mut &close_bad_utf8[..], true, 1024)
+            .await
+            .is_err(),
+        "invalid UTF-8 Close reason must be rejected by raw frame reader"
+    );
+    assert!(
+        ws_read_event_bounded(&mut &close_bad_utf8[..], true, &mut frag, 1024)
+            .await
+            .is_err(),
+        "invalid UTF-8 Close reason must be rejected by event reader"
+    );
+    let close_truncated_utf8 = mask_frame(0x8, &[0x03, 0xe8, 0xe2, 0x82]);
+    assert!(
+        ws_read_event_bounded(&mut &close_truncated_utf8[..], true, &mut frag, 1024)
+            .await
+            .is_err(),
+        "truncated multi-byte UTF-8 Close reason must be rejected"
+    );
+
+    // 7. H4 regression: PqcStreamWriter at hard record AND byte epoch limits sends `RekeyInit`
+    //    independently, retains application payload, and automatically flushes after rotation!
+    let id_i = IdentityKeypair::generate().unwrap();
+    let id_r = IdentityKeypair::generate().unwrap();
+    let prologue = seat_tunnel_prologue(false);
+    let mut cache = NonceReplayCache::with_default_capacity();
+    let (init, msg1) = TunnelInitiator::start(
+        &id_i,
+        TunnelConfig {
+            prologue: prologue.clone(),
+            mode: FramingMode::Stream,
+            peer_auth: PeerAuth::PinnedPublicKey(id_r.public_key().to_vec()),
+            include_local_pk: false,
+            psk: None,
+        },
+    )
+    .unwrap();
+    let (mut resp, msg2) = TunnelResponder::accept(
+        &id_r,
+        TunnelConfig {
+            prologue,
+            mode: FramingMode::Stream,
+            peer_auth: PeerAuth::PinnedPublicKey(id_i.public_key().to_vec()),
+            include_local_pk: false,
+            psk: None,
+        },
+        &msg1,
+        &mut cache,
+    )
+    .unwrap();
+    let (mut sess_i, cf) = init.finish(&msg2).unwrap();
+    let sess_r = resp.finish(&cf).unwrap();
+
+    // Jump initiator to MAX_BYTES_PER_EPOCH - 5 so a normal JSON line exceeds remaining allowance!
+    sess_i.tighten_send_epoch_usage(1, pqc_tunnel::MAX_BYTES_PER_EPOCH - 5);
+
+    let (cli_sock, srv_sock) = tokio::io::duplex(64 * 1024);
+    let (cr, cw) = tokio::io::split(cli_sock);
+    let (sr, sw) = tokio::io::split(srv_sock);
+
+    let cli_state = Arc::new(Mutex::new(SharedTunnelState::new(sess_i)));
+    let cli_writer = PqcStreamWriter::new(RawRecordWriter::Tcp(Box::new(cw)), Arc::clone(&cli_state));
+    let (_cli_rx, cli_task) = spawn_pqc_stream_reader(
+        BufReader::new(Box::new(cr)),
+        false,
+        false,
+        None,
+        Arc::clone(&cli_state),
+        cli_writer.clone(),
+    );
+
+    let srv_state = Arc::new(Mutex::new(SharedTunnelState::new(sess_r)));
+    let srv_writer = PqcStreamWriter::new(RawRecordWriter::Tcp(Box::new(sw)), Arc::clone(&srv_state));
+    let (mut srv_rx, srv_task) = spawn_pqc_stream_reader(
+        BufReader::new(Box::new(sr)),
+        false,
+        false,
+        None,
+        Arc::clone(&srv_state),
+        srv_writer.clone(),
+    );
+
+    // Write exceeds the 5-byte remaining allowance -> must emit RekeyInit, retain payload,
+    // rotate to epoch 1 when responder returns RekeyResp, and deliver the exact JSON line!
+    let msg_a = r#"{"type":"ping","seq":1,"pad":"exceeds-5-bytes"}"#;
+    cli_writer
+        .send_json_line(msg_a)
+        .await
+        .expect("send at byte cap must not fail/stall");
+    let got_a = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+        .await
+        .expect("timed out waiting for flushed message after byte-cap rekey")
+        .expect("event");
+    match got_a {
+        ReaderEvent::Text(ref s) => assert_eq!(s, msg_a),
+        ReaderEvent::Err(e) => panic!("unexpected reader error: {e}"),
+        ReaderEvent::Closed => panic!("unexpected reader close"),
+        ReaderEvent::Ping(_) => panic!("unexpected ping"),
+    }
+    assert_eq!(cli_writer.epochs(), (1, 1));
+    assert_eq!(srv_writer.epochs(), (1, 1));
+
+    // Now test hard RECORD cap on epoch 1 -> rotates cleanly to epoch 2 and delivers msg_b!
+    cli_state
+        .lock()
+        .unwrap()
+        .session
+        .tighten_send_epoch_usage(pqc_tunnel::MAX_RECORDS_PER_EPOCH, 0);
+    let msg_b = r#"{"type":"ping","seq":2,"pad":"at-record-cap"}"#;
+    cli_writer
+        .send_json_line(msg_b)
+        .await
+        .expect("send at record cap must not fail/stall");
+    let got_b = tokio::time::timeout(Duration::from_secs(3), srv_rx.recv())
+        .await
+        .expect("timed out waiting for flushed message after record-cap rekey")
+        .expect("event");
+    match got_b {
+        ReaderEvent::Text(ref s) => assert_eq!(s, msg_b),
+        ReaderEvent::Err(e) => panic!("unexpected reader error: {e}"),
+        ReaderEvent::Closed => panic!("unexpected reader close"),
+        ReaderEvent::Ping(_) => panic!("unexpected ping"),
+    }
+    assert_eq!(cli_writer.epochs(), (2, 2));
+    assert_eq!(srv_writer.epochs(), (2, 2));
+
+    cli_task.abort();
+    srv_task.abort();
 }

@@ -11,10 +11,8 @@
 
 use abi::{Creds, Errno, Error};
 use base64::Engine;
-use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use base64::engine::general_purpose::STANDARD_NO_PAD;
 use os_core::permissions::Identity;
-use pbkdf2::pbkdf2_hmac;
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
@@ -32,12 +30,32 @@ pub const SUDOERS_MODE: u16 = 0o440;
 /// Local `sudo` credential timestamp grace window (5 minutes).
 pub const SUDO_TIMESTAMP_TTL_SECS: u64 = 300;
 
-/// RFC 2898 PBKDF2-HMAC-SHA256 iteration count for newly hashed passwords.
-pub const PBKDF2_ITERATIONS: u32 = 100_000;
-/// Upper bound accepted during verification to prevent CPU DoS on crafted shadow files.
-pub const PBKDF2_MAX_ITERATIONS: u32 = 2_000_000;
-/// Derived key length in bytes (256 bits).
-pub const PBKDF2_DK_LEN: usize = 32;
+/// Default Argon2id memory cost in KiB (`64 MiB`) for newly hashed `/etc/shadow` passwords.
+pub const ARGON2_DEFAULT_M_COST: u32 = 65_536;
+/// Default Argon2id time cost (iterations) for newly hashed `/etc/shadow` passwords.
+pub const ARGON2_DEFAULT_T_COST: u32 = 3;
+/// Default Argon2id parallelism (lanes) for newly hashed `/etc/shadow` passwords.
+pub const ARGON2_DEFAULT_P_COST: u32 = 1;
+/// Minimum accepted Argon2id memory cost in KiB (`46 MiB`) during verification (downgrade floor).
+pub const ARGON2_MIN_M_COST: u32 = 47_104;
+/// Maximum accepted Argon2id memory cost in KiB (`256 MiB`) during verification (OOM guard).
+pub const ARGON2_MAX_M_COST: u32 = 262_144;
+/// Minimum accepted Argon2id time cost during verification.
+pub const ARGON2_MIN_T_COST: u32 = 1;
+/// Maximum accepted Argon2id time cost during verification (CPU DoS guard).
+pub const ARGON2_MAX_T_COST: u32 = 10;
+/// Minimum accepted Argon2id parallelism during verification.
+pub const ARGON2_MIN_P_COST: u32 = 1;
+/// Maximum accepted Argon2id parallelism during verification.
+pub const ARGON2_MAX_P_COST: u32 = 4;
+/// Required Argon2id derived hash length in bytes (`256` bits).
+pub const ARGON2_OUTPUT_LEN: usize = 32;
+/// Minimum accepted Argon2id salt length in bytes (`128` bits).
+pub const ARGON2_MIN_SALT_LEN: usize = 16;
+/// Maximum accepted Argon2id salt length in bytes.
+pub const ARGON2_MAX_SALT_LEN: usize = 64;
+/// Maximum accepted encoded PHC hash string length in bytes (checked before parsing/allocation).
+const MAX_PHC_HASH_LEN: usize = 256;
 
 /// Minimum character length for ordinary passwords unless `force` / `short_password` is set.
 pub const MIN_PASSWORD_CHARS: usize = 12;
@@ -143,28 +161,107 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.ct_eq(b).into()
 }
 
-/// Pure-Rust RFC 2898 PBKDF2-HMAC-SHA256 key derivation backed by `pbkdf2`
-/// (`out.len() > 0`, `iterations > 0`).
-pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32, out: &mut [u8]) {
-    assert!(iterations > 0, "PBKDF2 iteration count must be >= 1");
-    pbkdf2_hmac::<Sha256>(password, salt, iterations, out);
+struct WipedBlocks(Vec<argon2::Block>);
+
+impl Drop for WipedBlocks {
+    fn drop(&mut self) {
+        for block in &mut self.0 {
+            block.as_mut().fill(0);
+        }
+        std::hint::black_box(&self.0);
+    }
 }
 
-/// Hash a password using RFC 2898 PBKDF2-HMAC-SHA256 with `PBKDF2_ITERATIONS` (`100_000`) rounds:
-/// `$pbkdf2-sha256$i=100000$<b64-salt>$<b64-dk>`.
+fn valid_argon2_params(m_cost: u32, t_cost: u32, p_cost: u32) -> bool {
+    (ARGON2_MIN_M_COST..=ARGON2_MAX_M_COST).contains(&m_cost)
+        && (ARGON2_MIN_T_COST..=ARGON2_MAX_T_COST).contains(&t_cost)
+        && (ARGON2_MIN_P_COST..=ARGON2_MAX_P_COST).contains(&p_cost)
+        && m_cost >= p_cost.saturating_mul(8)
+}
+
+fn derive_argon2id(
+    password: &[u8],
+    salt: &[u8],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+    out: &mut [u8; ARGON2_OUTPUT_LEN],
+) -> bool {
+    if !valid_argon2_params(m_cost, t_cost, p_cost) {
+        return false;
+    }
+    if !(ARGON2_MIN_SALT_LEN..=ARGON2_MAX_SALT_LEN).contains(&salt.len()) {
+        return false;
+    }
+    let Ok(params) = argon2::Params::new(m_cost, t_cost, p_cost, Some(ARGON2_OUTPUT_LEN)) else {
+        return false;
+    };
+    let block_count = params.block_count();
+    let mut raw_blocks: Vec<argon2::Block> = Vec::new();
+    if raw_blocks.try_reserve_exact(block_count).is_err() {
+        return false;
+    }
+    raw_blocks.resize(block_count, argon2::Block::new());
+    let mut blocks = WipedBlocks(raw_blocks);
+    let ctx = argon2::Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        params,
+    );
+    ctx.hash_password_into_with_memory(password, salt, out, &mut blocks.0)
+        .is_ok()
+}
+
+/// Hash a password using Argon2id v19 with default production parameters
+/// (`m=65536` KiB / 64 MiB, `t=3`, `p=1`, 32-byte hash) in canonical PHC format:
+/// `$argon2id$v=19$m=65536,t=3,p=1$<b64-salt>$<b64-hash>`.
 pub fn hash_password(password: &str, salt: [u8; 16]) -> String {
-    hash_password_with_iterations(password, &salt, PBKDF2_ITERATIONS)
+    hash_password_with_params(
+        password,
+        &salt,
+        ARGON2_DEFAULT_M_COST,
+        ARGON2_DEFAULT_T_COST,
+        ARGON2_DEFAULT_P_COST,
+    )
+    .expect("default Argon2id parameters and 16-byte salt are always valid")
 }
 
-/// Hash a password with an explicit iteration count (helper for testing / future tuning).
-pub fn hash_password_with_iterations(password: &str, salt: &[u8], iterations: u32) -> String {
-    let mut dk = [0u8; PBKDF2_DK_LEN];
-    pbkdf2_hmac_sha256(password.as_bytes(), salt, iterations, &mut dk);
-    format!(
-        "$pbkdf2-sha256$i={iterations}${}${}",
+/// Hash a password using Argon2id v19 with explicit validated parameters
+/// (`m in [47104..=262144]`, `t in [1..=10]`, `p in [1..=4]`, `salt.len() in [16..=64]`).
+pub fn hash_password_with_params(
+    password: &str,
+    salt: &[u8],
+    m_cost: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<String> {
+    if !valid_argon2_params(m_cost, t_cost, p_cost) {
+        return Err(Error::because(
+            Errno::EINVAL,
+            format!("Argon2id parameters out of bounds (m={m_cost}, t={t_cost}, p={p_cost})"),
+        ));
+    }
+    if !(ARGON2_MIN_SALT_LEN..=ARGON2_MAX_SALT_LEN).contains(&salt.len()) {
+        return Err(Error::because(
+            Errno::EINVAL,
+            format!(
+                "Argon2id salt length {} out of bounds ({ARGON2_MIN_SALT_LEN}..={ARGON2_MAX_SALT_LEN})",
+                salt.len()
+            ),
+        ));
+    }
+    let mut dk = [0u8; ARGON2_OUTPUT_LEN];
+    if !derive_argon2id(password.as_bytes(), salt, m_cost, t_cost, p_cost, &mut dk) {
+        return Err(Error::because(Errno::EIO, "Argon2id hashing failed"));
+    }
+    let encoded = format!(
+        "$argon2id$v=19$m={m_cost},t={t_cost},p={p_cost}${}${}",
         STANDARD_NO_PAD.encode(salt),
         STANDARD_NO_PAD.encode(dk)
-    )
+    );
+    dk.fill(0);
+    std::hint::black_box(&dk);
+    Ok(encoded)
 }
 
 /// Whether a `/etc/shadow` password field denotes a locked or non-password-authenticating account.
@@ -172,52 +269,83 @@ pub fn is_locked_hash(encoded_hash: &str) -> bool {
     encoded_hash.is_empty() || encoded_hash.starts_with('!') || encoded_hash.starts_with('*')
 }
 
-fn decode_b64_flexible(input: &str) -> Option<Vec<u8>> {
-    if input.is_empty() {
+fn parse_phc_u32(raw: &str) -> Option<u32> {
+    if raw.is_empty()
+        || !raw.bytes().all(|b| b.is_ascii_digit())
+        || (raw.len() > 1 && raw.starts_with('0'))
+    {
         return None;
     }
-    STANDARD_NO_PAD
-        .decode(input)
-        .or_else(|_| STANDARD.decode(input))
-        .ok()
+    raw.parse::<u32>().ok()
 }
 
-/// Verify `password` against an encoded `/etc/shadow` password field in constant time.
-/// Locked accounts (`"!"`, `"*"`, or `"!<hash>"`) and malformed hashes always return `false`.
+fn parse_argon2id_phc_params(params_part: &str) -> Option<(u32, u32, u32)> {
+    let mut items = params_part.split(',');
+    let (Some(m_kv), Some(t_kv), Some(p_kv), None) =
+        (items.next(), items.next(), items.next(), items.next())
+    else {
+        return None;
+    };
+    let m = parse_phc_u32(m_kv.strip_prefix("m=")?)?;
+    let t = parse_phc_u32(t_kv.strip_prefix("t=")?)?;
+    let p = parse_phc_u32(p_kv.strip_prefix("p=")?)?;
+    Some((m, t, p))
+}
+
+/// Verify `password` against an encoded `/etc/shadow` PHC Argon2id v19 hash in constant time.
+///
+/// Strictly enforces algorithm (`$argon2id$v=19$`), parameter bounds (`m in [47104..=262144]`,
+/// `t in [1..=10]`, `p in [1..=4]`, `output_len == 32`) **BEFORE** allocating Argon2 memory.
+/// Locked accounts (`"!"`, `"*"`, `"!<hash>"`, or `""`), legacy `$pbkdf2-sha256$` hashes,
+/// non-Argon2id hashes, and malformed strings always return `false`.
 pub fn verify_password(password: &str, encoded_hash: &str) -> bool {
-    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES || is_locked_hash(encoded_hash) {
+    if password.is_empty()
+        || password.len() > MAX_PASSWORD_BYTES
+        || is_locked_hash(encoded_hash)
+        || encoded_hash.len() > MAX_PHC_HASH_LEN
+    {
         return false;
     }
-    let Some(rest) = encoded_hash.strip_prefix("$pbkdf2-sha256$") else {
+    let Some(rest) = encoded_hash.strip_prefix("$argon2id$v=19$") else {
         return false;
     };
     let mut parts = rest.split('$');
-    let (Some(iter_part), Some(salt_part), Some(dk_part), None) =
+    let (Some(params_part), Some(salt_part), Some(dk_part), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
         return false;
     };
-    let Some(iter_str) = iter_part.strip_prefix("i=") else {
+    let Some((m_cost, t_cost, p_cost)) = parse_argon2id_phc_params(params_part) else {
         return false;
     };
-    let Ok(iterations) = iter_str.parse::<u32>() else {
-        return false;
-    };
-    if iterations == 0 || iterations > PBKDF2_MAX_ITERATIONS {
+    // Enforce strict parameter bounds BEFORE any allocation or base64 decoding.
+    if !valid_argon2_params(m_cost, t_cost, p_cost) {
         return false;
     }
-    let Some(salt) = decode_b64_flexible(salt_part) else {
-        return false;
-    };
-    let Some(expected_dk) = decode_b64_flexible(dk_part) else {
-        return false;
-    };
-    if salt.is_empty() || expected_dk.len() != PBKDF2_DK_LEN {
+    if salt_part.is_empty() || dk_part.is_empty() {
         return false;
     }
-    let mut actual_dk = [0u8; PBKDF2_DK_LEN];
-    pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations, &mut actual_dk);
-    constant_time_eq(&actual_dk, &expected_dk)
+    let Ok(salt) = STANDARD_NO_PAD.decode(salt_part) else {
+        return false;
+    };
+    let Ok(expected_dk) = STANDARD_NO_PAD.decode(dk_part) else {
+        return false;
+    };
+    if !(ARGON2_MIN_SALT_LEN..=ARGON2_MAX_SALT_LEN).contains(&salt.len())
+        || expected_dk.len() != ARGON2_OUTPUT_LEN
+    {
+        return false;
+    }
+    let mut actual_dk = [0u8; ARGON2_OUTPUT_LEN];
+    if !derive_argon2id(password.as_bytes(), &salt, m_cost, t_cost, p_cost, &mut actual_dk) {
+        actual_dk.fill(0);
+        std::hint::black_box(&actual_dk);
+        return false;
+    }
+    let ok = constant_time_eq(&actual_dk, &expected_dk);
+    actual_dk.fill(0);
+    std::hint::black_box(&actual_dk);
+    ok
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1096,7 +1224,7 @@ impl LocalAccountStore {
     }
 
     /// Authenticate `username` with `password` against local `/etc/shadow` (constant-time
-    /// PBKDF2-HMAC-SHA256) at host wall-clock time. Locked or expired accounts always fail with
+    /// Argon2id v19) at host wall-clock time. Locked or expired accounts always fail with
     /// `EACCES`.
     ///
     /// Prefer [`Self::authenticate_at`] with an explicit trusted Unix timestamp. On
@@ -2649,7 +2777,7 @@ nobody:*:18000:1:365:30:10:25000:\n";
             .authenticate_at(&fs, "bob", "bob-strong-passphrase", day_19090)
             .unwrap();
         store
-            .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19090)
+            .sudo_authenticate(&fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19090)
             .unwrap();
         store.sudo_revoke(bob_id.id, 1);
 
@@ -2664,7 +2792,7 @@ nobody:*:18000:1:365:30:10:25000:\n";
         );
         assert_eq!(
             store
-                .sudo_authenticate(&mut fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19091)
+                .sudo_authenticate(&fs, &bob_id, 1, Some("bob-strong-passphrase"), day_19091)
                 .unwrap_err()
                 .errno,
             Errno::EACCES
@@ -2705,7 +2833,7 @@ nobody:*:18000:1:365:30:10:25000:\n";
         );
         assert_eq!(
             store
-                .sudo_authenticate(&mut fs, &bob_id, 2, Some("bob-strong-passphrase"), day_20000)
+                .sudo_authenticate(&fs, &bob_id, 2, Some("bob-strong-passphrase"), day_20000)
                 .unwrap_err()
                 .errno,
             Errno::EACCES
@@ -2783,5 +2911,83 @@ nobody:*:18000:1:365:30:10:25000:\n";
                 .errno,
             Errno::EACCES
         );
+    }
+
+    #[test]
+    fn argon2id_phc_bounds_and_interoperability_enforced_before_allocation() {
+        use argon2::{PasswordHash, PasswordVerifier};
+
+        let salt = [0x42u8; 16];
+        let encoded = hash_password("correct horse battery staple", salt);
+        assert!(encoded.starts_with("$argon2id$v=19$m=65536,t=3,p=1$"));
+        assert!(verify_password("correct horse battery staple", &encoded));
+        assert!(!verify_password("wrong horse battery staple", &encoded));
+
+        // Verify emitted PHC string parses & verifies with RustCrypto `argon2::PasswordHash`.
+        let parsed = PasswordHash::new(&encoded).expect("valid PHC Argon2id string");
+        argon2::Argon2::default()
+            .verify_password(b"correct horse battery staple", &parsed)
+            .expect("argon2 crate PasswordVerifier matches our PHC hash");
+
+        // Boundary parameters: lower bound (m=47104, t=1, p=1) and upper p bound (m=47104, t=1, p=4) succeed!
+        let min_hash =
+            hash_password_with_params("boundary-pass-min", &salt, ARGON2_MIN_M_COST, 1, 1)
+                .expect("min bounds valid");
+        assert!(min_hash.starts_with("$argon2id$v=19$m=47104,t=1,p=1$"));
+        assert!(verify_password("boundary-pass-min", &min_hash));
+
+        let p4_hash =
+            hash_password_with_params("boundary-pass-p4", &salt, ARGON2_MIN_M_COST, 1, 4)
+                .expect("p=4 valid");
+        assert!(verify_password("boundary-pass-p4", &p4_hash));
+
+        // Out-of-bounds parameter rejection on hash_password_with_params:
+        assert!(hash_password_with_params("p", &salt, ARGON2_MIN_M_COST - 1, 1, 1).is_err());
+        assert!(hash_password_with_params("p", &salt, ARGON2_MAX_M_COST + 1, 1, 1).is_err());
+        assert!(hash_password_with_params("p", &salt, 65_536, 0, 1).is_err());
+        assert!(hash_password_with_params("p", &salt, 65_536, ARGON2_MAX_T_COST + 1, 1).is_err());
+        assert!(hash_password_with_params("p", &salt, 65_536, 1, 0).is_err());
+        assert!(hash_password_with_params("p", &salt, 65_536, 1, ARGON2_MAX_P_COST + 1).is_err());
+        assert!(hash_password_with_params("p", &[0x11; 15], 65_536, 1, 1).is_err());
+
+        // Out-of-bounds / downgraded / DoS PHC strings MUST return false immediately (before allocation!):
+        let b64_salt = STANDARD_NO_PAD.encode(salt);
+        let b64_hash = STANDARD_NO_PAD.encode([0x55u8; 32]);
+        let b64_short_hash = STANDARD_NO_PAD.encode([0x55u8; 16]);
+        let b64_long_hash = STANDARD_NO_PAD.encode([0x55u8; 64]);
+        let b64_short_salt = STANDARD_NO_PAD.encode([0x11u8; 8]);
+        for rejected in [
+            // m below floor (downgrade) and above ceiling (OOM DoS — 4 GiB would OOM if allocated!)
+            format!("$argon2id$v=19$m=47103,t=3,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=19$m=1024,t=1,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=19$m=262145,t=1,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=19$m=4194304,t=1,p=1${b64_salt}${b64_hash}"),
+            // t out of range
+            format!("$argon2id$v=19$m=65536,t=0,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=19$m=65536,t=11,p=1${b64_salt}${b64_hash}"),
+            // p out of range
+            format!("$argon2id$v=19$m=65536,t=1,p=0${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=19$m=65536,t=1,p=5${b64_salt}${b64_hash}"),
+            // wrong output length or salt length
+            format!("$argon2id$v=19$m=65536,t=1,p=1${b64_salt}${b64_short_hash}"),
+            format!("$argon2id$v=19$m=65536,t=1,p=1${b64_salt}${b64_long_hash}"),
+            format!("$argon2id$v=19$m=65536,t=1,p=1${b64_short_salt}${b64_hash}"),
+            // wrong algorithm or version or padded base64 or legacy PBKDF2
+            format!("$argon2i$v=19$m=65536,t=3,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2d$v=19$m=65536,t=3,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=16$m=65536,t=3,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$m=65536,t=3,p=1${b64_salt}${b64_hash}"),
+            format!("$argon2id$v=19$m=65536,t=3,p=1${b64_salt}==${b64_hash}="),
+            format!("$pbkdf2-sha256$i=100000${b64_salt}${b64_hash}"),
+            "!".to_string(),
+            "*".to_string(),
+            "".to_string(),
+            format!("!{encoded}"),
+        ] {
+            assert!(
+                !verify_password("correct horse battery staple", &rejected),
+                "expected rejection for {rejected}"
+            );
+        }
     }
 }

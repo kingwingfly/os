@@ -1078,6 +1078,16 @@ fn run(
         | Call::Discard { .. }
         | Call::Fchmod { .. }
         | Call::Ioctl { .. }) => {
+            let fchmod_target = match &call {
+                Call::Fchmod { fd, .. } => sid.and_then(|s| db.fd(s, fd.number())).map(|f| {
+                    let path = f
+                        .device
+                        .clone()
+                        .or_else(|| (!f.path.is_empty()).then(|| f.path.clone()));
+                    (f.ino, path)
+                }),
+                _ => None,
+            };
             let chmod_fd = match &call {
                 Call::Fchmod { fd, .. } if session.fd_epoch.is_some() => Some(fd.number()),
                 _ => None,
@@ -1096,6 +1106,9 @@ fn run(
                 session.fs_auth(),
                 call,
             )?;
+            if let Some((ino, path)) = fchmod_target {
+                crate::dev::snd::notify_acl_changed_for_target(db, ino, path.as_deref());
+            }
             if let Some(fd) = chmod_fd {
                 let ino = db
                     .fd(sid.ok_or(Errno::EBADF)?, fd)
@@ -1120,7 +1133,32 @@ fn run(
             }
             Ok(value)
         }
-        call => kernel::call(db, process, call),
+        call => {
+            let is_rename = matches!(&call, Call::Rename { .. });
+            let acl_target = match &call {
+                Call::Chmod { path, .. } => Some((path.clone(), true)),
+                Call::Chown { path, nofollow, .. }
+                | Call::Setxattr { path, nofollow, .. }
+                | Call::Removexattr { path, nofollow, .. } => Some((path.clone(), !*nofollow)),
+                _ => None,
+            }
+            .map(|(path, follow)| {
+                let resolved = kernel::namei(db, &process.cred, &path, follow).ok();
+                let ino = resolved
+                    .as_ref()
+                    .and_then(|name| name.node.as_ref().map(|n| n.ino))
+                    .or_else(|| db.node(&path).map(|n| n.ino));
+                let canonical = resolved.map(|name| name.path).unwrap_or(path);
+                (ino, canonical)
+            });
+            let out = kernel::call(db, process, call)?;
+            if let Some((ino, canonical)) = acl_target {
+                crate::dev::snd::notify_acl_changed_for_target(db, ino, Some(&canonical));
+            } else if is_rename {
+                crate::dev::snd::reconcile_acl_fingerprints(db);
+            }
+            Ok(out)
+        }
     }
 }
 
@@ -1330,13 +1368,16 @@ struct Asked {
 
 /// What a networked request was decided to be, before Realtime is asked.
 enum Plan {
-    /// Send the sound a descriptor writes.
-    Publish,
-    /// Hear a sound: its speaker's session and track, and what it is.
+    /// Send the sound a descriptor writes, with mandatory RFC 9605 SFrame `0x0005` metadata.
+    Publish {
+        sframe: crate::dev::snd::SFrameMeta,
+    },
+    /// Hear a sound: its speaker's session, track, pinned SFrame metadata, and what it is.
     Listen {
         speaker: String,
         track: String,
         version: String,
+        sframe: crate::dev::snd::SFrameMeta,
         /// The session listening, which alone answers.
         sid: String,
     },
@@ -1403,17 +1444,19 @@ async fn networked(
                 Ok(match (op, rdev.as_str()) {
                     (abi::SND_PUBLISH, "snd") => {
                         dev::snd::may_publish(&request)?;
-                        Plan::Publish
+                        let sframe = dev::snd::parse_sframe_meta(&arg, &request.device.name)?;
+                        Plan::Publish { sframe }
                     }
                     (abi::SND_LISTEN, "snd") => {
                         if request.flags & abi::O_ACCMODE == abi::O_WRONLY {
                             return Err(Errno::EBADF.into());
                         }
-                        let (speaker, track) = dev::snd::heard(&request.device)?;
+                        let (speaker, track, sframe) = dev::snd::heard(&request.device)?;
                         Plan::Listen {
                             speaker,
                             track,
                             version: dev::version(&request.device),
+                            sframe,
                             sid: sid.clone(),
                         }
                     }
@@ -1443,7 +1486,7 @@ async fn networked(
     }?;
     let unreached = |why: String| Error::because(Errno::EIO, why);
     match decided {
-        Plan::Publish => {
+        Plan::Publish { sframe } => {
             let mid = arg["mid"].as_str().unwrap_or_default().to_string();
             let (session, answer) = realtime::publish(env, &sdp(&arg)?, &mid)
                 .await
@@ -1452,8 +1495,9 @@ async fn networked(
                 let made = (|| {
                     let acting = asker.of(db)?;
                     let sid = acting.sid.clone().ok_or(Errno::EBADF)?;
-                    let request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
-                    dev::snd::published(db, &request, &session)
+                    let mut request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
+                    request.ns = asker.namespace();
+                    dev::snd::published(db, &request, acting.process.cred.id, &session, sframe)
                 })();
                 let commit = made.is_ok();
                 (made, commit)
@@ -1467,6 +1511,7 @@ async fn networked(
             speaker,
             track,
             version,
+            sframe,
             sid,
         } => {
             let (session, offer) = realtime::pull(env, &speaker, &track)
@@ -1482,7 +1527,12 @@ async fn networked(
                 ((), true)
             })
             .map_err(io)?;
-            Ok(json!({ "session": session, "sdp": offer, "version": version }))
+            Ok(json!({
+                "session": session,
+                "sdp": offer,
+                "version": version,
+                "sframe": sframe,
+            }))
         }
         Plan::Answer { session } => {
             realtime::answer(env, &session, &sdp(&arg)?)
@@ -1786,5 +1836,257 @@ mod tests {
         )
         .expect("delegated recording open in OS Login home");
         assert!(opened["fd"].as_u64().is_some());
+    }
+
+    #[test]
+    fn b2_sys_run_permission_hooks_catch_symlinks_parent_dirs_and_fchmod() {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut db = Db::test_authority();
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        db.set_node("/dev", &Node::directory(0, 0, 0o755));
+        db.set_node("/dev/snd", &Node::directory(0, 0, 0o755));
+        db.set_node("/tmp", &Node::directory(0, 0, 0o1777));
+        db.set_node("/tmp/unrelated", &Node::file(1001, 1001, 0o644, String::new(), 0));
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        crate::test_sql::user(&mut db, 1002, "bob");
+
+        let mut snd_node = Node::file(1001, 1001, 0o666, String::new(), 0);
+        snd_node.file = None;
+        snd_node.rdev = Some("snd".into());
+        db.set_node("/dev/snd/alice", &snd_node);
+        let dev = crate::db::Device {
+            name: "/dev/snd/alice".into(),
+            owner: 1001,
+            path: String::new(),
+            media: None,
+        };
+        db.set_device(&dev, 100);
+        let meta = crate::dev::snd::SFrameMeta {
+            stream_id: "/dev/snd/alice#s1".into(),
+            ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(vec![0x22; crate::dev::snd::ML_DSA_87_PK_LEN]),
+            key_epoch: 0,
+            required_key_epoch: 0,
+            sframe_suite: crate::dev::snd::SFRAME_SUITE_AES_256_GCM_SHA512_128.into(),
+        };
+        let (_, alice_tok) = auth::issue(&mut db, None, 1001);
+        let (_, bob_tok) = auth::issue(&mut db, None, 1002);
+        let (_, root_tok) = auth::issue(&mut db, None, 0);
+        let mk_session = |tok: &str| Session {
+            page_target: None,
+            fd_epoch: None,
+            key: Some(auth::token_hash(tok)),
+            guest: None,
+            sudo: false,
+            umask: Some(0o022),
+            pid: None,
+            token: None,
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        let alice_sess = mk_session(&alice_tok);
+        let bob_sess = mk_session(&bob_tok);
+        let root_sess = mk_session(&root_tok);
+        let alice_act = alice_sess.of(&mut db).unwrap();
+        let bob_act = bob_sess.of(&mut db).unwrap();
+        let root_act = root_sess.of(&mut db).unwrap();
+
+        let pub_req = crate::dev::Request {
+            device: dev,
+            node: db.node("/dev/snd/alice").unwrap(),
+            sid: alice_act.sid.clone().unwrap(),
+            fd: 3,
+            flags: abi::O_WRONLY,
+            ns: alice_sess.namespace(),
+            credential: None,
+            fs_auth: None,
+        };
+        crate::dev::snd::published(&mut db, &pub_req, 1001, "cf-1", meta).unwrap();
+        let _ = crate::db::take_told();
+
+        // Symlink alias to `/dev/snd/alice` and `/dev/snd`.
+        db.set_node("/tmp/alias-alice", &Node::symlink(1001, 1001, "/dev/snd/alice"));
+        db.set_node("/tmp/alias-snd", &Node::symlink(0, 0, "/dev/snd"));
+
+        let req_epoch = |db: &Db| {
+            crate::dev::snd::sframe_meta(&db.device("/dev/snd/alice").unwrap())
+                .unwrap()
+                .required_key_epoch
+        };
+
+        // Unrelated chmod does not bump required_key_epoch.
+        run(
+            &mut db,
+            &alice_sess,
+            &alice_act,
+            Call::Chmod { path: "/tmp/unrelated".into(), mode: 0o600 },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 0);
+
+        // Unauthorized chmod (bob on alice's sound via symlink) fails and does NOT bump.
+        assert!(
+            run(
+                &mut db,
+                &bob_sess,
+                &bob_act,
+                Call::Chmod { path: "/tmp/alias-alice".into(), mode: 0o600 },
+            )
+            .is_err()
+        );
+        assert_eq!(req_epoch(&db), 0);
+
+        // Chmod through symlink alias bumps required_key_epoch -> 1 (reflected in sframe_sync & read)!
+        run(
+            &mut db,
+            &alice_sess,
+            &alice_act,
+            Call::Chmod { path: "/tmp/alias-alice".into(), mode: 0o640 },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 1);
+        let sync = crate::dev::snd::sync_streams_for_socket(
+            &db,
+            Some(1001),
+            alice_act.sid.as_deref(),
+            Some(&alice_sess.namespace()),
+        );
+        assert_eq!(sync.len(), 1);
+        assert_eq!(sync[0]["required_key_epoch"], 1);
+
+        // Setxattr & Removexattr (POSIX ACL) through symlink alias bump required_key_epoch -> 2 -> 3.
+        let acl_json = serde_json::to_vec(&json!({
+            "user": 6,
+            "group": 0,
+            "other": 0,
+            "mask": 4,
+            "users": { "1002": 4 },
+            "groups": {},
+        }))
+        .unwrap();
+        run(
+            &mut db,
+            &alice_sess,
+            &alice_act,
+            Call::Setxattr {
+                path: "/tmp/alias-alice".into(),
+                name: "system.posix_acl_access".into(),
+                value: acl_json.into(),
+                flags: 0,
+                nofollow: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 2);
+        run(
+            &mut db,
+            &alice_sess,
+            &alice_act,
+            Call::Removexattr {
+                path: "/tmp/alias-alice".into(),
+                name: "system.posix_acl_access".into(),
+                nofollow: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 3);
+
+        // lchown (nofollow: true) on the symlink itself does NOT touch the device inode -> stays 3.
+        run(
+            &mut db,
+            &root_sess,
+            &root_act,
+            Call::Chown { path: "/tmp/alias-alice".into(), uid: Some(1001), gid: None, nofollow: true },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 3);
+
+        // chown (nofollow: false) through the symlink DOES bump -> 4.
+        run(
+            &mut db,
+            &root_sess,
+            &root_act,
+            Call::Chown { path: "/tmp/alias-alice".into(), uid: Some(1001), gid: Some(1001), nofollow: false },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 4);
+
+        // Tightening parent dir `/dev/snd` via symlink bumps -> 5; `/dev` -> 6; `/` -> 7.
+        for (dir_path, expected) in [("/tmp/alias-snd", 5), ("/dev", 6), ("/", 7)] {
+            run(
+                &mut db,
+                &root_sess,
+                &root_act,
+                Call::Chmod { path: dir_path.into(), mode: 0o711 },
+            )
+            .unwrap();
+            assert_eq!(req_epoch(&db), expected, "parent chmod on {dir_path}");
+        }
+
+        // Restore `/`, `/dev`, `/dev/snd` search bits for opening fd tests (8, 9, 10).
+        for dir_path in ["/", "/dev", "/dev/snd"] {
+            run(
+                &mut db,
+                &root_sess,
+                &root_act,
+                Call::Chmod { path: dir_path.into(), mode: 0o755 },
+            )
+            .unwrap();
+        }
+        assert_eq!(req_epoch(&db), 10);
+
+        // fchmod on open device fd bumps -> 11.
+        let dev_open = run(
+            &mut db,
+            &alice_sess,
+            &alice_act,
+            Call::Open {
+                path: "/dev/snd/alice".into(),
+                flags: abi::O_RDONLY,
+                mode: 0,
+                size: None,
+                sha256: None,
+                version: None,
+            },
+        )
+        .unwrap();
+        let dev_fd = dev_open["fd"].as_u64().unwrap() as u32;
+        run(
+            &mut db,
+            &alice_sess,
+            &alice_act,
+            Call::Fchmod { fd: abi::FdRef::from(dev_fd), mode: 0o600 },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 11);
+
+        // fchmod on open parent directory `/dev/snd` fd bumps -> 12.
+        let dir_open = run(
+            &mut db,
+            &root_sess,
+            &root_act,
+            Call::Open {
+                path: "/dev/snd".into(),
+                flags: abi::O_RDONLY | abi::O_DIRECTORY,
+                mode: 0,
+                size: None,
+                sha256: None,
+                version: None,
+            },
+        )
+        .unwrap();
+        let dir_fd = dir_open["fd"].as_u64().unwrap() as u32;
+        run(
+            &mut db,
+            &root_sess,
+            &root_act,
+            Call::Fchmod { fd: abi::FdRef::from(dir_fd), mode: 0o700 },
+        )
+        .unwrap();
+        assert_eq!(req_epoch(&db), 12);
+        // No pending fingerprint drift after sys.rs updated acl_fingerprint in-place.
+        assert!(crate::dev::snd::reconcile_acl_fingerprints(&mut db).is_empty());
     }
 }

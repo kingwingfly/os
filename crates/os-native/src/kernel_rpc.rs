@@ -200,7 +200,7 @@ pub struct LoadedImage {
     pub resolved_path: String,
     pub argv: Vec<String>,
     pub env: Vec<String>,
-    pub raw_sha256: String,
+    pub raw_sha384: String,
     pub wasm_bytes: Vec<u8>,
     pub is_rv1: bool,
     pub memory_limit_bytes: Option<u64>,

@@ -107,7 +107,7 @@ export async function loadLocal(pin) {
 
 let localCompilation = Promise.resolve();
 
-const TRANSFORM_CACHE_DB = 'os-wasm-transform-cache-v1';
+const TRANSFORM_CACHE_DB = 'os-wasm-transform-cache-v2';
 const TRANSFORM_CACHE_STORE = 'modules';
 let transformDbPromise = null;
 
@@ -164,8 +164,8 @@ async function writeTransformCache(key, bytes) {
   } catch { /* best-effort cache */ }
 }
 
-async function sha256Hex(bytes) {
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
+async function sha384Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-384', bytes);
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
@@ -180,13 +180,13 @@ async function tryLoadPretransformedAsset(assetPath) {
   const manifest = buildTransformedManifest();
   if (!manifest || manifest.format !== LOCAL_FORMAT || !manifest.digests) return null;
   const expected = manifest.digests[assetPath];
-  if (typeof expected !== 'string' || !/^[0-9a-f]{64}$/i.test(expected)) return null;
+  if (typeof expected !== 'string' || !/^[0-9a-f]{96}$/i.test(expected)) return null;
   try {
     const response = await fetch(`${assetPath}.rv1`);
     if (!response.ok) return null;
     const transformed = new Uint8Array(await response.arrayBuffer());
     const [actual, module, header] = await Promise.all([
-      sha256Hex(transformed),
+      sha384Hex(transformed),
       WebAssembly.compile(transformed),
       heading(transformed),
     ]);
@@ -240,7 +240,7 @@ async function compileLocal(bytes, knownDigest = null) {
     let transformed = null;
     if (globalThis.crypto?.subtle) {
       try {
-        const digest = knownDigest ?? await sha256Hex(bytes);
+        const digest = knownDigest ?? await sha384Hex(bytes);
         cacheKey = `${LOCAL_FORMAT}:${digest}`;
         transformed = await readTransformCache(cacheKey);
       } catch {

@@ -1,16 +1,16 @@
 // Browser OPFS immutable `COWP` packs + IndexedDB `{durability: "strict"}` HeadStore + Web Locks
 // (`os-vol:<uuid>`, `os-cowfs-gc`) host adapter for `os-cowfs` (contract §2.5, §2.12, §2.15, #77).
 //
-// Zero portable filesystem policy lives here: all CoW B+tree SHA-256 verification, POSIX modes/
+// Zero portable filesystem policy lives here: all CoW B+tree SHA-384 verification, POSIX modes/
 // ACLs/xattrs, `DIR_INDEX` paging, `ORPHAN_ITEM` reaping, `FICLONE`, `32 MiB` arena accounting,
 // GC reachability, and `cowfsck` execute in Rust (`os-cowtree` + `os-cowfs`).
 
-export const COWFS_FORMAT_VERSION = 1;
+export const COWFS_FORMAT_VERSION = 2;
 export const PACK_MAX_BYTES = 8 * 1024 * 1024;
 const DEFAULT_DB_NAME = 'os-cowfs-v1';
 const PACKS_DIR_ROOT = ['os-cowfs', 'packs'];
 const DEFAULT_GRACE_WINDOW_SECS = 600;
-const IDB_SCHEMA_VERSION = 2;
+const IDB_SCHEMA_VERSION = 3;
 
 const errnoError = (errno, message = errno) => Object.assign(new Error(message), { errno });
 
@@ -40,15 +40,11 @@ function bytesToHex(bytes) {
   return out;
 }
 
-function hexToBytes(hex) {
-  if (typeof hex !== 'string' || hex.length % 2 !== 0) {
-    throw errnoError('EINVAL', 'invalid hex digest');
+function requireSha384Hex(hex) {
+  if (typeof hex !== 'string' || !/^[0-9a-f]{96}$/.test(hex)) {
+    throw errnoError('EINVAL', 'invalid SHA-384 hex digest');
   }
-  const out = new Uint8Array(hex.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
+  return hex;
 }
 
 function digestArrayToHex(arr) {
@@ -56,13 +52,13 @@ function digestArrayToHex(arr) {
   return bytesToHex(arr instanceof Uint8Array ? arr : Uint8Array.from(arr));
 }
 
-async function sha256Hex(bytes) {
+async function sha384Hex(bytes) {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle || typeof subtle.digest !== 'function') {
-    throw errnoError('EOPNOTSUPP', 'WebCrypto SHA-256 is unavailable');
+    throw errnoError('EOPNOTSUPP', 'WebCrypto SHA-384 is unavailable');
   }
   const input = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
-  const digest = await subtle.digest('SHA-256', input);
+  const digest = await subtle.digest('SHA-384', input);
   return bytesToHex(new Uint8Array(digest));
 }
 
@@ -245,7 +241,7 @@ export function createCowfsStore(options = {}) {
 
   async function getDbKey() {
     if (!dbKeyPromise) {
-      dbKeyPromise = sha256Hex(new TextEncoder().encode(`os-cowfs-db-v1:${dbName}`)).catch(err => {
+      dbKeyPromise = sha384Hex(new TextEncoder().encode(`os-cowfs-db-v2:${dbName}`)).catch(err => {
         dbKeyPromise = null;
         throw err;
       });
@@ -864,7 +860,7 @@ export function createCowfsStore(options = {}) {
       incarnation: cur.incarnation,
       fence: cur.fence,
       epoch: cur.epoch + 1,
-      root: [...hexToBytes(meta.newRoot)],
+      root: requireSha384Hex(meta.newRoot),
       parent_volume: cur.parent_volume ?? null,
       ephemeral_if_unmodified: false,
       modified: true,
@@ -1003,7 +999,7 @@ export function createCowfsStore(options = {}) {
         incarnation: cur.incarnation,
         fence: cur.fence,
         epoch: cur.epoch + 1,
-        root: [...hexToBytes(meta.newRoot)],
+        root: requireSha384Hex(meta.newRoot),
         parent_volume: cur.parent_volume ?? null,
         ephemeral_if_unmodified: false,
         modified: true,
@@ -1021,7 +1017,7 @@ export function createCowfsStore(options = {}) {
         incarnation: 1,
         fence: 1,
         epoch: 0,
-        root: [...hexToBytes(meta.newRoot)],
+        root: requireSha384Hex(meta.newRoot),
         parent_volume: null,
         ephemeral_if_unmodified: false,
         modified: true,
@@ -1575,7 +1571,7 @@ export function createCowfsStore(options = {}) {
       const existingFile = await existingHandle.getFile();
       if (existingFile.size !== expectedLen) return false;
       const existingBytes = new Uint8Array(await existingFile.arrayBuffer());
-      return (await sha256Hex(existingBytes)) === packId;
+      return (await sha384Hex(existingBytes)) === packId;
     } catch {
       return false;
     }
@@ -1642,8 +1638,8 @@ export function createCowfsStore(options = {}) {
     if (raw.byteLength > PACK_MAX_BYTES) {
       throw errnoError('EFBIG', 'pack exceeds 8 MiB limit');
     }
-    if ((await sha256Hex(raw)) !== packId) {
-      throw errnoError('EINVAL', 'pack bytes do not match packId SHA-256');
+    if ((await sha384Hex(raw)) !== packId) {
+      throw errnoError('EINVAL', 'pack bytes do not match packId SHA-384');
     }
     if (hooks.onWritePack) {
       await hooks.onWritePack(packId, raw);
@@ -1653,7 +1649,7 @@ export function createCowfsStore(options = {}) {
     const dir = await getPacksDir();
     const filename = `${packId}.pack`;
 
-    // Fast path: verify full SHA-256 (never length alone!) before skipping rewrite.
+    // Fast path: verify full SHA-384 (never length alone!) before skipping rewrite.
     if (await existingPackVerified(dir, filename, packId, raw.byteLength)) {
       return {
         pack_id: packId,

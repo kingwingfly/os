@@ -101,7 +101,22 @@ pub struct CloudAccountSummary {
     pub context: Option<abi::sysroot::CloudContextResponse>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_pref: Option<abi::sysroot::CloudBootPref>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
+    #[serde(default)]
+    pub keyless: bool,
+    #[serde(default)]
+    pub vault_unlocked: bool,
+    #[serde(default)]
+    pub strict_volatile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_status_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_status_code: Option<String>,
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountPortalAction {
@@ -117,7 +132,38 @@ pub enum AccountPortalAction {
         #[serde(default)]
         tab: Option<String>,
     },
+    CreateSaKey {
+        org_slug: String,
+        sa_id: String,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        expires_at: Option<u64>,
+    },
+    FinalizeSaKey {
+        key_request_id: String,
+        committed: bool,
+        kid: String,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    VaultAction {
+        op: String,
+        #[serde(default)]
+        enabled: Option<bool>,
+        #[serde(default)]
+        password: Option<String>,
+        #[serde(default)]
+        new_password: Option<String>,
+        #[serde(default)]
+        recovery_key: Option<String>,
+        #[serde(default)]
+        username: Option<String>,
+        #[serde(default)]
+        user_id: Option<String>,
+    },
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountPortalOutcome {
@@ -130,6 +176,12 @@ pub enum AccountPortalOutcome {
     ActionDone {
         #[serde(default)]
         notice: Option<String>,
+    },
+    SaKeyGenerated {
+        key_request_id: String,
+        kid: String,
+        public_jwk_json: String,
+        kem_public_key_b64: String,
     },
     Canceled {
         errno: Errno,
@@ -173,6 +225,7 @@ pub enum PortalKind {
     Account,
     Desktop,
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "portal", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortalRequest {
@@ -195,12 +248,14 @@ impl PortalRequest {
                 action: MountConsentAction::Capabilities {}
             } | Self::Account {
                 action: AccountPortalAction::Status {}
+                    | AccountPortalAction::FinalizeSaKey { .. }
             } | Self::Desktop {
                 action: DesktopPortalAction::GetPreferences {}
             }
         )
     }
 }
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "portal", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PortalResponse {

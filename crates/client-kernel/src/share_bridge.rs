@@ -95,13 +95,42 @@ impl Kernel {
         port: JsValue,
     ) -> Result<(), JsValue> {
         #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Header {
             export_id: String,
             session: String,
             ticket: String,
             transport: TransportKind,
+            #[serde(default)]
+            expected_peer_uid: Option<u32>,
+            #[serde(default)]
+            expected_mounter_id: Option<String>,
+            #[serde(default)]
+            expected_peer_user: Option<String>,
+            #[serde(default)]
+            peer_key_id_hex: Option<String>,
+            #[serde(default)]
+            auth_mode: Option<export_bridge::PeerAuthMode>,
+            #[serde(default)]
+            pinned_uid: Option<u32>,
+            #[serde(default)]
+            sas_fingerprint: Option<String>,
+            #[serde(default)]
+            sas_confirmed_uid: Option<u32>,
         }
         let h: Header = serde_json::from_str(&header).map_err(|_| map_errno(Errno::EINVAL))?;
+        let authenticated_peer = export_bridge::AuthenticatedPeerBinding {
+            expected_peer_uid: h.expected_peer_uid.ok_or_else(|| map_errno(Errno::EACCES))?,
+            expected_mounter_id: h
+                .expected_mounter_id
+                .ok_or_else(|| map_errno(Errno::EACCES))?,
+            expected_peer_user: h.expected_peer_user,
+            peer_key_id_hex: h.peer_key_id_hex.ok_or_else(|| map_errno(Errno::EACCES))?,
+            auth_mode: h.auth_mode.ok_or_else(|| map_errno(Errno::EACCES))?,
+            pinned_uid: h.pinned_uid,
+            sas_fingerprint: h.sas_fingerprint,
+            sas_confirmed_uid: h.sas_confirmed_uid,
+        };
         let proxy = self.mount_page_proxy(&session_id)?;
         let (_, relay) = cloudfs::installed("exportRelayCall").map_err(map_errno)?;
         let (_, socket) = cloudfs::installed("mountSocketOp").map_err(map_errno)?;
@@ -113,6 +142,7 @@ impl Kernel {
                     session: h.session,
                     ticket: h.ticket,
                     transport: h.transport,
+                    authenticated_peer,
                     port,
                 },
                 &relay,

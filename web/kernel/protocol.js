@@ -191,3 +191,14 @@ export async function hostAdapterHello(versions = [VERSION], boundary = 'host-ad
 export async function kernelCall(type, args, transfer) {
   return kernelPort().request(type, args, transfer);
 }
+
+// Vault custody RPCs: the 96-byte UserSecretBundle is generated, unwrapped, verified, and
+// reload-wrapped strictly inside the dedicated client-kernel Worker (`web/kernel/vault-host.js`).
+// Plaintext vault seeds NEVER cross to or from the main page (Codex H4).
+export async function vaultStatus(port = kernelPort()) {
+  return port.request('vault_status', {});
+}
+
+export async function vaultLock(port = kernelPort()) {
+  return port.request('vault_lock', {});
+}

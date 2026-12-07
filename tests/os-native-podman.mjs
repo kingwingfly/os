@@ -150,12 +150,19 @@ function cleanup() {
 
 async function main() {
   console.log("[NAT-06] 1. Staging and building FROM scratch OCI image offline via xtask container...");
+  let trustPath = process.env.OS_NATIVE_TEST_TRUST;
+  if (!trustPath) {
+    trustPath = path.join(workDir, "external-trust.json");
+    fs.copyFileSync(path.join(BUNDLE_DIR, "publisher.json"), trustPath);
+  }
   execFileSync(
     XTASK_BIN,
     [
       "container",
       "--bundle",
       BUNDLE_DIR,
+      "--trust",
+      trustPath,
       "--out",
       stageDir,
       "--bin",

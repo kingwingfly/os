@@ -28,6 +28,7 @@ pub mod sandbox;
 pub mod seat_proto;
 pub mod seat_server;
 pub mod signals;
+pub mod tls;
 pub mod wasi_host;
 
 pub use attach_cli::{SeatClient, send_control_request};

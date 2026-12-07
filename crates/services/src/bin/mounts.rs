@@ -27,7 +27,7 @@ use abi::export_ctl::{
 use os_gui_proto::{
     ClientEvent, ClientReq, DocumentSource, MOUNTS_BUNDLE, MountConsentAction, PortalRequest,
     PortalResponse, Rect, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole, SurfaceSpec,
-    TransferItem, frame, sha256_hex, take_frame,
+    TransferItem, frame, sha384_hex, take_frame,
 };
 use abi::mount_ctl::{
     MountErrorKind, MountRequest, MountResponse, SYSTEM_MOUNT_SOCK, decode_frame, encode_frame,
@@ -1538,7 +1538,7 @@ fn run() -> Result<(), Errno> {
         eprintln!("mounts: failed to read {MOUNTS_BUNDLE}: {e}");
         os_posix::errno_of(&e).unwrap_or(Errno::ENOENT)
     })?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
@@ -1556,7 +1556,7 @@ fn run() -> Result<(), Errno> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: MOUNTS_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: "Mounts".into(),
             rect: Rect {

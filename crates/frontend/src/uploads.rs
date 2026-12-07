@@ -1,19 +1,19 @@
 //! What `web/upload.mjs` and `web/gui/media-broker.js` need from Rust as `window.osUploads`:
-//! the chunk size, max file size, and SHA-256 hashing of files read slice by slice.
+//! the chunk size, max file size, and SHA-384 hashing of files read slice by slice.
 
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use wasm_bindgen::{JsValue, closure::Closure};
 
 fn hex(digest: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A hasher as a JavaScript object: `update(bytes)`, then `hex()`, which finishes it.
+/// A SHA-384 hasher as a JavaScript object: `update(bytes)`, then `hex()`, which finishes it.
 fn hasher() -> js_sys::Object {
-    let state = Rc::new(RefCell::new(Some(Sha256::new())));
+    let state = Rc::new(RefCell::new(Some(Sha384::new())));
     let update = {
         let state = state.clone();
         Closure::<dyn Fn(js_sys::Uint8Array)>::new(move |bytes: js_sys::Uint8Array| {
@@ -37,13 +37,13 @@ fn hasher() -> js_sys::Object {
 
 /// Make `window.osUploads`.
 pub fn register() {
-    let digest =
+    let digest384 =
         Closure::<dyn Fn(js_sys::Uint8Array) -> String>::new(|bytes: js_sys::Uint8Array| {
-            hex(&Sha256::digest(bytes.to_vec()))
+            hex(&Sha384::digest(bytes.to_vec()))
         });
     let new_hasher = Closure::<dyn Fn() -> js_sys::Object>::new(hasher);
     let api = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&api, &"sha256".into(), &digest.into_js_value());
+    let _ = js_sys::Reflect::set(&api, &"sha384".into(), &digest384.into_js_value());
     let _ = js_sys::Reflect::set(&api, &"hasher".into(), &new_hasher.into_js_value());
     let _ = js_sys::Reflect::set(
         &api,
@@ -67,8 +67,8 @@ mod tests {
     #[test]
     fn digests_are_lowercase_hex() {
         assert_eq!(
-            hex(&Sha256::digest(b"abc")),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            hex(&Sha384::digest(b"abc")),
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
         );
     }
 }

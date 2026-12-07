@@ -8,6 +8,8 @@ import { createHostMediaBroker } from './media-broker.js';
 import { inspectFaststart } from '../faststart.mjs';
 import { uploadFile, Cancelled } from '../upload.mjs';
 import { savedSourceStore } from '../kernel/source-registry.js';
+import { isStrictVolatileMode } from '../pqc-auth-client.js';
+import { dismissOneTimeSecretDialogs } from '../pqc-bootstrap-modal.js';
 
 const FILES_SAVED_KEY = 'os-files';
 const SEAT_ID = 'seat0';
@@ -49,7 +51,16 @@ async function faststartWarning(file) {
 
 const $ = id => document.getElementById(id);
 
-export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudSignIn, onCloudSignOut } = {}) {
+export function installDesktopCompatBridge({
+  onSessionEnded,
+  onChanged,
+  onCloudSignIn,
+  onCloudSignOut,
+  onCreateSaKey,
+  onFinalizeSaKey,
+  onVaultAction,
+  onLoginChanged,
+} = {}) {
   let callbacks = {};
   let port = null;
   let adapter = null;
@@ -567,9 +578,10 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
   }
 
   async function gatherAccountPortalState(cloudOverride = null) {
-    const [boot, cloudRaw] = await Promise.all([
+    const [boot, cloudRaw, vaultRaw] = await Promise.all([
       kernelCall('boot_status').catch(() => null),
       cloudOverride ? Promise.resolve(cloudOverride) : kernelCall('cloud_status').catch(() => null),
+      kernelCall('vault_status').catch(() => null),
     ]);
     const acct = boot?.account ?? {};
     const root = boot?.mounted_root ?? {};
@@ -587,16 +599,45 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
     const rawScope = cloudRaw?.scope ?? {};
     const signedIn = Boolean(cloudRaw?.signed_in);
     let context = null;
+    let authStatus = null;
+    let vaultStatusError = null;
+    let vaultStatusCode = null;
     if (signedIn) {
-      try {
-        const res = await fetch('/api/cloud/context');
-        if (res.ok) {
-          const parsed = await res.json();
+      const [ctxRes, authRes] = await Promise.all([
+        fetch('/api/cloud/context').catch(() => null),
+        fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(err => ({ _networkError: err })),
+      ]);
+      if (ctxRes?.ok) {
+        try {
+          const parsed = await ctxRes.json();
           if (parsed && typeof parsed === 'object' && parsed.signed_in) {
             context = parsed;
           }
+        } catch { /* ignore */ }
+      }
+      // Codex L1: Propagate non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
+      // `vault_storage_integrity_error`) so Settings renders an explicit storage-integrity error
+      // banner instead of silently claiming "Unlocked in Kernel".
+      if (authRes && authRes._networkError) {
+        vaultStatusCode = 'vault_status_unreachable';
+        vaultStatusError = String(authRes._networkError?.message ?? authRes._networkError ?? 'Unable to reach /api/cloud-auth/status.');
+      } else if (authRes?.ok) {
+        try {
+          authStatus = await authRes.json();
+        } catch {
+          vaultStatusCode = 'vault_status_malformed';
+          vaultStatusError = 'Malformed JSON response from /api/cloud-auth/status.';
         }
-      } catch { /* offline or unavailable */ }
+      } else if (authRes) {
+        let errBody = null;
+        try { errBody = await authRes.json(); } catch {}
+        vaultStatusCode = typeof errBody?.code === 'string' && errBody.code
+          ? errBody.code
+          : (authRes.status >= 500 ? 'vault_storage_integrity_error' : `http_${authRes.status}`);
+        vaultStatusError = typeof errBody?.error === 'string' && errBody.error
+          ? errBody.error
+          : `Cloud vault status check failed (HTTP ${authRes.status}).`;
+      }
     }
     const bootPref = null;
     const cloud = {
@@ -629,6 +670,13 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       },
       cloud_mount_active: Boolean(cloudRaw?.cloud_mounted),
       attached_devices: Array.isArray(cloudRaw?.attached_devices) ? cloudRaw.attached_devices.map(String) : [],
+      ...(typeof authStatus?.user_id === 'string' ? { user_id: authStatus.user_id } : {}),
+      ...(typeof authStatus?.key_version === 'number' ? { key_version: authStatus.key_version } : {}),
+      keyless: Boolean(authStatus?.keyless),
+      vault_unlocked: Boolean(vaultRaw?.unlocked),
+      strict_volatile: isStrictVolatileMode(),
+      ...(vaultStatusError ? { vault_status_error: vaultStatusError } : {}),
+      ...(vaultStatusCode ? { vault_status_code: vaultStatusCode } : {}),
       ...(context ? { context } : {}),
       ...(bootPref ? { boot_pref: bootPref } : {}),
     };
@@ -880,6 +928,90 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       if (action.action === 'open_mounts') {
         void openMounts(action.tab || 'mounted');
         await sendOutcome({ status: 'action_done', notice: null });
+        return;
+      }
+      if (action.action === 'create_sa_key') {
+        if (typeof onCreateSaKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'PQC Service Account key generation is unavailable.' });
+          return;
+        }
+        try {
+          // Codex H1: Generate keypair purely locally and return ONLY public material so
+          // `/usr/bin/settings` registers via its scoped `/dev/cloud-ctl` handle.
+          const getLoginEpoch = () => loginChangeEpoch;
+          const result = await onCreateSaKey(action, { loginEpoch: beforeEpoch, getLoginEpoch, sessionStale });
+          if (sessionStale()) {
+            if (result?.key_request_id && typeof onFinalizeSaKey === 'function') {
+              await onFinalizeSaKey(
+                { key_request_id: result.key_request_id, committed: false, kid: String(result?.kid || '') },
+                { loginEpoch: beforeEpoch, getLoginEpoch, sessionStale },
+              ).catch(() => {});
+            }
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'sa_key_generated',
+            key_request_id: String(result?.key_request_id || ''),
+            kid: String(result?.kid || ''),
+            public_jwk_json: String(result?.public_jwk_json || ''),
+            kem_public_key_b64: String(result?.kem_public_key_b64 || ''),
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'finalize_sa_key') {
+        if (typeof onFinalizeSaKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'PQC Service Account key finalization is unavailable.' });
+          return;
+        }
+        try {
+          const outcome = await onFinalizeSaKey(action, {
+            loginEpoch: beforeEpoch,
+            getLoginEpoch: () => loginChangeEpoch,
+            sessionStale,
+          });
+          await sendOutcome(outcome ?? { status: 'action_done', notice: null });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'vault_action') {
+        if (typeof onVaultAction !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'PQC vault custody actions are unavailable.' });
+          return;
+        }
+        try {
+          const result = await onVaultAction(action);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState();
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: result?.notice ?? 'Vault custody updated.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
         return;
       }
       await sendOutcome({ status: 'error', errno: 'EOPNOTSUPP', detail: 'Unsupported account portal action.' });
@@ -1355,6 +1487,10 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
       syncSettingsPreferences(readHostPreferences());
     });
     window.addEventListener('os:login-changed', () => {
+      // Codex H1: Never allow a displayed SA private key or recovery secret dialog to survive
+      // a local UID switch (whether triggered by greeter switch, rebind, or cross-window sync).
+      dismissOneTimeSecretDialogs();
+      try { onLoginChanged?.(); } catch {}
       loginChangeEpoch++;
       savedHandles.clear();
       savedHandlesOwner = null;
@@ -1539,6 +1675,10 @@ export function installDesktopCompatBridge({ onSessionEnded, onChanged, onCloudS
         const hadTerminal = Boolean(info?.hadTerminal);
         void (async () => {
           if (uidChanged) {
+            // Codex H1: Immediately dismiss any displayed one-time SA private key dialog and purge
+            // pending host SA keys BEFORE refreshing Settings or relaunching the new UID's apps!
+            dismissOneTimeSecretDialogs();
+            try { onLoginChanged?.(); } catch {}
             try { sessionStorage.removeItem(FILES_SAVED_KEY); } catch {}
             // `gui_greeter_switch_user` / `login_refresh` has already rotated the kernel login
             // session before emitting `gui-session-rebind`; notify page UI listeners without

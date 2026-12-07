@@ -303,11 +303,11 @@ fn open(
     }
     if sha256
         .as_ref()
-        .is_some_and(|h| h.len() != 64 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .is_some_and(|h| h.len() != 96 || !h.bytes().all(|b| b.is_ascii_hexdigit()))
     {
         return Err(Error::because(
             Errno::EINVAL,
-            "a SHA-256 is 64 hexadecimal digits",
+            "a file digest must be 96 hexadecimal digits (SHA-384)",
         ));
     }
     let (path, node, base) = match opening {

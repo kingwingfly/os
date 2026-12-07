@@ -32,9 +32,10 @@ use abi::{Errno, Error, S_IFDIR, S_IFREG};
 use cowfs::{CowFs, CowFsConfig, CowFsVolumeDevice};
 use cowtree::{ArenaConfig, COWFS_FORMAT_VERSION, HeadStore, RootObject, VolumeId};
 use image::{Image, Kind, Node};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use vfs::imagefs::{BuildAssetSizes, ImageFs};
 use vfs::memfs::MemFs;
@@ -43,6 +44,196 @@ use vfs::{
     Vfs, WriteAt,
 };
 use wasm_bindgen::prelude::*;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KernelBootSecurityOpts {
+    #[serde(default, alias = "trust_json")]
+    trust_json: Option<String>,
+    #[serde(default, alias = "kernel_json")]
+    kernel_json: Option<String>,
+    #[serde(default, alias = "kernel_sig")]
+    kernel_sig: Option<String>,
+    #[serde(default, alias = "initramfs_desc_json")]
+    initramfs_desc_json: Option<String>,
+    #[serde(default, alias = "initramfs_sig")]
+    initramfs_sig: Option<String>,
+    #[serde(default, alias = "release_json")]
+    release_json: Option<String>,
+    #[serde(default, alias = "release_sig")]
+    release_sig: Option<String>,
+    #[serde(default, alias = "allow_unsigned_kernel")]
+    allow_unsigned_kernel: bool,
+}
+
+struct ParsedKernelBootSecurity {
+    trust: Option<image::Trust>,
+    kernel_raw: Option<Vec<u8>>,
+    kernel_sig: Option<Vec<u8>>,
+    initramfs_desc_raw: Option<Vec<u8>>,
+    initramfs_sig: Option<Vec<u8>>,
+    binding: Option<crate::linux_boot::ReleaseKernelBinding>,
+    allow_unsigned_kernel: bool,
+}
+
+impl ParsedKernelBootSecurity {
+    fn from_opts_json(opts_json: Option<&str>) -> Result<Self, Error> {
+        let raw_opts: KernelBootSecurityOpts = match opts_json
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "null")
+        {
+            Some(s) => serde_json::from_str(s).map_err(|e| {
+                Error::because(Errno::EINVAL, format!("invalid boot security opts: {e}"))
+            })?,
+            None => KernelBootSecurityOpts::default(),
+        };
+        let trust = match raw_opts
+            .trust_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            Some(s) => Some(image::Trust::parse(s.as_bytes()).map_err(|e| {
+                Error::because(Errno::EINVAL, format!("invalid trustJson bundle: {e}"))
+            })?),
+            None => None,
+        };
+        let release_raw = raw_opts
+            .release_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let release_sig = raw_opts
+            .release_sig
+            .as_deref()
+            .filter(|s| !s.trim().is_empty());
+        let binding = if let Some(ref trust) = trust {
+            let Some(rel_str) = release_raw else {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "authenticated boot requires releaseJson",
+                ));
+            };
+            let Some(sig_str) = release_sig else {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "authenticated boot requires releaseSig",
+                ));
+            };
+            Some(
+                crate::linux_boot::ReleaseKernelBinding::verify_authenticated_release(
+                    rel_str.as_bytes(),
+                    sig_str.as_bytes(),
+                    trust,
+                )
+                .map_err(|e| {
+                    Error::because(e, "releaseJson authentication or floor check failed")
+                })?,
+            )
+        } else {
+            if release_raw.is_some() || release_sig.is_some() {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "releaseJson/releaseSig cannot be used without trustJson",
+                ));
+            }
+            None
+        };
+        let kernel_raw = raw_opts
+            .kernel_json
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        let kernel_sig = raw_opts
+            .kernel_sig
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        let initramfs_desc_raw = raw_opts
+            .initramfs_desc_json
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        let initramfs_sig = raw_opts
+            .initramfs_sig
+            .filter(|s| !s.trim().is_empty())
+            .map(String::into_bytes);
+        Ok(Self {
+            trust,
+            kernel_raw,
+            kernel_sig,
+            initramfs_desc_raw,
+            initramfs_sig,
+            binding,
+            allow_unsigned_kernel: raw_opts.allow_unsigned_kernel,
+        })
+    }
+
+    fn verify_mounted_initramfs_bytes(&self, raw: &[u8]) -> vfs::Result<()> {
+        if let Some(ref binding) = self.binding {
+            binding.verify_initramfs_image_bytes(raw)
+        } else if self.trust.is_some() {
+            Err(Errno::EACCES)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn verify_before_esp(&self) -> vfs::Result<()> {
+        if self.trust.is_none() {
+            if !self.allow_unsigned_kernel || self.binding.is_some() {
+                return Err(Errno::EACCES);
+            }
+            return Ok(());
+        }
+        let trust = self.trust.as_ref().expect("checked above");
+        let Some(ref binding) = self.binding else {
+            return Err(Errno::EACCES);
+        };
+        match (
+            self.kernel_raw.as_deref(),
+            self.kernel_sig.as_deref(),
+            self.initramfs_desc_raw.as_deref(),
+            self.initramfs_sig.as_deref(),
+        ) {
+            (Some(k_raw), Some(k_sig), Some(i_raw), Some(i_sig)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(
+                    trust, binding, k_raw, k_sig, i_raw, i_sig,
+                )?;
+                Ok(())
+            }
+            (None, None, None, None) => Ok(()),
+            _ => Err(Errno::EACCES),
+        }
+    }
+
+    fn esp_seed_artifacts(&self) -> crate::linux_boot::EspSeedArtifacts<'_> {
+        let authenticated_upgrade = match (
+            self.trust.as_ref(),
+            self.binding.as_ref(),
+            self.kernel_raw.as_deref(),
+            self.kernel_sig.as_deref(),
+            self.initramfs_desc_raw.as_deref(),
+            self.initramfs_sig.as_deref(),
+        ) {
+            (Some(t), Some(b), Some(kr), Some(ks), Some(ir), Some(is)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(t, b, kr, ks, ir, is).ok()
+            }
+            _ => None,
+        };
+        crate::linux_boot::EspSeedArtifacts {
+            kernel_raw: self.kernel_raw.as_deref(),
+            kernel_sig: self.kernel_sig.as_deref(),
+            initramfs_desc_raw: self.initramfs_desc_raw.as_deref(),
+            initramfs_sig: self.initramfs_sig.as_deref(),
+            initramfs_sha384: self.binding.as_ref().map(|b| b.initramfs_sha384.as_str()),
+            authenticated_upgrade,
+        }
+    }
+
+    fn policy(&self) -> crate::linux_boot::KernelVerificationPolicy<'_> {
+        crate::linux_boot::KernelVerificationPolicy {
+            trust: self.trust.as_ref(),
+            binding: self.binding.as_ref(),
+            allow_unsigned_kernel: self.allow_unsigned_kernel,
+        }
+    }
+}
 
 pub(crate) fn parse_cmdline_root_read_only(cmdline: &str) -> bool {
     let mut read_only = false;
@@ -177,13 +368,13 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
                 handles.insert(entry.path.clone(), created.handle);
             }
             Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let data =
-                    read_verified_image_file(&blobs, sha256, *size, *chunk_size, chunks).await?;
+                    read_verified_image_file(&blobs, sha384, *size, *chunk_size, chunks).await?;
                 let mut opts = OpenOptions::new();
                 opts.write(true).create(true).truncate(true);
                 let (created, open) = fs
@@ -396,14 +587,14 @@ async fn populate_stage1_initramfs_on_vfs(
                 let _ = ensure_dir_vfs(vfs, &entry.path, entry.mode).await;
             }
             Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let data = read_verified_image_file(
                     &VerifiedAssetBlobStore,
-                    sha256,
+                    sha384,
                     *size,
                     *chunk_size,
                     chunks,
@@ -552,9 +743,9 @@ fn extract_service_digests_from_image(img: &Image) -> HashMap<String, String> {
     let mut out = HashMap::new();
     for entry in &img.entries {
         if let Some((canonical_path, _)) = crate::canonical_verified_service_path(&entry.path)
-            && let Node::File { sha256, .. } = &entry.node
+            && let Node::File { sha384, .. } = &entry.node
         {
-            out.insert(canonical_path.to_string(), sha256.clone());
+            out.insert(canonical_path.to_string(), sha384.clone());
         }
     }
     out
@@ -573,10 +764,10 @@ fn extract_service_digests_from_composition(json_text: &str) -> HashMap<String, 
         let Some((canonical_path, _)) = crate::canonical_verified_service_path(path) else {
             return;
         };
-        let sha = entry.get("sha256").and_then(|v| v.as_str()).or_else(|| {
+        let sha = entry.get("sha384").and_then(|v| v.as_str()).or_else(|| {
             entry
                 .get("node")
-                .and_then(|n| n.get("sha256"))
+                .and_then(|n| n.get("sha384"))
                 .and_then(|v| v.as_str())
         });
         if let Some(s) = sha {
@@ -704,6 +895,197 @@ async fn verified_cloud_context(
         return Err(Errno::EACCES.into());
     }
     Ok(ctx)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct CloudCtlExpectedAccount {
+    uid: Option<String>,
+    user: Option<String>,
+}
+
+impl CloudCtlExpectedAccount {
+    fn is_constrained(&self) -> bool {
+        self.uid.is_some() || self.user.is_some()
+    }
+}
+
+fn cloud_account_changed_resp() -> abi::sysroot::CloudApiIoctlResp {
+    abi::sysroot::CloudApiIoctlResp {
+        status: 409,
+        body: json!({
+            "error": "cloud account changed during request",
+            "code": "cloud_account_changed",
+        }),
+    }
+}
+
+/// Parse `/dev/cloud-ctl` (`CLOUD_CTL_IOCTL`) JSON argument, extracting and stripping optional
+/// `X-Cloud-Expected-Uid` / `X-Cloud-Expected-User` headers (case-insensitively) before upstream
+/// dispatch while keeping `abi::sysroot::CloudApiIoctlReq` strict (`deny_unknown_fields`).
+fn parse_cloud_ctl_ioctl_arg(
+    mut arg: Value,
+) -> std::result::Result<
+    (
+        abi::sysroot::CloudApiIoctlReq,
+        BTreeMap<String, String>,
+        CloudCtlExpectedAccount,
+    ),
+    Error,
+> {
+    let mut forwarded_headers = BTreeMap::new();
+    let mut expected = CloudCtlExpectedAccount::default();
+    if let Some(obj) = arg.as_object_mut()
+        && let Some(raw_headers) = obj.remove("headers")
+    {
+        match raw_headers {
+            Value::Null => {}
+            Value::Object(map) => {
+                for (k, v) in map {
+                    let Some(val) = v.as_str() else {
+                        return Err(Error::because(
+                            Errno::EINVAL,
+                            "cloud-ctl headers must be string values",
+                        ));
+                    };
+                    if k.eq_ignore_ascii_case("X-Cloud-Expected-Uid") {
+                        if let Some(prev) = &expected.uid
+                            && prev != val
+                        {
+                            return Err(Error::because(
+                                Errno::EINVAL,
+                                "conflicting X-Cloud-Expected-Uid headers",
+                            ));
+                        }
+                        expected.uid = Some(val.to_owned());
+                    } else if k.eq_ignore_ascii_case("X-Cloud-Expected-User") {
+                        if let Some(prev) = &expected.user
+                            && prev != val
+                        {
+                            return Err(Error::because(
+                                Errno::EINVAL,
+                                "conflicting X-Cloud-Expected-User headers",
+                            ));
+                        }
+                        expected.user = Some(val.to_owned());
+                    } else {
+                        forwarded_headers.insert(k, val.to_owned());
+                    }
+                }
+            }
+            _ => {
+                return Err(Error::because(
+                    Errno::EINVAL,
+                    "cloud-ctl headers must be a JSON object",
+                ));
+            }
+        }
+    }
+    let req: abi::sysroot::CloudApiIoctlReq =
+        serde_json::from_value(arg).map_err(|_| Error::from(Errno::EINVAL))?;
+    Ok((req, forwarded_headers, expected))
+}
+
+/// Atomically verify active `CloudSession` binding against optional `X-Cloud-Expected-Uid` and
+/// `X-Cloud-Expected-User` constraints inside the caller's `State` borrow critical section (H1).
+fn verify_cloud_ctl_account_binding(
+    st: &crate::State,
+    expected: &CloudCtlExpectedAccount,
+    expected_gen: Option<u64>,
+    resolved_uid: Option<u32>,
+) -> std::result::Result<u64, abi::sysroot::CloudApiIoctlResp> {
+    if !expected.is_constrained() {
+        return Ok(st.cloud_session_gen);
+    }
+    if expected_gen.is_some_and(|g| st.cloud_session_gen != g) {
+        return Err(cloud_account_changed_resp());
+    }
+    let Some(cs) = st.cloud_session.as_ref() else {
+        return Err(cloud_account_changed_resp());
+    };
+    if cs.revoked || cs.local_uid != st.account.uid || cs.login_generation != st.account_epoch {
+        return Err(cloud_account_changed_resp());
+    }
+    if let Some(ref exp_uid) = expected.uid {
+        let parsed = exp_uid.parse::<u32>().ok();
+        if parsed != Some(cs.cloud_uid) || cs.cloud_uid.to_string() != *exp_uid {
+            return Err(cloud_account_changed_resp());
+        }
+    }
+    if let Some(ref exp_user) = expected.user
+        && cs.cloud_user != *exp_user
+    {
+        return Err(cloud_account_changed_resp());
+    }
+    if let Some(rem_uid) = resolved_uid
+        && rem_uid != cs.cloud_uid
+    {
+        return Err(cloud_account_changed_resp());
+    }
+    Ok(st.cloud_session_gen)
+}
+
+async fn execute_cloud_ctl_request<F, Fut>(
+    state: &Rc<RefCell<crate::State>>,
+    pid: u32,
+    arg: Value,
+    forward: F,
+) -> std::result::Result<abi::sysroot::CloudApiIoctlResp, Error>
+where
+    F: FnOnce(String, String, String, String, Option<Value>) -> Fut,
+    Fut: std::future::Future<Output = std::result::Result<abi::sysroot::CloudApiIoctlResp, Error>>,
+{
+    let (req, _stripped_headers, expected) = parse_cloud_ctl_ioctl_arg(arg)?;
+    let method = req.method.to_ascii_uppercase();
+    if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT" | "PATCH") {
+        return Err(Error::because(Errno::EINVAL, "invalid HTTP method"));
+    }
+    if !(req.path == "/api/cloud" || req.path.starts_with("/api/cloud/"))
+        || req.path.len() > 512
+        || req.path.contains("..")
+        || req.path.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "cloud-ctl path must stay under /api/cloud/",
+        ));
+    }
+    // Pre-mint atomic check: abort with 409 immediately if the cloud account is already signed out
+    // or mismatched before minting any service credential.
+    let gen_before = {
+        let st = state.borrow();
+        match verify_cloud_ctl_account_binding(&st, &expected, None, None) {
+            Ok(g) => g,
+            Err(conflict) => return Ok(conflict),
+        }
+    };
+    let rem = match crate::mint_for_service(state, pid, crate::ServiceMintKind::CloudControl).await
+    {
+        Ok(rem) => rem,
+        Err(err) => {
+            if expected.is_constrained() {
+                let st = state.borrow();
+                if let Err(conflict) =
+                    verify_cloud_ctl_account_binding(&st, &expected, Some(gen_before), None)
+                {
+                    return Ok(conflict);
+                }
+            }
+            return Err(err);
+        }
+    };
+    // Post-mint / pre-dispatch atomic check inside the SAME `State` borrow that resolves
+    // `inst_id` right before forwarding upstream (H1-atomic): zero `.await` gap between checking
+    // the active `CloudSession` / `cloud_session_gen` / `rem.uid` and starting upstream fetch!
+    let inst_id = {
+        let st = state.borrow();
+        if let Err(conflict) =
+            verify_cloud_ctl_account_binding(&st, &expected, Some(gen_before), Some(rem.uid))
+        {
+            return Ok(conflict);
+        }
+        st.instance_id.clone()
+    };
+    forward(inst_id, rem.token, method, req.path, req.body).await
 }
 
 impl Kernel {
@@ -1426,6 +1808,7 @@ impl Kernel {
                     remote: true,
                     takeover: false,
                     tenant: Some(tenant.clone()),
+                    public_unencrypted: false,
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();
@@ -1604,26 +1987,15 @@ impl Kernel {
         if request != abi::sysroot::CLOUD_CTL_IOCTL {
             return Err(Error::from(Errno::ENOTTY));
         }
-        let req: abi::sysroot::CloudApiIoctlReq =
-            serde_json::from_value(arg).map_err(|_| Error::from(Errno::EINVAL))?;
-        let method = req.method.to_ascii_uppercase();
-        if !matches!(method.as_str(), "GET" | "POST" | "DELETE" | "PUT" | "PATCH") {
-            return Err(Error::because(Errno::EINVAL, "invalid HTTP method"));
-        }
-        if !(req.path == "/api/cloud" || req.path.starts_with("/api/cloud/"))
-            || req.path.len() > 512
-            || req.path.contains("..")
-            || req.path.chars().any(|c| c.is_control() || c.is_whitespace())
-        {
-            return Err(Error::because(
-                Errno::EINVAL,
-                "cloud-ctl path must stay under /api/cloud/",
-            ));
-        }
-        let rem = crate::mint_for_service(&self.state, pid, crate::ServiceMintKind::CloudControl)
-            .await?;
-        let inst_id = self.state.borrow().instance_id.clone();
-        let reply = cloud_api(&inst_id, &rem.token, &method, &req.path, req.body).await?;
+        let reply = execute_cloud_ctl_request(
+            &self.state,
+            pid,
+            arg,
+            |inst_id, token, method, path, body| async move {
+                cloud_api(&inst_id, &token, &method, &path, body).await
+            },
+        )
+        .await?;
         serde_json::to_value(reply).map_err(|_| Errno::EIO.into())
     }
 }
@@ -1655,6 +2027,7 @@ impl Kernel {
         &self,
         store: JsValue,
         boot_profile_json: Option<String>,
+        opts_json: Option<String>,
     ) -> Result<String, JsValue> {
         let _guard = self.esp_lock.lock().await;
         let profile: BootProfile = match boot_profile_json.as_deref() {
@@ -1662,25 +2035,30 @@ impl Kernel {
                 .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))?,
             _ => BootProfile::default(),
         };
+        profile.validate().map_err(|e| fail(Error::from(e)))?;
+        let security =
+            ParsedKernelBootSecurity::from_opts_json(opts_json.as_deref()).map_err(fail)?;
+        if security.trust.is_some() {
+            security
+                .verify_before_esp()
+                .map_err(|e| fail(Error::from(e)))?;
+        }
         let default_local_uuid = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
             _ => None,
         };
-        let version = profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
         let js_store = Rc::new(JsCowfsStore { obj: store });
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
 
-        let opened = crate::linux_boot::open_or_create_esp(
+        let opened = crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&js_store),
             Rc::clone(&js_store),
             default_local_uuid,
             &version,
             CowFsConfig::local_browser(clock).with_arena(ArenaConfig::fixed_32mib()),
+            security.esp_seed_artifacts(),
         )
         .await
         .map_err(|e| fail(Error::from(e)))?;
@@ -1868,6 +2246,8 @@ impl Kernel {
                     .map_err(|e| fail(Error::because(Errno::EINVAL, e.to_string())))
             })
             .transpose()?;
+        let security =
+            ParsedKernelBootSecurity::from_opts_json(opts_json.as_deref()).map_err(fail)?;
 
         let js_store = Rc::new(JsCowfsStore { obj: store });
         let vfs = self.vfs_rt.borrow().vfs.clone();
@@ -1922,6 +2302,14 @@ impl Kernel {
                 .filter(|s| !s.is_empty() && *s != "null")
             {
                 Some(raw) => {
+                    security
+                        .verify_mounted_initramfs_bytes(raw.as_bytes())
+                        .map_err(|_| {
+                            fail(Error::because(
+                                Errno::EACCES,
+                                "initramfs image SHA-384 does not match authenticated release.initramfs",
+                            ))
+                        })?;
                     let img = Image::parse(raw.as_bytes()).map_err(|e| {
                         fail(Error::because(
                             Errno::EINVAL,
@@ -1959,12 +2347,8 @@ impl Kernel {
             rt.recovery = None;
         }
 
-        let version = profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
 
         let default_local_uuid_hint = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
@@ -2013,15 +2397,25 @@ impl Kernel {
                 p.id.clone(),
             ));
         }
+        if let Err(e) = security.verify_before_esp() {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::NotBootable,
+                format!("Kernel signature verification failed ({e:?})."),
+                Some(format!("{e:?}")),
+                None,
+                requested_label.unwrap_or_default().into(),
+            ));
+        }
         let (esp_cfg, binder) = bind_dirty_flush_timer(
             CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
         );
-        let esp = match crate::linux_boot::open_or_create_esp(
+        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
             js_store.clone(),
             js_store.clone(),
             default_local_uuid_hint,
             &version,
             esp_cfg,
+            security.esp_seed_artifacts(),
         )
         .await
         {
@@ -2080,9 +2474,10 @@ impl Kernel {
                 ));
             }
         };
-        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
+        let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
-            &chosen_bls_entry.kernel_path(),
+            chosen_bls_entry,
+            &security.policy(),
         )
         .await
         {
@@ -2335,6 +2730,7 @@ impl Kernel {
                 slug,
                 subvol,
                 read_only,
+                public_unencrypted,
             } => {
                 let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
                 let root_spec_str = format!("cowfs:{sr_id}");
@@ -2390,6 +2786,17 @@ impl Kernel {
                     }
                 };
                 let mount_ro = *read_only || cs.scope.sysroot_ro || cs.scope.volumes_ro;
+                if *public_unencrypted && !mount_ro {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::CloudAccessDenied,
+                        format!(
+                            "Remote sysroot {org_slug}/{namespace_slug}/{slug} cannot mount public_unencrypted read-write."
+                        ),
+                        Some("rootflags=public_unencrypted requires read-only (ro)".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
                 if cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(&vol_id, !mount_ro) {
                     return Ok(fail_to_stage0(
                         abi::boot::Stage1FailureKind::CloudAccessDenied,
@@ -2413,7 +2820,8 @@ impl Kernel {
                     refresh: false,
                     remote: true,
                     takeover: false,
-                    tenant: Some(tenant),
+                    tenant: Some(tenant.clone()),
+                    public_unencrypted: *public_unencrypted,
                 };
                 let (vblk, devfs, cowfs_ctx) = {
                     let rt = self.vfs_rt.borrow();
@@ -2423,11 +2831,81 @@ impl Kernel {
                         Rc::clone(&rt.cowfs_ctx),
                     )
                 };
+                let expected_public_root = if *public_unencrypted {
+                    let (instance, generation) = {
+                        let st = self.state.borrow();
+                        (st.instance_id.clone(), st.cloud_session_gen)
+                    };
+                    let ctx = match verified_cloud_context(&instance, &cs.page_token, cs.cloud_uid)
+                        .await
+                    {
+                        Ok(ctx) => ctx,
+                        Err(e) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::CloudAccessDenied,
+                                format!(
+                                    "Cannot verify catalog metadata for public_unencrypted sysroot {org_slug}/{namespace_slug}/{slug}."
+                                ),
+                                Some(e.to_string()),
+                                Some(root_spec_str),
+                                chosen_bls_entry.id.clone(),
+                            ));
+                        }
+                    };
+                    if self.state.borrow().cloud_session_gen != generation {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::CloudAccessDenied,
+                            format!(
+                                "Cloud session changed while verifying public_unencrypted sysroot {org_slug}/{namespace_slug}/{slug}."
+                            ),
+                            Some("cloud_session_gen mismatch".into()),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
+                    let Some(record) = ctx
+                        .sysroots
+                        .iter()
+                        .find(|r| r.id == sr_id && r.backing == abi::sysroot::SysrootBacking::Cowfs)
+                    else {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::CloudAccessDenied,
+                            format!(
+                                "Unregistered public_unencrypted remote sysroot {org_slug}/{namespace_slug}/{slug} rejected."
+                            ),
+                            Some(format!("missing registered cowfs sysroot '{sr_id}'")),
+                            Some(root_spec_str),
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    };
+                    match resolve_public_unencrypted_sysroot_pinned_root(
+                        &effective_cmdline,
+                        record,
+                        &vol_id,
+                        &tenant,
+                    ) {
+                        Ok(digest) => Some(digest),
+                        Err(detail) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::CloudAccessDenied,
+                                format!(
+                                    "Public unencrypted remote sysroot {org_slug}/{namespace_slug}/{slug} requires a verified pinned root digest."
+                                ),
+                                Some(detail),
+                                Some(root_spec_str),
+                                chosen_bls_entry.id.clone(),
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
                 let remote_src = format!("remote:volume:{vol_id}");
-                match crate::remote_volume_bridge::mount_remote_cowfs(
+                match crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
                     (&remote_src, None),
                     &mount_opts,
                     mount_ro,
+                    expected_public_root,
                     (self.state.clone(), None, cred),
                     vblk,
                     devfs,
@@ -4594,7 +5072,7 @@ impl Kernel {
     ///   server (Codex Finding #27 — never drops pending revocations before network ack!).
     /// - NEVER kills, signals, or logs out any local process or local account!
     pub async fn cloud_sign_out(&self) -> Result<String, JsValue> {
-        if self
+        let is_cloud_root = self
             .vfs_rt
             .borrow()
             .vfs
@@ -4604,19 +5082,17 @@ impl Kernel {
             .slot
             .backing
             .fstype
-            == FsType::Cloud
-        {
-            return Err(fail(Error::because(
-                Errno::EBUSY,
-                "Switch root or reboot before signing out of a CloudFS root.",
-            )));
-        }
+            == FsType::Cloud;
         let (local_uid, generation) = {
             let mut st = self.state.borrow_mut();
             st.cloud_session_gen += 1;
             st.pending_detach |= st.remote_attached || st.attachment_lock.try_lock().is_none();
             (st.account.uid, st.cloud_session_gen)
         };
+        // Codex M4: Even when root is `FsType::Cloud`, ALWAYS invalidate local cloud session
+        // authority, drop active remote tokens, unlink `/run/user/<uid>/cloud-creds.json`, and
+        // flush pending revocations BEFORE returning `EBUSY` so a CloudFS root tab can never
+        // retain stale/revoked credentials after rotation or logout!
         self.invalidate_cloud_session();
         let _transition = self.cloud_transition.lock().await;
         if self.state.borrow().cloud_session_gen != generation {
@@ -4633,6 +5109,12 @@ impl Kernel {
             .await;
 
         let _ = self.flush_pending_cloud_revocations_internal().await;
+        if is_cloud_root {
+            return Err(fail(Error::because(
+                Errno::EBUSY,
+                "Switch root or reboot before signing out of a CloudFS root.",
+            )));
+        }
         Ok(self.cloud_status_json().to_string())
     }
 
@@ -4803,6 +5285,8 @@ impl Kernel {
                     format!("invalid boot_opts_json: {e}"),
                 ))
             })?;
+        let security =
+            ParsedKernelBootSecurity::from_opts_json(boot_opts_json.as_deref()).map_err(fail)?;
         let mut profile: BootProfile = serde_json::from_str(&boot_profile_json).map_err(|e| {
             fail(Error::because(
                 Errno::EINVAL,
@@ -4811,6 +5295,14 @@ impl Kernel {
         })?;
         profile.validate().map_err(|e| fail(Error::from(e)))?;
 
+        security
+            .verify_mounted_initramfs_bytes(initramfs_json.as_bytes())
+            .map_err(|_| {
+                fail(Error::because(
+                    Errno::EACCES,
+                    "initramfs image SHA-384 does not match authenticated release.initramfs",
+                ))
+            })?;
         let initramfs = Image::parse(initramfs_json.as_bytes()).map_err(|e| {
             fail(Error::because(
                 Errno::EINVAL,
@@ -4990,14 +5482,23 @@ impl Kernel {
 
         // Open the independent local `/boot` ESP (`os-esp-boot-v1`) FIRST before selecting
         // or mounting `/sysroot`, resolve the single BLS entry + cmdline (`root=`, `os.usr=`,
-        // `init=`), validate its kernel descriptor, and fail closed on RO oneshot consumption
-        // (`BOOT-R3-P1-03`).
-        let version = profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        // `init=`), verify its kernel descriptor (`os.kernel.v3` + C2 release binding), and fail
+        // closed on RO oneshot consumption (`BOOT-R3-P1-03`).
+        let version = abi::boot::boot_version_for_generation(profile.generation.as_deref())
+            .map_err(|e| fail(Error::because(Errno::EINVAL, e)))?;
+        if let Err(e) = security.verify_before_esp() {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: format!("{e:?}"),
+                    detail: format!("kernel signature verification failed: {e:?}"),
+                },
+                profile_vol_hint,
+                Vec::new(),
+                format!("Cannot verify kernel signature ({e:?})."),
+                None,
+            ));
+        }
         let default_local_uuid_hint = match &profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
             _ => None,
@@ -5017,12 +5518,13 @@ impl Kernel {
         let (esp_cfg, esp_binder) = bind_dirty_flush_timer(
             CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
         );
-        let esp = match crate::linux_boot::open_or_create_esp(
+        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
             js_store.clone(),
             js_store.clone(),
             default_local_uuid_hint,
             &version,
             esp_cfg,
+            security.esp_seed_artifacts(),
         )
         .await
         {
@@ -5073,9 +5575,10 @@ impl Kernel {
         };
         let chosen_bls_entry = preset.unwrap_or(&esp_state.selected).clone();
         let chosen_oneshot_used = preset.is_none() && esp_state.oneshot_used;
-        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
+        let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
-            &chosen_bls_entry.kernel_path(),
+            &chosen_bls_entry,
+            &security.policy(),
         )
         .await
         {
@@ -6694,6 +7197,114 @@ pub(crate) fn resolve_canonical_remote_cowfs_coords(
     Ok((canonical_vol_id, canonical_tenant))
 }
 
+fn parse_pinned_root_sha384(raw: &str, label: &str) -> std::result::Result<cowtree::CasDigest, String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix("sha384:").unwrap_or(trimmed);
+    let digest = cowtree::CasDigest::from_hex(hex)
+        .map_err(|_| format!("invalid SHA-384 root digest in {label}"))?;
+    if digest == cowtree::CasDigest::ZERO {
+        return Err(format!("all-zero SHA-384 root digest rejected in {label}"));
+    }
+    Ok(digest)
+}
+
+/// Extract and cross-check the mandatory pinned immutable SHA-384 root digest for a
+/// `RootTarget::RemoteCowfs { public_unencrypted: true, .. }` boot (Wave E B3).
+///
+/// Fails closed if the sysroot catalog record does not match the canonical `(volume_id, tenant)`,
+/// if any supplied digest is malformed or all-zero, if catalog metadata and cmdline disagree, or
+/// if the verified catalog sysroot record lacks a pinned immutable SHA-384 root digest label
+/// (`os.root.sha384`, `os.cowfs.root_sha384`, or `os.cowfs.pinned_root`). Unsigned BLS boot entries
+/// and caller cmdline/preset overrides may NEVER serve as the sole pin source (signature
+/// verification on ESP covers kernel and initrd, not arbitrary BLS `options` lines).
+pub(crate) fn resolve_public_unencrypted_sysroot_pinned_root(
+    cmdline: &str,
+    record: &abi::sysroot::SysrootRecord,
+    canonical_vol_id: &str,
+    canonical_tenant: &str,
+) -> std::result::Result<cowtree::CasDigest, String> {
+    if record.backing != abi::sysroot::SysrootBacking::Cowfs {
+        return Err(format!(
+            "sysroot '{}' backing {:?} is not cowfs",
+            record.id, record.backing
+        ));
+    }
+    if let Some(ref vid) = record.volume_id
+        && !vid.is_empty()
+        && vid != canonical_vol_id
+    {
+        return Err(format!(
+            "catalog volume_id '{vid}' conflicts with canonical '{canonical_vol_id}'"
+        ));
+    }
+    if let Some(ref ten) = record.tenant
+        && !ten.is_empty()
+        && ten != canonical_tenant
+    {
+        return Err(format!(
+            "catalog tenant '{ten}' conflicts with canonical '{canonical_tenant}'"
+        ));
+    }
+
+    let mut catalog_pin: Option<cowtree::CasDigest> = None;
+    for key in ["os.root.sha384", "os.cowfs.root_sha384", "os.cowfs.pinned_root"] {
+        if let Some(raw) = record.labels.get(key) {
+            let parsed = parse_pinned_root_sha384(raw, key)?;
+            if let Some(prev) = catalog_pin
+                && prev != parsed
+            {
+                return Err(format!("conflicting pinned root digest in label '{key}'"));
+            }
+            catalog_pin = Some(parsed);
+        }
+    }
+
+    let mut cmdline_pin: Option<cowtree::CasDigest> = None;
+    for key in ["os.root.sha384", "rootdigest", "pinned_root"] {
+        if let Some(raw) = abi::boot::cmdline_param(cmdline, key) {
+            let parsed = parse_pinned_root_sha384(&raw, key)?;
+            if let Some(prev) = cmdline_pin
+                && prev != parsed
+            {
+                return Err(format!(
+                    "conflicting pinned root digest in cmdline parameter '{key}'"
+                ));
+            }
+            cmdline_pin = Some(parsed);
+        }
+    }
+    if let Some(rootflags) = abi::boot::cmdline_param(cmdline, "rootflags") {
+        for opt in rootflags.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(raw) = opt.strip_prefix("pinned_root=") {
+                let parsed = parse_pinned_root_sha384(raw, "rootflags.pinned_root")?;
+                if let Some(prev) = cmdline_pin
+                    && prev != parsed
+                {
+                    return Err(
+                        "conflicting pinned root digest in rootflags pinned_root".to_string()
+                    );
+                }
+                cmdline_pin = Some(parsed);
+            }
+        }
+    }
+
+    match (catalog_pin, cmdline_pin) {
+        (Some(cat), Some(cmd)) if cat != cmd => Err(
+            "cmdline pinned root digest does not match verified catalog sysroot digest".to_string(),
+        ),
+        (Some(cat), _) => Ok(cat),
+        (None, Some(_)) => Err(
+            "unsigned BLS entry or cmdline override cannot supply sole pinned root for public_unencrypted sysroot; verified catalog root digest label is required"
+                .to_string(),
+        ),
+        (None, None) => Err(
+            "missing verified catalog pinned immutable SHA-384 root digest (os.root.sha384 / os.cowfs.root_sha384 / os.cowfs.pinned_root) for public_unencrypted sysroot"
+                .to_string(),
+        ),
+    }
+}
+
 /// Resolve Stage 1 `/usr` DDI policy once (`BOOT-R2-P1-06`).
 ///
 /// Honors explicit `os.usr=none` unconditionally (never overridden by `/etc/fstab`), preserves
@@ -7083,5 +7694,639 @@ mod stage1_validation_tests {
 
         // Interactive Stage 2 cloud sign-in may still request full/wildcard session scopes.
         assert!(validate_boot_cloud_scope(BootStage::Stage2, &RemoteScope::full()).is_ok());
+    }
+
+    #[test]
+    fn kernel_boot_security_opts_fail_closed_and_enforce_c2_binding() {
+        // 1. Default / omitted opts -> fails closed EACCES.
+        let empty = ParsedKernelBootSecurity::from_opts_json(None).unwrap();
+        assert_eq!(empty.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // 2. Explicit allowUnsignedKernel:true without trust or releaseJson succeeds.
+        let dev = ParsedKernelBootSecurity::from_opts_json(Some(
+            r#"{"allowUnsignedKernel":true}"#,
+        ))
+        .unwrap();
+        assert!(dev.verify_before_esp().is_ok());
+
+        // 3. Valid trust + authenticated releaseJson/releaseSig + signed kernel/initramfs descriptors
+        //    passes; unauthenticated/tampered/mismatched/below-floor fails closed!
+        let release_seed = [0x66u8; 32];
+        let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
+        let trust = image::Trust {
+            format: "os.trust".to_string(),
+            version: image::TRUST_VERSION,
+            epoch: 1,
+            min_release_seq: 1,
+            root_mldsa_keys: std::collections::BTreeMap::new(),
+            root_slh_keys: std::collections::BTreeMap::new(),
+            release_keys: std::collections::BTreeMap::from([
+                image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
+            ]),
+            revoked: std::collections::BTreeSet::new(),
+        };
+        let trust_str = serde_json::to_string(&trust).unwrap();
+        let k_sha = image::digest(b"wasm-kernel-bytes");
+        let init_img_raw = b"{\"format\":\"os.image\",\"kind\":\"initramfs\"}";
+        let i_sha = image::digest(init_img_raw);
+        let desc = abi::boot::default_kernel_descriptor_with_digests("3.0.0", &k_sha, &i_sha);
+        let kernel_str = serde_json::to_string(&desc).unwrap();
+        let kernel_sha = image::digest(kernel_str.as_bytes());
+        let sig_str = serde_json::to_string(
+            &image::sign_mldsa87(
+                image::SIGNING_DOMAIN_KERNEL_V3,
+                kernel_str.as_bytes(),
+                &release_seed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let init_desc = abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &i_sha);
+        let init_desc_str = serde_json::to_string(&init_desc).unwrap();
+        let init_desc_sha = image::digest(init_desc_str.as_bytes());
+        let init_sig_str = serde_json::to_string(
+            &image::sign_mldsa87(
+                image::SIGNING_DOMAIN_KERNEL_V3,
+                init_desc_str.as_bytes(),
+                &release_seed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let release_str = json!({
+            "format": "os.release",
+            "version": 3,
+            "release_seq": 1,
+            "initramfs": i_sha,
+            "kernel_descriptor_sha384": kernel_sha,
+            "initramfs_descriptor_sha384": init_desc_sha,
+            "loader": { "client_kernel_sha384": k_sha },
+        })
+        .to_string();
+        let release_sig_str = serde_json::to_string(
+            &image::sign_mldsa87(
+                image::SIGNING_DOMAIN_RELEASE_V3,
+                release_str.as_bytes(),
+                &release_seed,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let good_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&good_opts)).unwrap();
+        assert!(parsed.verify_before_esp().is_ok());
+        assert!(parsed.verify_mounted_initramfs_bytes(init_img_raw).is_ok());
+        assert_eq!(
+            parsed
+                .verify_mounted_initramfs_bytes(b"{\"format\":\"os.image\",\"kind\":\"evil\"}")
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // releaseJson without releaseSig under trust MUST fail closed EACCES!
+        let missing_rel_sig = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&missing_rel_sig))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Tampered releaseJson with valid sig of original MUST fail closed EACCES!
+        let bad_rel_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": format!("{release_str} "),
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&bad_rel_opts))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Trust floor > release_seq MUST fail closed EACCES!
+        let mut high_floor_trust = trust.clone();
+        high_floor_trust.epoch = 2;
+        high_floor_trust.min_release_seq = 2;
+        let floor_opts = json!({
+            "trustJson": serde_json::to_string(&high_floor_trust).unwrap(),
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&floor_opts))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
+
+        // releaseJson without trustJson MUST fail closed even if allowUnsignedKernel:true!
+        let no_trust_with_rel = json!({
+            "releaseJson": release_str,
+            "allowUnsignedKernel": true,
+        })
+        .to_string();
+        assert_eq!(
+            ParsedKernelBootSecurity::from_opts_json(Some(&no_trust_with_rel))
+                .err()
+                .unwrap()
+                .errno,
+            Errno::EACCES
+        );
+
+        // kernelJson without initramfsDescJson/initramfsSig under trust MUST fail closed EACCES.
+        let missing_sig = json!({
+            "trustJson": trust_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&missing_sig)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // Tampered kernelJson under trust fails closed EACCES.
+        let tampered_kernel = format!("{kernel_str} ");
+        let bad_sig_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": tampered_kernel,
+            "kernelSig": sig_str,
+            "initramfsDescJson": init_desc_str,
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&bad_sig_opts)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // Tampered initramfsDescJson under trust fails closed EACCES.
+        let bad_init_opts = json!({
+            "trustJson": trust_str,
+            "kernelJson": kernel_str,
+            "kernelSig": sig_str,
+            "initramfsDescJson": format!("{init_desc_str} "),
+            "initramfsSig": init_sig_str,
+            "releaseJson": release_str,
+            "releaseSig": release_sig_str,
+        })
+        .to_string();
+        let parsed = ParsedKernelBootSecurity::from_opts_json(Some(&bad_init_opts)).unwrap();
+        assert_eq!(parsed.verify_before_esp().unwrap_err(), Errno::EACCES);
+
+        // Malformed / non-ASCII BootProfile generation fails validation without panicking.
+        for bad_gen in [
+            "éééééééééééé",
+            &"A".repeat(96),
+            &"a".repeat(64),
+            "",
+        ] {
+            let prof = BootProfile {
+                generation: Some(bad_gen.to_string()),
+                ..BootProfile::default()
+            };
+            assert_eq!(prof.validate().unwrap_err(), Errno::EINVAL);
+            assert!(abi::boot::boot_version_for_generation(prof.generation.as_deref()).is_err());
+        }
+    }
+
+    #[test]
+    fn h1_cloud_ctl_atomic_account_binding_strips_headers_and_returns_409_on_mismatch() {
+        use abi::contract::InstanceIdentity;
+        use kernel::init::Init;
+        use kernel::login::Session as LoginSession;
+        use kernel::proc_table::{LocalCred, LocalProcessTable, RemoteCredRef, SpawnSpec};
+        use std::cell::Cell;
+
+        // 1. Header parsing strips `X-Cloud-Expected-*` (case-insensitively) and keeps strict validation.
+        let (req, stripped, expected) = parse_cloud_ctl_ioctl_arg(json!({
+            "method": "POST",
+            "path": "/api/cloud/orgs/acme/service-accounts/bot/keys",
+            "body": { "label": "ci" },
+            "headers": {
+                "x-cloud-expected-uid": "2001",
+                "X-Cloud-Expected-User": "alice",
+                "X-Trace": "t1"
+            }
+        }))
+        .unwrap();
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.path, "/api/cloud/orgs/acme/service-accounts/bot/keys");
+        assert_eq!(expected.uid.as_deref(), Some("2001"));
+        assert_eq!(expected.user.as_deref(), Some("alice"));
+        assert!(!stripped.contains_key("x-cloud-expected-uid"));
+        assert!(!stripped.contains_key("X-Cloud-Expected-Uid"));
+        assert!(!stripped.contains_key("X-Cloud-Expected-User"));
+        assert_eq!(stripped.get("X-Trace").map(String::as_str), Some("t1"));
+        assert!(parse_cloud_ctl_ioctl_arg(json!({
+            "method": "POST",
+            "path": "/api/cloud/context",
+            "headers": { "X-Cloud-Expected-Uid": 2001 }
+        }))
+        .is_err());
+
+        // Build an in-memory kernel State with a live Settings process holding a cached CloudControl cred.
+        let now = 1_700_000_000u64;
+        let account = LocalAccount::default();
+        let mut table = LocalProcessTable::new(
+            InstanceIdentity {
+                instance: "test-inst".into(),
+                host: "browser".into(),
+            },
+            now,
+        );
+        let _ = table.boot_init("boot-1", now);
+        let proc_identity = account.identity();
+        let mut cred = LocalCred::local_only(proc_identity.clone(), 0o022);
+        cred.cloud_access = true;
+        let pid = table
+            .spawn(SpawnSpec::new("/usr/bin/settings", cred, "browser"), now)
+            .expect("spawn settings proc")
+            .pid;
+        let owner_host = table.proc(pid).unwrap().owner_host.clone();
+        let make_remote = |uid: u32, tok: &str| RemoteCredRef {
+            token: tok.into(),
+            uid,
+            gid: uid,
+            groups: vec![uid],
+            instance_id: "test-inst".into(),
+            lineage: "lin-1".into(),
+            cloud_access: true,
+            scope: RemoteScope::full(),
+        };
+        let state = Rc::new(RefCell::new(crate::State {
+            instance_id: "test-inst".into(),
+            host_proof: "proof".into(),
+            boot: "boot-1".into(),
+            namespace: "test-inst".into(),
+            table,
+            account: account.clone(),
+            account_epoch: 1,
+            proc_account_epoch: HashMap::new(),
+            cloud_session: None,
+            cloud_session_gen: 1,
+            attachment_lock: Default::default(),
+            cloud_root_active: false,
+            sudo_timestamps: BTreeMap::new(),
+            remote_attached: false,
+            host_epoch: 0,
+            pending_revocations: Vec::new(),
+            volume_tokens: Default::default(),
+            pending_detach: false,
+            attached_devices: BTreeMap::new(),
+            init_state: Init::new("boot-1".into(), now),
+            login_session: LoginSession::new("test-inst:s1".into(), account.uid, now + 86_400, now),
+            login_profiles: BTreeMap::new(),
+            seat_policies: BTreeMap::new(),
+            boot_seq: 1,
+            session_seq: 1,
+        }));
+        state
+            .borrow_mut()
+            .table
+            .set_cred(
+                &owner_host,
+                pid,
+                proc_identity.clone(),
+                Some(make_remote(2001, "tok-alice")),
+            )
+            .unwrap();
+
+        let req_for_alice = || {
+            json!({
+                "method": "POST",
+                "path": "/api/cloud/orgs/acme/service-accounts/bot/keys",
+                "body": { "label": "ci" },
+                "headers": {
+                    "X-Cloud-Expected-Uid": "2001",
+                    "X-Cloud-Expected-User": "alice"
+                }
+            })
+        };
+
+        // 2. Signed-out cloud session -> immediate 409 Conflict BEFORE forwarding upstream!
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_c = Rc::clone(&calls);
+        let resp_signed_out = block_on(execute_cloud_ctl_request(
+            &state,
+            pid,
+            req_for_alice(),
+            move |_, _, _, _, _| async move {
+                calls_c.set(calls_c.get() + 1);
+                Ok(abi::sysroot::CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "ok": true }),
+                })
+            },
+        ))
+        .unwrap();
+        assert_eq!(calls.get(), 0, "signed-out mismatch must NEVER forward upstream");
+        assert_eq!(resp_signed_out.status, 409);
+        assert_eq!(
+            resp_signed_out.body,
+            json!({
+                "error": "cloud account changed during request",
+                "code": "cloud_account_changed",
+            })
+        );
+
+        // 3. Mismatched cloud_uid or cloud_user -> immediate 409 Conflict BEFORE forwarding!
+        let make_cs = |cloud_uid: u32, cloud_user: &str, revoked: bool| CloudSession {
+            cloud_user: cloud_user.into(),
+            cloud_uid,
+            cloud_gid: cloud_uid,
+            cloud_groups: vec![cloud_uid],
+            local_uid: account.uid,
+            login_generation: 1,
+            scope: RemoteScope::full(),
+            page_token: "page-tok".into(),
+            signed_in_at: now,
+            revoked,
+        };
+        for (uid, uname, revoked, label) in [
+            (2002, "alice", false, "uid mismatch"),
+            (2001, "bob", false, "user mismatch"),
+            (2001, "alice", true, "revoked session"),
+        ] {
+            state.borrow_mut().cloud_session = Some(make_cs(uid, uname, revoked));
+            let calls_c = Rc::clone(&calls);
+            let resp = block_on(execute_cloud_ctl_request(
+                &state,
+                pid,
+                req_for_alice(),
+                move |_, _, _, _, _| async move {
+                    calls_c.set(calls_c.get() + 1);
+                    Ok(abi::sysroot::CloudApiIoctlResp {
+                        status: 201,
+                        body: json!({ "ok": true }),
+                    })
+                },
+            ))
+            .unwrap();
+            assert_eq!(calls.get(), 0, "{label} must NEVER forward upstream");
+            assert_eq!(resp.status, 409, "{label} must return 409");
+            assert_eq!(resp.body["code"], json!("cloud_account_changed"));
+        }
+
+        // 4. Stale cached RemoteCredRef belonging to a different cloud UID -> immediate 409!
+        state.borrow_mut().cloud_session = Some(make_cs(2001, "alice", false));
+        let _ = state.borrow_mut().table.set_cred(
+            &owner_host,
+            pid,
+            proc_identity.clone(),
+            Some(make_remote(2002, "tok-bob")),
+        );
+        let calls_c = Rc::clone(&calls);
+        let resp_rem_mismatch = block_on(execute_cloud_ctl_request(
+            &state,
+            pid,
+            req_for_alice(),
+            move |_, _, _, _, _| async move {
+                calls_c.set(calls_c.get() + 1);
+                Ok(abi::sysroot::CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "ok": true }),
+                })
+            },
+        ))
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        assert_eq!(resp_rem_mismatch.status, 409);
+        assert_eq!(resp_rem_mismatch.body["code"], json!("cloud_account_changed"));
+
+        // 5. Generation change between pre-mint and post-mint check -> 409!
+        {
+            let st = state.borrow();
+            let err = verify_cloud_ctl_account_binding(
+                &st,
+                &expected,
+                Some(st.cloud_session_gen + 1),
+                Some(2001),
+            )
+            .unwrap_err();
+            assert_eq!(err.status, 409);
+            assert_eq!(err.body["code"], json!("cloud_account_changed"));
+        }
+
+        // 6. Matching active CloudSession + matching cached cred -> forwards upstream cleanly!
+        let _ = state.borrow_mut().table.set_cred(
+            &owner_host,
+            pid,
+            proc_identity,
+            Some(make_remote(2001, "tok-alice")),
+        );
+        let calls_c = Rc::clone(&calls);
+        let resp_ok = block_on(execute_cloud_ctl_request(
+            &state,
+            pid,
+            req_for_alice(),
+            move |inst, tok, method, path, body| async move {
+                calls_c.set(calls_c.get() + 1);
+                assert_eq!(inst, "test-inst");
+                assert_eq!(tok, "tok-alice");
+                assert_eq!(method, "POST");
+                assert_eq!(path, "/api/cloud/orgs/acme/service-accounts/bot/keys");
+                assert_eq!(body, Some(json!({ "label": "ci" })));
+                Ok(abi::sysroot::CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "key": { "kid": "k1" } }),
+                })
+            },
+        ))
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert_eq!(resp_ok.status, 201);
+        assert_eq!(resp_ok.body["key"]["kid"], json!("k1"));
+    }
+
+    #[test]
+    fn b3_public_unencrypted_sysroot_requires_verified_pinned_root_digest() {
+        let digest_a = cowtree::CasDigest([0x1au8; 48]);
+        let digest_b = cowtree::CasDigest([0x2bu8; 48]);
+        let hex_a = digest_a.to_hex();
+        let hex_b = digest_b.to_hex();
+        let make_record = |labels: BTreeMap<String, String>| abi::sysroot::SysrootRecord {
+            id: "sr:acme:sys:base".into(),
+            org_id: "org:acme".into(),
+            org_slug: "acme".into(),
+            namespace_id: "ns:acme:sys".into(),
+            namespace_slug: "sys".into(),
+            slug: "base".into(),
+            display_name: "Base".into(),
+            backing: abi::sysroot::SysrootBacking::Cowfs,
+            tenant: Some("org-acme".into()),
+            volume_id: Some("sr_acme_sys_base".into()),
+            image_ref: None,
+            do_name: None,
+            labels,
+            created_by: 1,
+            created_at: 100,
+        };
+        let base_cmd = "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted";
+
+        // 1. No pinned digest anywhere -> fail closed!
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+
+        // 2. Verified catalog label pins root digest cleanly.
+        let mut labels_a = BTreeMap::new();
+        labels_a.insert("os.root.sha384".into(), format!("sha384:{hex_a}"));
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(labels_a.clone()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .unwrap(),
+            digest_a
+        );
+
+        // 3. Matching catalog label + cmdline pin succeeds; mismatch fails closed!
+        let cmd_a = format!("{base_cmd} os.root.sha384={hex_a}");
+        let cmd_b = format!("{base_cmd} os.root.sha384={hex_b}");
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &cmd_a,
+                &make_record(labels_a.clone()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .unwrap(),
+            digest_a
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &cmd_b,
+                &make_record(labels_a),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+
+        // 4. B3-boot: Unsigned BLS entry cmdline pin MUST NEVER serve as the sole root digest!
+        let rf_cmd = format!(
+            "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted,pinned_root={hex_a}"
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &cmd_a,
+                &make_record(BTreeMap::new()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+        // Secondary catalog label key (`os.cowfs.root_sha384`) matches `rootflags=pinned_root=...`
+        // and rejects any mismatching `pinned_root`.
+        let mut labels_cowfs = BTreeMap::new();
+        labels_cowfs.insert("os.cowfs.root_sha384".into(), hex_a.clone());
+        assert_eq!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd,
+                &make_record(labels_cowfs.clone()),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .unwrap(),
+            digest_a
+        );
+        let rf_cmd_b = format!(
+            "root=cowfs:sr:acme:sys:base ro rootflags=subvol=@,public_unencrypted,pinned_root={hex_b}"
+        );
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                &rf_cmd_b,
+                &make_record(labels_cowfs),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+
+        // 5. All-zero digest, malformed digest, and conflicting volume_id all rejected!
+        let mut zero_lbl = BTreeMap::new();
+        zero_lbl.insert("os.root.sha384".into(), "00".repeat(48));
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(zero_lbl),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+        let mut bad_lbl = BTreeMap::new();
+        bad_lbl.insert("os.root.sha384".into(), "not-a-digest".into());
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(bad_lbl),
+                "sr_acme_sys_base",
+                "org-acme",
+            )
+            .is_err()
+        );
+        let mut ok_lbl = BTreeMap::new();
+        ok_lbl.insert("os.cowfs.pinned_root".into(), hex_a);
+        assert!(
+            resolve_public_unencrypted_sysroot_pinned_root(
+                base_cmd,
+                &make_record(ok_lbl),
+                "sr_acme_sys_other",
+                "org-acme",
+            )
+            .is_err()
+        );
     }
 }

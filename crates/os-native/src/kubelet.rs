@@ -59,10 +59,24 @@ pub async fn enroll_native_node(
     base_url: &str,
     bootstrap_token: &str,
 ) -> Result<NodeEnrollment, String> {
+    enroll_native_node_with_tls(state_dir, base_url, bootstrap_token, None).await
+}
+
+/// Exchange a single-use bootstrap token (`osbt_*`) using an optional TLS 1.3 [`rustls::ClientConfig`]
+/// and persist `$STATE/kubelet/enrollment.json` (`0600`).
+pub async fn enroll_native_node_with_tls(
+    state_dir: &Path,
+    base_url: &str,
+    bootstrap_token: &str,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
+) -> Result<NodeEnrollment, String> {
     let enrolled_origin = crate::cluster_http::canonical_origin(base_url)?;
     let instance_id = try_new_uuid_v4().map_err(|e| format!("instance entropy: {e:?}"))?;
     let host_proof = try_random_hex(32).map_err(|e| format!("host proof entropy: {e:?}"))?;
-    let client = NativeServiceAuthClient::new(base_url);
+    let mut client = NativeServiceAuthClient::new(base_url);
+    if let Some(cfg) = tls_config {
+        client = client.with_tls_config(cfg);
+    }
     let issued = client
         .exchange_bootstrap(bootstrap_token.trim(), &instance_id, &host_proof)
         .await?;
@@ -293,6 +307,14 @@ pub struct NativeKubeletRunOptions {
     pub capabilities: Vec<String>,
     pub ready_file: Option<PathBuf>,
     pub drain_flag: Option<Arc<AtomicBool>>,
+    /// External Trust v3 anchor file used to verify OCI sandbox images and lazy inputs.
+    pub trust_path: Option<PathBuf>,
+    /// Optional pre-loaded Trust v3 anchor (e.g. inherited from an in-process boot).
+    pub trust: Option<os_image::Trust>,
+    /// Explicit dev/test opt-in allowing unsigned OCI artifacts when no trust anchor is set.
+    pub allow_unsigned_dev: bool,
+    /// Optional TLS 1.3 client configuration for `https://` / `wss://` control-plane and OCI calls.
+    pub tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl NativeKubeletRunOptions {
@@ -304,6 +326,10 @@ impl NativeKubeletRunOptions {
             capabilities: vec!["wasix".into(), "cowfs".into(), "oci".into()],
             ready_file: None,
             drain_flag: None,
+            trust_path: None,
+            trust: None,
+            allow_unsigned_dev: false,
+            tls_config: None,
         }
     }
 }
@@ -329,6 +355,10 @@ struct NativeSandboxRunner {
     store_dir: PathBuf,
     active: ActiveAttempts,
     revocations: Arc<PendingRevocations>,
+    trust: Option<os_image::Trust>,
+    trust_path: Option<PathBuf>,
+    allow_unsigned_dev: bool,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl SandboxRunner for NativeSandboxRunner {
@@ -475,6 +505,10 @@ impl SandboxRunner for NativeSandboxRunner {
                     storage_token: read.cred.token,
                     instance_id: self.enroll.instance_id.clone(),
                     attempt_deadline: Some(monotonic_deadline),
+                    trust: self.trust.clone(),
+                    trust_path: self.trust_path.clone(),
+                    allow_unsigned_dev: self.allow_unsigned_dev,
+                    tls_config: self.tls_config.clone(),
                 }),
                 memory_max_bytes: req.spec.memory_max_bytes,
                 pids_max: req.spec.pids_max,
@@ -615,6 +649,7 @@ struct NativeArtifactStager {
     enroll: NodeEnrollment,
     store_dir: PathBuf,
     active: ActiveAttempts,
+    tls_config: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl NativeArtifactStager {
@@ -683,6 +718,7 @@ impl ArtifactStager for NativeArtifactStager {
             let vol_id = VolumeId(out_vol_id.clone());
             let repo = req.spec.output_repo.clone();
             let tag_clone = staging_tag.clone();
+            let tls_config = self.tls_config.clone();
 
             let pushed = tokio::task::spawn_blocking(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -693,10 +729,12 @@ impl ArtifactStager for NativeArtifactStager {
                 local.block_on(&rt, async move {
                     let hs = Rc::new(NativeSqliteHeadStore::open(&store_dir)?);
                     let ps = Rc::new(NativePackStore::open(&store_dir)?);
-                    let transport = Rc::new(
-                        NativeOciTransport::new(&base_url, &token, &instance_id)
-                            .with_attempt_guard(cancel_flag, deadline),
-                    );
+                    let mut tr = NativeOciTransport::new(&base_url, &token, &instance_id)
+                        .with_attempt_guard(cancel_flag, deadline);
+                    if let Some(cfg) = tls_config {
+                        tr = tr.with_tls_config(cfg);
+                    }
+                    let transport = Rc::new(tr);
                     let client = OciClient::new(&base_url, transport);
                     let mut opts = OciPushOptions::default();
                     opts.extra_annotations
@@ -733,6 +771,7 @@ impl ArtifactStager for NativeArtifactStager {
             let digest = staged.manifest_digest.clone();
             let staging_tag = staged.staging_tag.clone();
             let result_tag = format!("result-{}", req.workload_id);
+            let tls_config = self.tls_config.clone();
 
             let res: Result<(), Errno> = tokio::task::spawn_blocking(move || {
                 let rt = tokio::runtime::Builder::new_current_thread()
@@ -741,10 +780,12 @@ impl ArtifactStager for NativeArtifactStager {
                     .map_err(|_| Errno::EIO)?;
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
-                    let transport = Rc::new(
-                        NativeOciTransport::new(&base_url, &token, &instance_id)
-                            .with_attempt_guard(cancel_flag, deadline),
-                    );
+                    let mut tr = NativeOciTransport::new(&base_url, &token, &instance_id)
+                        .with_attempt_guard(cancel_flag, deadline);
+                    if let Some(cfg) = tls_config {
+                        tr = tr.with_tls_config(cfg);
+                    }
+                    let transport = Rc::new(tr);
                     let client = OciClient::new(&base_url, transport);
                     let (_d, mt, raw) = client.get_manifest(&repo, &digest).await?;
                     let _ = client.put_manifest(&repo, &result_tag, &mt, &raw).await?;
@@ -775,6 +816,7 @@ impl ArtifactStager for NativeArtifactStager {
             let repo = staged.repo.clone();
             let staging_tag = staged.staging_tag.clone();
             let digest = staged.manifest_digest.clone();
+            let tls_config = self.tls_config.clone();
 
             let _ = tokio::task::spawn_blocking(move || {
                 let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -785,10 +827,12 @@ impl ArtifactStager for NativeArtifactStager {
                 };
                 let local = tokio::task::LocalSet::new();
                 local.block_on(&rt, async move {
-                    let transport = Rc::new(
-                        NativeOciTransport::new(&base_url, &token, &instance_id)
-                            .with_attempt_guard(cancel_flag, deadline),
-                    );
+                    let mut tr = NativeOciTransport::new(&base_url, &token, &instance_id)
+                        .with_attempt_guard(cancel_flag, deadline);
+                    if let Some(cfg) = tls_config {
+                        tr = tr.with_tls_config(cfg);
+                    }
+                    let transport = Rc::new(tr);
                     let client = OciClient::new(&base_url, transport);
                     let _ = client.delete_manifest(&repo, &staging_tag).await;
                     let _ = client.delete_manifest(&repo, &digest).await;
@@ -808,9 +852,16 @@ pub async fn run_native_kubelet_loop(
     let store_dir = kubelet_store_dir(&opts.state_dir);
     std::fs::create_dir_all(&store_dir)
         .map_err(|e| format!("create {}: {e}", store_dir.display()))?;
+    if let Some(ref trust_path) = opts.trust_path {
+        let _ = crate::release::load_external_trust(&store_dir, trust_path)?;
+    }
 
-    let cluster_client = HttpClusterClient::from_enrollment(&enroll)?;
-    let auth_client = NativeServiceAuthClient::new(&enroll.base_url);
+    let mut cluster_client = HttpClusterClient::from_enrollment(&enroll)?;
+    let mut auth_client = NativeServiceAuthClient::new(&enroll.base_url);
+    if let Some(ref cfg) = opts.tls_config {
+        cluster_client = cluster_client.with_tls_config(Arc::clone(cfg));
+        auth_client = auth_client.with_tls_config(Arc::clone(cfg));
+    }
     let grant = ClusterGrant {
         tenant: enroll.tenant.clone(),
         owner: format!("node:{}", enroll.node_id),
@@ -1133,11 +1184,16 @@ pub async fn run_native_kubelet_loop(
         store_dir: store_dir.clone(),
         active: Arc::clone(&active),
         revocations: Arc::clone(&revocations),
+        trust: opts.trust.clone(),
+        trust_path: opts.trust_path.clone(),
+        allow_unsigned_dev: opts.allow_unsigned_dev,
+        tls_config: opts.tls_config.clone(),
     };
     let stager = NativeArtifactStager {
         enroll: enroll.clone(),
         store_dir,
         active: Arc::clone(&active),
+        tls_config: opts.tls_config.clone(),
     };
 
     let mut poll_tick = tokio::time::interval(Duration::from_millis(750));
@@ -1814,11 +1870,16 @@ async fn attempt_credentials_expiry_and_cleanup_are_keyed_by_workload_and_genera
         auth_client: NativeServiceAuthClient::new("http://127.0.0.1:9999"),
         enroll: enroll.clone(),
         revocations: Arc::clone(&revocations),
+        trust: None,
+        trust_path: None,
+        allow_unsigned_dev: false,
+        tls_config: None,
     };
     let stager = NativeArtifactStager {
         active: active.clone(),
         enroll,
         store_dir: PathBuf::new(),
+        tls_config: None,
     };
     let token = |id, generation| {
         stager

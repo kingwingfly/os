@@ -1266,14 +1266,13 @@ impl Parser {
                     });
                 }
                 // Validate known attribute names at parse time so typos fail fast!
-                let valid_attr = match (root.as_str(), field.as_str()) {
+                let valid_attr = matches!(
+                    (root.as_str(), field.as_str()),
                     (
                         "resource",
                         "id" | "kind" | "type" | "org" | "namespace" | "name" | "slug" | "backing",
-                    ) => true,
-                    ("request", "time" | "epoch" | "permission") => true,
-                    _ => false,
-                };
+                    ) | ("request", "time" | "epoch" | "permission")
+                );
                 if !valid_attr {
                     return Err(format!("unknown attribute '{root}.{field}'"));
                 }
@@ -1713,6 +1712,7 @@ pub fn checked_oslogin_group_gid(seq: u64) -> Option<u32> {
 ///     bypass POSIX ACLs/owners on other users' files!
 /// - For non-root users: always map to their immutable OS Login POSIX UID/GID (`100_000+`),
 ///   plus their org group GIDs and (when writable) `fs_group` (defaulting to `ORG_WRITER_GID = 2000`).
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_posix_identity(
     cloud_uid: u32,
     profile_posix_uid: u32,

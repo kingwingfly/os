@@ -32,7 +32,7 @@ pub const BOOTSTRAP_NS: &str = "bootstrap";
 /// A remote service credential (or remote container job credential).
 #[derive(Clone, Debug, serde::Serialize, Deserialize)]
 pub struct Credential {
-    /// The SHA-256 hash of the token carried in requests.
+    /// The SHA-384 hash (64-char base64url) of the token carried in requests.
     pub token: String,
     pub ns: String,
     /// Legacy/job numeric pid field (0 for ServiceAuth v2 instance-scoped credentials).
@@ -593,17 +593,11 @@ impl Db {
 /// Shared liveness check for `session.*` and `node.*` credential namespaces.
 /// Explicitly rejects `bootstrap`, `guest.*`, `anonymous`, `jobs`, and malformed namespaces.
 pub(crate) fn cred_ns_alive(db: &Db, ns: &str, now: u64) -> bool {
-    #[derive(Deserialize)]
-    struct Exists {
-        #[serde(rename = "n")]
-        _n: u8,
-    }
     if let Some(sess_key) = ns.strip_prefix("session.") {
-        !db.rows::<Exists>(
-            "SELECT 1 AS n FROM sessions WHERE key = ? AND expires > ?",
-            vec![text(sess_key), int(now)],
-        )
-        .is_empty()
+        // Codex Additional High 4: Validate through `db.session(sess_key)` (which enforces
+        // `oidc_session_revoked`) instead of reading the raw `sessions` table, so process
+        // credentials derived from an orphaned/revoked OIDC session fail closed too!
+        db.session(sess_key).is_some_and(|s| s.expires > now)
     } else if let Some(enroll_id) = ns.strip_prefix("node.") {
         abi::auth_v2::valid_id(enroll_id)
     } else if let Some(sa_org) = ns.strip_prefix("sa.") {
@@ -837,58 +831,12 @@ pub async fn internal(
             let Ok(asked) = req.json::<BasicAsked>().await else {
                 return Ok(Some(Reply::error("Invalid basic auth request", 400)));
             };
-            let uname = asked.username.clone();
-            let (user, root) =
-                transact(state, move |db| ((db.user(&uname), db.user("root")), false))?;
-            let verified = if let Some(account) = user.as_ref().or(root.as_ref()) {
-                auth::verify(&asked.password, account, env).await?
-            } else {
-                false
-            };
-            let uname2 = asked.username;
+            let username = asked.username;
+            let secret = asked.password;
             let asked_tenant = asked.tenant;
             transact(state, move |db| {
-                let Some(u) = db.user(&uname2) else {
-                    return (Reply::error("unauthorized", 401), false);
-                };
-                if !verified
-                    || user.as_ref().is_none_or(|old| {
-                        old.hash != u.hash || old.salt != u.salt || old.id != u.id
-                    })
-                    || u.locked
-                    || u.id == 0 && crate::tenancy::break_glass_disabled(db)
-                    || os_core::permissions::is_guest_id(u.id)
-                {
-                    return (Reply::error("unauthorized", 401), false);
-                }
-                let mut scope = RemoteScope {
-                    registry_pull: true,
-                    registry_push: true,
-                    ..Default::default()
-                };
-                let Some(tg) = crate::tenancy::authorize_tenant(
-                    db,
-                    u.id,
-                    false,
-                    None,
-                    &mut scope,
-                    None,
-                    asked_tenant.as_deref(),
-                    true,
-                    crate::tenancy::TenantService::Registry,
-                ) else {
-                    return (Reply::error("denied", 403), false);
-                };
-                if tg.force_ro {
-                    scope.registry_push = false;
-                }
                 (
-                    Reply::ok(json!({
-                        "tenant": tg.tenant,
-                        "uid": u.id,
-                        "scope": scope,
-                        "admin": tg.admin,
-                    })),
+                    verify_registry_basic_db(db, &username, &secret, asked_tenant.as_deref()),
                     false,
                 )
             })?
@@ -913,132 +861,19 @@ pub async fn internal(
                 return Ok(Some(Reply::error("Invalid bearer verify request", 400)));
             };
             transact(state, move |db| {
-                let reply = match (asked.ns, asked.cred_hash) {
-                    (Some(ns), Some(cred_hash)) => {
-                        if !cred_ns_alive(db, &ns, auth::now()) {
-                            return (Reply::error("unauthorized", 401), false);
-                        }
-                        let Some(cred) = db.credential_of(&cred_hash, &ns) else {
-                            return (Reply::error("unauthorized", 401), false);
-                        };
-                        if (cred.ns.starts_with("node.") && !cred.is_node())
-                            || cred.uid != asked.uid
-                            || cred.job().is_some()
-                            || cred.instance_id().is_none()
-                            || os_core::permissions::is_guest_id(cred.uid)
-                        {
-                            return (Reply::error("unauthorized", 401), false);
-                        }
-                        let Some(mut scope) = cred.scope() else {
-                            return (Reply::error("unauthorized", 401), false);
-                        };
-                        let allow_other = scope.registry_pull
-                            && scope.registry_push
-                            && scope.registry_repos.is_empty();
-                        let sa_p = cred.sa_principal();
-                        let Some(tg) = crate::tenancy::authorize_tenant(
-                            db,
-                            cred.uid,
-                            cred.is_node(),
-                            sa_p.as_deref(),
-                            &mut scope,
-                            cred.ns.strip_prefix("session."),
-                            Some(&asked.tenant),
-                            allow_other,
-                            crate::tenancy::TenantService::Registry,
-                        ) else {
-                            return (Reply::error("denied", 403), false);
-                        };
-                        if tg.force_ro {
-                            scope.registry_push = false;
-                        }
-                        let allowed = match asked.repo.as_deref() {
-                            Some(repo) => scope.allows_registry(repo, asked.push),
-                            None if asked.push => scope.registry_push,
-                            None => scope.registry_pull || scope.registry_push,
-                        };
-                        if !allowed {
-                            return (Reply::error("denied", 403), false);
-                        }
-                        if let Some(src_repo) = asked.from_repo.as_deref()
-                            && !scope.allows_registry(src_repo, false)
-                        {
-                            return (Reply::error("denied", 403), false);
-                        }
-                        Reply::ok(json!(crate::storage_do::Grant {
-                            tenant_admin: false,
-                            can_read: tg.volume_read,
-                            can_write: tg.volume_write,
-                            volume_generation: tg.volume_generation,
-                            fork_destination: None,
-                            fork_generation: None,
-                            tenant: tg.tenant,
-                            ns: cred.ns,
-                            owner: cred.token,
-                            scope,
-                            admin: tg.admin,
-                        }))
-                    }
-                    (None, None) => {
-                        let Some((_, u)) = db.user_by_id(asked.uid) else {
-                            return (Reply::error("unauthorized", 401), false);
-                        };
-                        if u.locked
-                            || u.id == 0 && crate::tenancy::break_glass_disabled(db)
-                            || os_core::permissions::is_guest_id(u.id)
-                        {
-                            return (Reply::error("unauthorized", 401), false);
-                        }
-                        let mut scope = RemoteScope {
-                            registry_pull: true,
-                            registry_push: true,
-                            ..Default::default()
-                        };
-                        let Some(tg) = crate::tenancy::authorize_tenant(
-                            db,
-                            u.id,
-                            false,
-                            None,
-                            &mut scope,
-                            None,
-                            Some(&asked.tenant),
-                            true,
-                            crate::tenancy::TenantService::Registry,
-                        ) else {
-                            return (Reply::error("denied", 403), false);
-                        };
-                        if tg.force_ro {
-                            scope.registry_push = false;
-                        }
-                        if asked.push && !scope.registry_push
-                            || asked
-                                .repo
-                                .as_deref()
-                                .is_some_and(|repo| !scope.allows_registry(repo, asked.push))
-                            || asked
-                                .from_repo
-                                .as_deref()
-                                .is_some_and(|repo| !scope.allows_registry(repo, false))
-                        {
-                            return (Reply::error("denied", 403), false);
-                        }
-                        Reply::ok(json!(crate::storage_do::Grant {
-                            tenant_admin: false,
-                            can_read: false,
-                            can_write: false,
-                            volume_generation: None,
-                            fork_generation: None,
-                            fork_destination: None,
-                            tenant: tg.tenant,
-                            ns: String::new(),
-                            owner: format!("basic:u{}", u.id),
-                            scope,
-                            admin: tg.admin,
-                        }))
-                    }
-                    _ => Reply::error("unauthorized", 401),
-                };
-                (reply, false)
+                (
+                    verify_registry_bearer_db(
+                        db,
+                        asked.uid,
+                        &asked.tenant,
+                        asked.ns.as_deref(),
+                        asked.cred_hash.as_deref(),
+                        asked.repo.as_deref(),
+                        asked.push,
+                        asked.from_repo.as_deref(),
+                    ),
+                    false,
+                )
             })?
         }
         "/internal/service-auth/verify-volume" => {
@@ -1049,10 +884,16 @@ pub async fn internal(
                 .headers()
                 .get("X-OS-Volume")?
                 .filter(|s| !s.is_empty());
+            let no_drain = req
+                .headers()
+                .get("X-OS-Storage-Revalidate")?
+                .as_deref()
+                == Some("1");
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
-            crate::api::run(state, move |db| {
-                let grant =
+            let asked_volume_for_drain = asked_volume.clone();
+            let outcome = transact(state, move |db| {
+                let resolved =
                     resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
                         let mut scope = cred.scope()?;
                         if !scope.volumes
@@ -1101,7 +942,18 @@ pub async fn internal(
                                 )
                                 .allowed
                             });
-                        Some(crate::storage_do::Grant {
+                        let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
+                            crate::tenancy::resolve_caller_pqc_keys(db, &cred);
+                        // Strictly allow `PublicUnencrypted` ONLY for registered immutable catalog
+                        // sysroots (`cowfs`/`oci` catalog entries) — never arbitrary name prefixes.
+                        let allow_public_unencrypted = tg.is_sysroot;
+                        let has_pending = !crate::tenancy::list_pending_volume_revocations(
+                            db,
+                            &tg.tenant,
+                            asked_volume.as_deref(),
+                        )
+                        .is_empty();
+                        let grant = crate::storage_do::Grant {
                             tenant_admin,
                             can_read: tg.volume_read,
                             can_write: tg.volume_write,
@@ -1113,13 +965,126 @@ pub async fn internal(
                             owner: cred.token,
                             scope,
                             admin: tg.admin,
-                        })
+                            kem_kid_hex,
+                            dsa_kid_hex,
+                            ml_dsa_87_pk_b64,
+                            caller_keys,
+                            allow_public_unencrypted,
+                        };
+                        Some((grant, has_pending))
                     });
-                match grant {
-                    Some(g) => Reply::ok(json!(g)),
-                    None => crate::api::errno_reply(&Errno::EACCES.into()),
+                (resolved, false)
+            })?;
+            match outcome {
+                None => crate::api::errno_reply(&Errno::EACCES.into()),
+                Some((grant, false)) => Reply::ok(json!(grant)),
+                Some((_, true)) if no_drain => Reply {
+                    status: 503,
+                    body: json!({ "drain_required": true }),
+                    cookie: None,
+                    commit: false,
+                },
+                Some((grant, true)) => {
+                    if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
+                        env,
+                        state,
+                        &grant.tenant,
+                        asked_volume_for_drain.as_deref(),
+                    )
+                    .await
+                    {
+                        worker::console_error!(
+                            "verify-volume failed to drain pending revocations for tenant={}: {err}",
+                            grant.tenant
+                        );
+                        crate::api::errno_reply(&Errno::EIO.into())
+                    } else {
+                        Reply::ok(json!(grant))
+                    }
                 }
-            })?
+            }
+        }
+        "/internal/service-auth/volume-members-keys" => {
+            let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
+            let instance = req.headers().get("X-OS-Instance")?;
+            let asked_tenant = req.headers().get("X-OS-Tenant")?;
+            let asked_volume = req
+                .headers()
+                .get("X-OS-Volume")?
+                .filter(|s| !s.is_empty());
+            let has_cookie = key.is_some() || guest.is_some();
+            let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
+            let Some(vol_id) = asked_volume.as_deref() else {
+                return Ok(Some(crate::api::errno_reply(&Errno::EINVAL.into())));
+            };
+            if !abi::auth_v2::valid_id(vol_id) {
+                return Ok(Some(crate::api::errno_reply(&Errno::EINVAL.into())));
+            }
+            let vol_owned = vol_id.to_owned();
+            let outcome = transact(state, move |db| {
+                let result =
+                    resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(|cred| {
+                        let mut scope = cred.scope()?;
+                        if !scope.volumes
+                            || cred.job().is_some()
+                            || cred.instance_id().is_none()
+                            || os_core::permissions::is_guest_id(cred.uid)
+                            || cred.check_instance(instance.as_deref()).is_err()
+                        {
+                            return None;
+                        }
+                        let allow_other = !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let sa_p = cred.sa_principal();
+                        let tg = crate::tenancy::authorize_tenant(
+                            db,
+                            cred.uid,
+                            cred.is_node(),
+                            sa_p.as_deref(),
+                            &mut scope,
+                            cred.ns.strip_prefix("session."),
+                            asked_tenant.as_deref(),
+                            allow_other,
+                            crate::tenancy::TenantService::Volume {
+                                volume_id: Some(&vol_owned),
+                            },
+                        )?;
+                        if !tg.volume_read && !tg.volume_write {
+                            return None;
+                        }
+                        let has_pending = !crate::tenancy::list_pending_volume_revocations(
+                            db,
+                            &tg.tenant,
+                            Some(&vol_owned),
+                        )
+                        .is_empty();
+                        let dir =
+                            crate::tenancy::list_volume_member_keys(db, &tg.tenant, &vol_owned)?;
+                        Some((dir, has_pending))
+                    });
+                (result, false)
+            })?;
+            match outcome {
+                None => crate::api::errno_reply(&Errno::EACCES.into()),
+                Some((dir, false)) => Reply::ok(json!(dir)),
+                Some((dir, true)) => {
+                    if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
+                        env,
+                        state,
+                        &dir.tenant,
+                        Some(vol_id),
+                    )
+                    .await
+                    {
+                        worker::console_error!(
+                            "volume-members-keys failed to drain pending revocations for tenant={}: {err}",
+                            dir.tenant
+                        );
+                        crate::api::errno_reply(&Errno::EIO.into())
+                    } else {
+                        Reply::ok(json!(dir))
+                    }
+                }
+            }
         }
         "/internal/service-auth/verify-cluster" => {
             let token = req.headers().get("X-Process-Token")?.unwrap_or_default();
@@ -2383,6 +2348,291 @@ fn default_umask() -> u16 {
     0o022
 }
 
+pub(crate) fn verify_registry_basic_db(
+    db: &Db,
+    username: &str,
+    secret: &str,
+    asked_tenant: Option<&str>,
+) -> Reply {
+    let now = auth::now();
+    if secret.starts_with("os_pat_") {
+        let pat_hash = auth::token_hash(secret);
+        let Some(pat) = db.pat_by_hash(&pat_hash) else {
+            return Reply::error("unauthorized", 401);
+        };
+        if pat.revoked || pat.expires_at.is_some_and(|e| e <= now) {
+            return Reply::error("unauthorized", 401);
+        }
+        let Some((uname, u)) = db.user_by_id(pat.uid) else {
+            return Reply::error("unauthorized", 401);
+        };
+        if u.locked
+            || (u.id == 0 && crate::tenancy::break_glass_disabled(db))
+            || os_core::permissions::is_guest_id(u.id)
+        {
+            return Reply::error("unauthorized", 401);
+        }
+        if username != uname && username != "_token" {
+            return Reply::error("unauthorized", 401);
+        }
+        let Ok(mut scope) = serde_json::from_str::<RemoteScope>(&pat.scope_json) else {
+            return Reply::error("unauthorized", 401);
+        };
+        if !scope.registry_pull && !scope.registry_push {
+            return Reply::error("denied", 403);
+        }
+        let allow_other =
+            scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
+        let Some(tg) = crate::tenancy::authorize_tenant(
+            db,
+            u.id,
+            false,
+            None,
+            &mut scope,
+            None,
+            asked_tenant,
+            allow_other,
+            crate::tenancy::TenantService::Registry,
+        ) else {
+            return Reply::error("denied", 403);
+        };
+        if tg.force_ro {
+            scope.registry_push = false;
+            if !scope.registry_pull {
+                return Reply::error("denied", 403);
+            }
+        }
+        return Reply::ok(json!({
+            "tenant": tg.tenant,
+            "ns": "pat",
+            "uid": u.id,
+            "cred_hash": pat.token_hash,
+            "scope": scope,
+            "admin": tg.admin,
+        }));
+    }
+
+    if secret.starts_with("ossa_") {
+        let Some(cred) = resolve_service_cred(db, secret, false, "") else {
+            return Reply::error("unauthorized", 401);
+        };
+        if !cred.is_service_account()
+            || cred.job().is_some()
+            || cred.instance_id().is_none()
+            || os_core::permissions::is_guest_id(cred.uid)
+        {
+            return Reply::error("unauthorized", 401);
+        }
+        let sa_id = cred.sa_id().unwrap_or_default();
+        let sa_principal = cred.sa_principal();
+        let sa_rec = crate::identity::get_service_account_by_id(db, &sa_id);
+        let user_ok = matches!(username, "" | "_token" | "sa" | "serviceaccount")
+            || username == sa_id
+            || sa_principal.as_deref() == Some(username)
+            || sa_rec
+                .as_ref()
+                .is_some_and(|sa| sa.email == username || sa.slug == username);
+        if !user_ok {
+            return Reply::error("unauthorized", 401);
+        }
+        let Some(mut scope) = cred.scope() else {
+            return Reply::error("unauthorized", 401);
+        };
+        if !scope.registry_pull && !scope.registry_push {
+            return Reply::error("denied", 403);
+        }
+        let allow_other =
+            scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
+        let Some(tg) = crate::tenancy::authorize_tenant(
+            db,
+            cred.uid,
+            false,
+            sa_principal.as_deref(),
+            &mut scope,
+            None,
+            asked_tenant,
+            allow_other,
+            crate::tenancy::TenantService::Registry,
+        ) else {
+            return Reply::error("denied", 403);
+        };
+        if tg.force_ro {
+            scope.registry_push = false;
+            if !scope.registry_pull {
+                return Reply::error("denied", 403);
+            }
+        }
+        return Reply::ok(json!({
+            "tenant": tg.tenant,
+            "ns": cred.ns,
+            "uid": cred.uid,
+            "cred_hash": cred.token,
+            "scope": scope,
+            "admin": tg.admin,
+        }));
+    }
+
+    Reply::error(
+        "Registry Basic authentication requires a Personal Access Token (os_pat_*) or Service Account token (ossa_*)",
+        401,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_registry_bearer_db(
+    db: &Db,
+    uid: u32,
+    tenant: &str,
+    ns: Option<&str>,
+    cred_hash: Option<&str>,
+    repo: Option<&str>,
+    push: bool,
+    from_repo: Option<&str>,
+) -> Reply {
+    let now = auth::now();
+    match (ns, cred_hash) {
+        (Some("pat"), Some(pat_hash)) => {
+            let Some(pat) = db.pat_by_hash(pat_hash) else {
+                return Reply::error("unauthorized", 401);
+            };
+            if pat.revoked || pat.expires_at.is_some_and(|e| e <= now) || pat.uid != uid {
+                return Reply::error("unauthorized", 401);
+            }
+            let Some((_, u)) = db.user_by_id(uid) else {
+                return Reply::error("unauthorized", 401);
+            };
+            if u.locked
+                || (u.id == 0 && crate::tenancy::break_glass_disabled(db))
+                || os_core::permissions::is_guest_id(u.id)
+            {
+                return Reply::error("unauthorized", 401);
+            }
+            let Ok(mut scope) = serde_json::from_str::<RemoteScope>(&pat.scope_json) else {
+                return Reply::error("unauthorized", 401);
+            };
+            let allow_other =
+                scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
+            let Some(tg) = crate::tenancy::authorize_tenant(
+                db,
+                u.id,
+                false,
+                None,
+                &mut scope,
+                None,
+                Some(tenant),
+                allow_other,
+                crate::tenancy::TenantService::Registry,
+            ) else {
+                return Reply::error("denied", 403);
+            };
+            if tg.force_ro {
+                scope.registry_push = false;
+            }
+            let allowed = match repo {
+                Some(r) => scope.allows_registry(r, push),
+                None if push => scope.registry_push,
+                None => scope.registry_pull || scope.registry_push,
+            };
+            if !allowed {
+                return Reply::error("denied", 403);
+            }
+            if let Some(src_repo) = from_repo
+                && !scope.allows_registry(src_repo, false)
+            {
+                return Reply::error("denied", 403);
+            }
+            Reply::ok(json!(crate::storage_do::Grant {
+                tenant_admin: false,
+                can_read: tg.volume_read,
+                can_write: tg.volume_write,
+                volume_generation: tg.volume_generation,
+                fork_destination: None,
+                fork_generation: None,
+                tenant: tg.tenant,
+                ns: "pat".into(),
+                owner: format!("pat:{}", pat.id),
+                scope,
+                admin: tg.admin,
+                kem_kid_hex: None,
+                dsa_kid_hex: None,
+                ml_dsa_87_pk_b64: None,
+                caller_keys: Vec::new(),
+                allow_public_unencrypted: false,
+            }))
+        }
+        (Some(ns), Some(cred_hash)) => {
+            if !cred_ns_alive(db, ns, now) {
+                return Reply::error("unauthorized", 401);
+            }
+            let Some(cred) = db.credential_of(cred_hash, ns) else {
+                return Reply::error("unauthorized", 401);
+            };
+            if (cred.ns.starts_with("node.") && !cred.is_node())
+                || cred.uid != uid
+                || cred.job().is_some()
+                || cred.instance_id().is_none()
+                || os_core::permissions::is_guest_id(cred.uid)
+            {
+                return Reply::error("unauthorized", 401);
+            }
+            let Some(mut scope) = cred.scope() else {
+                return Reply::error("unauthorized", 401);
+            };
+            let allow_other =
+                scope.registry_pull && scope.registry_push && scope.registry_repos.is_empty();
+            let sa_p = cred.sa_principal();
+            let Some(tg) = crate::tenancy::authorize_tenant(
+                db,
+                cred.uid,
+                cred.is_node(),
+                sa_p.as_deref(),
+                &mut scope,
+                cred.ns.strip_prefix("session."),
+                Some(tenant),
+                allow_other,
+                crate::tenancy::TenantService::Registry,
+            ) else {
+                return Reply::error("denied", 403);
+            };
+            if tg.force_ro {
+                scope.registry_push = false;
+            }
+            let allowed = match repo {
+                Some(r) => scope.allows_registry(r, push),
+                None if push => scope.registry_push,
+                None => scope.registry_pull || scope.registry_push,
+            };
+            if !allowed {
+                return Reply::error("denied", 403);
+            }
+            if let Some(src_repo) = from_repo
+                && !scope.allows_registry(src_repo, false)
+            {
+                return Reply::error("denied", 403);
+            }
+            Reply::ok(json!(crate::storage_do::Grant {
+                tenant_admin: false,
+                can_read: tg.volume_read,
+                can_write: tg.volume_write,
+                volume_generation: tg.volume_generation,
+                fork_destination: None,
+                fork_generation: None,
+                tenant: tg.tenant,
+                ns: cred.ns,
+                owner: cred.token,
+                scope,
+                admin: tg.admin,
+                kem_kid_hex: None,
+                dsa_kid_hex: None,
+                ml_dsa_87_pk_b64: None,
+                caller_keys: Vec::new(),
+                allow_public_unencrypted: false,
+            }))
+        }
+        _ => Reply::error("unauthorized", 401),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2906,5 +3156,77 @@ mod persisted_tests {
         assert!(!commit);
         let revoked: Vec<String> = serde_json::from_value(reply.body["revoked"].clone()).unwrap();
         assert_eq!(revoked, vec![cred.token]);
+    }
+
+    #[test]
+    fn registry_basic_accepts_pat_and_rejects_raw_password_and_revoked_pat() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 0, "root");
+        let pat_resp = crate::api::create_pat_db(
+            &mut db,
+            0,
+            os_cloud_iam::identity::CreatePatReq {
+                label: "oci-push".into(),
+                ttl_secs: Some(3600),
+                scope: None,
+            },
+        );
+        assert_eq!(pat_resp.status, 201);
+        let raw_pat = pat_resp.body["token"].as_str().unwrap().to_owned();
+        let pat_id = pat_resp.body["pat"]["id"].as_str().unwrap().to_owned();
+
+        // Raw user password is ALWAYS rejected with 401.
+        let raw_pw = verify_registry_basic_db(&db, "root", "correct-horse-battery-staple", None);
+        assert_eq!(raw_pw.status, 401);
+
+        // Wrong username with valid PAT is rejected.
+        let wrong_user = verify_registry_basic_db(&db, "alice", &raw_pat, None);
+        assert_eq!(wrong_user.status, 401);
+
+        // Matching username & `_token` both succeed and return ns="pat" + cred_hash.
+        let ok_user = verify_registry_basic_db(&db, "root", &raw_pat, None);
+        assert_eq!(ok_user.status, 200);
+        assert_eq!(ok_user.body["ns"], json!("pat"));
+        let cred_hash = ok_user.body["cred_hash"].as_str().unwrap().to_owned();
+        let tenant = ok_user.body["tenant"].as_str().unwrap().to_owned();
+
+        let ok_token_user = verify_registry_basic_db(&db, "_token", &raw_pat, None);
+        assert_eq!(ok_token_user.status, 200);
+
+        // Live bearer verification succeeds while PAT is active.
+        let bearer_ok = verify_registry_bearer_db(
+            &db,
+            0,
+            &tenant,
+            Some("pat"),
+            Some(&cred_hash),
+            Some("app/demo"),
+            true,
+            None,
+        );
+        assert_eq!(bearer_ok.status, 200);
+
+        // Bare (None, None) password-backed bearer is rejected with 401.
+        let bare = verify_registry_bearer_db(&db, 0, &tenant, None, None, None, false, None);
+        assert_eq!(bare.status, 401);
+
+        // Revoking the PAT immediately invalidates both Basic and live Bearer verification!
+        let rev = crate::api::revoke_pat_db(&mut db, 0, &pat_id);
+        assert_eq!(rev.status, 200);
+        assert_eq!(verify_registry_basic_db(&db, "root", &raw_pat, None).status, 401);
+        assert_eq!(
+            verify_registry_bearer_db(
+                &db,
+                0,
+                &tenant,
+                Some("pat"),
+                Some(&cred_hash),
+                Some("app/demo"),
+                true,
+                None,
+            )
+            .status,
+            401
+        );
     }
 }

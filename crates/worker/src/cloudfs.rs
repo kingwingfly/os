@@ -21,7 +21,7 @@ use os_core::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::Sha256;
+use sha2::Sha384;
 use worker::{Env, Method, Request, SqlStorage, State};
 type Result<T> = std::result::Result<T, Errno>;
 
@@ -59,6 +59,7 @@ pub fn schema(sql: &SqlStorage) -> worker::Result<()> {
 }
 /// The `meta` key of the cloud tree's filesystem id (contract §2.5).
 pub const FS_ID_KEY: &str = "vfs_id";
+const HANDLE_KEY_META: &str = "vfs_handle_key_v2";
 
 #[derive(Deserialize)]
 struct SessionRow {
@@ -79,7 +80,7 @@ pub(super) struct Caller {
     session: SessionRow,
     credential: Credential,
     fs: FsId,
-    key: String,
+    key: [u8; 48],
 }
 
 pub(crate) fn parse_external_auth(
@@ -178,22 +179,55 @@ pub(super) fn reply(result: Result<Value>) -> Reply {
         Err(errno) => api::errno_reply(&errno.into()),
     }
 }
-fn stored_identity(db: &Db) -> Option<(FsId, String)> {
-    Some((FsId(db.meta(FS_ID_KEY)?), db.meta("vfs_handle_key")?))
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
-fn identity(db: &mut Db) -> (FsId, String) {
-    let mut get = |name: &str| {
-        db.meta(name).unwrap_or_else(|| {
-            let value = auth::random_token();
-            db.set_meta(name, &value);
-            value
-        })
-    };
-    (FsId(get(FS_ID_KEY)), get("vfs_handle_key"))
+fn decode_key_48(hex: &str) -> Option<[u8; 48]> {
+    if hex.len() != 96 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 48];
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+        let s = std::str::from_utf8(chunk).ok()?;
+        out[i] = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
 }
-fn proof_mac(key: &str, fs: &FsId, session_id: &str, node: NodeId) -> Hmac<Sha256> {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("HMAC accepts every key size");
+fn random_handle_key() -> [u8; 48] {
+    let mut key = [0u8; 48];
+    getrandom::fill(&mut key).expect("system random source unavailable");
+    key
+}
+fn stored_identity(db: &Db) -> Option<(FsId, [u8; 48])> {
+    Some((
+        FsId(db.meta(FS_ID_KEY)?),
+        decode_key_48(&db.meta(HANDLE_KEY_META)?)?,
+    ))
+}
+fn identity(db: &mut Db) -> (FsId, [u8; 48]) {
+    let fs = FsId(db.meta(FS_ID_KEY).unwrap_or_else(|| {
+        let value = auth::random_token();
+        db.set_meta(FS_ID_KEY, &value);
+        value
+    }));
+    let key = db
+        .meta(HANDLE_KEY_META)
+        .and_then(|raw| decode_key_48(&raw))
+        .unwrap_or_else(|| {
+            let key = random_handle_key();
+            db.set_meta(HANDLE_KEY_META, &encode_hex(&key));
+            key
+        });
+    (fs, key)
+}
+fn proof_mac(key: &[u8; 48], fs: &FsId, session_id: &str, node: NodeId) -> Hmac<Sha384> {
+    let mut mac = Hmac::<Sha384>::new_from_slice(key).expect("HMAC-SHA384 accepts a 48-byte key");
     mac.update(&serde_json::to_vec(&(fs, session_id, node)).expect("serializable handle"));
     mac
 }
@@ -230,7 +264,7 @@ fn authenticate_fs_session(db: &Db, ns: &str, fs_auth: Option<(&str, &str)>) -> 
 }
 
 fn verify_handle_proof_for_session(
-    key: &str,
+    key: &[u8; 48],
     fs: &FsId,
     session_id: &str,
     handle: &Handle,
@@ -238,7 +272,8 @@ fn verify_handle_proof_for_session(
     let tag = URL_SAFE_NO_PAD
         .decode(&handle.proof)
         .map_err(|_| Errno::EACCES)?;
-    if &handle.fs != fs
+    if tag.len() != 48
+        || &handle.fs != fs
         || proof_mac(key, fs, session_id, handle.node)
             .verify_slice(&tag)
             .is_err()
@@ -399,7 +434,7 @@ impl Caller {
             instance_id: None,
         })
     }
-    fn proof(&self, node: NodeId) -> Hmac<Sha256> {
+    fn proof(&self, node: NodeId) -> Hmac<Sha384> {
         proof_mac(&self.key, &self.fs, &self.session.id, node)
     }
     fn handle(&self, ino: u64) -> Handle {
@@ -414,7 +449,10 @@ impl Caller {
         let tag = URL_SAFE_NO_PAD
             .decode(&handle.proof)
             .map_err(|_| Errno::EACCES)?;
-        if handle.fs != self.fs || self.proof(handle.node).verify_slice(&tag).is_err() {
+        if tag.len() != 48
+            || handle.fs != self.fs
+            || self.proof(handle.node).verify_slice(&tag).is_err()
+        {
             return Err(Errno::EACCES);
         }
         if handle.node.generation != 1 {
@@ -1804,7 +1842,13 @@ mod tests {
         }
     }
 
-    fn make_handle(key: &str, fs: &FsId, session_id: &str, ino: u64, generation: u64) -> Handle {
+    fn make_handle(
+        key: &[u8; 48],
+        fs: &FsId,
+        session_id: &str,
+        ino: u64,
+        generation: u64,
+    ) -> Handle {
         let node = NodeId { ino, generation };
         Handle {
             fs: fs.clone(),
@@ -1861,28 +1905,43 @@ mod tests {
 
     #[test]
     fn verify_handle_proof_and_open_row_reject_cross_session_capabilities() {
-        let key = "test-handle-hmac-key";
+        let key = [0x5au8; 48];
         let fs = FsId("cloud:test".to_string());
 
-        let handle_a = make_handle(key, &fs, "sess-a", 42, 1);
+        let handle_a = make_handle(&key, &fs, "sess-a", 42, 1);
+        // HMAC-SHA384 produces a 48-byte tag -> 64-char unpadded base64url string.
+        assert_eq!(handle_a.proof.len(), 64);
+        assert_eq!(URL_SAFE_NO_PAD.decode(&handle_a.proof).unwrap().len(), 48);
         assert_eq!(
-            verify_handle_proof_for_session(key, &fs, "sess-a", &handle_a),
+            verify_handle_proof_for_session(&key, &fs, "sess-a", &handle_a),
             Ok(())
+        );
+        // Truncated 32-byte legacy HMAC-SHA256-sized tag is rejected.
+        let mut short_handle = handle_a.clone();
+        short_handle.proof = URL_SAFE_NO_PAD.encode([0u8; 32]);
+        assert_eq!(
+            verify_handle_proof_for_session(&key, &fs, "sess-a", &short_handle),
+            Err(Errno::EACCES)
         );
         // Handle minted for `sess-a` rejected when presented under `sess-b` in the same namespace!
         assert_eq!(
-            verify_handle_proof_for_session(key, &fs, "sess-b", &handle_a),
+            verify_handle_proof_for_session(&key, &fs, "sess-b", &handle_a),
             Err(Errno::EACCES)
         );
         // Wrong FsId -> EACCES.
         assert_eq!(
-            verify_handle_proof_for_session(key, &FsId("cloud:other".into()), "sess-a", &handle_a),
+            verify_handle_proof_for_session(
+                &key,
+                &FsId("cloud:other".into()),
+                "sess-a",
+                &handle_a
+            ),
             Err(Errno::EACCES)
         );
         // Stale generation -> ESTALE (when HMAC matches that generation).
-        let stale_handle = make_handle(key, &fs, "sess-a", 42, 2);
+        let stale_handle = make_handle(&key, &fs, "sess-a", 42, 2);
         assert_eq!(
-            verify_handle_proof_for_session(key, &fs, "sess-a", &stale_handle),
+            verify_handle_proof_for_session(&key, &fs, "sess-a", &stale_handle),
             Err(Errno::ESTALE)
         );
 

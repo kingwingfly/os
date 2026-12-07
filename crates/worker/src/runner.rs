@@ -673,7 +673,7 @@ impl JobRunner {
         url: &str,
         key: &str,
         length: u64,
-        sha256: Option<&str>,
+        digest: Option<&str>,
     ) -> Result<()> {
         let mut response = fetcher.fetch(format!("http://jobs{url}"), None).await?;
         if response.status_code() != 200 {
@@ -691,8 +691,11 @@ impl JobRunner {
         let data = Data::ReadableStream(streams::fixed_length(stream, length));
         let bucket = self.env.bucket("FILES")?;
         let mut put = bucket.put(key, data);
-        if let Some(bytes) = sha256.and_then(decode_hex) {
-            put = put.sha256(bytes);
+        if let Some(hex) = digest {
+            let bytes = decode_hex(hex).filter(|b| b.len() == 48).ok_or_else(|| {
+                Error::RustError("invalid chunk digest (expected 48-byte SHA-384 hex)".into())
+            })?;
+            put = put.sha384(bytes);
         }
         put.execute().await?;
         Ok(())

@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use os_gui_proto::{
-    AccountPortalAction, ClientEvent, ClientReq, DesktopPortalAction, DocumentSource, PortalRequest,
-    PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId, SurfaceKind, SurfaceRole,
-    SurfaceSpec, TransferItem, frame, sha256_hex, take_frame,
+    AccountPortalAction, AccountPortalOutcome, ClientEvent, ClientReq, DesktopPortalAction,
+    DocumentSource, PortalRequest, PortalResponse, Rect, SETTINGS_BUNDLE, SOCKET, Size, SurfaceId,
+    SurfaceKind, SurfaceRole, SurfaceSpec, TransferItem, frame, sha384_hex, take_frame,
 };
 use abi::socket::{MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Errno, Stat};
@@ -325,8 +325,32 @@ enum PendingSeatReq {
     AccountProbe,
     DesktopProbe,
     MutatingPortal,
+    FinalizeSaKey,
     ClipboardRead,
     Other,
+}
+
+struct PendingSaKey {
+    org_slug: String,
+    sa_id: String,
+    label: Option<String>,
+    expires_at: Option<u64>,
+    binding: os_services::settings::PendingSaKeyBinding,
+}
+
+fn probe_cloud_ctl_identity() -> Result<os_services::settings::CloudCtlIdentity, String> {
+    let (status, body) = invoke_cloud_ctl("GET", "/api/cloud/context", None);
+    os_services::settings::parse_cloud_ctl_identity(status, &body)
+}
+
+fn valid_sa_path_segment(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && val != "."
+        && val != ".."
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
 const MAX_CTRL_ACCEPTS_PER_TICK: usize = 4;
@@ -353,6 +377,9 @@ struct SettingsApp {
     account_probe_in_flight: bool,
     desktop_probe_in_flight: bool,
     mutating_in_flight: bool,
+    finalize_sa_key_in_flight: bool,
+    pending_sa_key: Option<PendingSaKey>,
+    pending_finalize_sa_key: Option<AccountPortalAction>,
     pending_refresh: bool,
     pending_reqs: VecDeque<PendingSeatReq>,
     ctrl_listener: Option<UnixListener>,
@@ -417,7 +444,7 @@ impl SettingsApp {
     }
 
     fn request_account_status(&mut self) -> Result<(), Errno> {
-        if self.account_probe_in_flight {
+        if self.account_probe_in_flight || self.finalize_sa_key_in_flight {
             self.pending_refresh = true;
             return Ok(());
         }
@@ -430,6 +457,21 @@ impl SettingsApp {
                 request: PortalRequest::Account {
                     action: AccountPortalAction::Status {},
                 },
+            },
+        )
+    }
+
+    fn send_or_queue_finalize_sa_key(&mut self, action: AccountPortalAction) -> Result<(), Errno> {
+        if self.account_probe_in_flight || self.finalize_sa_key_in_flight {
+            self.pending_finalize_sa_key = Some(action);
+            return Ok(());
+        }
+        self.finalize_sa_key_in_flight = true;
+        self.queue_seat(
+            PendingSeatReq::FinalizeSaKey,
+            &ClientReq::Portal {
+                surface_id: self.surface_id,
+                request: PortalRequest::Account { action },
             },
         )
     }
@@ -518,6 +560,90 @@ impl SettingsApp {
             SettingsUiMsg::OpenMounts { tab } => {
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::OpenMounts { tab },
+                })?;
+            }
+            SettingsUiMsg::CreateSaKey {
+                org_slug,
+                sa_id,
+                label,
+                expires_at,
+            } => {
+                let org_slug = org_slug.trim().to_owned();
+                let sa_id = sa_id.trim().to_owned();
+                if !valid_sa_path_segment(&org_slug) || !valid_sa_path_segment(&sa_id) {
+                    self.core.error = Some("Valid organization and service account identifiers are required.".into());
+                    return self.push_snapshot();
+                }
+                if self.mutating_in_flight
+                    || self.finalize_sa_key_in_flight
+                    || self.pending_finalize_sa_key.is_some()
+                {
+                    self.core.error = Some("Another settings action is already in progress.".into());
+                    return self.push_snapshot();
+                }
+                // Codex H1: Capture initiating Cloud identity + generation (both from Settings state
+                // AND live `/dev/cloud-ctl`) BEFORE requesting SA keypair generation.
+                let binding = match os_services::settings::capture_sa_key_binding(
+                    self.core.cloud_identity_gen,
+                    &self.core.cloud,
+                    probe_cloud_ctl_identity(),
+                ) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.core.notice = None;
+                        self.core.error = Some(msg);
+                        return self.push_snapshot();
+                    }
+                };
+                self.pending_sa_key = Some(PendingSaKey {
+                    org_slug: org_slug.clone(),
+                    sa_id: sa_id.clone(),
+                    label: label.clone(),
+                    expires_at,
+                    binding,
+                });
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::CreateSaKey {
+                        org_slug,
+                        sa_id,
+                        label,
+                        expires_at,
+                    },
+                })?;
+            }
+            SettingsUiMsg::VaultAction {
+                op,
+                enabled,
+                password,
+                new_password,
+                recovery_key,
+                username,
+                user_id,
+            } => {
+                let op = op.trim().to_owned();
+                if !matches!(
+                    op.as_str(),
+                    "unlock"
+                        | "lock"
+                        | "set_strict_volatile"
+                        | "enroll_vault"
+                        | "change_password"
+                        | "recover"
+                        | "rotate_identity"
+                ) {
+                    self.core.error = Some(format!("Unsupported vault action: {op}"));
+                    return self.push_snapshot();
+                }
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::VaultAction {
+                        op,
+                        enabled,
+                        password,
+                        new_password,
+                        recovery_key,
+                        username,
+                        user_id,
+                    },
                 })?;
             }
             SettingsUiMsg::CreateSysroot {
@@ -1051,16 +1177,141 @@ impl SettingsApp {
                         surface_id,
                         response,
                     } if surface_id == self.surface_id => match response {
-                        PortalResponse::Account { outcome } => {
-                            if self.mutating_in_flight && self.core.busy {
+                        PortalResponse::Account { outcome } => match outcome {
+                            AccountPortalOutcome::SaKeyGenerated {
+                                key_request_id,
+                                kid,
+                                public_jwk_json,
+                                kem_public_key_b64,
+                            } => {
+                                // Codex H1: Register ONLY the public key material via this
+                                // process's scoped `/dev/cloud-ctl` handle (preserving process
+                                // read-only & org restrictions!), then notify the host to either
+                                // display (on success + matching account) or zeroize the private key.
                                 self.mutating_in_flight = false;
-                            } else {
-                                self.account_probe_in_flight = false;
+                                let pending = self.pending_sa_key.take();
+                                let (committed, err_msg) = match pending {
+                                    None => (
+                                        false,
+                                        Some("No pending Service Account key request matched.".into()),
+                                    ),
+                                    Some(p) => {
+                                        // Codex H1: Re-verify initiating Cloud account + generation
+                                        // AND live `/dev/cloud-ctl` identity BEFORE submitting the
+                                        // registration POST. Abort & tell browser to discard pending
+                                        // private key if changed!
+                                        if let Err(mismatch_err) =
+                                            os_services::settings::verify_sa_key_commit_binding(
+                                                &p.binding,
+                                                self.core.cloud_identity_gen,
+                                                &self.core.cloud,
+                                                probe_cloud_ctl_identity(),
+                                            )
+                                        {
+                                            (false, Some(mismatch_err))
+                                        } else {
+                                            match serde_json::from_str::<Value>(&public_jwk_json) {
+                                                Err(_) => (
+                                                    false,
+                                                    Some("Generated Service Account public JWK was malformed.".into()),
+                                                ),
+                                                Ok(public_jwk) => {
+                                                    let mut req_body = json!({
+                                                        "public_jwk": public_jwk,
+                                                        "kem_public_key_b64": kem_public_key_b64,
+                                                    });
+                                                    if let Some(lbl) = p
+                                                        .label
+                                                        .as_deref()
+                                                        .map(str::trim)
+                                                        .filter(|s| !s.is_empty())
+                                                    {
+                                                        req_body["label"] = Value::String(lbl.to_owned());
+                                                    }
+                                                    if let Some(exp) = p.expires_at {
+                                                        req_body["expires_at"] = Value::Number(exp.into());
+                                                    }
+                                                    let path = format!(
+                                                        "/api/cloud/orgs/{}/service-accounts/{}/keys",
+                                                        p.org_slug, p.sa_id
+                                                    );
+                                                    let (status, resp_body) =
+                                                        invoke_cloud_ctl_with_expected_account(
+                                                            "POST",
+                                                            &path,
+                                                            Some(req_body),
+                                                            Some(&p.binding.ctl_identity),
+                                                        );
+                                                    if (200..300).contains(&status) {
+                                                        (true, None)
+                                                    } else {
+                                                        let detail = resp_body
+                                                            .get("error")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_owned)
+                                                            .unwrap_or_else(|| format!("HTTP {status}"));
+                                                        (false, Some(detail))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                };
+                                self.core.busy = true;
+                                self.send_or_queue_finalize_sa_key(
+                                    AccountPortalAction::FinalizeSaKey {
+                                        key_request_id,
+                                        committed,
+                                        kid,
+                                        error: err_msg,
+                                    },
+                                )?;
                             }
-                            self.core.apply_account_outcome(outcome);
-                            self.push_snapshot()?;
-                            if self.pending_refresh && !self.account_probe_in_flight {
-                                self.request_account_status()?;
+                            other => {
+                                if self.finalize_sa_key_in_flight {
+                                    self.finalize_sa_key_in_flight = false;
+                                    self.core.apply_account_outcome(other);
+                                    self.push_snapshot()?;
+                                    if self.pending_refresh && !self.account_probe_in_flight {
+                                        self.request_account_status()?;
+                                    }
+                                } else if self.pending_sa_key.is_some()
+                                    && self.account_probe_in_flight
+                                    && matches!(other, AccountPortalOutcome::State { .. })
+                                {
+                                    // Background AccountProbe returned while CreateSaKey is still running.
+                                    self.account_probe_in_flight = false;
+                                    self.core.apply_account_outcome(other);
+                                    self.core.busy = true;
+                                    self.push_snapshot()?;
+                                    if let Some(action) = self.pending_finalize_sa_key.take() {
+                                        self.send_or_queue_finalize_sa_key(action)?;
+                                    }
+                                } else if self.mutating_in_flight && self.core.busy {
+                                    self.mutating_in_flight = false;
+                                    self.pending_sa_key = None;
+                                    self.core.apply_account_outcome(other);
+                                    self.push_snapshot()?;
+                                    if self.pending_refresh
+                                        && !self.account_probe_in_flight
+                                        && !self.finalize_sa_key_in_flight
+                                    {
+                                        self.request_account_status()?;
+                                    }
+                                } else {
+                                    self.account_probe_in_flight = false;
+                                    let keep_busy = self.pending_finalize_sa_key.is_some();
+                                    self.core.apply_account_outcome(other);
+                                    if keep_busy {
+                                        self.core.busy = true;
+                                    }
+                                    self.push_snapshot()?;
+                                    if let Some(action) = self.pending_finalize_sa_key.take() {
+                                        self.send_or_queue_finalize_sa_key(action)?;
+                                    } else if self.pending_refresh && !self.account_probe_in_flight {
+                                        self.request_account_status()?;
+                                    }
+                                }
                             }
                         }
                         PortalResponse::Desktop { outcome } => {
@@ -1109,12 +1360,16 @@ impl SettingsApp {
                         match kind {
                             Some(PendingSeatReq::AccountProbe) => {
                                 self.account_probe_in_flight = false;
+                                if let Some(action) = self.pending_finalize_sa_key.take() {
+                                    self.send_or_queue_finalize_sa_key(action)?;
+                                }
                             }
                             Some(PendingSeatReq::DesktopProbe) => {
                                 self.desktop_probe_in_flight = false;
                             }
                             Some(PendingSeatReq::MutatingPortal) => {
                                 self.mutating_in_flight = false;
+                                self.pending_sa_key = None;
                                 self.core.busy = false;
                                 self.core.error = Some(match errno {
                                     Errno::EACCES => "Permission denied. Click the button again to confirm.".into(),
@@ -1122,6 +1377,18 @@ impl SettingsApp {
                                     other => other.text().into(),
                                 });
                                 self.push_snapshot()?;
+                            }
+                            Some(PendingSeatReq::FinalizeSaKey) => {
+                                self.finalize_sa_key_in_flight = false;
+                                self.core.busy = false;
+                                self.core.error = Some(format!(
+                                    "Failed finalizing Service Account key ({}).",
+                                    errno.text()
+                                ));
+                                self.push_snapshot()?;
+                                if self.pending_refresh && !self.account_probe_in_flight {
+                                    self.request_account_status()?;
+                                }
                             }
                             _ => {}
                         }
@@ -1146,8 +1413,47 @@ impl SettingsApp {
     }
 }
 
+fn build_cloud_ctl_ioctl_arg(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    expected_account: Option<&os_services::settings::CloudCtlIdentity>,
+) -> Result<Value, String> {
+    use abi::sysroot::CloudApiIoctlReq;
+    let req = CloudApiIoctlReq {
+        method: method.to_owned(),
+        path: path.to_owned(),
+        body,
+    };
+    let mut arg = serde_json::to_value(req).map_err(|e| e.to_string())?;
+    if let Some(expected) = expected_account
+        && let Some(obj) = arg.as_object_mut()
+    {
+        // Codex H1: Pass expected initiating Cloud account snapshot via `/dev/cloud-ctl` headers
+        // so `crates/client-kernel/src/cloud_session.rs` verifies them atomically under lock
+        // before forwarding upstream (returning HTTP 409 `cloud_account_changed` on mismatch).
+        obj.insert(
+            "headers".into(),
+            json!({
+                "X-Cloud-Expected-Uid": expected.uid.to_string(),
+                "X-Cloud-Expected-User": expected.username,
+            }),
+        );
+    }
+    Ok(arg)
+}
+
 fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Value) {
-    use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
+    invoke_cloud_ctl_with_expected_account(method, path, body, None)
+}
+
+fn invoke_cloud_ctl_with_expected_account(
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    expected_account: Option<&os_services::settings::CloudCtlIdentity>,
+) -> (u16, Value) {
+    use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlResp};
     let open_reply = match os_posix::batch(&[abi::Call::Open {
         path: CLOUD_CTL_DEVICE.into(),
         flags: abi::O_RDWR,
@@ -1173,13 +1479,7 @@ fn invoke_cloud_ctl(method: &str, path: &str, body: Option<Value>) -> (u16, Valu
         return (500, json!({ "error": "cloud-ctl returned no fd" }));
     };
     let fd = fd as u32;
-    let req = CloudApiIoctlReq {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        body,
-    };
-    let ioctl_res = serde_json::to_value(req)
-        .map_err(|e| e.to_string())
+    let ioctl_res = build_cloud_ctl_ioctl_arg(method, path, body, expected_account)
         .and_then(|arg| {
             os_posix::batch(&[abi::Call::Ioctl {
                 fd: fd.into(),
@@ -1265,6 +1565,7 @@ fn validate_sysroot_coords(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attach_sysroot_via_cloud_ctl(
     org_slug: &str,
     namespace_slug: &str,
@@ -1526,7 +1827,7 @@ fn run() -> Result<(), Errno> {
         eprintln!("settings: failed to read {SETTINGS_BUNDLE}: {e}");
         Errno::ENOENT
     })?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
@@ -1550,7 +1851,7 @@ fn run() -> Result<(), Errno> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: SETTINGS_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: "Settings".into(),
             rect: Rect {
@@ -1592,6 +1893,9 @@ fn run() -> Result<(), Errno> {
         account_probe_in_flight: false,
         desktop_probe_in_flight: false,
         mutating_in_flight: false,
+        finalize_sa_key_in_flight: false,
+        pending_sa_key: None,
+        pending_finalize_sa_key: None,
         pending_refresh: false,
         pending_reqs: VecDeque::new(),
         ctrl_listener,
@@ -1608,5 +1912,33 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("settings: {}", err.text());
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cloud_ctl_ioctl_arg_includes_expected_account_headers_for_sa_key_binding() {
+        let id = os_services::settings::CloudCtlIdentity {
+            uid: 1042,
+            username: "alice".into(),
+        };
+        let arg = build_cloud_ctl_ioctl_arg(
+            "POST",
+            "/api/cloud/orgs/acme/service-accounts/ci/keys",
+            Some(json!({ "public_jwk": { "kty": "AKP" } })),
+            Some(&id),
+        )
+        .expect("build ioctl arg");
+        assert_eq!(arg["method"], "POST");
+        assert_eq!(arg["path"], "/api/cloud/orgs/acme/service-accounts/ci/keys");
+        assert_eq!(arg["headers"]["X-Cloud-Expected-Uid"], "1042");
+        assert_eq!(arg["headers"]["X-Cloud-Expected-User"], "alice");
+
+        let plain = build_cloud_ctl_ioctl_arg("GET", "/api/cloud/context", None, None)
+            .expect("build plain ioctl arg");
+        assert!(plain.get("headers").is_none());
     }
 }

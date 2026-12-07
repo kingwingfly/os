@@ -439,7 +439,7 @@ impl ExportDaemon {
                 } else {
                     None
                 };
-                let transports = dir_call(
+                let published: ExportPublishResult = dir_call(
                     &root,
                     ExportDirCall::Publish {
                         id: id.clone(),
@@ -452,6 +452,11 @@ impl ExportDaemon {
                         transports,
                     },
                 )?;
+                let exporter_key_id = match published.exporter_key_id {
+                    Some(kid) if valid_exporter_key_id(&kid) => Some(kid),
+                    Some(_) => return Err(Errno::EACCES),
+                    None => None,
+                };
                 let view = ExportEntry {
                     id: id.clone(),
                     name,
@@ -459,8 +464,9 @@ impl ExportDaemon {
                     owner_uid: peer.uid,
                     rule,
                     password: protected,
-                    transports,
+                    transports: published.transports,
                     expires_at,
+                    exporter_key_id,
                 };
                 self.exports.insert(
                     id,

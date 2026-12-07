@@ -100,7 +100,7 @@ pub use abi::fs::*;
 /// A pinned cowfs tree containing the clone source, selected from an open descriptor.
 pub struct CloneSource {
     pub volume: String,
-    pub tree: [u8; 32],
+    pub tree: abi::CasDigest,
     pub ino: u64,
     pub size: u64,
     pub pin: Box<dyn std::any::Any>,

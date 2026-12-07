@@ -24,7 +24,7 @@ use os_gui_proto::{
     AssetStreamMode, ClientEvent, ClientReq, DocumentSource, MAX_EXPORT_FD, MAX_STREAM_ASSET_BLOB,
     MAX_STREAM_ASSET_RANGE, MediaControlOp, MediaEventPayload, PREVIEW_BUNDLE, PreviewJobKind,
     PreviewJobOutput, Rect, SOCKET, SessionEventOp, Size, SurfaceId, SurfaceKind, SurfaceRole,
-    SurfaceSpec, frame, sha256_hex, take_frame,
+    SurfaceSpec, frame, sha384_hex, take_frame,
 };
 use abi::socket::{MSG_CMSG_CLOEXEC, MSG_DONTWAIT, MSG_NOSIGNAL, SOCK_CLOEXEC, SOCK_NONBLOCK};
 use abi::{Call, Errno, FdRef, Stat};
@@ -1749,15 +1749,15 @@ impl PreviewApp {
                 if state == "stopped_by_user" {
                     self.listening.remove(&stream_id);
                     self.sync_followed_devices();
-                } else if state == "failed" {
-                    if let Some(s) = self.listening.get_mut(&stream_id) {
-                        if s.retry_attempt < RETRY_DELAYS_MS.len() {
-                            let delay = RETRY_DELAYS_MS[s.retry_attempt];
-                            s.retry_attempt += 1;
-                            s.retry_at = Some(Instant::now() + Duration::from_millis(delay));
-                        } else {
-                            self.stop_listening_stream(&stream_id);
-                        }
+                } else if state == "failed"
+                    && let Some(s) = self.listening.get_mut(&stream_id)
+                {
+                    if s.retry_attempt < RETRY_DELAYS_MS.len() {
+                        let delay = RETRY_DELAYS_MS[s.retry_attempt];
+                        s.retry_attempt += 1;
+                        s.retry_at = Some(Instant::now() + Duration::from_millis(delay));
+                    } else {
+                        self.stop_listening_stream(&stream_id);
                     }
                 }
             }
@@ -2181,7 +2181,7 @@ fn run() -> Result<(), Errno> {
         eprintln!("preview: failed to read {PREVIEW_BUNDLE}: {e}");
         os_posix::errno_of(&e).unwrap_or(Errno::ENOENT)
     })?;
-    let expected_sha256 = sha256_hex(&bundle_bytes);
+    let expected_sha384 = sha384_hex(&bundle_bytes);
 
     let mut seat = SeatConn::connect()?;
     seat.send_blocking(&ClientReq::Hello {
@@ -2222,7 +2222,7 @@ fn run() -> Result<(), Errno> {
             role: SurfaceRole::Window,
             kind: SurfaceKind::Document(DocumentSource {
                 bundle_path: PREVIEW_BUNDLE.into(),
-                expected_sha256,
+                expected_sha384,
             }),
             title: initial_title.clone(),
             rect: Rect {

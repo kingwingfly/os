@@ -425,11 +425,11 @@ pub(crate) fn run_mount_with(
             if mounted_targets.contains(&norm_target) {
                 continue;
             }
-            if let Err(err) = mount_fstab_entry(&entry, &parsed.options, &parsed, backend) {
-                if !fopts.nofail {
-                    errs.push(format!("mount: {}: {err}", entry.file));
-                    exit_code = 32;
-                }
+            if let Err(err) = mount_fstab_entry(&entry, &parsed.options, &parsed, backend)
+                && !fopts.nofail
+            {
+                errs.push(format!("mount: {}: {err}", entry.file));
+                exit_code = 32;
             }
         }
         return (String::new(), errs, exit_code);

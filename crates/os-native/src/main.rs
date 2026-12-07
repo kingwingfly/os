@@ -1,10 +1,14 @@
 //! CLI entrypoint for `os-native`: `run`, `attach`, `exec`, `token`, and `inspect`.
 
-use os_native::attach_cli::{run_attach_cli, run_exec_cli, send_control_request};
+use os_native::attach_cli::{
+    SeatConnectOptions, run_attach_cli_with_options, run_exec_cli_with_options,
+    send_control_request,
+};
 use os_native::cluster_http::{HttpClusterClient, NativeServiceAuthClient, NodeEnrollment};
 use os_native::kubelet::{
-    NativeKubeletRunOptions, enroll_native_node, enrollment_path, run_native_kubelet_loop,
+    NativeKubeletRunOptions, enroll_native_node_with_tls, enrollment_path, run_native_kubelet_loop,
 };
+use os_native::tls::parse_cli_tls_config;
 use os_native::{
     ControlReply, ControlRequest, NativeBootConfig, NativeOsHost, NativeRootSpec, NativeWriterMode,
     SeatServerConfig, SeatServerHandle,
@@ -20,19 +24,19 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 fn usage() -> &'static str {
     "os-native — Standalone headless native OS host (Contract v2 / HostAdapter v2)\n\n\
      USAGE:\n\
-       os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [OPTIONS]\n\
-       os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--seat <N>] [--spawn]\n\
-       os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--cwd <DIR>] -- <CMD> [ARGS...]\n\
+       os-native run --bundle <DIR> --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--net-policy <JSON|FILE>] [--net-allow-loopback-test <ADDR,...>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [OPTIONS]\n\
+       os-native attach --target <unix://...|tcp://...|ws://...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--seat <N>] [--spawn]\n\
+       os-native exec --target <...> (--token <TOK> | --token-file <FILE>) [--host-key-pin <96-HEX>] [--known-hosts <FILE>] [--cwd <DIR>] -- <CMD> [ARGS...]\n\
        os-native token create --state <DIR> [--uid <N>] [--label <STR>] [--seats <0,1>] [--no-exec] [--ttl <SECS>] [--json]\n\
        os-native token list --state <DIR> [--json]\n\
        os-native token revoke --state <DIR> <ID_OR_PREFIX> [--json]\n\
        os-native inspect --state <DIR> [--json]\n\
-       os-native kubelet enroll --state <DIR> --url <URL> (--bootstrap-token <TOK> | --bootstrap-token-file <FILE>) [--json]\n\
-       os-native kubelet run --state <DIR> [--lease-ttl <SECS>] [--label <K=V>]... [--ready-file <PATH>]\n\
-       os-native kubelet submit --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] --spec <FILE> [--wait] [--json]\n\
-       os-native kubelet cancel --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] <WORKLOAD_ID> [--json]\n\
-       os-native kubelet status --state <DIR> [--json]\n\
-       os-native kubelet revoke-node --url <URL> --cookie <COOKIE> --instance <ID> --host-proof <HEX> --node <NODE_ID> [--enrollment <ID>] [--json]\n"
+       os-native kubelet enroll --state <DIR> --url <URL> (--bootstrap-token <TOK> | --bootstrap-token-file <FILE>) [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
+       os-native kubelet run --state <DIR> [--trust <EXTERNAL_FILE> | --allow-unsigned-dev] [--lease-ttl <SECS>] [--label <K=V>]... [--ready-file <PATH>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>]\n\
+       os-native kubelet submit --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] --spec <FILE> [--wait] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
+       os-native kubelet cancel --url <URL> --token <TOK> --instance <ID> --tenant <TENANT> [--cluster <NAME>] <WORKLOAD_ID> [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
+       os-native kubelet status --state <DIR> [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n\
+       os-native kubelet revoke-node --url <URL> --cookie <COOKIE> --instance <ID> --host-proof <HEX> --node <NODE_ID> [--enrollment <ID>] [--tls-profile <os-strict|third-party>] [--ca-cert <PATH>] [--json]\n"
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, String> {
@@ -131,6 +135,8 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     let mut overlay_tenant = "u0".to_string();
     let mut cni_state_dir: Option<PathBuf> = None;
     let mut cni_container_id: Option<String> = None;
+    let mut tls_profile: Option<String> = None;
+    let mut ca_cert: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -239,6 +245,12 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
             "--cni-container-id" => {
                 cni_container_id = Some(next_arg(args, &mut i, "--cni-container-id")?);
             }
+            "--tls-profile" => {
+                tls_profile = Some(next_arg(args, &mut i, "--tls-profile")?);
+            }
+            "--ca-cert" => {
+                ca_cert = Some(PathBuf::from(next_arg(args, &mut i, "--ca-cert")?));
+            }
             other => return Err(format!("unknown flag for run: {other}")),
         }
         i += 1;
@@ -254,9 +266,11 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
     boot_cfg.recovery = recovery;
     boot_cfg.spawn_console_shell = spawn_console_shell;
     boot_cfg.boot_timeout = Duration::from_secs(boot_timeout_secs);
+    let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
     boot_cfg.netd = os_native::NativeNetdConfig {
         policy: net_policy,
         loopback_test_allowlist: loopback_allowlist,
+        tls_config: tls_config.clone(),
     };
     let resolved_overlay_token = if overlay_token.is_some() || overlay_token_file.is_some() {
         Some(read_token_arg(overlay_token, overlay_token_file)?)
@@ -277,6 +291,7 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         network: overlay_network,
         cni_state_dir,
         cni_attachment,
+        tls_config,
         ..os_native::NativeOverlayConfig::default()
     };
     boot_cfg.writer_mode_override = writer_mode;
@@ -294,15 +309,13 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         .map_err(|e| format!("boot join error: {e}"))??;
     let host = Arc::new(host);
 
-    let seat_cfg = SeatServerConfig {
-        state_dir: state_dir.clone(),
-        unix_seat_path: if no_unix_seat {
-            None
-        } else {
-            Some(unix_seat.unwrap_or_else(|| state_dir.join("seat.sock")))
-        },
-        tcp_listen: listen,
+    let mut seat_cfg = SeatServerConfig::default_for(state_dir.clone());
+    seat_cfg.unix_seat_path = if no_unix_seat {
+        None
+    } else {
+        Some(unix_seat.unwrap_or_else(|| state_dir.join("seat.sock")))
     };
+    seat_cfg.tcp_listen = listen;
     let server = match SeatServerHandle::start(Arc::clone(&host), seat_cfg).await {
         Ok(s) => s,
         Err(e) => {
@@ -326,13 +339,14 @@ async fn cmd_run(args: &[String]) -> Result<i32, String> {
         let _ = std::fs::write(rf, serde_json::to_vec_pretty(&info).unwrap_or_default());
     }
     eprintln!(
-        "os-native: ready instance={} release={} root={:?} boot_healthy={} ctl={} tcp={:?}",
+        "os-native: ready instance={} release={} root={:?} boot_healthy={} ctl={} tcp={:?} host_key_id={}",
         info.instance_id,
         info.release_id,
         info.root_volume,
         info.boot_healthy,
         server.ctl_sock_path.display(),
-        server.tcp_addr
+        server.tcp_addr,
+        server.host_key_id_hex()
     );
 
     // Wait for SIGINT or SIGTERM and perform a clean OS shutdown + CowFs flush.
@@ -358,6 +372,8 @@ async fn cmd_attach(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut host_key_pin: Option<String> = None;
+    let mut known_hosts_path: Option<PathBuf> = None;
     let mut seat: Option<u32> = None;
     let mut spawn = false;
 
@@ -368,6 +384,12 @@ async fn cmd_attach(args: &[String]) -> Result<i32, String> {
             "--token" => token = Some(next_arg(args, &mut i, "--token")?),
             "--token-file" => {
                 token_file = Some(PathBuf::from(next_arg(args, &mut i, "--token-file")?));
+            }
+            "--host-key-pin" => {
+                host_key_pin = Some(next_arg(args, &mut i, "--host-key-pin")?);
+            }
+            "--known-hosts" => {
+                known_hosts_path = Some(PathBuf::from(next_arg(args, &mut i, "--known-hosts")?));
             }
             "--seat" => {
                 let s = next_arg(args, &mut i, "--seat")?;
@@ -384,13 +406,20 @@ async fn cmd_attach(args: &[String]) -> Result<i32, String> {
 
     let target = target.ok_or("missing required --target <unix://...|tcp://...|ws://...>")?;
     let token = read_token_arg(token, token_file)?;
-    run_attach_cli(&target, &token, seat, spawn).await
+    let opts = SeatConnectOptions {
+        host_key_pin,
+        known_hosts_path,
+        client_identity: None,
+    };
+    run_attach_cli_with_options(&target, &token, seat, spawn, opts).await
 }
 
 async fn cmd_exec(args: &[String]) -> Result<i32, String> {
     let mut target: Option<String> = None;
     let mut token: Option<String> = None;
     let mut token_file: Option<PathBuf> = None;
+    let mut host_key_pin: Option<String> = None;
+    let mut known_hosts_path: Option<PathBuf> = None;
     let mut cwd: Option<String> = None;
     let mut timeout_ms: Option<u64> = None;
     let mut argv: Vec<String> = Vec::new();
@@ -406,6 +435,12 @@ async fn cmd_exec(args: &[String]) -> Result<i32, String> {
             "--token" => token = Some(next_arg(args, &mut i, "--token")?),
             "--token-file" => {
                 token_file = Some(PathBuf::from(next_arg(args, &mut i, "--token-file")?));
+            }
+            "--host-key-pin" => {
+                host_key_pin = Some(next_arg(args, &mut i, "--host-key-pin")?);
+            }
+            "--known-hosts" => {
+                known_hosts_path = Some(PathBuf::from(next_arg(args, &mut i, "--known-hosts")?));
             }
             "--cwd" => cwd = Some(next_arg(args, &mut i, "--cwd")?),
             "--timeout-ms" => {
@@ -429,7 +464,12 @@ async fn cmd_exec(args: &[String]) -> Result<i32, String> {
     if argv.is_empty() {
         return Err("missing command after --".into());
     }
-    run_exec_cli(&target, &token, argv, cwd, timeout_ms).await
+    let opts = SeatConnectOptions {
+        host_key_pin,
+        known_hosts_path,
+        client_identity: None,
+    };
+    run_exec_cli_with_options(&target, &token, argv, cwd, timeout_ms, opts).await
 }
 
 async fn cmd_token(args: &[String]) -> Result<i32, String> {
@@ -661,6 +701,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let mut url: Option<String> = None;
             let mut bootstrap_token: Option<String> = None;
             let mut bootstrap_file: Option<PathBuf> = None;
+            let mut tls_profile: Option<String> = None;
+            let mut ca_cert: Option<PathBuf> = None;
             let mut as_json = false;
             let mut i = 0usize;
             while i < rest.len() {
@@ -679,6 +721,12 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                             "--bootstrap-token-file",
                         )?));
                     }
+                    "--tls-profile" => {
+                        tls_profile = Some(next_arg(rest, &mut i, "--tls-profile")?);
+                    }
+                    "--ca-cert" => {
+                        ca_cert = Some(PathBuf::from(next_arg(rest, &mut i, "--ca-cert")?));
+                    }
                     "--json" => as_json = true,
                     other => return Err(format!("unknown flag for kubelet enroll: {other}")),
                 }
@@ -686,6 +734,7 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             }
             let state_dir = state_dir.ok_or("missing required --state <DIR>")?;
             let url = url.ok_or("missing required --url <URL>")?;
+            let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
             let token = if let Some(t) = bootstrap_token {
                 t
             } else if let Some(p) = bootstrap_file {
@@ -696,7 +745,7 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             } else {
                 return Err("missing --bootstrap-token or --bootstrap-token-file".into());
             };
-            let en = enroll_native_node(&state_dir, &url, &token).await?;
+            let en = enroll_native_node_with_tls(&state_dir, &url, &token, tls_config).await?;
             if as_json {
                 println!(
                     "{}",
@@ -721,16 +770,24 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
         }
         "run" => {
             let mut state_dir: Option<PathBuf> = None;
+            let mut trust_path: Option<PathBuf> = None;
+            let mut allow_unsigned_dev = false;
             let mut lease_ttl_secs = 15u64;
             let mut labels: BTreeMap<String, String> = BTreeMap::new();
             let mut ready_file: Option<PathBuf> = None;
             let mut url_override: Option<String> = None;
+            let mut tls_profile: Option<String> = None;
+            let mut ca_cert: Option<PathBuf> = None;
             let mut i = 0usize;
             while i < rest.len() {
                 match rest[i].as_str() {
                     "--state" => {
                         state_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--state")?));
                     }
+                    "--trust" => {
+                        trust_path = Some(PathBuf::from(next_arg(rest, &mut i, "--trust")?));
+                    }
+                    "--allow-unsigned-dev" => allow_unsigned_dev = true,
                     "--url" => url_override = Some(next_arg(rest, &mut i, "--url")?),
                     "--lease-ttl" => {
                         let v = next_arg(rest, &mut i, "--lease-ttl")?;
@@ -748,19 +805,29 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                     "--ready-file" => {
                         ready_file = Some(PathBuf::from(next_arg(rest, &mut i, "--ready-file")?));
                     }
+                    "--tls-profile" => {
+                        tls_profile = Some(next_arg(rest, &mut i, "--tls-profile")?);
+                    }
+                    "--ca-cert" => {
+                        ca_cert = Some(PathBuf::from(next_arg(rest, &mut i, "--ca-cert")?));
+                    }
                     other => return Err(format!("unknown flag for kubelet run: {other}")),
                 }
                 i += 1;
             }
             let state_dir = state_dir.ok_or("missing required --state <DIR>")?;
+            let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
             let mut enroll = NodeEnrollment::load(&enrollment_path(&state_dir))?;
             if let Some(u) = url_override {
                 enroll.set_endpoint(&u)?;
             }
             let mut opts = NativeKubeletRunOptions::new(state_dir);
+            opts.trust_path = trust_path;
+            opts.allow_unsigned_dev = allow_unsigned_dev;
             opts.lease_ttl_secs = lease_ttl_secs;
             opts.labels = labels;
             opts.ready_file = ready_file;
+            opts.tls_config = tls_config;
 
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let stop_tx_sig = stop_tx.clone();
@@ -785,6 +852,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
         }
         "status" => {
             let mut state_dir: Option<PathBuf> = None;
+            let mut tls_profile: Option<String> = None;
+            let mut ca_cert: Option<PathBuf> = None;
             let mut as_json = false;
             let mut i = 0usize;
             while i < rest.len() {
@@ -792,12 +861,19 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                     "--state" => {
                         state_dir = Some(PathBuf::from(next_arg(rest, &mut i, "--state")?));
                     }
+                    "--tls-profile" => {
+                        tls_profile = Some(next_arg(rest, &mut i, "--tls-profile")?);
+                    }
+                    "--ca-cert" => {
+                        ca_cert = Some(PathBuf::from(next_arg(rest, &mut i, "--ca-cert")?));
+                    }
                     "--json" => as_json = true,
                     other => return Err(format!("unknown flag for kubelet status: {other}")),
                 }
                 i += 1;
             }
             let state_dir = state_dir.ok_or("missing required --state <DIR>")?;
+            let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
             let path = enrollment_path(&state_dir);
             if !path.exists() {
                 if as_json {
@@ -814,7 +890,10 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                 return Ok(0);
             }
             let en = NodeEnrollment::load(&path)?;
-            let client = HttpClusterClient::from_enrollment(&en)?;
+            let mut client = HttpClusterClient::from_enrollment(&en)?;
+            if let Some(cfg) = tls_config {
+                client = client.with_tls_config(cfg);
+            }
             let grant = os_cluster_state::ClusterGrant {
                 tenant: en.tenant.clone(),
                 owner: format!("node:{}", en.node_id),
@@ -860,6 +939,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let mut tenant: Option<String> = None;
             let mut cluster = "default".to_string();
             let mut spec_file: Option<PathBuf> = None;
+            let mut tls_profile: Option<String> = None;
+            let mut ca_cert: Option<PathBuf> = None;
             let mut wait = false;
             let mut as_json = false;
             let mut i = 0usize;
@@ -871,6 +952,12 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                     "--tenant" => tenant = Some(next_arg(rest, &mut i, "--tenant")?),
                     "--cluster" => cluster = next_arg(rest, &mut i, "--cluster")?,
                     "--spec" => spec_file = Some(PathBuf::from(next_arg(rest, &mut i, "--spec")?)),
+                    "--tls-profile" => {
+                        tls_profile = Some(next_arg(rest, &mut i, "--tls-profile")?);
+                    }
+                    "--ca-cert" => {
+                        ca_cert = Some(PathBuf::from(next_arg(rest, &mut i, "--ca-cert")?));
+                    }
                     "--wait" => wait = true,
                     "--json" => as_json = true,
                     other => return Err(format!("unknown flag for kubelet submit: {other}")),
@@ -882,11 +969,15 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let instance_id = instance_id.ok_or("missing --instance")?;
             let tenant = tenant.ok_or("missing --tenant")?;
             let spec_file = spec_file.ok_or("missing --spec")?;
+            let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
             let raw = std::fs::read(&spec_file)
                 .map_err(|e| format!("read {}: {e}", spec_file.display()))?;
             let spec: os_task_sdk::TaskSpec =
                 serde_json::from_slice(&raw).map_err(|e| format!("parse TaskSpec: {e}"))?;
-            let client = HttpClusterClient::new(url, cluster, token, instance_id);
+            let mut client = HttpClusterClient::new(url, cluster, token, instance_id);
+            if let Some(cfg) = tls_config {
+                client = client.with_tls_config(cfg);
+            }
             let grant = os_cluster_state::ClusterGrant {
                 tenant,
                 owner: "cli".into(),
@@ -948,6 +1039,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let mut tenant: Option<String> = None;
             let mut cluster = "default".to_string();
             let mut wid: Option<String> = None;
+            let mut tls_profile: Option<String> = None;
+            let mut ca_cert: Option<PathBuf> = None;
             let mut as_json = false;
             let mut i = 0usize;
             while i < rest.len() {
@@ -957,6 +1050,12 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                     "--instance" => instance_id = Some(next_arg(rest, &mut i, "--instance")?),
                     "--tenant" => tenant = Some(next_arg(rest, &mut i, "--tenant")?),
                     "--cluster" => cluster = next_arg(rest, &mut i, "--cluster")?,
+                    "--tls-profile" => {
+                        tls_profile = Some(next_arg(rest, &mut i, "--tls-profile")?);
+                    }
+                    "--ca-cert" => {
+                        ca_cert = Some(PathBuf::from(next_arg(rest, &mut i, "--ca-cert")?));
+                    }
                     "--json" => as_json = true,
                     other if !other.starts_with('-') && wid.is_none() => {
                         wid = Some(other.to_string());
@@ -970,7 +1069,11 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let instance_id = instance_id.ok_or("missing --instance")?;
             let tenant = tenant.ok_or("missing --tenant")?;
             let wid = wid.ok_or("missing <WORKLOAD_ID>")?;
-            let client = HttpClusterClient::new(url, cluster, token, instance_id);
+            let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
+            let mut client = HttpClusterClient::new(url, cluster, token, instance_id);
+            if let Some(cfg) = tls_config {
+                client = client.with_tls_config(cfg);
+            }
             let grant = os_cluster_state::ClusterGrant {
                 tenant,
                 owner: "cli".into(),
@@ -1009,6 +1112,8 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let mut host_proof: Option<String> = None;
             let mut node_id: Option<String> = None;
             let mut enrollment_id: Option<String> = None;
+            let mut tls_profile: Option<String> = None;
+            let mut ca_cert: Option<PathBuf> = None;
             let mut as_json = false;
             let mut i = 0usize;
             while i < rest.len() {
@@ -1021,6 +1126,12 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
                     "--enrollment" => {
                         enrollment_id = Some(next_arg(rest, &mut i, "--enrollment")?);
                     }
+                    "--tls-profile" => {
+                        tls_profile = Some(next_arg(rest, &mut i, "--tls-profile")?);
+                    }
+                    "--ca-cert" => {
+                        ca_cert = Some(PathBuf::from(next_arg(rest, &mut i, "--ca-cert")?));
+                    }
                     "--json" => as_json = true,
                     other => return Err(format!("unknown flag for kubelet revoke-node: {other}")),
                 }
@@ -1031,7 +1142,11 @@ async fn cmd_kubelet(args: &[String]) -> Result<i32, String> {
             let instance_id = instance_id.ok_or("missing --instance")?;
             let host_proof = host_proof.ok_or("missing --host-proof")?;
             let node_id = node_id.ok_or("missing --node")?;
-            let auth_client = NativeServiceAuthClient::new(url);
+            let tls_config = parse_cli_tls_config(tls_profile.as_deref(), ca_cert.as_deref())?;
+            let mut auth_client = NativeServiceAuthClient::new(url);
+            if let Some(cfg) = tls_config {
+                auth_client = auth_client.with_tls_config(cfg);
+            }
             let revoked = auth_client
                 .revoke_node(&cookie, &instance_id, &host_proof, &node_id, enrollment_id)
                 .await?;

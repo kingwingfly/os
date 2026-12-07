@@ -79,7 +79,7 @@ impl Transport {
             return Err(Errno::ENOTCONN);
         }
         let key = (r.volume.clone(), r.op_id);
-        let hash = sha256(
+        let hash = sha384(
             &match &snapshot {
                 Some(name) => serde_json::to_vec(&(&r, name)),
                 None => serde_json::to_vec(&r),
@@ -198,10 +198,10 @@ impl Transport {
                 }
             }
             Op::FormatVersion {} => Reply::Version {
-                version: 1,
+                version: cowtree::COWFS_FORMAT_VERSION,
                 tenant: "u1000".into(),
             },
-            Op::CreateVolume { head, nodes } => Reply::Head(h.create_volume(&head, &nodes).await?),
+            Op::CreateVolume { head, nodes, .. } => Reply::Head(h.create_volume(&head, &nodes).await?),
             Op::ReadHead {} => Reply::Head(h.read_head(v).await?),
             Op::AttachRw { mode } => {
                 let l = h.acquire_writer(v, mode).await?;

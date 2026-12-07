@@ -59,7 +59,8 @@ Options:
       --subsystem NAME             LUKS2 subsystem label (max 47 UTF-8 bytes)
       --uuid UUID                  Explicit lowercase RFC 4122 UUID
       --cipher CIPHER              Cipher specification (default: aes-xts-plain64)
-  -s, --key-size BITS              XTS key size in bits: 512 (default) or 256
+  -s, --key-size BITS              XTS key size in bits: 512 (default & required; AES-256-XTS only)
+      --hash HASH                  AF-splitter & PBKDF2/digest hash: sha512 (default & required)
       --sector-size BYTES          Data sector size: 512 (default) or 4096
       --pbkdf ALGO                 Keyslot KDF: argon2id (default), argon2i, or pbkdf2
       --pbkdf-memory KIB           Argon2 memory cost in KiB (default: 32768)
@@ -595,6 +596,7 @@ struct ParsedArgs {
     uuid: Option<String>,
     cipher: Option<String>,
     key_size: Option<u32>,
+    hash: Option<String>,
     sector_size: Option<u32>,
     pbkdf: Option<String>,
     pbkdf_memory: Option<u32>,
@@ -673,6 +675,9 @@ fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
                     .map_err(|_| format!("cryptsetup: invalid --key-size '{v}'"))?;
                 out.key_size = Some(bits);
             }
+            "--hash" => {
+                out.hash = Some(take_val(args, &mut i, inline, flag)?);
+            }
             "--sector-size" => {
                 let v = take_val(args, &mut i, inline, flag)?;
                 let sz: u32 = v
@@ -748,6 +753,23 @@ fn parse_cli(args: &[String]) -> Result<ParsedArgs, String> {
 }
 
 fn build_kdf_params(parsed: &ParsedArgs) -> Result<KdfParams, String> {
+    let hash = parsed
+        .hash
+        .as_deref()
+        .unwrap_or("sha512")
+        .to_ascii_lowercase();
+    if hash != "sha512" {
+        return Err(format!(
+            "cryptsetup: unsupported --hash '{hash}' (only 'sha512' is supported)"
+        ));
+    }
+    if let Some(bits) = parsed.key_size
+        && bits != 512
+    {
+        return Err(format!(
+            "cryptsetup: unsupported --key-size {bits} (only 512-bit AES-256-XTS is supported)"
+        ));
+    }
     let algo = parsed
         .pbkdf
         .as_deref()
@@ -765,7 +787,7 @@ fn build_kdf_params(parsed: &ParsedArgs) -> Result<KdfParams, String> {
             cpus: parsed.pbkdf_parallel.unwrap_or(DEFAULT_ARGON2_CPUS),
         }),
         "pbkdf2" => Ok(KdfParams::Pbkdf2 {
-            hash: "sha256".to_string(),
+            hash,
             iterations: parsed
                 .pbkdf_force_iterations
                 .unwrap_or(DEFAULT_PBKDF2_ITERATIONS),
@@ -869,17 +891,16 @@ pub(crate) fn run_with_backend(
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
                             if let Some(parent) = dev_path.parent()
                                 && !parent.as_os_str().is_empty()
+                                && let Err(mk_err) = fs::create_dir_all(parent)
                             {
-                                if let Err(mk_err) = fs::create_dir_all(parent) {
-                                    return (
-                                        String::new(),
-                                        vec![format!(
-                                            "cryptsetup: mkdir {}: {mk_err}",
-                                            parent.display()
-                                        )],
-                                        1,
-                                    );
-                                }
+                                return (
+                                    String::new(),
+                                    vec![format!(
+                                        "cryptsetup: mkdir {}: {mk_err}",
+                                        parent.display()
+                                    )],
+                                    1,
+                                );
                             }
                             create_new_private_image(dev_path)
                         }
@@ -1684,7 +1705,7 @@ mod tests {
         assert_eq!(code, 4);
         assert!(errs[0].contains("not active"));
 
-        // Format a 2 MiB LUKS2 container with AES-128-XTS + 4096-byte sectors.
+        // AES-128-XTS (--key-size 256) and SHA-256 (--hash sha256) are rejected cleanly before creating disk.
         let (_, errs, code) = run_with_backend(
             &s(&[
                 "luksFormat",
@@ -1695,6 +1716,51 @@ mod tests {
                 &key_str,
                 "--key-size",
                 "256",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 2, "expected --key-size 256 rejection: errs={errs:?}");
+        assert!(errs[0].contains("--key-size"), "errs={errs:?}");
+        assert!(!container.exists());
+
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--size",
+                "2M",
+                "--key-file",
+                &key_str,
+                "--hash",
+                "sha256",
+                "--pbkdf",
+                "pbkdf2",
+                "--pbkdf-force-iterations",
+                "1000",
+            ]),
+            &mut backend,
+        );
+        assert_eq!(code, 2, "expected --hash sha256 rejection: errs={errs:?}");
+        assert!(errs[0].contains("--hash"), "errs={errs:?}");
+        assert!(!container.exists());
+
+        // Format a 2 MiB LUKS2 container with AES-256-XTS (--key-size 512 --hash sha512) + 4096-byte sectors.
+        let (_, errs, code) = run_with_backend(
+            &s(&[
+                "luksFormat",
+                &dev_str,
+                "--size",
+                "2M",
+                "--key-file",
+                &key_str,
+                "--key-size",
+                "512",
+                "--hash",
+                "sha512",
                 "--sector-size",
                 "4096",
                 "--pbkdf",
@@ -1716,7 +1782,7 @@ mod tests {
             assert!(errs[0].contains("invalid mapper name"), "errs={errs:?}");
         }
 
-        // Open readonly reports readonly + 256-bit key + 4096B sector size.
+        // Open readonly reports readonly + 512-bit key + 4096B sector size.
         let (_, errs, code) = run_with_backend(
             &s(&["open", &dev_str, "rovol", "--key-file", &key_str, "--readonly"]),
             &mut backend,
@@ -1725,7 +1791,7 @@ mod tests {
         let (st_out, _, code) = run_with_backend(&s(&["status", "rovol"]), &mut backend);
         assert_eq!(code, 0);
         assert!(st_out.contains("readonly"));
-        assert!(st_out.contains("256 bits"));
+        assert!(st_out.contains("512 bits"));
         assert!(st_out.contains("4096"));
         let (_, _, code) = run_with_backend(&s(&["close", "rovol"]), &mut backend);
         assert_eq!(code, 0);
@@ -2073,14 +2139,14 @@ okvol {dev_str} {key_str} luks,readonly
         }
 
         // 6. Keyfile reads are capped at MAX_KEYFILE_BYTES (8 MiB) on stream, luksFormat, open, unlock-all.
-        let exact = vec![b'k'; 64];
+        let exact = [b'k'; 64];
         assert_eq!(
             read_stream_capped(&exact[..], 64, "test stream")
                 .unwrap()
                 .len(),
             64
         );
-        let too_big = vec![b'k'; 65];
+        let too_big = [b'k'; 65];
         assert!(
             read_stream_capped(&too_big[..], 64, "test stream")
                 .unwrap_err()

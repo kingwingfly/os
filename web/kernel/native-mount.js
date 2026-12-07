@@ -17,10 +17,6 @@ const encode = bytes => {
   }
   return btoa(text);
 };
-const hash = async bytes =>
-  [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
-    .map(b => b.toString(16).padStart(2, '0'))
-    .join('');
 
 function splitPath(path) {
   if (typeof path !== 'string' || path.length > 4096 || /[\0]/.test(path)) {
@@ -673,7 +669,6 @@ export class NativeMount {
       if (![0, 97, 115, 109, 1, 0, 0, 0].every((b, i) => buf[i] === b)) {
         throw bad('ENOEXEC');
       }
-      if (await hash(buf) === '') throw bad('EIO');
       return pinImage(buf, () => this.#call('statfs'));
     } finally {
       await this.#call({ release: { open } }).catch(() => {});

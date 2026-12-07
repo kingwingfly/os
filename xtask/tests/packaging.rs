@@ -99,15 +99,21 @@ fn assets(root: &Path) {
     let html = b"<html>OS</html>";
     let kernel_js = b"// client-kernel";
     let kernel_wasm = b"\0asm\x01\0\0\0";
+    let pqc_js = b"// pqc-verify";
+    let pqc_wasm = b"\0asm\x01\0\0\0pqc";
     fs::write(root.join("dist/index.html"), html).unwrap();
     fs::write(root.join("dist/client-kernel.js"), kernel_js).unwrap();
     fs::write(root.join("dist/client_kernel_bg.wasm"), kernel_wasm).unwrap();
+    fs::write(root.join("dist/pqc-verify.js"), pqc_js).unwrap();
+    fs::write(root.join("dist/pqc_verify_bg.wasm"), pqc_wasm).unwrap();
     files.insert("index.html".into(), os_image::digest(html));
     files.insert("client-kernel.js".into(), os_image::digest(kernel_js));
     files.insert(
         "client_kernel_bg.wasm".into(),
         os_image::digest(kernel_wasm),
     );
+    files.insert("pqc-verify.js".into(), os_image::digest(pqc_js));
+    files.insert("pqc_verify_bg.wasm".into(), os_image::digest(pqc_wasm));
     fs::write(
         root.join("dist/build-provenance.json"),
         serde_json::to_vec(&serde_json::json!({
@@ -142,7 +148,7 @@ fn assembly_refuses_missing_or_stale_build_provenance() {
 }
 
 #[test]
-fn assembly_is_deterministic_v2_and_signed_bytes_and_chunks_are_checked() {
+fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
     let temp = Directory::new();
     let root = &temp.0;
     assets(root);
@@ -155,13 +161,15 @@ fn assembly_is_deterministic_v2_and_signed_bytes_and_chunks_are_checked() {
         fs::read(root.join("two/release.json")).unwrap()
     );
 
-    // Verify Release v2 structure: version 2, loader, boot, initramfs, root_template, base, chunks.
-    let release = os_image::ReleaseV2::parse(&release_bytes).unwrap();
-    assert_eq!(release.version, 2);
+    // Verify Release v3 structure: version 3, loader (including pqc-verify), boot, initramfs, root_template, base, chunks.
+    let release = os_image::Release::parse(&release_bytes).unwrap();
+    assert_eq!(release.version, 3);
     assert_eq!(release.protocol.min, 2);
     assert_eq!(release.protocol.max, 2);
     assert_eq!(release.schema.min, 10);
     assert_eq!(release.schema.max, 10);
+    assert_eq!(release.loader.client_kernel_sha384.len(), 96);
+    assert_eq!(release.loader.pqc_verify_sha384.len(), 96);
     let base = fs::read(root.join(format!("one/images/{}.json", release.base))).unwrap();
     let base = os_image::Image::parse(&base).unwrap();
     for bin in [
@@ -207,7 +215,7 @@ fn assembly_is_deterministic_v2_and_signed_bytes_and_chunks_are_checked() {
     let initramfs = os_image::Image::parse(&initramfs_bytes).unwrap();
     assert_eq!(initramfs.kind, os_image::Kind::Initramfs);
     let initramfs_comp = os_image::Composition::standalone(&initramfs).unwrap();
-    for bin in os_image::ReleaseV2::REQUIRED_INITRAMFS_BINS {
+    for bin in os_image::Release::REQUIRED_INITRAMFS_BINS {
         assert!(initramfs_comp.resolve(bin).is_ok(), "missing {bin}");
     }
     // Verify `/init` in initramfs came from `early_init.wasm` and NOT Stage 2 `init.wasm` (#34).
@@ -217,8 +225,8 @@ fn assembly_is_deterministic_v2_and_signed_bytes_and_chunks_are_checked() {
         .find(|e| e.path == "/init")
         .unwrap();
     match &init_entry.node {
-        os_image::Node::File { sha256, .. } => {
-            assert_eq!(sha256, &os_image::digest(b"\0asm\x01\0\0\0early-init"));
+        os_image::Node::File { sha384, .. } => {
+            assert_eq!(sha384, &os_image::digest(b"\0asm\x01\0\0\0early-init"));
         }
         other => panic!("unexpected /init node: {other:?}"),
     }
@@ -245,20 +253,179 @@ fn assembly_is_deterministic_v2_and_signed_bytes_and_chunks_are_checked() {
     assert!(root_tpl.entries.iter().any(|e| e.path == "/etc/passwd"));
     assert!(root_tpl.entries.iter().any(|e| e.path == "/etc/sudoers"));
 
-    // Test-only seed; real signing always requires an explicitly supplied external file.
+    // H2/C2: kernel.json binds sha384=client_kernel_sha384, initramfs_sha384=release.initramfs,
+    // and its exact bytes hash to release.kernel_descriptor_sha384.
+    let id = one.trim();
+    let kernel_bytes = fs::read(root.join(format!("one/releases/{id}/kernel.json"))).unwrap();
+    assert_eq!(
+        os_image::digest(&kernel_bytes),
+        release.kernel_descriptor_sha384
+    );
+    let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_bytes).unwrap();
+    assert_eq!(kernel_desc.sha384, release.loader.client_kernel_sha384);
+    assert_eq!(
+        kernel_desc.initramfs_sha384.as_deref(),
+        Some(release.initramfs.as_str())
+    );
+    // F1 / H2: initramfs.json binds kind=os.wasm.initramfs, architecture=wasm32,
+    // sha384=release.initramfs, and its exact bytes hash to release.initramfs_descriptor_sha384.
+    let initramfs_desc_bytes =
+        fs::read(root.join(format!("one/releases/{id}/initramfs.json"))).unwrap();
+    assert_eq!(
+        os_image::digest(&initramfs_desc_bytes),
+        release.initramfs_descriptor_sha384
+    );
+    let initramfs_desc = abi::boot::parse_kernel_descriptor(&initramfs_desc_bytes).unwrap();
+    assert_eq!(initramfs_desc.kind, "os.wasm.initramfs");
+    assert_eq!(initramfs_desc.architecture, "wasm32");
+    assert_eq!(initramfs_desc.sha384, release.initramfs);
+    let tpl_initrd = root_tpl
+        .entries
+        .iter()
+        .find(|e| e.path == abi::boot::BOOT_DEFAULT_INITRD_PATH)
+        .unwrap();
+    if let os_image::Node::File { sha384, .. } = &tpl_initrd.node {
+        let initrd_raw = fs::read(root.join(format!("one/blobs/{sha384}"))).unwrap();
+        let initrd_desc = abi::boot::parse_kernel_descriptor(&initrd_raw).unwrap();
+        assert_eq!(initrd_desc.kind, "os.wasm.initramfs");
+        assert_eq!(initrd_desc.sha384, release.initramfs);
+    } else {
+        panic!("expected file node for initramfs descriptor in root_template");
+    }
+
+    // Test-only keys; creating a fresh rotatable anchor requires both root roles.
     fs::write(root.join("test-seed"), [17; 32]).unwrap();
     run(
         root,
-        &["sign", "--bundle", "one", "--key-file", "test-seed"],
+        &["keygen", "--alg", "ml-dsa-87", "--out", "root-ml.key"],
         true,
     );
-    // Offline verification with public trust succeeds twice cleanly.
+    run(
+        root,
+        &[
+            "keygen",
+            "--alg",
+            "slh-dsa-sha2-256s",
+            "--out",
+            "root-slh.key",
+        ],
+        true,
+    );
+    let sign_out = run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "one",
+            "--key-file",
+            "test-seed",
+            "--root-mldsa-key-file",
+            "root-ml.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+        ],
+        true,
+    );
+    assert!(sign_out.contains("OS_IMAGE_TRUST_SHA384="));
+    // Offline verification with public trust succeeds cleanly.
     run(
         root,
         &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
         true,
     );
-    let id = one.trim();
+    // Tampering kernel.sig fails signed verification.
+    let ksig_path = root.join(format!("one/releases/{id}/kernel.sig"));
+    let orig_ksig = fs::read(&ksig_path).unwrap();
+    fs::write(&ksig_path, b"{}").unwrap();
+    run(
+        root,
+        &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
+        false,
+    );
+    fs::write(&ksig_path, orig_ksig).unwrap();
+
+    // H2: Replacing kernel.json with a validly signed descriptor for a DIFFERENT release/initramfs
+    // must fail verification because of release.kernel_descriptor_sha384 and digest binding!
+    let kjson_path = root.join(format!("one/releases/{id}/kernel.json"));
+    let orig_kjson = fs::read(&kjson_path).unwrap();
+    let alt_kernel = serde_json::to_vec(&abi::boot::default_kernel_descriptor_with_digests(
+        "3.0.0-os",
+        &release.loader.client_kernel_sha384,
+        &os_image::digest(b"transplanted-initramfs"),
+    ))
+    .unwrap();
+    let alt_ksig = serde_json::to_vec(
+        &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &alt_kernel, &[17; 32])
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(&kjson_path, &alt_kernel).unwrap();
+    fs::write(&ksig_path, &alt_ksig).unwrap();
+    run(
+        root,
+        &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
+        false,
+    );
+    fs::write(&kjson_path, orig_kjson).unwrap();
+    fs::write(
+        &ksig_path,
+        serde_json::to_vec(
+            &os_image::sign_mldsa87(
+                os_image::SIGNING_DOMAIN_KERNEL_V3,
+                &kernel_bytes,
+                &[17; 32],
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    // F1 / H2: Tampering initramfs.sig or replacing initramfs.json with a validly signed
+    // descriptor for a different initramfs or kernel kind fails verification!
+    let isig_path = root.join(format!("one/releases/{id}/initramfs.sig"));
+    let ijson_path = root.join(format!("one/releases/{id}/initramfs.json"));
+    let orig_isig = fs::read(&isig_path).unwrap();
+    let orig_ijson = fs::read(&ijson_path).unwrap();
+    fs::write(&isig_path, b"{}").unwrap();
+    run(
+        root,
+        &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
+        false,
+    );
+    let alt_initrd = serde_json::to_vec(&abi::boot::default_initramfs_descriptor_with_digest(
+        "3.0.0-os",
+        &os_image::digest(b"transplanted-initramfs"),
+    ))
+    .unwrap();
+    let alt_isig = serde_json::to_vec(
+        &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &alt_initrd, &[17; 32])
+            .unwrap(),
+    )
+    .unwrap();
+    fs::write(&ijson_path, &alt_initrd).unwrap();
+    fs::write(&isig_path, &alt_isig).unwrap();
+    run(
+        root,
+        &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
+        false,
+    );
+    // Swapping validly signed kernel.json + kernel.sig into initramfs.{json,sig} fails closed.
+    fs::write(&ijson_path, &kernel_bytes).unwrap();
+    fs::write(&isig_path, fs::read(&ksig_path).unwrap()).unwrap();
+    run(
+        root,
+        &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
+        false,
+    );
+    fs::write(&ijson_path, orig_ijson).unwrap();
+    fs::write(&isig_path, orig_isig).unwrap();
+    run(
+        root,
+        &["verify", "--bundle", "one", "--trust", "one/publisher.json"],
+        true,
+    );
+
     // Tampering a boot asset fails offline verification.
     fs::write(
         root.join(format!("one/releases/{id}/assets/index.html")),
@@ -271,8 +438,8 @@ fn assembly_is_deterministic_v2_and_signed_bytes_and_chunks_are_checked() {
         false,
     );
     // Tampering a single byte in the second chunk of a multi-chunk blob fails verification.
-    if let os_image::Node::File { sha256, .. } = &util_entry.node {
-        let blob_path = root.join(format!("two/blobs/{sha256}"));
+    if let os_image::Node::File { sha384, .. } = &util_entry.node {
+        let blob_path = root.join(format!("two/blobs/{sha384}"));
         let mut blob_bytes = fs::read(&blob_path).unwrap();
         let last = blob_bytes.len() - 1;
         blob_bytes[last] ^= 0x01;
@@ -412,20 +579,22 @@ fn verifier_rejects_v1_manifests_and_incomplete_initramfs() {
     assets(root);
     run(root, &["boot", "--assets", "dist", "--out", "bundle"], true);
 
-    // Replace release.json with a v1 manifest -> rejected.
-    let mut v1: serde_json::Value =
-        serde_json::from_slice(&fs::read(root.join("bundle/release.json")).unwrap()).unwrap();
-    v1["version"] = serde_json::json!(1);
-    fs::write(
-        root.join("bundle/release.json"),
-        serde_json::to_vec(&v1).unwrap(),
-    )
-    .unwrap();
-    run(
-        root,
-        &["verify", "--bundle", "bundle", "--unsigned-development"],
-        false,
-    );
+    // Replace release.json with v1 and v2 manifests -> both rejected (pure-PQC v3 only).
+    let orig_rel = fs::read(root.join("bundle/release.json")).unwrap();
+    for legacy_ver in [1u32, 2u32] {
+        let mut legacy: serde_json::Value = serde_json::from_slice(&orig_rel).unwrap();
+        legacy["version"] = serde_json::json!(legacy_ver);
+        fs::write(
+            root.join("bundle/release.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+        run(
+            root,
+            &["verify", "--bundle", "bundle", "--unsigned-development"],
+            false,
+        );
+    }
 
     // Build an incomplete initramfs missing /bin/cowfsck -> rejected by xtask image.
     fs::create_dir_all(root.join("bad-initramfs/bin")).unwrap();
@@ -601,14 +770,40 @@ fn boot_packaging_emits_release_seq_and_rejects_unrecorded_stale_files() {
         true,
     );
     let release_bytes = fs::read(root.join("bundle-seq/release.json")).unwrap();
-    let release = os_image::ReleaseV2::parse(&release_bytes).unwrap();
+    let release = os_image::Release::parse(&release_bytes).unwrap();
     assert_eq!(release.release_seq, Some(42));
     assert_eq!(os_image::digest(&release_bytes), id_seq.trim());
 
     fs::write(root.join("test-seed"), [23; 32]).unwrap();
     run(
         root,
-        &["sign", "--bundle", "bundle-seq", "--key-file", "test-seed"],
+        &["keygen", "--alg", "ml-dsa-87", "--out", "seq-root-ml.key"],
+        true,
+    );
+    run(
+        root,
+        &[
+            "keygen",
+            "--alg",
+            "slh-dsa-sha2-256s",
+            "--out",
+            "seq-root-slh.key",
+        ],
+        true,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle-seq",
+            "--key-file",
+            "test-seed",
+            "--root-mldsa-key-file",
+            "seq-root-ml.key",
+            "--root-slh-key-file",
+            "seq-root-slh.key",
+        ],
         true,
     );
     run(
@@ -667,4 +862,797 @@ fn build_refuses_non_empty_unowned_out_dir_and_preserves_caller_files() {
         b"precious caller data",
         "unowned custom --out-dir must never be wiped"
     );
+}
+
+#[test]
+fn keygen_sign_and_dual_signed_trust_rotation_roundtrip() {
+    let temp = Directory::new();
+    let root = &temp.0;
+    assets(root);
+
+    // 1. Keygen ML-DSA-87 (32-byte seed) and SLH-DSA-SHA2-256s (128-byte raw secret key).
+    let rel_meta: serde_json::Value = serde_json::from_str(&run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "rel.key"],
+        true,
+    ))
+    .unwrap();
+    assert_eq!(rel_meta["alg"], "ml-dsa-87");
+    assert_eq!(rel_meta["key"].as_str().unwrap().len(), 96);
+    assert_eq!(fs::read(root.join("rel.key")).unwrap().len(), 32);
+
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "root-mldsa.key"],
+        true,
+    );
+    let slh_meta: serde_json::Value = serde_json::from_str(&run(
+        root,
+        &[
+            "keygen",
+            "--alg",
+            "slh-dsa-sha2-256s",
+            "--out",
+            "root-slh.key",
+        ],
+        true,
+    ))
+    .unwrap();
+    assert_eq!(slh_meta["alg"], "slh-dsa-sha2-256s");
+    assert_eq!(slh_meta["key"].as_str().unwrap().len(), 96);
+    assert_eq!(fs::read(root.join("root-slh.key")).unwrap().len(), 128);
+
+    // 2. Assemble sequenced bundle (release_seq = 1) and sign with both root keys embedded in publisher.json.
+    run(
+        root,
+        &[
+            "boot",
+            "--assets",
+            "dist",
+            "--out",
+            "bundle",
+            "--release-seq",
+            "1",
+        ],
+        true,
+    );
+    // H1: unsequenced bundle cannot be signed/verified when min_release_seq > 0!
+    run(
+        root,
+        &["boot", "--assets", "dist", "--out", "bundle-unseq"],
+        true,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle-unseq",
+            "--key-file",
+            "rel.key",
+            "--root-mldsa-key-file",
+            "root-mldsa.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--min-release-seq",
+            "1",
+        ],
+        false,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel.key",
+            "--root-mldsa-key-file",
+            "root-mldsa.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--min-release-seq",
+            "1",
+        ],
+        true,
+    );
+    run(
+        root,
+        &[
+            "verify",
+            "--bundle",
+            "bundle",
+            "--trust",
+            "bundle/publisher.json",
+        ],
+        true,
+    );
+
+    // 3. Construct epoch 2 Trust v3 (min_release_seq = 2, SAME release key!) and dual-sign rotation
+    //    via `xtask rotate --bundle` + `--out-payload`/`--out-sig`.
+    let current_bytes = fs::read(root.join("bundle/publisher.json")).unwrap();
+    let mut next_trust = os_image::Trust::parse(&current_bytes).unwrap();
+    next_trust.epoch = 2;
+    next_trust.min_release_seq = 2;
+    let next_bytes = serde_json::to_vec(&next_trust).unwrap();
+    fs::write(root.join("next-trust.json"), &next_bytes).unwrap();
+
+    let rot_out: serde_json::Value = serde_json::from_str(&run(
+        root,
+        &[
+            "rotate",
+            "--current-trust",
+            "bundle/publisher.json",
+            "--next-trust",
+            "next-trust.json",
+            "--root-mldsa-key-file",
+            "root-mldsa.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--bundle",
+            "bundle",
+            "--out-payload",
+            "trust-rotation.json",
+            "--out-sig",
+            "trust-rotation.sig",
+        ],
+        true,
+    ))
+    .unwrap();
+    assert_eq!(rot_out["epoch"], 2);
+    assert_eq!(rot_out["min_release_seq"], 2);
+    assert_eq!(rot_out["next_trust_sha384"], os_image::sha384_hex(&next_bytes));
+
+    // H1: Raising min_release_seq to 2 with the SAME publisher key retires release_seq = 1!
+    run(
+        root,
+        &[
+            "verify",
+            "--bundle",
+            "bundle",
+            "--trust",
+            "next-trust.json",
+        ],
+        false,
+    );
+
+    let payload_bytes = fs::read(root.join("trust-rotation.json")).unwrap();
+    let sig_bytes = fs::read(root.join("trust-rotation.sig")).unwrap();
+    let (decoded_next_raw, decoded_next) =
+        os_image::Trust::verify_rotation(&current_bytes, &payload_bytes, &sig_bytes).unwrap();
+    assert_eq!(decoded_next_raw, next_bytes);
+    assert_eq!(decoded_next.epoch, 2);
+    assert_eq!(decoded_next.min_release_seq, 2);
+
+    // H4: `xtask rotate --bundle` writes `trust-rotations.json` and appends epoch 2 -> 3 cleanly.
+    let rots1 = os_image::parse_trust_rotations(
+        &fs::read(root.join("bundle/trust-rotations.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rots1.len(), 1);
+    assert_eq!(rots1[0].payload_b64, os_image::b64url_encode(&payload_bytes));
+
+    let mut epoch3_trust = next_trust.clone();
+    epoch3_trust.epoch = 3;
+    epoch3_trust.min_release_seq = 3;
+    let epoch3_bytes = serde_json::to_vec(&epoch3_trust).unwrap();
+    fs::write(root.join("epoch3-trust.json"), &epoch3_bytes).unwrap();
+    run(
+        root,
+        &[
+            "rotate",
+            "--current-trust",
+            "next-trust.json",
+            "--next-trust",
+            "epoch3-trust.json",
+            "--root-mldsa-key-file",
+            "root-mldsa.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--bundle",
+            "bundle",
+        ],
+        true,
+    );
+    let rots2 = os_image::parse_trust_rotations(
+        &fs::read(root.join("bundle/trust-rotations.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rots2.len(), 2);
+    // Re-running the same last rotation is idempotent (no duplicate entry).
+    run(
+        root,
+        &[
+            "rotate",
+            "--current-trust",
+            "next-trust.json",
+            "--next-trust",
+            "epoch3-trust.json",
+            "--root-mldsa-key-file",
+            "root-mldsa.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--bundle",
+            "bundle",
+        ],
+        true,
+    );
+    let rots2_again = os_image::parse_trust_rotations(
+        &fs::read(root.join("bundle/trust-rotations.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(rots2_again.len(), 2);
+}
+
+#[test]
+fn sign_requires_rotatable_roots_and_supports_trust_in_preserving_state() {
+    let temp = Directory::new();
+    let root = &temp.0;
+    assets(root);
+    run(
+        root,
+        &[
+            "boot",
+            "--assets",
+            "dist",
+            "--out",
+            "bundle",
+            "--release-seq",
+            "5",
+        ],
+        true,
+    );
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "rel1.key"],
+        true,
+    );
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "rel2.key"],
+        true,
+    );
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "root-ml.key"],
+        true,
+    );
+    run(
+        root,
+        &[
+            "keygen",
+            "--alg",
+            "slh-dsa-sha2-256s",
+            "--out",
+            "root-slh.key",
+        ],
+        true,
+    );
+
+    // H6: Fresh anchor creation MUST refuse omitting either root role.
+    run(
+        root,
+        &["sign", "--bundle", "bundle", "--key-file", "rel1.key"],
+        false,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel1.key",
+            "--root-mldsa-key-file",
+            "root-ml.key",
+        ],
+        false,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel1.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+        ],
+        false,
+    );
+
+    // Provision a public epoch-4 trust bundle with a revoked key and min_release_seq=4.
+    let rel1_seed: [u8; 32] = fs::read(root.join("rel1.key")).unwrap().try_into().unwrap();
+    let rel1_pk = os_image::mldsa87_public_key_from_seed(&rel1_seed);
+    let root_ml_seed: [u8; 32] = fs::read(root.join("root-ml.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let root_ml_pk = os_image::mldsa87_public_key_from_seed(&root_ml_seed);
+    let root_slh_sk: [u8; 128] = fs::read(root.join("root-slh.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let root_slh_pk = os_image::slh_dsa_public_key_from_secret(&root_slh_sk).unwrap();
+
+    let mut base_trust = os_image::Trust {
+        epoch: 4,
+        min_release_seq: 4,
+        ..os_image::Trust::default()
+    };
+    let rel1_id = base_trust.add_release_key(&rel1_pk).unwrap();
+    let root_ml_id = base_trust.add_root_mldsa_key(&root_ml_pk).unwrap();
+    let root_slh_id = base_trust.add_root_slh_key(&root_slh_pk).unwrap();
+    let revoked_id = os_image::digest(b"old-compromised-key");
+    base_trust.revoked.insert(revoked_id.clone());
+    // Use distinctive pretty-printed formatting + trailing newline to verify exact raw-byte preservation.
+    let mut public_trust_bytes = serde_json::to_vec_pretty(&base_trust).unwrap();
+    public_trust_bytes.push(b'\n');
+    fs::write(root.join("public-trust.json"), &public_trust_bytes).unwrap();
+
+    // H6: `--trust-in` is strictly read-only — signing with a key ALREADY provisioned in
+    // `trust.release_keys` succeeds and copies exact raw bytes untouched to `bundle/publisher.json`.
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel1.key",
+            "--trust-in",
+            "public-trust.json",
+        ],
+        true,
+    );
+    let published_bytes = fs::read(root.join("bundle/publisher.json")).unwrap();
+    assert_eq!(
+        published_bytes, public_trust_bytes,
+        "--trust-in must copy exact raw trust bytes untouched to bundle/publisher.json"
+    );
+    let out_trust = os_image::Trust::parse(&published_bytes).unwrap();
+    assert_eq!(out_trust.epoch, 4);
+    assert_eq!(out_trust.min_release_seq, 4);
+    assert!(out_trust.root_mldsa_keys.contains_key(&root_ml_id));
+    assert!(out_trust.root_slh_keys.contains_key(&root_slh_id));
+    assert!(out_trust.revoked.contains(&revoked_id));
+    assert!(out_trust.release_keys.contains_key(&rel1_id));
+    assert_eq!(out_trust.release_keys.len(), 1);
+    run(
+        root,
+        &[
+            "verify",
+            "--bundle",
+            "bundle",
+            "--trust",
+            "public-trust.json",
+        ],
+        true,
+    );
+
+    // H6: Signing with a key NOT already in `--trust-in` release_keys MUST be rejected (no same-epoch mutation).
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel2.key",
+            "--trust-in",
+            "public-trust.json",
+        ],
+        false,
+    );
+
+    // H6: Combining `--trust-in` with `--min-release-seq`, `--root-mldsa-key-file`, or `--root-slh-key-file`
+    // MUST be rejected (key/floor updates go strictly via `xtask rotate`).
+    for extra in [
+        &["--min-release-seq", "3"][..],
+        &["--min-release-seq", "4"][..],
+        &["--min-release-seq", "5"][..],
+        &["--root-mldsa-key-file", "root-ml.key"][..],
+        &["--root-slh-key-file", "root-slh.key"][..],
+    ] {
+        let mut args = vec![
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel1.key",
+            "--trust-in",
+            "public-trust.json",
+        ];
+        args.extend_from_slice(extra);
+        run(root, &args, false);
+    }
+
+    // Signing with a key already revoked in --trust-in is rejected.
+    let mut revoked_trust = base_trust.clone();
+    revoked_trust.revoked.insert(rel1_id);
+    fs::write(
+        root.join("revoked-trust.json"),
+        serde_json::to_vec(&revoked_trust).unwrap(),
+    )
+    .unwrap();
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel1.key",
+            "--trust-in",
+            "revoked-trust.json",
+        ],
+        false,
+    );
+
+    // Unrotatable --trust-in (missing SLH root) is rejected.
+    let mut unrotatable = base_trust.clone();
+    unrotatable.root_slh_keys.clear();
+    fs::write(
+        root.join("unrotatable.json"),
+        serde_json::to_vec(&unrotatable).unwrap(),
+    )
+    .unwrap();
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel1.key",
+            "--trust-in",
+            "unrotatable.json",
+        ],
+        false,
+    );
+
+    // Adding rel2 properly via epoch-5 `xtask rotate` allows read-only `--trust-in` signing with rel2.
+    let rel2_seed: [u8; 32] = fs::read(root.join("rel2.key")).unwrap().try_into().unwrap();
+    let rel2_pk = os_image::mldsa87_public_key_from_seed(&rel2_seed);
+    let mut epoch5_trust = base_trust;
+    epoch5_trust.epoch = 5;
+    epoch5_trust.min_release_seq = 5;
+    epoch5_trust.add_release_key(&rel2_pk).unwrap();
+    let mut epoch5_bytes = serde_json::to_vec_pretty(&epoch5_trust).unwrap();
+    epoch5_bytes.push(b'\n');
+    fs::write(root.join("epoch5-trust.json"), &epoch5_bytes).unwrap();
+    run(
+        root,
+        &[
+            "rotate",
+            "--current-trust",
+            "public-trust.json",
+            "--next-trust",
+            "epoch5-trust.json",
+            "--root-mldsa-key-file",
+            "root-ml.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--bundle",
+            "bundle",
+        ],
+        true,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel2.key",
+            "--trust-in",
+            "epoch5-trust.json",
+        ],
+        true,
+    );
+    assert_eq!(
+        fs::read(root.join("bundle/publisher.json")).unwrap(),
+        epoch5_bytes
+    );
+    run(
+        root,
+        &[
+            "verify",
+            "--bundle",
+            "bundle",
+            "--trust",
+            "epoch5-trust.json",
+        ],
+        true,
+    );
+}
+
+#[test]
+fn rotate_bundle_rejects_oversized_history_without_overwriting() {
+    let temp = Directory::new();
+    let root = &temp.0;
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "rel.key"],
+        true,
+    );
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "root-ml.key"],
+        true,
+    );
+    run(
+        root,
+        &[
+            "keygen",
+            "--alg",
+            "slh-dsa-sha2-256s",
+            "--out",
+            "root-slh.key",
+        ],
+        true,
+    );
+
+    let rel_seed: [u8; 32] = fs::read(root.join("rel.key")).unwrap().try_into().unwrap();
+    let root_ml_seed: [u8; 32] = fs::read(root.join("root-ml.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let root_slh_sk: [u8; 128] = fs::read(root.join("root-slh.key"))
+        .unwrap()
+        .try_into()
+        .unwrap();
+
+    let mut cur_trust = os_image::Trust {
+        epoch: 2,
+        min_release_seq: 1,
+        ..os_image::Trust::default()
+    };
+    cur_trust
+        .add_release_key(&os_image::mldsa87_public_key_from_seed(&rel_seed))
+        .unwrap();
+    cur_trust
+        .add_root_mldsa_key(&os_image::mldsa87_public_key_from_seed(&root_ml_seed))
+        .unwrap();
+    cur_trust
+        .add_root_slh_key(&os_image::slh_dsa_public_key_from_secret(&root_slh_sk).unwrap())
+        .unwrap();
+    let cur_bytes = serde_json::to_vec(&cur_trust).unwrap();
+    fs::write(root.join("cur-trust.json"), &cur_bytes).unwrap();
+
+    let mut next_trust = cur_trust.clone();
+    next_trust.epoch = 3;
+    next_trust.min_release_seq = 2;
+    let next_bytes = serde_json::to_vec(&next_trust).unwrap();
+    fs::write(root.join("next-trust.json"), &next_bytes).unwrap();
+
+    // Seed bundle/trust-rotations.json right below MANIFEST_MAX so existing history parses cleanly
+    // (head matches cur-trust.json), while appending the epoch 2 -> 3 rotation pushes it over 4 MiB.
+    fs::create_dir_all(root.join("bundle")).unwrap();
+    let stub_payload = serde_json::to_vec(&os_image::TrustRotation {
+        format: "os.trust.rotation".into(),
+        version: os_image::ROTATION_VERSION,
+        epoch: 2,
+        previous_trust_sha384: os_image::digest(b"epoch-1"),
+        trust_b64: os_image::b64url_encode(&cur_bytes),
+    })
+    .unwrap();
+    let stub_record = os_image::TrustRotationRecord {
+        payload_b64: os_image::b64url_encode(&stub_payload),
+        signature: os_image::RotationSignatures {
+            format: "os.rotation-signatures".into(),
+            version: os_image::ROTATION_VERSION,
+            mldsa: os_image::Detached {
+                format: "os.signature".into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: os_image::ALG_ML_DSA_87.into(),
+                key: os_image::digest(b"root-ml"),
+                signature: os_image::b64url_encode(&vec![0x11u8; os_image::ML_DSA_87_SIGNATURE_LEN]),
+            },
+            slh: os_image::Detached {
+                format: "os.signature".into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: os_image::ALG_SLH_DSA_SHA2_256S.into(),
+                key: os_image::digest(b"root-slh"),
+                signature: os_image::b64url_encode(&vec![
+                    0x22u8;
+                    os_image::SLH_DSA_SHA2_256S_SIGNATURE_LEN
+                ]),
+            },
+        },
+    };
+    let single_len = serde_json::to_vec(&vec![stub_record.clone()]).unwrap().len();
+    let mut seeded = vec![stub_record.clone(); (os_image::MANIFEST_MAX / single_len) - 1];
+    while serde_json::to_vec(&seeded).unwrap().len() + single_len <= os_image::MANIFEST_MAX {
+        seeded.push(stub_record.clone());
+    }
+    let seeded_bytes = serde_json::to_vec(&seeded).unwrap();
+    assert!(seeded_bytes.len() <= os_image::MANIFEST_MAX);
+    fs::write(root.join("bundle/trust-rotations.json"), &seeded_bytes).unwrap();
+
+    run(
+        root,
+        &[
+            "rotate",
+            "--current-trust",
+            "cur-trust.json",
+            "--next-trust",
+            "next-trust.json",
+            "--root-mldsa-key-file",
+            "root-ml.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--bundle",
+            "bundle",
+            "--out-payload",
+            "rot.json",
+            "--out-sig",
+            "rot.sig",
+        ],
+        false,
+    );
+    assert_eq!(
+        fs::read(root.join("bundle/trust-rotations.json")).unwrap(),
+        seeded_bytes,
+        "oversized rotation must leave existing trust-rotations.json untouched"
+    );
+    assert!(!root.join("rot.json").exists());
+    assert!(!root.join("rot.sig").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn container_staging_requires_external_trust_and_stages_independent_anchor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = Directory::new();
+    let root = &temp.0;
+    assets(root);
+    run(
+        root,
+        &[
+            "boot",
+            "--assets",
+            "dist",
+            "--out",
+            "bundle",
+            "--release-seq",
+            "1",
+        ],
+        true,
+    );
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "rel.key"],
+        true,
+    );
+    run(
+        root,
+        &["keygen", "--alg", "ml-dsa-87", "--out", "root-ml.key"],
+        true,
+    );
+    run(
+        root,
+        &[
+            "keygen",
+            "--alg",
+            "slh-dsa-sha2-256s",
+            "--out",
+            "root-slh.key",
+        ],
+        true,
+    );
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "bundle",
+            "--key-file",
+            "rel.key",
+            "--root-mldsa-key-file",
+            "root-ml.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+        ],
+        true,
+    );
+
+    // Dummy non-dynamic binary so `ldd` succeeds cleanly offline without building `os-native`.
+    let dummy_bin = root.join("dummy-os-native");
+    fs::write(&dummy_bin, b"#!/bin/sh\n").unwrap();
+    fs::set_permissions(&dummy_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Omitting --trust MUST fail (no fallback to candidate bundle/publisher.json).
+    run(
+        root,
+        &[
+            "container",
+            "--bundle",
+            "bundle",
+            "--out",
+            "stage-missing-trust",
+            "--bin",
+            "dummy-os-native",
+        ],
+        false,
+    );
+
+    // 2. Pointing --trust at candidate bundle/publisher.json or a symlink to it MUST fail.
+    run(
+        root,
+        &[
+            "container",
+            "--bundle",
+            "bundle",
+            "--out",
+            "stage-in-bundle",
+            "--bin",
+            "dummy-os-native",
+            "--trust",
+            "bundle/publisher.json",
+        ],
+        false,
+    );
+    std::os::unix::fs::symlink(
+        root.join("bundle/publisher.json"),
+        root.join("linked-publisher.json"),
+    )
+    .unwrap();
+    run(
+        root,
+        &[
+            "container",
+            "--bundle",
+            "bundle",
+            "--out",
+            "stage-symlink",
+            "--bin",
+            "dummy-os-native",
+            "--trust",
+            "linked-publisher.json",
+        ],
+        false,
+    );
+
+    // 3. Provisioning an external trust file outside the bundle succeeds and stages
+    //    `/etc/os-trust/trust.json` outside `/bundle`, with Containerfile passing `--trust`.
+    fs::copy(
+        root.join("bundle/publisher.json"),
+        root.join("external-trust.json"),
+    )
+    .unwrap();
+    run(
+        root,
+        &[
+            "container",
+            "--bundle",
+            "bundle",
+            "--out",
+            "stage-ok",
+            "--bin",
+            "dummy-os-native",
+            "--trust",
+            "external-trust.json",
+        ],
+        true,
+    );
+    let bundle_id = os_image::digest(&fs::read(root.join("bundle/release.json")).unwrap());
+    assert_eq!(
+        fs::read(root.join("stage-ok/rootfs/etc/os-trust/trust.json")).unwrap(),
+        fs::read(root.join("external-trust.json")).unwrap()
+    );
+    assert!(
+        root.join(format!("stage-ok/bundle/releases/{bundle_id}/initramfs.json"))
+            .is_file()
+    );
+    assert!(
+        root.join(format!("stage-ok/bundle/releases/{bundle_id}/initramfs.sig"))
+            .is_file()
+    );
+    assert!(!root.join("stage-ok/bundle/publisher.json").exists());
+    let containerfile = fs::read_to_string(root.join("stage-ok/Containerfile")).unwrap();
+    assert!(containerfile.contains("\"--trust\", \"/etc/os-trust/trust.json\""));
 }

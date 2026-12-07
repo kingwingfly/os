@@ -10,7 +10,7 @@ use flate2::{Compression, GzBuilder};
 use os_cowfs::{
     CowFs, CowFsConfig, CowFsOpenMode, OciTarExportOptions, OciTarImportOptions, OciTarLayerInput,
     SetuidPolicy, SymlinkPolicy, VolumeId, build_oci_image_config, build_oci_image_manifest,
-    digest_to_hex, export_cowfs_oci_tar_layer, import_oci_tar_layers, sha256, verify_volume_strict,
+    export_cowfs_oci_tar_layer, import_oci_tar_layers, oci_sha256, verify_volume_strict,
 };
 use std::io::{Cursor, Read, Write};
 use std::rc::Rc;
@@ -37,7 +37,7 @@ fn build_tar_gz(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> (Vec<u8>, Str
     let mut builder = tar::Builder::new(Vec::new());
     build(&mut builder);
     let raw_tar = builder.into_inner().unwrap();
-    let diff_id = format!("sha256:{}", digest_to_hex(&sha256(&raw_tar)));
+    let diff_id = oci_sha256(&raw_tar).to_prefixed();
     let mut gz = GzBuilder::new()
         .mtime(0)
         .operating_system(3)
@@ -887,7 +887,7 @@ fn oci_07_reproducible_exporter_digests_and_lossless_round_trip() {
         };
         let (manifest, _, _) = build_oci_image_manifest(cfg_desc, vec![layer_desc], None).unwrap();
 
-        let actual_compressed = format!("sha256:{}", digest_to_hex(&sha256(&exp1.bytes)));
+        let actual_compressed = oci_sha256(&exp1.bytes).to_prefixed();
         assert_eq!(actual_compressed, manifest.layers[0].digest);
         assert_eq!(exp1.bytes.len() as u64, manifest.layers[0].size);
 
@@ -895,7 +895,7 @@ fn oci_07_reproducible_exporter_digests_and_lossless_round_trip() {
         MultiGzDecoder::new(Cursor::new(&exp1.bytes))
             .read_to_end(&mut gunzipped)
             .unwrap();
-        let actual_diff_id = format!("sha256:{}", digest_to_hex(&sha256(&gunzipped)));
+        let actual_diff_id = oci_sha256(&gunzipped).to_prefixed();
         assert_eq!(actual_diff_id, oci_cfg.rootfs.diff_ids[0]);
         assert_eq!(gunzipped.len() as u64, exp1.uncompressed_size);
 

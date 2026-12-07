@@ -692,19 +692,65 @@ fn write_bundle_config(bundle: &Path, config: &serde_json::Value) {
     .unwrap();
 }
 
-async fn read_cowfs_file(store_dir: &Path, vol_id: &str, name: &str) -> Vec<u8> {
+fn b64url_no_pad(bytes: &[u8]) -> String {
+    const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 { u32::from(chunk[1]) } else { 0 };
+        let b2 = if chunk.len() > 2 { u32::from(chunk[2]) } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TBL[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TBL[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TBL[((n >> 6) & 0x3f) as usize] as char);
+        }
+        if chunk.len() > 2 {
+            out.push(TBL[(n & 0x3f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn write_test_key_bundle(dir: &Path) -> PathBuf {
+    let bundle = os_csi::volume_crypto::NativeVolumeKeyBundle::generate().unwrap();
+    let json = serde_json::json!({
+        "ml_kem_1024_seed_b64": b64url_no_pad(bundle.kem_seed()),
+        "ml_dsa_87_seed_b64": b64url_no_pad(bundle.dsa_seed()),
+        "ml_kem_1024_pk_b64": b64url_no_pad(bundle.kem_pk()),
+        "ml_dsa_87_pk_b64": b64url_no_pad(bundle.dsa_pk()),
+    });
+    let path = dir.join("test-shim-key.json");
+    os_csi::volume_crypto::write_private_file_0600_exclusive(
+        &path,
+        &serde_json::to_vec(&json).unwrap(),
+    )
+    .unwrap();
+    path
+}
+
+async fn read_cowfs_file(
+    store_dir: &Path,
+    vol_id: &str,
+    name: &str,
+    crypto: Option<cowtree::VolumeCryptoContext>,
+) -> Vec<u8> {
     let hs = Rc::new(NativeSqliteHeadStore::open(store_dir).unwrap());
     let ps = Rc::new(NativePackStore::open(store_dir).unwrap());
     let clock: os_cowfs::CowFsClock = Rc::new(|| Timespec {
         sec: 1_700_000_000,
         nsec: 0,
     });
+    let mut cfg = CowFsConfig::local_native(clock);
+    if let Some(c) = crypto {
+        cfg = cfg.with_crypto(c);
+    }
     let fs = CowFs::open(
         hs,
         ps,
         VolumeId(vol_id.to_string()),
         CowFsOpenMode::ReadOnly,
-        CowFsConfig::local_native(clock),
+        cfg,
     )
     .await
     .unwrap();
@@ -757,7 +803,9 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
                 ..RemoteScope::default()
             },
         };
-        let ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+        let key_bundle = write_test_key_bundle(&dir);
+        let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+        ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
         let controller = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
         let mut node_cfg = CsiNodeConfig::new(
             "node-e2e",
@@ -768,6 +816,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
         );
         node_cfg.allowed_mount_root = Some(mounts_root.clone());
         node_cfg.stage_mode = StageMode::HostSubvol;
+        node_cfg.key_bundle_path = Some(key_bundle.clone());
         let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
 
         let csi_sock = dir.join("csi.sock");
@@ -885,6 +934,12 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
         })
         .await
         .unwrap();
+        let restored_wrap_path = PathBuf::from(
+            pub_fs
+                .publish_context
+                .get("os.csi/dek_wrap_path")
+                .expect("restored encrypted CSI volume must carry os.csi/dek_wrap_path"),
+        );
         csi.publish_for_shim(&NodePublishVolumeRequest {
             volume_id: restored_fs_vol.clone(),
             publish_context: pub_fs.publish_context,
@@ -981,6 +1036,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
         );
 
         let start_out = Command::new(shim_bin)
+            .env("OS_SHIM_KEY_BUNDLE", &key_bundle)
             .arg("-namespace")
             .arg("k8s.io")
             .arg("-id")
@@ -1224,9 +1280,21 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
             "worker stdout must confirm both CSI FS snapshot seed and NBD raw block seed"
         );
 
-        // Verify CSI cowfs persistence directly on committed volume!
-        let persisted_fs =
-            read_cowfs_file(&store_dir, &restored_fs_vol, "from-container.txt").await;
+        // Verify CSI cowfs persistence directly on committed encrypted volume!
+        let restored_ro_crypto = os_csi::volume_crypto::open_crypto_from_local_wrap_0600(
+            &key_bundle,
+            &restored_wrap_path,
+            None,
+            true,
+        )
+        .unwrap();
+        let persisted_fs = read_cowfs_file(
+            &store_dir,
+            &restored_fs_vol,
+            "from-container.txt",
+            Some(restored_ro_crypto.clone()),
+        )
+        .await;
         assert_eq!(persisted_fs, b"CONTAINER-FS:SNAP-SEED-V1");
 
         // Verify CSI raw block persistence IMMEDIATELY through `OsCsiNode`'s EXISTING `nbd_sock`
@@ -1751,12 +1819,19 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
                 sec: 1_700_000_010,
                 nsec: 0,
             });
+            let winner_crypto = os_csi::volume_crypto::open_crypto_from_local_wrap_0600(
+                &key_bundle,
+                &restored_wrap_path,
+                None,
+                false,
+            )
+            .unwrap();
             let winner = CowFs::open(
                 hs,
                 ps,
                 VolumeId(restored_fs_vol.clone()),
                 CowFsOpenMode::ReadWrite(WriterMode::ForceTakeover),
-                CowFsConfig::local_native(clock),
+                CowFsConfig::local_native(clock).with_crypto(winner_crypto),
             )
             .await
             .unwrap();
@@ -1820,7 +1895,13 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
 
         // Verify winner's file is intact and stale container's dirty file was never committed!
         assert_eq!(
-            read_cowfs_file(&store_dir, &restored_fs_vol, "winner.txt").await,
+            read_cowfs_file(
+                &store_dir,
+                &restored_fs_vol,
+                "winner.txt",
+                Some(restored_ro_crypto.clone()),
+            )
+            .await,
             b"WINNER"
         );
         {
@@ -1835,7 +1916,7 @@ fn shim_csi_nbd_full_e2e_lifecycle_preemption_elf_rejection_and_fencing() {
                 ps,
                 VolumeId(restored_fs_vol.clone()),
                 CowFsOpenMode::ReadOnly,
-                CowFsConfig::local_native(clock),
+                CowFsConfig::local_native(clock).with_crypto(restored_ro_crypto),
             )
             .await
             .unwrap();
@@ -2127,10 +2208,10 @@ fn shim_csi_lease_fencing_and_non_root_oci_user_e2e() {
                 ..RemoteScope::default()
             },
         };
-        let controller = Arc::new(OsCsiController::new(
-            Arc::clone(&cluster),
-            CsiControllerConfig::new("u0", grant.clone(), store_dir.clone()),
-        ));
+        let key_bundle = write_test_key_bundle(&dir);
+        let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+        ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
+        let controller = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
         let mut node_cfg = CsiNodeConfig::new(
             "node-lease",
             "u0",
@@ -2140,6 +2221,7 @@ fn shim_csi_lease_fencing_and_non_root_oci_user_e2e() {
         );
         node_cfg.allowed_mount_root = Some(mounts_root.clone());
         node_cfg.stage_mode = StageMode::HostSubvol;
+        node_cfg.key_bundle_path = Some(key_bundle.clone());
         let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
 
         let csi_sock = dir.join("csi-lease.sock");
@@ -2232,6 +2314,7 @@ fn shim_csi_lease_fencing_and_non_root_oci_user_e2e() {
         std::fs::set_permissions(&fw_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let start_out = Command::new(shim_bin)
+            .env("OS_SHIM_KEY_BUNDLE", &key_bundle)
             .arg("-namespace=k8s.io")
             .arg("-id=lease-ctr")
             .arg(format!("-bundle={}", lease_bundle.display()))
@@ -2751,10 +2834,10 @@ fn shim_nbd_force_takeover_and_midrun_cowfs_fencing_e2e() {
                 ..RemoteScope::default()
             },
         };
-        let controller = Arc::new(OsCsiController::new(
-            Arc::clone(&cluster),
-            CsiControllerConfig::new("u0", grant.clone(), store_dir.clone()),
-        ));
+        let key_bundle = write_test_key_bundle(&dir);
+        let mut ctrl_cfg = CsiControllerConfig::new("u0", grant.clone(), store_dir.clone());
+        ctrl_cfg.key_bundle_path = Some(key_bundle.clone());
+        let controller = Arc::new(OsCsiController::new(Arc::clone(&cluster), ctrl_cfg));
         let mut node_cfg = CsiNodeConfig::new(
             "node-p134",
             "u0",
@@ -2764,6 +2847,7 @@ fn shim_nbd_force_takeover_and_midrun_cowfs_fencing_e2e() {
         );
         node_cfg.allowed_mount_root = Some(mounts_root.clone());
         node_cfg.stage_mode = StageMode::HostSubvol;
+        node_cfg.key_bundle_path = Some(key_bundle.clone());
         let node = Arc::new(OsCsiNode::new(Arc::clone(&cluster), node_cfg));
 
         let csi_sock = dir.join("csi-p134.sock");
@@ -2898,6 +2982,7 @@ fn shim_nbd_force_takeover_and_midrun_cowfs_fencing_e2e() {
         std::fs::set_permissions(&blk_wasm, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let start_out = Command::new(shim_bin)
+            .env("OS_SHIM_KEY_BUNDLE", &key_bundle)
             .arg("-namespace=k8s.io")
             .arg("-id=p134-shim")
             .arg(format!("-bundle={}", blk_bundle.display()))

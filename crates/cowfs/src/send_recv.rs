@@ -23,7 +23,7 @@ use cowtree::{Arena, ArenaConfig, CowTree, TreeKey, TreeOverlay};
 use cowtree::{
     COWFS_FORMAT_VERSION, Digest, GcLockGuard, HeadStore, KIND_EXTENT_DATA, Node, PackBuilder,
     PackStore, ReceiveCommitRequest, RootObject, VolumeHead, VolumeId, WriterLease, WriterMode,
-    digest_to_hex, sha256,
+    digest_to_hex, sha384,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -465,7 +465,7 @@ async fn send_pinned<H: HeadStore, P: PackStore, S: StreamSink + ?Sized>(
                                             .lookup_block(&bdig)
                                             .await?
                                             .ok_or(Errno::EIO)?;
-                                        loc.validate_v1()?;
+                                        loc.validate()?;
                                         let block_bytes = pack_store
                                             .read_pack_range(&loc.pack_id, loc.offset, loc.len)
                                             .await?;
@@ -558,8 +558,8 @@ pub(crate) async fn verify_replayed_stream<S: StreamSource + ?Sized>(
         }
         decoder.feed(buf.get(..n).ok_or(Errno::EIO)?)?;
         while let Some(event) = decoder.next_event() {
-            if let StreamEvent::End { stream_sha256, .. } = event {
-                hash = Some(stream_sha256);
+            if let StreamEvent::End { stream_sha384, .. } = event {
+                hash = Some(stream_sha384);
             }
         }
     }
@@ -801,7 +801,7 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
                         batch_bytes = 0;
                     }
                 }
-                StreamEvent::End { stream_sha256, .. } => stream_hash = Some(stream_sha256),
+                StreamEvent::End { stream_sha384, .. } => stream_hash = Some(stream_sha384),
             }
         }
     }
@@ -853,12 +853,12 @@ pub(crate) async fn prepare_receive<H: HeadStore, P: PackStore, S: StreamSource 
     } else {
         op_seed.push(0);
     }
-    op_seed.extend_from_slice(&hdr.target_root);
+    op_seed.extend_from_slice(hdr.target_root.as_slice());
     if let Some(snap) = snapshot_name {
         op_seed.extend_from_slice(&(snap.len() as u32).to_be_bytes());
         op_seed.extend_from_slice(snap.as_bytes());
     }
-    let op_hash = sha256(&op_seed);
+    let op_hash = sha384(&op_seed);
     let mut op_id = [0u8; 16];
     op_id.copy_from_slice(&op_hash[..16]);
 

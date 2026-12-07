@@ -1373,4 +1373,117 @@ mod tests {
         run(dev.release(&open_a)).unwrap();
         run(dev.release(&open_b)).unwrap();
     }
+
+    #[test]
+    fn ov_pqc_inner_mtu_enforces_rfc8200_ipv6_minimum_and_288b_wire_budget() {
+        let sink = Rc::new(TestSink::default());
+        let caller = Rc::new(Cell::new(Some(10)));
+        let tun_reg = Rc::new(TunRegistry::with_policy(
+            Rc::clone(&sink) as Rc<dyn TunHostSink>,
+            Rc::clone(&caller),
+            TunPolicy {
+                allow_root_open: true,
+            },
+        ));
+        let dev = Rc::new(DevTmpFs::new(
+            FsId("devtmpfs-pqc-mtu".into()),
+            1,
+            Box::new(|| (1_700_000_000, 0)),
+            TunDeviceBackend::new(DefaultDeviceBackend, Rc::clone(&tun_reg)),
+        ));
+        dev.register_tun_device().unwrap();
+        let root = Cred::root();
+        let net_dir = run(dev.lookup(&root, &dev.root(), "net")).unwrap();
+        let tun_ent = run(dev.lookup(&root, &net_dir.handle, "tun")).unwrap();
+        let mut rw = OpenOptions::new();
+        rw.read(true).write(true);
+
+        // Any inner MTU below RFC 8200 §5 (1280 B) — including the old 1132 B PQC value — is rejected.
+        for bad_mtu in [68u16, 1132, 1212, TUN_MIN_MTU - 1] {
+            let open_bad = run(dev.open(&root, &tun_ent.handle, &rw)).unwrap();
+            let mut too_small = make_binding("u0", 0, "ep-small", bad_mtu);
+            too_small.max_mtu = bad_mtu;
+            assert_eq!(
+                tun_reg.commit_set_iff(&open_bad, "tun0".into(), too_small),
+                Err(Errno::EINVAL)
+            );
+            run(dev.release(&open_bad)).unwrap();
+        }
+
+        // Negotiated minimum (1280 B) and default (1420 B) inner MTUs both fit strictly inside
+        // OVERLAY_OUTER_WIRE_MAX_BYTES (2048 B) after adding exact 288 B PQC envelope overhead!
+        let carrier_max = abi::overlay::OVERLAY_OUTER_WIRE_MAX_BYTES as u16;
+        let min_inner = abi::overlay::negotiated_pqc_inner_mtu(TUN_MIN_MTU, carrier_max, 128).unwrap();
+        assert_eq!(min_inner, 1280);
+        assert_eq!(abi::overlay::pqc_outer_wire_mtu_for_inner(min_inner, 128), Some(1568));
+        let def_inner =
+            abi::overlay::negotiated_pqc_inner_mtu(TUN_DEFAULT_MTU, carrier_max, 128).unwrap();
+        assert_eq!(def_inner, 1420);
+        assert_eq!(abi::overlay::pqc_outer_wire_mtu_for_inner(def_inner, 128), Some(1708));
+
+        let open_min = run(dev.open(&root, &tun_ent.handle, &rw)).unwrap();
+        let mut min_binding = make_binding("u0", 0, "ep-pqc-min", min_inner);
+        min_binding.max_mtu = min_inner;
+        let cidr_v6 = os_net_policy::overlay::derive_tenant_v6_cidr("u0");
+        let v6_a = cidr_v6.host_ip(0).unwrap();
+        let v6_b = cidr_v6.host_ip(1).unwrap();
+        min_binding.cidr_v6 = Some(cidr_v6);
+        min_binding.ipv6 = Some(v6_a);
+        let (tun_id, resp) = tun_reg
+            .commit_set_iff(&open_min, "tun0".into(), min_binding)
+            .expect("RFC 8200 1280 B inner MTU must commit cleanly");
+        assert_eq!(resp.mtu, 1280);
+
+        // Build exact 1,280-byte IPv6 packet (40B header + 1240B payload) and prove TX & RX pass!
+        let mut v6_1280 = vec![0u8; 1280];
+        v6_1280[0] = 0x60;
+        v6_1280[4..6].copy_from_slice(&(1240u16).to_be_bytes());
+        v6_1280[6] = 17; // UDP
+        v6_1280[7] = 64; // Hop Limit
+        v6_1280[8..24].copy_from_slice(&v6_a.octets());
+        v6_1280[24..40].copy_from_slice(&v6_b.octets());
+        assert_eq!(tun_reg.write_packet(&open_min, &v6_1280), Ok(1280));
+
+        let mut v6_rx = v6_1280.clone();
+        v6_rx[8..24].copy_from_slice(&v6_b.octets());
+        v6_rx[24..40].copy_from_slice(&v6_a.octets());
+        assert_eq!(tun_reg.inject_rx(tun_id, &v6_rx), Ok(true));
+
+        // 1,281-byte IPv6 packet fails with EMSGSIZE on a 1,280 B MTU interface.
+        let mut v6_1281 = vec![0u8; 1281];
+        v6_1281[0] = 0x60;
+        v6_1281[4..6].copy_from_slice(&(1241u16).to_be_bytes());
+        v6_1281[6] = 17;
+        v6_1281[7] = 64;
+        v6_1281[8..24].copy_from_slice(&v6_a.octets());
+        v6_1281[24..40].copy_from_slice(&v6_b.octets());
+        assert_eq!(
+            tun_reg.write_packet(&open_min, &v6_1281),
+            Err(Errno::EMSGSIZE)
+        );
+
+        // TUN_IOC_SET_MTU strictly enforces TUN_MIN_MTU (1280) ..= max_mtu.
+        let set_mtu = |open: &OpenRef, mtu: u16| {
+            let body = serde_json::to_vec(&TunSetMtuReq { mtu }).unwrap();
+            tun_reg.ioctl_sync(open, tun_ioctl::TUN_IOC_SET_MTU, &body)
+        };
+        assert_eq!(set_mtu(&open_min, 1281), Err(Errno::EINVAL));
+        assert_eq!(set_mtu(&open_min, TUN_MIN_MTU - 1), Err(Errno::EINVAL));
+        assert!(set_mtu(&open_min, TUN_MIN_MTU).is_ok());
+
+        let open_def = run(dev.open(&root, &tun_ent.handle, &rw)).unwrap();
+        tun_reg
+            .commit_set_iff(
+                &open_def,
+                "tun1".into(),
+                make_binding("u0", 1, "ep-def", def_inner),
+            )
+            .unwrap();
+        assert_eq!(set_mtu(&open_def, TUN_MIN_MTU - 1), Err(Errno::EINVAL));
+        assert!(set_mtu(&open_def, TUN_MIN_MTU).is_ok());
+        assert!(set_mtu(&open_def, def_inner).is_ok());
+
+        run(dev.release(&open_min)).unwrap();
+        run(dev.release(&open_def)).unwrap();
+    }
 }

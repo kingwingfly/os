@@ -7,16 +7,21 @@ use crate::{
 };
 use abi::{Errno, Error};
 use os_core::permissions::Node;
-use os_image::{Composition, Image, Kind, Release, Trust};
+use os_image::{Composition, Image, Kind, Release, Trust, TrustRotationRecord};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 use worker::{Env, Method, Request, Response, State};
 
 pub use abi::system::{CONTROL, DEVICE};
 const INO: u64 = 2 << 40;
 const STRIDE: u64 = 1 << 20;
 const GENERATIONS_MAX: usize = 32;
+const VERIFIED_META_CACHE_MAX: usize = 16;
 type Result<T> = std::result::Result<T, Error>;
 fn invalid(e: impl std::fmt::Display) -> Error {
     Error::because(Errno::EINVAL, e.to_string())
@@ -25,14 +30,194 @@ fn io(e: impl std::fmt::Display) -> Error {
     Error::because(Errno::EIO, e.to_string())
 }
 
-thread_local! { static TRUST: RefCell<Trust> = RefCell::new(Trust::default()); }
-pub fn configure(env: &Env) -> worker::Result<()> {
-    let trust = match env.var("OS_IMAGE_TRUST") {
-        Ok(value) => os_image::parse(value.to_string().as_bytes())
-            .map_err(|e| worker::Error::RustError(e.to_string()))?,
-        Err(_) => Trust::default(),
+#[derive(Clone, Default)]
+struct LoadedTrust {
+    pin: Option<String>,
+    raw_bytes: Vec<u8>,
+    trust: Trust,
+}
+
+#[derive(Clone)]
+struct CachedBootFiles {
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Clone)]
+struct CachedKernelSidecar {
+    kernel_raw: Vec<u8>,
+    kernel_sig: Vec<u8>,
+    initramfs_raw: Vec<u8>,
+    initramfs_sig: Vec<u8>,
+}
+
+thread_local! {
+    static TRUST: RefCell<LoadedTrust> = RefCell::new(LoadedTrust::default());
+    static BOOT_FILES_CACHE: RefCell<BTreeMap<(String, String), CachedBootFiles>> = const { RefCell::new(BTreeMap::new()) };
+    static KERNEL_SIDECAR_CACHE: RefCell<BTreeMap<(String, String), CachedKernelSidecar>> = const { RefCell::new(BTreeMap::new()) };
+}
+
+fn clear_verified_meta_caches() {
+    BOOT_FILES_CACHE.with(|c| c.borrow_mut().clear());
+    KERNEL_SIDECAR_CACHE.with(|c| c.borrow_mut().clear());
+}
+
+/// Append `chunk` into `out`, failing closed with `Errno::E2BIG` BEFORE allocating past `max_bytes`.
+fn append_bounded_chunk(out: &mut Vec<u8>, chunk: &[u8], max_bytes: usize) -> Result<()> {
+    if chunk.len() > max_bytes.saturating_sub(out.len()) {
+        return Err(Errno::E2BIG.into());
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+async fn read_response_bounded(response: &mut Response, max_bytes: usize) -> Result<Vec<u8>> {
+    if response
+        .headers()
+        .get("Content-Length")
+        .ok()
+        .flatten()
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err(Errno::E2BIG.into());
+    }
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    let mut stream = response.stream().map_err(io)?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(io)?;
+        append_bounded_chunk(&mut out, &chunk, max_bytes)?;
+    }
+    Ok(out)
+}
+
+async fn read_r2_object_bounded(
+    obj: worker::Object,
+    max_bytes: usize,
+) -> worker::Result<Vec<u8>> {
+    if obj.size() > max_bytes as u64 {
+        return Err(worker::Error::RustError(
+            "metadata object exceeds MANIFEST_MAX".into(),
+        ));
+    }
+    let Some(body) = obj.body() else {
+        return Err(worker::Error::RustError("missing R2 object body".into()));
     };
-    TRUST.with(|v| *v.borrow_mut() = trust);
+    use futures_util::StreamExt;
+    let mut out = Vec::new();
+    let mut stream = body.stream()?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        append_bounded_chunk(&mut out, &chunk, max_bytes)
+            .map_err(|_| worker::Error::RustError("metadata object exceeds MANIFEST_MAX".into()))?;
+    }
+    Ok(out)
+}
+
+/// Verify raw `os.trust` v3 bytes against a pinned 96-hex SHA-384 digest BEFORE parsing JSON.
+pub(crate) fn verify_trust_bytes_against_pin(
+    raw_bytes: &[u8],
+    expected_sha384: &str,
+) -> std::result::Result<Trust, os_image::Error> {
+    os_image::unhex::<48>(expected_sha384)?;
+    if raw_bytes.len() > os_image::MANIFEST_MAX {
+        return Err(os_image::Error("trust bundle too large".into()));
+    }
+    if os_image::sha384_hex(raw_bytes) != expected_sha384 {
+        return Err(os_image::Error(
+            "pinned OS_IMAGE_TRUST_SHA384 digest mismatch".into(),
+        ));
+    }
+    Trust::parse(raw_bytes)
+}
+
+async fn fetch_trust_bytes(env: &Env) -> worker::Result<Vec<u8>> {
+    if let Ok(assets) = env.assets("ASSETS")
+        && let Ok(req) = Request::new("https://assets/boot/trust.json", Method::Get)
+        && let Ok(mut resp) = assets.fetch_request(req).await
+        && resp.status_code() == 200
+    {
+        return read_response_bounded(&mut resp, os_image::MANIFEST_MAX)
+            .await
+            .map_err(|e| worker::Error::RustError(e.to_string()));
+    }
+    if let Ok(bucket) = env.bucket("FILES")
+        && let Ok(Some(obj)) = bucket.get("boot/trust.json").execute().await
+    {
+        return read_r2_object_bounded(obj, os_image::MANIFEST_MAX).await;
+    }
+    Err(worker::Error::RustError(
+        "pinned /boot/trust.json unavailable in ASSETS or FILES bucket".into(),
+    ))
+}
+
+async fn fetch_trust_rotations(env: &Env) -> worker::Result<Option<Vec<TrustRotationRecord>>> {
+    let raw = if let Ok(assets) = env.assets("ASSETS")
+        && let Ok(req) = Request::new("https://assets/boot/trust-rotations.json", Method::Get)
+        && let Ok(mut resp) = assets.fetch_request(req).await
+        && resp.status_code() == 200
+    {
+        Some(
+            read_response_bounded(&mut resp, os_image::MANIFEST_MAX)
+                .await
+                .map_err(|e| worker::Error::RustError(e.to_string()))?,
+        )
+    } else if let Ok(bucket) = env.bucket("FILES")
+        && let Ok(Some(obj)) = bucket.get("boot/trust-rotations.json").execute().await
+    {
+        Some(read_r2_object_bounded(obj, os_image::MANIFEST_MAX).await?)
+    } else {
+        None
+    };
+    let Some(bytes) = raw else {
+        return Ok(None);
+    };
+    let records = os_image::parse_trust_rotations(&bytes)
+        .map_err(|e| worker::Error::RustError(format!("invalid /boot/trust-rotations.json: {e}")))?;
+    if records.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(records))
+    }
+}
+
+/// Configure the pure-PQC `os.trust` v3 anchor from compact 96-hex `OS_IMAGE_TRUST_SHA384` env var
+/// (avoiding Cloudflare's 5 KB env var cap by fetching `/boot/trust.json` from `ASSETS` or R2
+/// `FILES` and verifying its exact SHA-384 digest BEFORE parsing).
+pub async fn configure(env: &Env) -> worker::Result<()> {
+    let expected = match env.var("OS_IMAGE_TRUST_SHA384") {
+        Ok(value) => {
+            let trimmed = value.to_string().trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Err(_) => None,
+    };
+    let Some(expected_sha384) = expected else {
+        TRUST.with(|v| *v.borrow_mut() = LoadedTrust::default());
+        clear_verified_meta_caches();
+        return Ok(());
+    };
+    os_image::unhex::<48>(&expected_sha384)
+        .map_err(|e| worker::Error::RustError(format!("invalid OS_IMAGE_TRUST_SHA384: {e}")))?;
+    let cached = TRUST.with(|v| v.borrow().pin.as_deref() == Some(expected_sha384.as_str()));
+    if cached {
+        return Ok(());
+    }
+    let raw_bytes = fetch_trust_bytes(env).await?;
+    let trust = verify_trust_bytes_against_pin(&raw_bytes, &expected_sha384)
+        .map_err(|e| worker::Error::RustError(e.to_string()))?;
+    TRUST.with(|v| {
+        *v.borrow_mut() = LoadedTrust {
+            pin: Some(expected_sha384),
+            raw_bytes,
+            trust,
+        };
+    });
+    clear_verified_meta_caches();
     Ok(())
 }
 pub fn schema(sql: &worker::SqlStorage) -> worker::Result<()> {
@@ -49,6 +234,8 @@ struct Signed {
 #[serde(deny_unknown_fields)]
 struct Package {
     release: Signed,
+    kernel: Signed,
+    initramfs: Signed,
     images: Vec<Signed>,
 }
 struct Verified {
@@ -57,18 +244,57 @@ struct Verified {
 }
 impl Package {
     fn verify(&self, id: &str) -> Result<Verified> {
+        TRUST.with(|t| self.verify_with_trust(id, &t.borrow().trust))
+    }
+
+    fn verify_with_trust(&self, id: &str, trust: &Trust) -> Result<Verified> {
         if os_image::digest(self.release.bytes.as_bytes()) != id {
             return Err(invalid("release digest mismatch"));
         }
         let release = Release::parse(self.release.bytes.as_bytes()).map_err(invalid)?;
-        TRUST
-            .with(|t| {
-                t.borrow().verify(
-                    os_image::SIGNING_DOMAIN_RELEASE_V2,
-                    self.release.bytes.as_bytes(),
-                    self.release.signature.as_bytes(),
-                )
-            })
+        trust
+            .verify(
+                os_image::SIGNING_DOMAIN_RELEASE_V3,
+                self.release.bytes.as_bytes(),
+                self.release.signature.as_bytes(),
+            )
+            .map_err(invalid)?;
+        trust.check_release_seq(&release).map_err(invalid)?;
+        trust
+            .verify(
+                os_image::SIGNING_DOMAIN_KERNEL_V3,
+                self.kernel.bytes.as_bytes(),
+                self.kernel.signature.as_bytes(),
+            )
+            .map_err(invalid)?;
+        let kernel_desc =
+            abi::boot::parse_kernel_descriptor(self.kernel.bytes.as_bytes()).map_err(invalid)?;
+        if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+            return Err(invalid("kernel descriptor kind/architecture mismatch"));
+        }
+        release
+            .verify_kernel_descriptor_binding(
+                self.kernel.bytes.as_bytes(),
+                &kernel_desc.sha384,
+                kernel_desc.initramfs_sha384.as_deref(),
+            )
+            .map_err(invalid)?;
+        trust
+            .verify(
+                os_image::SIGNING_DOMAIN_KERNEL_V3,
+                self.initramfs.bytes.as_bytes(),
+                self.initramfs.signature.as_bytes(),
+            )
+            .map_err(invalid)?;
+        let initramfs_desc =
+            abi::boot::parse_kernel_descriptor(self.initramfs.bytes.as_bytes()).map_err(invalid)?;
+        release
+            .verify_initramfs_descriptor_binding(
+                self.initramfs.bytes.as_bytes(),
+                &initramfs_desc.kind,
+                &initramfs_desc.architecture,
+                &initramfs_desc.sha384,
+            )
             .map_err(invalid)?;
         if self.images.len() != release.images().count() {
             return Err(invalid("release image count mismatch"));
@@ -78,14 +304,12 @@ impl Package {
             if os_image::digest(signed.bytes.as_bytes()) != id {
                 return Err(invalid("image digest mismatch"));
             }
-            TRUST
-                .with(|t| {
-                    t.borrow().verify(
-                        os_image::SIGNING_DOMAIN_IMAGE_V2,
-                        signed.bytes.as_bytes(),
-                        signed.signature.as_bytes(),
-                    )
-                })
+            trust
+                .verify(
+                    os_image::SIGNING_DOMAIN_IMAGE_V3,
+                    signed.bytes.as_bytes(),
+                    signed.signature.as_bytes(),
+                )
                 .map_err(invalid)?;
             images.push(Image::parse(signed.bytes.as_bytes()).map_err(invalid)?);
         }
@@ -112,6 +336,8 @@ impl Package {
             "/index.html",
             "/client-kernel.js",
             "/client_kernel_bg.wasm",
+            "/pqc-verify.js",
+            "/pqc_verify_bg.wasm",
             "/wasi-process.js",
             "/pkg/frontend.js",
             "/pkg/frontend_bg.wasm",
@@ -169,7 +395,7 @@ pub fn select(db: &mut Db, id: Option<&str>) -> Result<()> {
     if db.image.as_ref().is_some_and(|v| v.id == id) {
         return Ok(());
     }
-    os_image::unhex::<32>(id).map_err(invalid)?;
+    os_image::unhex::<48>(id).map_err(invalid)?;
     let row = stored(db, id)
         .filter(|row| row.state == "verified" && row.approved != 0)
         .ok_or(Errno::ESTALE)?;
@@ -179,11 +405,11 @@ pub fn select(db: &mut Db, id: Option<&str>) -> Result<()> {
         let node = match &entry.node {
             os_image::Node::Directory => Node::directory(entry.uid, entry.gid, entry.mode),
             os_image::Node::Symlink { target } => Node::symlink(entry.uid, entry.gid, target),
-            os_image::Node::File { sha256, size, .. } => Node::file(
+            os_image::Node::File { sha384, size, .. } => Node::file(
                 entry.uid,
                 entry.gid,
                 entry.mode,
-                format!("image:{sha256}:{size}"),
+                format!("image:{sha384}:{size}"),
                 *size,
             ),
         };
@@ -265,7 +491,7 @@ pub fn asset(content: &str) -> Option<String> {
         .strip_prefix("image:")
         .and_then(|s| s.split_once(':'))
     {
-        os_image::unhex::<32>(hash).ok()?;
+        os_image::unhex::<48>(hash).ok()?;
         return Some(format!("/boot/blobs/{hash}"));
     }
     crate::usr::asset(content).map(str::to_string)
@@ -305,10 +531,7 @@ async fn metadata(env: &Env, path: &str) -> Result<String> {
     if response.status_code() != 200 {
         return Err(Errno::ENOENT.into());
     }
-    let bytes = response.bytes().await.map_err(io)?;
-    if bytes.len() > os_image::MANIFEST_MAX {
-        return Err(Errno::E2BIG.into());
-    }
+    let bytes = read_response_bounded(&mut response, os_image::MANIFEST_MAX).await?;
     String::from_utf8(bytes).map_err(invalid)
 }
 // Manifests contain filesystem names, not URL syntax. Encode each component once,
@@ -345,16 +568,98 @@ fn asset_path(encoded: &str) -> Result<String> {
     }
     Ok(path)
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Content {
     path: String,
-    sha256: String,
+    sha384: String,
     size: u64,
     chunk_size: u32,
     chunks: Vec<String>,
     wasm: bool,
 }
+
+/// Build the outer-Worker content verification plan across every image in a release.
+///
+/// Validates EVERY distinct `(path, size, chunk_size, chunks)` layout for shared blobs (never
+/// dropping a later declaration's chunk layout), fails closed on conflicting sizes for the same
+/// SHA-384 blob, and merges executable (`wasm`) requirements across all references to a blob.
+fn build_content_plan(id: &str, images: &[Image]) -> Result<Vec<Content>> {
+    let mut size_by_sha384: BTreeMap<String, u64> = BTreeMap::new();
+    let mut wasm_required_by_path: BTreeSet<String> = BTreeSet::new();
+    let mut plan: BTreeMap<(String, u64, u32, Vec<String>), Content> = BTreeMap::new();
+
+    for image in images {
+        for entry in &image.entries {
+            if let os_image::Node::File {
+                sha384,
+                size,
+                chunk_size,
+                chunks,
+            } = &entry.node
+            {
+                if let Some(&prev_size) = size_by_sha384.get(sha384) {
+                    if prev_size != *size {
+                        return Err(invalid("conflicting blob size across release images"));
+                    }
+                } else {
+                    size_by_sha384.insert(sha384.clone(), *size);
+                }
+
+                let wasm = entry.path.ends_with(".wasm")
+                    || (matches!(image.kind, Kind::Base | Kind::Initramfs)
+                        && entry.mode & 0o111 != 0);
+
+                let blob_path = format!("/boot/blobs/{sha384}");
+                if wasm {
+                    wasm_required_by_path.insert(blob_path.clone());
+                }
+                let blob_key = (blob_path.clone(), *size, *chunk_size, chunks.clone());
+                plan.entry(blob_key)
+                    .and_modify(|existing| existing.wasm |= wasm)
+                    .or_insert(Content {
+                        path: blob_path,
+                        sha384: sha384.clone(),
+                        size: *size,
+                        chunk_size: *chunk_size,
+                        chunks: chunks.clone(),
+                        wasm,
+                    });
+
+                if image.kind == Kind::Boot {
+                    let asset_path = format!("/boot/releases/{id}/assets{}", entry.path);
+                    if wasm {
+                        wasm_required_by_path.insert(asset_path.clone());
+                    }
+                    let asset_key = (asset_path.clone(), *size, *chunk_size, chunks.clone());
+                    plan.entry(asset_key)
+                        .and_modify(|existing| existing.wasm |= wasm)
+                        .or_insert(Content {
+                            path: asset_path,
+                            sha384: sha384.clone(),
+                            size: *size,
+                            chunk_size: *chunk_size,
+                            chunks: chunks.clone(),
+                            wasm,
+                        });
+                }
+            } else if image.kind == Kind::Boot
+                && matches!(entry.node, os_image::Node::Symlink { .. })
+            {
+                return Err(invalid("boot assets cannot contain symlinks"));
+            }
+        }
+    }
+
+    let mut out: Vec<Content> = plan.into_values().collect();
+    for item in &mut out {
+        if wasm_required_by_path.contains(&item.path) {
+            item.wasm = true;
+        }
+    }
+    Ok(out)
+}
+
 pub async fn stage(
     env: &Env,
     state: &State,
@@ -363,16 +668,26 @@ pub async fn stage(
     arg: Value,
 ) -> Result<Value> {
     let id = arg["id"].as_str().ok_or(Errno::EINVAL)?.to_string();
-    os_image::unhex::<32>(&id).map_err(invalid)?;
+    os_image::unhex::<48>(&id).map_err(invalid)?;
     let checking = session.clone();
     transact(state, move |db| (authorize(db, &checking, fd), false)).map_err(io)??;
     let release = Signed {
         bytes: metadata(env, &format!("/boot/releases/{id}/manifest.json")).await?,
         signature: metadata(env, &format!("/boot/releases/{id}/signature.json")).await?,
     };
+    let kernel = Signed {
+        bytes: metadata(env, &format!("/boot/releases/{id}/kernel.json")).await?,
+        signature: metadata(env, &format!("/boot/releases/{id}/kernel.sig")).await?,
+    };
+    let initramfs = Signed {
+        bytes: metadata(env, &format!("/boot/releases/{id}/initramfs.json")).await?,
+        signature: metadata(env, &format!("/boot/releases/{id}/initramfs.sig")).await?,
+    };
     let parsed = Release::parse(release.bytes.as_bytes()).map_err(invalid)?;
     let mut package = Package {
         release,
+        kernel,
+        initramfs,
         images: Vec::new(),
     };
     for hash in parsed.images() {
@@ -387,49 +702,7 @@ pub async fn stage(
     if package.len() > os_image::MANIFEST_MAX {
         return Err(Errno::E2BIG.into());
     }
-    let mut content = BTreeMap::new();
-    for image in &verified_package.images {
-        for entry in &image.entries {
-            if let os_image::Node::File {
-                sha256,
-                size,
-                chunk_size,
-                chunks,
-            } = &entry.node
-            {
-                let path = format!("/boot/blobs/{sha256}");
-                let wasm = entry.path.ends_with(".wasm")
-                    || (matches!(image.kind, Kind::Base | Kind::Initramfs)
-                        && entry.mode & 0o111 != 0);
-                content.entry(path.clone()).or_insert(Content {
-                    path,
-                    sha256: sha256.clone(),
-                    size: *size,
-                    chunk_size: *chunk_size,
-                    chunks: chunks.clone(),
-                    wasm,
-                });
-                if image.kind == Kind::Boot {
-                    let path = format!("/boot/releases/{id}/assets{}", entry.path);
-                    content.insert(
-                        path.clone(),
-                        Content {
-                            path,
-                            sha256: sha256.clone(),
-                            size: *size,
-                            chunk_size: *chunk_size,
-                            chunks: chunks.clone(),
-                            wasm,
-                        },
-                    );
-                }
-            } else if image.kind == Kind::Boot
-                && matches!(entry.node, os_image::Node::Symlink { .. })
-            {
-                return Err(invalid("boot assets cannot contain symlinks"));
-            }
-        }
-    }
+    let content = build_content_plan(&id, &verified_package.images)?;
     let ticket = auth::random_token();
     transact(state, move |db| {
         let result = (|| {
@@ -440,14 +713,14 @@ pub async fn stage(
                 // Key rotation re-signs the same immutable bytes. Keep the approved
                 // generation readable until this replacement proof is fully checked.
                 db.run("UPDATE system_releases SET pending=?,ticket=?,expires=? WHERE id=?", vec![text(&package),text(&auth::token_hash(&ticket)),int(auth::now()+600),text(&id)]);
-                return Ok(json!({"_os_prepare":{"id":id,"ticket":ticket,"content":content.into_values().collect::<Vec<_>>()}}));
+                return Ok(json!({"_os_prepare":{"id":id,"ticket":ticket,"content":content}}));
             }
             #[derive(Deserialize)] struct Count { n: u64 }
             let count = db.rows::<Count>("SELECT COUNT(*) AS n FROM system_releases", vec![]).pop().map_or(0, |r| r.n);
             if existing.is_none() && count >= GENERATIONS_MAX as u64 { return Err(Errno::ENOSPC.into()); }
             let ordinal = existing.map_or(count + 1, |r| r.ordinal);
             db.run("INSERT OR REPLACE INTO system_releases(id,ordinal,package,state,ticket,expires,approved) VALUES(?,?,?,'staging',?,?,0)", vec![text(&id), int(ordinal), text(&package), text(&auth::token_hash(&ticket)), int(auth::now() + 600)]);
-            Ok(json!({"_os_prepare":{"id":id,"ticket":ticket,"content":content.into_values().collect::<Vec<_>>()}}))
+            Ok(json!({"_os_prepare":{"id":id,"ticket":ticket,"content":content}}))
         })();
         let commit = result.is_ok(); (result, commit)
     }).map_err(io)?
@@ -544,25 +817,56 @@ pub fn status(db: &Db) -> Result<Value> {
         json!({"active":db.meta("system.active"),"previous":db.meta("system.previous"),"protocol":os_image::PROTOCOL,"schema":os_image::SCHEMA,"releases":releases.iter().map(|r| json!({"id":r.id,"state":r.state,"approved":r.approved != 0,"trusted":verified(r).is_ok()})).collect::<Vec<_>>()}),
     )
 }
+fn build_boot_entries_payload(
+    default_id: Option<String>,
+    trust: &Trust,
+    raw_trust_bytes: &[u8],
+    trust_rotations: Option<&[TrustRotationRecord]>,
+) -> Value {
+    let raw = if raw_trust_bytes.is_empty() {
+        serde_json::to_vec(trust).unwrap_or_default()
+    } else {
+        raw_trust_bytes.to_vec()
+    };
+    let mut payload = json!({
+        "format": "os.boot",
+        "version": 3,
+        "default": default_id,
+        "protocol": os_image::PROTOCOL,
+        "schema": os_image::SCHEMA,
+        "trust": trust,
+        "trust_b64": os_image::b64url_encode(&raw),
+    });
+    if let Some(rotations) = trust_rotations
+        && !rotations.is_empty()
+        && let Ok(val) = serde_json::to_value(rotations)
+    {
+        payload["trust_rotations"] = val;
+    }
+    payload
+}
+
 pub async fn internal(req: &mut Request, state: &State) -> worker::Result<Reply> {
     if req.path() == "/internal/boot" {
         return transact(state, |db| {
-            let result = (|| {
-                if let Some(id) = db.meta("system.active") {
-                    let row = stored(db, &id).ok_or(Errno::ESTALE)?;
-                    verified(&row)?;
-                }
-                Ok::<_, Error>(
-                    json!({"format":"os.boot","version":2,"default":db.meta("system.active"),"protocol":os_image::PROTOCOL,"schema":os_image::SCHEMA,"trust":TRUST.with(|t| t.borrow().clone())}),
-                )
-            })();
-            (
-                match result {
-                    Ok(v) => Reply::ok(v),
-                    Err(e) => crate::api::errno_reply(&e),
+            // H4/C4: Always publish current trust head even when the previously active release
+            // no longer verifies (revoked publisher key or raised min_release_seq), setting
+            // `default: null` instead of failing `/boot/entries` with 503.
+            let (default_id, active_unhealthy) = match db.meta("system.active") {
+                Some(id) => match stored(db, &id).and_then(|row| verified(&row).ok()) {
+                    Some(_) => (Some(id), false),
+                    None => (None, true),
                 },
-                false,
-            )
+                None => (None, false),
+            };
+            let mut payload = TRUST.with(|t| {
+                let guard = t.borrow();
+                build_boot_entries_payload(default_id, &guard.trust, &guard.raw_bytes, None)
+            });
+            if active_unhealthy {
+                payload["_active_unhealthy"] = Value::Bool(true);
+            }
+            (Reply::ok(payload), false)
         });
     }
     let body: Value = req.json().await?;
@@ -670,7 +974,7 @@ pub async fn finish_preparation(env: &Env, mut response: Response) -> worker::Re
 }
 async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
     use futures_util::StreamExt;
-    use sha2::{Digest, Sha256};
+    use sha2::{Digest, Sha384};
     let entries: Vec<Content> = serde_json::from_value(plan["content"].clone())?;
     for entry in entries {
         if !os_image::valid_chunk_size(entry.chunk_size) {
@@ -686,8 +990,8 @@ async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
             ));
         }
         let mut stream = response.stream()?;
-        let mut hash = Sha256::new();
-        let mut chunk_hash = Sha256::new();
+        let mut hash = Sha384::new();
+        let mut chunk_hash = Sha384::new();
         let mut chunk_filled = 0usize;
         let mut chunk_index = 0usize;
         let chunk_size = entry.chunk_size as usize;
@@ -741,7 +1045,7 @@ async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
         }
         if size != entry.size
             || chunk_index != entry.chunks.len()
-            || os_image::hex(&hash.finalize()) != entry.sha256
+            || os_image::hex(&hash.finalize()) != entry.sha384
             || (entry.wasm && prefix != b"\0asm\x01\0\0\0")
         {
             return Err(worker::Error::RustError(
@@ -750,6 +1054,27 @@ async fn check_content(env: &Env, plan: &Value) -> worker::Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KernelSidecarKind {
+    KernelDescriptor,
+    KernelSignature,
+    InitramfsDescriptor,
+    InitramfsSignature,
+}
+
+fn parse_kernel_sidecar_route(path: &str) -> Option<(&str, KernelSidecarKind)> {
+    let rest = path.strip_prefix("/boot/releases/")?;
+    let (id, file) = rest.split_once('/')?;
+    os_image::unhex::<48>(id).ok()?;
+    match file {
+        "kernel.json" => Some((id, KernelSidecarKind::KernelDescriptor)),
+        "kernel.sig" => Some((id, KernelSidecarKind::KernelSignature)),
+        "initramfs.json" => Some((id, KernelSidecarKind::InitramfsDescriptor)),
+        "initramfs.sig" => Some((id, KernelSidecarKind::InitramfsSignature)),
+        _ => None,
+    }
 }
 
 /// Pre-VFS boot views. Their policy is the authority's; Wrangler only makes the
@@ -761,6 +1086,9 @@ pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
         || (path.starts_with("/boot/releases/") && path.contains("/assets/"))
     {
         return checked_asset(req, env).await;
+    }
+    if parse_kernel_sidecar_route(path).is_some() {
+        return checked_kernel_sidecar(req, env).await;
     }
     if path == "/boot/entries"
         || matches!(
@@ -777,7 +1105,7 @@ pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
         if url.query_pairs().any(|(k, v)| k == "recovery" && v == "1") {
             return legacy_asset(req, env).await;
         }
-        let mut entry = env
+        let mut entry_resp = env
             .durable_object("AUTHORITY")?
             .id_from_name("filesystem")?
             .get_stub()?
@@ -786,14 +1114,26 @@ pub async fn route(req: Request, env: &Env) -> worker::Result<Response> {
                 Method::Get,
             )?)
             .await?;
-        if entry.status_code() != 200 {
+        if entry_resp.status_code() != 200 {
             return Ok(Response::from_html("<!doctype html><title>OS recovery</title><h1>The selected release cannot boot</h1><p>Its trust or compatibility check failed. Use recovery to inspect or roll back the release.</p><a href=\"/?recovery=1\">Open recovery</a>")?.with_status(503));
         }
-        let entry: Value = entry.json().await?;
+        let mut entry: Value = entry_resp.json().await?;
+        let active_unhealthy = entry
+            .as_object_mut()
+            .and_then(|obj| obj.remove("_active_unhealthy"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         if path == "/boot/entries" {
+            if let Some(rotations) = fetch_trust_rotations(env).await? {
+                entry["trust_rotations"] = serde_json::to_value(&rotations)
+                    .map_err(|e| worker::Error::RustError(e.to_string()))?;
+            }
             let mut response = Response::from_json(&entry)?;
             response.headers_mut().set("Cache-Control", "no-store")?;
             return Ok(response);
+        }
+        if active_unhealthy {
+            return Ok(Response::from_html("<!doctype html><title>OS recovery</title><h1>The selected release cannot boot</h1><p>Its trust or compatibility check failed. Use recovery to inspect or roll back the release.</p><a href=\"/?recovery=1\">Open recovery</a>")?.with_status(503));
         }
         if let Some(id) = entry["default"].as_str() {
             let page = match path {
@@ -840,47 +1180,193 @@ async fn legacy_asset(req: Request, env: &Env) -> worker::Result<Response> {
     env.assets("ASSETS")?.fetch_request(req).await
 }
 
+/// Serve `/boot/releases/<id>/{kernel,initramfs}.{json,sig}` only after verifying the release
+/// signature, `min_release_seq` floor, `kernel_descriptor_sha384` + `initramfs_descriptor_sha384`
+/// + artifact digest bindings, and `os.kernel.v3` signatures against pinned `TRUST`.
+async fn checked_kernel_sidecar(req: Request, env: &Env) -> worker::Result<Response> {
+    let url = req.url()?;
+    let path = url.path().to_string();
+    let Some((id, kind)) = parse_kernel_sidecar_route(&path) else {
+        return crate::files::error_response("invalid kernel sidecar path", 400);
+    };
+    configure(env).await?;
+    let pin = TRUST.with(|t| t.borrow().pin.clone());
+    let cached = pin.as_ref().and_then(|p| {
+        KERNEL_SIDECAR_CACHE.with(|c| c.borrow().get(&(p.clone(), id.to_string())).cloned())
+    });
+    let sidecar = if let Some(hit) = cached {
+        hit
+    } else {
+        let verified: Result<CachedKernelSidecar> = async {
+            let release_text = metadata(env, &format!("/boot/releases/{id}/manifest.json")).await?;
+            let release_sig = metadata(env, &format!("/boot/releases/{id}/signature.json")).await?;
+            if os_image::digest(release_text.as_bytes()) != id {
+                return Err(invalid("release digest mismatch"));
+            }
+            let release = Release::parse(release_text.as_bytes()).map_err(invalid)?;
+            TRUST
+                .with(|t| {
+                    let trust = &t.borrow().trust;
+                    trust.verify(
+                        os_image::SIGNING_DOMAIN_RELEASE_V3,
+                        release_text.as_bytes(),
+                        release_sig.as_bytes(),
+                    )?;
+                    trust.check_release_seq(&release)
+                })
+                .map_err(invalid)?;
+            let kernel_text = metadata(env, &format!("/boot/releases/{id}/kernel.json")).await?;
+            let kernel_sig = metadata(env, &format!("/boot/releases/{id}/kernel.sig")).await?;
+            let kernel_desc =
+                abi::boot::parse_kernel_descriptor(kernel_text.as_bytes()).map_err(invalid)?;
+            if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+                return Err(invalid("kernel descriptor kind/architecture mismatch"));
+            }
+            release
+                .verify_kernel_descriptor_binding(
+                    kernel_text.as_bytes(),
+                    &kernel_desc.sha384,
+                    kernel_desc.initramfs_sha384.as_deref(),
+                )
+                .map_err(invalid)?;
+            TRUST
+                .with(|t| {
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_KERNEL_V3,
+                        kernel_text.as_bytes(),
+                        kernel_sig.as_bytes(),
+                    )
+                })
+                .map_err(invalid)?;
+            let initramfs_text =
+                metadata(env, &format!("/boot/releases/{id}/initramfs.json")).await?;
+            let initramfs_sig =
+                metadata(env, &format!("/boot/releases/{id}/initramfs.sig")).await?;
+            let initramfs_desc =
+                abi::boot::parse_kernel_descriptor(initramfs_text.as_bytes()).map_err(invalid)?;
+            release
+                .verify_initramfs_descriptor_binding(
+                    initramfs_text.as_bytes(),
+                    &initramfs_desc.kind,
+                    &initramfs_desc.architecture,
+                    &initramfs_desc.sha384,
+                )
+                .map_err(invalid)?;
+            TRUST
+                .with(|t| {
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_KERNEL_V3,
+                        initramfs_text.as_bytes(),
+                        initramfs_sig.as_bytes(),
+                    )
+                })
+                .map_err(invalid)?;
+            Ok(CachedKernelSidecar {
+                kernel_raw: kernel_text.into_bytes(),
+                kernel_sig: kernel_sig.into_bytes(),
+                initramfs_raw: initramfs_text.into_bytes(),
+                initramfs_sig: initramfs_sig.into_bytes(),
+            })
+        }
+        .await;
+        match verified {
+            Ok(entry) => {
+                if let Some(p) = pin {
+                    KERNEL_SIDECAR_CACHE.with(|c| {
+                        let mut map = c.borrow_mut();
+                        if map.len() >= VERIFIED_META_CACHE_MAX {
+                            map.clear();
+                        }
+                        map.insert((p, id.to_string()), entry.clone());
+                    });
+                }
+                entry
+            }
+            Err(e) if e.errno == Errno::ENOENT => {
+                return crate::files::error_response("release descriptor sidecar not found", 404);
+            }
+            Err(e) => return crate::files::error_response(&e.to_string(), 409),
+        }
+    };
+    let bytes = match kind {
+        KernelSidecarKind::KernelDescriptor => sidecar.kernel_raw,
+        KernelSidecarKind::KernelSignature => sidecar.kernel_sig,
+        KernelSidecarKind::InitramfsDescriptor => sidecar.initramfs_raw,
+        KernelSidecarKind::InitramfsSignature => sidecar.initramfs_sig,
+    };
+    let digest = os_image::digest(&bytes);
+    let etag = format!("\"{digest}\"");
+    let headers = worker::Headers::new();
+    headers.set("Content-Type", "application/json; charset=utf-8")?;
+    headers.set("Cache-Control", "no-cache, no-transform")?;
+    headers.set("ETag", &etag)?;
+    headers.set("Content-Length", &bytes.len().to_string())?;
+    if req.headers().get("If-None-Match")?.as_deref() == Some(&etag) {
+        return Ok(Response::empty()?.with_status(304).with_headers(headers));
+    }
+    let body = if req.method() == Method::Head {
+        Response::empty()?
+    } else {
+        Response::from_bytes(bytes)?
+    };
+    Ok(body.with_status(200).with_headers(headers))
+}
+
 /// Verify before returning any bytes, also after a deployment accidentally replaces an
 /// immutable path. Range and conditional responses are applied only after integrity.
 pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> {
     let url = req.url()?;
     let path = url.path();
     let expected = if let Some(hash) = path.strip_prefix("/boot/blobs/") {
-        os_image::unhex::<32>(hash).map_err(|e| worker::Error::RustError(e.to_string()))?;
+        os_image::unhex::<48>(hash).map_err(|e| worker::Error::RustError(e.to_string()))?;
         hash.to_string()
     } else {
-        configure(env)?;
+        configure(env).await?;
         let (id, file) = path
             .strip_prefix("/boot/releases/")
             .and_then(|s| s.split_once("/assets"))
             .ok_or_else(|| worker::Error::RustError("invalid boot asset path".into()))?;
-        os_image::unhex::<32>(id).map_err(|e| worker::Error::RustError(e.to_string()))?;
+        os_image::unhex::<48>(id).map_err(|e| worker::Error::RustError(e.to_string()))?;
         let checked = async {
             let file = asset_path(file)?;
+            let pin = TRUST.with(|t| t.borrow().pin.clone());
+            if let Some(ref p) = pin
+                && let Some(cached) = BOOT_FILES_CACHE
+                    .with(|c| c.borrow().get(&(p.clone(), id.to_string())).cloned())
+            {
+                return cached
+                    .files
+                    .get(&file)
+                    .cloned()
+                    .ok_or_else(|| Errno::ENOENT.into());
+            }
             let release = metadata(env, &format!("/boot/releases/{id}/manifest.json")).await?;
             let signature = metadata(env, &format!("/boot/releases/{id}/signature.json")).await?;
             if os_image::digest(release.as_bytes()) != id {
                 return Err(invalid("release digest mismatch"));
             }
+            let release_parsed = Release::parse(release.as_bytes()).map_err(invalid)?;
             TRUST
                 .with(|t| {
-                    t.borrow().verify(
-                        os_image::SIGNING_DOMAIN_RELEASE_V2,
+                    let trust = &t.borrow().trust;
+                    trust.verify(
+                        os_image::SIGNING_DOMAIN_RELEASE_V3,
                         release.as_bytes(),
                         signature.as_bytes(),
-                    )
+                    )?;
+                    trust.check_release_seq(&release_parsed)
                 })
                 .map_err(invalid)?;
-            let release = Release::parse(release.as_bytes()).map_err(invalid)?;
-            let image = metadata(env, &format!("/boot/images/{}.json", release.boot)).await?;
-            let signature = metadata(env, &format!("/boot/images/{}.sig", release.boot)).await?;
-            if os_image::digest(image.as_bytes()) != release.boot {
+            let image = metadata(env, &format!("/boot/images/{}.json", release_parsed.boot)).await?;
+            let signature =
+                metadata(env, &format!("/boot/images/{}.sig", release_parsed.boot)).await?;
+            if os_image::digest(image.as_bytes()) != release_parsed.boot {
                 return Err(invalid("boot manifest digest mismatch"));
             }
             TRUST
                 .with(|t| {
-                    t.borrow().verify(
-                        os_image::SIGNING_DOMAIN_IMAGE_V2,
+                    t.borrow().trust.verify(
+                        os_image::SIGNING_DOMAIN_IMAGE_V3,
                         image.as_bytes(),
                         signature.as_bytes(),
                     )
@@ -890,20 +1376,24 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
             if image.kind != Kind::Boot {
                 return Err(invalid("boot image kind mismatch"));
             }
-            image
-                .entries
-                .into_iter()
-                .find_map(|e| {
-                    if e.path == file {
-                        if let os_image::Node::File { sha256, .. } = e.node {
-                            return Some(sha256);
-                        }
-                        None
-                    } else {
-                        None
+            release_parsed.verify_boot_loader(&image).map_err(invalid)?;
+            let mut files = BTreeMap::new();
+            for e in image.entries {
+                if let os_image::Node::File { sha384, .. } = e.node {
+                    files.insert(e.path, sha384);
+                }
+            }
+            let found = files.get(&file).cloned();
+            if let Some(p) = pin {
+                BOOT_FILES_CACHE.with(|c| {
+                    let mut map = c.borrow_mut();
+                    if map.len() >= VERIFIED_META_CACHE_MAX {
+                        map.clear();
                     }
-                })
-                .ok_or_else(|| Errno::ENOENT.into())
+                    map.insert((p, id.to_string()), CachedBootFiles { files });
+                });
+            }
+            found.ok_or_else(|| Errno::ENOENT.into())
         }
         .await;
         match checked {
@@ -962,4 +1452,517 @@ pub async fn checked_asset(req: Request, env: &Env) -> worker::Result<Response> 
         Response::from_bytes(bytes[start..end].to_vec())?
     };
     Ok(body.with_status(status).with_headers(headers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_trust_bytes_against_pin_enforces_sha384_before_parse() {
+        let seed = [0x11u8; 32];
+        let pk = os_image::mldsa87_public_key_from_seed(&seed);
+        let trust = Trust {
+            format: "os.trust".into(),
+            version: os_image::TRUST_VERSION,
+            epoch: 1,
+            min_release_seq: 0,
+            root_mldsa_keys: BTreeMap::new(),
+            root_slh_keys: BTreeMap::new(),
+            release_keys: BTreeMap::from([
+                os_image::TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &pk).unwrap(),
+            ]),
+            revoked: std::collections::BTreeSet::new(),
+        };
+        let raw = serde_json::to_vec(&trust).unwrap();
+        let pin = os_image::sha384_hex(&raw);
+
+        // Matching 96-hex SHA-384 pin succeeds.
+        let parsed = verify_trust_bytes_against_pin(&raw, &pin).unwrap();
+        assert_eq!(parsed, trust);
+
+        // Mismatched pin fails BEFORE JSON parsing even on non-JSON input.
+        let err = verify_trust_bytes_against_pin(b"not-json-at-all", &pin).unwrap_err();
+        assert!(err.0.contains("digest mismatch"), "got: {err}");
+
+        // Legacy 64-hex pin is rejected.
+        let err64 = verify_trust_bytes_against_pin(&raw, &"a".repeat(64)).unwrap_err();
+        assert!(err64.0.contains("hex"), "got: {err64}");
+
+        // Valid SHA-384 pin over invalid Trust v3 JSON fails strict Trust parse.
+        let bad_bytes = br#"{"format":"os.trust","version":2}"#;
+        let bad_pin = os_image::sha384_hex(bad_bytes);
+        assert!(verify_trust_bytes_against_pin(bad_bytes, &bad_pin).is_err());
+    }
+
+    #[test]
+    fn append_bounded_chunk_enforces_limit_before_allocating_overflow() {
+        let mut buf = Vec::new();
+        append_bounded_chunk(&mut buf, b"hello", 8).unwrap();
+        append_bounded_chunk(&mut buf, b"123", 8).unwrap();
+        assert_eq!(buf, b"hello123");
+        let err = append_bounded_chunk(&mut buf, b"!", 8).unwrap_err();
+        assert_eq!(err.errno, Errno::E2BIG);
+        assert_eq!(buf.len(), 8);
+    }
+
+    #[test]
+    fn parse_kernel_sidecar_route_matches_strict_v3_paths_only() {
+        let id = os_image::digest(b"release-v3");
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/kernel.json")),
+            Some((id.as_str(), KernelSidecarKind::KernelDescriptor))
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/kernel.sig")),
+            Some((id.as_str(), KernelSidecarKind::KernelSignature))
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/initramfs.json")),
+            Some((id.as_str(), KernelSidecarKind::InitramfsDescriptor))
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/initramfs.sig")),
+            Some((id.as_str(), KernelSidecarKind::InitramfsSignature))
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/assets/kernel.json")),
+            None
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/assets/initramfs.json")),
+            None
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{}/kernel.json", "a".repeat(64))),
+            None
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{}/initramfs.json", "a".repeat(64))),
+            None
+        );
+        assert_eq!(
+            parse_kernel_sidecar_route(&format!("/boot/releases/{id}/manifest.json")),
+            None
+        );
+    }
+
+    fn make_signed_test_package(
+        seed: &[u8; 32],
+        release_seq: Option<u64>,
+    ) -> (String, Package, Release, Trust) {
+        let pk = os_image::mldsa87_public_key_from_seed(seed);
+        let mut trust = Trust::default();
+        trust.add_release_key(&pk).unwrap();
+        let sign_str = |domain: &str, bytes: &[u8]| -> String {
+            serde_json::to_string(&os_image::sign_mldsa87(domain, bytes, seed).unwrap()).unwrap()
+        };
+        let mk_entry = |path: &str, mode: u16, node: os_image::Node| os_image::Entry {
+            path: path.into(),
+            uid: 0,
+            gid: 0,
+            mode,
+            node,
+        };
+        let mk_file = |path: &str, mode: u16, bytes: &[u8]| {
+            mk_entry(
+                path,
+                mode,
+                os_image::Node::File {
+                    sha384: os_image::digest(bytes),
+                    size: bytes.len() as u64,
+                    chunk_size: os_image::CHUNK_SIZE_DEFAULT,
+                    chunks: os_image::chunk_digests(bytes, os_image::CHUNK_SIZE_DEFAULT).unwrap(),
+                },
+            )
+        };
+        let mk_img = |kind: Kind, mut entries: Vec<os_image::Entry>| -> (String, Signed) {
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let img = Image {
+                format: "os.image".into(),
+                version: os_image::IMAGE_VERSION,
+                kind,
+                name: "test".into(),
+                revision: "1".into(),
+                abi: os_image::ABI,
+                features: vec![],
+                level: os_image::LEVEL,
+                provenance: BTreeMap::new(),
+                entries,
+            };
+            let raw = serde_json::to_string(&img).unwrap();
+            let id = os_image::digest(raw.as_bytes());
+            let sig = sign_str(os_image::SIGNING_DOMAIN_IMAGE_V3, raw.as_bytes());
+            (
+                id,
+                Signed {
+                    bytes: raw,
+                    signature: sig,
+                },
+            )
+        };
+
+        let kernel_wasm = b"\0asm\x01\0\0\0kernel";
+        let pqc_wasm = b"\0asm\x01\0\0\0pqc";
+        let (boot_id, boot_signed) = mk_img(
+            Kind::Boot,
+            vec![
+                mk_entry("/", 0o755, os_image::Node::Directory),
+                mk_entry("/pkg", 0o755, os_image::Node::Directory),
+                mk_file("/index.html", 0o644, b"<html></html>"),
+                mk_file("/client-kernel.js", 0o644, b"// k"),
+                mk_file("/client_kernel_bg.wasm", 0o644, kernel_wasm),
+                mk_file("/pqc-verify.js", 0o644, b"// p"),
+                mk_file("/pqc_verify_bg.wasm", 0o644, pqc_wasm),
+                mk_file("/wasi-process.js", 0o644, b"// w"),
+                mk_file("/pkg/frontend.js", 0o644, b"// f"),
+                mk_file("/pkg/frontend_bg.wasm", 0o644, b"\0asm\x01\0\0\0fe"),
+            ],
+        );
+        let (initramfs_id, initramfs_signed) = mk_img(
+            Kind::Initramfs,
+            vec![
+                mk_entry("/", 0o755, os_image::Node::Directory),
+                mk_entry("/bin", 0o755, os_image::Node::Directory),
+                mk_file("/init", 0o755, b"\0asm\x01\0\0\0early"),
+                mk_file("/bin/mount", 0o755, b"\0asm\x01\0\0\0m"),
+                mk_file("/bin/switch_root", 0o755, b"\0asm\x01\0\0\0sr"),
+                mk_file("/bin/cowfsck", 0o755, b"\0asm\x01\0\0\0fsck"),
+                mk_file("/bin/sh", 0o755, b"\0asm\x01\0\0\0sh"),
+            ],
+        );
+        let (root_tpl_id, root_tpl_signed) = mk_img(
+            Kind::RootTemplate,
+            vec![
+                mk_entry("/", 0o755, os_image::Node::Directory),
+                mk_entry("/etc", 0o755, os_image::Node::Directory),
+                mk_entry("/var", 0o755, os_image::Node::Directory),
+                mk_entry("/root", 0o700, os_image::Node::Directory),
+                mk_file("/etc/passwd", 0o644, b"root:x:0:0:root:/root:/bin/sh\n"),
+                mk_file("/etc/group", 0o644, b"root:x:0:\n"),
+            ],
+        );
+        let (base_id, base_signed) = mk_img(
+            Kind::Base,
+            vec![
+                mk_entry("/", 0o755, os_image::Node::Directory),
+                mk_entry("/usr", 0o755, os_image::Node::Directory),
+                mk_entry("/usr/bin", 0o755, os_image::Node::Directory),
+                mk_file("/usr/bin/init", 0o755, b"\0asm\x01\0\0\0init"),
+                mk_file("/usr/bin/supervise", 0o755, b"\0asm\x01\0\0\0sup"),
+                mk_file("/usr/bin/sh", 0o755, b"\0asm\x01\0\0\0dash"),
+            ],
+        );
+
+        let kernel_desc = abi::boot::default_kernel_descriptor_with_digests(
+            "3.0.0-os",
+            &os_image::digest(kernel_wasm),
+            &initramfs_id,
+        );
+        let kernel_json = serde_json::to_string(&kernel_desc).unwrap();
+        let kernel_sig = sign_str(os_image::SIGNING_DOMAIN_KERNEL_V3, kernel_json.as_bytes());
+        let initramfs_desc =
+            abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id);
+        let initramfs_json = serde_json::to_string(&initramfs_desc).unwrap();
+        let initramfs_sig = sign_str(
+            os_image::SIGNING_DOMAIN_KERNEL_V3,
+            initramfs_json.as_bytes(),
+        );
+
+        let range = |v| os_image::Range { min: v, max: v };
+        let release = Release {
+            format: "os.release".into(),
+            version: os_image::RELEASE_VERSION,
+            name: "worker-test".into(),
+            loader: os_image::LoaderMeta {
+                entry: "/index.html".into(),
+                client_kernel_js: "/client-kernel.js".into(),
+                client_kernel_wasm: "/client_kernel_bg.wasm".into(),
+                client_kernel_sha384: os_image::digest(kernel_wasm),
+                pqc_verify_js: "/pqc-verify.js".into(),
+                pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
+                pqc_verify_sha384: os_image::digest(pqc_wasm),
+                host_adapter: range(os_image::HOST_ADAPTER),
+            },
+            kernel_descriptor_sha384: os_image::digest(kernel_json.as_bytes()),
+            initramfs_descriptor_sha384: os_image::digest(initramfs_json.as_bytes()),
+            boot: boot_id,
+            initramfs: initramfs_id,
+            root_template: root_tpl_id,
+            base: base_id,
+            sysext: vec![],
+            confext: vec![],
+            protocol: range(os_image::PROTOCOL),
+            schema: range(os_image::SCHEMA),
+            release_seq,
+            provenance: BTreeMap::new(),
+        };
+        let release_json = serde_json::to_string(&release).unwrap();
+        let release_id = os_image::digest(release_json.as_bytes());
+        let release_sig = sign_str(
+            os_image::SIGNING_DOMAIN_RELEASE_V3,
+            release_json.as_bytes(),
+        );
+        let pkg = Package {
+            release: Signed {
+                bytes: release_json,
+                signature: release_sig,
+            },
+            kernel: Signed {
+                bytes: kernel_json,
+                signature: kernel_sig,
+            },
+            initramfs: Signed {
+                bytes: initramfs_json,
+                signature: initramfs_sig,
+            },
+            images: vec![boot_signed, initramfs_signed, root_tpl_signed, base_signed],
+        };
+        (release_id, pkg, release, trust)
+    }
+
+    #[test]
+    fn package_verify_enforces_min_release_seq_and_kernel_binding() {
+        let seed = [0x33u8; 32];
+        let (id_seq1, pkg_seq1, release, mut trust) = make_signed_test_package(&seed, Some(1));
+        trust.min_release_seq = 1;
+        assert!(pkg_seq1.verify_with_trust(&id_seq1, &trust).is_ok());
+
+        // H1: Raising min_release_seq to 2 while keeping the SAME publisher key retires seq=1.
+        let mut raised = trust.clone();
+        raised.min_release_seq = 2;
+        assert!(pkg_seq1.verify_with_trust(&id_seq1, &raised).is_err());
+
+        // H1: Missing release_seq fails when floor > 0.
+        let (id_unseq, pkg_unseq, _, _) = make_signed_test_package(&seed, None);
+        assert!(pkg_unseq.verify_with_trust(&id_unseq, &trust).is_err());
+
+        // H2: Transplanting a validly signed kernel.json for a different initramfs fails closed.
+        let mut transplanted = pkg_seq1.clone();
+        let alt_kernel = serde_json::to_string(&abi::boot::default_kernel_descriptor_with_digests(
+            "3.0.0-os",
+            &release.loader.client_kernel_sha384,
+            &os_image::digest(b"different-initramfs"),
+        ))
+        .unwrap();
+        transplanted.kernel = Signed {
+            signature: serde_json::to_string(
+                &os_image::sign_mldsa87(
+                    os_image::SIGNING_DOMAIN_KERNEL_V3,
+                    alt_kernel.as_bytes(),
+                    &seed,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            bytes: alt_kernel,
+        };
+        assert!(transplanted.verify_with_trust(&id_seq1, &trust).is_err());
+
+        // F1 / H2: Transplanting a validly signed initramfs.json for a different initramfs
+        // or swapping kernel.json into initramfs.json fails closed.
+        let mut transplanted_initrd = pkg_seq1.clone();
+        let alt_initrd = serde_json::to_string(
+            &abi::boot::default_initramfs_descriptor_with_digest(
+                "3.0.0-os",
+                &os_image::digest(b"different-initramfs"),
+            ),
+        )
+        .unwrap();
+        transplanted_initrd.initramfs = Signed {
+            signature: serde_json::to_string(
+                &os_image::sign_mldsa87(
+                    os_image::SIGNING_DOMAIN_KERNEL_V3,
+                    alt_initrd.as_bytes(),
+                    &seed,
+                )
+                .unwrap(),
+            )
+            .unwrap(),
+            bytes: alt_initrd,
+        };
+        assert!(
+            transplanted_initrd
+                .verify_with_trust(&id_seq1, &trust)
+                .is_err()
+        );
+
+        let mut swapped_kind = pkg_seq1.clone();
+        swapped_kind.initramfs = pkg_seq1.kernel.clone();
+        assert!(swapped_kind.verify_with_trust(&id_seq1, &trust).is_err());
+
+        let mut bad_initrd_sig = pkg_seq1;
+        bad_initrd_sig.initramfs.signature = "{}".into();
+        assert!(bad_initrd_sig.verify_with_trust(&id_seq1, &trust).is_err());
+    }
+
+    #[test]
+    fn boot_entries_payload_preserves_trust_and_rotations_when_default_null() {
+        let seed = [0x44u8; 32];
+        let mut trust = Trust {
+            epoch: 2,
+            min_release_seq: 2,
+            ..Trust::default()
+        };
+        trust
+            .add_release_key(&os_image::mldsa87_public_key_from_seed(&seed))
+            .unwrap();
+        let raw_trust = serde_json::to_vec(&trust).unwrap();
+        let fake_sig = os_image::RotationSignatures {
+            format: "os.rotation-signatures".into(),
+            version: os_image::ROTATION_VERSION,
+            mldsa: os_image::Detached {
+                format: "os.signature".into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: os_image::ALG_ML_DSA_87.into(),
+                key: os_image::digest(b"ml"),
+                signature: "AA".into(),
+            },
+            slh: os_image::Detached {
+                format: "os.signature".into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: os_image::ALG_SLH_DSA_SHA2_256S.into(),
+                key: os_image::digest(b"slh"),
+                signature: "AA".into(),
+            },
+        };
+        let rot = TrustRotationRecord {
+            payload_b64: os_image::b64url_encode(b"payload"),
+            signature: fake_sig,
+        };
+        let payload = build_boot_entries_payload(None, &trust, &raw_trust, Some(&[rot]));
+        assert_eq!(payload["format"], "os.boot");
+        assert_eq!(payload["version"], 3);
+        assert!(payload["default"].is_null());
+        assert_eq!(payload["trust_b64"], os_image::b64url_encode(&raw_trust));
+        assert_eq!(payload["trust"]["epoch"], 2);
+        assert_eq!(payload["trust_rotations"].as_array().unwrap().len(), 1);
+        assert!(payload["trust_rotations"][0]["payload_b64"].is_string());
+        assert!(payload["trust_rotations"][0]["signature"].is_object());
+    }
+
+    #[test]
+    fn build_content_plan_validates_every_distinct_shared_blob_layout_and_merges_wasm() {
+        let payload = vec![0x42u8; os_image::CHUNK_SIZE_MIN as usize + 512];
+        let sha = os_image::digest(&payload);
+        let chunks_256k =
+            os_image::chunk_digests(&payload, os_image::CHUNK_SIZE_DEFAULT).unwrap();
+        let chunks_64k = os_image::chunk_digests(&payload, os_image::CHUNK_SIZE_MIN).unwrap();
+
+        let boot_img = Image {
+            format: "os.image".into(),
+            version: os_image::IMAGE_VERSION,
+            kind: Kind::Boot,
+            name: "boot".into(),
+            revision: "1".into(),
+            abi: os_image::ABI,
+            features: vec![],
+            level: os_image::LEVEL,
+            provenance: BTreeMap::new(),
+            entries: vec![
+                os_image::Entry {
+                    path: "/".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    node: os_image::Node::Directory,
+                },
+                os_image::Entry {
+                    path: "/data.bin".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o644,
+                    node: os_image::Node::File {
+                        sha384: sha.clone(),
+                        size: payload.len() as u64,
+                        chunk_size: os_image::CHUNK_SIZE_DEFAULT,
+                        chunks: chunks_256k.clone(),
+                    },
+                },
+            ],
+        };
+        let base_img = Image {
+            format: "os.image".into(),
+            version: os_image::IMAGE_VERSION,
+            kind: Kind::Base,
+            name: "base".into(),
+            revision: "1".into(),
+            abi: os_image::ABI,
+            features: vec![],
+            level: os_image::LEVEL,
+            provenance: BTreeMap::new(),
+            entries: vec![
+                os_image::Entry {
+                    path: "/".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    node: os_image::Node::Directory,
+                },
+                os_image::Entry {
+                    path: "/usr".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    node: os_image::Node::Directory,
+                },
+                os_image::Entry {
+                    path: "/usr/bin".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    node: os_image::Node::Directory,
+                },
+                os_image::Entry {
+                    path: "/usr/bin/shared-exec".into(),
+                    uid: 0,
+                    gid: 0,
+                    mode: 0o755,
+                    node: os_image::Node::File {
+                        sha384: sha.clone(),
+                        size: payload.len() as u64,
+                        chunk_size: os_image::CHUNK_SIZE_MIN,
+                        chunks: chunks_64k.clone(),
+                    },
+                },
+            ],
+        };
+
+        let rel_id = os_image::digest(b"rel");
+        let plan = build_content_plan(&rel_id, &[boot_img.clone(), base_img]).unwrap();
+        let blob_path = format!("/boot/blobs/{sha}");
+        let blob_items: Vec<&Content> = plan.iter().filter(|c| c.path == blob_path).collect();
+        // BOTH distinct chunk layouts (256 KiB and 64 KiB) MUST be retained for validation!
+        assert_eq!(blob_items.len(), 2);
+        assert!(blob_items.iter().any(|c| c.chunk_size == os_image::CHUNK_SIZE_DEFAULT && c.chunks == chunks_256k));
+        assert!(blob_items.iter().any(|c| c.chunk_size == os_image::CHUNK_SIZE_MIN && c.chunks == chunks_64k));
+        // Executable requirement from Base (`mode 0o755`) MUST merge onto the shared blob!
+        assert!(blob_items.iter().all(|c| c.wasm));
+
+        // Conflicting size for the same SHA-384 blob MUST fail closed.
+        let bad_base = Image {
+            format: "os.image".into(),
+            version: os_image::IMAGE_VERSION,
+            kind: Kind::Base,
+            name: "bad".into(),
+            revision: "1".into(),
+            abi: os_image::ABI,
+            features: vec![],
+            level: os_image::LEVEL,
+            provenance: BTreeMap::new(),
+            entries: vec![os_image::Entry {
+                path: "/usr/bin/conflict".into(),
+                uid: 0,
+                gid: 0,
+                mode: 0o755,
+                node: os_image::Node::File {
+                    sha384: sha,
+                    size: payload.len() as u64 + 1,
+                    chunk_size: os_image::CHUNK_SIZE_DEFAULT,
+                    chunks: chunks_256k,
+                },
+            }],
+        };
+        assert!(build_content_plan(&rel_id, &[boot_img, bad_base]).is_err());
+    }
 }

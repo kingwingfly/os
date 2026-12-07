@@ -1,13 +1,21 @@
 [workspace]
-members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
+members = ["crates/conformance", "crates/vfs", "crates/cowtree", "crates/cowfs", "crates/luks2", "crates/cluster-state", "crates/cloud-iam", "crates/sha256", "crates/pqc-common", "crates/pqc-verify", "crates/pqc-auth", "crates/pqc-tunnel", "crates/oci", "crates/net-policy", "crates/gui-proto", "crates/task-sdk", "crates/local-helper", "crates/image", "xtask", "crates/abi", "crates/services", "crates/posix", "crates/utilities", "crates/kernel", "crates/userland", "crates/core", "crates/worker", "crates/frontend", "crates/preview", "crates/jobs", "crates/client-kernel", "crates/os-native", "crates/os-nbd", "crates/os-csi", "crates/os-cni", "crates/containerd-shim-os"]
 resolver = "2"
 
 [workspace.dependencies]
+pqc-tunnel = { path = "crates/pqc-tunnel" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 wasm-bindgen = "=0.2.130"
 web-sys = "=0.3.107"
 js-sys = "=0.3.107"
+# Native-only TLS 1.3 dependencies (never add to any wasm32 crate; no `tls12` feature).
+rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "std", "logging"] }
+rustls-pki-types = { version = "1.16.0", default-features = false, features = ["std"] }
+rustls-webpki = { version = "0.103.17", default-features = false, features = ["aws-lc-rs", "std"] }
+webpki-roots = "1.0.12"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "logging"] }
+aws-lc-rs = "1.19.0"
 
 [profile.release]
 opt-level = "s"
@@ -25,6 +33,50 @@ opt-level = 2
 [profile.dev.package.wasmtime]
 opt-level = 2
 
+# Keep cryptographic primitives fast in debug builds and `cargo test`.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.hmac]
+opt-level = 3
+[profile.dev.package.pbkdf2]
+opt-level = 3
+[profile.dev.package.xts-mode]
+opt-level = 3
+[profile.dev.package.ml-dsa]
+opt-level = 3
+[profile.dev.package.ml-kem]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.slh-dsa]
+opt-level = 3
+[profile.dev.package.module-lattice]
+opt-level = 3
+[profile.dev.package.shake]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3
+[profile.dev.package.pqc-tunnel]
+opt-level = 3
+[profile.dev.package.aws-lc-rs]
+opt-level = 3
+[profile.dev.package.aws-lc-sys]
+opt-level = 3
+
 # The Mermaid preview worker, the most Rust code the terminal loads: built for size, it takes a
 # third less, and still draws a diagram in milliseconds. The PDF and grammar workers are mostly
 # data, which this would not shrink.
@@ -34,3 +86,6 @@ opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
+
+[profile.size.package.sha2]
+opt-level = 3

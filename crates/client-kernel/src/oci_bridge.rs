@@ -3,7 +3,8 @@
 
 use abi::Errno;
 use os_oci::OciReference;
-use cowfs::{CowFsConfig, OciClient, OciHttpReply, OciTransport, open_oci_snapshot_cowfs};
+use cowfs::oci_snapshot::{OciPullOptions, open_oci_snapshot_cowfs_with_options};
+use cowfs::{CowFsConfig, OciClient, OciHttpReply, OciTransport};
 use std::{cell::RefCell, rc::Rc};
 use vfs::{
     BoxFuture, Cred, Filesystem, MountBacking, MountedFs,
@@ -224,13 +225,30 @@ pub(crate) async fn mount_oci_cowfs(
     }
     let oci_ref = OciReference::parse(source).ok_or(Errno::EINVAL)?;
     let (state, pid, cred) = caller;
+    let oci_trust = {
+        let instance_id = state.borrow().instance_id.clone();
+        crate::oci_trust_for_instance(&instance_id)
+    };
     let transport = BrowserOciTransport::derive(state, pid, &cred, &oci_ref.repo, false).await?;
     let client = OciClient::new("", Rc::new(transport));
     let cfg = CowFsConfig::remote(Rc::new(crate::cowfs_bridge::now_timespec))
         .with_arena(cowtree::ArenaConfig::fixed_32mib())
         .with_subvol(&opts.subvol);
-    let fs =
-        Rc::new(open_oci_snapshot_cowfs(client, &oci_ref.repo, &oci_ref.reference, cfg).await?);
+    let fs = Rc::new(
+        open_oci_snapshot_cowfs_with_options(
+            client,
+            &oci_ref.repo,
+            &oci_ref.reference,
+            cfg,
+            oci_trust.trust.as_ref(),
+            oci_trust.allow_unsigned_dev,
+            OciPullOptions {
+                allow_public_unencrypted: opts.public_unencrypted && opts.ro,
+                ..OciPullOptions::default()
+            },
+        )
+        .await?,
+    );
     let device: Rc<dyn vfs::vblk::VolumeDevice> =
         Rc::new(cowfs::CowFsVolumeDevice::from_mounted(fs.clone()).with_source(source.to_string()));
     let name = vblk.attach(device.clone());

@@ -1686,7 +1686,7 @@ impl LineEditor {
             (end_col - 1) / cols
         };
         let (cursor_row, target_col) =
-            if cursor_col == end_col && end_col > 0 && end_col % cols == 0 {
+            if cursor_col == end_col && end_col > 0 && end_col.is_multiple_of(cols) {
                 (end_row, cols)
             } else {
                 (cursor_col / cols, (cursor_col % cols) + 1)

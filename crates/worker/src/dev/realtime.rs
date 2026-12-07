@@ -6,7 +6,16 @@
 //!
 //! The app is the site's: REALTIME_APP_ID and the secret REALTIME_APP_TOKEN. Without them, a
 //! recording is only recorded.
+//!
+//! All audio frames forwarded through Cloudflare Realtime are end-to-end encrypted by browsers
+//! using RFC 9605 SFrame cipher suite `0x0005` (`AES_256_GCM_SHA512_128`) via
+//! `RTCRtpScriptTransform`. `audio/red` (RFC 2198 redundancy) is stripped from offers and answers
+//! as defense-in-depth alongside browser `transceiver.setCodecPreferences(...)`. Note that RTP
+//! header extensions such as `urn:ietf:params:rtp-hdrext:ssrc-audio-level` (RFC 6464) remain
+//! hop-by-hop DTLS-SRTP protected and visible to the SFU for optional audio-level/VAD routing,
+//! while encoded Opus payloads and SFrame keys are never accessible to the SFU.
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use worker::*;
 
 /// Realtime's API.
@@ -93,6 +102,98 @@ pub async fn session(env: &Env) -> std::result::Result<String, String> {
         .ok_or_else(|| "Realtime made no session".into())
 }
 
+/// Strip `audio/red` (RFC 2198 redundancy) payload types and their associated `rtpmap`, `fmtp`,
+/// and `rtcp-fb` attributes from every `m=audio` section of an SDP offer or answer.
+///
+/// Fails closed if an `m=audio` section offers only `audio/red` codecs.
+pub fn strip_audio_red_sdp(sdp: &str) -> std::result::Result<String, String> {
+    let eol = if sdp.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_eol = sdp.ends_with('\n');
+    let mut lines: Vec<&str> = sdp.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    if trailing_eol && lines.last().is_some_and(|l| l.is_empty()) {
+        lines.pop();
+    }
+
+    let mut sections: Vec<(bool, Vec<&str>)> = Vec::new();
+    let mut cur_audio = false;
+    let mut cur_lines: Vec<&str> = Vec::new();
+    for line in lines {
+        if line.starts_with("m=") {
+            sections.push((cur_audio, cur_lines));
+            cur_audio = line.starts_with("m=audio ");
+            cur_lines = vec![line];
+        } else {
+            cur_lines.push(line);
+        }
+    }
+    sections.push((cur_audio, cur_lines));
+
+    let mut out: Vec<String> = Vec::new();
+    for (is_audio, sec_lines) in sections {
+        if !is_audio {
+            out.extend(sec_lines.into_iter().map(str::to_string));
+            continue;
+        }
+        let mut red_pts: HashSet<&str> = HashSet::new();
+        for line in &sec_lines {
+            if let Some(rest) = line.strip_prefix("a=rtpmap:") {
+                let mut parts = rest.split_whitespace();
+                if let (Some(pt), Some(codec)) = (parts.next(), parts.next())
+                    && !pt.is_empty()
+                    && pt.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let name = codec.split('/').next().unwrap_or_default();
+                    if name.eq_ignore_ascii_case("red") {
+                        red_pts.insert(pt);
+                    }
+                }
+            }
+        }
+        if red_pts.is_empty() {
+            out.extend(sec_lines.into_iter().map(str::to_string));
+            continue;
+        }
+        for (idx, line) in sec_lines.iter().enumerate() {
+            if idx == 0 {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 4 {
+                    let kept: Vec<&str> = parts[3..]
+                        .iter()
+                        .copied()
+                        .filter(|pt| !red_pts.contains(pt))
+                        .collect();
+                    if kept.is_empty() {
+                        return Err(
+                            "SDP audio media section contains only audio/red codecs".to_string()
+                        );
+                    }
+                    let mut rebuilt = Vec::with_capacity(3 + kept.len());
+                    rebuilt.extend_from_slice(&parts[..3]);
+                    rebuilt.extend(kept);
+                    out.push(rebuilt.join(" "));
+                } else {
+                    out.push((*line).to_string());
+                }
+                continue;
+            }
+            let attr_pt = line
+                .strip_prefix("a=rtpmap:")
+                .or_else(|| line.strip_prefix("a=fmtp:"))
+                .or_else(|| line.strip_prefix("a=rtcp-fb:"))
+                .and_then(|rest| rest.split_whitespace().next());
+            if attr_pt.is_some_and(|pt| red_pts.contains(pt)) {
+                continue;
+            }
+            out.push((*line).to_string());
+        }
+    }
+    let mut joined = out.join(eol);
+    if trailing_eol {
+        joined.push_str(eol);
+    }
+    Ok(joined)
+}
+
 /// Send the track a page offers (`sdp`, its transceiver `mid`) as a new session's `voice`: the
 /// session, and Realtime's answer.
 pub async fn publish(
@@ -100,9 +201,10 @@ pub async fn publish(
     sdp: &str,
     mid: &str,
 ) -> std::result::Result<(String, String), String> {
+    let clean_offer = strip_audio_red_sdp(sdp)?;
     let session = session(env).await?;
     let tracks = json!({
-        "sessionDescription": { "type": "offer", "sdp": sdp },
+        "sessionDescription": { "type": "offer", "sdp": clean_offer },
         "tracks": [{ "location": "local", "mid": mid, "trackName": TRACK }],
     });
     let answered = realtime(
@@ -112,10 +214,10 @@ pub async fn publish(
         Some(tracks),
     )
     .await?;
-    let sdp = answered["sessionDescription"]["sdp"]
+    let raw_sdp = answered["sessionDescription"]["sdp"]
         .as_str()
-        .ok_or("Realtime gave no answer")?
-        .to_string();
+        .ok_or("Realtime gave no answer")?;
+    let sdp = strip_audio_red_sdp(raw_sdp)?;
     Ok((session, sdp))
 }
 
@@ -137,21 +239,64 @@ pub async fn pull(
         Some(tracks),
     )
     .await?;
-    let sdp = offered["sessionDescription"]["sdp"]
+    let raw_sdp = offered["sessionDescription"]["sdp"]
         .as_str()
-        .ok_or("Realtime offered nothing")?
-        .to_string();
+        .ok_or("Realtime offered nothing")?;
+    let sdp = strip_audio_red_sdp(raw_sdp)?;
     Ok((session, sdp))
 }
 
 /// A listener's answer to what Realtime offered for `session`.
 pub async fn answer(env: &Env, session: &str, sdp: &str) -> std::result::Result<(), String> {
+    let clean_answer = strip_audio_red_sdp(sdp)?;
     realtime(
         env,
         Method::Put,
         &format!("sessions/{session}/renegotiate"),
-        Some(json!({ "sessionDescription": { "type": "answer", "sdp": sdp } })),
+        Some(json!({ "sessionDescription": { "type": "answer", "sdp": clean_answer } })),
     )
     .await
     .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_audio_red_sdp;
+
+    #[test]
+    fn strip_audio_red_removes_red_from_audio_only_and_preserves_opus_and_audio_level() {
+        let sdp = concat!(
+            "v=0\r\n",
+            "o=- 1 2 IN IP4 127.0.0.1\r\n",
+            "s=-\r\n",
+            "m=audio 9 UDP/TLS/RTP/SAVPF 111 63 9 126\r\n",
+            "a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n",
+            "a=rtpmap:111 opus/48000/2\r\n",
+            "a=fmtp:111 minptime=10;useinbandfec=1\r\n",
+            "a=rtpmap:63 red/48000/2\r\n",
+            "a=fmtp:63 111/111\r\n",
+            "a=rtcp-fb:63 transport-cc\r\n",
+            "a=rtpmap:9 G722/8000\r\n",
+            "a=rtpmap:126 telephone-event/8000\r\n",
+            "m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n",
+            "a=rtpmap:96 VP8/90000\r\n",
+            "a=rtpmap:97 red/90000\r\n",
+        );
+        let stripped = strip_audio_red_sdp(sdp).unwrap();
+        assert!(stripped.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111 9 126\r\n"));
+        assert!(!stripped.contains("a=rtpmap:63"));
+        assert!(!stripped.contains("a=fmtp:63"));
+        assert!(!stripped.contains("a=rtcp-fb:63"));
+        assert!(stripped.contains("a=rtpmap:111 opus/48000/2\r\n"));
+        assert!(stripped.contains("a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level\r\n"));
+        // Video section untouched.
+        assert!(stripped.contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97\r\n"));
+        assert!(stripped.contains("a=rtpmap:97 red/90000\r\n"));
+    }
+
+    #[test]
+    fn strip_audio_red_rejects_audio_section_with_only_red() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 63\r\na=rtpmap:63 RED/48000/2\r\n";
+        assert!(strip_audio_red_sdp(sdp).is_err());
+    }
 }

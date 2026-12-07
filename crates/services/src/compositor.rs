@@ -12,6 +12,7 @@ const MAX_PENDING_PER_UID: usize = 4;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_APP_ID_LEN: usize = 64;
 const MAX_SEAT_ID_LEN: usize = 64;
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum Output {
     Display(DisplayCmd),
@@ -1558,7 +1559,14 @@ impl CompositorCore {
                             MediaControlOp::CaptureMicAnswer {
                                 stream_id,
                                 answer_sdp,
-                            } => valid_stream(stream_id) && valid_sdp(answer_sdp),
+                                stream_instance_id,
+                            } => {
+                                let valid_instance = stream_instance_id.len() == 32
+                                    && stream_instance_id
+                                        .bytes()
+                                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+                                valid_stream(stream_id) && valid_sdp(answer_sdp) && valid_instance
+                            }
                         };
                         if !ok_args {
                             return Err(Errno::EINVAL);
@@ -2782,6 +2790,70 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 }
                 Ok(())
             }
+            AccountPortalAction::CreateSaKey {
+                org_slug,
+                sa_id,
+                label,
+                ..
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(sa_id, 128, false)?;
+                if let Some(l) = label {
+                    validate_portal_str(l, 128, true)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::FinalizeSaKey {
+                key_request_id,
+                kid,
+                error,
+                ..
+            } => {
+                validate_portal_str(key_request_id, 128, false)?;
+                validate_portal_str(kid, 128, false)?;
+                if let Some(err) = error {
+                    validate_portal_str(err, 512, true)?;
+                }
+                Ok(())
+            }
+            AccountPortalAction::VaultAction {
+                op,
+                password,
+                new_password,
+                recovery_key,
+                username,
+                user_id,
+                ..
+            } => {
+                if !matches!(
+                    op.as_str(),
+                    "unlock"
+                        | "lock"
+                        | "set_strict_volatile"
+                        | "enroll_vault"
+                        | "change_password"
+                        | "recover"
+                        | "rotate_identity"
+                ) {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(p) = password {
+                    validate_portal_str(p, 512, true)?;
+                }
+                if let Some(np) = new_password {
+                    validate_portal_str(np, 512, true)?;
+                }
+                if let Some(rk) = recovery_key {
+                    validate_portal_str(rk, 512, true)?;
+                }
+                if let Some(u) = username {
+                    validate_portal_str(u, 128, true)?;
+                }
+                if let Some(uid) = user_id {
+                    validate_portal_str(uid, 128, true)?;
+                }
+                Ok(())
+            }
         },
         PortalRequest::Desktop { action } => match action {
             DesktopPortalAction::GetPreferences {} | DesktopPortalAction::SetFullscreen { .. } => {
@@ -2817,6 +2889,15 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 if let Some(u) = cloud.cloud_user.as_deref() {
                     validate_portal_str(u, 128, true)?;
                 }
+                if let Some(uid) = cloud.user_id.as_deref() {
+                    validate_portal_str(uid, 128, true)?;
+                }
+                if let Some(err) = cloud.vault_status_error.as_deref() {
+                    validate_portal_str(err, 512, true)?;
+                }
+                if let Some(code) = cloud.vault_status_code.as_deref() {
+                    validate_portal_str(code, 128, true)?;
+                }
                 if cloud.attached_devices.len() > 32 {
                     return Err(Errno::E2BIG);
                 }
@@ -2832,6 +2913,18 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 if let Some(n) = notice.as_deref() {
                     validate_portal_str(n, 512, true)?;
                 }
+                Ok(())
+            }
+            AccountPortalOutcome::SaKeyGenerated {
+                key_request_id,
+                kid,
+                public_jwk_json,
+                kem_public_key_b64,
+            } => {
+                validate_portal_str(key_request_id, 128, false)?;
+                validate_portal_str(kid, 128, false)?;
+                validate_portal_str(public_jwk_json, 8192, false)?;
+                validate_portal_str(kem_public_key_b64, 4096, false)?;
                 Ok(())
             }
             AccountPortalOutcome::Canceled { .. } => Ok(()),
@@ -2871,7 +2964,8 @@ fn validate_mount_consent_action(action: &MountConsentAction) -> Result<()> {
         MountConsentAction::RegisterShare {
             address, password, ..
         } => {
-            check_field(address, 128, false)?;
+            // Pinned `osfs:<36-uuid>.<96-sha384-hex>` addresses are 138 bytes (#867).
+            check_field(address, 256, false)?;
             check_field(password, 256, true)
         }
     }
@@ -3192,7 +3286,7 @@ mod tests {
             kind: if doc {
                 SurfaceKind::Document(DocumentSource {
                     bundle_path: SAMPLE_BUNDLE.into(),
-                    expected_sha256: sha256_hex(RAW),
+                    expected_sha384: sha384_hex(RAW),
                 })
             } else {
                 SurfaceKind::Pixel
@@ -3389,7 +3483,7 @@ mod tests {
         s.hello(2);
         let mut spec = spec(true);
         if let SurfaceKind::Document(src) = &mut spec.kind {
-            src.expected_sha256 = sha256_hex(b"other");
+            src.expected_sha384 = sha384_hex(b"other");
         }
         assert_eq!(s.req(2, ClientReq::CreateSurface { spec }), Err(Errno::EIO));
         assert!(s.host.surfaces.borrow().is_empty());
@@ -4208,7 +4302,7 @@ mod tests {
                 bundle_path: builtin_window_bundle(app_id)
                     .expect("known builtin app_id")
                     .into(),
-                expected_sha256: sha256_hex(RAW),
+                expected_sha384: sha384_hex(RAW),
             }),
             title: title.into(),
             app_id: Some(app_id.into()),
@@ -5515,7 +5609,7 @@ mod tests {
                         app_id: None,
                         kind: SurfaceKind::Document(DocumentSource {
                             bundle_path: "/usr/share/gui//settings/./settings.json".into(),
-                            expected_sha256: sha256_hex(b"doc"),
+                            expected_sha384: sha384_hex(b"doc"),
                         }),
                         ..spec(true)
                     },

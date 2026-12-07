@@ -22,11 +22,13 @@ os-cluster-state = { path = "../cluster-state" }
 os-core = { path = "../core" }
 os-cowfs = { path = "../cowfs" }
 os-nbd = { path = "../os-nbd" }
+pqc-auth = { path = "../pqc-auth", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "io-util", "signal", "macros"] }
 vfs = { package = "os-vfs", path = "../vfs" }
+zeroize = { version = "1.9", features = ["derive"] }
 
 [dev-dependencies]
 cowtree = { package = "os-cowtree", path = "../cowtree", features = ["test-store"] }

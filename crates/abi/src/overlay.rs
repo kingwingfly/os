@@ -18,8 +18,16 @@ pub const OVERLAY_VERSION: u32 = NETWORK_VERSION;
 pub const TUN_DEV_PATH: &str = "/dev/net/tun";
 pub const TUN_RDEV: &str = "net:tun";
 
-/// Negotiable L3 TUN MTU bounds (RFC 8200 minimum 1280, WireGuard/overlay default 1420, Ethernet 1500).
+/// Negotiable inner L3 TUN MTU bounds (RFC 8200 §5 IPv6 minimum 1280, WireGuard/overlay default
+/// 1420, Ethernet 1500). Worst-case Pure-PQC `[0x02]` encapsulation adds
+/// `OVERLAY_PQC_MTU_OVERHEAD = 288` B, yielding outer wire frames of `1568..=1788` B (default
+/// `1708` B), all strictly within `OVERLAY_OUTER_WIRE_MAX_BYTES = 2048` B carried by
+/// `OverlayRelay` WebSocket and WebRTC DataChannel SCTP (WebTransport datagrams dynamically inspect
+/// `maxDatagramSize` and fall back to WS whenever a wire frame exceeds QUIC datagram PMTU).
 pub const TUN_MIN_MTU: u16 = 1280;
+/// Minimum valid inner TUN MTU for Pure-PQC overlays: strictly equals [`TUN_MIN_MTU`] (`1280` B)
+/// so every dual-stack overlay TUN honors RFC 8200 §5's mandatory 1,280-byte IPv6 minimum link MTU.
+pub const TUN_PQC_MIN_INNER_MTU: u16 = TUN_MIN_MTU;
 pub const TUN_DEFAULT_MTU: u16 = 1420;
 pub const TUN_MAX_MTU: u16 = 1500;
 
@@ -36,11 +44,65 @@ pub const OVERLAY_DEFAULT_LEASE_TTL_SECS: u64 = 60;
 pub const OVERLAY_MAX_NETWORKS: usize = 8;
 pub const OVERLAY_MAX_PEER_CIDRS: usize = 16;
 
-/// Binary WebSocket / WebTransport / DataChannel frame tag for raw L3 IPv4/IPv6 packets.
+/// Legacy plaintext L3 frame tag (`0x01`) — REJECTED by Wave D Pure-PQC overlay relay & peers.
 pub const OVERLAY_FRAME_L3_PACKET: u8 = 0x01;
 
-/// Maximum serialized byte size of a WebRTC `Signal` frame (16 KiB).
-pub const OVERLAY_SIGNAL_MAX_BYTES: usize = 16 * 1024;
+/// Wave D encrypted Pure-PQC relay envelope tag (`0x02`):
+/// `[0x02][src_id_len: u8][src_id][dst_id_len: u8][dst_id][pqc_tunnel_datagram]`.
+pub const OVERLAY_FRAME_PQC_DATAGRAM: u8 = 0x02;
+
+/// Canonical `pqc-tunnel` prologue `channel_kind` for Tenant L3 Overlay tunnels.
+pub const OVERLAY_PROLOGUE_CHANNEL_KIND: &str = "overlay";
+
+/// `pqc-tunnel` per-frame encryption overhead in bytes (`13`-byte header + `16`-byte AES-256-GCM tag).
+pub const OVERLAY_PQC_FRAME_OVERHEAD: u16 = 29;
+
+/// Maximum single endpoint ID length carried inside an `[0x02]` relay envelope (bytes).
+pub const OVERLAY_ENDPOINT_ID_MAX_LEN: usize = 128;
+
+/// Exact worst-case `[0x02]` envelope header budget in bytes:
+/// `[0x02: 1][src_id_len: 1][src_id: <= 128][dst_id_len: 1][dst_id: <= 128] = 259` B.
+pub const OVERLAY_PQC_ENVELOPE_HEADER_BUDGET: u16 =
+    1 + 1 + (OVERLAY_ENDPOINT_ID_MAX_LEN as u16) + 1 + (OVERLAY_ENDPOINT_ID_MAX_LEN as u16);
+
+/// Exact worst-case total inner-MTU overhead for Pure-PQC overlay datagrams
+/// (`259` B max `[0x02]` envelope header + `29` B `pqc-tunnel` AEAD overhead = `288` B).
+pub const OVERLAY_PQC_MTU_OVERHEAD: u16 =
+    OVERLAY_PQC_ENVELOPE_HEADER_BUDGET + OVERLAY_PQC_FRAME_OVERHEAD;
+
+/// Hard byte ceiling on a single `[0x02]` binary frame accepted by `OverlayRelay` DO
+/// (comfortably covers `TUN_MAX_MTU` + piggybacked 49B `ClientFinished` + worst-case 288B
+/// envelope/AEAD overhead = `1837` B, as well as 1568B ML-KEM-1024 PCS `RekeyInit`/`RekeyResp`
+/// + 288B overhead = `1856` B).
+pub const OVERLAY_MAX_PQC_DATAGRAM_BYTES: usize = 2048;
+
+/// Authoritative outer wire envelope ceiling (bytes) guaranteed by reliable overlay carriers
+/// (`OverlayRelay` WebSocket and WebRTC DataChannel SCTP).
+pub const OVERLAY_OUTER_WIRE_MAX_BYTES: usize = OVERLAY_MAX_PQC_DATAGRAM_BYTES;
+
+/// Minimum outer carrier wire MTU (bytes) required to encapsulate a full RFC 8200 §5 1,280-byte
+/// IPv6 packet inside a worst-case `[0x02]` Pure-PQC envelope (`1280 + 288 = 1568` B).
+pub const OVERLAY_MIN_OUTER_WIRE_MTU: u16 = TUN_MIN_MTU + OVERLAY_PQC_MTU_OVERHEAD;
+
+const _: () = assert!(OVERLAY_MIN_OUTER_WIRE_MTU == 1568);
+const _: () = assert!((OVERLAY_MIN_OUTER_WIRE_MTU as usize) <= OVERLAY_OUTER_WIRE_MAX_BYTES);
+const _: () = assert!(
+    (TUN_MAX_MTU as usize) + (OVERLAY_PQC_MTU_OVERHEAD as usize) + 49
+        <= OVERLAY_OUTER_WIRE_MAX_BYTES
+);
+const _: () = assert!(1568 + (OVERLAY_PQC_MTU_OVERHEAD as usize) <= OVERLAY_OUTER_WIRE_MAX_BYTES);
+
+/// Canonical FIPS 204 ML-DSA-87 encoded public key length (bytes).
+pub const OVERLAY_ML_DSA_87_PUBLIC_KEY_LEN: usize = 2592;
+
+/// Canonical SHA-384 identity key ID length (bytes; 96 lowercase hex chars).
+pub const OVERLAY_KEY_ID_LEN: usize = 48;
+
+/// Fresh per-session `relay_session_nonce` length (bytes; 43-char unpadded base64url).
+pub const OVERLAY_SESSION_NONCE_LEN: usize = 32;
+
+/// Maximum serialized byte size of a `Signal` frame (32 KiB, accommodating PQC handshake flights).
+pub const OVERLAY_SIGNAL_MAX_BYTES: usize = 32 * 1024;
 
 /// Single-use WebSocket upgrade ticket TTL (seconds).
 pub const OVERLAY_TICKET_TTL_SECS: u64 = 30;
@@ -865,11 +927,26 @@ pub struct OverlayDetachRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub endpoint_id: String,
-    pub ip: String,
+    /// Peer's leased IPv4 address, present **only** when IPv4 is mutually permitted between this
+    /// peer and the recipient endpoint's `allowed_peer_cidrs` policy (omitted / `None` otherwise
+    /// so receivers strictly drop rogue IPv4 packets even under an unrestricted local policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    /// Peer's leased IPv6 address, present **only** when IPv6 is mutually permitted between this
+    /// peer and the recipient endpoint's `allowed_peer_cidrs` policy (omitted / `None` otherwise).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ipv6: Option<String>,
     pub host_kind: String,
     pub mtu: u16,
+    /// Peer's 2592-byte ML-DSA-87 public key encoded as canonical unpadded base64url.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ml_dsa_87_pk_b64: Option<String>,
+    /// 96-hex-character `SHA-384(ml_dsa_87_pk)` identity key identifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id_hex: Option<String>,
+    /// Fresh per-session 32-byte relay session nonce (unpadded base64url).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_session_nonce: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -892,6 +969,9 @@ pub struct OverlayStats {
 pub enum OverlayClientFrame {
     Hello {
         versions: Vec<u32>,
+        /// Client's 2592-byte ML-DSA-87 public key (canonical unpadded base64url).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ml_dsa_87_pk_b64: Option<String>,
     },
     Signal {
         to_endpoint_id: String,
@@ -917,6 +997,15 @@ pub enum OverlayServerFrame {
         gateway: String,
         mtu: u16,
         lease_id: u64,
+        /// Fresh per-session 32-byte relay session nonce (unpadded base64url) bound into
+        /// `pqc_tunnel::build_prologue("overlay", ...)`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay_session_nonce: Option<String>,
+        /// Authoritative effective credential `allowed_peer_cidrs` policy propagated from the
+        /// server-verified relay ticket (empty = full tenant subnet; non-empty = strict
+        /// per-IP-family egress destination AND ingress source allowlist).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_peer_cidrs: Vec<String>,
         peers: Vec<PeerInfo>,
     },
     PeerJoined(PeerInfo),
@@ -943,10 +1032,193 @@ pub enum OverlayServerFrame {
     Error {
         errno: Errno,
         message: String,
+        /// Target peer endpoint ID when this error pertains to a peer-directed signal or datagram
+        /// (e.g. `EAGAIN` rate-limit rejection so clients target the exact peer instead of guessing).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to_endpoint_id: Option<String>,
+        /// Signal payload type (e.g. `"pqc_hello"`, `"pqc_server_hello"`, `"pqc_client_finished"`,
+        /// `"offer"`, `"candidate"`) when this error pertains to an `OverlayClientFrame::Signal`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal_kind: Option<String>,
     },
 }
 
-/// Encode a raw L3 IPv4/IPv6 packet into an overlay binary datagram (`[0x01][pkt]`).
+impl OverlayServerFrame {
+    /// Construct a general `OverlayServerFrame::Error` without peer/signal metadata.
+    pub fn error(errno: Errno, message: impl Into<String>) -> Self {
+        Self::Error {
+            errno,
+            message: message.into(),
+            to_endpoint_id: None,
+            signal_kind: None,
+        }
+    }
+}
+
+/// Canonical `channel_id` bound into `pqc_tunnel::build_prologue("overlay", ...)` across both
+/// browser and native peers (`"{tenant}/{network}"`).
+pub fn overlay_channel_id(tenant: &str, network: &str) -> String {
+    format!("{tenant}/{network}")
+}
+
+/// Validate an endpoint ID carried inside an `[0x02]` relay envelope.
+pub fn valid_overlay_envelope_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= OVERLAY_ENDPOINT_ID_MAX_LEN
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'@' | b'-'))
+}
+
+/// Compute the exact inner TUN MTU ceiling guaranteeing that an encrypted `[0x02]` envelope
+/// fits within `min(outer_wire_mtu, OVERLAY_OUTER_WIRE_MAX_BYTES)` even for worst-case
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN` (`128` B) source and destination endpoint IDs
+/// (`1 + 1 + 128 + 1 + 128 + 29 = 288` B overhead).
+///
+/// NEVER reports an inner MTU above `outer_wire_mtu.saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)`
+/// (returns `0` if `local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_wire_mtu <= 288`).
+pub fn effective_pqc_inner_mtu(outer_wire_mtu: u16, local_id_len: usize) -> u16 {
+    if local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
+        return 0;
+    }
+    let clamped_outer = outer_wire_mtu.min(OVERLAY_OUTER_WIRE_MAX_BYTES as u16);
+    clamped_outer
+        .saturating_sub(OVERLAY_PQC_MTU_OVERHEAD)
+        .min(TUN_MAX_MTU)
+}
+
+/// Checked variant of [`effective_pqc_inner_mtu`] returning `None` when `local_id_len` exceeds
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN` or `outer_wire_mtu` is below [`OVERLAY_MIN_OUTER_WIRE_MTU`]
+/// (`1280 + 288 = 1568` B), ensuring every valid dual-stack overlay link honors RFC 8200 §5's
+/// 1,280-byte IPv6 minimum inner MTU while fitting its exact 288-byte worst-case `[0x02]` envelope.
+pub fn checked_pqc_inner_mtu(outer_wire_mtu: u16, local_id_len: usize) -> Option<u16> {
+    let inner = effective_pqc_inner_mtu(outer_wire_mtu, local_id_len);
+    (inner >= TUN_MIN_MTU).then_some(inner)
+}
+
+/// Derive the worst-case `[0x02]` outer wire envelope byte size for an inner L3 TUN MTU in
+/// `TUN_MIN_MTU..=TUN_MAX_MTU` (`1280..=1500`), returning `None` if `local_id_len` exceeds
+/// `OVERLAY_ENDPOINT_ID_MAX_LEN`, `inner_mtu` violates RFC 8200 §5 (`< 1280`) or exceeds
+/// `TUN_MAX_MTU` (`1500`), or `inner_mtu + 288 > OVERLAY_OUTER_WIRE_MAX_BYTES` (`2048`).
+pub fn pqc_outer_wire_mtu_for_inner(inner_mtu: u16, local_id_len: usize) -> Option<u16> {
+    if local_id_len > OVERLAY_ENDPOINT_ID_MAX_LEN || !(TUN_MIN_MTU..=TUN_MAX_MTU).contains(&inner_mtu)
+    {
+        return None;
+    }
+    let outer = inner_mtu.checked_add(OVERLAY_PQC_MTU_OVERHEAD)?;
+    (usize::from(outer) <= OVERLAY_OUTER_WIRE_MAX_BYTES).then_some(outer)
+}
+
+/// Negotiate the effective inner L3 TUN MTU from a requested/authorized inner MTU (`1280..=1500`)
+/// and a carrier's outer wire ceiling (default [`OVERLAY_OUTER_WIRE_MAX_BYTES`] = `2048` B).
+///
+/// Guarantees BOTH invariants simultaneously:
+/// - RFC 8200 §5: `1280 <= inner_mtu <= 1500` (rejects `None` if `< 1280` or `> 1500`, or if
+///   `carrier_outer_wire_max < 1568`).
+/// - Exact 288-byte worst-case envelope budget: `inner_mtu + 288 <= min(carrier_outer_wire_max, 2048)`.
+pub fn negotiated_pqc_inner_mtu(
+    requested_inner_mtu: u16,
+    carrier_outer_wire_max: u16,
+    local_id_len: usize,
+) -> Option<u16> {
+    if !(TUN_MIN_MTU..=TUN_MAX_MTU).contains(&requested_inner_mtu) {
+        return None;
+    }
+    let carrier_inner_cap = checked_pqc_inner_mtu(carrier_outer_wire_max, local_id_len)?;
+    let inner = requested_inner_mtu.min(carrier_inner_cap);
+    (inner >= TUN_MIN_MTU).then_some(inner)
+}
+
+/// Decoded Wave D Pure-PQC overlay binary envelope (`[0x02]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OverlayPqcEnvelope<'a> {
+    pub src_id: &'a str,
+    pub dst_id: &'a str,
+    pub payload: &'a [u8],
+}
+
+/// Encode an encrypted `pqc-tunnel` datagram into the canonical `[0x02]` overlay envelope:
+/// `[0x02][src_id_len: u8][src_id][dst_id_len: u8][dst_id][pqc_tunnel_datagram]`.
+pub fn encode_overlay_pqc_envelope(
+    src_id: &str,
+    dst_id: &str,
+    payload: &[u8],
+) -> Result<Vec<u8>, DropReason> {
+    if !valid_overlay_envelope_id(src_id) || !valid_overlay_envelope_id(dst_id) {
+        return Err(DropReason::MalformedHeader);
+    }
+    if src_id == dst_id {
+        return Err(DropReason::SelfLoop);
+    }
+    if payload.is_empty() {
+        return Err(DropReason::MalformedHeader);
+    }
+    let total = 3usize
+        .checked_add(src_id.len())
+        .and_then(|n| n.checked_add(dst_id.len()))
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or(DropReason::ExceedsMtu)?;
+    if total > OVERLAY_MAX_PQC_DATAGRAM_BYTES {
+        return Err(DropReason::ExceedsMtu);
+    }
+    let mut out = Vec::with_capacity(total);
+    out.push(OVERLAY_FRAME_PQC_DATAGRAM);
+    out.push(src_id.len() as u8);
+    out.extend_from_slice(src_id.as_bytes());
+    out.push(dst_id.len() as u8);
+    out.extend_from_slice(dst_id.as_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Decode and strictly validate a Wave D `[0x02]` encrypted overlay envelope.
+///
+/// Explicitly rejects legacy plaintext `[0x01]` frames (zero backwards compatibility).
+pub fn decode_overlay_pqc_envelope(frame: &[u8]) -> Result<OverlayPqcEnvelope<'_>, DropReason> {
+    if frame.len() > OVERLAY_MAX_PQC_DATAGRAM_BYTES {
+        return Err(DropReason::ExceedsMtu);
+    }
+    if frame.len() < 4 || frame[0] != OVERLAY_FRAME_PQC_DATAGRAM {
+        return Err(DropReason::MalformedHeader);
+    }
+    let src_len = frame[1] as usize;
+    if src_len == 0 || src_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
+        return Err(DropReason::MalformedHeader);
+    }
+    let dst_len_pos = 2 + src_len;
+    if dst_len_pos >= frame.len() {
+        return Err(DropReason::MalformedHeader);
+    }
+    let src_id =
+        std::str::from_utf8(&frame[2..dst_len_pos]).map_err(|_| DropReason::MalformedHeader)?;
+    if !valid_overlay_envelope_id(src_id) {
+        return Err(DropReason::MalformedHeader);
+    }
+    let dst_len = frame[dst_len_pos] as usize;
+    if dst_len == 0 || dst_len > OVERLAY_ENDPOINT_ID_MAX_LEN {
+        return Err(DropReason::MalformedHeader);
+    }
+    let payload_pos = dst_len_pos + 1 + dst_len;
+    if payload_pos >= frame.len() {
+        return Err(DropReason::MalformedHeader);
+    }
+    let dst_id = std::str::from_utf8(&frame[dst_len_pos + 1..payload_pos])
+        .map_err(|_| DropReason::MalformedHeader)?;
+    if !valid_overlay_envelope_id(dst_id) {
+        return Err(DropReason::MalformedHeader);
+    }
+    Ok(OverlayPqcEnvelope {
+        src_id,
+        dst_id,
+        payload: &frame[payload_pos..],
+    })
+}
+
+/// Encode a legacy raw L3 IPv4/IPv6 packet (`[0x01][pkt]`).
+/// Retained only for negative rejection tests; Wave D relays and peers reject `0x01`.
+#[deprecated(note = "legacy plaintext 0x01 framing is rejected; use encode_overlay_pqc_envelope")]
 pub fn encode_overlay_l3_frame(pkt: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + pkt.len());
     out.push(OVERLAY_FRAME_L3_PACKET);
@@ -954,12 +1226,10 @@ pub fn encode_overlay_l3_frame(pkt: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Decode an overlay binary datagram (`[0x01][pkt]`) returning the raw L3 packet slice.
-pub fn decode_overlay_l3_frame(frame: &[u8]) -> Result<&[u8], DropReason> {
-    if frame.len() < 2 || frame[0] != OVERLAY_FRAME_L3_PACKET {
-        return Err(DropReason::MalformedHeader);
-    }
-    Ok(&frame[1..])
+/// Legacy plaintext `[0x01]` decoder — always rejects (`MalformedHeader`) under Wave D.
+#[deprecated(note = "legacy plaintext 0x01 framing is rejected; use decode_overlay_pqc_envelope")]
+pub fn decode_overlay_l3_frame(_frame: &[u8]) -> Result<&[u8], DropReason> {
+    Err(DropReason::MalformedHeader)
 }
 
 
@@ -1046,5 +1316,202 @@ mod tests {
         let parsed2 = parse_tun_set_iff_payload(&serde_json::to_vec(&j).unwrap()).unwrap();
         assert_eq!(parsed2.name, "tun%d");
         assert_eq!(parsed2.mtu, Some(1400));
+    }
+
+    #[test]
+    fn ov02_pqc_envelope_roundtrip_legacy_rejection_and_mtu_lowering() {
+        assert_eq!(OVERLAY_SIGNAL_MAX_BYTES, 32 * 1024);
+        assert_eq!(OVERLAY_PQC_FRAME_OVERHEAD, 29);
+
+        let payload = vec![0x10u8; 64];
+        let encoded = encode_overlay_pqc_envelope("ep_alpha", "ep_beta", &payload).unwrap();
+        assert_eq!(encoded[0], OVERLAY_FRAME_PQC_DATAGRAM);
+        assert_eq!(encoded[1], 8);
+        assert_eq!(&encoded[2..10], b"ep_alpha");
+        assert_eq!(encoded[10], 7);
+        assert_eq!(&encoded[11..18], b"ep_beta");
+        assert_eq!(&encoded[18..], payload.as_slice());
+
+        let decoded = decode_overlay_pqc_envelope(&encoded).unwrap();
+        assert_eq!(decoded.src_id, "ep_alpha");
+        assert_eq!(decoded.dst_id, "ep_beta");
+        assert_eq!(decoded.payload, payload.as_slice());
+
+        // Legacy plaintext [0x01] frame MUST fail closed!
+        let mut legacy = vec![OVERLAY_FRAME_L3_PACKET];
+        legacy.extend_from_slice(&[0x45; 20]);
+        assert_eq!(
+            decode_overlay_pqc_envelope(&legacy),
+            Err(DropReason::MalformedHeader)
+        );
+        #[allow(deprecated)]
+        {
+            assert_eq!(
+                decode_overlay_l3_frame(&legacy),
+                Err(DropReason::MalformedHeader)
+            );
+        }
+
+        // Self-loop, empty IDs, control characters, truncated frames, oversized frames rejected.
+        assert_eq!(
+            encode_overlay_pqc_envelope("ep_a", "ep_a", &payload),
+            Err(DropReason::SelfLoop)
+        );
+        assert_eq!(
+            encode_overlay_pqc_envelope("", "ep_b", &payload),
+            Err(DropReason::MalformedHeader)
+        );
+        assert_eq!(
+            encode_overlay_pqc_envelope("ep_a\n", "ep_b", &payload),
+            Err(DropReason::MalformedHeader)
+        );
+        assert_eq!(
+            decode_overlay_pqc_envelope(&[0x02, 4, b'e', b'p', b'_', b'a', 4, b'e', b'p', b'_', b'b']),
+            Err(DropReason::MalformedHeader)
+        );
+        assert_eq!(
+            decode_overlay_pqc_envelope(&vec![0x02; OVERLAY_MAX_PQC_DATAGRAM_BYTES + 1]),
+            Err(DropReason::ExceedsMtu)
+        );
+
+        // Exact worst-case envelope overhead (`1 + 1 + 128 + 1 + 128 + 29 = 288` B) AND RFC 8200 §5
+        // IPv6 minimum inner MTU (`1280` B) over `OVERLAY_OUTER_WIRE_MAX_BYTES = 2048` B!
+        assert_eq!(OVERLAY_PQC_ENVELOPE_HEADER_BUDGET, 259);
+        assert_eq!(OVERLAY_PQC_MTU_OVERHEAD, 288);
+        assert_eq!(OVERLAY_OUTER_WIRE_MAX_BYTES, 2048);
+        assert_eq!(OVERLAY_MIN_OUTER_WIRE_MTU, 1568);
+        assert_eq!(TUN_PQC_MIN_INNER_MTU, 1280);
+        assert_eq!(effective_pqc_inner_mtu(1568, 128), 1280);
+        assert_eq!(effective_pqc_inner_mtu(1708, 27), 1420);
+        assert_eq!(effective_pqc_inner_mtu(1788, 128), 1500);
+        assert_eq!(effective_pqc_inner_mtu(2048, 128), 1500);
+        assert_eq!(effective_pqc_inner_mtu(1420, 27), 1132);
+        assert_eq!(effective_pqc_inner_mtu(288, 27), 0);
+        assert_eq!(effective_pqc_inner_mtu(200, 27), 0);
+        assert_eq!(effective_pqc_inner_mtu(2048, OVERLAY_ENDPOINT_ID_MAX_LEN + 1), 0);
+
+        // `checked_pqc_inner_mtu` rejects any outer wire ceiling below `1280 + 288 = 1568` B!
+        assert_eq!(checked_pqc_inner_mtu(1420, 27), None);
+        assert_eq!(checked_pqc_inner_mtu(1567, 27), None);
+        assert_eq!(checked_pqc_inner_mtu(1568, 27), Some(1280));
+        assert_eq!(checked_pqc_inner_mtu(1708, 128), Some(1420));
+        assert_eq!(checked_pqc_inner_mtu(1788, 128), Some(1500));
+        assert_eq!(checked_pqc_inner_mtu(2048, 128), Some(1500));
+
+        // Inner MTU -> worst-case outer wire ceiling and carrier negotiation:
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1279, 27), None);
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1280, 128), Some(1568));
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1420, 128), Some(1708));
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1500, 128), Some(1788));
+        assert_eq!(pqc_outer_wire_mtu_for_inner(1501, 27), None);
+        assert_eq!(
+            pqc_outer_wire_mtu_for_inner(1420, OVERLAY_ENDPOINT_ID_MAX_LEN + 1),
+            None
+        );
+        assert_eq!(negotiated_pqc_inner_mtu(1279, 2048, 27), None);
+        assert_eq!(negotiated_pqc_inner_mtu(1501, 2048, 27), None);
+        assert_eq!(negotiated_pqc_inner_mtu(1280, 2048, 128), Some(1280));
+        assert_eq!(negotiated_pqc_inner_mtu(1420, 2048, 128), Some(1420));
+        assert_eq!(negotiated_pqc_inner_mtu(1500, 2048, 128), Some(1500));
+        assert_eq!(negotiated_pqc_inner_mtu(1420, 1600, 128), Some(1312));
+        assert_eq!(negotiated_pqc_inner_mtu(1420, 1567, 128), None);
+
+        // Prove every valid inner MTU (`1280..=1500`) carries a full 1280B IPv6 packet AND its
+        // worst-case 128B src + 128B dst + inner_mtu + 29B AEAD fits strictly <= derived outer wire
+        // ceiling AND <= OVERLAY_OUTER_WIRE_MAX_BYTES (2048 B)!
+        let max_src = "s".repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
+        let max_dst = "d".repeat(OVERLAY_ENDPOINT_ID_MAX_LEN);
+        for req_inner in [1280u16, 1360, 1420, 1500] {
+            let inner = negotiated_pqc_inner_mtu(
+                req_inner,
+                OVERLAY_OUTER_WIRE_MAX_BYTES as u16,
+                max_src.len(),
+            )
+            .expect("valid inner MTU must negotiate cleanly over 2048B carrier");
+            assert!(inner >= 1280, "must satisfy RFC 8200 §5 IPv6 min MTU");
+            let outer = pqc_outer_wire_mtu_for_inner(inner, max_src.len()).unwrap();
+            let sealed_len = usize::from(inner) + usize::from(OVERLAY_PQC_FRAME_OVERHEAD);
+            let env = encode_overlay_pqc_envelope(&max_src, &max_dst, &vec![0x10u8; sealed_len])
+                .expect("worst-case envelope must fit OVERLAY_OUTER_WIRE_MAX_BYTES");
+            assert_eq!(env.len(), usize::from(outer));
+            assert!(env.len() <= OVERLAY_OUTER_WIRE_MAX_BYTES);
+        }
+
+        // `PeerInfo` supports family-stripped advertisements (IPv4-only and IPv6-only mutual).
+        let v6_only_peer = PeerInfo {
+            endpoint_id: "ep_v6".into(),
+            ip: None,
+            ipv6: Some("fd50:6f73:1111:2222::3".into()),
+            host_kind: "native".into(),
+            mtu: 1420,
+            ml_dsa_87_pk_b64: None,
+            key_id_hex: None,
+            relay_session_nonce: None,
+        };
+        let encoded_p = serde_json::to_string(&v6_only_peer).unwrap();
+        assert!(!encoded_p.contains("\"ip\""));
+        assert_eq!(serde_json::from_str::<PeerInfo>(&encoded_p).unwrap(), v6_only_peer);
+
+        // `OverlayServerFrame::Error` keeps legacy JSON compatibility and round-trips M5 metadata.
+        let legacy_err: OverlayServerFrame =
+            serde_json::from_str(r#"{"kind":"error","errno":"EAGAIN","message":"slow down"}"#)
+                .unwrap();
+        assert_eq!(
+            legacy_err,
+            OverlayServerFrame::error(Errno::EAGAIN, "slow down")
+        );
+        let targeted_err = OverlayServerFrame::Error {
+            errno: Errno::EAGAIN,
+            message: "overlay signal rate limit exceeded".into(),
+            to_endpoint_id: Some("ep_beta".into()),
+            signal_kind: Some("pqc_hello".into()),
+        };
+        let encoded_err = serde_json::to_string(&targeted_err).unwrap();
+        assert_eq!(
+            serde_json::from_str::<OverlayServerFrame>(&encoded_err).unwrap(),
+            targeted_err
+        );
+
+        // `Welcome.allowed_peer_cidrs` defaults cleanly when omitted and round-trips when set.
+        let legacy_welcome = serde_json::json!({
+            "kind": "welcome",
+            "version": 1,
+            "tenant": "u1000",
+            "network": "default",
+            "endpoint_id": "ep_a",
+            "ip": "10.64.10.2",
+            "cidr": "10.64.10.0/24",
+            "gateway": "10.64.10.1",
+            "mtu": 1420,
+            "lease_id": 1,
+            "peers": []
+        });
+        let parsed_legacy: OverlayServerFrame = serde_json::from_value(legacy_welcome).unwrap();
+        let OverlayServerFrame::Welcome {
+            allowed_peer_cidrs, ..
+        } = parsed_legacy
+        else {
+            panic!("expected Welcome");
+        };
+        assert!(allowed_peer_cidrs.is_empty());
+
+        let policy_welcome = OverlayServerFrame::Welcome {
+            version: 1,
+            tenant: "u1000".into(),
+            network: "default".into(),
+            endpoint_id: "ep_a".into(),
+            ip: "10.64.10.2".into(),
+            cidr: "10.64.10.0/24".into(),
+            gateway: "10.64.10.1".into(),
+            mtu: 1420,
+            lease_id: 1,
+            relay_session_nonce: Some("abc".into()),
+            allowed_peer_cidrs: vec!["fd50:6f73:1111:2222::/64".into()],
+            peers: vec![],
+        };
+        let encoded_w = serde_json::to_string(&policy_welcome).unwrap();
+        let decoded_w: OverlayServerFrame = serde_json::from_str(&encoded_w).unwrap();
+        assert_eq!(decoded_w, policy_welcome);
+        assert_eq!(overlay_channel_id("u1000", "default"), "u1000/default");
     }
 }

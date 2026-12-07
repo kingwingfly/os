@@ -1,10 +1,10 @@
 use crate::Result;
 use os_image::{
     ABI, CHUNK_SIZE_DEFAULT, Composition, Entry, HOST_ADAPTER, IMAGE_VERSION, Image, Kind, LEVEL,
-    LoaderMeta, Node, PROTOCOL, RELEASE_VERSION, Range, ReleaseV2, SCHEMA, SIGNING_DOMAIN_IMAGE_V2,
-    SIGNING_DOMAIN_RELEASE_V2, Trust, chunk_digests, digest, hex,
+    LoaderMeta, Node, PROTOCOL, RELEASE_VERSION, Range, Release, SCHEMA, SIGNING_DOMAIN_IMAGE_V3,
+    SIGNING_DOMAIN_KERNEL_V3, SIGNING_DOMAIN_RELEASE_V3, Trust, chunk_digests, digest, hex,
 };
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha384};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -95,11 +95,11 @@ fn image(kind: Kind, name: &str, revision: &str, entries: Vec<Entry>) -> Image {
     }
 }
 fn blob(out: &Path, bytes: &[u8]) -> Result<Node> {
-    let sha256 = digest(bytes);
+    let sha384 = digest(bytes);
     let chunks = chunk_digests(bytes, CHUNK_SIZE_DEFAULT)?;
-    immutable(&out.join("blobs").join(&sha256), bytes)?;
+    immutable(&out.join("blobs").join(&sha384), bytes)?;
     Ok(Node::File {
-        sha256,
+        sha384,
         size: bytes.len() as u64,
         chunk_size: CHUNK_SIZE_DEFAULT,
         chunks,
@@ -268,7 +268,22 @@ fn initramfs(assets: &Path, out: &Path, name: &str) -> Result<Image> {
 /// Stage 1 first-boot `RootTemplate` image: deterministic `/etc`, `/var`, `/root`, `/home`
 /// defaults (including default local user `uid 1000` in `wheel` with passwordless `sudo`,
 /// Contract §2.1 & §2.15). Never overwrites an existing root volume.
+#[cfg(test)]
 fn root_template(out: &Path, name: &str) -> Result<Image> {
+    root_template_with_digests(
+        out,
+        name,
+        abi::boot::EMPTY_SHA384,
+        abi::boot::EMPTY_SHA384,
+    )
+}
+
+fn root_template_with_digests(
+    out: &Path,
+    name: &str,
+    kernel_sha384: &str,
+    initramfs_sha384: &str,
+) -> Result<Image> {
     let mut entries = vec![
         directory("/"),
         directory("/boot"),
@@ -302,12 +317,19 @@ fn root_template(out: &Path, name: &str) -> Result<Image> {
         directory_mode("/var/tmp", 0, 0, 0o1777),
     ];
     let loader_conf = abi::boot::default_loader_conf_text();
-    let local_bls = abi::boot::format_bls_entry(&abi::boot::default_local_bls_entry(None, "2.0.0-os"));
-    let kernel_desc = serde_json::to_string_pretty(&abi::boot::default_kernel_descriptor("2.0.0-os"))
-        .unwrap_or_default()
+    let local_bls = abi::boot::format_bls_entry(&abi::boot::default_local_bls_entry(None, "3.0.0-os"));
+    let kernel_desc = serde_json::to_string_pretty(&abi::boot::default_kernel_descriptor_with_digests(
+        "3.0.0-os",
+        kernel_sha384,
+        initramfs_sha384,
+    ))
+    .unwrap_or_default()
         + "\n";
-    let initrd_desc = serde_json::to_string_pretty(&abi::boot::default_initramfs_descriptor("2.0.0-os"))
-        .unwrap_or_default()
+    let initrd_desc = serde_json::to_string_pretty(&abi::boot::default_initramfs_descriptor_with_digest(
+        "3.0.0-os",
+        initramfs_sha384,
+    ))
+    .unwrap_or_default()
         + "\n";
     let fstab_text = abi::boot::default_fstab(None);
     let crypttab_text = abi::boot::default_crypttab();
@@ -496,7 +518,7 @@ fn installed(assets: &Path, out: &Path, name: &str) -> Result<Image> {
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(image(Kind::Base, name, "1", entries))
 }
-fn hash_source_tree(root: &Path, path: &Path, hash: &mut Sha256) -> Result<()> {
+fn hash_source_tree(root: &Path, path: &Path, hash: &mut Sha384) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     if metadata.is_symlink() {
         return Err("source provenance cannot follow symlinks".into());
@@ -544,13 +566,13 @@ fn hash_source_tree(root: &Path, path: &Path, hash: &mut Sha256) -> Result<()> {
     Ok(())
 }
 
-/// Deterministic SHA-256 over all Rust/native/transform inputs that produce prebuilt WASM,
+/// Deterministic SHA-384 over all Rust/native/transform inputs that produce prebuilt WASM,
 /// wasm-bindgen glue, and `.rv1` sidecars reused by `--web-only` builds.
 pub fn rust_source_digest() -> Result<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("workspace root missing")?;
-    let mut source = Sha256::new();
+    let mut source = Sha384::new();
     for path in [
         "Cargo.toml",
         "Cargo.lock",
@@ -596,7 +618,7 @@ pub fn provenance() -> Result<BTreeMap<String, String>> {
     }
     // Include uncommitted/untracked implementation bytes, not only git HEAD. Explicit
     // source roots exclude private state, build artifacts and sibling worktrees.
-    let mut source = Sha256::new();
+    let mut source = Sha384::new();
     for path in [
         "Cargo.toml",
         "package.json",
@@ -611,8 +633,8 @@ pub fn provenance() -> Result<BTreeMap<String, String>> {
     ] {
         hash_source_tree(root, &root.join(path), &mut source)?;
     }
-    p.insert("source.sha256".into(), hex(&source.finalize()));
-    p.insert("rust.source.sha256".into(), rust_source_digest()?);
+    p.insert("source.sha384".into(), hex(&source.finalize()));
+    p.insert("rust.source.sha384".into(), rust_source_digest()?);
     Ok(p)
 }
 fn import(package: &Path, out: &Path, kind: Kind) -> Result<(String, Image)> {
@@ -623,10 +645,10 @@ fn import(package: &Path, out: &Path, kind: Kind) -> Result<(String, Image)> {
     }
     check_contents(package, &image)?;
     for e in &image.entries {
-        if let Node::File { sha256, .. } = &e.node {
+        if let Node::File { sha384, .. } = &e.node {
             immutable(
-                &out.join("blobs").join(sha256),
-                &read_regular(&package.join("blobs").join(sha256))?,
+                &out.join("blobs").join(sha384),
+                &read_regular(&package.join("blobs").join(sha384))?,
             )?;
         }
     }
@@ -720,25 +742,57 @@ pub fn boot(
     let p = verified.inputs;
     let mut boot = image(Kind::Boot, name, "1", entries);
     boot.provenance = p.clone();
-    let client_kernel_sha256 = boot
+    let client_kernel_sha384 = boot
         .entries
         .iter()
         .find_map(|entry| {
             if entry.path == "/client_kernel_bg.wasm"
-                && let Node::File { sha256, .. } = &entry.node
+                && let Node::File { sha384, .. } = &entry.node
             {
-                return Some(sha256.clone());
+                return Some(sha384.clone());
             }
             None
         })
         .ok_or("boot assets missing required /client_kernel_bg.wasm")?;
+    let pqc_verify_sha384 = boot
+        .entries
+        .iter()
+        .find_map(|entry| {
+            if entry.path == "/pqc_verify_bg.wasm"
+                && let Node::File { sha384, .. } = &entry.node
+            {
+                return Some(sha384.clone());
+            }
+            None
+        })
+        .ok_or("boot assets missing required /pqc_verify_bg.wasm")?;
     let mut initramfs_img = initramfs(assets, out, name)?;
     initramfs_img.provenance = p.clone();
-    let mut root_template_img = root_template(out, name)?;
+    if !initramfs_img
+        .entries
+        .iter()
+        .any(|entry| entry.path == "/init" && matches!(entry.node, Node::File { .. }))
+    {
+        return Err("initramfs image missing required /init".into());
+    }
+    let initramfs_id = write_image(out, &initramfs_img)?;
+    let mut root_template_img =
+        root_template_with_digests(out, name, &client_kernel_sha384, &initramfs_id)?;
     root_template_img.provenance = p.clone();
     let mut base = installed(assets, out, name)?;
     base.provenance = p.clone();
-    let mut release = ReleaseV2 {
+    let kernel_desc = abi::boot::default_kernel_descriptor_with_digests(
+        "3.0.0-os",
+        &client_kernel_sha384,
+        &initramfs_id,
+    );
+    let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
+    let kernel_descriptor_sha384 = digest(&kernel_bytes);
+    let initramfs_desc =
+        abi::boot::default_initramfs_descriptor_with_digest("3.0.0-os", &initramfs_id);
+    let initramfs_bytes = serde_json::to_vec(&initramfs_desc)?;
+    let initramfs_descriptor_sha384 = digest(&initramfs_bytes);
+    let mut release = Release {
         format: "os.release".into(),
         version: RELEASE_VERSION,
         name: name.into(),
@@ -746,14 +800,19 @@ pub fn boot(
             entry: "/index.html".into(),
             client_kernel_js: "/client-kernel.js".into(),
             client_kernel_wasm: "/client_kernel_bg.wasm".into(),
-            client_kernel_sha256,
+            client_kernel_sha384: client_kernel_sha384.clone(),
+            pqc_verify_js: "/pqc-verify.js".into(),
+            pqc_verify_wasm: "/pqc_verify_bg.wasm".into(),
+            pqc_verify_sha384,
             host_adapter: Range {
                 min: HOST_ADAPTER,
                 max: HOST_ADAPTER,
             },
         },
+        kernel_descriptor_sha384,
+        initramfs_descriptor_sha384,
         boot: write_image(out, &boot)?,
-        initramfs: write_image(out, &initramfs_img)?,
+        initramfs: initramfs_id,
         root_template: write_image(out, &root_template_img)?,
         base: write_image(out, &base)?,
         sysext: vec![],
@@ -791,13 +850,18 @@ pub fn boot(
     for entry in &boot.entries {
         match &entry.node {
             Node::Directory => {}
-            Node::File { sha256, .. } => immutable(
+            Node::File { sha384, .. } => immutable(
                 &out.join(format!("releases/{id}/assets{}", entry.path)),
-                &read_regular(&out.join("blobs").join(sha256))?,
+                &read_regular(&out.join("blobs").join(sha384))?,
             )?,
             Node::Symlink { .. } => return Err("boot assets cannot contain symlinks".into()),
         }
     }
+    immutable(&out.join(format!("releases/{id}/kernel.json")), &kernel_bytes)?;
+    immutable(
+        &out.join(format!("releases/{id}/initramfs.json")),
+        &initramfs_bytes,
+    )?;
     immutable(&out.join(format!("releases/{id}/manifest.json")), &bytes)?;
     replace(&out.join("release.json"), &bytes)?;
     // No activation here. The authority must independently verify and approve this release.
@@ -806,7 +870,7 @@ pub fn boot(
 }
 fn check_file_chunks(
     path: &Path,
-    expected_sha256: &str,
+    expected_sha384: &str,
     expected_size: u64,
     chunk_size: u32,
     expected_chunks: &[String],
@@ -816,8 +880,8 @@ fn check_file_chunks(
         return Err(format!("artifact is not a regular file: {label}").into());
     }
     let mut file = fs::File::open(path)?;
-    let mut hash = Sha256::new();
-    let mut chunk_hash = Sha256::new();
+    let mut hash = Sha384::new();
+    let mut chunk_hash = Sha384::new();
     let mut chunk_filled = 0usize;
     let mut chunk_index = 0usize;
     let cs = chunk_size as usize;
@@ -862,7 +926,7 @@ fn check_file_chunks(
     }
     if length != expected_size
         || chunk_index != expected_chunks.len()
-        || hex(&hash.finalize()) != expected_sha256
+        || hex(&hash.finalize()) != expected_sha384
     {
         return Err(format!("content digest/length mismatch: {label}").into());
     }
@@ -871,15 +935,15 @@ fn check_file_chunks(
 fn check_contents(root: &Path, image: &Image) -> Result<()> {
     for entry in &image.entries {
         if let Node::File {
-            sha256,
+            sha384,
             size,
             chunk_size,
             chunks,
         } = &entry.node
         {
             check_file_chunks(
-                &root.join("blobs").join(sha256),
-                sha256,
+                &root.join("blobs").join(sha384),
+                sha384,
                 *size,
                 *chunk_size,
                 chunks,
@@ -891,16 +955,53 @@ fn check_contents(root: &Path, image: &Image) -> Result<()> {
 }
 pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
     let bytes = read_regular(&bundle.join("release.json"))?;
-    let release = ReleaseV2::parse(&bytes)?;
+    let release = Release::parse(&bytes)?;
     let id = digest(&bytes);
     if read_regular(&bundle.join(format!("releases/{id}/manifest.json")))? != bytes {
         return Err("release projection mismatch".into());
     }
     if let Some(trust) = trust {
         trust.verify(
-            SIGNING_DOMAIN_RELEASE_V2,
+            SIGNING_DOMAIN_RELEASE_V3,
             &bytes,
             &read_regular(&bundle.join(format!("releases/{id}/signature.json")))?,
+        )?;
+        trust.check_release_seq(&release)?;
+    }
+    let kernel_path = bundle.join(format!("releases/{id}/kernel.json"));
+    let kernel_bytes = read_regular(&kernel_path)?;
+    let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_bytes)
+        .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
+    if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+        return Err("kernel descriptor kind/architecture mismatch".into());
+    }
+    release.verify_kernel_descriptor_binding(
+        &kernel_bytes,
+        &kernel_desc.sha384,
+        kernel_desc.initramfs_sha384.as_deref(),
+    )?;
+    if let Some(trust) = trust {
+        trust.verify(
+            SIGNING_DOMAIN_KERNEL_V3,
+            &kernel_bytes,
+            &read_regular(&bundle.join(format!("releases/{id}/kernel.sig")))?,
+        )?;
+    }
+    let initramfs_desc_path = bundle.join(format!("releases/{id}/initramfs.json"));
+    let initramfs_desc_bytes = read_regular(&initramfs_desc_path)?;
+    let initramfs_desc = abi::boot::parse_kernel_descriptor(&initramfs_desc_bytes)
+        .map_err(|e| format!("invalid initramfs descriptor: {e}"))?;
+    release.verify_initramfs_descriptor_binding(
+        &initramfs_desc_bytes,
+        &initramfs_desc.kind,
+        &initramfs_desc.architecture,
+        &initramfs_desc.sha384,
+    )?;
+    if let Some(trust) = trust {
+        trust.verify(
+            SIGNING_DOMAIN_KERNEL_V3,
+            &initramfs_desc_bytes,
+            &read_regular(&bundle.join(format!("releases/{id}/initramfs.sig")))?,
         )?;
     }
     let mut images = Vec::new();
@@ -911,7 +1012,7 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
         }
         if let Some(trust) = trust {
             trust.verify(
-                SIGNING_DOMAIN_IMAGE_V2,
+                SIGNING_DOMAIN_IMAGE_V3,
                 &bytes,
                 &read_regular(&bundle.join(format!("images/{hash}.sig")))?,
             )?;
@@ -945,7 +1046,7 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
     Composition::new(&images[3], &images[4..])?;
     for entry in &images[0].entries {
         if let Node::File {
-            sha256,
+            sha384,
             size,
             chunk_size,
             chunks,
@@ -953,7 +1054,7 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
         {
             check_file_chunks(
                 &bundle.join(format!("releases/{id}/assets{}", entry.path)),
-                sha256,
+                sha384,
                 *size,
                 *chunk_size,
                 chunks,
@@ -1026,8 +1127,8 @@ mod tests {
             .expect("/init entry");
         assert_eq!(init_entry.mode, 0o755);
         match &init_entry.node {
-            os_image::Node::File { sha256, .. } => {
-                assert_eq!(sha256, &os_image::digest(early_bytes));
+            os_image::Node::File { sha384, .. } => {
+                assert_eq!(sha384, &os_image::digest(early_bytes));
             }
             other => panic!("expected file node for /init, got {other:?}"),
         }
@@ -1043,8 +1144,8 @@ mod tests {
         assert_eq!((shadow.uid, shadow.gid, shadow.mode), (0, 0, 0o600));
         let sudoers = find("/etc/sudoers");
         assert_eq!((sudoers.uid, sudoers.gid, sudoers.mode), (0, 0, 0o440));
-        if let os_image::Node::File { sha256, .. } = &sudoers.node {
-            let text = fs::read_to_string(out.join("blobs").join(sha256)).unwrap();
+        if let os_image::Node::File { sha384, .. } = &sudoers.node {
+            let text = fs::read_to_string(out.join("blobs").join(sha384)).unwrap();
             assert!(text.contains("%wheel ALL=(ALL:ALL) NOPASSWD: ALL"));
         } else {
             panic!("expected file node for /etc/sudoers");
@@ -1060,8 +1161,8 @@ mod tests {
         // Verify newly seeded Linux boot, fstab, crypttab, and mountpoint entries & exact modes.
         let read_blob = |entry: &os_image::Entry| -> String {
             match &entry.node {
-                os_image::Node::File { sha256, .. } => {
-                    fs::read_to_string(out.join("blobs").join(sha256)).unwrap()
+                os_image::Node::File { sha384, .. } => {
+                    fs::read_to_string(out.join("blobs").join(sha384)).unwrap()
                 }
                 other => panic!("expected file node for {}, got {other:?}", entry.path),
             }

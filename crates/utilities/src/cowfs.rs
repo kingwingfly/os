@@ -38,12 +38,16 @@ Commands:\n\
   gc [--grace SECS] [--json] [TARGET]                      Run reachability mark-and-sweep GC\n\
   push [--snapshot SNAP] [--tar] [--shard-max N] [--json] [TARGET] <OCI_REF>\n\
                                                            Push cowfs snapshot or OCI tar image to registry\n\
-  pull [--snapshot NAME] [--volume VOL] [--trust FILE] [--json] <OCI_REF> [TARGET]\n\
+  pull [--snapshot NAME] [--volume VOL] [--trust FILE] [--initial-epoch FILE] [--json] <OCI_REF> [TARGET]\n\
                                                            Pull cowfs snapshot artifact from registry\n\
   import-oci [--snapshot NAME] [--volume VOL] [--strip-setuid] [-i FILE] [--json] [TARGET]\n\
                                                            Import OCI tar/tar+gzip layer into cowfs\n\
   export-oci [--snapshot SNAP] [--uncompressed] [-o FILE] [--json] [TARGET]\n\
-                                                           Export reproducible OCI tar/tar+gzip layer\n";
+                                                           Export reproducible OCI tar/tar+gzip layer\n\
+  re-encrypt --store DIR --volume VOL --key KEY_FILE [--from-public | --source-wrap FILE | --dek-file FILE]\n\
+             [--source-keyring FILE] [--granter-vk FILE|B64] (--recipient-ek FILE|B64 | --recipients-file FILE)...\n\
+             --out-update FILE [--out-keyring FILE] [--force] [--json]\n\
+                                                           Re-encrypt all reachable nodes & blocks under fresh lineage/epoch=1 DEK\n";
 
 static OUTPUT_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1200,6 +1204,7 @@ fn run_oci_push(args: &[String]) -> i32 {
     let mut snapshot: Option<String> = None;
     let mut tar = false;
     let mut max_layers_per_shard: Option<usize> = None;
+    let mut allow_public_unencrypted = false;
     let mut json_out = false;
     let mut pos: Vec<String> = Vec::new();
     let mut iter = args.iter();
@@ -1244,6 +1249,19 @@ fn run_oci_push(args: &[String]) -> i32 {
                     }
                 }
             }
+            "--allow-public-unencrypted" => allow_public_unencrypted = true,
+            s if s.starts_with("--allow-public-unencrypted=") => {
+                match &s["--allow-public-unencrypted=".len()..] {
+                    "true" => allow_public_unencrypted = true,
+                    "false" => allow_public_unencrypted = false,
+                    other => {
+                        eprintln!(
+                            "cowfs push: invalid boolean for --allow-public-unencrypted: '{other}' (expected true or false)"
+                        );
+                        return 2;
+                    }
+                }
+            }
             s if s.starts_with('-') => {
                 eprintln!("cowfs push: unsupported option '{s}'");
                 return 2;
@@ -1279,6 +1297,7 @@ fn run_oci_push(args: &[String]) -> i32 {
         snapshot,
         tar,
         max_layers_per_shard,
+        allow_public_unencrypted,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PUSH, arg);
@@ -1311,10 +1330,41 @@ fn run_oci_push(args: &[String]) -> i32 {
     0
 }
 
+/// Maximum `COWFS_IOC_OCI_PULL` JSON payload / `--initial-epoch` manifest file size (`10 MiB`),
+/// directly sourced from `vfs::vblk::VBLK_IOCTL_PAYLOAD_MAX` to carry full 512-wrap PQC manifests.
+const INITIAL_EPOCH_PAYLOAD_MAX_BYTES: usize = vfs::vblk::VBLK_IOCTL_PAYLOAD_MAX;
+
+fn load_initial_epoch_manifest(path: &str) -> io::Result<abi::KeyEpochUpdate> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path)?;
+    let mut raw = Vec::new();
+    file.take((INITIAL_EPOCH_PAYLOAD_MAX_BYTES + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > INITIAL_EPOCH_PAYLOAD_MAX_BYTES {
+        return Err(errno_io(
+            Errno::E2BIG,
+            "initial-epoch manifest exceeds 10 MiB ioctl payload limit",
+        ));
+    }
+    let update: abi::KeyEpochUpdate = serde_json::from_slice(&raw).map_err(|e| {
+        errno_io(
+            Errno::EINVAL,
+            &format!("invalid initial-epoch manifest JSON: {e}"),
+        )
+    })?;
+    update.validate().map_err(|errno| {
+        errno_io(errno, "invalid initial-epoch KeyEpochUpdate manifest")
+    })?;
+    Ok(update)
+}
+
 fn run_oci_pull(args: &[String]) -> i32 {
     let mut snapshot_name: Option<String> = None;
     let mut target_volume: Option<String> = None;
     let mut trust_path: Option<String> = None;
+    let mut initial_epoch_path: Option<String> = None;
+    let mut allow_unsigned_dev = false;
+    let mut allow_public_unencrypted = false;
     let mut json_out = false;
     let mut pos: Vec<String> = Vec::new();
     let mut iter = args.iter();
@@ -1354,6 +1404,51 @@ fn run_oci_pull(args: &[String]) -> i32 {
             }
             s if s.starts_with("--trust=") => {
                 trust_path = Some(s["--trust=".len()..].to_string());
+            }
+            "--initial-epoch" => {
+                let Some(v) = iter.next() else {
+                    eprintln!("cowfs pull: --initial-epoch requires a manifest file path");
+                    return 2;
+                };
+                if v.is_empty() {
+                    eprintln!("cowfs pull: --initial-epoch path must not be empty");
+                    return 2;
+                }
+                initial_epoch_path = Some(v.clone());
+            }
+            s if s.starts_with("--initial-epoch=") => {
+                let v = &s["--initial-epoch=".len()..];
+                if v.is_empty() {
+                    eprintln!("cowfs pull: --initial-epoch path must not be empty");
+                    return 2;
+                }
+                initial_epoch_path = Some(v.to_string());
+            }
+            "--allow-unsigned-dev" => allow_unsigned_dev = true,
+            s if s.starts_with("--allow-unsigned-dev=") => {
+                match &s["--allow-unsigned-dev=".len()..] {
+                    "true" => allow_unsigned_dev = true,
+                    "false" => allow_unsigned_dev = false,
+                    other => {
+                        eprintln!(
+                            "cowfs pull: invalid boolean for --allow-unsigned-dev: '{other}' (expected true or false)"
+                        );
+                        return 2;
+                    }
+                }
+            }
+            "--allow-public-unencrypted" => allow_public_unencrypted = true,
+            s if s.starts_with("--allow-public-unencrypted=") => {
+                match &s["--allow-public-unencrypted=".len()..] {
+                    "true" => allow_public_unencrypted = true,
+                    "false" => allow_public_unencrypted = false,
+                    other => {
+                        eprintln!(
+                            "cowfs pull: invalid boolean for --allow-public-unencrypted: '{other}' (expected true or false)"
+                        );
+                        return 2;
+                    }
+                }
             }
             s if s.starts_with('-') => {
                 eprintln!("cowfs pull: unsupported option '{s}'");
@@ -1395,6 +1490,16 @@ fn run_oci_pull(args: &[String]) -> i32 {
         },
         None => None,
     };
+    let initial_epoch = match initial_epoch_path {
+        Some(path) => match load_initial_epoch_manifest(&path) {
+            Ok(upd) => Some(upd),
+            Err(e) => {
+                eprintln!("{}", format_err("pull", &e));
+                return 1;
+            }
+        },
+        None => None,
+    };
     let (fd, vol_from_target) = match open_target(target.as_deref(), true) {
         Ok(pair) => pair,
         Err(e) => {
@@ -1407,7 +1512,32 @@ fn run_oci_pull(args: &[String]) -> i32 {
         snapshot_name,
         target_volume: target_volume.or(vol_from_target),
         trust_json,
+        allow_unsigned_dev,
+        allow_public_unencrypted,
+        initial_epoch,
     };
+    let serialized_len = match serde_json::to_vec(&req) {
+        Ok(bytes) => bytes.len(),
+        Err(e) => {
+            close_fd(fd);
+            eprintln!("{}", format_err("pull", &errno_io(Errno::EINVAL, &e.to_string())));
+            return 1;
+        }
+    };
+    if serialized_len > INITIAL_EPOCH_PAYLOAD_MAX_BYTES {
+        close_fd(fd);
+        eprintln!(
+            "{}",
+            format_err(
+                "pull",
+                &errno_io(
+                    Errno::E2BIG,
+                    "pull request exceeds 10 MiB ioctl payload limit"
+                )
+            )
+        );
+        return 1;
+    }
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PULL, arg);
     close_fd(fd);
@@ -1679,6 +1809,270 @@ fn run_oci_export(args: &[String]) -> i32 {
     }
 }
 
+fn run_reencrypt(args: &[String]) -> i32 {
+    let mut store_dir: Option<String> = None;
+    let mut volume: Option<String> = None;
+    let mut key_path: Option<String> = None;
+    let mut from_public = false;
+    let mut source_wrap: Option<String> = None;
+    let mut source_keyring: Option<String> = None;
+    let mut dek_file: Option<String> = None;
+    let mut granter_vks: Vec<String> = Vec::new();
+    let mut recipient_specs: Vec<String> = Vec::new();
+    let mut recipients_files: Vec<String> = Vec::new();
+    let mut out_update: Option<String> = None;
+    let mut out_keyring: Option<String> = None;
+    let mut force = false;
+    let mut json_out = false;
+
+    let mut iter = args.iter();
+    while let Some(a) = iter.next() {
+        let next_val = |flag: &str, it: &mut std::slice::Iter<'_, String>| -> Result<String, i32> {
+            it.next().cloned().ok_or_else(|| {
+                eprintln!("cowfs re-encrypt: {flag} requires a value");
+                2
+            })
+        };
+        match a.as_str() {
+            "-h" | "--help" => {
+                print!("{USAGE}");
+                return 0;
+            }
+            "--store" => match next_val("--store", &mut iter) {
+                Ok(v) => store_dir = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--store=") => store_dir = Some(s["--store=".len()..].to_string()),
+            "--volume" => match next_val("--volume", &mut iter) {
+                Ok(v) => volume = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--volume=") => volume = Some(s["--volume=".len()..].to_string()),
+            "--key" => match next_val("--key", &mut iter) {
+                Ok(v) => key_path = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--key=") => key_path = Some(s["--key=".len()..].to_string()),
+            "--from-public" => from_public = true,
+            "--source-wrap" => match next_val("--source-wrap", &mut iter) {
+                Ok(v) => source_wrap = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--source-wrap=") => {
+                source_wrap = Some(s["--source-wrap=".len()..].to_string())
+            }
+            "--source-keyring" => match next_val("--source-keyring", &mut iter) {
+                Ok(v) => source_keyring = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--source-keyring=") => {
+                source_keyring = Some(s["--source-keyring=".len()..].to_string())
+            }
+            "--dek-file" => match next_val("--dek-file", &mut iter) {
+                Ok(v) => dek_file = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--dek-file=") => {
+                dek_file = Some(s["--dek-file=".len()..].to_string())
+            }
+            "--granter-vk" => match next_val("--granter-vk", &mut iter) {
+                Ok(v) => granter_vks.push(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--granter-vk=") => {
+                granter_vks.push(s["--granter-vk=".len()..].to_string())
+            }
+            "--recipient-ek" => match next_val("--recipient-ek", &mut iter) {
+                Ok(v) => recipient_specs.push(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--recipient-ek=") => {
+                recipient_specs.push(s["--recipient-ek=".len()..].to_string())
+            }
+            "--recipients-file" => match next_val("--recipients-file", &mut iter) {
+                Ok(v) => recipients_files.push(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--recipients-file=") => {
+                recipients_files.push(s["--recipients-file=".len()..].to_string())
+            }
+            "--out-update" => match next_val("--out-update", &mut iter) {
+                Ok(v) => out_update = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--out-update=") => {
+                out_update = Some(s["--out-update=".len()..].to_string())
+            }
+            "--out-keyring" => match next_val("--out-keyring", &mut iter) {
+                Ok(v) => out_keyring = Some(v),
+                Err(c) => return c,
+            },
+            s if s.starts_with("--out-keyring=") => {
+                out_keyring = Some(s["--out-keyring=".len()..].to_string())
+            }
+            "--force" => force = true,
+            "--json" => json_out = true,
+            other => {
+                eprintln!("cowfs re-encrypt: unsupported option '{other}'");
+                return 2;
+            }
+        }
+    }
+
+    let Some(store_dir) = store_dir else {
+        eprintln!("cowfs re-encrypt: --store DIR is required");
+        return 2;
+    };
+    let Some(vol_name) = volume.filter(|v| !v.is_empty() && !v.contains(['/', '\0'])) else {
+        eprintln!("cowfs re-encrypt: valid --volume VOL is required");
+        return 2;
+    };
+    let Some(key_path) = key_path else {
+        eprintln!("cowfs re-encrypt: --key KEY_FILE (0600) is required");
+        return 2;
+    };
+    let Some(out_update) = out_update else {
+        eprintln!("cowfs re-encrypt: --out-update FILE is required to persist signed DekWrapV2 wraps");
+        return 2;
+    };
+    let src_modes = usize::from(from_public)
+        + usize::from(source_wrap.is_some())
+        + usize::from(dek_file.is_some());
+    if src_modes != 1 {
+        eprintln!(
+            "cowfs re-encrypt: specify exactly one of --from-public, --source-wrap, or --dek-file"
+        );
+        return 2;
+    }
+
+    let caller = match crate::cowfs_crypto::load_caller_key_bundle_0600(&key_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("cowfs re-encrypt: {e}");
+            return 1;
+        }
+    };
+    let mut recipients = Vec::new();
+    let mut granters = std::collections::HashMap::new();
+    for rf in &recipients_files {
+        match crate::cowfs_crypto::load_members_keys_file(rf) {
+            Ok((rs, gs)) => {
+                recipients.extend(rs);
+                granters.extend(gs);
+            }
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    }
+    for spec in &recipient_specs {
+        match crate::cowfs_crypto::parse_recipient_ek_spec(spec) {
+            Ok(r) => recipients.push(r),
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    }
+    if recipients.is_empty() {
+        eprintln!(
+            "cowfs re-encrypt: specify at least one --recipient-ek or --recipients-file entry"
+        );
+        return 2;
+    }
+    for gv in &granter_vks {
+        match crate::cowfs_crypto::parse_granter_vk_spec(gv) {
+            Ok((kid, pk)) => {
+                granters.insert(kid, pk);
+            }
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    }
+
+    let source_crypto = if from_public {
+        cowtree::VolumeCryptoContext::public_unencrypted()
+    } else if let Some(ref wp) = source_wrap {
+        match crate::cowfs_crypto::open_crypto_from_wrap_file(
+            wp,
+            &caller,
+            &granters,
+            source_keyring.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    } else {
+        match crate::cowfs_crypto::open_crypto_from_dek_file_0600(
+            dek_file.as_deref().unwrap(),
+            source_keyring.as_deref(),
+        ) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        }
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let vol_id = cowtree::VolumeId(vol_name);
+        // Wave E B1: `run_reencrypt_native_store` durably creates (`O_CREAT | O_EXCL`, mode 0600),
+        // writes, fsyncs, and parent-dir fsyncs `--out-update` (and optional `--out-keyring`)
+        // strictly BEFORE publishing the rewritten volume head.
+        let (report, _update) = match crate::cowfs_crypto::run_reencrypt_native_store(
+            &store_dir,
+            &vol_id,
+            &source_crypto,
+            &caller,
+            &recipients,
+            &out_update,
+            out_keyring.as_deref(),
+            force,
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                eprintln!("cowfs re-encrypt: {e}");
+                return 1;
+            }
+        };
+        if json_out {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into())
+            );
+        } else {
+            println!(
+                "re-encrypted volume {} -> lineage {} epoch {} (root {}, {} nodes, {} blocks, {} packs, {} recipient wrap(s))",
+                report.volume,
+                report.new_lineage_id,
+                report.new_key_epoch,
+                &report.new_root[..report.new_root.len().min(12)],
+                report.nodes_rewritten,
+                report.blocks_rewritten,
+                report.packs_written,
+                report.recipient_kids.len()
+            );
+        }
+        0
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (store_dir, vol_name, source_crypto, out_update, out_keyring, force, json_out);
+        eprintln!(
+            "cowfs re-encrypt: offline --store SQLite re-encryption requires the native binary"
+        );
+        1
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
     let Some((cmd, rest)) = args.split_first() else {
         eprint!("{USAGE}");
@@ -1700,6 +2094,7 @@ pub fn run(args: &[String]) -> i32 {
         "pull" => run_oci_pull(rest),
         "import-oci" => run_oci_import(rest),
         "export-oci" => run_oci_export(rest),
+        "re-encrypt" | "reencrypt" => run_reencrypt(rest),
         other => {
             eprintln!("cowfs: unknown command '{other}'\n{USAGE}");
             2
@@ -1806,6 +2201,8 @@ pub(super) mod tests {
                     json!({"volume":"data", "root":"aa", "epoch":1, "nodes_received":1, "blocks_received":1, "bytes_read":20}),
                 Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_SEND, .. } =>
                     json!({"volume":"data", "snapshot":"s", "root":"aa", "bytes_written":20, "nodes_sent":1, "blocks_sent":1, "subtrees_skipped":0}),
+                Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. } =>
+                    json!({"volume":"data", "root":"aa", "epoch":1, "manifest_digest":"sha256:00", "packs_pulled":1, "nodes_pulled":2}),
                 other => panic!("unexpected device call: {other:?}"),
             }))
         })
@@ -1872,6 +2269,215 @@ pub(super) mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn h8_pull_initial_epoch_flag_validates_and_forwards_manifest() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-util-cowfs-pull-h8-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lin = abi::LineageId([0x33; 16]);
+        let upd = abi::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 2,
+            wraps: (0u16..12)
+                .map(|i| abi::StoredDekWrap {
+                    recipient_kid_hex: format!("{i:096x}"),
+                    granter_kid_hex: "b".repeat(96),
+                    origin_lineage_id: lin,
+                    key_epoch: 2,
+                    wrap_json: format!(r#"{{"v":2,"blob":"{}"}}"#, "y".repeat(8 * 1024)),
+                })
+                .collect(),
+            sealed_keyring: vec![1, 2, 3, 4],
+        };
+        assert_eq!(INITIAL_EPOCH_PAYLOAD_MAX_BYTES, 10 * 1024 * 1024);
+        let manifest_bytes = serde_json::to_vec(&upd).unwrap();
+        assert!(
+            manifest_bytes.len() > 64 * 1024 && manifest_bytes.len() < INITIAL_EPOCH_PAYLOAD_MAX_BYTES,
+            "manifest should exercise >64 KiB within 10 MiB limit, got {}",
+            manifest_bytes.len()
+        );
+        let valid_path = dir.join("epoch.json");
+        std::fs::write(&valid_path, &manifest_bytes).unwrap();
+        let valid_str = valid_path.to_str().unwrap();
+
+        // Missing value or empty `--initial-epoch=` returns exit code 2.
+        assert_eq!(run(&s(&["pull", "--initial-epoch"])), 2);
+        assert_eq!(run(&s(&["pull", "--initial-epoch=", "org/app:v1", "/dev/vd7"])), 2);
+
+        // Invalid JSON fails cleanly without issuing COWFS_IOC_OCI_PULL.
+        let bad_json = dir.join("bad.json");
+        std::fs::write(&bad_json, b"{not-json").unwrap();
+        let (code, calls) = trace_devices(|| {
+            run(&s(&["pull", "--initial-epoch", bad_json.to_str().unwrap(), "org/app:v1", "/dev/vd7"]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(c, abi::Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. })));
+
+        // Structurally invalid KeyEpochUpdate (empty wraps) fails cleanly.
+        let empty_wraps = dir.join("empty-wraps.json");
+        std::fs::write(
+            &empty_wraps,
+            format!(r#"{{"origin_lineage_id":"{}","new_key_epoch":1,"wraps":[]}}"#, lin.to_hex()),
+        )
+        .unwrap();
+        let (code, calls) = trace_devices(|| {
+            run(&s(&["pull", "--initial-epoch", empty_wraps.to_str().unwrap(), "org/app:v1", "/dev/vd7"]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(c, abi::Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. })));
+
+        // Oversized (> 10 MiB) manifest fails cleanly with E2BIG before ioctl.
+        let huge = dir.join("huge.json");
+        std::fs::write(&huge, vec![b' '; INITIAL_EPOCH_PAYLOAD_MAX_BYTES + 1]).unwrap();
+        let huge_err = load_initial_epoch_manifest(huge.to_str().unwrap()).unwrap_err();
+        assert_eq!(
+            huge_err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<os_posix::OsCallError>())
+                .map(|e| e.0.errno),
+            Some(Errno::E2BIG)
+        );
+        let (code, calls) = trace_devices(|| {
+            run(&s(&["pull", "--initial-epoch", huge.to_str().unwrap(), "org/app:v1", "/dev/vd7"]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(c, abi::Call::Ioctl { request: cowfs_ioctl::COWFS_IOC_OCI_PULL, .. })));
+
+        // Both `--initial-epoch <path>` and `--initial-epoch=<path>` forward the manifest.
+        let eq_flag = format!("--initial-epoch={valid_str}");
+        let (code, calls) = trace_devices(|| {
+            let c1 = run(&s(&["pull", "--initial-epoch", valid_str, "org/app:v1", "/dev/vd7"]));
+            let c2 = run(&s(&["pull", &eq_flag, "org/app:v1", "/dev/vd7"]));
+            let c3 = run(&s(&["pull", "org/app:v1", "/dev/vd7"]));
+            (c1, c2, c3)
+        });
+        assert_eq!(code, (0, 0, 0));
+        let pull_reqs: Vec<CowfsOciPullReq> = calls
+            .into_iter()
+            .filter_map(|c| match c {
+                abi::Call::Ioctl {
+                    request: cowfs_ioctl::COWFS_IOC_OCI_PULL,
+                    arg,
+                    ..
+                } => Some(serde_json::from_value(arg).unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pull_reqs.len(), 3);
+        assert_eq!(pull_reqs[0].initial_epoch.as_ref(), Some(&upd));
+        assert_eq!(pull_reqs[1].initial_epoch.as_ref(), Some(&upd));
+        assert!(pull_reqs[2].initial_epoch.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h8_pull_initial_epoch_accepts_full_512_recipient_pqc_manifest_and_rejects_over_10mib() {
+        let dir = std::env::temp_dir().join(format!(
+            "os-util-cowfs-pull-h8-512-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let lin = abi::LineageId([0x5a; 16]);
+        // Full 512-recipient manifest with real-sized ML-KEM-1024 ciphertext (1568 B -> 2092 B b64)
+        // and ML-DSA-87 signature (4627 B -> 6172 B b64) wraps plus a sealed keyring (~4.5–5 MiB).
+        let kem_ct_b64 = "k".repeat(2092);
+        let sig_b64 = "s".repeat(6172);
+        let wrap_json = format!(
+            r#"{{"v":2,"alg":"ML-KEM-1024+AES-256-GCM+ML-DSA-87","ct":"{kem_ct_b64}","sig":"{sig_b64}","wrapped_dek":"{}"}}"#,
+            "w".repeat(64)
+        );
+        let upd = abi::KeyEpochUpdate {
+            origin_lineage_id: lin,
+            new_key_epoch: 1,
+            wraps: (0..abi::remote_volume::MAX_DEK_WRAPS_PER_UPDATE)
+                .map(|i| abi::StoredDekWrap {
+                    recipient_kid_hex: format!("{i:096x}"),
+                    granter_kid_hex: "f".repeat(96),
+                    origin_lineage_id: lin,
+                    key_epoch: 1,
+                    wrap_json: wrap_json.clone(),
+                })
+                .collect(),
+            sealed_keyring: vec![0xcd; 32 * 1024],
+        };
+        let manifest_bytes = serde_json::to_vec(&upd).unwrap();
+        assert!(
+            manifest_bytes.len() > 4 * 1024 * 1024
+                && manifest_bytes.len() < INITIAL_EPOCH_PAYLOAD_MAX_BYTES,
+            "expected 512-wrap manifest in (4 MiB, 10 MiB), got {}",
+            manifest_bytes.len()
+        );
+        let path_512 = dir.join("epoch-512.json");
+        std::fs::write(&path_512, &manifest_bytes).unwrap();
+        let path_512_str = path_512.to_str().unwrap();
+
+        // Direct validation succeeds without E2BIG.
+        let loaded = load_initial_epoch_manifest(path_512_str).unwrap();
+        assert_eq!(loaded.wraps.len(), abi::remote_volume::MAX_DEK_WRAPS_PER_UPDATE);
+        assert_eq!(loaded, upd);
+
+        // End-to-end `cowfs pull --initial-epoch` forwards the full 512-recipient manifest.
+        let (code, calls) = trace_devices(|| {
+            run(&s(&[
+                "pull",
+                "--initial-epoch",
+                path_512_str,
+                "org/app:v1",
+                "/dev/vd7",
+            ]))
+        });
+        assert_eq!(code, 0);
+        let pull_req = calls
+            .into_iter()
+            .find_map(|c| match c {
+                abi::Call::Ioctl {
+                    request: cowfs_ioctl::COWFS_IOC_OCI_PULL,
+                    arg,
+                    ..
+                } => Some(serde_json::from_value::<CowfsOciPullReq>(arg).unwrap()),
+                _ => None,
+            })
+            .expect("expected COWFS_IOC_OCI_PULL ioctl");
+        assert_eq!(pull_req.initial_epoch.as_ref(), Some(&upd));
+
+        // > 10 MiB still fails closed with E2BIG before issuing an ioctl.
+        let over_path = dir.join("epoch-over-10mib.json");
+        std::fs::write(&over_path, vec![b' '; INITIAL_EPOCH_PAYLOAD_MAX_BYTES + 1]).unwrap();
+        let err = load_initial_epoch_manifest(over_path.to_str().unwrap()).unwrap_err();
+        assert_eq!(
+            err.get_ref()
+                .and_then(|e| e.downcast_ref::<os_posix::OsCallError>())
+                .map(|e| e.0.errno),
+            Some(Errno::E2BIG)
+        );
+        let (code, calls) = trace_devices(|| {
+            run(&s(&[
+                "pull",
+                "--initial-epoch",
+                over_path.to_str().unwrap(),
+                "org/app:v1",
+                "/dev/vd7",
+            ]))
+        });
+        assert_eq!(code, 1);
+        assert!(!calls.iter().any(|c| matches!(
+            c,
+            abi::Call::Ioctl {
+                request: cowfs_ioctl::COWFS_IOC_OCI_PULL,
+                ..
+            }
+        )));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

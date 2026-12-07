@@ -72,6 +72,12 @@ pub struct CsiVolumeRecord {
     pub source_snapshot_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_volume_id: Option<String>,
+    /// Authoritative Wave E volume encryption mode (`encrypted` or `public_unencrypted`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<cowtree::VolumeEncryptionMode>,
+    /// Optional path to the `0600` `KeyEpochUpdate` wrap manifest persisted on provisioning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dek_wrap_path: Option<String>,
     pub created_at: u64,
 }
 
@@ -89,6 +95,10 @@ pub struct CsiSnapshotRecord {
     pub cowfs_snapshot_name: String,
     pub volume_kind: CsiVolumeKind,
     pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<cowtree::VolumeEncryptionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dek_wrap_path: Option<String>,
     pub created_at: u64,
 }
 

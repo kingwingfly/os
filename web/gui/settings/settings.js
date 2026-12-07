@@ -44,6 +44,83 @@
     auditEvents: [],
   };
 
+  function findDuplicateJsonObjectKey(raw) {
+    const s = String(raw);
+    const len = s.length;
+    let i = 0;
+    const skipWs = () => {
+      while (i < len && (s[i] === ' ' || s[i] === '\t' || s[i] === '\n' || s[i] === '\r')) i++;
+    };
+    const parseString = () => {
+      const start = i;
+      if (s[i] !== '"') throw new SyntaxError('Expected string');
+      i++;
+      while (i < len) {
+        const ch = s[i++];
+        if (ch === '\\') {
+          if (i >= len) throw new SyntaxError('Unterminated escape');
+          if (s[i] === 'u') i += 5;
+          else i += 1;
+        } else if (ch === '"') {
+          return JSON.parse(s.slice(start, i));
+        }
+      }
+      throw new SyntaxError('Unterminated string');
+    };
+    const scanValue = () => {
+      skipWs();
+      if (i >= len) throw new SyntaxError('Unexpected end of JSON');
+      const ch = s[i];
+      if (ch === '{') {
+        i++;
+        skipWs();
+        const keys = new Set();
+        if (s[i] === '}') { i++; return null; }
+        while (true) {
+          skipWs();
+          const key = parseString();
+          if (keys.has(key)) return key;
+          keys.add(key);
+          skipWs();
+          if (s[i] !== ':') throw new SyntaxError('Expected :');
+          i++;
+          const dup = scanValue();
+          if (dup !== null) return dup;
+          skipWs();
+          if (s[i] === ',') { i++; continue; }
+          if (s[i] === '}') { i++; return null; }
+          throw new SyntaxError('Expected , or }');
+        }
+      }
+      if (ch === '[') {
+        i++;
+        skipWs();
+        if (s[i] === ']') { i++; return null; }
+        while (true) {
+          const dup = scanValue();
+          if (dup !== null) return dup;
+          skipWs();
+          if (s[i] === ',') { i++; continue; }
+          if (s[i] === ']') { i++; return null; }
+          throw new SyntaxError('Expected , or ]');
+        }
+      }
+      if (ch === '"') {
+        parseString();
+        return null;
+      }
+      const start = i;
+      while (i < len && !' \t\n\r,}]'.includes(s[i])) i++;
+      if (i === start) throw new SyntaxError('Unexpected token');
+      return null;
+    };
+    const dup = scanValue();
+    if (dup !== null) return dup;
+    skipWs();
+    if (i !== len) throw new SyntaxError('Trailing characters');
+    return null;
+  }
+
   function showToast(kind, text) {
     const isErr = kind === 'error';
     const toast = root.querySelector(isErr ? '[data-error-toast]' : '[data-notice-toast]');
@@ -242,6 +319,7 @@
     }
 
     renderSysrootsCard(cloud, signedIn, busy);
+    renderVaultCard(cloud, signedIn, busy);
 
     const forkBadge = root.querySelector('[data-fork-badge]');
     if (forkBadge) {
@@ -1097,6 +1175,9 @@
           main.append(title);
           main.append(el('span', 'iam-row-sub', `${sa.email} · posix_uid=${sa.posix_uid}`));
           const acts = el('div', 'iam-row-actions');
+          const keyBtn = el('button', 'btn-secondary', 'Generate PQC Key');
+          keyBtn.type = 'button';
+          keyBtn.dataset.iamSaKeygen = sa.slug;
           const tokBtn = el('button', 'btn-secondary', 'Mint Token');
           tokBtn.type = 'button';
           tokBtn.dataset.iamSaToken = sa.slug;
@@ -1104,7 +1185,7 @@
           togBtn.type = 'button';
           togBtn.dataset.iamSaToggle = sa.slug;
           togBtn.dataset.iamSaDisabled = String(Boolean(sa.disabled));
-          acts.append(tokBtn, togBtn);
+          acts.append(keyBtn, tokBtn, togBtn);
           row.append(main, acts);
           saList.append(row);
         }
@@ -1116,6 +1197,7 @@
     const ssoBtn = root.querySelector('[data-iam-sec-sso]');
     if (ssoBtn) ssoBtn.setAttribute('aria-checked', String(Boolean(iamData.secPolicy?.sso_only)));
 
+    ensureOidcCreateForm();
     const oidcList = root.querySelector('[data-iam-oidc-list]');
     if (oidcList) {
       oidcList.replaceChildren();
@@ -1125,9 +1207,26 @@
         for (const p of iamData.oidcProviders) {
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
-          main.append(el('strong', null, `${p.display_name || p.slug} (${p.slug})`));
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('strong', null, `${p.display_name || p.slug} (${p.slug})`),
+            el(
+              'span',
+              p.allow_classical_rsa ? 'badge badge-accent' : 'badge badge-online',
+              p.allow_classical_rsa ? 'ML-DSA-87 + RSA opt-in' : 'Pure ML-DSA-87',
+            ),
+          );
+          main.append(title);
           main.append(el('span', 'iam-row-sub', `${p.issuer}${p.verified_domain ? ` · domain=${p.verified_domain}` : ''}`));
-          row.append(main, el('span', p.enabled ? 'badge badge-online' : 'badge', p.enabled ? 'enabled' : 'disabled'));
+          const acts = el('div', 'iam-row-actions');
+          const rsaBtn = el('button', 'btn-secondary', p.allow_classical_rsa ? 'Enforce ML-DSA-87 Only' : 'Allow Classical RSA');
+          rsaBtn.type = 'button';
+          rsaBtn.dataset.iamOidcToggleRsa = p.slug;
+          acts.append(
+            rsaBtn,
+            el('span', p.enabled ? 'badge badge-online' : 'badge', p.enabled ? 'enabled' : 'disabled'),
+          );
+          row.append(main, acts);
           oidcList.append(row);
         }
       }
@@ -1163,6 +1262,305 @@
         }
       }
     }
+  }
+
+  function ensureVaultCard() {
+    let card = root.querySelector('[data-vault-card]');
+    if (card) return card;
+    const accountsPane = root.querySelector('#settings-pane-accounts');
+    if (!accountsPane) return null;
+
+    card = el('article', 'card');
+    card.dataset.vaultCard = '1';
+
+    const head = el('header', 'card-head');
+    const titleWrap = el('div');
+    titleWrap.append(
+      el('h2', null, 'Post-Quantum Vault Custody (CNSA 2.0)'),
+      el('p', 'card-sub', 'ML-KEM-1024 + ML-DSA-87 user secrets stay in dedicated kernel Worker memory; optional split-share reload wrapping protects against storage-only or server-only compromise.'),
+    );
+    const badge = el('span', 'badge', 'Signed out');
+    badge.dataset.vaultBadge = '1';
+    head.append(titleWrap, badge);
+    card.append(head);
+
+    const statusErrBanner = el('div', 'banner banner-error');
+    statusErrBanner.setAttribute('role', 'alert');
+    statusErrBanner.dataset.vaultStatusError = '1';
+    statusErrBanner.hidden = true;
+    card.append(statusErrBanner);
+
+    const meta = el('dl', 'meta-grid');
+    meta.dataset.vaultMeta = '1';
+    card.append(meta);
+
+    // Enroll vault (shown when signedIn && keyless)
+    const enrollBox = el('div', 'iam-inline-form');
+    enrollBox.dataset.vaultEnrollBox = '1';
+    enrollBox.hidden = true;
+    const enrollPass = document.createElement('input');
+    enrollPass.type = 'password';
+    enrollPass.placeholder = 'New vault passphrase';
+    enrollPass.autocomplete = 'new-password';
+    enrollPass.dataset.vaultEnrollPass = '1';
+    const enrollBtn = el('button', 'btn-primary', 'Enroll Vault & Show Recovery Key');
+    enrollBtn.type = 'button';
+    enrollBtn.dataset.vaultEnrollBtn = '1';
+    enrollBox.append(enrollPass, enrollBtn);
+    card.append(enrollBox);
+
+    // Unlock vault (shown when signedIn && !keyless && !vault_unlocked)
+    const unlockBox = el('div', 'iam-inline-form');
+    unlockBox.dataset.vaultUnlockBox = '1';
+    unlockBox.hidden = true;
+    const unlockPass = document.createElement('input');
+    unlockPass.type = 'password';
+    unlockPass.placeholder = 'Vault passphrase';
+    unlockPass.autocomplete = 'current-password';
+    unlockPass.dataset.vaultUnlockPass = '1';
+    const unlockBtn = el('button', 'btn-primary', 'Unlock Vault');
+    unlockBtn.type = 'button';
+    unlockBtn.dataset.vaultUnlockBtn = '1';
+    unlockBox.append(unlockPass, unlockBtn);
+    card.append(unlockBox);
+
+    // Lock vault (shown when signedIn && !keyless && vault_unlocked)
+    const lockBox = el('div', 'card-actions');
+    lockBox.dataset.vaultLockBox = '1';
+    lockBox.hidden = true;
+    const lockBtn = el('button', 'btn-secondary', 'Lock Vault & Zeroize Memory');
+    lockBtn.type = 'button';
+    lockBtn.dataset.vaultLockBtn = '1';
+    lockBox.append(lockBtn);
+    card.append(lockBox);
+
+    // Strict volatile-only reload toggle (Decision 3)
+    const prefList = el('div', 'pref-list');
+    const prefRow = el('div', 'pref-row');
+    const prefText = el('div');
+    prefText.append(
+      el('strong', null, 'Strict volatile-only key custody'),
+      el('p', 'pref-desc', 'Clears server unlock share and IndexedDB wrap blob immediately. Requires vault passphrase re-entry after every page reload.'),
+    );
+    const volSwitch = el('button', 'switch');
+    volSwitch.type = 'button';
+    volSwitch.setAttribute('role', 'switch');
+    volSwitch.setAttribute('aria-checked', 'false');
+    volSwitch.setAttribute('aria-label', 'Strict volatile-only key custody');
+    volSwitch.dataset.vaultStrictVolatile = '1';
+    volSwitch.append(el('span', 'switch-thumb'));
+    prefRow.append(prefText, volSwitch);
+    prefList.append(prefRow);
+    card.append(prefList);
+
+    // Change Password form (signed-in, non-keyless)
+    const pwDetails = el('details', 'vault-details');
+    pwDetails.dataset.vaultPwSection = '1';
+    const pwSummary = el('summary', 'vault-summary');
+    pwSummary.append(el('span', null, 'Change Cloud Password (Signed Re-Auth)'));
+    pwDetails.append(pwSummary);
+    const pwForm = el('div', 'iam-inline-form');
+    const pwOld = document.createElement('input');
+    pwOld.type = 'password';
+    pwOld.placeholder = 'Current password';
+    pwOld.autocomplete = 'current-password';
+    pwOld.dataset.vaultPwOld = '1';
+    const pwNew = document.createElement('input');
+    pwNew.type = 'password';
+    pwNew.placeholder = 'New password';
+    pwNew.autocomplete = 'new-password';
+    pwNew.dataset.vaultPwNew = '1';
+    const pwBtn = el('button', 'btn-secondary', 'Update Password');
+    pwBtn.type = 'button';
+    pwBtn.dataset.vaultPwSubmit = '1';
+    pwForm.append(pwOld, pwNew, pwBtn);
+    pwDetails.append(pwForm);
+    card.append(pwDetails);
+
+    // 2-Step Signed Recovery form (available signed-in or signed-out)
+    const recDetails = el('details', 'vault-details');
+    recDetails.dataset.vaultRecSection = '1';
+    const recSummary = el('summary', 'vault-summary');
+    recSummary.append(el('span', null, 'Recover Account with Recovery Key'));
+    recDetails.append(recSummary);
+    const recForm = el('div', 'iam-inline-form');
+    const recUser = document.createElement('input');
+    recUser.type = 'text';
+    recUser.placeholder = 'Cloud username';
+    recUser.autocomplete = 'username';
+    recUser.dataset.vaultRecUser = '1';
+    const recKey = document.createElement('input');
+    recKey.type = 'text';
+    recKey.placeholder = 'Recovery key (XXXXXXXX-XXXXXXXX-…)';
+    recKey.autocomplete = 'off';
+    recKey.dataset.vaultRecKey = '1';
+    const recNewPw = document.createElement('input');
+    recNewPw.type = 'password';
+    recNewPw.placeholder = 'New password';
+    recNewPw.autocomplete = 'new-password';
+    recNewPw.dataset.vaultRecNewpw = '1';
+    const recBtn = el('button', 'btn-danger', 'Recover Password');
+    recBtn.type = 'button';
+    recBtn.dataset.vaultRecSubmit = '1';
+    recForm.append(recUser, recKey, recNewPw, recBtn);
+    recDetails.append(recForm);
+    card.append(recDetails);
+
+    // Identity Key Rotation form
+    const rotDetails = el('details', 'vault-details');
+    rotDetails.dataset.vaultRotSection = '1';
+    const rotSummary = el('summary', 'vault-summary');
+    rotSummary.append(el('span', null, 'Rotate Identity Keys (ML-KEM-1024 + ML-DSA-87)'));
+    rotDetails.append(rotSummary);
+    const rotForm = el('div', 'iam-inline-form');
+    const rotPass = document.createElement('input');
+    rotPass.type = 'password';
+    rotPass.placeholder = 'Current password';
+    rotPass.autocomplete = 'current-password';
+    rotPass.dataset.vaultRotPass = '1';
+    const rotRk = document.createElement('input');
+    rotRk.type = 'text';
+    rotRk.placeholder = 'Recovery key';
+    rotRk.autocomplete = 'off';
+    rotRk.dataset.vaultRotRk = '1';
+    const rotBtn = el('button', 'btn-secondary', 'Rotate Identity');
+    rotBtn.type = 'button';
+    rotBtn.dataset.vaultRotSubmit = '1';
+    rotForm.append(rotPass, rotRk, rotBtn);
+    rotDetails.append(rotForm);
+    card.append(rotDetails);
+
+    const sysrootsCard = accountsPane.querySelector('[data-sysroots-card]');
+    if (sysrootsCard) accountsPane.insertBefore(card, sysrootsCard);
+    else accountsPane.append(card);
+    return card;
+  }
+
+  function renderVaultCard(cloud, signedIn, busy) {
+    const card = ensureVaultCard();
+    if (!card) return;
+    const keyless = Boolean(cloud?.keyless);
+    const unlocked = Boolean(cloud?.vault_unlocked);
+    const strictVolatile = Boolean(cloud?.strict_volatile);
+    const statusError = typeof cloud?.vault_status_error === 'string' && cloud.vault_status_error.trim()
+      ? cloud.vault_status_error.trim()
+      : '';
+    const statusCode = typeof cloud?.vault_status_code === 'string' ? cloud.vault_status_code.trim() : '';
+    const isIntegrityError = statusCode === 'vault_storage_integrity_error';
+
+    // Codex L1: Surface non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
+    // `vault_storage_integrity_error`) explicitly instead of silently claiming "Unlocked in Kernel"!
+    const statusErrBanner = card.querySelector('[data-vault-status-error]');
+    if (statusErrBanner) {
+      if (signedIn && statusError) {
+        statusErrBanner.hidden = false;
+        statusErrBanner.textContent = isIntegrityError
+          ? `Vault storage integrity error (${statusCode}): ${statusError}`
+          : `Vault status error${statusCode ? ` (${statusCode})` : ''}: ${statusError}`;
+      } else {
+        statusErrBanner.hidden = true;
+        statusErrBanner.textContent = '';
+      }
+    }
+
+    const badge = card.querySelector('[data-vault-badge]');
+    if (badge) {
+      if (!signedIn) {
+        badge.textContent = 'Signed out';
+        badge.className = 'badge';
+      } else if (statusError) {
+        badge.textContent = isIntegrityError ? 'Storage Integrity Error' : 'Vault Status Error';
+        badge.className = 'badge badge-danger';
+      } else if (keyless) {
+        badge.textContent = 'Keyless — Enroll Required';
+        badge.className = 'badge badge-accent';
+      } else if (unlocked) {
+        badge.textContent = 'Unlocked in Kernel';
+        badge.className = 'badge badge-online';
+      } else {
+        badge.textContent = 'Locked';
+        badge.className = 'badge';
+      }
+    }
+
+    const meta = card.querySelector('[data-vault-meta]');
+    if (meta) {
+      const rows = [
+        ['Vault User ID', cloud?.user_id || '—'],
+        ['Key Version', cloud?.key_version ? `v${cloud.key_version}` : '—'],
+        ['Reload Custody', strictVolatile ? 'Strict volatile-only (re-enter passphrase on reload)' : 'Split-share IDB wrap (30 min idle auto-lock)'],
+      ];
+      if (signedIn && statusError) {
+        rows.push(['Server Vault Status', statusCode || 'error']);
+        if (unlocked) {
+          rows.push(['Kernel Worker Custody', 'Unlocked in RAM (server vault status check failed)']);
+        }
+      }
+      renderMeta(meta, rows);
+    }
+
+    const enrollBox = card.querySelector('[data-vault-enroll-box]');
+    const unlockBox = card.querySelector('[data-vault-unlock-box]');
+    const lockBox = card.querySelector('[data-vault-lock-box]');
+    const pwSection = card.querySelector('[data-vault-pw-section]');
+    const rotSection = card.querySelector('[data-vault-rot-section]');
+    if (enrollBox) enrollBox.hidden = !(signedIn && keyless);
+    if (unlockBox) unlockBox.hidden = !(signedIn && !keyless && !unlocked);
+    if (lockBox) lockBox.hidden = !(signedIn && !keyless && unlocked);
+    if (pwSection) pwSection.hidden = !(signedIn && !keyless);
+    if (rotSection) rotSection.hidden = !(signedIn && !keyless);
+
+    const volSwitch = card.querySelector('[data-vault-strict-volatile]');
+    if (volSwitch) {
+      volSwitch.setAttribute('aria-checked', String(strictVolatile));
+      volSwitch.disabled = busy;
+    }
+    for (const btn of card.querySelectorAll('button')) {
+      if (btn !== volSwitch) btn.disabled = busy;
+    }
+  }
+
+  function ensureOidcCreateForm() {
+    const oidcList = root.querySelector('[data-iam-oidc-list]');
+    if (!oidcList || root.querySelector('[data-iam-oidc-form]')) return;
+    const form = el('div', 'iam-grant-panel iam-inline-form');
+    form.dataset.iamOidcForm = '1';
+    const slugInp = document.createElement('input');
+    slugInp.type = 'text';
+    slugInp.placeholder = 'Provider slug (e.g. corp-idp)';
+    slugInp.autocomplete = 'off';
+    slugInp.dataset.iamOidcSlug = '1';
+    const issInp = document.createElement('input');
+    issInp.type = 'text';
+    issInp.placeholder = 'Issuer URL (https://idp.example)';
+    issInp.autocomplete = 'off';
+    issInp.dataset.iamOidcIssuer = '1';
+    const cidInp = document.createElement('input');
+    cidInp.type = 'text';
+    cidInp.placeholder = 'Client ID';
+    cidInp.autocomplete = 'off';
+    cidInp.dataset.iamOidcClientId = '1';
+    const jwksInp = document.createElement('input');
+    jwksInp.type = 'text';
+    jwksInp.placeholder = 'JWKS URL (provide JWKS URL or Static JWKS JSON below)';
+    jwksInp.autocomplete = 'off';
+    jwksInp.dataset.iamOidcJwksUri = '1';
+    const staticJwksInp = document.createElement('textarea');
+    staticJwksInp.rows = 3;
+    staticJwksInp.spellcheck = false;
+    staticJwksInp.placeholder = 'Static JWKS JSON (e.g. {"keys":[...]} — required if JWKS URL is blank)';
+    staticJwksInp.dataset.iamOidcStaticJwks = '1';
+    const rsaLabel = el('label', 'check-row');
+    const rsaChk = document.createElement('input');
+    rsaChk.type = 'checkbox';
+    rsaChk.checked = false;
+    rsaChk.dataset.iamOidcAllowRsa = '1';
+    rsaLabel.append(rsaChk, el('span', null, 'Allow classical RSA (PS384/RS384/RS256 opt-in; default ML-DSA-87 only)'));
+    const saveBtn = el('button', 'btn-primary', '+ Save OIDC Provider');
+    saveBtn.type = 'button';
+    saveBtn.dataset.iamOidcSave = '1';
+    form.append(slugInp, issInp, cidInp, jwksInp, staticJwksInp, rsaLabel, saveBtn);
+    oidcList.parentNode.insertBefore(form, oidcList);
   }
 
   function getSelectedSysrootRecord(ctx) {
@@ -1514,6 +1912,73 @@
     if (e.target.closest('[data-boot-timeout-apply]')) {
       const val = root.querySelector('[data-boot-timeout-select]')?.value || '0';
       send({ t: 'set_boot_timeout', timeout: val });
+      return;
+    }
+    if (e.target.closest('[data-vault-enroll-btn]')) {
+      const inp = root.querySelector('[data-vault-enroll-pass]');
+      const password = inp?.value || '';
+      if (!password) { showToast('error', 'Enter a vault passphrase to enroll.'); return; }
+      if (inp) inp.value = '';
+      send({
+        t: 'vault_action',
+        op: 'enroll_vault',
+        password,
+        username: state?.cloud?.cloud_user || undefined,
+        user_id: state?.cloud?.user_id || undefined,
+      });
+      return;
+    }
+    if (e.target.closest('[data-vault-unlock-btn]')) {
+      const inp = root.querySelector('[data-vault-unlock-pass]');
+      const password = inp?.value || '';
+      if (!password) { showToast('error', 'Enter your vault passphrase.'); return; }
+      if (inp) inp.value = '';
+      send({ t: 'vault_action', op: 'unlock', password, username: state?.cloud?.cloud_user || undefined });
+      return;
+    }
+    if (e.target.closest('[data-vault-lock-btn]')) {
+      send({ t: 'vault_action', op: 'lock' });
+      return;
+    }
+    if (e.target.closest('[data-vault-strict-volatile]')) {
+      const next = !Boolean(state?.cloud?.strict_volatile);
+      send({ t: 'vault_action', op: 'set_strict_volatile', enabled: next });
+      return;
+    }
+    if (e.target.closest('[data-vault-pw-submit]')) {
+      const oldInp = root.querySelector('[data-vault-pw-old]');
+      const newInp = root.querySelector('[data-vault-pw-new]');
+      const password = oldInp?.value || '';
+      const new_password = newInp?.value || '';
+      if (!password || !new_password) { showToast('error', 'Enter both current and new passwords.'); return; }
+      if (oldInp) oldInp.value = '';
+      if (newInp) newInp.value = '';
+      send({ t: 'vault_action', op: 'change_password', password, new_password, username: state?.cloud?.cloud_user || undefined });
+      return;
+    }
+    if (e.target.closest('[data-vault-rec-submit]')) {
+      const uInp = root.querySelector('[data-vault-rec-user]');
+      const kInp = root.querySelector('[data-vault-rec-key]');
+      const pInp = root.querySelector('[data-vault-rec-newpw]');
+      const username = (uInp?.value || '').trim();
+      const recovery_key = (kInp?.value || '').trim();
+      const new_password = pInp?.value || '';
+      if (!username || !recovery_key || !new_password) { showToast('error', 'Enter username, recovery key, and new password.'); return; }
+      if (kInp) kInp.value = '';
+      if (pInp) pInp.value = '';
+      send({ t: 'vault_action', op: 'recover', username, recovery_key, new_password });
+      return;
+    }
+    if (e.target.closest('[data-vault-rot-submit]')) {
+      const pInp = root.querySelector('[data-vault-rot-pass]');
+      const kInp = root.querySelector('[data-vault-rot-rk]');
+      const password = pInp?.value || '';
+      const recovery_key = (kInp?.value || '').trim();
+      if (!password || !recovery_key) { showToast('error', 'Enter current password and recovery key.'); return; }
+      if (pInp) pInp.value = '';
+      if (kInp) kInp.value = '';
+      send({ t: 'vault_action', op: 'rotate_identity', password, recovery_key, username: state?.cloud?.cloud_user || undefined });
+      return;
     }
   });
 
@@ -1805,6 +2270,83 @@
       const resp = await cloudApiCall('POST', `/api/cloud/orgs/${iamOrgSlug}/service-accounts`, { slug, display_name });
       if (resp.status >= 200 && resp.status < 300) {
         showToast('notice', `Created Service Account ${slug}`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const saKeygen = e.target.closest('[data-iam-sa-keygen]');
+    if (saKeygen && iamOrgSlug) {
+      const saId = saKeygen.dataset.iamSaKeygen;
+      send({ t: 'create_sa_key', org_slug: iamOrgSlug, sa_id: saId });
+      return;
+    }
+    if (e.target.closest('[data-iam-oidc-save]') && iamOrgSlug) {
+      const slug = root.querySelector('[data-iam-oidc-slug]')?.value?.trim();
+      const issuer = root.querySelector('[data-iam-oidc-issuer]')?.value?.trim();
+      const client_id = root.querySelector('[data-iam-oidc-client-id]')?.value?.trim();
+      const jwks_url = root.querySelector('[data-iam-oidc-jwks-uri]')?.value?.trim() || null;
+      const staticJwksRaw = root.querySelector('[data-iam-oidc-static-jwks]')?.value?.trim() || '';
+      const allow_classical_rsa = Boolean(root.querySelector('[data-iam-oidc-allow-rsa]')?.checked);
+      if (!slug || !issuer || !client_id) {
+        showToast('error', 'Enter OIDC provider slug, issuer, and client ID.');
+        return;
+      }
+      if (!jwks_url && !staticJwksRaw) {
+        showToast('error', 'Provide either a JWKS URL or Static JWKS JSON.');
+        return;
+      }
+      let static_jwks = null;
+      if (staticJwksRaw) {
+        try {
+          // Codex M6: Reject duplicate JSON object keys BEFORE `JSON.parse()` can silently collapse them!
+          const dupKey = findDuplicateJsonObjectKey(staticJwksRaw);
+          if (dupKey !== null) {
+            showToast('error', `Static JWKS JSON contains duplicate object key "${dupKey}".`);
+            return;
+          }
+          const parsed = JSON.parse(staticJwksRaw);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.keys)) {
+            showToast('error', 'Static JWKS JSON must be a JSON object with a "keys" array.');
+            return;
+          }
+          static_jwks = parsed;
+        } catch {
+          showToast('error', 'Static JWKS must be valid JSON (e.g. {"keys":[...]}).');
+          return;
+        }
+      }
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/oidc/providers`, {
+        slug,
+        issuer,
+        client_id,
+        ...(jwks_url ? { jwks_url } : {}),
+        ...(static_jwks ? { static_jwks } : {}),
+        allow_classical_rsa,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Saved OIDC provider ${slug} (${allow_classical_rsa ? 'ML-DSA-87 + RSA opt-in' : 'Pure ML-DSA-87'})`);
+        loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `HTTP ${resp.status}`);
+      }
+      return;
+    }
+    const oidcRsaBtn = e.target.closest('[data-iam-oidc-toggle-rsa]');
+    if (oidcRsaBtn && iamOrgSlug) {
+      const slug = oidcRsaBtn.dataset.iamOidcToggleRsa;
+      const existing = iamData.oidcProviders.find(p => p.slug === slug);
+      if (!existing) return;
+      const nextRsa = !Boolean(existing.allow_classical_rsa);
+      // Codex M7: Field-specific PATCH preserves static_jwks_json, jwks_url, and custom audience.
+      const resp = await cloudApiCall(
+        'PATCH',
+        `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/oidc/providers/${encodeURIComponent(slug)}`,
+        { allow_classical_rsa: nextRsa },
+      );
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `OIDC provider ${slug}: ${nextRsa ? 'Classical RSA opt-in enabled' : 'Enforcing pure ML-DSA-87 only'}`);
         loadIamOrgData(iamOrgSlug);
       } else {
         showToast('error', resp.body?.error || `HTTP ${resp.status}`);

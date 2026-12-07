@@ -194,7 +194,7 @@ impl BootProfile {
             _ => {}
         }
         if let Some(generation) = &self.generation
-            && (generation.len() != 64 || !generation.bytes().all(|b| b.is_ascii_hexdigit()))
+            && !abi::boot::is_lower_hex_sha384(generation)
         {
             return Err(Errno::EINVAL);
         }
@@ -307,13 +307,121 @@ pub struct BootStatusSnapshot {
     pub stage1_tmpfs_dropped: bool,
 }
 
-/// Parsed Release v2 images required for a standalone offline boot.
+/// Parsed Release v3 images required for a standalone offline boot.
 #[derive(Clone, Debug)]
 pub struct ReleaseImages {
     pub initramfs: Image,
+    /// Optional exact raw UTF-8 JSON bytes of `initramfs` (`images/<id>.json`).
+    /// Mandatory when `trust` / `release_binding` is present so Stage 1 verifies
+    /// `SHA-384(initramfs_raw) == release.initramfs` before mounting.
+    pub initramfs_raw: Option<Vec<u8>>,
     pub root_template: Image,
     pub base: Image,
     pub extensions: Vec<Image>,
+    /// Trust v3 anchor. ESP kernel & initramfs descriptors MUST verify against adjacent `.sig`
+    /// files under `os.kernel.v3` (ML-DSA-87); missing trust fails closed unless
+    /// `allow_unsigned_kernel` is explicitly set for tests/dev.
+    pub trust: Option<image::Trust>,
+    /// Optional signed raw `WasmKernelDescriptor` JSON bytes seeded into an ESP.
+    pub kernel_descriptor_raw: Option<Vec<u8>>,
+    /// Optional detached `os.kernel.v3` signature bytes seeded alongside `vmlinuz-os-wasm`.
+    pub kernel_signature_raw: Option<Vec<u8>>,
+    /// Optional signed raw `os.wasm.initramfs` descriptor JSON bytes seeded into an ESP.
+    pub initramfs_descriptor_raw: Option<Vec<u8>>,
+    /// Optional detached `os.kernel.v3` signature bytes seeded alongside `initramfs-os.img`.
+    pub initramfs_signature_raw: Option<Vec<u8>>,
+    /// Optional authenticated Release v3 binding digests (F1/H2/C2) enforced against mounted
+    /// initramfs bytes and ESP kernel/initramfs descriptors.
+    pub release_binding: Option<crate::linux_boot::ReleaseKernelBinding>,
+    /// Explicit dev/test escape hatch ONLY honored when `trust.is_none()` and
+    /// `release_binding.is_none()`. Production callers must leave this `false`.
+    pub allow_unsigned_kernel: bool,
+}
+
+impl ReleaseImages {
+    fn esp_seed_artifacts(&self) -> crate::linux_boot::EspSeedArtifacts<'_> {
+        let authenticated_upgrade = match (
+            self.trust.as_ref(),
+            self.release_binding.as_ref(),
+            self.kernel_descriptor_raw.as_deref(),
+            self.kernel_signature_raw.as_deref(),
+            self.initramfs_descriptor_raw.as_deref(),
+            self.initramfs_signature_raw.as_deref(),
+        ) {
+            (Some(t), Some(b), Some(kr), Some(ks), Some(ir), Some(is)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(t, b, kr, ks, ir, is).ok()
+            }
+            _ => None,
+        };
+        crate::linux_boot::EspSeedArtifacts {
+            kernel_raw: self.kernel_descriptor_raw.as_deref(),
+            kernel_sig: self.kernel_signature_raw.as_deref(),
+            initramfs_desc_raw: self.initramfs_descriptor_raw.as_deref(),
+            initramfs_sig: self.initramfs_signature_raw.as_deref(),
+            initramfs_sha384: self
+                .release_binding
+                .as_ref()
+                .map(|b| b.initramfs_sha384.as_str()),
+            authenticated_upgrade,
+        }
+    }
+
+    fn resolve_verified_initramfs(&self) -> vfs::Result<Image> {
+        if let Some(ref binding) = self.release_binding {
+            let Some(raw) = self.initramfs_raw.as_deref() else {
+                return Err(Errno::EACCES);
+            };
+            binding.verify_initramfs_image_bytes(raw)?;
+            let parsed = Image::parse(raw).map_err(|_| Errno::EINVAL)?;
+            if parsed.kind != image::Kind::Initramfs {
+                return Err(Errno::EINVAL);
+            }
+            Ok(parsed)
+        } else if self.trust.is_some() {
+            Err(Errno::EACCES)
+        } else if let Some(raw) = self.initramfs_raw.as_deref() {
+            let parsed = Image::parse(raw).map_err(|_| Errno::EINVAL)?;
+            if parsed.kind != image::Kind::Initramfs {
+                return Err(Errno::EINVAL);
+            }
+            Ok(parsed)
+        } else {
+            Ok(self.initramfs.clone())
+        }
+    }
+
+    fn verify_mounted_initramfs_bytes(&self) -> vfs::Result<()> {
+        self.resolve_verified_initramfs().map(|_| ())
+    }
+
+    fn verify_seed_kernel_before_esp(&self) -> vfs::Result<()> {
+        if self.trust.is_none() {
+            if !self.allow_unsigned_kernel || self.release_binding.is_some() {
+                return Err(Errno::EACCES);
+            }
+            return Ok(());
+        }
+        let trust = self.trust.as_ref().expect("checked above");
+        let Some(ref binding) = self.release_binding else {
+            return Err(Errno::EACCES);
+        };
+        self.verify_mounted_initramfs_bytes()?;
+        match (
+            self.kernel_descriptor_raw.as_deref(),
+            self.kernel_signature_raw.as_deref(),
+            self.initramfs_descriptor_raw.as_deref(),
+            self.initramfs_signature_raw.as_deref(),
+        ) {
+            (Some(k_raw), Some(k_sig), Some(i_raw), Some(i_sig)) => {
+                crate::linux_boot::AuthenticatedEspUpgrade::verify(
+                    trust, binding, k_raw, k_sig, i_raw, i_sig,
+                )?;
+                Ok(())
+            }
+            (None, None, None, None) => Ok(()),
+            _ => Err(Errno::EACCES),
+        }
+    }
 }
 
 /// Portable two-stage standalone offline boot runtime.
@@ -822,13 +930,13 @@ async fn populate_stage1_tmpfs<B: BlobStore>(
                 handles.insert(entry.path.clone(), created.handle);
             }
             Node::File {
-                sha256,
+                sha384,
                 size,
                 chunk_size,
                 chunks,
             } => {
                 let data =
-                    read_verified_image_file(blobs, sha256, *size, *chunk_size, chunks).await?;
+                    read_verified_image_file(blobs, sha384, *size, *chunk_size, chunks).await?;
                 let mut opts = OpenOptions::new();
                 opts.write(true).create(true).truncate(true);
                 let (created, open) = fs
@@ -1047,6 +1155,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         {
             return Err(Errno::EINVAL);
         }
+        release.verify_mounted_initramfs_bytes()?;
 
         let instance_id = instance_id.into();
         let boot_ts = (clock)();
@@ -1093,7 +1202,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             0o755,
             timespec_pair(&clock),
         ));
-        populate_stage1_tmpfs(&stage1_fs, &release.initramfs, &blobs).await?;
+        let verified_initramfs = release.resolve_verified_initramfs()?;
+        populate_stage1_tmpfs(&stage1_fs, &verified_initramfs, &blobs).await?;
         {
             let mut rc = Cred::root();
             rc.umask = 0;
@@ -1183,6 +1293,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // 4. Local `/dev` (`DevTmpFs` + `DmCryptDeviceBackend` + `VblkDeviceBackend`, ZERO remote devices) and `/dev/pts`.
         let vblk = Rc::new(VblkRegistry::new());
+        #[allow(clippy::arc_with_non_send_sync)]
         let dm_reg = Arc::new(DmCryptRegistry::new());
         // 3b. `/sys` (`SysFs` backed by live `vblk` + `dm_reg`) and `/sys/fs/cgroup` (`CgroupFs` backed by
         // `LocalProcessTable`).
@@ -1444,7 +1555,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         .await?;
 
         // 6. Stage 1 `/usr` (`ro,nodev` `ImageFs` from verified `Kind::Initramfs`).
-        let stage1_usr_entries = image_to_vfs_entries(&release.initramfs);
+        let stage1_usr_entries = image_to_vfs_entries(&verified_initramfs);
         let stage1_usr_fs = ImageFs::new(
             FsId("image:stage1-usr".to_string()),
             true,
@@ -1648,15 +1759,25 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // 2. Open the independent local `/boot` ESP (`os-esp-boot-v1`) FIRST before selecting
         //    or mounting `/sysroot`, resolve the single BLS entry + cmdline (`root=`, `os.usr=`,
-        //    `init=`), validate its kernel descriptor, and fail closed on RO oneshot consumption
-        //    (`BOOT-R3-P1-03`).
-        let version = self
-            .boot_profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
+        //    `init=`), verify its kernel descriptor (`os.kernel.v3` + C2 release binding), and fail
+        //    closed on RO oneshot consumption (`BOOT-R3-P1-03`).
+        let version = abi::boot::boot_version_for_generation(self.boot_profile.generation.as_deref())
+            .map_err(|_| Errno::EINVAL)?;
+        if let Err(e) = self.release.verify_seed_kernel_before_esp() {
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: errno_name(e),
+                        detail: format!(
+                            "kernel signature verification policy rejected boot before ESP open ({e:?})"
+                        ),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    format!("Cannot verify kernel signature ({e:?})."),
+                )
+                .await);
+        }
         let default_local_uuid_hint = match &self.boot_profile.root {
             RootSpec::CowFs { volume_uuid, .. } => volume_uuid.as_deref(),
             _ => None,
@@ -1665,12 +1786,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             CowFsConfig::local_browser(Rc::clone(&self.clock_fn))
                 .with_arena(ArenaConfig::fixed_32mib()),
         );
-        let esp = match crate::linux_boot::open_or_create_esp(
+        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&self.head_store),
             Rc::clone(&self.pack_store),
             default_local_uuid_hint,
             &version,
             esp_cfg,
+            self.release.esp_seed_artifacts(),
         )
         .await
         {
@@ -1715,12 +1837,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
-        let kernel_desc = match crate::linux_boot::read_esp_kernel_descriptor(
+        let kernel_res = crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
-            &esp_state.selected.kernel_path(),
+            &esp_state.selected,
+            &crate::linux_boot::KernelVerificationPolicy {
+                trust: self.release.trust.as_ref(),
+                binding: self.release.release_binding.as_ref(),
+                allow_unsigned_kernel: self.release.allow_unsigned_kernel,
+            },
         )
-        .await
-        {
+        .await;
+        let kernel_desc = match kernel_res {
             Ok(k) => k,
             Err(e) => {
                 drop(esp_dirty_guard);
@@ -3128,20 +3255,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         // Update the default ESP BLS entry if writable so rolling back from a corrupt volume
         // also points `os-local.conf` to the rolled-back volume UUID.
-        let version = self
-            .boot_profile
-            .generation
-            .as_deref()
-            .filter(|g| !g.is_empty())
-            .map(|g| format!("2.0.0-os+{}", &g[..g.len().min(12)]))
-            .unwrap_or_else(|| "2.0.0-os".to_string());
-        if let Ok(esp) = crate::linux_boot::open_or_create_esp(
+        let version = abi::boot::boot_version_for_generation(self.boot_profile.generation.as_deref())
+            .map_err(|_| Errno::EINVAL)?;
+        if let Ok(esp) = crate::linux_boot::open_or_create_esp_with_seed(
             Rc::clone(&self.head_store),
             Rc::clone(&self.pack_store),
             Some(rolled_uuid.as_str()),
             &version,
             CowFsConfig::local_browser(Rc::clone(&self.clock_fn))
                 .with_arena(ArenaConfig::fixed_32mib()),
+            self.release.esp_seed_artifacts(),
         )
         .await
         {
@@ -3744,6 +3867,7 @@ impl OfflineBootRuntime {
     /// Execute a full standalone offline boot (`Stage 0 -> Stage 1 -> cowfsck -> os-cowfs ->
     /// switch_root -> Stage 2`) or pause in `Stage1Recovery` when `EPROTONOSUPPORT`, corruption,
     /// `EBUSY`, or `boot_profile.recovery` occurs.
+    #[allow(clippy::too_many_arguments)]
     pub async fn boot(
         store: JsValue,
         boot_profile_json: String,
@@ -3751,6 +3875,14 @@ impl OfflineBootRuntime {
         root_template_json: String,
         base_json: String,
         extensions_json: JsValue,
+        trust_json: Option<String>,
+        kernel_json: Option<String>,
+        kernel_sig: Option<String>,
+        release_json: Option<String>,
+        allow_unsigned_kernel: Option<bool>,
+        release_sig: Option<String>,
+        initramfs_desc_json: Option<String>,
+        initramfs_sig: Option<String>,
     ) -> Result<OfflineBootRuntime, JsValue> {
         let profile: BootProfile = serde_json::from_str(&boot_profile_json)
             .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid boot profile: {e}")))?;
@@ -3761,6 +3893,59 @@ impl OfflineBootRuntime {
         let base = Image::parse(base_json.as_bytes())
             .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid base image: {e}")))?;
         let extensions = parse_extensions_array(&extensions_json)?;
+        let trust = match trust_json {
+            Some(ref s) if !s.trim().is_empty() => Some(
+                image::Trust::parse(s.as_bytes())
+                    .map_err(|e| js_errno(Errno::EINVAL, &format!("invalid trust bundle: {e}")))?,
+            ),
+            _ => None,
+        };
+        let release_raw = release_json.as_deref().filter(|s| !s.trim().is_empty());
+        let release_sig_raw = release_sig.as_deref().filter(|s| !s.trim().is_empty());
+        let release_binding = if let Some(ref trust) = trust {
+            let Some(rel_str) = release_raw else {
+                return Err(js_errno(
+                    Errno::EACCES,
+                    "authenticated offline boot requires release_json",
+                ));
+            };
+            let Some(sig_str) = release_sig_raw else {
+                return Err(js_errno(
+                    Errno::EACCES,
+                    "authenticated offline boot requires release_sig",
+                ));
+            };
+            let binding = crate::linux_boot::ReleaseKernelBinding::verify_authenticated_release(
+                rel_str.as_bytes(),
+                sig_str.as_bytes(),
+                trust,
+            )
+            .map_err(|e| js_errno(e, "release manifest authentication or floor check failed"))?;
+            binding
+                .verify_initramfs_image_bytes(initramfs_json.as_bytes())
+                .map_err(|e| {
+                    js_errno(
+                        e,
+                        "initramfs image SHA-384 does not match authenticated release.initramfs",
+                    )
+                })?;
+            Some(binding)
+        } else {
+            if release_raw.is_some() || release_sig_raw.is_some() {
+                return Err(js_errno(
+                    Errno::EACCES,
+                    "release_json/release_sig cannot be used without trust_json",
+                ));
+            }
+            None
+        };
+        let allow_unsigned = allow_unsigned_kernel.unwrap_or(false);
+        if trust.is_none() && (!allow_unsigned || release_binding.is_some()) {
+            return Err(js_errno(
+                Errno::EACCES,
+                "signed kernel verification requires trust_json unless allow_unsigned_kernel is explicitly enabled",
+            ));
+        }
 
         let adapter = Rc::new(JsCowfsStore { obj: store });
         let instance_id = format!("os-{}", crate::random_hex(12).map_err(map_vfs_err)?);
@@ -3770,9 +3955,25 @@ impl OfflineBootRuntime {
             profile,
             ReleaseImages {
                 initramfs,
+                initramfs_raw: Some(initramfs_json.into_bytes()),
                 root_template,
                 base,
                 extensions,
+                trust,
+                kernel_descriptor_raw: kernel_json
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                kernel_signature_raw: kernel_sig
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                initramfs_descriptor_raw: initramfs_desc_json
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                initramfs_signature_raw: initramfs_sig
+                    .filter(|s| !s.trim().is_empty())
+                    .map(String::into_bytes),
+                release_binding,
+                allow_unsigned_kernel: allow_unsigned,
             },
             Rc::clone(&adapter),
             adapter,

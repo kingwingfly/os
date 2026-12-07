@@ -776,9 +776,9 @@ test('L2 root seeding + EROFS, v2 statfs + non-root mknod, v2 FICLONE, and X-Pro
   const create = await guarded(open, { missing_in: tmp.handle.node.ino });
   assert.ok(create.ok, JSON.stringify(create));
   const inode = create.ok.stat.ino;
-  assert.match(create.ok.fd_epoch, /^[a-f0-9]{64}$/);
+  assert.match(create.ok.fd_epoch, /^[a-f0-9]{96}$/);
   const close = { close: { fd: create.ok.fd } };
-  assert.equal((await guarded(close, null, '0'.repeat(64))).err.errno, 'EBADF');
+  assert.equal((await guarded(close, null, '0'.repeat(96))).err.errno, 'EBADF');
   assert.ok('ok' in await guarded(close, null, create.ok.fd_epoch));
   assert.equal((await guarded(open, { missing_in: tmp.handle.node.ino })).err.errno, 'ESTALE');
   assert.equal((await guarded(open, { inode: inode + 1 })).err.errno, 'ESTALE');
