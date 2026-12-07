@@ -17,6 +17,25 @@
   let pendingSelectSrSlug = null;
   let showCreateForm = false;
   let localSection = null;
+  let cloudAuthTab = 'signin'; // 'signin' | 'register'
+  const CLOUD_USERNAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+  const RESERVED_CLOUD_USERNAMES = new Set([
+    'root', 'admin', 'administrator', 'system', 'sysadmin',
+    'operator', 'official', 'support', 'security', 'guest', 'nobody',
+  ]);
+  function isReservedCloudUsername(name) {
+    const clean = String(name || '').trim().toLowerCase();
+    return RESERVED_CLOUD_USERNAMES.has(clean) || clean.startsWith('root-');
+  }
+  function normalizeRegistrationMode(raw) {
+    const norm = typeof raw === 'string' ? raw.trim().toLowerCase() : 'closed';
+    return norm === 'open' || norm === 'invite' || norm === 'closed' ? norm : 'closed';
+  }
+  function registrationDisabledNote(mode) {
+    return mode === 'invite'
+      ? 'Account registration requires an invitation on this server.'
+      : 'Account registration is currently disabled by server policy.';
+  }
 
   // Phase 1 (#132) Recovery key local verification reminder state keyed by `(user_id, key_version)`.
   const RECOVERY_VERIFIED_PREFIX = 'os-pqc-recovery-verified:';
@@ -322,15 +341,45 @@
       cloudBadge.classList.toggle('badge-online', signedIn);
     }
 
+    if (signedIn && cloudAuthTab !== 'signin') cloudAuthTab = 'signin';
+    const isRegisterTab = !signedIn && cloudAuthTab === 'register';
+    const regMode = normalizeRegistrationMode(cloud.registration_mode);
+    const regEnabled = regMode === 'open' && cloud.registration_enabled === true;
+
     const signinForm = root.querySelector('[data-signin-form]');
     const connectedBox = root.querySelector('[data-connected-box]');
     if (signinForm) signinForm.hidden = signedIn;
     if (connectedBox) connectedBox.hidden = !signedIn;
 
+    for (const tabBtn of root.querySelectorAll('[data-cloud-tab]')) {
+      const active = tabBtn.dataset.cloudTab === cloudAuthTab;
+      tabBtn.classList.toggle('active', active);
+      tabBtn.setAttribute('aria-selected', String(active));
+      tabBtn.disabled = busy;
+    }
+    const userLabel = root.querySelector('[data-cloud-user-label]');
+    if (userLabel) userLabel.textContent = isRegisterTab ? 'Choose Cloud username' : 'Cloud username';
+    const passInputEl = root.querySelector('#cloud-auth-pass');
+    if (passInputEl) passInputEl.autocomplete = isRegisterTab ? 'new-password' : 'current-password';
+    const confirmWrap = root.querySelector('[data-register-confirm-wrap]');
+    if (confirmWrap) confirmWrap.hidden = !isRegisterTab;
+    const disabledNote = root.querySelector('[data-register-disabled-note]');
+    if (disabledNote) {
+      disabledNote.hidden = !(isRegisterTab && !regEnabled);
+      disabledNote.textContent = registrationDisabledNote(regMode);
+    }
+
     const signinBtn = root.querySelector('[data-signin-btn]');
     if (signinBtn) {
+      signinBtn.hidden = isRegisterTab;
       signinBtn.disabled = busy;
       signinBtn.textContent = busy ? 'Signing in…' : 'Sign in to Cloud';
+    }
+    const registerBtn = root.querySelector('[data-register-btn]');
+    if (registerBtn) {
+      registerBtn.hidden = !isRegisterTab;
+      registerBtn.disabled = busy || !regEnabled;
+      registerBtn.textContent = busy ? 'Creating account…' : 'Create Cloud account';
     }
     const signoutBtn = root.querySelector('[data-signout-btn]');
     if (signoutBtn) {
@@ -338,9 +387,9 @@
       signoutBtn.textContent = busy ? 'Signing out…' : 'Sign out of Cloud';
     }
     const scopeFieldset = root.querySelector('[data-scope-fieldset]');
-    if (scopeFieldset) scopeFieldset.disabled = busy;
-    for (const inp of root.querySelectorAll('#cloud-auth-user, #cloud-auth-pass')) {
-      inp.disabled = busy;
+    if (scopeFieldset) scopeFieldset.disabled = busy || (isRegisterTab && !regEnabled);
+    for (const inp of root.querySelectorAll('#cloud-auth-user, #cloud-auth-pass, #cloud-auth-pass-confirm')) {
+      inp.disabled = busy || (isRegisterTab && !regEnabled);
     }
 
     if (signedIn) {
@@ -1892,6 +1941,50 @@
     });
   }
 
+  function triggerRegister() {
+    if (!signinForm) return;
+    const cloud = state?.cloud || {};
+    const regMode = normalizeRegistrationMode(cloud.registration_mode);
+    if (!(regMode === 'open' && cloud.registration_enabled === true)) {
+      showToast('error', registrationDisabledNote(regMode));
+      return;
+    }
+    const userInput = signinForm.querySelector('#cloud-auth-user');
+    const passInput = signinForm.querySelector('#cloud-auth-pass');
+    const confirmInput = signinForm.querySelector('#cloud-auth-pass-confirm');
+    const username = (userInput?.value || '').trim();
+    const password = passInput?.value || '';
+    const confirm = confirmInput?.value || '';
+    if (!CLOUD_USERNAME_RE.test(username)) {
+      showToast('error', 'Username must start with a lowercase letter and use 1–32 lowercase letters, digits, "_" or "-".');
+      return;
+    }
+    if (isReservedCloudUsername(username)) {
+      showToast('error', 'Username is reserved.');
+      return;
+    }
+    if (!password) {
+      showToast('error', 'Enter a Cloud password.');
+      return;
+    }
+    if (password.includes('\0') || new TextEncoder().encode(password).length > 512) {
+      showToast('error', 'Cloud password must be at most 512 UTF-8 bytes and contain no NUL characters.');
+      return;
+    }
+    if (password !== confirm) {
+      showToast('error', 'Passwords do not match.');
+      return;
+    }
+    if (passInput) passInput.value = '';
+    if (confirmInput) confirmInput.value = '';
+    send({
+      t: 'cloud_register',
+      username,
+      password,
+      scope: buildScopeFromForm(signinForm),
+    });
+  }
+
   root.addEventListener('click', e => {
     const closeBtn = e.target.closest('[data-toast-close]');
     if (closeBtn) {
@@ -1935,8 +2028,23 @@
       else if (action === 'open-mounts') send({ t: 'open_mounts', tab: 'mounted' });
       return;
     }
+    const authTabBtn = e.target.closest('[data-cloud-tab]');
+    if (authTabBtn && (authTabBtn.dataset.cloudTab === 'signin' || authTabBtn.dataset.cloudTab === 'register')) {
+      const nextTab = authTabBtn.dataset.cloudTab;
+      if (cloudAuthTab !== nextTab) {
+        cloudAuthTab = nextTab;
+        const confirmInput = root.querySelector('#cloud-auth-pass-confirm');
+        if (confirmInput) confirmInput.value = '';
+        render();
+      }
+      return;
+    }
     if (e.target.closest('[data-signin-btn]')) {
       triggerSignIn();
+      return;
+    }
+    if (e.target.closest('[data-register-btn]')) {
+      triggerRegister();
       return;
     }
     if (e.target.closest('[data-signout-btn]')) {
@@ -2212,12 +2320,14 @@
     signinForm.addEventListener('keydown', e => {
       if (e.key === 'Enter' && e.target.matches('input[type="text"], input[type="password"], input:not([type])')) {
         e.preventDefault();
-        triggerSignIn();
+        if (cloudAuthTab === 'register') triggerRegister();
+        else triggerSignIn();
       }
     });
     signinForm.addEventListener('submit', e => {
       e.preventDefault();
-      triggerSignIn();
+      if (cloudAuthTab === 'register') triggerRegister();
+      else triggerSignIn();
     });
   }
 

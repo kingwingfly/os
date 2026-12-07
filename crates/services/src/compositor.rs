@@ -2770,6 +2770,11 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 username,
                 password,
                 scope,
+            }
+            | AccountPortalAction::CloudRegister {
+                username,
+                password,
+                scope,
             } => {
                 validate_portal_str(username, 128, false)?;
                 validate_portal_str(password, 512, false)?;
@@ -2901,6 +2906,9 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 }
                 if let Some(ts) = cloud.recovery_key_verified_at.as_deref() {
                     validate_portal_str(ts, 64, true)?;
+                }
+                if let Some(mode) = cloud.registration_mode.as_deref() {
+                    validate_portal_str(mode, 32, true)?;
                 }
                 if cloud.attached_devices.len() > 32 {
                     return Err(Errno::E2BIG);

@@ -263,6 +263,11 @@ pub enum SettingsUiMsg {
         password: String,
         scope: RemoteScope,
     },
+    CloudRegister {
+        username: String,
+        password: String,
+        scope: RemoteScope,
+    },
     CloudSignOut {},
     SwitchLocalUser {},
     OpenMounts {
@@ -818,6 +823,8 @@ mod tests {
                 vault_status_error: None,
                 vault_status_code: None,
                 recovery_key_verified_at: None,
+                registration_mode: Some("closed".into()),
+                registration_enabled: false,
             },
             notice: Some("Cloud credentials active.".into()),
         });
@@ -896,6 +903,23 @@ mod tests {
                 recovery_key: None,
                 username: None,
                 user_id: None,
+            }
+        );
+
+        let reg: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"cloud_register","username":"alice","password":"secret","scope":{"cloud_fs":false,"devices":["archive"],"containers":false,"relay":false,"volumes":false,"volume_ids":[],"volumes_ro":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            reg,
+            SettingsUiMsg::CloudRegister {
+                username: "alice".into(),
+                password: "secret".into(),
+                scope: RemoteScope {
+                    cloud_fs: false,
+                    devices: vec!["archive".into()],
+                    ..Default::default()
+                },
             }
         );
 

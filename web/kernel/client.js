@@ -1527,7 +1527,15 @@ async function refreshAuthenticatedBootTrustForReboot() {
 
 function boot(bootOverride = null) {
   if (starting) return starting;
-  bootOverride = bootOverride ?? queuedBootOverride;
+  if (bootOverride && queuedBootOverride && typeof bootOverride === 'object' && typeof queuedBootOverride === 'object') {
+    bootOverride = {
+      ...queuedBootOverride,
+      ...bootOverride,
+      forceBootMenu: Boolean(queuedBootOverride.forceBootMenu || bootOverride.forceBootMenu),
+    };
+  } else {
+    bootOverride = bootOverride ?? queuedBootOverride;
+  }
   queuedBootOverride = null;
   pendingRebootBootMenu = false;
   let pendingChoice = null;
@@ -5006,8 +5014,15 @@ async function handle(port, message) {
         throw Object.assign(new Error(refused.detail ?? refused.errno), refused);
       });
     };
-    if (message.bootOverride && !starting && !queuedBootOverride) {
-      queuedBootOverride = message.bootOverride;
+    if (message.bootOverride && typeof message.bootOverride === 'object' && !starting) {
+      if (!queuedBootOverride || typeof queuedBootOverride !== 'object') {
+        queuedBootOverride = { ...message.bootOverride };
+      } else {
+        queuedBootOverride = {
+          ...queuedBootOverride,
+          forceBootMenu: Boolean(queuedBootOverride.forceBootMenu || message.bootOverride.forceBootMenu),
+        };
+      }
     }
     if (VAULT_RPCS.has(message.type)) {
       const value = await vaultHost.handleRpc(message.type, message.args ?? {});

@@ -117,6 +117,10 @@ pub struct CloudAccountSummary {
     pub vault_status_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_key_verified_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_mode: Option<String>,
+    #[serde(default)]
+    pub registration_enabled: bool,
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +128,11 @@ pub struct CloudAccountSummary {
 pub enum AccountPortalAction {
     Status {},
     CloudSignIn {
+        username: String,
+        password: String,
+        scope: abi::auth_v2::RemoteScope,
+    },
+    CloudRegister {
         username: String,
         password: String,
         scope: abi::auth_v2::RemoteScope,

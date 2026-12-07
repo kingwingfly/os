@@ -1327,6 +1327,8 @@ mod tests {
                         vault_status_error: Some("stored key slot corrupted".into()),
                         vault_status_code: Some("vault_storage_integrity_error".into()),
                         recovery_key_verified_at: Some("2026-12-07T10:00:00.000Z".into()),
+                        registration_mode: Some("closed".into()),
+                        registration_enabled: false,
                     },
                     notice: None,
                 },

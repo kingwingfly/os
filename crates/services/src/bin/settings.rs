@@ -547,6 +547,30 @@ impl SettingsApp {
                     },
                 })?;
             }
+            SettingsUiMsg::CloudRegister {
+                username,
+                password,
+                scope,
+            } => {
+                let user = username.trim().to_owned();
+                if user.is_empty() || password.is_empty() {
+                    self.core.error = Some("Enter both cloud username and password.".into());
+                    return self.push_snapshot();
+                }
+                if password.len() > 512 || password.contains('\0') {
+                    self.core.error = Some(
+                        "Cloud password must be at most 512 UTF-8 bytes and contain no NUL characters.".into(),
+                    );
+                    return self.push_snapshot();
+                }
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::CloudRegister {
+                        username: user,
+                        password,
+                        scope,
+                    },
+                })?;
+            }
             SettingsUiMsg::CloudSignOut {} => {
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::CloudSignOut {},

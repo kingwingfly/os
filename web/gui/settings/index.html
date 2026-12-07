@@ -78,14 +78,23 @@
         </header>
 
         <form class="cloud-signin-form" data-signin-form>
+          <div class="cloud-auth-tabs" role="tablist" aria-label="Cloud authentication mode">
+            <button type="button" role="tab" class="cloud-auth-tab active" data-cloud-tab="signin" aria-selected="true">Sign in</button>
+            <button type="button" role="tab" class="cloud-auth-tab" data-cloud-tab="register" aria-selected="false">Create account</button>
+          </div>
+          <p class="card-sub cloud-register-disabled-note" data-register-disabled-note role="status" hidden>Account registration is currently disabled by server policy.</p>
           <div class="field-grid">
             <label for="cloud-auth-user">
-              <span>Cloud username</span>
+              <span data-cloud-user-label>Cloud username</span>
               <input id="cloud-auth-user" name="cloud_username" autocomplete="username" required maxlength="64">
             </label>
             <label for="cloud-auth-pass">
               <span>Cloud password</span>
               <input id="cloud-auth-pass" name="cloud_password" type="password" autocomplete="current-password" required>
+            </label>
+            <label for="cloud-auth-pass-confirm" data-register-confirm-wrap hidden>
+              <span>Confirm Cloud password</span>
+              <input id="cloud-auth-pass-confirm" name="cloud_password_confirm" type="password" autocomplete="new-password">
             </label>
           </div>
 
@@ -112,6 +121,7 @@
 
           <div class="card-actions">
             <button type="button" class="btn-primary cloud-btn-signin" data-signin-btn>Sign in to Cloud</button>
+            <button type="button" class="btn-primary cloud-btn-register" data-register-btn hidden disabled>Create Cloud account</button>
           </div>
         </form>
 

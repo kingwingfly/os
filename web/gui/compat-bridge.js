@@ -55,6 +55,7 @@ export function installDesktopCompatBridge({
   onSessionEnded,
   onChanged,
   onCloudSignIn,
+  onCloudRegister,
   onCloudSignOut,
   onCreateSaKey,
   onFinalizeSaKey,
@@ -669,6 +670,30 @@ export function installDesktopCompatBridge({
           : `Cloud vault status check failed (HTTP ${authRes.status}).`;
       }
     }
+    let regStatus = null;
+    if (!signedIn && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      // Best-effort read of server-advertised `registration_mode` while signed out so
+      // Settings → Accounts & Cloud reflects `open` / `invite` / `closed` accurately
+      // (failing closed to `closed` offline or on non-2xx without polluting vault error
+      // state or populating signed-in `authStatus` identity fields from ambient cookies).
+      const opts = { cache: 'no-store' };
+      if (typeof AbortSignal?.timeout === 'function') opts.signal = AbortSignal.timeout(3000);
+      const pubRes = await fetch('/api/cloud-auth/status', opts).catch(() => null);
+      if (pubRes?.ok) {
+        try {
+          const parsed = await pubRes.json();
+          if (parsed && typeof parsed === 'object') regStatus = parsed;
+        } catch { /* fail closed */ }
+      }
+    }
+    const regSource = signedIn ? authStatus : regStatus;
+    const rawRegMode = typeof regSource?.registration_mode === 'string'
+      ? regSource.registration_mode.trim().toLowerCase()
+      : 'closed';
+    const registrationMode = (rawRegMode === 'open' || rawRegMode === 'invite' || rawRegMode === 'closed')
+      ? rawRegMode
+      : 'closed';
+    const registrationEnabled = registrationMode === 'open' && regSource?.registration_enabled === true;
     const rawVerifiedAt = (!authStatus?.keyless && typeof authStatus?.user_id === 'string' && typeof authStatus?.key_version === 'number')
       ? getRecoveryKeyVerifiedAt(authStatus.user_id, authStatus.key_version)
       : null;
@@ -714,6 +739,8 @@ export function installDesktopCompatBridge({
       ...(vaultStatusError ? { vault_status_error: vaultStatusError } : {}),
       ...(vaultStatusCode ? { vault_status_code: vaultStatusCode } : {}),
       ...(recoveryKeyVerifiedAt ? { recovery_key_verified_at: recoveryKeyVerifiedAt } : {}),
+      registration_mode: registrationMode,
+      registration_enabled: registrationEnabled,
       ...(context ? { context } : {}),
       ...(bootPref ? { boot_pref: bootPref } : {}),
     };
@@ -916,6 +943,33 @@ export function installDesktopCompatBridge({
             local,
             cloud,
             notice: 'Cloud credentials active; local OS account unchanged.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'cloud_register') {
+        if (typeof onCloudRegister !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Cloud account registration is unavailable.' });
+          return;
+        }
+        try {
+          const status = await onCloudRegister(action.username, action.password, action.scope);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          const { local, cloud } = await gatherAccountPortalState(status);
+          await sendOutcome({
+            status: 'state',
+            local,
+            cloud,
+            notice: 'Cloud account created and signed in; recovery key verified locally.',
           });
         } catch (err) {
           await sendOutcome({
