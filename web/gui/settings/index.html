@@ -8,6 +8,14 @@
         </svg>
         <span>Accounts &amp; Cloud</span>
       </button>
+      <button type="button" role="tab" id="settings-tab-security" aria-controls="settings-pane-security" data-section="security" aria-selected="false" tabindex="-1">
+        <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4.5" y="10.5" width="15" height="9.5" rx="2.2"/>
+          <path d="M8 10.5V7.5a4 4 0 0 1 8 0v3"/>
+        </svg>
+        <span>Security</span>
+        <span class="badge badge-accent" data-security-nav-badge hidden title="Recovery key has not been verified on this device yet" style="margin-left:auto;font-size:10px;padding:1px 6px;">Verify</span>
+      </button>
       <button type="button" role="tab" id="settings-tab-iam" aria-controls="settings-pane-iam" data-section="iam" aria-selected="false" tabindex="-1">
         <svg class="nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 3l7 3v5c0 4.5-3 8.2-7 10-4-1.8-7-5.5-7-10V6l7-3Z"/>
@@ -83,8 +91,9 @@
 
           <fieldset class="scope-box" data-scope-fieldset>
             <legend>Requested scopes</legend>
+            <p class="card-sub cloud-scope-note" style="margin:0 0 8px;">Cloud sign-in authenticates your account only; mount storage explicitly.</p>
             <div class="scope-grid">
-              <label class="check-row"><input type="checkbox" name="cloud_fs" checked><span>Cloud filesystem (<code>/mnt/cloud</code>)</span></label>
+              <label class="check-row"><input type="checkbox" name="cloud_fs"><span>Cloud filesystem (<code>/mnt/cloud</code>)</span></label>
               <label class="check-row"><input type="checkbox" name="dev_archive" checked><span>Device: <code>/dev/archive</code></span></label>
               <label class="check-row"><input type="checkbox" name="dev_media" checked><span>Device: <code>/dev/media</code></span></label>
               <label class="check-row"><input type="checkbox" name="dev_snd" checked><span>Device: <code>/dev/snd</code></span></label>
@@ -204,6 +213,91 @@
         <dl class="meta-grid" data-local-summary></dl>
         <div class="card-actions">
           <button type="button" class="btn-secondary" data-action="open-mounts">Manage Mounts &amp; Storage…</button>
+        </div>
+      </article>
+    </section>
+
+    <section role="tabpanel" id="settings-pane-security" aria-labelledby="settings-tab-security" data-view="security" hidden>
+      <div class="pane-head">
+        <div>
+          <h1>Security &amp; Recovery Key</h1>
+          <p class="pane-sub">Verify your offline CNSA 2.0 recovery key locally (zero network upload) or rotate your identity keys.</p>
+        </div>
+        <button type="button" class="btn-secondary" data-action="refresh">Refresh</button>
+      </div>
+
+      <article class="card" data-security-signed-out>
+        <header class="card-head">
+          <div>
+            <h2>Sign in to Cloud Required</h2>
+            <p class="card-sub">Sign in under <strong>Accounts &amp; Cloud</strong> to verify or rotate your Post-Quantum recovery key.</p>
+          </div>
+        </header>
+        <div class="card-actions">
+          <button type="button" class="btn-primary" data-security-go-accounts>Open Accounts &amp; Cloud</button>
+        </div>
+      </article>
+
+      <article class="card" data-security-keyless hidden>
+        <header class="card-head">
+          <div>
+            <h2>Vault Enrollment Required</h2>
+            <p class="card-sub">Your Cloud account does not have an enrolled CNSA 2.0 vault recovery key yet. Enroll your vault passphrase under <strong>Accounts &amp; Cloud</strong> first.</p>
+          </div>
+          <span class="badge badge-accent">Keyless</span>
+        </header>
+        <div class="card-actions">
+          <button type="button" class="btn-primary" data-security-go-accounts>Enroll Vault in Accounts &amp; Cloud</button>
+        </div>
+      </article>
+
+      <article class="card" data-security-recovery-card hidden>
+        <header class="card-head">
+          <div>
+            <h2>Recovery Key Backup Status</h2>
+            <p class="card-sub">Your 256-bit recovery key (8 hyphenated uppercase hex groups) is never stored by the server. Verification state is stored locally per <code>(user_id, key_version)</code>.</p>
+          </div>
+          <span class="badge badge-accent" data-recovery-reminder-badge>Not yet verified locally</span>
+        </header>
+        <dl class="meta-grid" data-recovery-meta></dl>
+        <p class="card-sub" data-recovery-reminder-note style="margin:8px 0 0;">
+          Reminder: run a quick offline dry-run check below to confirm your saved recovery key matches your active key version.
+        </p>
+      </article>
+
+      <article class="card" data-recovery-verify-panel hidden>
+        <header class="card-head">
+          <div>
+            <h2>Verify my recovery key</h2>
+            <p class="card-sub">100% client-side dry-run using local <code>pqc-auth</code> WASM. Your recovery key is <strong>never</strong> transmitted to the server.</p>
+          </div>
+        </header>
+        <div class="iam-inline-form">
+          <input
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="XXXXXXXX-XXXXXXXX-XXXXXXXX-… (or 43-char base64url)"
+            aria-label="Recovery key to verify locally"
+            data-recovery-verify-input
+            style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;"
+          >
+          <button type="button" class="btn-primary" data-recovery-verify-btn>Verify my recovery key</button>
+        </div>
+        <p class="card-sub" role="status" data-recovery-verify-status hidden style="margin:8px 0 0;"></p>
+      </article>
+
+      <article class="card" data-recovery-rotate-panel hidden>
+        <header class="card-head">
+          <div>
+            <h2>Rotate recovery key &amp; identity keys</h2>
+            <p class="card-sub">Rotates your ML-KEM-1024 + ML-DSA-87 identity bundle to the next key version, clears any stale unverified reminder, and opens the mandatory recovery-key modal with 2-group spot-check verification.</p>
+          </div>
+        </header>
+        <div class="iam-inline-form">
+          <input type="password" autocomplete="current-password" placeholder="Current Cloud password" aria-label="Current Cloud password" data-recovery-rotate-pass>
+          <input type="text" autocomplete="off" spellcheck="false" placeholder="Current recovery key (XXXXXXXX-…)" aria-label="Current recovery key" data-recovery-rotate-rk style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">
+          <button type="button" class="btn-secondary" data-recovery-rotate-btn>Rotate recovery key</button>
         </div>
       </article>
     </section>

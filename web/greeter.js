@@ -4,11 +4,16 @@ import './session-viewport.js';
 import { kernelCall, kernelPort } from './kernel/protocol.js';
 import { enterSession, sessionTarget } from './session-targets.js';
 import {
+  CLOUD_USERNAME_RE,
   pqcCloudLogin,
+  pqcCloudRegister,
   pqcBootstrapRoot,
   pqcEnrollVault,
   pqcWipeVaultOnLogout,
   pqcCloudStatus,
+  formatRecoveryKeyDisplay,
+  isReservedCloudUsername,
+  markRecoveryKeyVerified,
 } from './pqc-auth-client.js';
 import {
   promptRootBootstrapCredentials,
@@ -103,6 +108,9 @@ async function greeterCall(op, args, scope) {
           subtitle: 'Your root account is now bootstrapped with CNSA 2.0 keys. Store this 256-bit recovery key offline before continuing — it will NOT be shown again and is required if you lose your root passphrase.',
           secretText: recovery_key_display,
           filename: 'os-root-recovery-key.txt',
+          username: 'root',
+          userId: 'u-root-0000000000000000000000000000',
+          keyVersion: 1,
           requireAck: true,
         });
       };
@@ -143,14 +151,85 @@ async function greeterCall(op, args, scope) {
           kind: 'recovery-key',
           title: 'Save Your Account Recovery Key',
           subtitle: 'Your zero-knowledge PQC vault is now enrolled. Store this 256-bit recovery key offline before continuing — it will not be shown again.',
-          secretText: enrolled.recovery_key_display,
+          secretText: formatRecoveryKeyDisplay(enrolled.recovery_key_display),
           filename: `os-recovery-key-${enrolled.user_id || 'account'}.txt`,
+          username: body.username ?? body.user ?? username,
+          userId: enrolled.user_id || body.user_id,
+          keyVersion: enrolled.key_version ?? 1,
           requireAck: true,
         });
       }
     }
     setPendingCloudAttach({
       username: body.username ?? body.user ?? username,
+      uid: body.uid,
+      gid: body.gid,
+      groups: body.groups,
+    }, scope);
+    return body;
+  }
+  if (op === 'register') {
+    const cleanUser = typeof args?.username === 'string' ? args.username.trim() : '';
+    const password = args?.password ?? '';
+    if (!cleanUser) throw new Error('Cloud username is required.');
+    if (isReservedCloudUsername(cleanUser)) {
+      throw new Error('That username is reserved and cannot be registered.');
+    }
+    if (!CLOUD_USERNAME_RE.test(cleanUser)) {
+      throw new Error('Username must start with a lowercase letter and use up to 32 lowercase letters, digits, underscores, or hyphens.');
+    }
+    if (typeof password !== 'string' || !password) {
+      throw new Error('Cloud passphrase is required.');
+    }
+    const port = kernelPort();
+    const vaultBefore = port ? await port.request('vault_status', {}).catch(() => null) : null;
+    const startLockEpoch = typeof vaultBefore?.lockEpoch === 'number' ? vaultBefore.lockEpoch : null;
+    let recoveryModalShown = false;
+    const presentRecoveryKey = async ({ user_id, recovery_key_display, body: regBody }) => {
+      if (recoveryModalShown || !recovery_key_display) return;
+      recoveryModalShown = true;
+      const displayKey = formatRecoveryKeyDisplay(recovery_key_display);
+      const keyVer = Number.isInteger(Number(regBody?.key_version)) && Number(regBody?.key_version) >= 1
+        ? Number(regBody.key_version)
+        : 1;
+      if (args?.skipRecoveryModal !== true) {
+        await showOneTimeSecretDialog({
+          kind: 'recovery-key',
+          title: 'Save & Verify Your One-Time Recovery Key',
+          subtitle: 'Your Pure-PQC Cloud account is now registered. Copy or download this 256-bit recovery key offline and complete the 2-group spot-check before continuing — it will NOT be shown again.',
+          secretText: displayKey,
+          filename: `os-recovery-key-${user_id || cleanUser}.txt`,
+          username: regBody?.username ?? cleanUser,
+          userId: user_id,
+          keyVersion: keyVer,
+          requireAck: true,
+          requireSpotCheck: true,
+        });
+        markRecoveryKeyVerified(user_id, keyVer);
+      }
+    };
+    const body = await pqcCloudRegister(cleanUser, password, {
+      origin: location.origin,
+      kernelPort: port,
+      ...(startLockEpoch !== null ? { startLockEpoch } : {}),
+      onRecoveryKeyCommitted: presentRecoveryKey,
+    });
+    if (body?.switchedOrLocked === true || body?.recovery_key_suppressed === true) {
+      setPendingCloudAttach(null);
+      throw Object.assign(
+        new Error('Local session changed or vault locked during Cloud registration; aborted credential attachment.'),
+        { errno: 'ECANCELED' },
+      );
+    }
+    if (body?.recovery_key_display && !recoveryModalShown) {
+      await presentRecoveryKey({
+        user_id: body.user_id,
+        recovery_key_display: body.recovery_key_display,
+        body,
+      });
+    }
+    setPendingCloudAttach({
+      username: body.username ?? body.user ?? cleanUser,
       uid: body.uid,
       gid: body.gid,
       groups: body.groups,
@@ -169,16 +248,27 @@ async function greeterCall(op, args, scope) {
   throw new TypeError('Unsupported greeter operation.');
 }
 
-async function cloudAccount() {
+function normalizeRegistrationMode(raw) {
+  const norm = typeof raw === 'string' ? raw.trim().toLowerCase() : 'closed';
+  return norm === 'open' || norm === 'invite' || norm === 'closed' ? norm : 'closed';
+}
+
+async function cloudAuthStatus() {
   if (navigator.onLine === false) return null;
   try {
     const res = await fetch('/api/cloud-auth/status', { cache: 'no-store', signal: AbortSignal.timeout(3000) });
     if (!res.ok) return null;
     const status = await res.json();
-    if (status.signed_in === true && Number.isInteger(status.uid) && typeof status.cloud_user === 'string') {
-      return { ...status, user: status.cloud_user };
-    }
+    return status && typeof status === 'object' ? status : null;
   } catch { /* Cloud is optional when entering a local session. */ }
+  return null;
+}
+
+async function cloudAccount() {
+  const status = await cloudAuthStatus();
+  if (status && status.signed_in === true && Number.isInteger(status.uid) && typeof status.cloud_user === 'string') {
+    return { ...status, user: status.cloud_user };
+  }
   return null;
 }
 
@@ -207,10 +297,15 @@ window.osGreeter = {
   target: () => target,
   state: () => ({ session, boot }),
   pqcCloudLogin: (username, password, opts = {}) => pqcCloudLogin(username, password, { origin: location.origin, ...opts }),
+  pqcCloudRegister: (username, password, opts = {}) => pqcCloudRegister(username, password, { origin: location.origin, ...opts }),
+  cloudRegister: (username, password, scope, opts = {}) => greeterCall('register', { username, password, ...opts }, scope),
   pqcBootstrapRoot: (bootstrapSecret, rootPassword, opts = {}) => pqcBootstrapRoot(bootstrapSecret, rootPassword, { origin: location.origin, ...opts }),
   pqcEnrollVault: (userId, passphrase, opts = {}) => pqcEnrollVault(userId, passphrase, { origin: location.origin, ...opts }),
   identity: async () => {
-    const cloud = await cloudAccount();
+    const status = await cloudAuthStatus();
+    const cloud = status && status.signed_in === true && Number.isInteger(status.uid) && typeof status.cloud_user === 'string'
+      ? { ...status, user: status.cloud_user }
+      : null;
     // A cold greeter can offer local entry before starting the kernel.
     const local = controlsInspected ? await inspectControls().catch(() => {
       session = boot = null;
@@ -222,6 +317,8 @@ window.osGreeter = {
       signed_in: !!cloud,
       can_end: !controlsInspected || (!!session && !session.shutdown?.complete),
       root: local?.uid === 0,
+      registration_mode: normalizeRegistrationMode(status?.registration_mode),
+      registration_enabled: status?.registration_enabled === true,
     };
   },
   lifecycle: async operation => {
@@ -256,6 +353,20 @@ window.osGreeter = {
   enter: async (mode, target, username, password, scopeJson) => {
     setPendingCloudAttach(null);
     const scope = parseScope(scopeJson, mode);
+    if (mode === 'register') {
+      const path = sessionTarget(target);
+      await greeterCall('register', { username, password }, scope);
+      windows?.postMessage('changed');
+      const activeSession = await greeterCall({ login_session: { action: { op: 'inspect' } } }, null, scope);
+      if (activeSession?.shutdown) {
+        if (!activeSession.shutdown.complete) {
+          throw new Error('The previous session is still shutting down. Try again shortly.');
+        }
+        await greeterCall({ login_session: { action: { op: 'restart', session: activeSession.id } } }, null, scope);
+      }
+      location.replace(path);
+      return;
+    }
     if (mode === 'current' && expected && !expected.signed_in && expected.uid == null) {
       expected.uid = (await inspectControls()).uid;
     }

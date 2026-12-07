@@ -16,6 +16,49 @@
   let selectedSrSlug = null;
   let pendingSelectSrSlug = null;
   let showCreateForm = false;
+  let localSection = null;
+
+  // Phase 1 (#132) Recovery key local verification reminder state keyed by `(user_id, key_version)`.
+  const RECOVERY_VERIFIED_PREFIX = 'os-pqc-recovery-verified:';
+  const recoveryVerifiedMem = new Map();
+  let pendingRecoveryVerify = null;
+  let pendingRecoveryRotate = null;
+  let recoveryVerifyFeedback = null; // { ok: boolean, text: string }
+
+  function recoveryVerifiedKey(userId, keyVersion) {
+    const uid = typeof userId === 'string' ? userId.trim() : '';
+    const ver = Number(keyVersion);
+    if (!uid || !Number.isInteger(ver) || ver < 1) return null;
+    return `${RECOVERY_VERIFIED_PREFIX}${uid}:v${ver}`;
+  }
+
+  function readRecoveryVerifiedAt(cloud) {
+    const key = recoveryVerifiedKey(cloud?.user_id, cloud?.key_version);
+    if (!key) return null;
+    if (typeof cloud?.recovery_key_verified_at === 'string' && cloud.recovery_key_verified_at.trim()) {
+      return cloud.recovery_key_verified_at.trim();
+    }
+    try {
+      const stored = window.localStorage?.getItem(key);
+      if (typeof stored === 'string' && stored.trim()) return stored.trim();
+    } catch { /* sandboxed opaque iframe falls back to host snapshot + memory */ }
+    return recoveryVerifiedMem.get(key) || null;
+  }
+
+  function writeRecoveryVerifiedAt(userId, keyVersion, iso = new Date().toISOString()) {
+    const key = recoveryVerifiedKey(userId, keyVersion);
+    if (!key) return null;
+    recoveryVerifiedMem.set(key, iso);
+    try { window.localStorage?.setItem(key, iso); } catch { /* ignore opaque sandbox */ }
+    return iso;
+  }
+
+  function removeRecoveryVerifiedAt(userId, keyVersion) {
+    const key = recoveryVerifiedKey(userId, keyVersion);
+    if (!key) return;
+    recoveryVerifiedMem.delete(key);
+    try { window.localStorage?.removeItem(key); } catch { /* ignore opaque sandbox */ }
+  }
 
   // Phase B3 / #124 GCP-Style Cloud IAM Admin state
   let cloudApiReqSeq = 0;
@@ -211,7 +254,7 @@
 
   function render() {
     if (!state) return;
-    const section = state.section || 'accounts';
+    const section = localSection || state.section || 'accounts';
 
     for (const tab of root.querySelectorAll('.settings-nav [role="tab"]')) {
       const active = tab.dataset.section === section;
@@ -320,6 +363,7 @@
 
     renderSysrootsCard(cloud, signedIn, busy);
     renderVaultCard(cloud, signedIn, busy);
+    renderSecuritySection(cloud, signedIn, busy);
 
     const forkBadge = root.querySelector('[data-fork-badge]');
     if (forkBadge) {
@@ -1294,6 +1338,23 @@
     meta.dataset.vaultMeta = '1';
     card.append(meta);
 
+    // Subtle non-intrusive reminder row when recovery key for `(user_id, key_version)` is unverified
+    const reminderRow = el('div', 'sysroot-admin-row');
+    reminderRow.dataset.vaultRecoveryReminder = '1';
+    reminderRow.hidden = true;
+    const remText = el('div');
+    const remBadge = el('span', 'badge badge-accent', 'Recovery key unverified');
+    remBadge.style.marginRight = '8px';
+    remText.append(
+      remBadge,
+      el('span', 'card-sub', 'Confirm your saved offline recovery key with a quick client-side check.'),
+    );
+    const remBtn = el('button', 'btn-secondary', 'Verify in Security…');
+    remBtn.type = 'button';
+    remBtn.dataset.vaultOpenSecurity = '1';
+    reminderRow.append(remText, remBtn);
+    card.append(reminderRow);
+
     // Enroll vault (shown when signedIn && keyless)
     const enrollBox = el('div', 'iam-inline-form');
     enrollBox.dataset.vaultEnrollBox = '1';
@@ -1499,6 +1560,13 @@
       renderMeta(meta, rows);
     }
 
+    const reminderRow = card.querySelector('[data-vault-recovery-reminder]');
+    if (reminderRow) {
+      const hasEnrolled = signedIn && !keyless && Boolean(cloud?.user_id) && Number(cloud?.key_version) >= 1;
+      const verifiedAt = hasEnrolled ? readRecoveryVerifiedAt(cloud) : null;
+      reminderRow.hidden = !(hasEnrolled && !verifiedAt);
+    }
+
     const enrollBox = card.querySelector('[data-vault-enroll-box]');
     const unlockBox = card.querySelector('[data-vault-unlock-box]');
     const lockBox = card.querySelector('[data-vault-lock-box]');
@@ -1518,6 +1586,87 @@
     for (const btn of card.querySelectorAll('button')) {
       if (btn !== volSwitch) btn.disabled = busy;
     }
+  }
+
+  function renderSecuritySection(cloud, signedIn, busy) {
+    const keyless = Boolean(cloud?.keyless);
+    const hasEnrolled = signedIn && !keyless && Boolean(cloud?.user_id) && Number(cloud?.key_version) >= 1;
+    const verifiedAt = hasEnrolled ? readRecoveryVerifiedAt(cloud) : null;
+    const needsReminder = hasEnrolled && !verifiedAt;
+
+    const navBadge = root.querySelector('[data-security-nav-badge]');
+    if (navBadge) navBadge.hidden = !needsReminder;
+
+    const signedOutCard = root.querySelector('[data-security-signed-out]');
+    const keylessCard = root.querySelector('[data-security-keyless]');
+    const statusCard = root.querySelector('[data-security-recovery-card]');
+    const verifyPanel = root.querySelector('[data-recovery-verify-panel]');
+    const rotatePanel = root.querySelector('[data-recovery-rotate-panel]');
+    if (signedOutCard) signedOutCard.hidden = signedIn;
+    if (keylessCard) keylessCard.hidden = !(signedIn && keyless);
+    if (statusCard) statusCard.hidden = !hasEnrolled;
+    if (verifyPanel) verifyPanel.hidden = !hasEnrolled;
+    if (rotatePanel) rotatePanel.hidden = !hasEnrolled;
+
+    if (!hasEnrolled) return;
+
+    const remBadge = root.querySelector('[data-recovery-reminder-badge]');
+    if (remBadge) {
+      if (verifiedAt) {
+        remBadge.textContent = 'Verified locally';
+        remBadge.className = 'badge badge-online';
+        remBadge.title = `Verified on this device at ${verifiedAt}`;
+      } else {
+        remBadge.textContent = 'Not yet verified locally';
+        remBadge.className = 'badge badge-accent';
+        remBadge.title = 'Run a client-side dry-run check to confirm your saved recovery key.';
+      }
+    }
+
+    const remNote = root.querySelector('[data-recovery-reminder-note]');
+    if (remNote) {
+      remNote.hidden = Boolean(verifiedAt);
+    }
+
+    const meta = root.querySelector('[data-recovery-meta]');
+    if (meta) {
+      renderMeta(meta, [
+        ['Cloud account', cloud.cloud_user || '—'],
+        ['Vault User ID', cloud.user_id || '—'],
+        ['Key Version', cloud.key_version ? `v${cloud.key_version}` : '—'],
+        ['Local Verification', verifiedAt ? `Verified (${verifiedAt.slice(0, 10)})` : 'Pending dry-run check', verifiedAt || ''],
+      ]);
+    }
+
+    const statusEl = root.querySelector('[data-recovery-verify-status]');
+    if (statusEl) {
+      if (recoveryVerifyFeedback && recoveryVerifyFeedback.text) {
+        statusEl.hidden = false;
+        statusEl.textContent = recoveryVerifyFeedback.text;
+        statusEl.style.color = recoveryVerifyFeedback.ok ? 'var(--success)' : 'var(--danger)';
+      } else {
+        statusEl.hidden = true;
+        statusEl.textContent = '';
+      }
+    }
+
+    const verifyBtn = root.querySelector('[data-recovery-verify-btn]');
+    const verifyInp = root.querySelector('[data-recovery-verify-input]');
+    if (verifyBtn) {
+      verifyBtn.disabled = busy;
+      verifyBtn.textContent = busy && pendingRecoveryVerify ? 'Verifying…' : 'Verify my recovery key';
+    }
+    if (verifyInp) verifyInp.disabled = busy;
+
+    const rotBtn = root.querySelector('[data-recovery-rotate-btn]');
+    const rotPass = root.querySelector('[data-recovery-rotate-pass]');
+    const rotRk = root.querySelector('[data-recovery-rotate-rk]');
+    if (rotBtn) {
+      rotBtn.disabled = busy;
+      rotBtn.textContent = busy && pendingRecoveryRotate ? 'Rotating…' : 'Rotate recovery key';
+    }
+    if (rotPass) rotPass.disabled = busy;
+    if (rotRk) rotRk.disabled = busy;
   }
 
   function ensureOidcCreateForm() {
@@ -1759,7 +1908,23 @@
     }
     const tab = e.target.closest('.settings-nav [role="tab"]');
     if (tab && tab.dataset.section) {
-      send({ t: 'select_section', section: tab.dataset.section });
+      if (tab.dataset.section === 'security') {
+        localSection = 'security';
+        render();
+      } else {
+        localSection = null;
+        send({ t: 'select_section', section: tab.dataset.section });
+      }
+      return;
+    }
+    if (e.target.closest('[data-security-go-accounts]')) {
+      localSection = null;
+      send({ t: 'select_section', section: 'accounts' });
+      return;
+    }
+    if (e.target.closest('[data-vault-open-security]')) {
+      localSection = 'security';
+      render();
       return;
     }
     const actionBtn = e.target.closest('[data-action]');
@@ -1977,7 +2142,62 @@
       if (!password || !recovery_key) { showToast('error', 'Enter current password and recovery key.'); return; }
       if (pInp) pInp.value = '';
       if (kInp) kInp.value = '';
+      pendingRecoveryRotate = {
+        userId: state?.cloud?.user_id || null,
+        oldKeyVersion: state?.cloud?.key_version ?? null,
+      };
       send({ t: 'vault_action', op: 'rotate_identity', password, recovery_key, username: state?.cloud?.cloud_user || undefined });
+      return;
+    }
+    if (e.target.closest('[data-recovery-verify-btn]')) {
+      const inp = root.querySelector('[data-recovery-verify-input]');
+      const recovery_key = (inp?.value || '').trim();
+      if (!recovery_key) {
+        recoveryVerifyFeedback = { ok: false, text: 'Enter your saved recovery key to verify locally.' };
+        showToast('error', recoveryVerifyFeedback.text);
+        render();
+        return;
+      }
+      if (inp) inp.value = '';
+      recoveryVerifyFeedback = null;
+      pendingRecoveryVerify = {
+        userId: state?.cloud?.user_id || null,
+        keyVersion: state?.cloud?.key_version ?? null,
+      };
+      send({
+        t: 'vault_action',
+        op: 'verify_recovery_key',
+        recovery_key,
+        username: state?.cloud?.cloud_user || undefined,
+        user_id: state?.cloud?.user_id || undefined,
+      });
+      render();
+      return;
+    }
+    if (e.target.closest('[data-recovery-rotate-btn]')) {
+      const pInp = root.querySelector('[data-recovery-rotate-pass]');
+      const kInp = root.querySelector('[data-recovery-rotate-rk]');
+      const password = pInp?.value || '';
+      const recovery_key = (kInp?.value || '').trim();
+      if (!password || !recovery_key) {
+        showToast('error', 'Enter your current Cloud password and recovery key to rotate.');
+        return;
+      }
+      if (pInp) pInp.value = '';
+      if (kInp) kInp.value = '';
+      recoveryVerifyFeedback = null;
+      pendingRecoveryRotate = {
+        userId: state?.cloud?.user_id || null,
+        oldKeyVersion: state?.cloud?.key_version ?? null,
+      };
+      send({
+        t: 'vault_action',
+        op: 'rotate_identity',
+        password,
+        recovery_key,
+        username: state?.cloud?.cloud_user || undefined,
+      });
+      render();
       return;
     }
   });
@@ -2428,6 +2648,42 @@
     }
     if (msg.t === 'snapshot') {
       state = msg;
+      const cloudSnap = msg.cloud || {};
+      if (!cloudSnap.signed_in) {
+        recoveryVerifyFeedback = null;
+        pendingRecoveryVerify = null;
+        pendingRecoveryRotate = null;
+      } else if (!msg.busy) {
+        const noticeStr = typeof msg.notice === 'string' ? msg.notice : '';
+        const errStr = typeof msg.error === 'string' ? msg.error : '';
+        if (pendingRecoveryVerify) {
+          if (noticeStr.includes('Recovery key verified locally')) {
+            const uid = cloudSnap.user_id || pendingRecoveryVerify.userId;
+            const ver = cloudSnap.key_version ?? pendingRecoveryVerify.keyVersion;
+            writeRecoveryVerifiedAt(uid, ver);
+            recoveryVerifyFeedback = { ok: true, text: noticeStr };
+            pendingRecoveryVerify = null;
+          } else if (errStr) {
+            recoveryVerifyFeedback = { ok: false, text: errStr };
+            pendingRecoveryVerify = null;
+          }
+        }
+        if (pendingRecoveryRotate) {
+          const oldUid = pendingRecoveryRotate.userId || cloudSnap.user_id;
+          const oldVer = Number(pendingRecoveryRotate.oldKeyVersion);
+          const newVer = Number(cloudSnap.key_version);
+          if (oldUid && Number.isInteger(oldVer) && Number.isInteger(newVer) && newVer > oldVer) {
+            removeRecoveryVerifiedAt(oldUid, oldVer);
+            if (noticeStr.includes('recovery key verified')) {
+              writeRecoveryVerifiedAt(oldUid, newVer);
+              recoveryVerifyFeedback = { ok: true, text: `Recovery key confirmed for key version v${newVer}.` };
+            }
+            pendingRecoveryRotate = null;
+          } else if (errStr) {
+            pendingRecoveryRotate = null;
+          }
+        }
+      }
       render();
     } else if (msg.t === 'cloud_api_reply') {
       const pending = pendingCloudApi.get(msg.req_id);

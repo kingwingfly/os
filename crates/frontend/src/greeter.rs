@@ -15,12 +15,20 @@ extern "C" {
     #[wasm_bindgen(js_namespace = osGreeter)]
     fn lifecycle(operation: &str) -> js_sys::Promise;
 }
+fn default_registration_mode() -> String {
+    "closed".into()
+}
+
 #[derive(Deserialize)]
 struct Identity {
     user: String,
     signed_in: bool,
     can_end: bool,
     root: bool,
+    #[serde(default = "default_registration_mode")]
+    registration_mode: String,
+    #[serde(default)]
+    registration_enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -445,10 +453,14 @@ pub fn Greeter(
         }.into_any();
     }
     let selected = RwSignal::new(target());
+    let auth_tab = RwSignal::new("signin");
     let username = RwSignal::new(String::new());
     let password = RwSignal::new(String::new());
+    let confirm_password = RwSignal::new(String::new());
     let current = RwSignal::new(String::new());
     let signed_in = RwSignal::new(false);
+    let registration_mode = RwSignal::new(default_registration_mode());
+    let registration_enabled = RwSignal::new(false);
     let busy = RwSignal::new(false);
     let known = RwSignal::new(false);
     let can_end = RwSignal::new(false);
@@ -469,6 +481,10 @@ pub fn Greeter(
                         signed_in.set(who.signed_in);
                         can_end.set(who.can_end);
                         root.set(who.root);
+                        registration_mode.set(crate::cloud_panel::normalize_registration_mode(
+                            &who.registration_mode,
+                        ));
+                        registration_enabled.set(who.registration_enabled);
                         known.set(true);
                     }
                     Err(_) => error.set("The account response could not be read.".into()),
@@ -515,7 +531,8 @@ pub fn Greeter(
             }
         });
     };
-    let scope_cloud_fs = RwSignal::new(true);
+    // Phase 1 (#132): Cloud sign-in authenticates your account only; `/mnt/cloud` is opt-in.
+    let scope_cloud_fs = RwSignal::new(crate::cloud_panel::DEFAULT_SCOPE_CLOUD_FS);
     let scope_dev_archive = RwSignal::new(true);
     let scope_dev_media = RwSignal::new(true);
     let scope_dev_snd = RwSignal::new(true);
@@ -603,15 +620,46 @@ pub fn Greeter(
         if busy.get_untracked() {
             return;
         }
+        let mut user_value = username.get_untracked();
+        let secret = password.get_untracked();
+        if mode == "register" {
+            if !registration_enabled.get_untracked() {
+                error.set(
+                    crate::cloud_panel::registration_disabled_note(
+                        &registration_mode.get_untracked(),
+                    )
+                    .into(),
+                );
+                return;
+            }
+            if signed_in.get_untracked() {
+                error.set(
+                    "Sign out of your current Cloud account before creating a new account.".into(),
+                );
+                return;
+            }
+            match crate::cloud_panel::validate_registration_username(&user_value) {
+                Ok(valid) => user_value = valid,
+                Err(msg) => {
+                    error.set(msg.into());
+                    return;
+                }
+            }
+            let confirm = confirm_password.get_untracked();
+            if let Err(msg) = crate::cloud_panel::validate_registration_passwords(&secret, &confirm) {
+                error.set(msg.into());
+                return;
+            }
+            confirm_password.set(String::new());
+        }
         busy.set(true);
         error.set(String::new());
-        let secret = password.get_untracked();
         password.set(String::new());
         let scope_json = build_scope_json();
         let promise = enter(
             mode,
             &selected.get_untracked(),
-            &username.get_untracked(),
+            &user_value,
             &secret,
             &scope_json,
         );
@@ -621,6 +669,26 @@ pub fn Greeter(
             }
             busy.set(false);
         });
+    };
+    let register_user_hint = move || {
+        let raw = username.get();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        crate::cloud_panel::validate_registration_username(trimmed).err()
+    };
+    let register_confirm_hint = move || {
+        let pw = password.get();
+        let confirm = confirm_password.get();
+        if confirm.is_empty() {
+            return None;
+        }
+        if pw != confirm {
+            Some("Passphrase confirmation does not match.")
+        } else {
+            None
+        }
     };
     let theme = RwSignal::new({
         let cur = web_sys::window()
@@ -754,42 +822,190 @@ pub fn Greeter(
                     <span>{move || if signed_in.get() { "Switch Cloud account" } else { "Optional Cloud sign-in" }}</span>
                 </div>
 
-                <form class="greeter-cloud-form" on:submit=move |event| { event.prevent_default(); submit("login"); }>
+                <form
+                    class="greeter-cloud-form"
+                    on:submit=move |event| {
+                        event.prevent_default();
+                        if auth_tab.get_untracked() == "register" {
+                            submit("register");
+                        } else {
+                            submit("login");
+                        }
+                    }
+                >
                     <div class="greeter-form-head">
-                        <h2>"Cloud sign-in (optional)"</h2>
-                        <p class="greeter-form-hint">"Connect to attach /mnt/cloud, Cloud sysroots, IAM, and remote devices."</p>
+                        <h2>{move || if auth_tab.get() == "register" { "Create Cloud account (CNSA 2.0)" } else { "Cloud sign-in (optional)" }}</h2>
+                        <p class="greeter-form-hint">{crate::cloud_panel::CLOUD_MOUNT_EXPLICIT_NOTE}</p>
                     </div>
-                    <div class="greeter-field">
-                        <label for="login-user">"Cloud username"</label>
-                        <input
-                            id="login-user"
-                            name="username"
-                            placeholder="e.g. root"
-                            autocomplete="username"
-                            required
-                            maxlength="64"
+                    <div
+                        class="cloud-auth-tabs"
+                        role="tablist"
+                        aria-label="Cloud authentication mode"
+                        style="display:flex;gap:6px;margin:0 0 10px;"
+                    >
+                        <button
+                            type="button"
+                            role="tab"
+                            class="cloud-auth-tab"
+                            class:active=move || auth_tab.get() == "signin"
+                            aria-selected=move || (auth_tab.get() == "signin").to_string()
+                            data-cloud-tab="signin"
                             disabled=move || busy.get()
-                            prop:value=move || username.get()
-                            on:input=move |event| username.set(event_target_value(&event))
-                        />
-                    </div>
-                    <div class="greeter-field">
-                        <label for="login-password">"Cloud password"</label>
-                        <input
-                            id="login-password"
-                            name="password"
-                            type="password"
-                            placeholder="Enter Cloud password"
-                            autocomplete="current-password"
-                            required
+                            style=move || if auth_tab.get() == "signin" {
+                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
+                            } else {
+                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
+                            }
+                            on:click=move |_| {
+                                auth_tab.set("signin");
+                                confirm_password.set(String::new());
+                                error.set(String::new());
+                            }
+                        >
+                            "Sign in"
+                        </button>
+                        <button
+                            type="button"
+                            role="tab"
+                            class="cloud-auth-tab"
+                            class:active=move || auth_tab.get() == "register"
+                            aria-selected=move || (auth_tab.get() == "register").to_string()
+                            data-cloud-tab="register"
                             disabled=move || busy.get()
-                            prop:value=move || password.get()
-                            on:input=move |event| password.set(event_target_value(&event))
-                        />
+                            style=move || if auth_tab.get() == "register" {
+                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--accent);background:var(--accent-soft);color:var(--accent);font-weight:600;cursor:pointer;"
+                            } else {
+                                "flex:1;padding:7px 12px;border-radius:8px;border:1px solid var(--line);background:var(--panel-subtle);color:var(--text-secondary);cursor:pointer;"
+                            }
+                            on:click=move |_| {
+                                auth_tab.set("register");
+                                password.set(String::new());
+                                confirm_password.set(String::new());
+                                error.set(String::new());
+                            }
+                        >
+                            "Create account"
+                        </button>
                     </div>
+                    <Show
+                        when=move || auth_tab.get() == "register"
+                        fallback=move || view! {
+                            <div class="greeter-field">
+                                <label for="login-user">"Cloud username"</label>
+                                <input
+                                    id="login-user"
+                                    name="username"
+                                    placeholder="e.g. root"
+                                    autocomplete="username"
+                                    required
+                                    maxlength="64"
+                                    disabled=move || busy.get()
+                                    prop:value=move || username.get()
+                                    on:input=move |event| username.set(event_target_value(&event))
+                                />
+                            </div>
+                            <div class="greeter-field">
+                                <label for="login-password">"Cloud password"</label>
+                                <input
+                                    id="login-password"
+                                    name="password"
+                                    type="password"
+                                    placeholder="Enter Cloud password"
+                                    autocomplete="current-password"
+                                    required
+                                    disabled=move || busy.get()
+                                    prop:value=move || password.get()
+                                    on:input=move |event| password.set(event_target_value(&event))
+                                />
+                            </div>
+                        }
+                    >
+                        <Show when=move || !registration_enabled.get()>
+                            <p
+                                class="greeter-form-hint cloud-register-disabled-note"
+                                role="status"
+                                style="margin:0 0 8px;padding:8px 10px;border-radius:8px;border:1px solid var(--line-strong);background:var(--panel-subtle);color:var(--text-secondary);"
+                            >
+                                {move || crate::cloud_panel::registration_disabled_note(&registration_mode.get())}
+                            </p>
+                        </Show>
+                        <Show when=move || signed_in.get() && registration_enabled.get()>
+                            <p class="greeter-form-hint" role="status">
+                                "Sign out of your current Cloud account above before registering a new account."
+                            </p>
+                        </Show>
+                        <div class="greeter-field">
+                            <label for="register-user">"Choose Cloud username"</label>
+                            <input
+                                id="register-user"
+                                name="register_username"
+                                placeholder="e.g. alice"
+                                autocomplete="username"
+                                required
+                                maxlength="32"
+                                pattern="[a-z][a-z0-9_-]{0,31}"
+                                disabled=move || busy.get()
+                                prop:value=move || username.get()
+                                on:input=move |event| {
+                                    username.set(event_target_value(&event));
+                                    error.set(String::new());
+                                }
+                            />
+                            <p class="greeter-form-hint">
+                                "Start with a lowercase letter; up to 32 lowercase letters, digits, _ or -. Reserved names (root, admin, system, guest, root-*) are disallowed."
+                            </p>
+                            <Show when=move || register_user_hint().is_some()>
+                                <p class="greeter-error" role="alert">
+                                    {move || register_user_hint().unwrap_or_default()}
+                                </p>
+                            </Show>
+                        </div>
+                        <div class="greeter-field">
+                            <label for="register-password">"Cloud password"</label>
+                            <input
+                                id="register-password"
+                                name="register_password"
+                                type="password"
+                                placeholder="Create Cloud password (never sent to server)"
+                                autocomplete="new-password"
+                                required
+                                maxlength="512"
+                                disabled=move || busy.get()
+                                prop:value=move || password.get()
+                                on:input=move |event| {
+                                    password.set(event_target_value(&event));
+                                    error.set(String::new());
+                                }
+                            />
+                        </div>
+                        <div class="greeter-field">
+                            <label for="register-password-confirm">"Confirm Cloud password"</label>
+                            <input
+                                id="register-password-confirm"
+                                name="register_password_confirm"
+                                type="password"
+                                placeholder="Re-enter Cloud password"
+                                autocomplete="new-password"
+                                required
+                                maxlength="512"
+                                disabled=move || busy.get()
+                                prop:value=move || confirm_password.get()
+                                on:input=move |event| {
+                                    confirm_password.set(event_target_value(&event));
+                                    error.set(String::new());
+                                }
+                            />
+                            <Show when=move || register_confirm_hint().is_some()>
+                                <p class="greeter-error" role="alert">
+                                    {move || register_confirm_hint().unwrap_or_default()}
+                                </p>
+                            </Show>
+                        </div>
+                    </Show>
                     <details class="greeter-scopes">
                         <summary>{scope_summary}</summary>
                         <fieldset class="greeter-scope-box" disabled=move || busy.get()>
+                            <p class="greeter-form-hint">{crate::cloud_panel::CLOUD_MOUNT_EXPLICIT_NOTE}</p>
                             <div class="greeter-scope-grid">
                                 <label class="greeter-check-row">
                                     <input type="checkbox" name="cloud_fs" prop:checked=move || scope_cloud_fs.get()
@@ -842,13 +1058,26 @@ pub fn Greeter(
                             </Show>
                         </fieldset>
                     </details>
-                    <button
-                        type="submit"
-                        class=move || if signed_in.get() { "greeter-btn-secondary greeter-btn-full" } else { "primary greeter-btn-full" }
-                        disabled=move || busy.get()
+                    <Show
+                        when=move || auth_tab.get() == "register"
+                        fallback=move || view! {
+                            <button
+                                type="submit"
+                                class=move || if signed_in.get() { "greeter-btn-secondary greeter-btn-full" } else { "primary greeter-btn-full" }
+                                disabled=move || busy.get()
+                            >
+                                "Sign in to Cloud & start"
+                            </button>
+                        }
                     >
-                        "Sign in to Cloud & start"
-                    </button>
+                        <button
+                            type="submit"
+                            class="primary greeter-btn-full cloud-btn-register"
+                            disabled=move || busy.get() || !registration_enabled.get() || signed_in.get()
+                        >
+                            "Create account & start"
+                        </button>
+                    </Show>
                 </form>
 
                 <p class="greeter-error" role="alert">{move || error.get()}</p>
