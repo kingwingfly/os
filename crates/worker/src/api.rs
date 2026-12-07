@@ -172,7 +172,6 @@ fn in_srv(path: &str) -> bool {
     path == "/srv" || path.starts_with("/srv/")
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn read_path(

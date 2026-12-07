@@ -1029,17 +1029,13 @@ fn is_safe_path_segment(seg: &str) -> bool {
         return false;
     }
     let lower = seg.to_ascii_lowercase();
-    if lower == "%2e"
+    !(lower == "%2e"
         || lower == "%2e%2e"
         || lower == ".%2e"
         || lower == "%2e."
         || lower.contains("%2f")
         || lower.contains("%5c")
-        || lower.contains("%00")
-    {
-        return false;
-    }
-    true
+        || lower.contains("%00"))
 }
 
 pub(crate) fn is_allowed_cloud_ctl_path(path: &str) -> bool {
