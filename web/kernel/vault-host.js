@@ -765,6 +765,115 @@ async function deriveReloadWrappingKey(localShareKey, unlockShareBytes, userId, 
   );
 }
 
+export const PORTAL_BOUND_VAULT_RPCS = new Set([
+  'vault_generate_publisher_key',
+  'vault_rewrap_publisher_key',
+  'vault_approve_dek_request',
+  'vault_rotate_volume_dek',
+]);
+
+export const PORTAL_VAULT_GRANT_TTL_MS = 5 * 60 * 1000;
+
+export function normalizePortalPublisherSlug(rawLabel, cryptoApi = undefined) {
+  const base = String(rawLabel || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/, '');
+  if (base) return base;
+  const api = getCrypto(cryptoApi);
+  const rand = (api?.randomUUID?.() ?? bytesToHex(api.getRandomValues(new Uint8Array(6))))
+    .replace(/[^a-z0-9]/g, '')
+    .slice(0, 8);
+  return `pub-${rand || 'key'}`;
+}
+
+export function makePortalPublisherKeyId(cryptoApi = undefined) {
+  const api = getCrypto(cryptoApi);
+  const raw = (api?.randomUUID?.() ?? bytesToHex(api.getRandomValues(new Uint8Array(12))))
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 24);
+  return `pk-${raw}`;
+}
+
+/**
+ * H17: Session-generation-scoped coalescer for `cloud_mint_portal_auth` bursts.
+ * Keys in-flight promises and last-minted tokens by `${sessionGen}:${pid}:${expectedUid}`,
+ * clears both maps on sign-out / revocation / account switch, and fences late completions
+ * from prior generations so post-logout responses never poison fresh sessions.
+ */
+export function createPortalCloudMintCoalescer({ mintFn }) {
+  const inFlight = new Map();
+  const lastMintedToken = new Map();
+  let sessionGen = 0;
+
+  function invalidate() {
+    sessionGen += 1;
+    inFlight.clear();
+    lastMintedToken.clear();
+    return sessionGen;
+  }
+
+  async function coalesce(pid, expectedUid, forceRefresh, failedToken, expectedGen = sessionGen) {
+    if (expectedGen !== sessionGen) {
+      return { ok: false, status: 409, error: 'cloud_session_changed' };
+    }
+    const key = `${expectedGen}:${pid}:${expectedUid ?? ''}`;
+    while (inFlight.has(key)) {
+      const res = await inFlight.get(key);
+      if (expectedGen !== sessionGen) {
+        return { ok: false, status: 409, error: 'cloud_session_changed' };
+      }
+      if (!forceRefresh) return res;
+      if (res?.ok === true && res.token && res.token !== failedToken) return res;
+    }
+    if (expectedGen !== sessionGen) {
+      return { ok: false, status: 409, error: 'cloud_session_changed' };
+    }
+    let effectiveForce = Boolean(forceRefresh);
+    if (effectiveForce) {
+      const latest = lastMintedToken.get(key);
+      if (latest && latest !== failedToken) {
+        effectiveForce = false;
+      }
+    }
+    const run = (async () => {
+      const parsed = await mintFn({
+        pid,
+        expectedUid,
+        forceRefresh: effectiveForce,
+      });
+      if (expectedGen !== sessionGen) {
+        lastMintedToken.delete(key);
+        return { ok: false, status: 409, error: 'cloud_session_changed' };
+      }
+      if (parsed?.ok === true && typeof parsed.token === 'string' && parsed.token) {
+        lastMintedToken.set(key, parsed.token);
+      } else {
+        lastMintedToken.delete(key);
+      }
+      return parsed;
+    })();
+    inFlight.set(key, run);
+    try {
+      return await run;
+    } finally {
+      if (inFlight.get(key) === run) {
+        inFlight.delete(key);
+      }
+    }
+  }
+
+  return {
+    coalesce,
+    invalidate,
+    getSessionGen: () => sessionGen,
+    _debugSizes: () => ({ inFlight: inFlight.size, lastMinted: lastMintedToken.size }),
+  };
+}
+
 export function createVaultHost(options = {}) {
   const getIdb = () => options.idbFactory ?? globalThis.indexedDB ?? null;
   const getFetch = () => options.fetchFn ?? globalThis.fetch;
@@ -799,6 +908,8 @@ export function createVaultHost(options = {}) {
   const stagedTtlMs = typeof options.stagedTtlMs === 'number' && options.stagedTtlMs > 0
     ? options.stagedTtlMs
     : STAGED_TTL_MS;
+  const requirePortalGrant = options.requirePortalGrant === true;
+  const portalVaultGrants = new Map();
 
   const instanceId = getCryptoApi().randomUUID?.()
     ?? `vh-${bytesToHex(getCryptoApi().getRandomValues(new Uint8Array(12)))}`;
@@ -1076,6 +1187,8 @@ export function createVaultHost(options = {}) {
       }
     }
     zeroizeAllStaged();
+    // B1: Drop all pending single-use portal vault authorizations on lock, sign-out, or reset.
+    portalVaultGrants.clear();
     if (preserved) {
       preserved.epoch = custodyEpoch;
       staged.set(preserveStageId, preserved);
@@ -1590,7 +1703,265 @@ export function createVaultHost(options = {}) {
     return Object.keys(meta).length > 0 ? meta : null;
   }
 
+  function pruneExpiredPortalVaultGrants(now = getNow()) {
+    for (const [tok, grant] of portalVaultGrants.entries()) {
+      if (grant.expiresAt <= now || grant.lockEpoch !== lockEpoch) {
+        portalVaultGrants.delete(tok);
+      }
+    }
+  }
+
+  function clearPortalVaultGrants() {
+    portalVaultGrants.clear();
+  }
+
+  function revokePortalVaultGrant(token) {
+    if (typeof token === 'string' && token) {
+      portalVaultGrants.delete(token);
+    }
+  }
+
+  /**
+   * B1: Issue a single-use Worker-internal authorization grant strictly bound to canonical
+   * `portal.action` fields (including Worker-generated `publisherKeyId` & normalized `slug`).
+   * The returned opaque token stays strictly inside Worker memory (`client.js` <-> `vault-host.js`).
+   */
+  function issuePortalVaultGrant(action, {
+    pid,
+    expectedUid = null,
+    cloudSessionGen = 0,
+    ttlMs = PORTAL_VAULT_GRANT_TTL_MS,
+  } = {}) {
+    if (!action || typeof action !== 'object' || Array.isArray(action)) return null;
+    const actionName = action.action;
+    if (
+      actionName !== 'generate_publisher_key'
+      && actionName !== 'rewrap_publisher_key'
+      && actionName !== 'approve_dek_request'
+      && actionName !== 'rotate_volume_dek'
+    ) {
+      return null;
+    }
+    if (!Number.isInteger(pid) || pid < 0) {
+      throw makeVaultError('unauthorized_portal', 'Portal vault grant requires a valid initiating PID.', { errno: 'EACCES' });
+    }
+    const boundUid = Number.isInteger(expectedUid) && expectedUid >= 0 ? expectedUid : null;
+    const api = getCryptoApi();
+    let canonical;
+    if (actionName === 'generate_publisher_key') {
+      const custodyMode = typeof action.custody_mode === 'string' ? action.custody_mode.trim() : '';
+      if (custodyMode !== 'wrapped' && custodyMode !== 'offline_ci') {
+        throw makeVaultError('invalid_argument', 'Portal generate_publisher_key requires custody_mode "wrapped" or "offline_ci".', { errno: 'EINVAL' });
+      }
+      const orgSlug = validateSafePathSegment(String(action.org_slug ?? '').trim(), 'orgSlug', 64);
+      const slug = validatePublisherSlug(normalizePortalPublisherSlug(action.label, api), 'slug');
+      const publisherKeyId = validatePublisherId(makePortalPublisherKeyId(api), 'publisherKeyId');
+      canonical = {
+        action: actionName,
+        orgSlug,
+        custodyMode,
+        slug,
+        publisherKeyId,
+        rotate: false,
+      };
+    } else if (actionName === 'rewrap_publisher_key') {
+      const orgSlug = validateSafePathSegment(String(action.org_slug ?? '').trim(), 'orgSlug', 64);
+      const publisherKeyId = validatePublisherId(String(action.publisher_key_id ?? '').trim(), 'publisherKeyId');
+      canonical = {
+        action: actionName,
+        orgSlug,
+        publisherKeyId,
+      };
+    } else if (actionName === 'approve_dek_request') {
+      const volumeId = validateSafePathSegment(String(action.volume_id ?? '').trim(), 'volumeId', 128);
+      const requestId = validateSafePathSegment(String(action.request_id ?? '').trim(), 'requestId', 128);
+      const tenant = normalizeOptionalTenantArg(
+        typeof action.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null,
+      );
+      const rawKid = typeof action.requester_kem_kid_hex === 'string' ? action.requester_kem_kid_hex.trim().toLowerCase() : '';
+      const expectedRequesterKemKidHex = rawKid ? rawKid : null;
+      if (expectedRequesterKemKidHex !== null && !HEX96.test(expectedRequesterKemKidHex)) {
+        throw makeVaultError('invalid_argument', 'Portal approve_dek_request has invalid requester_kem_kid_hex.', { errno: 'EINVAL' });
+      }
+      canonical = {
+        action: actionName,
+        volumeId,
+        requestId,
+        tenant,
+        expectedRequesterKemKidHex,
+      };
+    } else {
+      const volumeId = validateSafePathSegment(String(action.volume_id ?? '').trim(), 'volumeId', 128);
+      const tenant = normalizeOptionalTenantArg(
+        typeof action.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null,
+      );
+      canonical = {
+        action: actionName,
+        volumeId,
+        tenant,
+      };
+    }
+    const now = getNow();
+    pruneExpiredPortalVaultGrants(now);
+    const token = `pvg-${bytesToHex(api.getRandomValues(new Uint8Array(24)))}`;
+    const boundedTtl = Number.isFinite(ttlMs) && ttlMs > 0 ? Math.min(ttlMs, PORTAL_VAULT_GRANT_TTL_MS) : PORTAL_VAULT_GRANT_TTL_MS;
+    portalVaultGrants.set(token, {
+      ...canonical,
+      pid,
+      expectedUid: boundUid,
+      cloudSessionGen: Number.isInteger(cloudSessionGen) ? cloudSessionGen : 0,
+      lockEpoch,
+      expiresAt: now + boundedTtl,
+    });
+    return token;
+  }
+
+  function consumeAndBindPortalVaultGrant(rpcType, pageArgs, internalCtx) {
+    const token = typeof internalCtx?.portalGrantToken === 'string' ? internalCtx.portalGrantToken : '';
+    const grant = token ? portalVaultGrants.get(token) : null;
+    // Strictly single-use: consume immediately on lookup before ANY validation or await!
+    if (token) portalVaultGrants.delete(token);
+    if (!grant) {
+      throw makeVaultError('unauthorized_portal', 'Account portal vault authorization is missing, expired, or already consumed.', { errno: 'EACCES' });
+    }
+    if (getNow() > grant.expiresAt) {
+      throw makeVaultError('unauthorized_portal', 'Account portal vault authorization expired.', { errno: 'EACCES' });
+    }
+    if (grant.lockEpoch !== lockEpoch) {
+      throw makeVaultError('vault_locked', 'Vault locked after account portal authorization was issued.', { errno: 'EACCES' });
+    }
+    if (!Number.isInteger(internalCtx?.pid) || internalCtx.pid !== grant.pid) {
+      throw makeVaultError('unauthorized_portal', 'Account portal vault authorization PID mismatch.', { errno: 'EACCES' });
+    }
+    if (
+      internalCtx?.cloudSessionGen !== undefined
+      && internalCtx.cloudSessionGen !== grant.cloudSessionGen
+    ) {
+      throw makeVaultError('cloud_session_changed', 'Cloud session changed after portal authorization was issued.', { errno: 'ESTALE', status: 409 });
+    }
+    if (
+      internalCtx?.expectedUid !== undefined
+      && internalCtx.expectedUid !== grant.expectedUid
+    ) {
+      throw makeVaultError('cloud_session_changed', 'Cloud account UID changed after portal authorization was issued.', { errno: 'ESTALE', status: 409 });
+    }
+    if (grant.expectedUid !== null && getKernelCloudIdentity) {
+      let live = null;
+      try { live = getKernelCloudIdentity(); } catch { live = null; }
+      if (!live || live.signed_in !== true || live.cloud_uid !== grant.expectedUid) {
+        throw makeVaultError('cloud_session_changed', 'Cloud account session changed before portal vault dispatch.', { errno: 'ESTALE', status: 409 });
+      }
+    }
+    const raw = pageArgs && typeof pageArgs === 'object' && !Array.isArray(pageArgs) ? pageArgs : null;
+    if (!raw) {
+      throw makeVaultError('unauthorized_portal', 'Portal vault RPC arguments must be a plain object.', { errno: 'EACCES' });
+    }
+    const assertOptionalEq = (key, expected, normalize = v => v) => {
+      if (raw[key] === undefined) return;
+      if (normalize(raw[key]) !== expected) {
+        throw makeVaultError('unauthorized_portal', `Portal vault authorization mismatch for '${key}'.`, { errno: 'EACCES' });
+      }
+    };
+    const assertKeysSubset = allowed => {
+      for (const k of Object.keys(raw)) {
+        if (!allowed.has(k)) {
+          throw makeVaultError('unauthorized_portal', `Unexpected portal vault argument '${k}'.`, { errno: 'EACCES' });
+        }
+      }
+    };
+    let boundArgs;
+    if (grant.action === 'generate_publisher_key') {
+      if (rpcType !== 'vault_generate_publisher_key') {
+        throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
+      }
+      assertKeysSubset(new Set(['orgSlug', 'slug', 'publisherKeyId', 'custodyMode', 'rotate']));
+      assertOptionalEq('orgSlug', grant.orgSlug);
+      assertOptionalEq('custodyMode', grant.custodyMode);
+      assertOptionalEq('rotate', false);
+      assertOptionalEq('slug', grant.slug);
+      assertOptionalEq('publisherKeyId', grant.publisherKeyId);
+      boundArgs = {
+        orgSlug: grant.orgSlug,
+        slug: grant.slug,
+        publisherKeyId: grant.publisherKeyId,
+        custodyMode: grant.custodyMode,
+        rotate: false,
+      };
+    } else if (grant.action === 'rewrap_publisher_key') {
+      if (rpcType === 'vault_rewrap_publisher_key') {
+        assertKeysSubset(new Set(['orgSlug', 'publisherKeyId']));
+        assertOptionalEq('orgSlug', grant.orgSlug);
+        assertOptionalEq('publisherKeyId', grant.publisherKeyId);
+        boundArgs = {
+          orgSlug: grant.orgSlug,
+          publisherKeyId: grant.publisherKeyId,
+        };
+      } else if (rpcType === 'vault_generate_publisher_key') {
+        assertKeysSubset(new Set(['orgSlug', 'publisherKeyId', 'custodyMode', 'rotate']));
+        if (raw.custodyMode !== 'offline_ci' || raw.rotate !== true) {
+          throw makeVaultError('unauthorized_portal', 'rewrap_publisher_key only permits offline_ci rotation on vault_generate_publisher_key.', { errno: 'EACCES' });
+        }
+        assertOptionalEq('orgSlug', grant.orgSlug);
+        assertOptionalEq('publisherKeyId', grant.publisherKeyId);
+        boundArgs = {
+          orgSlug: grant.orgSlug,
+          publisherKeyId: grant.publisherKeyId,
+          custodyMode: 'offline_ci',
+          rotate: true,
+        };
+      } else {
+        throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
+      }
+    } else if (grant.action === 'approve_dek_request') {
+      if (rpcType !== 'vault_approve_dek_request') {
+        throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
+      }
+      assertKeysSubset(new Set(['tenant', 'volumeId', 'requestId', 'expectedRequesterKemKidHex']));
+      assertOptionalEq('volumeId', grant.volumeId);
+      assertOptionalEq('requestId', grant.requestId);
+      assertOptionalEq('tenant', grant.tenant, v => (v === null || v === '' ? null : v));
+      assertOptionalEq(
+        'expectedRequesterKemKidHex',
+        grant.expectedRequesterKemKidHex,
+        v => (v === null || v === '' ? null : (typeof v === 'string' ? v.toLowerCase() : v)),
+      );
+      boundArgs = {
+        volumeId: grant.volumeId,
+        requestId: grant.requestId,
+        ...(grant.tenant !== null ? { tenant: grant.tenant } : {}),
+        ...(grant.expectedRequesterKemKidHex !== null
+          ? { expectedRequesterKemKidHex: grant.expectedRequesterKemKidHex }
+          : {}),
+      };
+    } else if (grant.action === 'rotate_volume_dek') {
+      if (rpcType !== 'vault_rotate_volume_dek') {
+        throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
+      }
+      assertKeysSubset(new Set(['tenant', 'volumeId']));
+      assertOptionalEq('volumeId', grant.volumeId);
+      assertOptionalEq('tenant', grant.tenant, v => (v === null || v === '' ? null : v));
+      boundArgs = {
+        volumeId: grant.volumeId,
+        ...(grant.tenant !== null ? { tenant: grant.tenant } : {}),
+      };
+    } else {
+      throw makeVaultError('unauthorized_portal', 'Unsupported portal vault authorization grant.', { errno: 'EACCES' });
+    }
+    return {
+      boundArgs,
+      boundCtx: {
+        pid: grant.pid,
+        ...(grant.expectedUid !== null ? { expectedUid: grant.expectedUid } : {}),
+      },
+    };
+  }
+
   async function handleRpc(type, args = {}, internalCtx = null) {
+    if (PORTAL_BOUND_VAULT_RPCS.has(type) && (requirePortalGrant || (internalCtx && 'portalGrantToken' in internalCtx))) {
+      const bound = consumeAndBindPortalVaultGrant(type, args, internalCtx);
+      args = bound.boundArgs;
+      internalCtx = bound.boundCtx;
+    }
     if (type === 'vault_status') {
       return publicStatus();
     }
@@ -3543,6 +3914,11 @@ export function createVaultHost(options = {}) {
     }
 
     if (type === 'vault_generate_publisher_key') {
+      // H15: Capture lock & custody epochs synchronously at RPC entry BEFORE awaiting
+      // `resolveScopedAuthHeaders`, so a vault lock during credential mint can NEVER become
+      // the baseline epoch or leak `offline_bundle_b64` across the MessagePort.
+      const startLockEpoch = lockEpoch;
+      const startEpoch = custodyEpoch;
       assertAllowedRpcKeys(
         args,
         new Set(['orgSlug', 'slug', 'publisherKeyId', 'custodyMode', 'rotate']),
@@ -3556,6 +3932,18 @@ export function createVaultHost(options = {}) {
         throw makeVaultError('invalid_argument', 'vault_generate_publisher_key rotate must be a boolean.', { errno: 'EINVAL' });
       }
       const isRotate = args.rotate === true;
+      if (custodyMode === 'wrapped') {
+        if (isRotate) {
+          throw makeVaultError('invalid_argument', 'Use vault_rewrap_publisher_key to rotate wrapped publisher keys.', { errno: 'EINVAL' });
+        }
+        if (
+          !custody
+          || !(custody.bundleBytes instanceof Uint8Array)
+          || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+        ) {
+          throw makeVaultError('vault_locked', 'Vault is locked; cannot generate wrapped publisher key.', { errno: 'EACCES' });
+        }
+      }
       const orgSlug = validateSafePathSegment(args.orgSlug, 'orgSlug', 64);
       const listPath = `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`;
       const requireProcTok = Number.isInteger(internalCtx?.pid);
@@ -3566,7 +3954,9 @@ export function createVaultHost(options = {}) {
       });
       try {
         if (custodyMode === 'offline_ci') {
-          const startLockEpoch = lockEpoch;
+          if (lockEpoch !== startLockEpoch) {
+            throw makeVaultError('vault_locked', 'Vault locked during offline publisher key generation.', { errno: 'EACCES' });
+          }
           let targetKeyId = null;
           let slug = null;
           let ownerId = `org:${orgSlug}`;
@@ -3580,6 +3970,9 @@ export function createVaultHost(options = {}) {
               errorCode: 'publisher_keys_fetch_failed',
               label: 'publisher keys listing',
             });
+            if (lockEpoch !== startLockEpoch) {
+              throw makeVaultError('vault_locked', 'Vault locked during offline publisher key generation.', { errno: 'EACCES' });
+            }
             const keys = Array.isArray(listData?.publisher_keys) ? listData.publisher_keys : null;
             if (!keys) {
               throw makeVaultError('publisher_keys_invalid', 'Authoritative publisher keys response is missing publisher_keys[].', { errno: 'EIO' });
@@ -3608,6 +4001,9 @@ export function createVaultHost(options = {}) {
               : `pk:${orgSlug}:${slug}`;
           }
           const mod = await loadPqcAuth();
+          if (lockEpoch !== startLockEpoch) {
+            throw makeVaultError('vault_locked', 'Vault locked during offline publisher key generation.', { errno: 'EACCES' });
+          }
           if (typeof mod?.wasm_generate_publisher_key_offline !== 'function') {
             throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_generate_publisher_key_offline.', { errno: 'ENOSYS' });
           }
@@ -3708,23 +4104,12 @@ export function createVaultHost(options = {}) {
           };
         }
 
-        if (isRotate) {
-          throw makeVaultError('invalid_argument', 'Use vault_rewrap_publisher_key to rotate wrapped publisher keys.', { errno: 'EINVAL' });
-        }
-        if (
-          !custody
-          || !(custody.bundleBytes instanceof Uint8Array)
-          || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
-        ) {
-          throw makeVaultError('vault_locked', 'Vault is locked; cannot generate wrapped publisher key.', { errno: 'EACCES' });
-        }
+        assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'publisher key generation');
         const slug = validatePublisherSlug(args.slug, 'slug');
         const publisherKeyId = args.publisherKeyId !== undefined && args.publisherKeyId !== null && args.publisherKeyId !== ''
           ? validatePublisherId(args.publisherKeyId, 'publisherKeyId')
           : `pk:${orgSlug}:${slug}`;
         const api = getCryptoApi();
-        const startEpoch = custodyEpoch;
-        const startLockEpoch = lockEpoch;
         const listData = await authoritativeJsonFetch(listPath, {
           method: 'GET',
           headers: authCtx.headers,
@@ -4593,6 +4978,29 @@ export function createVaultHost(options = {}) {
             { errno: 'EIO' },
           );
         }
+        // H10: Validate every historical wrap envelope structurally against its row metadata up front.
+        let parsedHistWrap;
+        try {
+          parsedHistWrap = normalizeDekWrapArg(w.wrap_json, `vault_rotate_volume_dek wraps[${i}]`).parsed;
+        } catch (err) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] has malformed wrap_json: ${String(err?.message ?? err)}`,
+            { errno: 'EIO' },
+          );
+        }
+        if (
+          parsedHistWrap.origin_lineage_id_hex !== w.origin_lineage_id
+          || parsedHistWrap.key_epoch !== w.key_epoch
+          || parsedHistWrap.granter_kid_hex !== w.granter_kid_hex
+          || parsedHistWrap.recipient_kid_hex !== w.recipient_kid_hex
+        ) {
+          throw makeVaultError(
+            'keyring_fetch_invalid',
+            `Volume '${volumeId}' get_dek_wraps wraps[${i}] envelope metadata disagrees with row metadata.`,
+            { errno: 'EIO' },
+          );
+        }
         validatedHistWraps.push(w);
       }
 
@@ -4660,27 +5068,28 @@ export function createVaultHost(options = {}) {
         }
         addEntry(currentWrap.origin_lineage_id_hex, currentWrap.key_epoch, curDek);
 
-        if (!existingSealed || existingSealed.byteLength === 0) {
-          for (const w of validatedHistWraps) {
-            const wLin = w.origin_lineage_id;
-            const wEp = w.key_epoch;
-            const wGranterVk = await resolveAuthoritativeVolumeGranterVkB64(
-              w.granter_kid_hex,
-              volumeId,
-              effectiveTenant,
-              mkData,
-              api,
-              volAuthCtx,
-            );
-            const histDek = trackLocal(await unwrapVolumeDek({
-              wrapJson: w.wrap_json,
-              expectedGranterVkB64: wGranterVk,
-              expectedLineageIdHex: wLin,
-              expectedKeyEpoch: wEp,
-            }));
-            assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'volume DEK rotation');
-            addEntry(wLin, wEp, histDek);
-          }
+        // H10: Always validate, unwrap, and reconcile EVERY caller-owned historical wrap row
+        // against `keyringMap` even when `existingSealed` is nonempty, aborting on malformed/forged
+        // envelopes or DEK conflicts and preserving any missing historical `(lineage, epoch)` key.
+        for (const w of validatedHistWraps) {
+          const wLin = w.origin_lineage_id;
+          const wEp = w.key_epoch;
+          const wGranterVk = await resolveAuthoritativeVolumeGranterVkB64(
+            w.granter_kid_hex,
+            volumeId,
+            effectiveTenant,
+            mkData,
+            api,
+            volAuthCtx,
+          );
+          const histDek = trackLocal(await unwrapVolumeDek({
+            wrapJson: w.wrap_json,
+            expectedGranterVkB64: wGranterVk,
+            expectedLineageIdHex: wLin,
+            expectedKeyEpoch: wEp,
+          }));
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'volume DEK rotation');
+          addEntry(wLin, wEp, histDek);
         }
 
         const newDek = trackLocal(new Uint8Array(VOLUME_DEK_BYTES));
@@ -5602,6 +6011,10 @@ export function createVaultHost(options = {}) {
     handleRpc,
     zeroizeCustody,
     publicStatus,
+    // Strictly Worker-local single-use AccountPortal vault authorization grants (B1).
+    issuePortalVaultGrant,
+    revokePortalVaultGrant,
+    clearPortalVaultGrants,
     // Strictly Worker-local Wave E `DekWrapV2` API (NEVER exposed over `MessagePort` RPC).
     unwrapVolumeDek,
     wrapVolumeDek,

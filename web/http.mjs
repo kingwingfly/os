@@ -61,16 +61,28 @@ export async function pwrite(fd, index, body, sha384, fdEpoch, sysroot = null) {
 // cancel in another tab). `hold` gives what lets go of it.
 const HEARTBEAT = 8000;
 const held = new Map();
+let nextHoldToken = 1;
 let beating = null;
 export function hold(fd, gone = () => {}) {
-  held.set(fd, gone);
+  const token = nextHoldToken++;
+  held.set(token, { fd, gone });
   beating ??= setInterval(async () => {
-    const fds = [...held.keys()];
+    const snapshot = [...held.entries()];
+    const fds = [...new Set(snapshot.map(([, entry]) => entry.fd))];
+    if (!fds.length) return;
     const results = await sys(fds.map(fd => ({ readlink: { path: `/proc/self/fd/${fd}` } }))).catch(() => null);
-    results?.forEach((result, i) => { if (result.err?.errno === 'ENOENT') held.get(fds[i])?.(); });
+    if (!results) return;
+    const goneFds = new Set();
+    results.forEach((result, i) => { if (result?.err?.errno === 'ENOENT') goneFds.add(fds[i]); });
+    if (!goneFds.size) return;
+    for (const [entryToken, entry] of snapshot) {
+      if (goneFds.has(entry.fd) && held.get(entryToken) === entry) {
+        entry.gone?.();
+      }
+    }
   }, HEARTBEAT);
   return () => {
-    held.delete(fd);
+    held.delete(token);
     if (!held.size) { clearInterval(beating); beating = null; }
   };
 }

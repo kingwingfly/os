@@ -50,7 +50,7 @@ const desktopBridge = installDesktopCompatBridge({
   onChanged: () => changed(),
   onCloudSignIn: (username, password, scope) => cloudSignIn(username, password, scope),
   onCloudRegister: (username, password, scope) => cloudRegister(username, password, scope),
-  onCloudSignOut: () => cloudSignOut(),
+  onCloudSignOut: opts => cloudSignOut(opts),
   onCloudSudo: action => handleCloudSudo(action),
   onCreateSaKey: (action, ctx) => handleCreateSaKey(action, ctx),
   onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
@@ -511,19 +511,20 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
 
   // B1 invariant: wrapped AND offline_ci publisher keys are generated AND registered strictly
   // inside the isolated vault Worker using authoritative org owner keys (NEVER page-supplied
-  // recipients, and NEVER returning raw signed envelopes to page JS).
-  const publisherKeyId = makePublisherKeyId();
-  const rpcRes = await portalVaultReq('vault_generate_publisher_key', {
-    orgSlug,
-    slug,
-    publisherKeyId,
-    custodyMode,
-  }, ctx);
+  // recipients, and NEVER returning raw signed envelopes to page JS). When dispatched via an
+  // AccountPortal request, omit page-generated `slug`/`publisherKeyId` so the Worker derives
+  // both canonically from its stored single-use portal authorization grant.
+  const viaPortal = Number.isInteger(ctx?.portalRequest);
+  const publisherKeyId = viaPortal ? '' : makePublisherKeyId();
+  const rpcRes = await portalVaultReq('vault_generate_publisher_key', viaPortal
+    ? { orgSlug, custodyMode }
+    : { orgSlug, slug, publisherKeyId, custodyMode }, ctx);
   let offlineBundleB64 = custodyMode === 'offline_ci' ? String(rpcRes?.offline_bundle_b64 || '') : '';
   if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
   try {
     const createdKey = rpcRes?.publisher_key || {};
     const finalId = String(createdKey.id || publisherKeyId);
+    const finalSlug = String(createdKey.slug || slug);
     const ownerId = String(createdKey.owner_id || `org:${orgSlug}`);
     const dsaKid = String(createdKey.dsa_kid_hex || rpcRes.dsa_kid_hex || '');
     const slhKid = String(createdKey.slh_kid_hex || rpcRes.slh_kid_hex || '');
@@ -541,7 +542,7 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
         publisher_key_id: finalId,
         org_slug: orgSlug,
         owner_id: ownerId,
-        slug,
+        slug: finalSlug,
         key_version: 1,
         ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
         dsa_kid_hex: dsaKid,
@@ -551,19 +552,19 @@ async function handleGeneratePublisherKey(action, ctx = {}) {
       }, null, 2);
       void showOneTimeSecretDialog({
         kind: 'publisher-key',
-        title: `Offline CI Publisher Key (${orgSlug}/${slug})`,
+        title: `Offline CI Publisher Key (${orgSlug}/${finalSlug})`,
         subtitle: 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle generated inside the isolated vault Worker. Only public keys were uploaded to Cloud. Download this bundle now — it will not be shown again.',
         secretText: secretDoc,
-        filename: `${orgSlug}-${slug}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
+        filename: `${orgSlug}-${finalSlug}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
         requireAck: false,
       });
     }
     return {
       notice: custodyMode === 'offline_ci'
         ? (canRevealSecret
-            ? `Registered Offline CI publisher key "${slug}" (${dsaKid.slice(0, 12)}…) — save private bundle from dialog.`
-            : `Registered Offline CI publisher key "${slug}" (${dsaKid.slice(0, 12)}…), but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`)
-        : `Created ZK-wrapped publisher key "${slug}" (${dsaKid.slice(0, 12)}…) for ${recipientCount} owner(s).`,
+            ? `Registered Offline CI publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) — save private bundle from dialog.`
+            : `Registered Offline CI publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…), but private bundle display was suppressed because the vault locked or session changed; rotate or revoke this key.`)
+        : `Created ZK-wrapped publisher key "${finalSlug}" (${dsaKid.slice(0, 12)}…) for ${recipientCount} owner(s).`,
     };
   } finally {
     offlineBundleB64 = '';
@@ -682,7 +683,7 @@ async function handleApproveDekRequest(action, ctx = {}) {
   const requestId = String(action?.request_id || '').trim();
   const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
   const expectedKid = typeof action?.requester_kem_kid_hex === 'string' && action.requester_kem_kid_hex.trim()
-    ? action.requester_kem_kid_hex.trim()
+    ? action.requester_kem_kid_hex.trim().toLowerCase()
     : null;
   if (!volumeId || !requestId) throw new Error('Volume ID and request ID are required.');
 
@@ -1113,7 +1114,7 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
   return status;
 }
 
-async function cloudSignOut() {
+async function cloudSignOut({ remoteLogout = true } = {}) {
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
   dismissMountSasDialogs();
@@ -1124,15 +1125,18 @@ async function cloudSignOut() {
     workerError: String(err?.message ?? err),
   }));
   const status = await cloudSignOutKernel();
-  pendingCloudLogout = true;
-  try {
-    const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
-    if (res.ok) pendingCloudLogout = false;
-  } catch { /* remain pending until retried online */ }
+  if (remoteLogout) {
+    pendingCloudLogout = true;
+    try {
+      const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
+      if (res.ok) pendingCloudLogout = false;
+    } catch { /* remain pending until retried online */ }
+  }
   const combined = {
     ...status,
-    remote_signed_out: !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
+    remote_signed_out: remoteLogout && !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
     pending_logout: pendingCloudLogout,
+    ...(!remoteLogout ? { local_only: true } : {}),
     vault_worker_erased: Boolean(lockRes?.workerErased),
   };
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: combined }));

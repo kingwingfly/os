@@ -14,8 +14,10 @@ import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
 import {
   createKernelRemoteSyncHandler,
+  createPortalCloudMintCoalescer,
   createVaultHost,
   executeKernelCloudSignOut,
+  PORTAL_BOUND_VAULT_RPCS,
   VAULT_HOST_RPCS,
 } from './vault-host.js';
 import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, setPreviewActivityListener } from './preview-workers.js';
@@ -962,7 +964,10 @@ const handleRemoteVaultSync = createKernelRemoteSyncHandler({
   getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
   serially,
   driveCloudOnlineTarget,
-  cloudSignOut: () => kernel?.cloud_sign_out?.(),
+  cloudSignOut: () => {
+    resetPortalCloudSessionState({ retireAccountPortals: true });
+    return kernel?.cloud_sign_out?.();
+  },
   notifyPage: value => {
     broadcast({
       v: VERSION,
@@ -992,6 +997,7 @@ async function unlockKernelSameIdentityVolumeMounts() {
 
 const vaultHost = createVaultHost({
   asset: releaseAsset,
+  requirePortalGrant: true,
   getKernelCloudIdentity: () => {
     try { return kernel ? JSON.parse(kernel.cloud_status()) : null; } catch { return null; }
   },
@@ -2642,25 +2648,12 @@ self.openWindowMountTransport = (kind, options = {}) => {
   });
 };
 const ACCOUNT_LOCAL_ONLY_ACTIONS = new Set(['status', 'switch_local_user', 'open_mounts', 'cloud_sign_out']);
-// Coalesce concurrent `cloud_mint_portal_auth` calls per `(pid, expectedUid)` so parallel
-// `portal_cloud_api` bursts (e.g. `loadIamOrgData`) do not self-revoke each other's freshly
-// minted service credentials mid-flight.
-const portalMintInFlight = new Map();
-const portalLastMintedToken = new Map();
-async function coalescePortalCloudMint(pid, expectedUid, forceRefresh, failedToken) {
-  const key = `${pid}:${expectedUid ?? ''}`;
-  while (portalMintInFlight.has(key)) {
-    const res = await portalMintInFlight.get(key);
-    if (!forceRefresh) return res;
-    if (res?.ok === true && res.token && res.token !== failedToken) return res;
-  }
-  if (forceRefresh) {
-    const latest = portalLastMintedToken.get(key);
-    if (latest && latest !== failedToken) {
-      forceRefresh = false;
-    }
-  }
-  const run = (async () => {
+// H17: Coalesce concurrent `cloud_mint_portal_auth` calls per `(sessionGen, pid, expectedUid)` so
+// parallel `portal_cloud_api` bursts (e.g. `loadIamOrgData`) do not self-revoke each other's
+// freshly minted credentials mid-flight, while clearing and fencing caches across sign-out,
+// account changes, and token revocation.
+const portalCloudMint = createPortalCloudMintCoalescer({
+  mintFn: async ({ pid, expectedUid, forceRefresh }) => {
     const raw = await kernel.cloud_mint_portal_auth(
       'cloud_control',
       pid >>> 0,
@@ -2668,22 +2661,28 @@ async function coalescePortalCloudMint(pid, expectedUid, forceRefresh, failedTok
       undefined,
       forceRefresh,
     );
-    const parsed = JSON.parse(raw);
-    if (parsed?.ok === true && typeof parsed.token === 'string' && parsed.token) {
-      portalLastMintedToken.set(key, parsed.token);
-    } else {
-      portalLastMintedToken.delete(key);
-    }
-    return parsed;
-  })();
-  portalMintInFlight.set(key, run);
-  try {
-    return await run;
-  } finally {
-    if (portalMintInFlight.get(key) === run) {
-      portalMintInFlight.delete(key);
+    return JSON.parse(raw);
+  },
+});
+function resetPortalCloudSessionState({ retireAccountPortals = false } = {}) {
+  portalCloudMint.invalidate();
+  vaultHost.clearPortalVaultGrants();
+  if (retireAccountPortals) {
+    for (const portal of [...guiPortals.values()]) {
+      if (portal.kind === 'account' && accountActionRequiresCloudAccess(portal.action)) {
+        retirePortal(portal, true, true);
+      }
     }
   }
+}
+async function coalescePortalCloudMint(
+  pid,
+  expectedUid,
+  forceRefresh,
+  failedToken,
+  expectedGen = portalCloudMint.getSessionGen(),
+) {
+  return await portalCloudMint.coalesce(pid, expectedUid, forceRefresh, failedToken, expectedGen);
 }
 function accountActionRequiresCloudAccess(action) {
   const name = action?.action;
@@ -2745,6 +2744,10 @@ function forbiddenPortalResponse(kind) {
 function retirePortal(portal, notify, sessionChanged = false, customResponse = null) {
   if (guiPortals.get(portal.request) !== portal) return;
   guiPortals.delete(portal.request);
+  if (portal.vaultGrantToken) {
+    vaultHost.revokePortalVaultGrant(portal.vaultGrantToken);
+    portal.vaultGrantToken = null;
+  }
   if (notify) {
     let response = customResponse;
     if (!response && portal.kind === 'account' && portal.action?.action === 'cloud_api') {
@@ -3150,6 +3153,12 @@ self.onGuiDisplayCmd = raw => {
       session = null;
     }
     if (mutating && !usedFollowUpGrant) guiActivation = null;
+    const portalCloudSnap = stage0CloudStatus();
+    const portalExpectedUid = portalCloudSnap?.signed_in === true
+      && Number.isInteger(portalCloudSnap.cloud_uid)
+      && portalCloudSnap.cloud_uid >= 0
+      ? portalCloudSnap.cloud_uid
+      : null;
     const portal = {
       session,
       request: cmd.request_id,
@@ -3158,6 +3167,9 @@ self.onGuiDisplayCmd = raw => {
       mutating,
       action,
       cloudAccess: false,
+      cloudSessionGen: portalCloudMint.getSessionGen(),
+      expectedUid: portalExpectedUid,
+      vaultGrantToken: null,
       isMounts: false,
       isSettings: false,
     };
@@ -3189,6 +3201,29 @@ self.onGuiDisplayCmd = raw => {
       retirePortal(portal, true, false, customResp);
       return;
     }
+    // B1: Bind a single-use Worker-internal vault authorization grant strictly to canonical
+    // `portal.action` fields (incl. Worker-generated `publisherKeyId` & `slug`).
+    if (kind === 'account' && portal.cloudAccess) {
+      try {
+        portal.vaultGrantToken = vaultHost.issuePortalVaultGrant(action, {
+          pid: portal.pid,
+          expectedUid: portal.expectedUid,
+          cloudSessionGen: portal.cloudSessionGen,
+        });
+      } catch (err) {
+        retirePortal(portal, true, false, {
+          portal: 'account',
+          outcome: {
+            status: 'error',
+            errno: typeof err?.errno === 'string' ? err.errno : 'EINVAL',
+            detail: String(err?.message ?? err),
+          },
+        });
+        return;
+      }
+    }
+    // H8: Advertise live portal cloudAccess so the host bridge runs local-only for `!cloudAccess`.
+    cmd.cloud_access = Boolean(portal.cloudAccess);
     // Issue scoped single-use follow-up grants for activated two-step Settings mutations.
     if (mutating && !usedFollowUpGrant && kind === 'account' && action?.action === 'cloud_api' && action.method === 'POST' && typeof action.path === 'string' && typeof action.body_json === 'string') {
       try {
@@ -3884,6 +3919,31 @@ async function guiRequest(type, args) {
       throw { errno: 'ECANCELED' };
     }
     guiPortals.delete(request_id);
+    if (portal.vaultGrantToken) {
+      vaultHost.revokePortalVaultGrant(portal.vaultGrantToken);
+      portal.vaultGrantToken = null;
+    }
+    let deliveredResponse = response;
+    // H8 defense-in-depth: never deliver remote cloud context fields to a `!cloudAccess` surface.
+    if (
+      portal.kind === 'account'
+      && !portal.cloudAccess
+      && response?.outcome?.status === 'state'
+      && response.outcome.cloud
+      && typeof response.outcome.cloud === 'object'
+    ) {
+      const {
+        context: _ctx,
+        user_id: _uid,
+        key_version: _kv,
+        recovery_key_verified_at: _rk,
+        ...localCloud
+      } = response.outcome.cloud;
+      deliveredResponse = {
+        ...response,
+        outcome: { ...response.outcome, cloud: localCloud },
+      };
+    }
     if (
       portal.kind === 'account'
       && portal.action?.action === 'create_sa_key'
@@ -3903,7 +3963,7 @@ async function guiRequest(type, args) {
       op: 'portal_result',
       request_id,
       surface_id,
-      response,
+      response: deliveredResponse,
     });
     return null;
   }
@@ -4686,6 +4746,7 @@ async function dispatch(message, host, tab, internal = false) {
         && (prevCloud.cloud_uid !== nextCloudUid || prevCloud.cloud_user !== nextCloudUser)
       ) {
         clearKernelVolumeKeyMaterial();
+        resetPortalCloudSessionState({ retireAccountPortals: false });
       }
       const res = JSON.parse(await kernel.cloud_sign_in(
         nextCloudUser,
@@ -4694,6 +4755,7 @@ async function dispatch(message, host, tab, internal = false) {
         JSON.stringify(args.cloudGroups ?? []),
         args.scope != null ? (typeof args.scope === 'string' ? args.scope : JSON.stringify(args.scope)) : undefined,
       ));
+      resetPortalCloudSessionState({ retireAccountPortals: false });
       // Codex Finding #27: drive `cloud-online.target` / scoped `cloud.mount` + `devattach@*` through PID 1.
       if (res?.signed_in) {
         await driveCloudOnlineTarget('start', res.scope ?? null);
@@ -4701,19 +4763,32 @@ async function dispatch(message, host, tab, internal = false) {
       return res;
     }
     case 'cloud_sign_out': {
+      // H17 + B1: Bump session generation, clear mint caches & vault grants, and retire in-flight
+      // cloud portals synchronously before awaiting sign-out teardown (local-only `cloud_sign_out`
+      // portal itself remains open to report completion).
+      resetPortalCloudSessionState({ retireAccountPortals: true });
       // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5),
       // EXCEPT when invoked for a remote BroadcastChannel invalidation (Codex New High 1: no feedback loop).
-      return await executeKernelCloudSignOut({
-        args,
-        zeroizeVaultCustody,
-        getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
-        driveCloudOnlineTarget,
-        cloudSignOut: async () => JSON.parse(await kernel.cloud_sign_out()),
-      });
+      try {
+        return await executeKernelCloudSignOut({
+          args,
+          zeroizeVaultCustody,
+          getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
+          driveCloudOnlineTarget,
+          cloudSignOut: async () => JSON.parse(await kernel.cloud_sign_out()),
+        });
+      } finally {
+        portalCloudMint.invalidate();
+      }
     }
     case 'revoke_cloud_tokens_only': {
+      resetPortalCloudSessionState({ retireAccountPortals: true });
       zeroizeVaultCustody({ broadcastType: 'vault-logout' });
-      return JSON.parse(await kernel.revoke_cloud_tokens_only());
+      try {
+        return JSON.parse(await kernel.revoke_cloud_tokens_only());
+      } finally {
+        portalCloudMint.invalidate();
+      }
     }
     case 'portal_cloud_api': {
       // B2 & B3: Dispatch AccountPortal Cloud API requests strictly inside the kernel Worker
@@ -4812,9 +4887,16 @@ async function dispatch(message, host, tab, internal = false) {
         return { tooLarge: false, text: raw };
       };
       try {
+        const startCloudGen = portalCloudMint.getSessionGen();
+        const portalCloudStillValid = () => (
+          currentPortal(portal)
+          && Boolean(portal.cloudAccess)
+          && portal.cloudSessionGen === startCloudGen
+          && portalCloudMint.getSessionGen() === startCloudGen
+        );
         let failedToken = null;
         for (let attempt = 0; attempt < 2; attempt++) {
-          if (!currentPortal(portal)) {
+          if (!portalCloudStillValid()) {
             return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
           }
           const minted = await coalescePortalCloudMint(
@@ -4822,7 +4904,13 @@ async function dispatch(message, host, tab, internal = false) {
             expectedUid,
             attempt > 0,
             failedToken,
+            startCloudGen,
           );
+          // H17: Re-verify live portal, cloudAccess, and session generation AFTER awaiting mint
+          // and immediately BEFORE dispatching `fetch`.
+          if (!portalCloudStillValid()) {
+            return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
+          }
           if (!minted || minted.ok !== true) {
             const st = Number.isInteger(minted?.status) ? minted.status : 403;
             return {
@@ -4851,7 +4939,7 @@ async function dispatch(message, host, tab, internal = false) {
             fetchOpts.body = bodyJson;
           }
           const resp = await fetch(path, fetchOpts);
-          if (!currentPortal(portal)) {
+          if (!portalCloudStillValid()) {
             return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
           }
           if (resp.status >= 300 && resp.status < 400) {
@@ -4867,7 +4955,7 @@ async function dispatch(message, host, tab, internal = false) {
             ? afterCloud.cloud_uid
             : null;
           if (
-            !currentPortal(portal)
+            !portalCloudStillValid()
             || (expectedUid !== null && afterUid !== expectedUid)
             || (expectedUid === null && beforeUid !== null && afterUid !== beforeUid)
           ) {
@@ -5033,6 +5121,8 @@ async function dispatch(message, host, tab, internal = false) {
         for (const entry of guiJobs.values()) {
           if (entry.session === prevSession) entry.session = postResetSession;
         }
+      } else {
+        resetPortalCloudSessionState({ retireAccountPortals: false });
       }
       let hadFiles = false;
       let hadTerminal = false;
@@ -5428,23 +5518,42 @@ async function handle(port, message) {
         : (message.args ?? {});
       let cleanArgs = rawArgs;
       let internalCtx = null;
-      if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) && '__portalRequest' in rawArgs) {
-        const { __portalRequest: portalReqId, ...rest } = rawArgs;
-        cleanArgs = rest;
-        const portal = Number.isInteger(portalReqId) ? guiPortals.get(portalReqId) : null;
-        const pAction = portal?.action?.action;
-        const actionMatchesRpc = (pAction === 'generate_publisher_key' && message.type === 'vault_generate_publisher_key')
-          || (pAction === 'rewrap_publisher_key' && (
-            message.type === 'vault_rewrap_publisher_key'
-            || (message.type === 'vault_generate_publisher_key' && rest?.custodyMode === 'offline_ci' && rest?.rotate === true)
-          ))
-          || (pAction === 'approve_dek_request' && message.type === 'vault_approve_dek_request')
-          || (pAction === 'rotate_volume_dek' && message.type === 'vault_rotate_volume_dek');
-        if (!portal || portal.kind !== 'account' || !portal.cloudAccess || !currentPortal(portal) || !actionMatchesRpc) {
-          const err = Object.assign(new Error('Account portal request is unauthorized or expired.'), { errno: 'EACCES' });
-          throw err;
+      const isPortalBoundRpc = PORTAL_BOUND_VAULT_RPCS.has(message.type);
+      const hasPortalTag = Boolean(rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) && '__portalRequest' in rawArgs);
+      if (isPortalBoundRpc || hasPortalTag) {
+        const portalReqId = hasPortalTag ? rawArgs.__portalRequest : null;
+        if (hasPortalTag) {
+          const { __portalRequest: _reqId, ...rest } = rawArgs;
+          cleanArgs = rest;
         }
-        internalCtx = { pid: portal.pid };
+        const portal = Number.isInteger(portalReqId) ? guiPortals.get(portalReqId) : null;
+        // B1: Synchronously take & clear the single-use Worker-internal grant token BEFORE any
+        // check or await so a portal authorization can NEVER be replayed or probed twice.
+        const grantToken = portal?.vaultGrantToken ?? null;
+        if (portal) portal.vaultGrantToken = null;
+        const curCloudGen = portalCloudMint.getSessionGen();
+        if (
+          !isPortalBoundRpc
+          || !portal
+          || portal.kind !== 'account'
+          || !portal.cloudAccess
+          || !currentPortal(portal)
+          || portal.cloudSessionGen !== curCloudGen
+          || !grantToken
+        ) {
+          if (grantToken) vaultHost.revokePortalVaultGrant(grantToken);
+          throw Object.assign(new Error('Account portal request is unauthorized, expired, or already consumed.'), { errno: 'EACCES' });
+        }
+        const liveCloud = stage0CloudStatus();
+        const liveUid = liveCloud?.signed_in === true && Number.isInteger(liveCloud.cloud_uid) && liveCloud.cloud_uid >= 0
+          ? liveCloud.cloud_uid
+          : null;
+        internalCtx = {
+          pid: portal.pid,
+          expectedUid: liveUid,
+          cloudSessionGen: curCloudGen,
+          portalGrantToken: grantToken,
+        };
       }
       const value = await vaultHost.handleRpc(message.type, cleanArgs, internalCtx);
       port.postMessage({ v: VERSION, id: message.id, ok: value });
@@ -5503,6 +5612,7 @@ async function handle(port, message) {
           JSON.stringify(Array.isArray(a.cloudGroups) ? a.cloudGroups : []),
           JSON.stringify(scope),
         ));
+        resetPortalCloudSessionState({ retireAccountPortals: false });
       } else if (message.type === 'stage0_reset_legacy_profile') {
         const nextProfile = bootProfileStore ? await bootProfileStore.resetLegacyGeneration() : null;
         if (offlineInstaller?.resetLegacyProfile) {

@@ -101,29 +101,48 @@
   let iamLoading = false;
   let iamLoadingOrg = null;
   let iamLoadSeq = 0;
-  let iamData = {
-    epoch: 1,
-    members: [],
-    groups: [],
-    roles: [],
-    bindings: [],
-    denies: [],
-    tagKeys: [],
-    tagValues: [],
-    tagBindings: [],
-    serviceAccounts: [],
-    secPolicy: { disable_sa_key_creation: false, sso_only: false },
-    oidcProviders: [],
-    auditEvents: [],
-    inboxInvites: [],
-    orgInvites: [],
-    inviteLinks: [],
-    discoverableOrgs: [],
-    joinRequests: [],
-    publisherKeys: [],
-    publisherPins: [],
-    errors: {},
-  };
+  function emptyIamData() {
+    return {
+      epoch: 1,
+      members: [],
+      groups: [],
+      roles: [],
+      bindings: [],
+      denies: [],
+      tagKeys: [],
+      tagValues: [],
+      tagBindings: [],
+      serviceAccounts: [],
+      secPolicy: { disable_sa_key_creation: false, sso_only: false },
+      oidcProviders: [],
+      auditEvents: [],
+      inboxInvites: [],
+      orgInvites: [],
+      inviteLinks: [],
+      discoverableOrgs: [],
+      joinRequests: [],
+      publisherKeys: [],
+      publisherPins: [],
+      errors: {},
+    };
+  }
+  function currentCloudAccountKey(cloud = state?.cloud) {
+    if (!cloud?.signed_in) return null;
+    const snapCtx = cloud.context;
+    return `${snapCtx?.uid ?? ''}:${cloud.user_id ?? ''}:${cloud.cloud_user ?? ''}`;
+  }
+  // H18: Reset every IAM cache & selection field and advance `iamLoadSeq` on sign-out / account switch.
+  function resetIamSessionState() {
+    iamLoadSeq += 1;
+    iamOrgSlug = null;
+    iamNsSlug = '';
+    iamSrSlug = '';
+    iamLoadedOrg = null;
+    iamLoading = false;
+    iamLoadingOrg = null;
+    iamData = emptyIamData();
+  }
+  let iamData = emptyIamData();
   let lastSignedInCloudKey = null;
   let inviteScopeEpoch = 0;
   function clearTransientInviteSecret() {
@@ -1067,6 +1086,7 @@
   async function loadIamOrgData(orgSlug) {
     if (!orgSlug) return;
     const reqSeq = ++iamLoadSeq;
+    const reqAcctKey = currentCloudAccountKey();
     iamLoading = true;
     iamLoadingOrg = orgSlug;
     try {
@@ -1097,7 +1117,12 @@
         safeCloudGet(`/api/cloud/orgs/${encOrg}/publisher-keys`),
         safeCloudGet(`/api/cloud/trust/publisher-pins?scope_org=${encOrg}`),
       ]);
-      if (iamOrgSlug !== orgSlug || iamLoadSeq !== reqSeq) {
+      if (
+        !state?.cloud?.signed_in
+        || currentCloudAccountKey() !== reqAcctKey
+        || iamOrgSlug !== orgSlug
+        || iamLoadSeq !== reqSeq
+      ) {
         return;
       }
       const errors = {
@@ -1146,7 +1171,7 @@
       populateIamDatalists(ctx, org);
       renderIamData();
     } catch (err) {
-      if (iamOrgSlug === orgSlug && iamLoadSeq === reqSeq) {
+      if (state?.cloud?.signed_in && currentCloudAccountKey() === reqAcctKey && iamOrgSlug === orgSlug && iamLoadSeq === reqSeq) {
         showToast('error', err?.message || 'Failed loading Cloud IAM data');
       }
     } finally {
@@ -2786,6 +2811,7 @@
       showCreateForm = false;
       showForkForm = false;
       pendingDeleteClaimId = null;
+      resetIamSessionState();
       clearTransientInviteSecret();
       richContext = null;
       richContextKey = null;
@@ -4119,19 +4145,22 @@
         pendingVaultRefresh = null;
         pendingDeleteOrgSlug = null;
         pendingRevokePkId = null;
-        iamLoadedOrg = null;
+        resetIamSessionState();
         clearTransientInviteSecret();
         richContext = null;
         richContextKey = null;
         dekState = { volumeId: '', tenant: '', loading: false, data: null, approvedCount: null };
       } else {
         const snapCtx = cloudSnap.context;
-        const curAcctKey = `${snapCtx?.uid ?? ''}:${cloudSnap.user_id ?? ''}:${cloudSnap.cloud_user ?? ''}`;
+        const curAcctKey = currentCloudAccountKey(cloudSnap);
         if (lastSignedInCloudKey !== null && lastSignedInCloudKey !== curAcctKey) {
           pendingDeleteOrgSlug = null;
           pendingRevokePkId = null;
-          iamLoadedOrg = null;
+          resetIamSessionState();
           clearTransientInviteSecret();
+          richContext = null;
+          richContextKey = null;
+          dekState = { volumeId: '', tenant: '', loading: false, data: null, approvedCount: null };
         }
         lastSignedInCloudKey = curAcctKey;
         const nextKey = snapCtx

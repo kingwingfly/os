@@ -3551,10 +3551,78 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
     }
     callerPublisherKeyRewraps = options.publisherKeyRewraps;
   }
-  // H14: Always pre-flight BOTH encrypted volumes AND wrapped publisher keys whenever either
-  // handoff list was not explicitly provided, so a publisher-only inventory or explicit
-  // `volumeHandoffs` can NEVER bypass the locked-vault guard or skip publisher-key rewraps!
-  if (callerVolumeHandoffs === null || callerPublisherKeyRewraps === null) {
+  // H9 / H14: Validate `(owner_id, publisher_key_id, key_version)` coverage against authoritative
+  // `/api/cloud-auth/rotation-volumes` inventory unless `allowUnmigrated` is explicitly set.
+  const validatePublisherKeyRewrapCoverage = (rewraps, requiredInventory, sourceLabel) => {
+    const provided = new Map();
+    for (let i = 0; i < rewraps.length; i++) {
+      const item = rewraps[i];
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw Object.assign(
+          new Error(`${sourceLabel}[${i}] must be a publisher key rewrap object.`),
+          { code: 'invalid_publisher_key_rewrap', errno: 'EINVAL' },
+        );
+      }
+      const pkId = typeof item.publisher_key_id === 'string' ? item.publisher_key_id.trim() : '';
+      const rawOwner = typeof item.owner_id === 'string' && item.owner_id.trim()
+        ? item.owner_id.trim()
+        : (Array.isArray(item.wraps) && typeof item.wraps[0]?.owner_id === 'string'
+            ? item.wraps[0].owner_id.trim()
+            : '');
+      const keyVer = Number(item.key_version);
+      if (!pkId || !rawOwner || !Number.isInteger(keyVer) || keyVer < 1 || keyVer > 0xffffffff) {
+        throw Object.assign(
+          new Error(`${sourceLabel}[${i}] requires valid owner_id, publisher_key_id, and key_version.`),
+          { code: 'invalid_publisher_key_rewrap', errno: 'EINVAL' },
+        );
+      }
+      if (!Array.isArray(item.wraps) || item.wraps.length === 0) {
+        throw Object.assign(
+          new Error(`${sourceLabel}[${i}] (${rawOwner}/${pkId}) requires at least one wrap entry.`),
+          { code: 'invalid_publisher_key_rewrap', errno: 'EINVAL' },
+        );
+      }
+      if (
+        item.new_key_version !== undefined
+        && (!Number.isInteger(Number(item.new_key_version)) || Number(item.new_key_version) !== keyVer + 1)
+      ) {
+        throw Object.assign(
+          new Error(`${sourceLabel}[${i}] (${rawOwner}/${pkId}) has invalid new_key_version.`),
+          { code: 'invalid_publisher_key_rewrap', errno: 'EINVAL' },
+        );
+      }
+      const composite = `${rawOwner}\0${pkId}`;
+      if (provided.has(composite)) {
+        throw Object.assign(
+          new Error(`Duplicate publisher key rewrap for '${rawOwner}/${pkId}' in ${sourceLabel}.`),
+          { code: 'duplicate_publisher_key_rewrap', errno: 'EINVAL' },
+        );
+      }
+      provided.set(composite, keyVer);
+    }
+    if (!allowUnmigrated && requiredInventory.length > 0) {
+      const missing = [];
+      for (const req of requiredInventory) {
+        const composite = `${req.owner_id}\0${req.publisher_key_id}`;
+        const gotVer = provided.get(composite);
+        if (gotVer === undefined) {
+          missing.push(`${req.owner_id}/${req.publisher_key_id}@v${req.key_version}`);
+        } else if (gotVer !== req.key_version) {
+          missing.push(`${req.owner_id}/${req.publisher_key_id} (expected v${req.key_version}, got v${gotVer})`);
+        }
+      }
+      if (missing.length > 0) {
+        throw Object.assign(
+          new Error(
+            `Incomplete publisher_key_rewraps in ${sourceLabel}: missing or mismatched active wrapped publisher key(s): ${missing.join(', ')}.`,
+          ),
+          { code: 'incomplete_publisher_key_rewraps', errno: 'EINVAL' },
+        );
+      }
+    }
+  };
+  const authoritativePublisherKeys = [];
+  if (callerVolumeHandoffs === null || callerPublisherKeyRewraps === null || !allowUnmigrated) {
     const { body: rotVolsBody } = await fetchJson('/api/cloud-auth/rotation-volumes', {
       method: 'GET',
       origin: resolvedOrigin,
@@ -3577,14 +3645,36 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
         pendingRotationVolumeCount += 1;
       }
     }
-    if (callerPublisherKeyRewraps === null && Array.isArray(rotVolsBody.publisher_keys)) {
+    if (Array.isArray(rotVolsBody.publisher_keys)) {
+      const seenInv = new Set();
       for (const pk of rotVolsBody.publisher_keys) {
         if (!pk || typeof pk !== 'object') {
           throw new Error('Malformed publisher key entry returned for identity rotation handoff.');
         }
-        pendingRotationPublisherKeyCount += 1;
+        const pkId = typeof pk.id === 'string' ? pk.id.trim() : '';
+        const ownerId = typeof pk.owner_id === 'string' ? pk.owner_id.trim() : '';
+        const keyVer = Number(pk.key_version);
+        if (!pkId || !ownerId || !Number.isInteger(keyVer) || keyVer < 1 || keyVer > 0xffffffff) {
+          throw new Error('Malformed publisher key entry returned for identity rotation handoff.');
+        }
+        const composite = `${ownerId}\0${pkId}`;
+        if (seenInv.has(composite)) {
+          throw new Error(`Duplicate publisher key entry '${ownerId}/${pkId}' in rotation inventory.`);
+        }
+        seenInv.add(composite);
+        authoritativePublisherKeys.push({ owner_id: ownerId, publisher_key_id: pkId, key_version: keyVer });
       }
     }
+    if (callerPublisherKeyRewraps === null) {
+      pendingRotationPublisherKeyCount = authoritativePublisherKeys.length;
+    }
+  }
+  if (callerPublisherKeyRewraps !== null) {
+    validatePublisherKeyRewrapCoverage(
+      callerPublisherKeyRewraps,
+      authoritativePublisherKeys,
+      'options.publisherKeyRewraps',
+    );
   }
 
   return withVaultWorkerPort(options, async (port, { ephemeral }) => {
@@ -3694,7 +3784,24 @@ export async function pqcRotateIdentity(username, password, recoveryKey, options
           volumeHandoffs = handoffResp.volume_handoffs;
         }
         if (callerPublisherKeyRewraps === null) {
-          publisherKeyRewraps = handoffResp.publisher_key_rewraps ?? [];
+          if (!Array.isArray(handoffResp.publisher_key_rewraps)) {
+            if (pendingRotationPublisherKeyCount > 0) {
+              throw Object.assign(
+                new Error(
+                  `vault_prepare_volume_handoffs omitted publisher_key_rewraps while ${pendingRotationPublisherKeyCount} active wrapped publisher key(s) require rewrap.`,
+                ),
+                { code: 'incomplete_publisher_key_rewraps', errno: 'EIO' },
+              );
+            }
+            publisherKeyRewraps = [];
+          } else {
+            validatePublisherKeyRewrapCoverage(
+              handoffResp.publisher_key_rewraps,
+              authoritativePublisherKeys,
+              'vault_prepare_volume_handoffs.publisher_key_rewraps',
+            );
+            publisherKeyRewraps = handoffResp.publisher_key_rewraps;
+          }
         }
       } catch (err) {
         if (err?.code === 'vault_locked' && allowUnmigrated) {

@@ -659,7 +659,7 @@ export function installDesktopCompatBridge({
     } catch { /* no saved settings yet */ }
   }
 
-  async function gatherAccountPortalState(cloudOverride = null) {
+  async function gatherAccountPortalState(cloudOverride = null, { cloudAccess = true } = {}) {
     const [boot, cloudRaw, vaultRaw] = await Promise.all([
       kernelCall('boot_status').catch(() => null),
       cloudOverride ? Promise.resolve(cloudOverride) : kernelCall('cloud_status').catch(() => null),
@@ -684,7 +684,8 @@ export function installDesktopCompatBridge({
     let authStatus = null;
     let vaultStatusError = null;
     let vaultStatusCode = null;
-    if (signedIn) {
+    // H8: Never run ambient-cookie cloud fetches when the portal lacks `cloudAccess`.
+    if (signedIn && cloudAccess) {
       const [ctxRes, authRes] = await Promise.all([
         fetch('/api/cloud/context').catch(() => null),
         fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(err => ({ _networkError: err })),
@@ -722,7 +723,7 @@ export function installDesktopCompatBridge({
       }
     }
     let regStatus = null;
-    if (!signedIn && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    if (!signedIn && cloudAccess && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       // Best-effort read of server-advertised `registration_mode` while signed out so
       // Settings → Accounts & Cloud reflects `open` / `invite` / `closed` accurately
       // (failing closed to `closed` offline or on non-2xx without polluting vault error
@@ -960,13 +961,15 @@ export function installDesktopCompatBridge({
 
     if (portalKind === 'account') {
       const sendOutcome = outcome => sendResponse({ portal: 'account', outcome });
+      // H8: Fail closed to local-only when the kernel did not assert live `cloud_access: true`.
+      const allowRemoteCloud = cmd.cloud_access === true;
       if (!action || typeof action.action !== 'string') {
         await sendOutcome({ status: 'error', errno: 'EINVAL', detail: 'Invalid account portal request.' });
         return;
       }
       if (action.action === 'status') {
         try {
-          const { local, cloud } = await gatherAccountPortalState();
+          const { local, cloud } = await gatherAccountPortalState(null, { cloudAccess: allowRemoteCloud });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
@@ -988,7 +991,7 @@ export function installDesktopCompatBridge({
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status);
+          const { local, cloud } = await gatherAccountPortalState(status, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,
@@ -1015,7 +1018,7 @@ export function installDesktopCompatBridge({
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status);
+          const { local, cloud } = await gatherAccountPortalState(status, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,
@@ -1037,12 +1040,13 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          const status = await onCloudSignOut();
+          // H8: When `!cloud_access`, wipe only local kernel/vault credentials (no ambient-cookie POST /api/cloud-auth/logout).
+          const status = await onCloudSignOut({ remoteLogout: allowRemoteCloud });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status);
+          const { local, cloud } = await gatherAccountPortalState(status, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,
@@ -1342,7 +1346,7 @@ export function installDesktopCompatBridge({
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState();
+          const { local, cloud } = await gatherAccountPortalState(null, { cloudAccess: allowRemoteCloud });
           await sendOutcome({
             status: 'state',
             local,

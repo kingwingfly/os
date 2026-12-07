@@ -1182,10 +1182,18 @@ impl SettingsApp {
                     self.core.error = Some("Publisher key custody mode must be wrapped or offline_ci.".into());
                     return self.push_snapshot();
                 }
+                let label = label.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                if label
+                    .as_deref()
+                    .is_some_and(|s| s.len() > 128 || s.chars().any(|c| c.is_control()))
+                {
+                    self.core.error = Some("Publisher key label must be at most 128 printable characters.".into());
+                    return self.push_snapshot();
+                }
                 self.send_mutating_portal(PortalRequest::Account {
                     action: AccountPortalAction::GeneratePublisherKey {
                         org_slug,
-                        label: label.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                        label,
                         custody_mode,
                     },
                 })?;
@@ -1217,7 +1225,7 @@ impl SettingsApp {
                 let volume_id = volume_id.trim().to_owned();
                 let request_id = request_id.trim().to_owned();
                 let tenant = tenant.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-                let requester_kem_kid_hex = requester_kem_kid_hex.trim().to_owned();
+                let requester_kem_kid_hex = requester_kem_kid_hex.trim().to_ascii_lowercase();
                 let requester_kem_pk_b64 = requester_kem_pk_b64.trim().to_owned();
                 if !valid_sa_path_segment(&volume_id)
                     || !valid_sa_path_segment(&request_id)

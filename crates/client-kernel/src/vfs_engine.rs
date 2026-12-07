@@ -56,10 +56,53 @@ use vfs::{
 use wasm_bindgen::prelude::*;
 
 const MAX_USER_MOUNTS: usize = 16;
+/// H3 / R4-1: Page-local virtual descriptors for delegated CloudFS uploads
+/// (`0x1000_0000..SERVER_DEV_FD_BASE`). Keeps raw primary-DO descriptors (`0..0x1000_0000`)
+/// disjoint from secondary-DO and multi-claim uploads while staying `< CLIENT_PAGE_FD_BASE`.
+const DELEGATED_UPLOAD_FD_BASE: u32 = 0x1000_0000;
 const SERVER_DEV_FD_BASE: u32 = 0x2000_0000;
 const GUEST_DEV_FD_BASE: u32 = 0x3000_0000;
 const CLIENT_PAGE_FD_BASE: u32 = 0x4000_0000;
 const CLIENT_PAGE_FD_LIMIT: u32 = 0x7000_0000;
+
+fn is_delegated_upload_fd(fd: u32) -> bool {
+    (DELEGATED_UPLOAD_FD_BASE..SERVER_DEV_FD_BASE).contains(&fd)
+}
+
+/// Bind a delegated upload's `fd_epoch` to its `(sysroot_id, claim_generation, remote_fd_epoch)`
+/// authority tuple so an epoch from one DO/claim can never close a descriptor on another.
+fn scoped_delegated_fd_epoch(remote: &AuthorityPageFd) -> String {
+    let mut h = Sha384::new();
+    h.update(b"os.delegated-fd-epoch.v1\0");
+    match &remote.sysroot {
+        Some((sr_id, claim_gen)) => {
+            h.update(b"sysroot\0");
+            h.update(sr_id.as_bytes());
+            h.update(b"\0");
+            h.update(claim_gen.to_le_bytes());
+        }
+        None => {
+            h.update(b"primary\0");
+        }
+    }
+    h.update(b"\0");
+    h.update(remote.fd_epoch.as_bytes());
+    image::hex(&h.finalize())
+}
+
+/// H12: Never let CloudFS delegation bypass verified `O_TRUNC` semantics.
+/// - `O_RDONLY | O_TRUNC` returns a plain reader server-side without truncating or verifying.
+/// - Digest-only (`size: None`, `sha256: Some(_)`) mutating opens enter growing mode server-side.
+fn should_bypass_cloud_delegation(flags: u32, size: Option<u64>, sha256: Option<&str>) -> bool {
+    let is_path_open = (flags & abi::O_PATH) != 0;
+    if is_path_open {
+        return false;
+    }
+    let truncates = (flags & abi::O_TRUNC) != 0;
+    let writes_access = (flags & abi::O_ACCMODE) != abi::O_RDONLY;
+    let mutates_open = writes_access || truncates;
+    (truncates && !writes_access) || (mutates_open && sha256.is_some() && size.is_none())
+}
 pub(crate) const SCOPED_PAGE_PID_BASE: u32 = 0x7fff_0000;
 const READ_STREAM_MAX: usize = 64;
 const PRIVATE_EXT_MAX_BYTES: u64 = 128 * 1024 * 1024;
@@ -1638,6 +1681,7 @@ pub(crate) struct StagedCommit {
     pub(crate) tmp_name: String,
     pub(crate) target_name: String,
     pub(crate) tmp_node: vfs::NodeId,
+    pub(crate) target_node: vfs::NodeId,
     pub(crate) target_mode: u16,
 }
 
@@ -1718,6 +1762,7 @@ pub(crate) struct SessionVfs {
     pending_mounts: HashSet<String>,
     page_fds: HashMap<u32, PageOpenFd>,
     delegated_uploads: HashMap<u32, (AuthorityPageFd, vfs::mount::WritableMountPin)>,
+    next_delegated_fd: u32,
     next_page_fd: u32,
 }
 
@@ -1759,6 +1804,35 @@ impl SessionVfs {
             if !self.page_fds.contains_key(&candidate) {
                 self.next_page_fd = cur;
                 self.page_fds.insert(candidate, entry);
+                return Ok(candidate);
+            }
+        }
+        Err(Errno::EMFILE)
+    }
+
+    fn alloc_delegated_fd(
+        &mut self,
+        remote: AuthorityPageFd,
+        pin: vfs::mount::WritableMountPin,
+    ) -> vfs::Result<u32> {
+        if self.delegated_uploads.len() >= 1024 {
+            return Err(Errno::EMFILE);
+        }
+        let span = SERVER_DEV_FD_BASE - DELEGATED_UPLOAD_FD_BASE;
+        let mut cur = self.next_delegated_fd;
+        if !is_delegated_upload_fd(cur) {
+            cur = DELEGATED_UPLOAD_FD_BASE;
+        }
+        for _ in 0..span {
+            let candidate = cur;
+            cur = if cur + 1 >= SERVER_DEV_FD_BASE {
+                DELEGATED_UPLOAD_FD_BASE
+            } else {
+                cur + 1
+            };
+            if !self.delegated_uploads.contains_key(&candidate) {
+                self.next_delegated_fd = cur;
+                self.delegated_uploads.insert(candidate, (remote, pin));
                 return Ok(candidate);
             }
         }
@@ -2137,6 +2211,8 @@ pub(crate) struct VfsRuntime {
     pub(crate) vfs: Vfs,
     pub(crate) cloud_mount: Rc<CloudMountDriver>,
     pub(crate) extra_cloud_mounts: HashMap<String, Rc<CloudMountDriver>>,
+    /// H11: Serialize staged verified `O_TRUNC` verification + rename per `(fs_id, parent_node)`.
+    pub(crate) staged_publish_locks: HashMap<(FsId, NodeId), Rc<Mutex<()>>>,
     pub(crate) root_cowfs: Option<
         Rc<cowfs::CowFs<crate::cowfs_bridge::JsCowfsStore, crate::cowfs_bridge::JsCowfsStore>>,
     >,
@@ -3421,6 +3497,7 @@ impl VfsRuntime {
             vfs,
             cloud_mount,
             extra_cloud_mounts: HashMap::new(),
+            staged_publish_locks: HashMap::new(),
             root_cowfs: None,
             root_dirty_guard: None,
             esp_cowfs: None,
@@ -4588,6 +4665,7 @@ impl Kernel {
                     pending_mounts: HashSet::new(),
                     page_fds: HashMap::new(),
                     delegated_uploads: HashMap::new(),
+                    next_delegated_fd: DELEGATED_UPLOAD_FD_BASE,
                     next_page_fd: CLIENT_PAGE_FD_BASE,
                 },
             );
@@ -5759,6 +5837,7 @@ impl Kernel {
                 pending_mounts: HashSet::new(),
                 page_fds: HashMap::new(),
                 delegated_uploads: HashMap::new(),
+                next_delegated_fd: DELEGATED_UPLOAD_FD_BASE,
                 next_page_fd: CLIENT_PAGE_FD_BASE,
             });
             return Ok((
@@ -9204,13 +9283,13 @@ impl Kernel {
             }
             Call::Fstatfs { fd } | Call::Setns { fd, .. } | Call::Fchdir { fd } => {
                 let n = parse_fd_ref(*fd, refs)?;
+                if is_delegated_upload_fd(n) {
+                    let (remote, _) = session.delegated_uploads.get(&n).ok_or(Errno::EBADF)?;
+                    *fd = FdRef::Fd(remote.fd);
+                    return Ok(PageForward::Delegated(remote.clone()));
+                }
                 if n < CLIENT_PAGE_FD_BASE {
-                    return Ok(session
-                        .delegated_uploads
-                        .get(&n)
-                        .map_or(PageForward::Server, |(r, _)| {
-                            PageForward::Delegated(r.clone())
-                        }));
+                    return Ok(PageForward::Server);
                 }
                 *fd = FdRef::Fd(bind(n)?);
             }
@@ -9233,13 +9312,13 @@ impl Kernel {
             && matches!(prefix, "/proc/self/fdinfo" | "/proc/self/fd")
             && let Ok(n) = n.parse::<u32>()
         {
+            if is_delegated_upload_fd(n) {
+                let (remote, _) = session.delegated_uploads.get(&n).ok_or(Errno::ENOENT)?;
+                *path = format!("{prefix}/{}", remote.fd);
+                return Ok(PageForward::Delegated(remote.clone()));
+            }
             if n < CLIENT_PAGE_FD_BASE {
-                return Ok(session
-                    .delegated_uploads
-                    .get(&n)
-                    .map_or(PageForward::Server, |(r, _)| {
-                        PageForward::Delegated(r.clone())
-                    }));
+                return Ok(PageForward::Server);
             }
             if prefix.ends_with("fdinfo") || !direct_link {
                 let kfd = bind(n).map_err(|_| Errno::ENOENT)?;
@@ -10601,6 +10680,21 @@ impl Kernel {
         fd_num: u32,
         follow: bool,
     ) -> std::result::Result<Value, abi::Error> {
+        if is_delegated_upload_fd(fd_num) {
+            let remote = self
+                .vfs_rt
+                .borrow()
+                .page_session(sid)
+                .and_then(|s| s.delegated_uploads.get(&fd_num).map(|(r, _)| r.clone()))
+                .ok_or(Errno::ENOENT)?;
+            let path = format!("/proc/self/fd/{}", remote.fd);
+            let call = if follow {
+                Call::Stat { path }
+            } else {
+                Call::Lstat { path }
+            };
+            return remote.call(call, page_sudo).await.map_err(Into::into);
+        }
         if fd_num < CLIENT_PAGE_FD_BASE {
             let path = format!("/proc/self/fd/{fd_num}");
             let call = if follow {
@@ -10608,14 +10702,6 @@ impl Kernel {
             } else {
                 Call::Lstat { path }
             };
-            let delegated = self.vfs_rt.borrow().page_session(sid).and_then(|s| {
-                s.delegated_uploads
-                    .get(&fd_num)
-                    .map(|(remote, _)| remote.clone())
-            });
-            if let Some(remote) = delegated {
-                return remote.call(call, page_sudo).await.map_err(Into::into);
-            }
             return self.forward_server_call(pid, page_sudo, call).await;
         }
         let (file, path, uid, gid) = {
@@ -10652,18 +10738,22 @@ impl Kernel {
         page_sudo: bool,
         fd_num: u32,
     ) -> std::result::Result<Value, abi::Error> {
+        if is_delegated_upload_fd(fd_num) {
+            let remote = self
+                .vfs_rt
+                .borrow()
+                .page_session(sid)
+                .and_then(|s| s.delegated_uploads.get(&fd_num).map(|(r, _)| r.clone()))
+                .ok_or(Errno::ENOENT)?;
+            let call = Call::Readlink {
+                path: format!("/proc/self/fd/{}", remote.fd),
+            };
+            return remote.call(call, page_sudo).await.map_err(Into::into);
+        }
         if fd_num < CLIENT_PAGE_FD_BASE {
             let call = Call::Readlink {
                 path: format!("/proc/self/fd/{fd_num}"),
             };
-            let delegated = self.vfs_rt.borrow().page_session(sid).and_then(|s| {
-                s.delegated_uploads
-                    .get(&fd_num)
-                    .map(|(remote, _)| remote.clone())
-            });
-            if let Some(remote) = delegated {
-                return remote.call(call, page_sudo).await.map_err(Into::into);
-            }
             return self.forward_server_call(pid, page_sudo, call).await;
         }
         let rt = self.vfs_rt.borrow();
@@ -10982,7 +11072,7 @@ impl Kernel {
         if req_access.writes() {
             tmp_opts.write(true);
         }
-        if req_opts.is_append() {
+        if req_opts.is_append() && req_access.writes() {
             tmp_opts.append(true);
         }
         tmp_opts.create(true).create_new(true);
@@ -11006,6 +11096,7 @@ impl Kernel {
                         tmp_name,
                         target_name: leaf_name.to_owned(),
                         tmp_node: tmp_entry.handle.node,
+                        target_node: existing.handle.node,
                         target_mode,
                     };
                     let fref = FileRef::new_mounted_with_type(
@@ -11124,9 +11215,11 @@ impl Kernel {
         length: u64,
         digest: &UploadDigest,
         progress: &Option<(u64, Sha384)>,
+        force_read_back: bool,
     ) -> vfs::Result<()> {
         let mut hash = Sha384::new();
-        if let Some((n, sequential)) = progress
+        if !force_read_back
+            && let Some((n, sequential)) = progress
             && *n == length
         {
             hash = sequential.clone();
@@ -11307,6 +11400,299 @@ impl Kernel {
         .await;
         let _ = fs.release(&open).await;
         res
+    }
+
+    fn acquire_staged_publish_lock(&self, fs_id: &FsId, parent_node: NodeId) -> Rc<Mutex<()>> {
+        let mut rt = self.vfs_rt.borrow_mut();
+        rt.staged_publish_locks
+            .retain(|_, lock| Rc::strong_count(lock) > 1);
+        Rc::clone(
+            rt.staged_publish_locks
+                .entry((fs_id.clone(), parent_node))
+                .or_insert_with(|| Rc::new(Mutex::new(()))),
+        )
+    }
+
+    fn has_live_fd_for_node(&self, vfs: &Vfs, fs_id: &FsId, node: NodeId) -> bool {
+        let pids: Vec<u32> = {
+            let rt = self.vfs_rt.borrow();
+            let page_hit = rt
+                .guest_page
+                .iter()
+                .chain(rt.sessions.values())
+                .any(|sess| {
+                    sess.page_fds
+                        .values()
+                        .any(|e| e.file.fs().id() == fs_id && e.file.handle().node == node)
+                });
+            if page_hit {
+                return true;
+            }
+            rt.proc_meta.keys().copied().collect()
+        };
+        for p in pids {
+            if let Ok(tbl) = vfs.process_fds(p) {
+                let guard = tbl.borrow();
+                for fd in guard.fds() {
+                    if let Ok(fref) = guard.get(fd)
+                        && fref.fs().id() == fs_id
+                        && fref.handle().node == node
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    async fn read_and_hash_closed_inode(
+        fs: &Rc<dyn vfs::Filesystem>,
+        cred: &vfs::Cred,
+        handle: &vfs::Handle,
+        fresh_contents: bool,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+    ) -> vfs::Result<(vfs::Metadata, Option<String>)> {
+        let mut opts = vfs::OpenOptions::new();
+        opts.read(true);
+        let open = match fs.open(cred, handle, &opts).await {
+            Err(Errno::EACCES) if fresh_contents => {
+                let mut verifier = cred.clone();
+                verifier.identity = Identity::root();
+                fs.open(&verifier, handle, &opts).await?
+            }
+            other => other?,
+        };
+        let res = async {
+            let meta = fs.open_metadata(&open).await?;
+            if meta.file_type != FileType::File {
+                return Err(Errno::ESTALE);
+            }
+            if let Some(exp) = expected_size
+                && meta.size != exp
+            {
+                return Err(Errno::EIO);
+            }
+            let need_hash = expected_sha256.is_some() || meta.size <= 2_000_000;
+            let digest_hex = if need_hash {
+                let mut hash = Sha384::new();
+                let mut buf = vec![0u8; 256 * 1024];
+                let mut off = 0u64;
+                while off < meta.size {
+                    let want = (meta.size - off).min(buf.len() as u64) as usize;
+                    let n = fs.read_at(&open, &mut buf[..want], off).await?;
+                    if n == 0 {
+                        return Err(Errno::EIO);
+                    }
+                    hash.update(&buf[..n]);
+                    off = off.saturating_add(n as u64);
+                }
+                let hex = image::hex(&hash.finalize());
+                if let Some(exp_hex) = expected_sha256
+                    && !hex.eq_ignore_ascii_case(exp_hex)
+                {
+                    return Err(Errno::EIO);
+                }
+                Some(hex)
+            } else {
+                None
+            };
+            Ok((meta, digest_hex))
+        }
+        .await;
+        let _ = fs.release(&open).await;
+        res
+    }
+
+    /// H11: Atomically serialize staged sibling verification, permission restoration (from `0o600`),
+    /// destination `(node, version)` re-verification, and `rename` under a per-`(fs_id, parent_node)`
+    /// publish mutex after the writer's descriptor is closed. Never trusts in-memory write-stream
+    /// digests or widens sibling mode before `close()`.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_staged_overwrite(
+        &self,
+        vfs: &Vfs,
+        fs: &Rc<dyn vfs::Filesystem>,
+        pin: &vfs::MountPin,
+        cred: &vfs::Cred,
+        staged: &StagedCommit,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+        expected_version: Option<&(Handle, String)>,
+        fresh_contents: bool,
+    ) -> vfs::Result<vfs::Metadata> {
+        let fs_id = fs.id();
+        let publish_lock = self.acquire_staged_publish_lock(fs_id, staged.parent.node);
+        Self::publish_staged_overwrite_inner(
+            fs,
+            pin,
+            cred,
+            staged,
+            expected_size,
+            expected_sha256,
+            expected_version,
+            fresh_contents,
+            publish_lock,
+            || self.has_live_fd_for_node(vfs, fs_id, staged.tmp_node),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_staged_overwrite_inner<F>(
+        fs: &Rc<dyn vfs::Filesystem>,
+        pin: &vfs::MountPin,
+        cred: &vfs::Cred,
+        staged: &StagedCommit,
+        expected_size: Option<u64>,
+        expected_sha256: Option<&str>,
+        expected_version: Option<&(Handle, String)>,
+        fresh_contents: bool,
+        publish_lock: Rc<Mutex<()>>,
+        has_live_fd: F,
+    ) -> vfs::Result<vfs::Metadata>
+    where
+        F: Fn() -> bool,
+    {
+        let _guard = publish_lock.lock().await;
+
+        if has_live_fd() {
+            return Err(Errno::ESTALE);
+        }
+        let cur_tmp = fs
+            .lookup(cred, &staged.parent, &staged.tmp_name)
+            .await
+            .map_err(|_| Errno::ESTALE)?;
+        if cur_tmp.handle.node != staged.tmp_node
+            || cur_tmp.metadata.file_type != FileType::File
+            || cur_tmp.metadata.nlink != 1
+        {
+            return Err(Errno::ESTALE);
+        }
+        let (verified_meta, verified_digest) = Self::read_and_hash_closed_inode(
+            fs,
+            cred,
+            &cur_tmp.handle,
+            fresh_contents,
+            expected_size,
+            expected_sha256,
+        )
+        .await?;
+        if verified_meta.nlink != 1 {
+            return Err(Errno::ESTALE);
+        }
+
+        // Restore `target_mode` only inside the closed, locked publish critical section.
+        let cur_mode = verified_meta.mode & 0o777;
+        if cur_mode != staged.target_mode {
+            pin.guard_op(
+                cred,
+                true,
+                true,
+                fs.setattr(
+                    cred,
+                    &cur_tmp.handle,
+                    &SetAttr {
+                        mode: Some(staged.target_mode),
+                        ..SetAttr::default()
+                    },
+                ),
+            )
+            .await?;
+            // If `target_mode` opened permissions beyond `0o600`, re-read and confirm exact
+            // on-disk bytes after `setattr` so a concurrent writer racing chmod cannot slip through.
+            if (staged.target_mode & 0o077) != 0 {
+                let recheck_exp = expected_sha256.or(verified_digest.as_deref());
+                let (post_chmod_meta, _) = Self::read_and_hash_closed_inode(
+                    fs,
+                    cred,
+                    &cur_tmp.handle,
+                    fresh_contents,
+                    Some(verified_meta.size),
+                    recheck_exp,
+                )
+                .await?;
+                if post_chmod_meta.nlink != 1 || post_chmod_meta.mtime != verified_meta.mtime {
+                    return Err(Errno::ESTALE);
+                }
+            }
+        }
+
+        let post_tmp = fs
+            .lookup(cred, &staged.parent, &staged.tmp_name)
+            .await
+            .map_err(|_| Errno::ESTALE)?;
+        if post_tmp.handle.node != staged.tmp_node
+            || post_tmp.metadata.file_type != FileType::File
+            || post_tmp.metadata.nlink != 1
+            || post_tmp.metadata.size != verified_meta.size
+            || post_tmp.metadata.mtime != verified_meta.mtime
+            || (post_tmp.metadata.mode & 0o777) != staged.target_mode
+        {
+            return Err(Errno::ESTALE);
+        }
+
+        let cur_dst = fs
+            .lookup(cred, &staged.parent, &staged.target_name)
+            .await
+            .map_err(|_| Errno::ESTALE)?;
+        let want_target_node = expected_version
+            .map(|(h, _)| h.node)
+            .unwrap_or(staged.target_node);
+        if cur_dst.handle.node != want_target_node {
+            return Err(Errno::ESTALE);
+        }
+        if let Some((_, expected_ver)) = expected_version {
+            let actual_ver =
+                Self::compute_local_file_version_on_fs(fs, cred, &cur_dst.handle).await?;
+            if actual_ver != *expected_ver {
+                return Err(Errno::ESTALE);
+            }
+            // Tight final revision check immediately prior to `rename` (zero extraneous I/O).
+            let re_tmp = fs
+                .lookup(cred, &staged.parent, &staged.tmp_name)
+                .await
+                .map_err(|_| Errno::ESTALE)?;
+            if re_tmp.handle.node != staged.tmp_node
+                || re_tmp.metadata.nlink != 1
+                || re_tmp.metadata.size != post_tmp.metadata.size
+                || re_tmp.metadata.mtime != post_tmp.metadata.mtime
+                || re_tmp.metadata.ctime != post_tmp.metadata.ctime
+                || (re_tmp.metadata.mode & 0o777) != staged.target_mode
+            {
+                return Err(Errno::ESTALE);
+            }
+            let re_dst = fs
+                .lookup(cred, &staged.parent, &staged.target_name)
+                .await
+                .map_err(|_| Errno::ESTALE)?;
+            if re_dst.handle.node != want_target_node
+                || re_dst.metadata.size != cur_dst.metadata.size
+                || re_dst.metadata.mtime != cur_dst.metadata.mtime
+                || re_dst.metadata.ctime != cur_dst.metadata.ctime
+            {
+                return Err(Errno::ESTALE);
+            }
+        }
+        if has_live_fd() {
+            return Err(Errno::ESTALE);
+        }
+        pin.guard_op(
+            cred,
+            true,
+            true,
+            fs.rename(
+                cred,
+                &staged.parent,
+                &staged.tmp_name,
+                &staged.parent,
+                &staged.target_name,
+                abi::fs::RenameFlags::empty(),
+            ),
+        )
+        .await?;
+        Ok(post_tmp.metadata)
     }
 
     async fn rollback_local_versioned_file(
@@ -11497,6 +11883,7 @@ impl Kernel {
                 }
             }
             if pin.fstype() == vfs::FsType::Cloud
+                && !should_bypass_cloud_delegation(flags, size, sha256.as_deref())
                 && let Some(driver) = self.cloud_driver_for_fs_id(pin.fs().id())
                 && driver.is_cloud_signed_in()
             {
@@ -11547,30 +11934,48 @@ impl Kernel {
                 let mut remote: AuthorityPageFd =
                     serde_json::from_value(value.clone()).map_err(|_| Errno::EIO)?;
                 remote.sysroot = sysroot_pin.clone();
-                if let Some((ref sr_id, claim_gen)) = sysroot_pin
-                    && let Some(obj) = value.as_object_mut()
-                {
-                    obj.insert("sysroot_id".into(), json!(sr_id));
-                    obj.insert("claim_generation".into(), json!(claim_gen));
-                }
-                let fd = remote.fd;
-                {
+                let raw_remote_fd = remote.fd;
+                let raw_remote_epoch = remote.fd_epoch.clone();
+                let scoped_epoch = scoped_delegated_fd_epoch(&remote);
+                let alloc_res = {
                     let mut rt = self.vfs_rt.borrow_mut();
-                    if let Some(sess) = page_sid
+                    page_sid
                         .and_then(|sid| rt.page_session_mut(sid))
                         .filter(|s| epoch.as_ref().is_some_and(|e| Rc::ptr_eq(e, &s.epoch)))
-                    {
-                        sess.delegated_uploads.insert(fd, (remote, writer));
-                        return Ok((fd, value));
+                        .map(|sess| sess.alloc_delegated_fd(remote.clone(), writer))
+                };
+                match alloc_res {
+                    Some(Ok(virt_fd)) => {
+                        if let Some(obj) = value.as_object_mut() {
+                            obj.insert("fd".into(), json!(virt_fd));
+                            obj.insert("remote_fd".into(), json!(raw_remote_fd));
+                            obj.insert("remote_fd_epoch".into(), json!(raw_remote_epoch));
+                            obj.insert("fd_epoch".into(), json!(scoped_epoch));
+                            if let Some((ref sr_id, claim_gen)) = sysroot_pin {
+                                obj.insert("sysroot_id".into(), json!(sr_id));
+                                obj.insert("claim_generation".into(), json!(claim_gen));
+                            }
+                        }
+                        return Ok((virt_fd, value));
+                    }
+                    Some(Err(err)) => {
+                        let _ = remote.close(false).await;
+                        return Err(err.into());
+                    }
+                    None => {
+                        let _ = remote.close(false).await;
+                        return Err(Errno::ESTALE.into());
                     }
                 }
-                let _ = remote.close(false).await;
-                return Err(Errno::ESTALE.into());
             }
             if version.is_some() {
                 return Err(Errno::EOPNOTSUPP.into());
             }
-            if !created && size.is_some() && flags & abi::O_TRUNC == 0 {
+            if !created
+                && mutates_open
+                && (size.is_some() || sha256.is_some())
+                && flags & abi::O_TRUNC == 0
+            {
                 return Err(Errno::EEXIST.into());
             }
             if sha256
@@ -11666,6 +12071,7 @@ impl Kernel {
                 return Err(Errno::EINVAL.into());
             }
             if pin.fstype() == vfs::FsType::Cloud
+                && !should_bypass_cloud_delegation(flags, size, sha256.as_deref())
                 && let Some(driver) = self.cloud_driver_for_fs_id(pin.fs().id())
                 && driver.is_cloud_signed_in()
             {
@@ -11700,6 +12106,9 @@ impl Kernel {
                     .await;
             }
             if mutates_open && let Some(ref expected) = version {
+                if pin.fstype() == vfs::FsType::Cloud && !expected.starts_with("local:") {
+                    return Err(Errno::EOPNOTSUPP.into());
+                }
                 if created {
                     return Err(Errno::ESTALE.into());
                 }
@@ -12055,31 +12464,22 @@ impl Kernel {
                     if entry.file.access().writes() {
                         entry.file.sync_all().await?;
                     }
-                    let mut meta = entry.file.metadata().await?;
+                    let meta = entry.file.metadata().await?;
                     if let Some(exp_size) = entry.expected_size
                         && meta.size != exp_size
                     {
                         return Err(Errno::EIO.into());
                     }
                     if let (Some(digest), Some(progress)) = (&entry.digest, &progress) {
-                        Self::verify_page_digest(vfs, &entry.file, meta.size, digest, progress)
-                            .await?;
-                    }
-                    if let Some(staged) = &entry.commit_rename {
-                        entry
-                            .file
-                            .setattr_as(
-                                entry.file.cred(),
-                                &SetAttr {
-                                    mode: Some(staged.target_mode),
-                                    ..SetAttr::default()
-                                },
-                            )
-                            .await?;
-                        if entry.file.access().writes() {
-                            entry.file.sync_all().await?;
-                        }
-                        meta = entry.file.metadata().await?;
+                        Self::verify_page_digest(
+                            vfs,
+                            &entry.file,
+                            meta.size,
+                            digest,
+                            progress,
+                            entry.commit_rename.is_some(),
+                        )
+                        .await?;
                     }
                     Ok(meta)
                 }
@@ -12154,47 +12554,47 @@ impl Kernel {
                 drain_releases(vfs);
                 if let Some(staged) = &entry.commit_rename {
                     let pin = pin_for_rename.ok_or(Errno::ESTALE)?;
-                    let publish_res: vfs::Result<()> = async {
-                        // Verify sibling still maps to the exact verified inode before rename.
-                        let cur_tmp = fs_for_rename
-                            .lookup(&cred_for_rename, &staged.parent, &staged.tmp_name)
-                            .await
-                            .map_err(|_| Errno::ESTALE)?;
-                        if cur_tmp.handle.node != staged.tmp_node {
-                            return Err(Errno::ESTALE);
-                        }
-                        if let Some(exp_size) = entry.expected_size
-                            && cur_tmp.metadata.size != exp_size
-                        {
-                            return Err(Errno::ESTALE);
-                        }
-                        pin.guard_op(
-                            &cred_for_rename,
-                            true,
-                            true,
-                            fs_for_rename.rename(
-                                &cred_for_rename,
-                                &staged.parent,
-                                &staged.tmp_name,
-                                &staged.parent,
-                                &staged.target_name,
-                                abi::fs::RenameFlags::empty(),
-                            ),
-                        )
-                        .await
-                    }
-                    .await;
-                    if let Err(err) = publish_res {
-                        let _ = Self::unlink_staged_sibling(
+                    let exp_sha = entry.digest.as_ref().map(|d| d.expected.as_str());
+                    let fresh = entry.digest.as_ref().is_none_or(|d| d.fresh_contents);
+                    let publish_res = self
+                        .publish_staged_overwrite(
+                            vfs,
                             &fs_for_rename,
                             &pin,
                             &cred_for_rename,
-                            &staged.parent,
-                            &staged.tmp_name,
-                            staged.tmp_node,
+                            staged,
+                            entry.expected_size,
+                            exp_sha,
+                            None,
+                            fresh,
                         )
                         .await;
-                        return Err(err.into());
+                    match publish_res {
+                        Ok(pub_meta) => {
+                            st = vfs::stat::stat(
+                                fs_for_rename.id(),
+                                handle_for_cleanup.node,
+                                &pub_meta,
+                            );
+                        }
+                        Err(err) => {
+                            let rb_res = Self::unlink_staged_sibling(
+                                &fs_for_rename,
+                                &pin,
+                                &cred_for_rename,
+                                &staged.parent,
+                                &staged.tmp_name,
+                                staged.tmp_node,
+                            )
+                            .await;
+                            if let Err(rb_err) = rb_res {
+                                return Err(abi::Error::because(
+                                    err,
+                                    format!("staged publish failed and cleanup failed ({rb_err:?})"),
+                                ));
+                            }
+                            return Err(err.into());
+                        }
                     }
                 }
                 self.fill_stat_names(vfs, pid, &mut st).await;
@@ -12205,26 +12605,27 @@ impl Kernel {
                     "stat": st,
                 }));
             }
-            let call = if discard {
-                Call::Discard {
-                    fd: FdRef::Fd(raw_fd),
+            if is_delegated_upload_fd(raw_fd) {
+                let remote = self
+                    .vfs_rt
+                    .borrow()
+                    .page_session(sid)
+                    .and_then(|s| s.delegated_uploads.get(&raw_fd).map(|(r, _)| r.clone()))
+                    .ok_or(Errno::EBADF)?;
+                if let Some(expected) = fd_epoch
+                    && scoped_delegated_fd_epoch(&remote) != expected
+                {
+                    return Err(Errno::EBADF.into());
                 }
-            } else {
-                Call::Close {
-                    fd: FdRef::Fd(raw_fd),
-                }
-            };
-            let remote = self.vfs_rt.borrow().page_session(sid).and_then(|s| {
-                s.delegated_uploads
-                    .get(&raw_fd)
-                    .map(|(remote, _)| remote.clone())
-            });
-            if let Some(expected) = fd_epoch
-                && remote.as_ref().is_none_or(|fd| fd.fd_epoch != expected)
-            {
-                return Err(Errno::EBADF.into());
-            }
-            if let Some(remote) = remote {
+                let call = if discard {
+                    Call::Discard {
+                        fd: FdRef::Fd(remote.fd),
+                    }
+                } else {
+                    Call::Close {
+                        fd: FdRef::Fd(remote.fd),
+                    }
+                };
                 let result = remote.call(call, page_sudo).await;
                 // An incomplete upload may have released its fd while reporting a commit error.
                 let released = result.is_ok()
@@ -12235,6 +12636,8 @@ impl Kernel {
                     if let Some(session) = rt.page_session_mut(sid)
                         && let std::collections::hash_map::Entry::Occupied(entry) =
                             session.delegated_uploads.entry(raw_fd)
+                        && entry.get().0.fd == remote.fd
+                        && entry.get().0.sysroot == remote.sysroot
                         && entry.get().0.fd_epoch == remote.fd_epoch
                     {
                         entry.remove();
@@ -12242,6 +12645,18 @@ impl Kernel {
                 }
                 return result.map_err(Into::into);
             }
+            if fd_epoch.is_some() {
+                return Err(Errno::EBADF.into());
+            }
+            let call = if discard {
+                Call::Discard {
+                    fd: FdRef::Fd(raw_fd),
+                }
+            } else {
+                Call::Close {
+                    fd: FdRef::Fd(raw_fd),
+                }
+            };
             return self.forward_server_call(pid, page_sudo, call).await;
         }
 
@@ -12322,19 +12737,6 @@ impl Kernel {
                                 vinfo.expected_sha256.as_deref(),
                             )
                             .await?;
-                            if let Some(staged) = &vinfo.commit_rename {
-                                file.setattr_as(
-                                    &cred,
-                                    &SetAttr {
-                                        mode: Some(staged.target_mode),
-                                        ..SetAttr::default()
-                                    },
-                                )
-                                .await?;
-                                if writes {
-                                    file.sync_all().await?;
-                                }
-                            }
                             Ok(())
                         })
                         .await;
@@ -12421,64 +12823,24 @@ impl Kernel {
                 drain_releases(vfs);
                 if mutates && let Some(staged) = &vinfo.commit_rename {
                     let pin = pin_opt.ok_or(Errno::ESTALE)?;
-                    let publish_res: vfs::Result<()> = self
-                        .with_proc_scope(scope_pid, async {
-                            // Verify sibling name still points to exact staged inode + re-verify
-                            // bytes if target mode relaxed permissions beyond `0o600`.
-                            let cur_tmp = fs
-                                .lookup(&cred, &staged.parent, &staged.tmp_name)
-                                .await
-                                .map_err(|_| Errno::ESTALE)?;
-                            if cur_tmp.handle.node != staged.tmp_node {
-                                return Err(Errno::ESTALE);
-                            }
-                            if (staged.target_mode & 0o077) != 0 {
-                                Self::verify_local_file_size_and_sha256(
-                                    &fs,
-                                    &cred,
-                                    &cur_tmp.handle,
-                                    vinfo.expected_size,
-                                    vinfo.expected_sha256.as_deref(),
-                                )
-                                .await?;
-                            }
-                            // Re-verify target inode identity, generation, and version right
-                            // before atomic rename so a concurrent writer is never clobbered.
-                            if let Some((target_handle, expected)) = &vinfo.expected_version {
-                                let cur = fs
-                                    .lookup(&cred, &staged.parent, &staged.target_name)
-                                    .await
-                                    .map_err(|_| Errno::ESTALE)?;
-                                if cur.handle.node != target_handle.node
-                                    || cur.handle.node.generation != target_handle.node.generation
-                                {
-                                    return Err(Errno::ESTALE);
-                                }
-                                let actual =
-                                    Self::compute_local_file_version_on_fs(&fs, &cred, &cur.handle)
-                                        .await?;
-                                if actual != *expected {
-                                    return Err(Errno::ESTALE);
-                                }
-                            }
-                            pin.guard_op(
+                    let publish_res = self
+                        .with_proc_scope(
+                            scope_pid,
+                            self.publish_staged_overwrite(
+                                vfs,
+                                &fs,
+                                &pin,
                                 &cred,
+                                staged,
+                                vinfo.expected_size,
+                                vinfo.expected_sha256.as_deref(),
+                                vinfo.expected_version.as_ref(),
                                 true,
-                                true,
-                                fs.rename(
-                                    &cred,
-                                    &staged.parent,
-                                    &staged.tmp_name,
-                                    &staged.parent,
-                                    &staged.target_name,
-                                    abi::fs::RenameFlags::empty(),
-                                ),
-                            )
-                            .await
-                        })
+                            ),
+                        )
                         .await;
                     if let Err(err) = publish_res {
-                        let _ = self
+                        let rb_res = self
                             .with_proc_scope(
                                 scope_pid,
                                 Self::unlink_staged_sibling(
@@ -12491,6 +12853,12 @@ impl Kernel {
                                 ),
                             )
                             .await;
+                        if let Err(rb_err) = rb_res {
+                            return Err(abi::Error::because(
+                                err,
+                                format!("staged publish failed and rollback failed ({rb_err:?})"),
+                            ));
+                        }
                         return Err(err.into());
                     }
                 }
@@ -12636,20 +13004,27 @@ impl Kernel {
                 buf.truncate(n);
                 return Ok(json!({ "data": Bytes(buf), "size": size }));
             }
+            if is_delegated_upload_fd(raw_fd) {
+                let remote = self
+                    .vfs_rt
+                    .borrow()
+                    .page_session(sid)
+                    .and_then(|s| s.delegated_uploads.get(&raw_fd).map(|(r, _)| r.clone()))
+                    .ok_or(Errno::EBADF)?;
+                let call = Call::Pread {
+                    fd: Some(FdRef::Fd(remote.fd)),
+                    path: None,
+                    offset,
+                    count,
+                };
+                return remote.call(call, page_sudo).await.map_err(Into::into);
+            }
             let call = Call::Pread {
                 fd: Some(FdRef::Fd(raw_fd)),
                 path: None,
                 offset,
                 count,
             };
-            let delegated = self.vfs_rt.borrow().page_session(sid).and_then(|s| {
-                s.delegated_uploads
-                    .get(&raw_fd)
-                    .map(|(remote, _)| remote.clone())
-            });
-            if let Some(remote) = delegated {
-                return remote.call(call, page_sudo).await.map_err(Into::into);
-            }
             return self.forward_server_call(pid, page_sudo, call).await;
         }
         if (GUEST_DEV_FD_BASE..CLIENT_PAGE_FD_BASE).contains(&raw_fd) {
@@ -12741,19 +13116,25 @@ impl Kernel {
                 let written = entry.write(entry.file.cred(), &data, offset).await?;
                 return Ok(json!({ "written": written }));
             }
+            if is_delegated_upload_fd(raw_fd) {
+                let remote = self
+                    .vfs_rt
+                    .borrow()
+                    .page_session(sid)
+                    .and_then(|s| s.delegated_uploads.get(&raw_fd).map(|(r, _)| r.clone()))
+                    .ok_or(Errno::EBADF)?;
+                let call = Call::Pwrite {
+                    fd: FdRef::Fd(remote.fd),
+                    index,
+                    data: Bytes(data),
+                };
+                return remote.call(call, page_sudo).await.map_err(Into::into);
+            }
             let call = Call::Pwrite {
                 fd: FdRef::Fd(raw_fd),
                 index,
                 data: Bytes(data),
             };
-            let delegated = self.vfs_rt.borrow().page_session(sid).and_then(|s| {
-                s.delegated_uploads
-                    .get(&raw_fd)
-                    .map(|(remote, _)| remote.clone())
-            });
-            if let Some(remote) = delegated {
-                return remote.call(call, page_sudo).await.map_err(Into::into);
-            }
             return self.forward_server_call(pid, page_sudo, call).await;
         }
         if (SERVER_DEV_FD_BASE..GUEST_DEV_FD_BASE).contains(&raw_fd) {
@@ -13853,5 +14234,323 @@ mod l25c_ioctl_validation_tests {
             parse_bounded_ioctl_payload(&huge).unwrap_err().errno,
             Errno::E2BIG
         );
+    }
+
+    #[test]
+    fn h3_delegated_upload_fds_are_virtualized_and_disjoint_from_primary_fd_3() {
+        let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+        let mem = Rc::new(MemFs::new(
+            FsId("cloud:test-h3".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_700_000_000, 0)),
+        ));
+        let backing = Rc::new(MountBacking::new(
+            mem as Rc<dyn Filesystem>,
+            vfs::FsType::Cloud,
+        ));
+        let factory = Rc::new(vfs::DefaultFilesystemFactory::new(clock));
+        let vfs = now_or_never(Vfs::boot("test-h3", backing, "cloud:test", factory))
+            .expect("boot ready")
+            .expect("boot ok");
+        let ns = vfs.system_namespace();
+        let root_pin = ns.borrow().root_entry().slot.pin();
+        let wpin1 = root_pin.pin_writer(&Cred::root()).expect("writer pin 1");
+        let wpin2 = root_pin.pin_writer(&Cred::root()).expect("writer pin 2");
+        let mut sess = SessionVfs {
+            page_proxy: None,
+            gui_session_helper: None,
+            epoch: Rc::new(()),
+            session_id: "sess-h3".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: BTreeSet::from([1000]),
+            mnt_ns: ns,
+            baseline_mounts: BTreeSet::new(),
+            generation: 1,
+            user_mounts: BTreeMap::new(),
+            pending_mounts: HashSet::new(),
+            page_fds: HashMap::new(),
+            delegated_uploads: HashMap::new(),
+            next_delegated_fd: DELEGATED_UPLOAD_FD_BASE,
+            next_page_fd: CLIENT_PAGE_FD_BASE,
+        };
+        let remote_a = AuthorityPageFd {
+            fd: 3,
+            fd_epoch: "a".repeat(96),
+            sysroot: Some(("sr_voice_a".into(), 1)),
+        };
+        let remote_b = AuthorityPageFd {
+            fd: 3,
+            fd_epoch: "a".repeat(96),
+            sysroot: Some(("sr_voice_b".into(), 1)),
+        };
+        let remote_a_gen2 = AuthorityPageFd {
+            fd: 3,
+            fd_epoch: "a".repeat(96),
+            sysroot: Some(("sr_voice_a".into(), 2)),
+        };
+        let remote_primary = AuthorityPageFd {
+            fd: 3,
+            fd_epoch: "a".repeat(96),
+            sysroot: None,
+        };
+        let vfd_a = sess.alloc_delegated_fd(remote_a.clone(), wpin1).unwrap();
+        let vfd_b = sess.alloc_delegated_fd(remote_b.clone(), wpin2).unwrap();
+        assert_ne!(vfd_a, vfd_b, "concurrent secondary DO fd=3 opens must get distinct virtual fds");
+        assert!(vfd_a >= DELEGATED_UPLOAD_FD_BASE && vfd_a < SERVER_DEV_FD_BASE);
+        assert!(vfd_b >= DELEGATED_UPLOAD_FD_BASE && vfd_b < SERVER_DEV_FD_BASE);
+        assert!(vfd_a < CLIENT_PAGE_FD_BASE && vfd_b < CLIENT_PAGE_FD_BASE);
+        assert!(!is_delegated_upload_fd(3), "raw primary DO fd=3 must never enter delegated range");
+        assert!(sess.delegated_uploads.get(&3).is_none());
+        assert_eq!(sess.delegated_uploads.get(&vfd_a).unwrap().0.fd, 3);
+        assert_eq!(
+            sess.delegated_uploads.get(&vfd_a).unwrap().0.sysroot,
+            Some(("sr_voice_a".into(), 1))
+        );
+        assert_eq!(
+            sess.delegated_uploads.get(&vfd_b).unwrap().0.sysroot,
+            Some(("sr_voice_b".into(), 1))
+        );
+        let ep_a = scoped_delegated_fd_epoch(&remote_a);
+        let ep_b = scoped_delegated_fd_epoch(&remote_b);
+        let ep_a2 = scoped_delegated_fd_epoch(&remote_a_gen2);
+        let ep_p = scoped_delegated_fd_epoch(&remote_primary);
+        assert_ne!(ep_a, ep_b, "fd_epoch must distinguish distinct sysroot IDs");
+        assert_ne!(ep_a, ep_a2, "fd_epoch must distinguish claim_generation");
+        assert_ne!(ep_a, ep_p, "fd_epoch must distinguish secondary vs primary authority");
+        assert_ne!(ep_a, remote_a.fd_epoch);
+    }
+
+    #[test]
+    fn h12_should_bypass_cloud_delegation_covers_ro_trunc_and_digest_only() {
+        let digest = "f".repeat(96);
+        assert!(should_bypass_cloud_delegation(abi::O_RDONLY | abi::O_TRUNC, None, None));
+        assert!(should_bypass_cloud_delegation(
+            abi::O_RDONLY | abi::O_TRUNC,
+            Some(0),
+            Some(&digest)
+        ));
+        assert!(should_bypass_cloud_delegation(
+            abi::O_WRONLY | abi::O_TRUNC,
+            None,
+            Some(&digest)
+        ));
+        assert!(should_bypass_cloud_delegation(
+            abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL,
+            None,
+            Some(&digest)
+        ));
+        assert!(!should_bypass_cloud_delegation(
+            abi::O_PATH | abi::O_TRUNC,
+            None,
+            Some(&digest)
+        ));
+        assert!(!should_bypass_cloud_delegation(
+            abi::O_WRONLY | abi::O_CREAT | abi::O_TRUNC,
+            Some(128),
+            Some(&digest)
+        ));
+        assert!(!should_bypass_cloud_delegation(
+            abi::O_WRONLY | abi::O_CREAT | abi::O_EXCL | abi::O_APPEND,
+            None,
+            None
+        ));
+        assert!(!should_bypass_cloud_delegation(
+            abi::O_RDONLY,
+            None,
+            Some(&digest)
+        ));
+    }
+
+    #[test]
+    fn h11_staged_overwrite_keeps_0600_rejects_alias_fd_and_tampered_target_or_bytes() {
+        now_or_never(async {
+            let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+            let mem = Rc::new(MemFs::new(
+                FsId("tmpfs:test-h11".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let root_handle = mem.root();
+            let fs: Rc<dyn Filesystem> = mem;
+            let backing = Rc::new(MountBacking::new(fs.clone(), vfs::FsType::TmpFs));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(clock));
+            let vfs = Vfs::boot("test-h11", backing, "tmpfs", factory)
+                .await
+                .unwrap();
+            let pin = vfs.system_namespace().borrow().root_entry().slot.pin();
+            let cred = Cred::root();
+            let mut wr = vfs::OpenOptions::new();
+            wr.read(true).write(true).create(true).create_new(true);
+            let (orig_entry, orig_open) = fs
+                .create(&cred, &root_handle, "target.txt", 0o644, &wr)
+                .await
+                .unwrap();
+            fs.write_at(&orig_open, b"original", vfs::WriteAt::Offset(0)).await.unwrap();
+            fs.release(&orig_open).await.unwrap();
+            let orig_ver = Kernel::compute_local_file_version_on_fs(&fs, &cred, &orig_entry.handle)
+                .await
+                .unwrap();
+            let lock = Rc::new(Mutex::new(()));
+
+            // Stage `O_RDONLY | O_APPEND | O_TRUNC` -> stays strictly read-only & 0o600.
+            let (ro_ref, _ro_ent, ro_staged) = Kernel::try_open_staged_overwrite(
+                &vfs,
+                &pin,
+                &orig_entry,
+                &pin,
+                &root_handle,
+                "target.txt",
+                &cred,
+                abi::O_RDONLY | abi::O_APPEND | abi::O_TRUNC,
+            )
+            .await
+            .unwrap()
+            .expect("staged");
+            assert!(
+                !ro_ref.access().writes(),
+                "O_RDONLY|O_APPEND|O_TRUNC must not widen to writable"
+            );
+            assert_eq!(ro_ref.metadata().await.unwrap().mode & 0o777, 0o600);
+            ro_ref.close().await.unwrap();
+            Kernel::unlink_staged_sibling(
+                &fs,
+                &pin,
+                &cred,
+                &root_handle,
+                &ro_staged.tmp_name,
+                ro_staged.tmp_node,
+            )
+            .await
+            .unwrap();
+
+            // Stage overwrite, write "good", tamper staged inode -> EIO; also live alias fd -> ESTALE.
+            let good_sha = image::hex(&Sha384::digest(b"good"));
+            let (fref, tmp_ent, staged) = Kernel::try_open_staged_overwrite(
+                &vfs,
+                &pin,
+                &orig_entry,
+                &pin,
+                &root_handle,
+                "target.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_TRUNC,
+            )
+            .await
+            .unwrap()
+            .expect("staged");
+            fref.write_at_as(&cred, b"good", 0).await.unwrap();
+            fref.close().await.unwrap();
+            let err_alias = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged,
+                Some(4),
+                Some(&good_sha),
+                Some(&(orig_entry.handle.clone(), orig_ver.clone())),
+                true,
+                Rc::clone(&lock),
+                || true,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_alias, Errno::ESTALE, "live alias fd on staged node must reject publish");
+            let mut w_only = vfs::OpenOptions::new();
+            w_only.write(true);
+            let tamper = fs.open(&cred, &tmp_ent.handle, &w_only).await.unwrap();
+            fs.write_at(&tamper, b"evil", vfs::WriteAt::Offset(0)).await.unwrap();
+            fs.release(&tamper).await.unwrap();
+            let err = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged,
+                Some(4),
+                Some(&good_sha),
+                Some(&(orig_entry.handle.clone(), orig_ver.clone())),
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Errno::EIO, "tampered staged bytes must be rejected");
+            Kernel::unlink_staged_sibling(
+                &fs,
+                &pin,
+                &cred,
+                &root_handle,
+                &staged.tmp_name,
+                staged.tmp_node,
+            )
+            .await
+            .unwrap();
+
+            // Stale destination version -> rejected ESTALE without overwriting concurrent writer's data.
+            let (fref2, _tmp_ent2, staged2) = Kernel::try_open_staged_overwrite(
+                &vfs,
+                &pin,
+                &orig_entry,
+                &pin,
+                &root_handle,
+                "target.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_TRUNC,
+            )
+            .await
+            .unwrap()
+            .expect("staged2");
+            fref2.write_at_as(&cred, b"good", 0).await.unwrap();
+            fref2.close().await.unwrap();
+            let dst_wr = fs.open(&cred, &orig_entry.handle, &w_only).await.unwrap();
+            fs.write_at(&dst_wr, b"newer-data", vfs::WriteAt::Offset(0)).await.unwrap();
+            fs.release(&dst_wr).await.unwrap();
+            let err2 = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged2,
+                Some(4),
+                Some(&good_sha),
+                Some(&(orig_entry.handle.clone(), orig_ver)),
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err2, Errno::ESTALE, "concurrent destination mutation must reject publish");
+            let cur_ver = Kernel::compute_local_file_version_on_fs(&fs, &cred, &orig_entry.handle)
+                .await
+                .unwrap();
+
+            // Matching destination version + valid bytes succeeds and restores target mode 0o644!
+            let pub_meta = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged2,
+                Some(4),
+                Some(&good_sha),
+                Some(&(orig_entry.handle.clone(), cur_ver)),
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pub_meta.mode & 0o777, 0o644);
+            let final_ent = fs.lookup(&cred, &root_handle, "target.txt").await.unwrap();
+            assert_eq!(final_ent.handle.node, staged2.tmp_node);
+            assert_eq!(final_ent.metadata.mode & 0o777, 0o644);
+        })
+        .expect("future ready");
     }
 }

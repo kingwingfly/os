@@ -2392,6 +2392,166 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     for (const e of openedKr) e.dekBytes.fill(0);
     bobNewDek.fill(0);
 
+    // H10: Even when `existingSealed` COWK v2 keyring is nonempty, `vault_rotate_volume_dek`
+    // MUST validate and reconcile `validatedHistWraps` — failing closed on corrupt/conflicting
+    // historical envelopes and preserving missing historical `(lineage, epoch)` keys!
+    const ancLin = 'ab'.repeat(16);
+    const ancDek = cryptoApi.getRandomValues(new Uint8Array(VOLUME_DEK_BYTES));
+    const ancWrap = await aHost.wrapVolumeDek({
+      dekBytes: ancDek,
+      originLineageIdHex: ancLin,
+      keyEpoch: 1,
+      recipientEkB64: aId.ml_kem_1024_pk_b64,
+    });
+    const partialSealed = Array.from(await sealLineageKeyringV2(
+      [{ lineageHex: reqLin, epoch: 1, dekBytes: dek1 }],
+      reqLin,
+      1,
+      dek1,
+      cryptoApi,
+    ));
+    // (a) Corrupt wrap_json alongside nonempty existingSealed MUST fail closed!
+    pkHandler = mkDekRotateFixture(rpc => {
+      if (rpc.call.op === 'get_dek_wraps') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            dek_wraps: {
+              sealed_keyring: partialSealed,
+              meta: { mode: 'encrypted', origin_lineage_id: reqLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: [ancLin] },
+              wraps: [aliceSelfWrap, { ...ancWrap, wrap_json: '{not-valid-json' }],
+            },
+          }),
+        };
+      }
+      throw new Error(`H10: must not reach ${rpc.call.op} with corrupt historical wrap`);
+    });
+    await assert.rejects(
+      () => aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
+      err => err?.code === 'keyring_fetch_invalid',
+    );
+    // (b) Conflicting DEK between nonempty existingSealed and historical wrap MUST abort!
+    const badDek = cryptoApi.getRandomValues(new Uint8Array(VOLUME_DEK_BYTES));
+    badDek[0] ^= 0xff;
+    const conflictingSealed = Array.from(await sealLineageKeyringV2(
+      [
+        { lineageHex: reqLin, epoch: 1, dekBytes: dek1 },
+        { lineageHex: ancLin, epoch: 1, dekBytes: badDek },
+      ],
+      reqLin,
+      1,
+      dek1,
+      cryptoApi,
+    ));
+    badDek.fill(0);
+    pkHandler = mkDekRotateFixture(rpc => {
+      if (rpc.call.op === 'get_dek_wraps') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            dek_wraps: {
+              sealed_keyring: conflictingSealed,
+              meta: { mode: 'encrypted', origin_lineage_id: reqLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: [ancLin] },
+              wraps: [aliceSelfWrap, ancWrap],
+            },
+          }),
+        };
+      }
+      throw new Error(`H10: must not reach ${rpc.call.op} with conflicting historical DEK`);
+    });
+    await assert.rejects(
+      () => aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' }),
+      err => err?.code === 'keyring_conflict',
+    );
+    // (c) Valid historical `(ancLin, epoch 1)` missing from nonempty `partialSealed` IS reconciled into new keyring!
+    let reconciledUpdate = null;
+    pkHandler = mkDekRotateFixture(rpc => {
+      if (rpc.call.op === 'get_dek_wraps') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            dek_wraps: {
+              sealed_keyring: partialSealed,
+              meta: { mode: 'encrypted', origin_lineage_id: reqLin, key_epoch: 1, min_write_epoch: 1, ancestor_lineages: [ancLin] },
+              wraps: [aliceSelfWrap, ancWrap],
+            },
+          }),
+        };
+      }
+      if (rpc.call.op === 'attach_rw') {
+        return { ok: true, status: 200, json: async () => ({ attached: { head: { incarnation: 8, fence: 10 }, expires: 999999 } }) };
+      }
+      if (rpc.call.op === 'rotate_key_epoch') {
+        reconciledUpdate = rpc.call.update;
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            encryption_meta: { mode: 'encrypted', origin_lineage_id: reqLin, key_epoch: 2, min_write_epoch: 2, rekey_required: false },
+          }),
+        };
+      }
+      if (rpc.call.op === 'detach_rw') {
+        return { ok: true, status: 200, json: async () => ({ done: null }) };
+      }
+      return { ok: false, status: 400, json: async () => ({ error: 'unexpected op' }) };
+    });
+    const recRes = await aHost.handleRpc('vault_rotate_volume_dek', { tenant: 'org-acme', volumeId: 'vol-e2ee' });
+    assert.equal(recRes.keyring_entries, 3, 'H10: missing ancestor epoch must be reconciled into new sealed keyring');
+    const aNewDek = await aHost.unwrapVolumeDek({
+      wrapJson: reconciledUpdate.wraps[0].wrap_json,
+      expectedGranterVkB64: aId.ml_dsa_87_pk_b64,
+      expectedLineageIdHex: reqLin,
+      expectedKeyEpoch: 2,
+    });
+    const recEntries = await openLineageKeyringV2(Uint8Array.from(reconciledUpdate.sealed_keyring), reqLin, 2, aNewDek, cryptoApi);
+    const foundAnc = recEntries.find(e => e.lineageHex === ancLin && e.epoch === 1);
+    assert.ok(foundAnc && Buffer.from(foundAnc.dekBytes).equals(Buffer.from(ancDek)), 'H10: reconciled ancestor DEK matches');
+    for (const e of recEntries) e.dekBytes.fill(0);
+    aNewDek.fill(0);
+    ancDek.fill(0);
+
+    // H15: Locking vault DURING `resolveScopedAuthHeaders` (credential mint) MUST abort
+    // `vault_generate_publisher_key` (`offline_ci`) with `vault_locked` before any POST or
+    // returning `offline_bundle_b64`!
+    let sawOfflinePost = false;
+    let releaseMint;
+    const mintStarted = new Promise(resolve => {
+      const h15Host = createVaultHost({
+        distDir: DIST_DIR,
+        cryptoApi,
+        origin: 'https://vault.test',
+        fetchFn: async () => {
+          sawOfflinePost = true;
+          return { ok: true, status: 200, json: async () => ({}) };
+        },
+        getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 }),
+        getCloudAuthHeaders: async () => {
+          resolve(h15Host);
+          await new Promise(r => { releaseMint = r; });
+          return { headers: { 'X-Process-Token': 'tok-h15', 'X-OS-Instance': 'inst-h15', 'X-OS-Expected-Uid': '1000' } };
+        },
+      });
+      t.after(() => h15Host.close());
+      t._h15Promise = h15Host.handleRpc(
+        'vault_generate_publisher_key',
+        { orgSlug: 'acme', slug: 'ci-lock-race', custodyMode: 'offline_ci' },
+        { pid: 77 },
+      );
+    });
+    const h15Host = await mintStarted;
+    h15Host.zeroizeCustody({ bumpLockEpoch: true });
+    releaseMint();
+    await assert.rejects(
+      () => t._h15Promise,
+      err => err?.code === 'vault_locked' && err?.errno === 'EACCES',
+      'H15: lock during credential mint must abort offline_ci publisher keygen',
+    );
+    assert.equal(sawOfflinePost, false, 'H15: aborted mid-mint offline_ci keygen must never POST to server');
+
     assert.equal(aHost._debugActiveTransientBufferCountForTests(), 0);
     assert.equal(bHost._debugActiveTransientBufferCountForTests(), 0);
   });

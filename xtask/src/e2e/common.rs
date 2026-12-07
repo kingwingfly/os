@@ -421,18 +421,28 @@ pub fn page_put(
             }});
             const [opened] = (await openRes.json()).results;
             if (opened.err) return {{ ok: false, errno: opened.err.errno, detail: opened.err.detail }};
-            const {{ fd, chunk_size: chunk = 8 * 1024 * 1024 }} = opened.ok;
+            const {{ fd, remote_fd, fd_epoch, remote_fd_epoch, sysroot_id, claim_generation, chunk_size: chunk = 8 * 1024 * 1024 }} = opened.ok;
+            const wireFd = remote_fd ?? fd;
+            const wireEpoch = remote_fd_epoch ?? fd_epoch;
+            const pwHeaders = {{ 'Content-Type': 'application/octet-stream' }};
+            if (wireEpoch) pwHeaders['X-Fd-Epoch'] = wireEpoch;
+            if (sysroot_id && claim_generation) {{
+                pwHeaders['X-OS-Sysroot'] = String(sysroot_id);
+                pwHeaders['X-OS-Sysroot-Generation'] = String(claim_generation);
+            }}
+            const closeHeaders = {{ 'Content-Type': 'application/json' }};
+            if (fd_epoch) closeHeaders['X-Fd-Epoch'] = fd_epoch;
             for (let idx = 0; idx * chunk < bytes.length; idx++) {{
                 const slice = bytes.subarray(idx * chunk, (idx + 1) * chunk);
-                const pw = await fetch(`/api/pwrite?fd=${{fd}}&index=${{idx}}`, {{
+                const pw = await fetch(`/api/pwrite?fd=${{wireFd}}&index=${{idx}}`, {{
                     method: 'PUT',
-                    headers: {{ 'Content-Type': 'application/octet-stream' }},
+                    headers: pwHeaders,
                     body: slice,
                 }});
                 if (!pw.ok) {{
                     await fetch('/api/sys', {{
                         method: 'POST',
-                        headers: {{ 'Content-Type': 'application/json' }},
+                        headers: closeHeaders,
                         body: JSON.stringify({{ calls: [{{ close: {{ fd }} }}], sudo: {sudo} }}),
                     }});
                     return {{ ok: false, status: pw.status, detail: await pw.text() }};
@@ -440,7 +450,7 @@ pub fn page_put(
             }}
             const closeRes = await fetch('/api/sys', {{
                 method: 'POST',
-                headers: {{ 'Content-Type': 'application/json' }},
+                headers: closeHeaders,
                 body: JSON.stringify({{ calls: [{{ close: {{ fd }} }}], sudo: {sudo} }}),
             }});
             const [closed] = (await closeRes.json()).results;

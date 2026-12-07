@@ -6367,6 +6367,105 @@ test('Phase 2 (#133): thin publisher-key and DEK RPC wrappers in pqc-auth-client
   );
   assert.equal(sawChallenge, false, 'H14: explicit volumeHandoffs must NOT bypass publisher-key locked-vault guard');
 
+  // H9: Explicit empty or partial `options.publisherKeyRewraps` (even alongside explicit
+  // `options.volumeHandoffs: []`) MUST validate against authoritative `/api/cloud-auth/rotation-volumes`
+  // `publisher_keys` inventory and reject before consuming a reauth challenge!
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { sawChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+      publisherKeyRewraps: [],
+    }),
+    err => err?.code === 'incomplete_publisher_key_rewraps' && /pk:acme:release/.test(err.message),
+  );
+  assert.equal(sawChallenge, false, 'H9: empty caller publisherKeyRewraps must fail before challenge');
+
+  // Wrong key_version on caller-provided publisherKeyRewraps is rejected too.
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { sawChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+      publisherKeyRewraps: [
+        { owner_id: 'org:acme', publisher_key_id: 'pk:acme:release', key_version: 9, new_key_version: 10, wraps: [{ version: 1 }] },
+      ],
+    }),
+    err => err?.code === 'incomplete_publisher_key_rewraps',
+  );
+  assert.equal(sawChallenge, false, 'H9: mismatched key_version must fail before challenge');
+
+  // Complete matching caller-provided publisherKeyRewraps passes preflight and reaches challenge!
+  let reachedChallenge = false;
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: mkRotFetch(() => { reachedChallenge = true; }),
+      kernelPort: lockedPort,
+      volumeHandoffs: [],
+      publisherKeyRewraps: [
+        { owner_id: 'org:acme', publisher_key_id: 'pk:acme:release', key_version: 1, new_key_version: 2, wraps: [{ version: 1 }] },
+      ],
+    }),
+    /stop-after-preflight/,
+  );
+  assert.equal(reachedChallenge, true, 'H9: complete publisherKeyRewraps passes preflight');
+
+  // H9: Omitted `handoffResp.publisher_key_rewraps` from Worker MUST NEVER coerce to `[]`
+  // when active wrapped publisher keys require rewrap, and MUST discard staged rotation!
+  let discardedStage = null;
+  const omittedPubPort = {
+    request: async (type, args) => {
+      if (type === 'vault_status') return { unlocked: true };
+      if (type === 'vault_prepare_rotation') {
+        return {
+          stageId: 'st-h9-omit',
+          epoch: 1,
+          rotated: { ml_kem_1024_pk_b64: 'AAAA', ml_dsa_87_pk_b64: 'BBBB', pw_wrapped_keys: {}, recovery_wrapped_keys: {} },
+        };
+      }
+      if (type === 'vault_prepare_volume_handoffs') {
+        return { workerAck: true, volume_handoffs: [] }; // intentionally omits publisher_key_rewraps!
+      }
+      if (type === 'vault_discard_staged') {
+        discardedStage = args.stageId;
+        return { ok: true };
+      }
+      throw new Error('unexpected rpc ' + type);
+    },
+  };
+  await assert.rejects(
+    () => pqcRotateIdentity('alice', 'Pass-1!', 'RK-1', {
+      origin: 'https://os.test',
+      fetchFn: async url => {
+        const u = new URL(String(url));
+        if (u.pathname === '/api/cloud-auth/status') {
+          return new Response(JSON.stringify({
+            signed_in: true, cloud_user: 'alice', user_id: 'u_alice_h14', key_version: 1,
+            recovery_salt_b64: encodeBase64Url(new Uint8Array(16).fill(7)),
+          }), { status: 200, headers: { 'content-type': 'application/json' } });
+        }
+        if (u.pathname === '/api/cloud-auth/rotation-volumes') {
+          return new Response(JSON.stringify({ ok: true, volumes: [], publisher_keys: [mockPubKeyItem] }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        if (u.pathname === '/api/cloud-auth/challenge') {
+          return new Response(JSON.stringify({ challenge_id: 'ch-1', nonce_b64: 'AAAA', kdf: { m_kib: 65536, t: 3, p: 1 } }), {
+            status: 200, headers: { 'content-type': 'application/json' },
+          });
+        }
+        return new Response(JSON.stringify({ error: 'unexpected ' + u.pathname }), { status: 500 });
+      },
+      kernelPort: omittedPubPort,
+      wasmModule: {},
+    }),
+    err => err?.code === 'incomplete_publisher_key_rewraps' && /omitted publisher_key_rewraps/.test(err.message),
+  );
+  assert.equal(discardedStage, 'st-h9-omit', 'H9: omitted Worker publisher_key_rewraps must discard staged rotation');
+
   // Verify wrapper decodes base64url VK bytes before invoking WASM export.
   let seenVkLen = 0;
   const ok = await pqcVerifyPublisherKeyWrap(

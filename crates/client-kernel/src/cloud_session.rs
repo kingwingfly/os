@@ -2144,6 +2144,8 @@ impl Kernel {
             mp_name: a.mp_name.clone(),
         };
         let mut undos: Vec<NsUndo> = Vec::new();
+        let mut deferred_busy_elsewhere: Vec<(Rc<RefCell<vfs::MountNamespace>>, vfs::MountId)> =
+            Vec::new();
         let mut first_err: Option<Errno> = None;
 
         for ns in &nss {
@@ -2261,25 +2263,36 @@ impl Kernel {
                     undos.push(ns_undo);
                     break;
                 }
-                let mut detached_lazy = false;
+                // H14: Never call irreversible lazy `detach_subtree` on a busy working mount
+                // before the replacement mount succeeds across all visited namespaces. Only
+                // reversible `unmount_ordinary` runs pre-mount; busy mounts fail with `EBUSY`.
                 for id in stale_at_target {
-                    let saved_att = ns
-                        .borrow()
-                        .entry(id)
-                        .and_then(|e| e.parent.as_ref().map(&clone_att));
+                    let (still_stale, has_children, saved_att) = {
+                        let guard = ns.borrow();
+                        let root_id = guard.root_mount_id();
+                        match guard.entry(id) {
+                            Some(e)
+                                if e.source == source_label
+                                    && e.slot.backing.fs.id() != &target_fs_id =>
+                            {
+                                let blocked =
+                                    id == root_id || !guard.direct_children_of(id).is_empty();
+                                (true, blocked, e.parent.as_ref().map(&clone_att))
+                            }
+                            _ => (false, false, None),
+                        }
+                    };
+                    if !still_stale {
+                        continue;
+                    }
+                    if has_children {
+                        first_err = Some(Errno::EBUSY);
+                        break;
+                    }
                     let ord = ns.borrow_mut().unmount_ordinary(id);
                     match ord {
                         Ok(old_entry) => {
                             ns_undo.restored_ordinary.push((old_entry, saved_att));
-                        }
-                        Err(Errno::EBUSY) => {
-                            // Zero direct children (checked above); active open fd pins remain
-                            // functional on `DetachedGroup` after `MNT_DETACH`.
-                            if let Err(e) = ns.borrow_mut().detach_subtree(id) {
-                                first_err = Some(e);
-                                break;
-                            }
-                            detached_lazy = true;
                         }
                         Err(e) => {
                             first_err = Some(e);
@@ -2288,9 +2301,6 @@ impl Kernel {
                     }
                 }
                 if first_err.is_some() {
-                    if detached_lazy {
-                        self.notify_ns_changed(ns_id);
-                    }
                     undos.push(ns_undo);
                     break;
                 }
@@ -2326,24 +2336,41 @@ impl Kernel {
                 }
             }
 
-            // Detach any remaining stale-generation mounts at OTHER mountpoints now that `target`
-            // is installed cleanly in this namespace.
+            // Remove any remaining stale-generation mounts at OTHER mountpoints using reversible
+            // `unmount_ordinary` here; defer any busy lazy detach until ALL namespaces succeed
+            // so rollback can restore every prior mount cleanly (H13 + H14).
             for id in stale_elsewhere {
-                let saved_att = ns
-                        .borrow()
-                        .entry(id)
-                        .and_then(|e| e.parent.as_ref().map(&clone_att));
-                match ns.borrow_mut().unmount_ordinary(id) {
+                let (still_stale, has_children, saved_att) = {
+                    let guard = ns.borrow();
+                    let root_id = guard.root_mount_id();
+                    match guard.entry(id) {
+                        Some(e)
+                            if e.source == source_label
+                                && e.slot.backing.fs.id() != &target_fs_id =>
+                        {
+                            let blocked =
+                                id == root_id || !guard.direct_children_of(id).is_empty();
+                            (true, blocked, e.parent.as_ref().map(&clone_att))
+                        }
+                        _ => (false, false, None),
+                    }
+                };
+                if !still_stale {
+                    continue;
+                }
+                if has_children {
+                    first_err = Some(Errno::EBUSY);
+                    break;
+                }
+                // H13: Bind `unmount_ordinary` result to drop `RefMut` before matching or notifying.
+                let ord = ns.borrow_mut().unmount_ordinary(id);
+                match ord {
                     Ok(old_entry) => {
                         ns_undo.restored_ordinary.push((old_entry, saved_att));
                         self.notify_ns_changed(ns_id);
                     }
                     Err(Errno::EBUSY) => {
-                        if let Err(e) = ns.borrow_mut().detach_subtree(id) {
-                            first_err = Some(e);
-                            break;
-                        }
-                        self.notify_ns_changed(ns_id);
+                        deferred_busy_elsewhere.push((Rc::clone(ns), id));
                     }
                     Err(e) => {
                         first_err = Some(e);
@@ -2357,21 +2384,84 @@ impl Kernel {
             }
         }
 
-        // H21: Fail the operation if ANY visited namespace failed, restoring saved prior mounts
-        // and detaching any newly installed replacement mounts from earlier namespaces.
+        // H14: Synchronous zero-await commit check for busy stale-elsewhere mounts AFTER every
+        // namespace's replacement mount succeeded. Re-verify mount identity & zero children first
+        // so any newly mounted descendant aborts cleanly into full rollback before detaching anything.
+        if first_err.is_none() && !deferred_busy_elsewhere.is_empty() {
+            for (ns, id) in &deferred_busy_elsewhere {
+                let guard = ns.borrow();
+                let root_id = guard.root_mount_id();
+                if let Some(e) = guard.entry(*id)
+                    && e.source == source_label
+                    && e.slot.backing.fs.id() != &target_fs_id
+                    && (*id == root_id || !guard.direct_children_of(*id).is_empty())
+                {
+                    first_err = Some(Errno::EBUSY);
+                    break;
+                }
+            }
+            if first_err.is_none() {
+                for (ns, id) in deferred_busy_elsewhere {
+                    let (ns_id, still_stale) = {
+                        let guard = ns.borrow();
+                        let stale = guard.entry(id).is_some_and(|e| {
+                            e.source == source_label && e.slot.backing.fs.id() != &target_fs_id
+                        });
+                        (guard.id(), stale)
+                    };
+                    if !still_stale {
+                        continue;
+                    }
+                    let ord = ns.borrow_mut().unmount_ordinary(id);
+                    let detached_ok = match ord {
+                        Ok(_) => true,
+                        Err(Errno::EBUSY) => ns.borrow_mut().detach_subtree(id).is_ok(),
+                        Err(_) => false,
+                    };
+                    if detached_ok {
+                        self.notify_ns_changed(ns_id);
+                    }
+                }
+            }
+        }
+
+        // H21 / H14: Fail the operation if ANY visited namespace failed, restoring saved prior mounts
+        // and removing newly installed replacement mounts only after re-checking identity & children.
         if let Some(err) = first_err {
             for undo in undos.into_iter().rev() {
                 let ns_id = undo.ns.borrow().id();
                 let mut changed = false;
                 if let Some(new_id) = undo.installed_id {
-                    let _ = undo.ns.borrow_mut().detach_subtree(new_id);
-                    changed = true;
+                    let same_mount = undo
+                        .ns
+                        .borrow()
+                        .entry(new_id)
+                        .is_some_and(|e| e.slot.backing.fs.id() == &target_fs_id);
+                    if same_mount {
+                        let ord = undo.ns.borrow_mut().unmount_ordinary(new_id);
+                        match ord {
+                            Ok(_) => changed = true,
+                            Err(Errno::EBUSY) => {
+                                let no_children =
+                                    undo.ns.borrow().direct_children_of(new_id).is_empty();
+                                if no_children
+                                    && undo.ns.borrow_mut().detach_subtree(new_id).is_ok()
+                                {
+                                    changed = true;
+                                }
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
-                if let Some((mid, old_flags)) = undo.prev_flags
-                    && let Some(entry) = undo.ns.borrow().entry(mid)
-                {
-                    entry.slot.set_flags(old_flags);
-                    changed = true;
+                if let Some((mid, old_flags)) = undo.prev_flags {
+                    let guard = undo.ns.borrow();
+                    if let Some(entry) = guard.entry(mid)
+                        && (fstype != FsType::Cloud || entry.slot.backing.fs.id() == &target_fs_id)
+                    {
+                        entry.slot.set_flags(old_flags);
+                        changed = true;
+                    }
                 }
                 for (mut old_entry, saved_att) in undo.restored_ordinary.into_iter().rev() {
                     old_entry.slot.detached.set(false);
@@ -9162,5 +9252,105 @@ mod stage1_validation_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn h13_h14_mount_namespace_busy_stale_unmount_never_double_borrows_or_drops_working_mount() {
+        use vfs::{Cred, DefaultFilesystemFactory, Filesystem, FsId, FsType, MountBacking, MountFlags, Vfs};
+        use vfs::fs::memfs::MemFs;
+        let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+        let mk_mem = |id: &str| {
+            Rc::new(MemFs::new(
+                FsId(id.to_string()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ))
+        };
+        let root_fs = mk_mem("tmpfs:h13-root");
+        let root_handle = root_fs.root();
+        let cred = Cred::root();
+        block_on(root_fs.mkdir(&cred, &root_handle, "mnt_a", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &root_handle, "mnt_b", 0o755)).unwrap();
+        let root_backing = Rc::new(MountBacking::new(root_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let factory = Rc::new(DefaultFilesystemFactory::new(clock));
+        let vfs = block_on(Vfs::boot("test-h13-h14", root_backing, "tmpfs", factory)).unwrap();
+        let ns = vfs.system_namespace();
+
+        let stale_fs = mk_mem("cloud:sr1@1");
+        let stale_backing = Rc::new(MountBacking::new(stale_fs as Rc<dyn Filesystem>, FsType::Cloud));
+        let stale_id = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            stale_backing,
+            None,
+            "cloud:sr1",
+            "/mnt_a",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        // Hold an active pin so `stale_id` is busy (`EBUSY` on `unmount_ordinary`).
+        let busy_pin = ns.borrow().entry(stale_id).unwrap().slot.pin();
+
+        // H14: Pre-mount `stale_at_target` MUST refuse `EBUSY` without calling `detach_subtree`,
+        // leaving the working busy mount intact and attached!
+        let ord_target = ns.borrow_mut().unmount_ordinary(stale_id);
+        assert_eq!(ord_target.err(), Some(Errno::EBUSY));
+        assert!(
+            ns.borrow().entry(stale_id).is_some(),
+            "busy working mount must stay attached on EBUSY"
+        );
+
+        // Install replacement mount at `/mnt_b` and attach a child mount under `/mnt_b/sub`.
+        let new_fs = mk_mem("cloud:sr1@2");
+        let new_root = new_fs.root();
+        block_on(new_fs.mkdir(&cred, &new_root, "sub", 0o755)).unwrap();
+        let new_backing = Rc::new(MountBacking::new(new_fs as Rc<dyn Filesystem>, FsType::Cloud));
+        let new_id = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            new_backing,
+            None,
+            "cloud:sr1",
+            "/mnt_b",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        let child_fs = mk_mem("tmpfs:child");
+        let child_backing = Rc::new(MountBacking::new(child_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let child_id = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            child_backing,
+            None,
+            "child",
+            "/mnt_b/sub",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+        assert!(!ns.borrow().direct_children_of(new_id).is_empty());
+
+        // H13: Binding `let ord = ns.borrow_mut().unmount_ordinary(id);` drops `RefMut` before
+        // matching `Err(Errno::EBUSY)` and calling `ns.borrow_mut().detach_subtree(id)` (no panic!).
+        let ord_elsewhere = ns.borrow_mut().unmount_ordinary(stale_id);
+        match ord_elsewhere {
+            Err(Errno::EBUSY) => {
+                assert!(ns.borrow().direct_children_of(stale_id).is_empty());
+                assert!(ns.borrow_mut().detach_subtree(stale_id).is_ok());
+            }
+            Err(e) => panic!("expected EBUSY, got Err({e:?})"),
+            Ok(_) => panic!("expected EBUSY, got Ok"),
+        }
+        assert!(ns.borrow().entry(stale_id).is_none());
+        assert!(ns.borrow().entry(child_id).is_some());
+        drop(busy_pin);
     }
 }

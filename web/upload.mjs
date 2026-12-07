@@ -13,7 +13,9 @@ const RETRIES = 3;
 // The descriptors this page writes, closed as it goes, so that another may go on with them.
 const writing = new Set();
 addEventListener('pagehide', () => {
-  for (const opened of writing) closeOnLeaving([opened.fd], opened.fd_epoch);
+  for (const opened of writing) {
+    closeOnLeaving([opened.remote_fd ?? opened.fd], opened.remote_fd_epoch ?? opened.fd_epoch);
+  }
 });
 
 export class Cancelled extends Error { constructor() { super('Upload cancelled'); this.name = 'Cancelled'; } }
@@ -38,7 +40,7 @@ const CLIENT_PAGE_FD_BASE = 0x40000000;
 
 // pwrite(2) of chunk `index`, as an XMLHttpRequest for remote authority uploads (which reports
 // progress and stops when asked) or intercepted `fetch` for client-mounted filesystems.
-function send({ fd, fd_epoch, sysroot_id, claim_generation }, index, blob, sha384, requests) {
+function send({ fd, remote_fd, fd_epoch, remote_fd_epoch, sysroot_id, claim_generation }, index, blob, sha384, requests) {
   if (fd >= CLIENT_PAGE_FD_BASE) {
     const controller = new AbortController();
     const handle = { abort: () => controller.abort() };
@@ -62,10 +64,12 @@ function send({ fd, fd_epoch, sysroot_id, claim_generation }, index, blob, sha38
     });
   }
   return new Promise((resolve, reject) => {
+    const wireFd = remote_fd ?? fd;
+    const wireEpoch = remote_fd_epoch ?? fd_epoch;
     const xhr = new XMLHttpRequest(); requests.add(xhr);
-    xhr.open('PUT', `/api/pwrite?fd=${fd}&index=${index}`);
+    xhr.open('PUT', `/api/pwrite?fd=${wireFd}&index=${index}`);
     xhr.setRequestHeader('X-Chunk-SHA384', sha384);
-    if (fd_epoch) xhr.setRequestHeader('X-Fd-Epoch', fd_epoch);
+    if (wireEpoch) xhr.setRequestHeader('X-Fd-Epoch', wireEpoch);
     if (sysroot_id && claim_generation) {
       xhr.setRequestHeader('X-OS-Sysroot', String(sysroot_id));
       xhr.setRequestHeader('X-OS-Sysroot-Generation', String(claim_generation));
