@@ -8,7 +8,7 @@ import { createHostMediaBroker } from './media-broker.js';
 import { inspectFaststart } from '../faststart.mjs';
 import { uploadFile, Cancelled } from '../upload.mjs';
 import { savedSourceStore } from '../kernel/source-registry.js';
-import { isStrictVolatileMode } from '../pqc-auth-client.js';
+import { getRecoveryKeyVerifiedAt, isStrictVolatileMode } from '../pqc-auth-client.js';
 import { dismissOneTimeSecretDialogs } from '../pqc-bootstrap-modal.js';
 
 const FILES_SAVED_KEY = 'os-files';
@@ -669,6 +669,12 @@ export function installDesktopCompatBridge({
           : `Cloud vault status check failed (HTTP ${authRes.status}).`;
       }
     }
+    const rawVerifiedAt = (!authStatus?.keyless && typeof authStatus?.user_id === 'string' && typeof authStatus?.key_version === 'number')
+      ? getRecoveryKeyVerifiedAt(authStatus.user_id, authStatus.key_version)
+      : null;
+    const recoveryKeyVerifiedAt = (typeof rawVerifiedAt === 'string' && rawVerifiedAt.length > 0 && rawVerifiedAt.length <= 64 && !/[\x00-\x1f\x7f]/.test(rawVerifiedAt))
+      ? rawVerifiedAt
+      : null;
     const bootPref = null;
     const cloud = {
       signed_in: signedIn,
@@ -707,6 +713,7 @@ export function installDesktopCompatBridge({
       strict_volatile: isStrictVolatileMode(),
       ...(vaultStatusError ? { vault_status_error: vaultStatusError } : {}),
       ...(vaultStatusCode ? { vault_status_code: vaultStatusCode } : {}),
+      ...(recoveryKeyVerifiedAt ? { recovery_key_verified_at: recoveryKeyVerifiedAt } : {}),
       ...(context ? { context } : {}),
       ...(bootPref ? { boot_pref: bootPref } : {}),
     };

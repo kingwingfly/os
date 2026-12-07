@@ -817,6 +817,7 @@ mod tests {
                 strict_volatile: false,
                 vault_status_error: None,
                 vault_status_code: None,
+                recovery_key_verified_at: None,
             },
             notice: Some("Cloud credentials active.".into()),
         });

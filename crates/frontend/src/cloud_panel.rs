@@ -977,7 +977,7 @@ mod tests {
 
     #[test]
     fn default_scope_cloud_fs_is_opt_in_and_registration_defaults_closed() {
-        assert!(!DEFAULT_SCOPE_CLOUD_FS);
+        const { assert!(!DEFAULT_SCOPE_CLOUD_FS) };
         let policy = CloudRegistrationPolicy::default();
         assert_eq!(policy.registration_mode, "closed");
         assert!(!policy.registration_enabled);

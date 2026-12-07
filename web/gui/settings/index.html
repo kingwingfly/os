@@ -230,7 +230,7 @@
         <header class="card-head">
           <div>
             <h2>Sign in to Cloud Required</h2>
-            <p class="card-sub">Sign in under <strong>Accounts &amp; Cloud</strong> to verify or rotate your Post-Quantum recovery key.</p>
+            <p class="card-sub">Sign in under <strong>Accounts &amp; Cloud</strong> to verify your Post-Quantum recovery key or rotate identity keys.</p>
           </div>
         </header>
         <div class="card-actions">
@@ -290,14 +290,14 @@
       <article class="card" data-recovery-rotate-panel hidden>
         <header class="card-head">
           <div>
-            <h2>Rotate recovery key &amp; identity keys</h2>
-            <p class="card-sub">Rotates your ML-KEM-1024 + ML-DSA-87 identity bundle to the next key version, clears any stale unverified reminder, and opens the mandatory recovery-key modal with 2-group spot-check verification.</p>
+            <h2>Rotate identity keys &amp; confirm recovery key</h2>
+            <p class="card-sub">Rotates your ML-KEM-1024 + ML-DSA-87 identity bundle to the next key version (re-wrapped under your existing 256-bit recovery key), clears prior-version verification state, and opens the mandatory 2-group recovery-key spot-check.</p>
           </div>
         </header>
         <div class="iam-inline-form">
           <input type="password" autocomplete="current-password" placeholder="Current Cloud password" aria-label="Current Cloud password" data-recovery-rotate-pass>
           <input type="text" autocomplete="off" spellcheck="false" placeholder="Current recovery key (XXXXXXXX-…)" aria-label="Current recovery key" data-recovery-rotate-rk style="font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;">
-          <button type="button" class="btn-secondary" data-recovery-rotate-btn>Rotate recovery key</button>
+          <button type="button" class="btn-secondary" data-recovery-rotate-btn>Rotate identity keys</button>
         </div>
       </article>
     </section>

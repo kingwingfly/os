@@ -630,6 +630,7 @@ impl SettingsApp {
                         | "change_password"
                         | "recover"
                         | "rotate_identity"
+                        | "verify_recovery_key"
                 ) {
                     self.core.error = Some(format!("Unsupported vault action: {op}"));
                     return self.push_snapshot();

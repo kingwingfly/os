@@ -115,6 +115,8 @@ pub struct CloudAccountSummary {
     pub vault_status_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault_status_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_key_verified_at: Option<String>,
 }
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

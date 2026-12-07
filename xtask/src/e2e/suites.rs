@@ -276,11 +276,199 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
         ],
     )?;
 
+    let orig_loader = command_with_opts(page, &["cat", "/boot/loader/loader.conf"], true, "")?;
+    let orig_timeout = orig_loader["stdout"]
+        .as_str()
+        .unwrap_or("")
+        .lines()
+        .find_map(|line| {
+            let trimmed = line.trim();
+            let rest = trimmed.strip_prefix("timeout")?;
+            let val = rest.trim();
+            (!val.is_empty() && rest.starts_with(char::is_whitespace)).then(|| val.to_owned())
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    checked_command(page, &["sudo", "bootctl", "set-timeout", "15"])?;
+
     let result = (|| {
         page.evaluate_async("window.os.closeCleanRoot()")?;
-        page.navigate(&format!("{url}/?boot_menu=1"))?;
+        // Boot without `?boot_menu=1` so the configured Stage 0 countdown bar activates.
+        page.navigate(&format!("{url}/"))?;
         visible(page, "[data-stage0-menu]")?;
         visible(page, r#"[data-stage0-entry-id="os-local.conf"].selected"#)?;
+        visible(
+            page,
+            r#"[data-stage0-countdown][data-stage0-countdown-state="active"]"#,
+        )?;
+        visible(page, "[data-stage0-countdown-bar]")?;
+        visible(page, "[data-stage0-countdown-pause]")?;
+
+        let initial_pct = page
+            .evaluate(
+                r#"(() => {
+                    const bar = document.querySelector('[data-stage0-countdown-bar]');
+                    window.__e2eStage0Bar = bar;
+                    const pill = (document.querySelector('[data-stage0-countdown-seconds]')?.textContent || '').trim();
+                    const pct = parseFloat(bar?.style.width || '0');
+                    return { pill, pct };
+                })()"#,
+            )?;
+        let start_pct = initial_pct["pct"].as_f64().unwrap_or(0.0);
+        let pill_txt = initial_pct["pill"].as_str().unwrap_or("");
+        if !(start_pct > 0.0 && pill_txt.ends_with('s')) {
+            return Err(CdpError::Message(format!(
+                "unexpected initial Stage 0 countdown state: {initial_pct}"
+            )));
+        }
+        // Confirm in-place 100ms progress-bar updates without replacing the DOM node.
+        page.wait_for(
+            READY,
+            POLL,
+            &format!(
+                "document.querySelector('[data-stage0-countdown-bar]') === window.__e2eStage0Bar && parseFloat(document.querySelector('[data-stage0-countdown-bar]')?.style.width || '100') < {start_pct}"
+            ),
+        )?;
+
+        // Explicit Pause button freezes countdown cleanly into amber paused state.
+        page.click_selector("[data-stage0-countdown-pause]")?;
+        visible(
+            page,
+            r#"[data-stage0-countdown][data-stage0-countdown-state="paused"]"#,
+        )?;
+        let paused_pill = page.evaluate(
+            "(document.querySelector('[data-stage0-countdown-seconds]')?.textContent || '').trim()",
+        )?;
+        if paused_pill != json!("Paused") {
+            return Err(CdpError::Message(format!(
+                "expected Paused countdown pill, got {paused_pill}"
+            )));
+        }
+
+        // Verify selected+hover contrast in BOTH light and dark themes + theme toggle sync.
+        let check_selected_hover_contrast = |label: &str| -> Result<(String, String)> {
+            page.move_mouse(4.0, 4.0)?;
+            page.wait_for(
+                READY,
+                POLL,
+                r#"document.querySelector('[data-stage0-entry-id="os-local.conf"].selected')?.matches(':hover') === false"#,
+            )?;
+            let before = page.evaluate(
+                r#"(() => {
+                    const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                    const card = document.querySelector('.stage0-card');
+                    const r = sel.getBoundingClientRect();
+                    const cs = getComputedStyle(sel);
+                    const ccs = getComputedStyle(card);
+                    return {
+                        theme: document.documentElement.dataset.theme || '',
+                        pressed: document.querySelector('[data-stage0-theme-toggle]')?.getAttribute('aria-pressed') || '',
+                        cardBg: ccs.backgroundColor,
+                        bg: cs.backgroundColor,
+                        border: cs.borderTopColor,
+                        cx: r.left + r.width / 2,
+                        cy: r.top + r.height / 2,
+                    };
+                })()"#,
+            )?;
+            let cx = before["cx"].as_f64().unwrap_or(0.0);
+            let cy = before["cy"].as_f64().unwrap_or(0.0);
+            page.move_mouse(cx, cy)?;
+            // Allow the 140ms CSS hover transition on `.stage0-entry` to advance.
+            page.wait_for(
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                &format!(
+                    r#"(() => {{
+                        const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                        if (!sel || !sel.matches(':hover')) return false;
+                        const cs = getComputedStyle(sel);
+                        return cs.backgroundColor !== {} || cs.borderTopColor !== {};
+                    }})()"#,
+                    json!(before["bg"]),
+                    json!(before["border"]),
+                ),
+            )?;
+            // Wait one extra beat for the 140ms transition to settle near target colors.
+            std::thread::sleep(Duration::from_millis(180));
+            let hovered = page.evaluate(
+                r#"(() => {
+                    const parseRgba = s => {
+                        const m = String(s || '').match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+                        if (!m) return null;
+                        return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])];
+                    };
+                    const over = (fg, bg) => {
+                        const a = fg[3];
+                        return [fg[0]*a + bg[0]*(1-a), fg[1]*a + bg[1]*(1-a), fg[2]*a + bg[2]*(1-a), 1];
+                    };
+                    const lum = c => {
+                        const lin = v => {
+                            const x = v / 255;
+                            return x <= 0.03928 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4);
+                        };
+                        return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
+                    };
+                    const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                    const card = document.querySelector('.stage0-card');
+                    const cs = getComputedStyle(sel);
+                    const base = parseRgba(getComputedStyle(card).backgroundColor) || [15, 23, 42, 1];
+                    const bgRaw = parseRgba(cs.backgroundColor);
+                    const fgRaw = parseRgba(cs.color);
+                    const effBg = bgRaw ? over(bgRaw, [base[0], base[1], base[2], 1]) : null;
+                    let ratio = 0;
+                    if (effBg && fgRaw) {
+                        const l1 = lum(fgRaw);
+                        const l2 = lum(effBg);
+                        ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+                    }
+                    return {
+                        isHover: sel.matches(':hover'),
+                        bg: cs.backgroundColor,
+                        border: cs.borderTopColor,
+                        color: cs.color,
+                        ratio,
+                    };
+                })()"#,
+            )?;
+            let ratio = hovered["ratio"].as_f64().unwrap_or(0.0);
+            if hovered["isHover"] != json!(true)
+                || ratio < 4.5
+                || (hovered["bg"] == before["bg"] && hovered["border"] == before["border"])
+            {
+                return Err(CdpError::Message(format!(
+                    "Stage 0 selected+hover contrast check failed ({label}): before={before} hovered={hovered}"
+                )));
+            }
+            let theme = before["theme"].as_str().unwrap_or("").to_owned();
+            let expected_pressed = if theme == "dark" { "true" } else { "false" };
+            if before["pressed"] != json!(expected_pressed) {
+                return Err(CdpError::Message(format!(
+                    "Stage 0 theme toggle aria-pressed mismatch ({label}): {before}"
+                )));
+            }
+            Ok((theme, before["cardBg"].as_str().unwrap_or("").to_owned()))
+        };
+
+        let (theme_a, card_bg_a) = check_selected_hover_contrast("initial")?;
+        page.click_selector("[data-stage0-theme-toggle]")?;
+        page.wait_for(
+            READY,
+            POLL,
+            &format!(
+                "(document.documentElement.dataset.theme || '') !== {}",
+                json!(theme_a)
+            ),
+        )?;
+        let (theme_b, card_bg_b) = check_selected_hover_contrast("toggled")?;
+        if theme_a == theme_b || card_bg_a == card_bg_b {
+            return Err(CdpError::Message(format!(
+                "Stage 0 theme toggle did not change theme/surface: ({theme_a}, {card_bg_a}) vs ({theme_b}, {card_bg_b})"
+            )));
+        }
+        // Toggle back and clear persisted preference override.
+        page.click_selector("[data-stage0-theme-toggle]")?;
+        page.evaluate("try { localStorage.removeItem('os-theme'); } catch {}")?;
+
         let alternate = format!(r#"[data-stage0-entry-id="{ALT}"]"#);
         page.click_selector(&alternate)?;
         visible(page, &format!("{alternate}.selected"))?;
@@ -299,8 +487,11 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
         // A failed selection may have left Stage 0 paused with no shell to remove the entry.
         if result.is_err() {
             page.navigate(&format!("{url}/"))?;
+            let _ = page.evaluate("document.querySelector('[data-stage0-boot-btn]')?.click()");
             ready_terminal(page)?;
         }
+        let _ = page.evaluate("try { localStorage.removeItem('os-theme'); } catch {}");
+        checked_command(page, &["sudo", "bootctl", "set-timeout", &orig_timeout])?;
         checked_command(page, &["sudo", "bootctl", "remove", ALT])?;
         no_exceptions(page)
     })();
@@ -864,6 +1055,79 @@ fn system_menu_lock(ctx: &SuiteContext<'_>) -> Result<()> {
     visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
     click_menu_item(page, "System Settings")?;
     visible(page, r#".surface[data-app-id="settings"]"#)?;
+
+    // 6. Phase 1 (#132): Ordered `reboot`, `reboot_to_boot_menu`, and `poweroff` from System Menu
+    //    must complete cleanly without `serially` deadlock or spurious `.graphical-ended-banner`.
+    // 6a. Normal Reboot reloads cleanly without `?boot_menu=1` or power error.
+    page.evaluate("window.__e2ePowerMarker = 'pre-reboot'")?;
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    page.click_selector(r#"[data-sys-menu-action="reboot"]"#)?;
+    page.wait_for(
+        READY,
+        POLL,
+        "window.__e2ePowerMarker !== 'pre-reboot' && document.readyState === 'complete'",
+    )?;
+    wait_desktop_ready(page)?;
+    let reboot_diag = page.evaluate(
+        r#"({
+            search: location.search,
+            stage0: document.querySelectorAll('[data-stage0-menu]').length,
+            powerErr: document.querySelectorAll('[data-power-error]').length,
+        })"#,
+    )?;
+    if reboot_diag != json!({"search": "", "stage0": 0, "powerErr": 0}) {
+        return Err(CdpError::Message(format!(
+            "unexpected state after System Menu reboot: {reboot_diag}"
+        )));
+    }
+
+    // 6b. Reboot to Boot Menu shuts down cleanly and reopens the Stage 0 boot menu.
+    page.evaluate("window.__e2ePowerMarker = 'pre-boot-menu'")?;
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    page.click_selector(r#"[data-sys-menu-action="reboot-boot-menu"]"#)?;
+    page.wait_for(
+        READY,
+        POLL,
+        "window.__e2ePowerMarker !== 'pre-boot-menu' && document.querySelector('[data-stage0-menu]') !== null",
+    )?;
+    visible(page, "[data-stage0-menu]")?;
+    page.click_selector("[data-stage0-boot-btn]")?;
+    page.wait_for(
+        READY,
+        POLL,
+        "document.querySelector('[data-stage0-menu]') === null",
+    )?;
+    wait_desktop_ready(page)?;
+
+    // 6c. Power Off shuts down cleanly into `[data-poweroff-overlay="1"]` with no error/ended banner,
+    //     and Power On boots back cleanly.
+    page.click_selector(".topbar .wordmark-btn")?;
+    visible(page, r#"[role="menu"][aria-label="System Menu"]"#)?;
+    page.click_selector(r#"[data-sys-menu-action="poweroff"]"#)?;
+    visible(page, r#"[data-poweroff-overlay="1"]"#)?;
+    let poweroff_diag = page.evaluate(
+        r#"({
+            ended: document.querySelectorAll('.graphical-ended-banner').length,
+            powerErr: document.querySelectorAll('[data-power-error]').length,
+            powerOnBtn: document.querySelectorAll('[data-power-on-btn="1"]').length,
+            bootMenuBtn: document.querySelectorAll('[data-power-on-boot-menu-btn="1"]').length,
+        })"#,
+    )?;
+    if poweroff_diag != json!({"ended": 0, "powerErr": 0, "powerOnBtn": 1, "bootMenuBtn": 1}) {
+        return Err(CdpError::Message(format!(
+            "unexpected state on poweroff overlay: {poweroff_diag}"
+        )));
+    }
+    page.evaluate("window.__e2ePowerMarker = 'pre-power-on'")?;
+    page.click_selector(r#"[data-power-on-btn="1"]"#)?;
+    page.wait_for(
+        READY,
+        POLL,
+        "window.__e2ePowerMarker !== 'pre-power-on' && document.readyState === 'complete'",
+    )?;
+    wait_desktop_ready(page)?;
     no_exceptions(page)
 }
 

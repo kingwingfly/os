@@ -709,10 +709,10 @@ pub fn Greeter(
         };
         theme.set(next.into());
         if let Some(win) = web_sys::window() {
-            if let Some(doc) = win.document() {
-                if let Some(el) = doc.document_element() {
-                    let _ = el.set_attribute("data-theme", next);
-                }
+            if let Some(doc) = win.document()
+                && let Some(el) = doc.document_element()
+            {
+                let _ = el.set_attribute("data-theme", next);
             }
             if let Ok(Some(storage)) = win.local_storage() {
                 let _ = storage.set_item("os-theme", next);

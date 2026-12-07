@@ -618,10 +618,10 @@ fn App() -> impl IntoView {
                         theme.set(resolved.to_owned());
                     }
                 }
-                if let Some(auto) = parsed.get("dock_autohide").and_then(|v| v.as_bool()) {
-                    if dock_autohide_pref.get_untracked() != auto {
-                        dock_autohide_pref.set(auto);
-                    }
+                if let Some(auto) = parsed.get("dock_autohide").and_then(|v| v.as_bool())
+                    && dock_autohide_pref.get_untracked() != auto
+                {
+                    dock_autohide_pref.set(auto);
                 }
             }
         });

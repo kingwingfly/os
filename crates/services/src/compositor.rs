@@ -2834,6 +2834,7 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                         | "change_password"
                         | "recover"
                         | "rotate_identity"
+                        | "verify_recovery_key"
                 ) {
                     return Err(Errno::EINVAL);
                 }
@@ -2897,6 +2898,9 @@ fn validate_portal_response(response: &PortalResponse) -> Result<()> {
                 }
                 if let Some(code) = cloud.vault_status_code.as_deref() {
                     validate_portal_str(code, 128, true)?;
+                }
+                if let Some(ts) = cloud.recovery_key_verified_at.as_deref() {
+                    validate_portal_str(ts, 64, true)?;
                 }
                 if cloud.attached_devices.len() > 32 {
                     return Err(Errno::E2BIG);

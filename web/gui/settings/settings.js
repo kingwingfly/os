@@ -1663,7 +1663,7 @@
     const rotRk = root.querySelector('[data-recovery-rotate-rk]');
     if (rotBtn) {
       rotBtn.disabled = busy;
-      rotBtn.textContent = busy && pendingRecoveryRotate ? 'Rotating…' : 'Rotate recovery key';
+      rotBtn.textContent = busy && pendingRecoveryRotate ? 'Rotating…' : 'Rotate identity keys';
     }
     if (rotPass) rotPass.disabled = busy;
     if (rotRk) rotRk.disabled = busy;

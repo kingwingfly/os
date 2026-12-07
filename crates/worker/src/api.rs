@@ -1844,6 +1844,7 @@ pub(crate) fn cloud_auth_status_db(
         ml_dsa_87_pk_b64,
         pw_wrapped_keys,
         recovery_salt_b64,
+        recovery_pk_b64,
     ) = if let Some(ref k) = pqc {
         if !k.keyless {
             // Surface at-rest AEAD failures explicitly rather than suppressing them (L1).
@@ -1875,6 +1876,7 @@ pub(crate) fn cloud_auth_status_db(
                 k.ml_dsa_87_pk_b64.clone(),
                 Some(pw_slot),
                 Some(rec_salt),
+                k.recovery_pk_b64.clone(),
             )
         } else {
             (
@@ -1885,10 +1887,11 @@ pub(crate) fn cloud_auth_status_db(
                 None,
                 None,
                 None,
+                None,
             )
         }
     } else {
-        (None, None, false, None, None, None, None)
+        (None, None, false, None, None, None, None, None)
     };
     let (strict_volatile, strict_volatile_ver) = key
         .filter(|_| signed_in)
@@ -1911,6 +1914,7 @@ pub(crate) fn cloud_auth_status_db(
         "ml_dsa_87_pk_b64": ml_dsa_87_pk_b64,
         "pw_wrapped_keys": pw_wrapped_keys,
         "recovery_salt_b64": recovery_salt_b64,
+        "recovery_pk_b64": recovery_pk_b64,
         "strict_volatile": strict_volatile,
         "strict_volatile_ver": strict_volatile_ver,
     }))
@@ -8726,6 +8730,63 @@ mod cloud_auth_pqc_tests {
             assert_eq!(signed_in.body["registration_mode"], json!(expected_mode));
             assert_eq!(signed_in.body["registration_enabled"], json!(expected_enabled));
         }
+    }
+
+    #[test]
+    fn cloud_auth_status_exposes_recovery_pk_only_when_enrolled() {
+        let mut db = setup_db();
+
+        // 1. Signed-out session: recovery_pk_b64 is null.
+        let signed_out = cloud_auth_status_db(&mut db, None, SESSION_SECRET, RegistrationMode::Closed);
+        assert_eq!(signed_out.status, 200);
+        assert_eq!(signed_out.body["signed_in"], json!(false));
+        assert!(signed_out.body["recovery_pk_b64"].is_null());
+
+        // 2. Signed-in keyless account (unbootstrapped root): recovery_pk_b64 is null.
+        let (_, root_token) = auth::issue(&mut db, None, 0);
+        let root_sess = auth::token_hash(&root_token);
+        let keyless = cloud_auth_status_db(&mut db, Some(&root_sess), SESSION_SECRET, RegistrationMode::Closed);
+        assert_eq!(keyless.status, 200);
+        assert_eq!(keyless.body["signed_in"], json!(true));
+        assert_eq!(keyless.body["keyless"], json!(true));
+        assert!(keyless.body["recovery_pk_b64"].is_null());
+
+        // 3. Signed-in PQC-enrolled account: recovery_pk_b64 matches enrolled ML-DSA-87 key.
+        let user_id = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &user_id,
+            "rec-pk-test-pw",
+            test_kdf([0xE3; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            json!({
+                "username": "recpkuser",
+                "user_id": user_id,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let uid = db.user("recpkuser").expect("registered user exists").id;
+        let (_, user_token) = auth::issue(&mut db, None, uid);
+        let user_sess = auth::token_hash(&user_token);
+        let enrolled_status = cloud_auth_status_db(&mut db, Some(&user_sess), SESSION_SECRET, RegistrationMode::Closed);
+        assert_eq!(enrolled_status.status, 200);
+        assert_eq!(enrolled_status.body["signed_in"], json!(true));
+        assert_eq!(enrolled_status.body["keyless"], json!(false));
+        assert_eq!(enrolled_status.body["recovery_pk_b64"], json!(enroll.recovery_pk_b64));
     }
 
     #[test]
