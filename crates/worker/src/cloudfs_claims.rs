@@ -47,15 +47,55 @@ pub(crate) const SCHEMA: &[&str] = &[
         credential TEXT NOT NULL, \
         sysroot_id TEXT NOT NULL, \
         do_name TEXT NOT NULL, \
+        claim_generation INTEGER NOT NULL DEFAULT 0, \
+        ns TEXT NOT NULL DEFAULT '', \
         PRIMARY KEY(credential, do_name)\
     )",
     "CREATE INDEX IF NOT EXISTS cloudfs_cred_claims_sysroot ON cloudfs_cred_claims(sysroot_id)",
+    "CREATE TABLE IF NOT EXISTS cloudfs_cred_fanout_pending(\
+        id INTEGER PRIMARY KEY AUTOINCREMENT, \
+        sysroot_id TEXT NOT NULL, \
+        do_name TEXT NOT NULL, \
+        claim_generation INTEGER NOT NULL DEFAULT 0, \
+        op TEXT NOT NULL, \
+        ns TEXT NOT NULL DEFAULT '', \
+        old_hash TEXT NOT NULL, \
+        new_hash TEXT NOT NULL DEFAULT '', \
+        revoke_old INTEGER NOT NULL DEFAULT 0, \
+        created_at INTEGER NOT NULL, \
+        attempts INTEGER NOT NULL DEFAULT 0, \
+        last_error TEXT\
+    )",
+    "CREATE INDEX IF NOT EXISTS cloudfs_cred_fanout_sysroot \
+        ON cloudfs_cred_fanout_pending(sysroot_id, id)",
+    "CREATE INDEX IF NOT EXISTS cloudfs_cred_fanout_hashes \
+        ON cloudfs_cred_fanout_pending(sysroot_id, old_hash, new_hash)",
 ];
 
-/// Idempotently create `cloudfs_claims` tables (matches `db::create(sql)` style).
+/// Idempotently create `cloudfs_claims` tables and additive columns (matches `db::create(sql)` style).
 pub(crate) fn schema(sql: &SqlStorage) -> worker::Result<()> {
     for &stmt in SCHEMA {
         sql.exec(stmt, None)?;
+    }
+    #[derive(Deserialize)]
+    struct Col {
+        name: String,
+    }
+    let cols: Vec<Col> = sql
+        .exec("PRAGMA table_info(cloudfs_cred_claims)", None)?
+        .to_array()
+        .unwrap_or_default();
+    if !cols.iter().any(|c| c.name == "claim_generation") {
+        let _ = sql.exec(
+            "ALTER TABLE cloudfs_cred_claims ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0",
+            None,
+        );
+    }
+    if !cols.iter().any(|c| c.name == "ns") {
+        let _ = sql.exec(
+            "ALTER TABLE cloudfs_cred_claims ADD COLUMN ns TEXT NOT NULL DEFAULT ''",
+            None,
+        );
     }
     Ok(())
 }
@@ -66,6 +106,39 @@ pub(crate) fn ensure_schema(db: &mut Db) {
     for &stmt in SCHEMA {
         db.run(stmt, vec![]);
     }
+    #[derive(Deserialize)]
+    struct Col {
+        name: String,
+    }
+    let cols = db.rows::<Col>("PRAGMA table_info(cloudfs_cred_claims)", vec![]);
+    if !cols.iter().any(|c| c.name == "claim_generation") {
+        db.run(
+            "ALTER TABLE cloudfs_cred_claims ADD COLUMN claim_generation INTEGER NOT NULL DEFAULT 0",
+            vec![],
+        );
+    }
+    if !cols.iter().any(|c| c.name == "ns") {
+        db.run(
+            "ALTER TABLE cloudfs_cred_claims ADD COLUMN ns TEXT NOT NULL DEFAULT ''",
+            vec![],
+        );
+    }
+}
+
+fn has_fanout_table(db: &Db) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='cloudfs_cred_fanout_pending' LIMIT 1",
+        vec![],
+    )
+    .is_empty()
+}
+
+fn has_sysroots_table(db: &Db) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sysroots' LIMIT 1",
+        vec![],
+    )
+    .is_empty()
 }
 
 fn has_claims_table(db: &Db) -> bool {
@@ -86,12 +159,25 @@ fn has_cred_claims_table(db: &Db) -> bool {
 
 /// Record that `credential_hash` was authorized on secondary `cloudfs` DO `(sysroot_id, do_name)`
 /// so token rotation (`derive`) and revocation can fan out `vfs_open_grants` updates. Returns
-/// `true` strictly when a new tracking row was inserted (keeping repeat calls read-only).
+/// `true` strictly when a new tracking row was inserted or updated (keeping repeat calls read-only).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_cred_claim(
     db: &mut Db,
     credential_hash: &str,
     sysroot_id: &str,
     do_name: &str,
+) -> bool {
+    record_cred_claim_scoped(db, credential_hash, sysroot_id, do_name, 0, "")
+}
+
+/// Generation- and namespace-bound variant of [`record_cred_claim`].
+pub(crate) fn record_cred_claim_scoped(
+    db: &mut Db,
+    credential_hash: &str,
+    sysroot_id: &str,
+    do_name: &str,
+    claim_generation: u64,
+    ns: &str,
 ) -> bool {
     if credential_hash.is_empty()
         || sysroot_id.is_empty()
@@ -105,16 +191,33 @@ pub(crate) fn record_cred_claim(
         ensure_schema(db);
     } else if !db
         .rows::<Value>(
-            "SELECT 1 FROM cloudfs_cred_claims WHERE credential = ? AND do_name = ? LIMIT 1",
-            vec![text(credential_hash), text(do_name)],
+            "SELECT 1 FROM cloudfs_cred_claims \
+             WHERE credential = ? AND do_name = ? AND claim_generation = ? AND ns = ? LIMIT 1",
+            vec![
+                text(credential_hash),
+                text(do_name),
+                int(claim_generation),
+                text(ns),
+            ],
         )
         .is_empty()
     {
         return false;
     }
     db.run(
-        "INSERT OR IGNORE INTO cloudfs_cred_claims(credential, sysroot_id, do_name) VALUES(?, ?, ?)",
-        vec![text(credential_hash), text(sysroot_id), text(do_name)],
+        "INSERT INTO cloudfs_cred_claims(credential, sysroot_id, do_name, claim_generation, ns) \
+         VALUES(?, ?, ?, ?, ?) \
+         ON CONFLICT(credential, do_name) DO UPDATE SET \
+             sysroot_id = excluded.sysroot_id, \
+             claim_generation = CASE WHEN excluded.claim_generation > 0 THEN excluded.claim_generation ELSE cloudfs_cred_claims.claim_generation END, \
+             ns = CASE WHEN excluded.ns != '' THEN excluded.ns ELSE cloudfs_cred_claims.ns END",
+        vec![
+            text(credential_hash),
+            text(sysroot_id),
+            text(do_name),
+            int(claim_generation),
+            text(ns),
+        ],
     );
     true
 }
@@ -124,6 +227,10 @@ pub(crate) fn record_cred_claim(
 pub(crate) struct CredClaimTarget {
     pub sysroot_id: String,
     pub do_name: String,
+    #[serde(default, deserialize_with = "crate::db::exact_u64")]
+    pub claim_generation: u64,
+    #[serde(default)]
+    pub ns: String,
 }
 
 /// Return all secondary `cloudfs` DOs previously authorized for `credential_hash`.
@@ -132,9 +239,23 @@ pub(crate) fn list_cred_claims(db: &Db, credential_hash: &str) -> Vec<CredClaimT
         return Vec::new();
     }
     db.rows::<CredClaimTarget>(
-        "SELECT sysroot_id, do_name FROM cloudfs_cred_claims WHERE credential = ? ORDER BY do_name",
+        "SELECT sysroot_id, do_name, CAST(claim_generation AS TEXT) AS claim_generation, ns \
+         FROM cloudfs_cred_claims WHERE credential = ? ORDER BY do_name",
         vec![text(credential_hash)],
     )
+}
+
+/// Return secondary `cloudfs` DO targets for `credential_hash` restricted to namespace `ns`
+/// (legacy rows with empty `ns = ''` are also matched).
+pub(crate) fn list_cred_claims_for_ns(
+    db: &Db,
+    credential_hash: &str,
+    ns: &str,
+) -> Vec<CredClaimTarget> {
+    list_cred_claims(db, credential_hash)
+        .into_iter()
+        .filter(|t| t.ns.is_empty() || ns.is_empty() || t.ns == ns)
+        .collect()
 }
 
 /// Remove secondary `cloudfs` DO tracking rows for a revoked/expired `credential_hash`.
@@ -148,6 +269,216 @@ pub(crate) fn delete_cred_claims(db: &mut Db, credential_hash: &str) {
     );
 }
 
+/// Remove secondary `cloudfs` DO tracking rows for `credential_hash` matching namespace `ns`
+/// (including legacy rows with empty `ns = ''`).
+pub(crate) fn delete_cred_claims_for_ns(db: &mut Db, credential_hash: &str, ns: &str) {
+    if credential_hash.is_empty() || !has_cred_claims_table(db) {
+        return;
+    }
+    if ns.is_empty() {
+        delete_cred_claims(db, credential_hash);
+        return;
+    }
+    db.run(
+        "DELETE FROM cloudfs_cred_claims WHERE credential = ? AND (ns = '' OR ns = ?)",
+        vec![text(credential_hash), text(ns)],
+    );
+}
+
+/// Durable secondary DO credential fan-out outbox row (`cloudfs_cred_fanout_pending`, H12).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub(crate) struct PendingCredFanout {
+    #[serde(deserialize_with = "crate::db::exact_u64")]
+    pub id: u64,
+    pub sysroot_id: String,
+    pub do_name: String,
+    #[serde(deserialize_with = "crate::db::exact_u64")]
+    pub claim_generation: u64,
+    pub op: String,
+    pub ns: String,
+    pub old_hash: String,
+    pub new_hash: String,
+    pub revoke_old: u8,
+    #[serde(deserialize_with = "crate::db::exact_u64")]
+    pub attempts: u64,
+}
+
+pub(crate) const FANOUT_EXPIRY_KIND: &str = "cloudfs_fanout";
+pub(crate) const FANOUT_EXPIRY_ID: &str = "pending";
+
+/// Atomically enqueue an `inherit` (`old_hash -> new_hash`, optional `revoke_old`) outbox event
+/// inside the primary credential mutation transaction and arm the DO alarm for retry.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn enqueue_fanout_inherit(
+    db: &mut Db,
+    sysroot_id: &str,
+    do_name: &str,
+    claim_generation: u64,
+    ns: &str,
+    old_hash: &str,
+    new_hash: &str,
+    revoke_old: bool,
+    now: u64,
+) {
+    if sysroot_id.is_empty()
+        || sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+        || do_name.is_empty()
+        || do_name == "filesystem"
+        || old_hash.is_empty()
+        || new_hash.is_empty()
+    {
+        return;
+    }
+    if !has_fanout_table(db) {
+        ensure_schema(db);
+    }
+    db.run(
+        "INSERT INTO cloudfs_cred_fanout_pending(\
+            sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at\
+         ) VALUES(?, ?, ?, 'inherit', ?, ?, ?, ?, ?)",
+        vec![
+            text(sysroot_id),
+            text(do_name),
+            int(claim_generation),
+            text(ns),
+            text(old_hash),
+            text(new_hash),
+            int(u8::from(revoke_old)),
+            int(now),
+        ],
+    );
+    db.set_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID, now.saturating_add(1));
+}
+
+/// Atomically enqueue a `revoke` (`old_hash`) outbox event inside the primary credential
+/// revocation/expiry transaction and arm the DO alarm for retry.
+pub(crate) fn enqueue_fanout_revoke(
+    db: &mut Db,
+    sysroot_id: &str,
+    do_name: &str,
+    claim_generation: u64,
+    ns: &str,
+    hash: &str,
+    now: u64,
+) {
+    if sysroot_id.is_empty()
+        || sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+        || do_name.is_empty()
+        || do_name == "filesystem"
+        || hash.is_empty()
+    {
+        return;
+    }
+    if !has_fanout_table(db) {
+        ensure_schema(db);
+    }
+    db.run(
+        "INSERT INTO cloudfs_cred_fanout_pending(\
+            sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at\
+         ) VALUES(?, ?, ?, 'revoke', ?, ?, '', 0, ?)",
+        vec![
+            text(sysroot_id),
+            text(do_name),
+            int(claim_generation),
+            text(ns),
+            text(hash),
+            int(now),
+        ],
+    );
+    db.set_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID, now.saturating_add(1));
+}
+
+/// List oldest pending outbox rows (optionally restricted to one `sysroot_id`) in strict FIFO order.
+pub(crate) fn list_pending_fanout(
+    db: &Db,
+    sysroot_id: Option<&str>,
+    limit: usize,
+) -> Vec<PendingCredFanout> {
+    if limit == 0 || !has_fanout_table(db) {
+        return Vec::new();
+    }
+    match sysroot_id {
+        Some(sr) => db.rows::<PendingCredFanout>(
+            "SELECT CAST(id AS TEXT) AS id, sysroot_id, do_name, \
+                    CAST(claim_generation AS TEXT) AS claim_generation, \
+                    op, ns, old_hash, new_hash, revoke_old, CAST(attempts AS TEXT) AS attempts \
+             FROM cloudfs_cred_fanout_pending \
+             WHERE sysroot_id = ? ORDER BY id ASC LIMIT ?",
+            vec![text(sr), int(limit as u64)],
+        ),
+        None => db.rows::<PendingCredFanout>(
+            "SELECT CAST(id AS TEXT) AS id, sysroot_id, do_name, \
+                    CAST(claim_generation AS TEXT) AS claim_generation, \
+                    op, ns, old_hash, new_hash, revoke_old, CAST(attempts AS TEXT) AS attempts \
+             FROM cloudfs_cred_fanout_pending \
+             ORDER BY id ASC LIMIT ?",
+            vec![int(limit as u64)],
+        ),
+    }
+}
+
+/// Return `true` if any pending fan-out row exists for `sysroot_id` (or globally if `None`).
+pub(crate) fn has_pending_fanout(db: &Db, sysroot_id: Option<&str>) -> bool {
+    if !has_fanout_table(db) {
+        return false;
+    }
+    match sysroot_id {
+        Some(sr) => !db
+            .rows::<Value>(
+                "SELECT 1 FROM cloudfs_cred_fanout_pending WHERE sysroot_id = ? LIMIT 1",
+                vec![text(sr)],
+            )
+            .is_empty(),
+        None => !db
+            .rows::<Value>(
+                "SELECT 1 FROM cloudfs_cred_fanout_pending LIMIT 1",
+                vec![],
+            )
+            .is_empty(),
+    }
+}
+
+/// Return `true` if any pending fan-out row exists matching `(sysroot_id, token_hash)`.
+pub(crate) fn has_pending_fanout_for_token(db: &Db, sysroot_id: &str, token_hash: &str) -> bool {
+    if sysroot_id.is_empty() || token_hash.is_empty() || !has_fanout_table(db) {
+        return false;
+    }
+    !db.rows::<Value>(
+        "SELECT 1 FROM cloudfs_cred_fanout_pending \
+         WHERE sysroot_id = ? AND (old_hash = ? OR new_hash = ?) LIMIT 1",
+        vec![text(sysroot_id), text(token_hash), text(token_hash)],
+    )
+    .is_empty()
+}
+
+/// Dequeue one delivered outbox row (only after receiving HTTP `2xx` from the secondary DO).
+pub(crate) fn complete_pending_fanout(db: &mut Db, id: u64) {
+    if !has_fanout_table(db) {
+        return;
+    }
+    db.run(
+        "DELETE FROM cloudfs_cred_fanout_pending WHERE id = ?",
+        vec![int(id)],
+    );
+    if !has_pending_fanout(db, None) {
+        db.clear_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID);
+    }
+}
+
+/// Record a failed fan-out delivery attempt, retaining the row and scheduling an alarm retry.
+pub(crate) fn record_fanout_failure(db: &mut Db, id: u64, error: &str, now: u64) {
+    if !has_fanout_table(db) {
+        return;
+    }
+    let trimmed: String = error.chars().take(256).collect();
+    db.run(
+        "UPDATE cloudfs_cred_fanout_pending \
+         SET attempts = attempts + 1, last_error = ? WHERE id = ?",
+        vec![text(&trimmed), int(id)],
+    );
+    db.set_expiry(FANOUT_EXPIRY_KIND, FANOUT_EXPIRY_ID, now.saturating_add(5));
+}
+
 /// Return whether a `RemoteScope` permits continuing to access `sysroot_id` (`sr:<org>:<ns>:<slug>`).
 pub(crate) fn scope_allows_sysroot_id(scope: &abi::auth_v2::RemoteScope, sysroot_id: &str) -> bool {
     if !scope.cloud_fs {
@@ -158,22 +489,25 @@ pub(crate) fn scope_allows_sysroot_id(scope: &abi::auth_v2::RemoteScope, sysroot
     {
         return false;
     }
-    if let Ok((org_id, ns_id, _, _)) = parse_claim_id(sysroot_id) {
-        if let Some(ref only_org) = scope.org_id
-            && only_org != &org_id
-        {
-            return false;
-        }
-        if let Some(ref only_ns) = scope.namespace_id
-            && only_ns != &ns_id
-        {
-            return false;
-        }
+    let Ok((org_id, ns_id, _, _)) = parse_claim_id(sysroot_id) else {
+        return false;
+    };
+    if let Some(ref only_org) = scope.org_id
+        && only_org != &org_id
+    {
+        return false;
+    }
+    if let Some(ref only_ns) = scope.namespace_id
+        && only_ns != &ns_id
+    {
+        return false;
     }
     true
 }
 
-fn parse_claim_id(id: &str) -> std::result::Result<(String, String, String, String), Errno> {
+pub(crate) fn parse_claim_id(
+    id: &str,
+) -> std::result::Result<(String, String, String, String), Errno> {
     if id == abi::sysroot::DEFAULT_SYSROOT_ID {
         return Err(Errno::EACCES);
     }
@@ -322,37 +656,88 @@ pub(crate) fn allocate_or_recreate_claim(
 }
 
 /// Mark a `cloudfs` claim `'deleted'` while preserving its row and highest `generation` so any
-/// subsequent recreation increments monotonically (`1 -> 2 -> 3`). For legacy pre-Phase-2 named
-/// `cloudfs` sysroots that have no `cloudfs_claims` row yet (implicitly served at `generation = 1`),
-/// inserts a retired tombstone row (`generation = 1`, `state = 'deleted'`) so recreating
-/// `(namespace_id, slug)` allocates `generation = 2` and never reuses `1`. Idempotent on
-/// already-retired claims.
+/// subsequent recreation increments monotonically (`1 -> 2 -> 3`).
 ///
-/// Integration seam hooked into `tenancy.rs` sysroot deletion by `p2-integrator`.
+/// Defensive H3 behavior: when no `cloudfs_claims` row exists for `id`, ONLY inserts a legacy
+/// `generation = 1, state = 'deleted'` tombstone if evidence of the legacy claim exists (`sysroots`
+/// row or `cloudfs_cred_claims` row for `id`); never writes spurious tombstones for nonexistent
+/// claims and never wipes `cloudfs_cred_claims` before verifying the claim matches.
 #[allow(dead_code)]
 pub(crate) fn retire_claim(
     db: &mut Db,
     id: &str,
     now: u64,
 ) -> std::result::Result<Option<CloudfsClaim>, Errno> {
+    retire_claim_inner(db, id, None, false, now)
+}
+
+/// Generation-pinned retirement helper for callers (`finish_sysroot_delete`) that already proved
+/// via `DELETE FROM sysroots ... RETURNING id` that the claim incarnation was deleted.
+/// - `expected_generation = Some(g)`: retires ONLY if `cloudfs_claims` holds `generation == g`
+///   (never touches a recreated successor generation or inserts a spurious tombstone).
+/// - `expected_generation = None`: legacy pre-Phase-2 sysroot without a `cloudfs_claims` row at
+///   delete-prepare time; inserts a `generation = 1` tombstone if still rowless, retires `gen = 1`
+///   if present, and NEVER touches a recreated successor with `generation > 1`.
+#[allow(dead_code)]
+pub(crate) fn retire_claim_generation(
+    db: &mut Db,
+    id: &str,
+    expected_generation: Option<u64>,
+    now: u64,
+) -> std::result::Result<Option<CloudfsClaim>, Errno> {
+    retire_claim_inner(db, id, expected_generation, expected_generation.is_none(), now)
+}
+
+fn retire_claim_inner(
+    db: &mut Db,
+    id: &str,
+    expected_generation: Option<u64>,
+    caller_proved_legacy_delete: bool,
+    now: u64,
+) -> std::result::Result<Option<CloudfsClaim>, Errno> {
     if id == abi::sysroot::DEFAULT_SYSROOT_ID {
         return Err(Errno::EACCES);
     }
-    ensure_schema(db);
-    db.run(
-        "DELETE FROM cloudfs_cred_claims WHERE sysroot_id = ?",
-        vec![text(id)],
-    );
-    let Some(existing) = db
-        .rows::<CloudfsClaim>(
+    let (org_id, namespace_id, slug, do_name) = parse_claim_id(id)?;
+    let existing = if has_claims_table(db) {
+        db.rows::<CloudfsClaim>(
             "SELECT id, org_id, namespace_id, slug, do_name, CAST(generation AS TEXT) AS generation, \
                     state, created_by, CAST(created_at AS TEXT) AS created_at, deleted_at \
              FROM cloudfs_claims WHERE id = ?",
             vec![text(id)],
         )
         .pop()
-    else {
-        let (org_id, namespace_id, slug, do_name) = parse_claim_id(id)?;
+    } else {
+        None
+    };
+    let Some(existing) = existing else {
+        if expected_generation.is_some() {
+            return Ok(None);
+        }
+        let has_cred_claim = has_cred_claims_table(db)
+            && !db
+                .rows::<Value>(
+                    "SELECT 1 FROM cloudfs_cred_claims WHERE sysroot_id = ? LIMIT 1",
+                    vec![text(id)],
+                )
+                .is_empty();
+        let has_sysroot = has_sysroots_table(db)
+            && !db
+                .rows::<Value>(
+                    "SELECT 1 FROM sysroots WHERE id = ? LIMIT 1",
+                    vec![text(id)],
+                )
+                .is_empty();
+        if !caller_proved_legacy_delete && !has_cred_claim && !has_sysroot {
+            return Ok(None);
+        }
+        ensure_schema(db);
+        if has_cred_claim {
+            db.run(
+                "DELETE FROM cloudfs_cred_claims WHERE sysroot_id = ?",
+                vec![text(id)],
+            );
+        }
         db.run(
             "INSERT OR IGNORE INTO cloudfs_claims(\
                 id, org_id, namespace_id, slug, do_name, generation, state, created_by, created_at, deleted_at\
@@ -376,12 +761,29 @@ pub(crate) fn retire_claim(
             )
             .pop());
     };
+    if let Some(exp_gen) = expected_generation
+        && existing.generation != exp_gen
+    {
+        return Ok(None);
+    }
+    if caller_proved_legacy_delete && existing.generation > 1 {
+        return Ok(None);
+    }
     if existing.state == "deleted" {
         return Ok(Some(existing));
     }
+    ensure_schema(db);
     db.run(
-        "UPDATE cloudfs_claims SET state = 'deleted', deleted_at = ? WHERE id = ?",
-        vec![int(now), text(id)],
+        "DELETE FROM cloudfs_cred_claims WHERE sysroot_id = ? AND (claim_generation = 0 OR claim_generation <= ?)",
+        vec![text(id), int(existing.generation)],
+    );
+    db.run(
+        "DELETE FROM cloudfs_cred_fanout_pending WHERE sysroot_id = ? AND (claim_generation = 0 OR claim_generation <= ?)",
+        vec![text(id), int(existing.generation)],
+    );
+    db.run(
+        "UPDATE cloudfs_claims SET state = 'deleted', deleted_at = ? WHERE id = ? AND generation = ? AND state = 'active'",
+        vec![int(now), text(id), int(existing.generation)],
     );
     Ok(db
         .rows::<CloudfsClaim>(
@@ -462,7 +864,7 @@ pub(crate) fn active_generation_for_authorized_sysroot(db: &Db, id: &str) -> Opt
     }
 }
 
-/// Validate explicit `X-OS-Sysroot` header: reject missing/empty (`400`) and retired
+/// Validate explicit `X-OS-Sysroot` header: reject missing/empty/malformed (`400`) and retired
 /// `sr:default:default:default` (`403`).
 pub(crate) fn validate_explicit_sysroot(
     raw: Option<&str>,
@@ -472,6 +874,9 @@ pub(crate) fn validate_explicit_sysroot(
     };
     if value == abi::sysroot::DEFAULT_SYSROOT_ID {
         return Err((403, "EACCES", "default_sysroot_retired"));
+    }
+    if parse_claim_id(value).is_err() {
+        return Err((400, "EINVAL", "invalid_sysroot_header"));
     }
     Ok(value)
 }
@@ -527,6 +932,7 @@ pub(crate) fn header_error_response(
 /// any generation information), and exact `expected_generation` parity (HTTP `409` on mismatch).
 pub(crate) async fn handle_internal_authorize_sysroot(
     req: &mut Request,
+    env: &worker::Env,
     state: &State,
 ) -> worker::Result<Response> {
     #[derive(Deserialize)]
@@ -558,36 +964,77 @@ pub(crate) async fn handle_internal_authorize_sysroot(
         .headers()
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
-    let outcome = crate::db::transact(state, move |db| {
-        let auth = match crate::tenancy::authorize_sysroot(
-            db,
-            &asked.sysroot_id,
-            asked.credential.as_deref(),
-            instance_id.as_deref(),
-            key.as_deref(),
-            guest.as_deref(),
-        ) {
-            Ok(a) => a,
-            Err(e) => return (Err(AuthOutcomeErr::Errno(e)), false),
-        };
-        let expected = active_generation_for_authorized_sysroot(db, &auth.sysroot_id);
-        match check_claim_generation(expected, received_gen) {
-            Ok(gen_val) => {
-                let recorded = auth.credential.as_ref().is_some_and(|cred| {
-                    record_cred_claim(db, &cred.token, &auth.sysroot_id, &auth.do_name)
-                });
-                (Ok((auth, gen_val)), recorded)
+    let run_auth = |record_if_ready: bool| {
+        let sr = asked.sysroot_id.clone();
+        let cred = asked.credential.clone();
+        let inst = instance_id.clone();
+        let k = key.clone();
+        let g = guest.clone();
+        crate::db::transact(state, move |db| {
+            let auth = match crate::tenancy::authorize_sysroot(
+                db,
+                &sr,
+                cred.as_deref(),
+                inst.as_deref(),
+                k.as_deref(),
+                g.as_deref(),
+            ) {
+                Ok(a) => a,
+                Err(e) => return (Err(AuthOutcomeErr::Errno(e)), false),
+            };
+            let expected = active_generation_for_authorized_sysroot(db, &auth.sysroot_id);
+            match check_claim_generation(expected, received_gen) {
+                Ok(gen_val) => {
+                    let pending = auth.credential.as_ref().is_some_and(|c| {
+                        has_pending_fanout_for_token(db, &auth.sysroot_id, &c.token)
+                    });
+                    if pending {
+                        return (Ok((auth, gen_val, true)), false);
+                    }
+                    let recorded = record_if_ready
+                        && auth.credential.as_ref().is_some_and(|c| {
+                            record_cred_claim_scoped(
+                                db,
+                                &c.token,
+                                &auth.sysroot_id,
+                                &auth.do_name,
+                                gen_val,
+                                &c.ns,
+                            )
+                        });
+                    (Ok((auth, gen_val, false)), recorded)
+                }
+                Err(body) => (Err(AuthOutcomeErr::Stale(body)), false),
             }
-            Err(body) => (Err(AuthOutcomeErr::Stale(body)), false),
+        })
+    };
+    let mut outcome = run_auth(true)?;
+    if let Ok((ref auth, _, true)) = outcome {
+        // H12: Drain pending durable credential fan-out rows for this sysroot in FIFO order
+        // before granting access, then re-verify authorization after the async await.
+        let _ = crate::creds::drain_secondary_cred_fanout(env, state, Some(&auth.sysroot_id)).await;
+        outcome = run_auth(true)?;
+        if let Ok((_, _, true)) = outcome {
+            let _ = state.storage().set_alarm(1000).await;
+            return Ok(Response::from_json(&json!({
+                "errno": "EAGAIN",
+                "error": "cred_fanout_pending",
+            }))?
+            .with_status(503));
         }
-    })?;
+    }
     match outcome {
-        Ok((auth, gen_val)) => {
+        Ok((auth, gen_val, false)) => {
             let mut resp = Response::from_json(&auth)?;
             resp.headers_mut()
                 .set(HDR_INTERNAL_CLAIM_GEN, &gen_val.to_string())?;
             Ok(resp)
         }
+        Ok((_, _, true)) => Ok(Response::from_json(&json!({
+            "errno": "EAGAIN",
+            "error": "cred_fanout_pending",
+        }))?
+        .with_status(503)),
         Err(AuthOutcomeErr::Errno(e)) => api::errno_reply(&e.into()).response(),
         Err(AuthOutcomeErr::Stale(body)) => Ok(Response::from_json(&body)?.with_status(409)),
     }
@@ -800,5 +1247,52 @@ mod tests {
         sc.org_id = None;
         sc.cloud_fs = false;
         assert!(!scope_allows_sysroot_id(&sc, id));
+        // Malformed sysroot ID fails closed in both header and scope validation.
+        assert!(!scope_allows_sysroot_id(&abi::auth_v2::RemoteScope::full(), "not-a-claim"));
+        assert_eq!(validate_explicit_sysroot(Some("not-a-claim")).unwrap_err().0, 400);
+    }
+
+    #[test]
+    fn retire_claim_skips_spurious_tombstone_for_nonexistent_and_respects_generation() {
+        let mut db = Db::test_authority();
+        ensure_schema(&mut db);
+        let ghost = "sr:acme:prod:ghost";
+        // H3: Defensive call for a nonexistent claim MUST return Ok(None) with ZERO tombstone row!
+        assert_eq!(retire_claim(&mut db, ghost, 1_700_000_001).unwrap(), None);
+        assert_eq!(max_generation_for_claim(&db, ghost), 0);
+
+        // Allocate gen 1, retire gen 1, recreate gen 2 with active cred tracking.
+        let id = "sr:acme:prod:recreated";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(id);
+        let c1 = allocate_or_recreate_claim(&mut db, "org:acme", "ns:acme:prod", "recreated", &do_name, 1001).unwrap();
+        assert_eq!(c1.generation, 1);
+        retire_claim_generation(&mut db, id, Some(1), 1_700_000_010).unwrap().unwrap();
+        let c2 = allocate_or_recreate_claim(&mut db, "org:acme", "ns:acme:prod", "recreated", &do_name, 1001).unwrap();
+        assert_eq!(c2.generation, 2);
+        assert!(record_cred_claim_scoped(&mut db, "cred-gen2", id, &do_name, 2, "session.a"));
+
+        // Late gen-1 retirement MUST NOT touch active gen-2 claim or wipe its credential tracking!
+        assert_eq!(retire_claim_generation(&mut db, id, Some(1), 1_700_000_020).unwrap(), None);
+        assert_eq!(lookup_active_claim(&db, id).unwrap().generation, 2);
+        assert_eq!(list_cred_claims(&db, "cred-gen2").len(), 1);
+        // Late legacy (None) retirement MUST NOT touch recreated gen-2 claim either!
+        assert_eq!(retire_claim_generation(&mut db, id, None, 1_700_000_021).unwrap(), None);
+        assert_eq!(lookup_active_claim(&db, id).unwrap().generation, 2);
+        assert_eq!(list_cred_claims(&db, "cred-gen2").len(), 1);
+
+        // Matching gen-2 retirement succeeds and cleans gen-2 tracking.
+        let r2 = retire_claim_generation(&mut db, id, Some(2), 1_700_000_030).unwrap().unwrap();
+        assert_eq!(r2.state, "deleted");
+        assert_eq!(r2.generation, 2);
+        assert!(list_cred_claims(&db, "cred-gen2").is_empty());
+
+        // Proved legacy rowless delete inserts gen-1 tombstone so recreation gets gen 2.
+        let legacy = "sr:acme:prod:oldshare";
+        let legacy_do = os_cloud_iam::tenancy::cloudfs_do_name(legacy);
+        let lt = retire_claim_generation(&mut db, legacy, None, 1_700_000_040).unwrap().unwrap();
+        assert_eq!(lt.generation, 1);
+        assert_eq!(lt.state, "deleted");
+        let lr = allocate_or_recreate_claim(&mut db, "org:acme", "ns:acme:prod", "oldshare", &legacy_do, 1001).unwrap();
+        assert_eq!(lr.generation, 2);
     }
 }

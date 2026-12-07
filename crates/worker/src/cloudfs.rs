@@ -803,7 +803,10 @@ fn call_mutates(call: &Call) -> Result<bool> {
         | SetLen { .. }
         | wire::Call::Clone { .. } => true,
         Setattr { attr, .. } => *attr != SetAttr::default(),
-        Open { options, .. } => options.access()?.writes() || options.is_truncate(),
+        Open { options, .. } => {
+            let access = options.access()?;
+            access != Access::Path && (access.writes() || options.is_truncate())
+        }
         _ => false,
     })
 }
@@ -1632,19 +1635,43 @@ impl Db {
     /// Secondary `cloudfs` DO equivalent of [`Self::inherit_cloud_opens`]: called strictly from
     /// the primary `AUTHORITY("filesystem")` DO after verifying credential lineage, expiry,
     /// `cloud_access`, and sysroot scope (secondary DOs do not hold a local `credentials` table).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn inherit_cloud_opens_secondary(&mut self, ns: &str, old: &str, new: &str) {
+        self.inherit_cloud_opens_secondary_for_gen(ns, old, new, 0);
+    }
+    /// Generation-scoped secondary `cloudfs` DO grant inheritance (`claim_generation == 0`
+    /// matches legacy untracked rows).
+    pub(crate) fn inherit_cloud_opens_secondary_for_gen(
+        &mut self,
+        ns: &str,
+        old: &str,
+        new: &str,
+        claim_generation: u64,
+    ) {
         if self.meta("sysroot_id").is_none() || old.is_empty() || new.is_empty() {
             return;
         }
-        self.run(
-            "INSERT OR IGNORE INTO vfs_open_grants(open, credential) \
-             SELECT g.open, ? \
-             FROM vfs_open_grants g \
-             JOIN vfs_opens o ON o.id = g.open \
-             JOIN vfs_sessions s ON s.id = o.session \
-             WHERE g.credential = ? AND o.revoked = 0 AND s.ns = ?",
-            vec![text(new), text(old), text(ns)],
-        );
+        if claim_generation > 0 {
+            self.run(
+                "INSERT OR IGNORE INTO vfs_open_grants(open, credential) \
+                 SELECT g.open, ? \
+                 FROM vfs_open_grants g \
+                 JOIN vfs_opens o ON o.id = g.open \
+                 JOIN vfs_sessions s ON s.id = o.session \
+                 WHERE g.credential = ? AND o.revoked = 0 AND s.ns = ? AND o.claim_generation = ?",
+                vec![text(new), text(old), text(ns), int(claim_generation)],
+            );
+        } else {
+            self.run(
+                "INSERT OR IGNORE INTO vfs_open_grants(open, credential) \
+                 SELECT g.open, ? \
+                 FROM vfs_open_grants g \
+                 JOIN vfs_opens o ON o.id = g.open \
+                 JOIN vfs_sessions s ON s.id = o.session \
+                 WHERE g.credential = ? AND o.revoked = 0 AND s.ns = ?",
+                vec![text(new), text(old), text(ns)],
+            );
+        }
     }
     pub(crate) fn cloud_accessed(&mut self, ino: u64) {
         if crate::system::immutable_inode(ino) {
@@ -1691,14 +1718,76 @@ impl Db {
         }
     }
     pub(crate) fn revoke_cloud_opens(&mut self, hash: &str) {
-        let rows = self.rows::<OpenRow>(
-            "SELECT o.* FROM vfs_opens o JOIN vfs_open_grants g ON g.open = o.id WHERE g.credential = ? AND o.revoked = 0",
-            vec![text(hash)],
-        );
-        self.run(
-            "DELETE FROM vfs_open_grants WHERE credential = ?",
-            vec![text(hash)],
-        );
+        self.revoke_cloud_opens_scoped(hash, "", 0);
+    }
+    /// Namespace- and generation-scoped secondary `cloudfs` grant revocation (`ns == ""` and
+    /// `claim_generation == 0` act as wildcards for legacy callers).
+    pub(crate) fn revoke_cloud_opens_scoped(
+        &mut self,
+        hash: &str,
+        ns_filter: &str,
+        claim_generation: u64,
+    ) {
+        let rows = if !ns_filter.is_empty() && claim_generation > 0 {
+            let rows = self.rows::<OpenRow>(
+                "SELECT o.* FROM vfs_opens o \
+                 JOIN vfs_open_grants g ON g.open = o.id \
+                 JOIN vfs_sessions s ON s.id = o.session \
+                 WHERE g.credential = ? AND o.revoked = 0 AND s.ns = ? AND o.claim_generation = ?",
+                vec![text(hash), text(ns_filter), int(claim_generation)],
+            );
+            self.run(
+                "DELETE FROM vfs_open_grants \
+                 WHERE credential = ? AND open IN (\
+                     SELECT o.id FROM vfs_opens o JOIN vfs_sessions s ON s.id = o.session \
+                     WHERE s.ns = ? AND o.claim_generation = ?\
+                 )",
+                vec![text(hash), text(ns_filter), int(claim_generation)],
+            );
+            rows
+        } else if !ns_filter.is_empty() {
+            let rows = self.rows::<OpenRow>(
+                "SELECT o.* FROM vfs_opens o \
+                 JOIN vfs_open_grants g ON g.open = o.id \
+                 JOIN vfs_sessions s ON s.id = o.session \
+                 WHERE g.credential = ? AND o.revoked = 0 AND s.ns = ?",
+                vec![text(hash), text(ns_filter)],
+            );
+            self.run(
+                "DELETE FROM vfs_open_grants \
+                 WHERE credential = ? AND open IN (\
+                     SELECT o.id FROM vfs_opens o JOIN vfs_sessions s ON s.id = o.session \
+                     WHERE s.ns = ?\
+                 )",
+                vec![text(hash), text(ns_filter)],
+            );
+            rows
+        } else if claim_generation > 0 {
+            let rows = self.rows::<OpenRow>(
+                "SELECT o.* FROM vfs_opens o \
+                 JOIN vfs_open_grants g ON g.open = o.id \
+                 WHERE g.credential = ? AND o.revoked = 0 AND o.claim_generation = ?",
+                vec![text(hash), int(claim_generation)],
+            );
+            self.run(
+                "DELETE FROM vfs_open_grants \
+                 WHERE credential = ? AND open IN (\
+                     SELECT id FROM vfs_opens WHERE claim_generation = ?\
+                 )",
+                vec![text(hash), int(claim_generation)],
+            );
+            rows
+        } else {
+            let rows = self.rows::<OpenRow>(
+                "SELECT o.* FROM vfs_opens o JOIN vfs_open_grants g ON g.open = o.id WHERE g.credential = ? AND o.revoked = 0",
+                vec![text(hash)],
+            );
+            self.run(
+                "DELETE FROM vfs_open_grants WHERE credential = ?",
+                vec![text(hash)],
+            );
+            rows
+        };
         for row in rows {
             let ns = self
                 .rows::<SessionRow>(

@@ -203,9 +203,19 @@ fn initialize_secondary_tree(db: &mut db::Db) {
         }
     }
     dev::ensure(db);
+    ensure_srv_and_groups(db);
 }
 
 fn read_max_retired_generation(db: &db::Db) -> u64 {
+    if db
+        .rows::<serde_json::Value>(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sysroot_generation_fence' LIMIT 1",
+            vec![],
+        )
+        .is_empty()
+    {
+        return 0;
+    }
     #[derive(serde::Deserialize)]
     struct Row {
         #[serde(deserialize_with = "db::exact_u64")]
@@ -553,8 +563,12 @@ impl DurableObject for OsAuthority {
             }
         }
         if req.path() == "/internal/cloud/authorize-sysroot" && req.method() == Method::Post {
-            return crate::cloudfs_claims::handle_internal_authorize_sysroot(&mut req, &self.state)
-                .await;
+            return crate::cloudfs_claims::handle_internal_authorize_sysroot(
+                &mut req,
+                &self.env,
+                &self.state,
+            )
+            .await;
         }
         if req.path() == "/internal/volumes/members-keys-cookie"
             || req.path().starts_with("/internal/volumes/dek-requests")
@@ -612,9 +626,8 @@ impl DurableObject for OsAuthority {
     async fn alarm(&self) -> Result<Response> {
         self.ready(None).await?;
         let now = auth::now();
-        let expired_secondary = transact(&self.state, move |db| {
-            let mut revoked_targets: Vec<(crate::cloudfs_claims::CredClaimTarget, String)> =
-                Vec::new();
+        let has_fanout_work = transact(&self.state, move |db| {
+            let mut fanout_due = false;
             for (kind, id) in db.due(now) {
                 match (kind.as_str(), db.file(&id), db.job(&id)) {
                     ("upload", Some(file), _) if file.recording() => {
@@ -669,22 +682,22 @@ impl DurableObject for OsAuthority {
                     ("vfs_upload", _, _) => db.expire_cloud_upload(&id),
                     ("vfs_read", _, _) => db.end_cloud_read(&id),
                     ("credential", _, _) => {
-                        let targets = crate::cloudfs_claims::list_cred_claims(db, &id);
-                        let existed = db.expire_credential(&id, now);
-                        if existed {
-                            for target in targets {
-                                revoked_targets.push((target, id.clone()));
-                            }
-                        }
+                        let _ = db.expire_credential(&id, now);
+                        fanout_due = true;
+                    }
+                    (k, _, _) if k == crate::cloudfs_claims::FANOUT_EXPIRY_KIND => {
+                        fanout_due = true;
+                        db.clear_expiry(&kind, &id);
                     }
                     _ => db.clear_expiry(&kind, &id),
                 }
             }
             prune_stale_srv_present(db, now);
-            (revoked_targets, true)
+            let pending = fanout_due || crate::cloudfs_claims::has_pending_fanout(db, None);
+            (pending, true)
         })?;
-        if !expired_secondary.is_empty() {
-            crate::creds::fan_out_secondary_revokes(&self.env, expired_secondary).await;
+        if has_fanout_work {
+            let _ = crate::creds::drain_secondary_cred_fanout(&self.env, &self.state, None).await;
         }
         let bucket = self.env.bucket("FILES")?;
         loop {
@@ -1752,6 +1765,8 @@ impl OsAuthority {
                 new_hash: String,
                 #[serde(default)]
                 revoke_old: bool,
+                #[serde(default)]
+                claim_generation: u64,
             }
             let Ok(asked) = serde_json::from_str::<InheritReq>(&raw) else {
                 return api::errno_reply(&abi::Errno::EINVAL.into()).response();
@@ -1769,9 +1784,24 @@ impl OsAuthority {
                 if db.meta("sysroot_id").as_deref() != Some(asked.sysroot_id.as_str()) {
                     return ((), false);
                 }
-                db.inherit_cloud_opens_secondary(&asked.ns, &asked.old_hash, &asked.new_hash);
+                if asked.claim_generation > 0
+                    && (active_claim_generation(db) != asked.claim_generation
+                        || read_max_retired_generation(db) >= asked.claim_generation)
+                {
+                    return ((), false);
+                }
+                db.inherit_cloud_opens_secondary_for_gen(
+                    &asked.ns,
+                    &asked.old_hash,
+                    &asked.new_hash,
+                    asked.claim_generation,
+                );
                 if asked.revoke_old {
-                    db.revoke_cloud_opens(&asked.old_hash);
+                    db.revoke_cloud_opens_scoped(
+                        &asked.old_hash,
+                        &asked.ns,
+                        asked.claim_generation,
+                    );
                 }
                 ((), true)
             })?;
@@ -1782,6 +1812,10 @@ impl OsAuthority {
         struct RevokeReq {
             sysroot_id: String,
             hashes: Vec<String>,
+            #[serde(default)]
+            ns: String,
+            #[serde(default)]
+            claim_generation: u64,
         }
         let Ok(asked) = serde_json::from_str::<RevokeReq>(&raw) else {
             return api::errno_reply(&abi::Errno::EINVAL.into()).response();
@@ -1799,8 +1833,14 @@ impl OsAuthority {
             if db.meta("sysroot_id").as_deref() != Some(asked.sysroot_id.as_str()) {
                 return ((), false);
             }
+            if asked.claim_generation > 0
+                && (active_claim_generation(db) != asked.claim_generation
+                    || read_max_retired_generation(db) >= asked.claim_generation)
+            {
+                return ((), false);
+            }
             for hash in &asked.hashes {
-                db.revoke_cloud_opens(hash);
+                db.revoke_cloud_opens_scoped(hash, &asked.ns, asked.claim_generation);
             }
             ((), true)
         })?;
@@ -1837,6 +1877,7 @@ impl OsAuthority {
                 }
                 if db.persisted_node("/").is_some() {
                     dev::ensure(db);
+                    ensure_srv_and_groups(db);
                     dirty = true;
                 }
                 ((), dirty)
@@ -2136,5 +2177,17 @@ mod generation_tests {
                 Some(name.to_owned())
             );
         }
+        // R2-4: `/srv` (0o755) and `/srv/present` (0o1777) are seeded on secondary DOs too,
+        // including after purge + recreation so `present` can stage decks on named claims.
+        let srv = db
+            .persisted_node("/srv")
+            .expect("expected /srv on secondary cloudfs DO");
+        assert!(srv.directory);
+        assert_eq!(srv.mode & 0o7777, 0o755);
+        let present = db
+            .persisted_node("/srv/present")
+            .expect("expected /srv/present on secondary cloudfs DO");
+        assert!(present.directory);
+        assert_eq!(present.mode & 0o7777, 0o1777);
     }
 }

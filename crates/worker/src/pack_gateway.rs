@@ -39,6 +39,7 @@ fn internal(
         "X-OS-Instance",
         "X-OS-Tenant",
         "X-OS-Volume",
+        crate::creds::HDR_EXPECTED_UID,
     ] {
         if let Some(v) = header(req, name)? {
             headers.set(name, &v).map_err(io)?;
@@ -58,7 +59,35 @@ fn internal(
 }
 pub(crate) enum RevalidateErr {
     DrainRequired,
+    SessionChanged,
     Errno(Errno),
+}
+
+enum RouteErr {
+    Vol(VolErr),
+    SessionChanged,
+}
+
+impl From<VolErr> for RouteErr {
+    fn from(e: VolErr) -> Self {
+        Self::Vol(e)
+    }
+}
+
+impl From<Errno> for RouteErr {
+    fn from(e: Errno) -> Self {
+        Self::Vol(e.into())
+    }
+}
+
+impl From<RevalidateErr> for RouteErr {
+    fn from(e: RevalidateErr) -> Self {
+        match e {
+            RevalidateErr::DrainRequired => Self::Vol(Errno::EIO.into()),
+            RevalidateErr::SessionChanged => Self::SessionChanged,
+            RevalidateErr::Errno(err) => Self::Vol(err.into()),
+        }
+    }
 }
 
 pub(crate) async fn verify(req: &Request, env: &Env) -> VResult<Grant> {
@@ -82,8 +111,20 @@ pub(crate) async fn verify_with_volume_opts(
         .map(|vg| vg.grant)
         .map_err(|e| match e {
             RevalidateErr::DrainRequired => Errno::EIO,
+            RevalidateErr::SessionChanged => Errno::EAGAIN,
             RevalidateErr::Errno(err) => err,
         })
+}
+async fn verify_route(
+    req: &Request,
+    env: &Env,
+    volume_override: Option<&str>,
+    include_iam_kids: bool,
+) -> std::result::Result<Grant, RouteErr> {
+    verify_volume_inner(req, env, volume_override, false, include_iam_kids)
+        .await
+        .map(|vg| vg.grant)
+        .map_err(RouteErr::from)
 }
 pub(crate) async fn verify_for_storage_revalidate(
     req: &Request,
@@ -149,6 +190,12 @@ async fn verify_volume_inner(
             RevalidateErr::Errno(Errno::EIO)
         });
     }
+    if resp.status_code() == 400 {
+        return Err(RevalidateErr::Errno(Errno::EINVAL));
+    }
+    if resp.status_code() == 409 {
+        return Err(RevalidateErr::SessionChanged);
+    }
     if resp.status_code() == 403 {
         return Err(RevalidateErr::Errno(Errno::EACCES));
     }
@@ -208,6 +255,17 @@ async fn storage(
         .fetch_with_request(sub)
         .await
         .map_err(io)?;
+    if r.status_code() == 409 {
+        let text = r.text().await.unwrap_or_default();
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
+            && v.get("error").and_then(|s| s.as_str()) == Some("cloud_session_changed")
+        {
+            return Ok(Response::from_json(&v).map_err(io)?.with_status(409));
+        }
+        let err = serde_json::from_str::<w::VolumeError>(&text)
+            .unwrap_or_else(|_| w::VolumeError::new(Errno::EIO));
+        return Err(VolErr(err));
+    }
     if r.status_code() >= 400 {
         let err = r
             .json::<w::VolumeError>()
@@ -357,7 +415,7 @@ fn grant_caller_kem_kids(grant: &Grant) -> Vec<String> {
     out
 }
 
-async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
+async fn members_keys(req: &Request, env: &Env) -> std::result::Result<Response, RouteErr> {
     let url = req.url().map_err(io)?;
     let volume = url
         .query_pairs()
@@ -395,7 +453,7 @@ async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
             .map_err(io)?;
         return Ok(resp);
     }
-    let grant = verify_with_volume(req, env, Some(&volume)).await?;
+    let grant = verify_route(req, env, Some(&volume), false).await?;
     if (!grant.can_read && !grant.can_write) || !grant.scope.allows_volume(&volume, false) {
         return Err(Errno::EACCES.into());
     }
@@ -413,6 +471,9 @@ async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
         .fetch_with_request(sub)
         .await
         .map_err(io)?;
+    if resp.status_code() == 409 {
+        return Ok(resp);
+    }
     if resp.status_code() == 403 {
         return Err(Errno::EACCES.into());
     }
@@ -433,7 +494,7 @@ async fn members_keys(req: &Request, env: &Env) -> VolResult<Response> {
     .await?;
     let caller_kids = grant_caller_kem_kids(&grant);
     let filtered = filter_approved_member_keys(directory, &holders, &caller_kids);
-    Response::from_json(&filtered).map_err(|e| VolErr::new(io(e)))
+    Ok(Response::from_json(&filtered).map_err(|e| VolErr::new(io(e)))?)
 }
 const IO_SLICE: u64 = 64 * 1024;
 
@@ -506,13 +567,29 @@ async fn paced_stream(
 }
 
 pub async fn gateway(mut req: Request, env: &Env) -> Result<Response> {
+    if let Err((status, code, msg)) = crate::creds::parse_expected_uid_header(
+        req.headers()
+            .get(crate::creds::HDR_EXPECTED_UID)?
+            .as_deref(),
+    ) {
+        return Ok(Response::from_json(&serde_json::json!({
+            "error": code,
+            "message": msg,
+        }))?
+        .with_status(status));
+    }
     let path = req.path();
     if crate::dek_requests::matches_public_path(&path) {
         return forward_dek_request(req, env).await;
     }
     match route(&mut req, env).await {
         Ok(r) => Ok(r),
-        Err(e) => storage_do::volume_error(e.0),
+        Err(RouteErr::SessionChanged) => Ok(Response::from_json(&serde_json::json!({
+            "error": "cloud_session_changed",
+            "message": "Signed-in cloud account changed",
+        }))?
+        .with_status(409)),
+        Err(RouteErr::Vol(e)) => storage_do::volume_error(e.0),
     }
 }
 
@@ -533,6 +610,7 @@ async fn forward_dek_request(mut req: Request, env: &Env) -> Result<Response> {
         "X-Process-Token",
         "X-OS-Instance",
         "X-OS-Tenant",
+        crate::creds::HDR_EXPECTED_UID,
         "Content-Type",
     ] {
         if let Some(v) = req.headers().get(name)? {
@@ -603,7 +681,7 @@ async fn forward_dek_request(mut req: Request, env: &Env) -> Result<Response> {
         .fetch_with_request(sub)
         .await
 }
-async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
+async fn route(req: &mut Request, env: &Env) -> std::result::Result<Response, RouteErr> {
     let path = req.path();
     if path == "/api/volumes/members-keys" {
         if req.method() != Method::Get {
@@ -647,8 +725,7 @@ async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
                     ..
                 }
         );
-        let mut grant =
-            verify_with_volume_opts(req, env, Some(&rpc.volume.0), needs_iam_kids).await?;
+        let mut grant = verify_route(req, env, Some(&rpc.volume.0), needs_iam_kids).await?;
         let destination = match &rpc.call {
             w::Operation::Fork { .. } if !grant.can_read || !grant.can_write => {
                 return Err(Errno::EACCES.into());
@@ -680,9 +757,9 @@ async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
         if !grant.permits(&rpc.volume, &action) {
             return Err(Errno::EACCES.into());
         }
-        return storage(req, env, &grant, &rpc.volume, action).await;
+        return Ok(storage(req, env, &grant, &rpc.volume, action).await?);
     }
-    let grant = verify(req, env).await?;
+    let grant = verify_route(req, env, None, false).await?;
     let id = PackId(
         path.strip_prefix("/api/volumes/packs/")
             .ok_or(Errno::ENOENT)?
@@ -697,8 +774,8 @@ async fn route(req: &mut Request, env: &Env) -> VolResult<Response> {
         return Err(Errno::EACCES.into());
     }
     match req.method() {
-        Method::Put => upload(req, env, &grant, &v, &id).await,
-        Method::Get | Method::Head => download(req, env, &grant, &v, &id).await,
+        Method::Put => Ok(upload(req, env, &grant, &v, &id).await?),
+        Method::Get | Method::Head => Ok(download(req, env, &grant, &v, &id).await?),
         _ => Err(Errno::EINVAL.into()),
     }
 }

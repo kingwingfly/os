@@ -484,6 +484,32 @@ pub fn writable(db: &mut Db, who: &Identity, file: &File) -> Result<(String, Nod
 
 /// close(2) of `fd`, and, if it wrote a file still unfinished, that file with it (`Discard`): a
 /// new one disappears, an overwrite's replacement is dropped, the old content kept.
+fn secondary_chunk_prefix(db: &Db) -> Option<String> {
+    let sr = db.meta("sysroot_id")?;
+    let sr_gen = db.meta("sysroot_generation")?;
+    if sr.is_empty() || sr == abi::sysroot::DEFAULT_SYSROOT_ID || sr_gen.is_empty() {
+        return None;
+    }
+    Some(format!("vfs/{sr}/{sr_gen}/"))
+}
+
+fn scoped_chunk_key(db: &Db, file: &str, index: u64) -> String {
+    let base = chunk_key(file, index);
+    match secondary_chunk_prefix(db) {
+        Some(prefix) => format!("{prefix}{base}"),
+        None => base,
+    }
+}
+
+fn scoped_chunk_of(db: &Db, key: &str, file: &str, index: u64) -> bool {
+    match secondary_chunk_prefix(db) {
+        Some(prefix) => key
+            .strip_prefix(&prefix)
+            .is_some_and(|rest| chunk_of(rest, file, index)),
+        None => chunk_of(key, file, index),
+    }
+}
+
 fn discard(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>) -> Result<Value> {
     let found = db.fd(sid, fd).ok_or(Errno::EBADF)?;
     owned(&found, caller)?;
@@ -496,6 +522,9 @@ fn discard(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>
         return close(db, sid, who, fd, caller).map(|closed| json!(closed));
     };
     release(db, sid, fd);
+    if let Some(prefix) = secondary_chunk_prefix(db) {
+        db.discard(&format!("{prefix}chunks/{}/", file.id));
+    }
     crate::api::cancel(db, &file);
     Ok(json!({ "path": found.path, "discarded": true }))
 }
@@ -978,7 +1007,7 @@ pub fn pwrite(
     }
     let (path, _) = writable(db, who, &file)?;
     db.lease_fd(sid, fd, auth::now());
-    Ok(Some((chunk_key(&file.id, index), mime(&path).to_string())))
+    Ok(Some((scoped_chunk_key(db, &file.id, index), mime(&path).to_string())))
 }
 
 /// Record chunk `index`, written to the R2 object `key`, as part of the file `fd` writes. A
@@ -1004,7 +1033,7 @@ pub fn written(
         Ok(found) => found,
         Err(error) => return refused(db, error),
     };
-    if !chunk_of(key, &file, index) || !found.writes() {
+    if !scoped_chunk_of(db, key, &file, index) || !found.writes() {
         return refused(db, Errno::EINVAL.into());
     }
     let who = &acting(&found)?;
@@ -1043,5 +1072,27 @@ pub fn written(
             db.set_expiry("upload", &file.id, now + UPLOAD_TTL);
             Ok(json!({ "committed": index }))
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod chunk_scope_tests {
+    use super::*;
+
+    #[test]
+    fn secondary_sysroot_prefixes_chunk_keys_under_generation_subtree() {
+        let mut db = Db::test_authority();
+        let primary_key = scoped_chunk_key(&db, "file-1", 3);
+        assert!(primary_key.starts_with("chunks/file-1/"));
+        assert!(scoped_chunk_of(&db, &primary_key, "file-1", 3));
+
+        let sr = "sr:acme:prod:uploads";
+        let sr_gen = "a".repeat(32);
+        db.set_meta("sysroot_id", sr);
+        db.set_meta("sysroot_generation", &sr_gen);
+        let sec_key = scoped_chunk_key(&db, "file-1", 3);
+        assert!(sec_key.starts_with(&format!("vfs/{sr}/{sr_gen}/chunks/file-1/")));
+        assert!(scoped_chunk_of(&db, &sec_key, "file-1", 3));
+        assert!(!scoped_chunk_of(&db, &primary_key, "file-1", 3));
     }
 }

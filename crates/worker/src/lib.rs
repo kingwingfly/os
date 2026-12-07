@@ -84,6 +84,27 @@ pub(crate) async fn authorize_sysroot_edge(
     expected_generation: u64,
     credential: Option<&str>,
 ) -> Result<std::result::Result<(tenancy::AuthorizedSysroot, String, u64), Response>> {
+    let cookie = req.headers().get("Cookie")?;
+    let instance = req.headers().get("X-OS-Instance")?;
+    authorize_sysroot_edge_parts(
+        env,
+        cookie.as_deref(),
+        instance.as_deref(),
+        sysroot_id,
+        expected_generation,
+        credential,
+    )
+    .await
+}
+
+pub(crate) async fn authorize_sysroot_edge_parts(
+    env: &Env,
+    cookie: Option<&str>,
+    instance: Option<&str>,
+    sysroot_id: &str,
+    expected_generation: u64,
+    credential: Option<&str>,
+) -> Result<std::result::Result<(tenancy::AuthorizedSysroot, String, u64), Response>> {
     if let Err(err) = cloudfs_claims::validate_explicit_sysroot(Some(sysroot_id)) {
         return Ok(Err(cloudfs_claims::header_error_response(err)?));
     }
@@ -95,11 +116,11 @@ pub(crate) async fn authorize_sysroot_edge(
         ))?));
     }
     let headers = Headers::new();
-    if let Some(cookie) = req.headers().get("Cookie")? {
-        headers.set("Cookie", &cookie)?;
+    if let Some(cookie) = cookie {
+        headers.set("Cookie", cookie)?;
     }
-    if let Some(instance) = req.headers().get("X-OS-Instance")? {
-        headers.set("X-OS-Instance", &instance)?;
+    if let Some(instance) = instance {
+        headers.set("X-OS-Instance", instance)?;
     }
     headers.set("Content-Type", "application/json")?;
     let body = serde_json::json!({
@@ -236,6 +257,118 @@ async fn route_cloudfs(mut req: Request, env: &Env) -> Result<Response> {
         .with_headers(headers)
         .with_body(Some(wasm_bindgen::JsValue::from_str(&body_text)));
     let fwd = Request::new_with_init("https://authority/api/fs", &init)?;
+    env.durable_object("AUTHORITY")?
+        .id_from_name(&auth.do_name)?
+        .get_stub()?
+        .fetch_with_request(fwd)
+        .await
+}
+
+/// Route `POST /api/sys`:
+/// - Neither `X-OS-Sysroot` nor `X-OS-Sysroot-Generation` -> primary `AUTHORITY("filesystem")`.
+/// - Partial, blank, or malformed claim headers -> HTTP `400` (never fall through to primary).
+/// - Retired `DEFAULT_SYSROOT_ID` (`sr:default:default:default`) -> HTTP `403`.
+/// - Valid `(sysroot_id, expected_generation)` pair -> authorize at primary via
+///   [`authorize_sysroot_edge`] (returning `409 stale_claim_generation` on mismatch) and forward
+///   to `AUTHORITY(auth.do_name)` with verified `X-OS-Internal-*` caller headers so named claims
+///   NEVER execute against primary `AUTHORITY("filesystem")`.
+async fn route_sys(mut req: Request, env: &Env) -> Result<Response> {
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    let Some((sysroot_id, expected_generation)) =
+        (match files::classify_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+            Ok(claim) => claim,
+            Err(err) => return cloudfs_claims::header_error_response(err),
+        })
+    else {
+        return env
+            .durable_object("AUTHORITY")?
+            .id_from_name("filesystem")?
+            .get_stub()?
+            .fetch_with_request(req)
+            .await;
+    };
+    if req
+        .headers()
+        .get("Content-Length")?
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|len| len > abi::BATCH_BYTES)
+    {
+        return api::errno_reply(&abi::Errno::E2BIG.into()).response();
+    }
+    use futures_util::StreamExt;
+    let mut body = Vec::new();
+    let mut stream = req.stream()?;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        if chunk.len() > abi::BATCH_BYTES as usize - body.len() {
+            return api::errno_reply(&abi::Errno::E2BIG.into()).response();
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(body_text) = String::from_utf8(body) else {
+        return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+    };
+    let Ok(body_val) = serde_json::from_str::<serde_json::Value>(&body_text) else {
+        return api::errno_reply(&abi::Errno::EINVAL.into()).response();
+    };
+    let header_token = req
+        .headers()
+        .get("X-Process-Token")?
+        .filter(|t| !t.is_empty());
+    let batch_token = body_val
+        .get("proc")
+        .or_else(|| body_val.get("process"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    if let (Some(a), Some(b)) = (&header_token, &batch_token)
+        && a != b
+    {
+        return api::errno_reply(&abi::Error::because(
+            abi::Errno::EPERM,
+            "not this process's token",
+        ))
+        .response();
+    }
+    let cred = batch_token.as_deref().or(header_token.as_deref());
+    let (auth, raw_auth, claim_gen) =
+        match authorize_sysroot_edge(env, &req, &sysroot_id, expected_generation, cred).await? {
+            Ok(ok) => ok,
+            Err(resp) => return Ok(resp),
+        };
+    let headers = Headers::new();
+    for (name, value) in req.headers().entries() {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("x-os-internal-") || lower == "content-length" {
+            continue;
+        }
+        headers.append(&name, &value)?;
+    }
+    headers.set("Content-Type", "application/json")?;
+    headers.set("Content-Length", &body_text.len().to_string())?;
+    headers.set(tenancy::HDR_INTERNAL_SYSROOT, &auth.sysroot_id)?;
+    headers.set(tenancy::HDR_INTERNAL_CALLER, &raw_auth)?;
+    headers.set(
+        cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+        &claim_gen.to_string(),
+    )?;
+    headers.set(
+        tenancy::HDR_INTERNAL_RO,
+        if auth.read_only { "1" } else { "0" },
+    )?;
+    let url = req.url()?;
+    let target_url = match url.query() {
+        Some(q) if !q.is_empty() => format!("https://authority/api/sys?{q}"),
+        _ => "https://authority/api/sys".to_owned(),
+    };
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body_text)));
+    let fwd = Request::new_with_init(&target_url, &init)?;
     env.durable_object("AUTHORITY")?
         .id_from_name(&auth.do_name)?
         .get_stub()?
@@ -399,6 +532,7 @@ pub async fn main(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 }))?
                 .with_status(403))
             }
+            (Method::Post, "/api/sys") => route_sys(req, &env).await,
             _ => {
                 env.durable_object("AUTHORITY")?
                     .id_from_name("filesystem")?
