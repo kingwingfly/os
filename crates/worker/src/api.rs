@@ -209,6 +209,9 @@ fn resolve_pwrite_caller(
         {
             return Err(abi::Errno::EACCES.into());
         }
+        if ext.ns.starts_with(crate::ws_channels::PRESENT_DECK_NS_PREFIX) {
+            return Err(abi::Errno::EACCES.into());
+        }
         if ext.read_only {
             return Err(abi::Errno::EROFS.into());
         }
@@ -305,6 +308,23 @@ fn read_path_with_auth(
     release: Option<&str>,
 ) -> Reply {
     let is_external = external_auth.is_some();
+    let present_deck_room = external_auth.as_ref().and_then(|ext| {
+        ext.ns
+            .strip_prefix(crate::ws_channels::PRESENT_DECK_NS_PREFIX)
+            .map(str::to_owned)
+    });
+    if let Some(ref room) = present_deck_room {
+        let valid_ext = external_auth
+            .as_ref()
+            .is_some_and(|e| e.read_only && e.credential.is_none());
+        let matches_room = matches!(
+            crate::ws_channels::parse_present_deck_path(path),
+            Some((r, Some(_))) if r == room
+        );
+        if !valid_ext || !matches_room {
+            return errno_reply(&abi::Errno::EACCES.into());
+        }
+    }
     let public = !is_external && in_srv(path);
     let device = if is_external {
         None
@@ -392,12 +412,20 @@ fn read_path_with_auth(
             Err(error) => errno_reply(&error),
         };
     }
-    let guest_access = (public || device.is_some()) && is_guest_id(who.id);
+    let guest_access = (public || device.is_some() || present_deck_room.is_some()) && is_guest_id(who.id);
     let real = match db.physical(&who, &path, true) {
         Ok(real) => real,
         Err(message) => return access_error(&message, guest_access),
     };
     if public && !in_srv(&real) {
+        return errno_reply(&abi::Errno::EACCES.into());
+    }
+    if let Some(ref room) = present_deck_room
+        && !matches!(
+            crate::ws_channels::parse_present_deck_path(&real),
+            Some((r, Some(_))) if r == room
+        )
+    {
         return errno_reply(&abi::Errno::EACCES.into());
     }
     if device.is_some() && crate::creds::Credential::remote_device_driver(&real) != device {
@@ -416,7 +444,7 @@ fn read_path_with_auth(
         Ok(node) => node,
         Err(message) => return access_error(&message, guest_access),
     };
-    if (public && (node.is_device() || node.link.is_some()))
+    if ((public || present_deck_room.is_some()) && (node.is_device() || node.link.is_some()))
         || (device.is_some() && !node.is_device())
     {
         return errno_reply(&abi::Errno::EACCES.into());
@@ -530,29 +558,84 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let guest = auth::guest_key(req);
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
+            let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            if let Some(ref mut ext) = ext_auth
+                && req
+                    .headers()
+                    .get(crate::tenancy::HDR_INTERNAL_RO)?
+                    .as_deref()
+                    == Some("1")
+            {
+                ext.read_only = true;
+            }
             run(state, move |db| {
                 use kernel::Fs;
-                let row = match process_caller(
-                    db,
-                    proc_token.as_deref(),
-                    instance_id.as_deref(),
-                    key.as_deref(),
-                    guest.as_deref(),
-                    release.as_deref(),
-                    None,
-                ) {
-                    Ok(row) => row,
-                    Err(error) => return errno_reply(&error).keep(),
+                let (who, present_room) = if let Some(ext) = ext_auth {
+                    let Some(room) = ext
+                        .ns
+                        .strip_prefix(crate::ws_channels::PRESENT_DECK_NS_PREFIX)
+                        .map(str::to_owned)
+                    else {
+                        return errno_reply(&abi::Errno::EACCES.into());
+                    };
+                    if !ext.read_only
+                        || ext.credential.is_some()
+                        || ext.sysroot_id.is_empty()
+                        || ext.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+                        || db.meta("sysroot_id").as_deref() != Some(ext.sysroot_id.as_str())
+                        || !matches!(
+                            crate::ws_channels::parse_present_deck_path(&req_path),
+                            Some((r, _)) if r == room
+                        )
+                    {
+                        return errno_reply(&abi::Errno::EACCES.into());
+                    }
+                    if let Err(e) = crate::system::select(db, release.as_deref()) {
+                        return errno_reply(&e);
+                    }
+                    (
+                        Identity {
+                            id: ext.uid,
+                            group: ext.gid,
+                            groups: ext.groups.into_iter().collect(),
+                        },
+                        Some(room),
+                    )
+                } else {
+                    if db.meta("sysroot_id").is_some() {
+                        return errno_reply(&abi::Errno::EACCES.into());
+                    }
+                    let row = match process_caller(
+                        db,
+                        proc_token.as_deref(),
+                        instance_id.as_deref(),
+                        key.as_deref(),
+                        guest.as_deref(),
+                        release.as_deref(),
+                        None,
+                    ) {
+                        Ok(row) => row,
+                        Err(error) => return errno_reply(&error).keep(),
+                    };
+                    if row.as_ref().and_then(|c| c.job()).is_some() {
+                        return errno_reply(&abi::Errno::EPERM.into());
+                    }
+                    let who = row.as_ref().map_or_else(
+                        || auth::identity_of(db, key.as_deref(), guest.as_deref()),
+                        |row| row.identity(),
+                    );
+                    (who, None)
                 };
-                if row.as_ref().and_then(|c| c.job()).is_some() {
-                    return errno_reply(&abi::Errno::EPERM.into());
-                }
-                let who = row.as_ref().map_or_else(
-                    || auth::identity_of(db, key.as_deref(), guest.as_deref()),
-                    |row| row.identity(),
-                );
                 let real = real!(db, &who, &req_path, true);
                 if real != "/srv" && !real.starts_with("/srv/") {
+                    return errno_reply(&abi::Errno::EACCES.into());
+                }
+                if let Some(ref room) = present_room
+                    && !matches!(
+                        crate::ws_channels::parse_present_deck_path(&real),
+                        Some((r, _)) if r == room
+                    )
+                {
                     return errno_reply(&abi::Errno::EACCES.into());
                 }
                 match op.as_str() {
@@ -592,6 +675,11 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                                 }
                                 let name = child_path.strip_prefix(&prefix)?;
                                 if name.is_empty() || name.contains('/') {
+                                    return None;
+                                }
+                                if present_room.is_some()
+                                    && !matches!(name, "deck.pdf" | "deck.slides.md")
+                                {
                                     return None;
                                 }
                                 Some(json!({
@@ -1542,7 +1630,16 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
             let sysroot_id = req.headers().get("X-OS-Sysroot")?;
-            let external_auth = crate::cloudfs::parse_external_auth(req)?;
+            let mut external_auth = crate::cloudfs::parse_external_auth(req)?;
+            if let Some(ref mut ext) = external_auth
+                && req
+                    .headers()
+                    .get(crate::tenancy::HDR_INTERNAL_RO)?
+                    .as_deref()
+                    == Some("1")
+            {
+                ext.read_only = true;
+            }
             run(state, move |db| {
                 read_path_with_auth(
                     db,

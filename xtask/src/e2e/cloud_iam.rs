@@ -2503,6 +2503,9 @@ fn cloud_track_b1_sysroots(ctx: &SuiteContext<'_>) -> Result<()> {
         // `0600 root:root`, so clicking Attach shows a clear `sudo sysrootctl attach` hint.
         frame.click_selector("[data-sr-attach]")?;
         frame_wait_text(&frame, "[data-error]", "sudo sysrootctl attach")?;
+        // Dismiss the persistent top-right error toast so it does not occlude `[data-signout-btn]`.
+        frame.click_selector(r#"[data-toast-close="error"]"#)?;
+        frame_wait_hidden(&frame, "[data-error-toast]")?;
 
         let sudo_opts = ExecOpts { sudo: true, ..ExecOpts::default() };
         exec_cmd_ok(

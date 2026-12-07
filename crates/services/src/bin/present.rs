@@ -644,6 +644,34 @@ fn is_cloud_mounted() -> bool {
         .is_ok_and(|s| s.f_type == abi::contract::fs_magic::OS_CLOUD_MAGIC)
 }
 
+/// Return the explicit `cloudfs` sysroot ID (`sr:<org>:<ns>:<slug>`) mounted on `/mnt/cloud`,
+/// if any, parsed from `/proc/mounts` (excluding the retired default sysroot).
+fn mounted_cloud_sysroot_id() -> Option<String> {
+    let mounts = std::fs::read_to_string("/proc/mounts").ok()?;
+    parse_mounted_cloud_sysroot(&mounts)
+}
+
+fn parse_mounted_cloud_sysroot(mounts: &str) -> Option<String> {
+    let mut matched = None;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(source), Some(target), Some(fstype)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if target == "/mnt/cloud" && fstype == "cloud" {
+            let sr = source.strip_prefix("cloud:")?;
+            let sr = sr.split_once('@').map_or(sr, |(base, _)| base);
+            if sr.starts_with("sr:") && sr != abi::sysroot::DEFAULT_SYSROOT_ID {
+                matched = Some(sr.to_owned());
+            } else {
+                matched = None;
+            }
+        }
+    }
+    matched
+}
+
 fn set_posix_acl(path: &str, entries: &AclEntries) -> Result<(), String> {
     let encoded = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
     let reply = os_posix::batch(&[Call::Setxattr {
@@ -773,7 +801,12 @@ fn resolve_staged_deck_path_with(srv_path: &str, cloud_mounted: bool) -> Option<
 }
 
 fn resolve_staged_deck_path(srv_path: &str) -> Option<String> {
-    resolve_staged_deck_path_with(srv_path, is_cloud_mounted())
+    let cloud_mounted = is_cloud_mounted();
+    let primary = resolve_staged_deck_path_with(srv_path, cloud_mounted)?;
+    if cloud_mounted && !Path::new(&primary).exists() {
+        return resolve_staged_deck_path_with(srv_path, false);
+    }
+    Some(primary)
 }
 
 impl PresentApp {
@@ -1221,7 +1254,7 @@ impl PresentApp {
         // Stage the deck ONCE in the Cloud filesystem (`/mnt/cloud/srv/present/<room>/deck.*`).
         // The WebSocket channel carries only a lightweight file reference & slide-turn sync state.
         let srv_deck = stage_deck_in_cloudfs(&room_name, &deck)?;
-        let meta = match &deck {
+        let mut meta = match &deck {
             LoadedDeck::Pdf { path, title, bytes } => json!({
                 "title": title,
                 "path": path,
@@ -1244,6 +1277,11 @@ impl PresentApp {
                 "size": content.len(),
             }),
         };
+        if let Some(sr_id) = mounted_cloud_sysroot_id()
+            && let Some(obj) = meta.as_object_mut()
+        {
+            obj.insert("deck_sysroot".into(), json!(sr_id));
+        }
 
         let body = json!({
             "name": room_name,
@@ -2519,5 +2557,28 @@ mod tests {
             assert_eq!(resolve_staged_deck_path_with(bad, true), None, "bad={bad}");
             assert_eq!(resolve_staged_deck_path_with(bad, false), None, "bad={bad}");
         }
+    }
+
+    #[test]
+    fn parse_mounted_cloud_sysroot_extracts_explicit_claim() {
+        let mounts = "\
+cowfs:root / cowfs rw 0 0
+cloud:sr:personal-1000:default:live /mnt/cloud cloud rw 0 0
+cloud:public-srv /mnt/public cloud ro 0 0
+";
+        assert_eq!(
+            parse_mounted_cloud_sysroot(mounts).as_deref(),
+            Some("sr:personal-1000:default:live")
+        );
+        // Ignores retired default sysroot and handles optional `@gen` suffix.
+        assert_eq!(
+            parse_mounted_cloud_sysroot("cloud:sr:default:default:default /mnt/cloud cloud rw 0 0\n"),
+            None
+        );
+        assert_eq!(
+            parse_mounted_cloud_sysroot("cloud:sr:acme:default:decks@2 /mnt/cloud cloud rw 0 0\n")
+                .as_deref(),
+            Some("sr:acme:default:decks")
+        );
     }
 }

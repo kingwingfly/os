@@ -3115,7 +3115,7 @@ fn gui_settings_targets(ctx: &SuiteContext<'_>) -> Result<()> {
         // Directly verify clicking `[data-cloud-tab="register"]` inside the Settings iframe (#987).
         open_app(&login_page, "settings")?;
         let sf_reg = settings_frame(&login_page)?;
-        sf_reg.click_selector("#settings-tab-cloud")?;
+        sf_reg.click_selector("#settings-tab-accounts")?;
         wait_frame_visible(&sf_reg, r#"[data-cloud-tab="register"]"#)?;
         sf_reg.click_selector(r#"[data-cloud-tab="register"]"#)?;
         sf_reg.wait_for(

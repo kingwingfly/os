@@ -4319,7 +4319,8 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
             )?;
             check(bad_call.status == 400, format!("unknown call must return 400, got {}", bad_call.status))?;
 
-            // D3. Register non-wheel user `ann`: sudo denied (EPERM), retired /api/sys sudo call -> ENOSYS.
+            // D3. Register non-wheel user `ann`: un-reauthenticated sudo denied (EACCES,
+            // Phase 2 self step-up `pqcSudo`), retired /api/sys sudo call -> ENOSYS.
             let mut ann = ctx.http_client()?;
             let reg = api_register_user(&mut ann, &ann_user, &ann_pw, true)?;
             check(
@@ -4331,9 +4332,13 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                 check(lg.status == 200, format!("login {ann_user} failed: {}", lg.status))?;
             }
             let sudo_refused = http_sys(&mut ann, json!([{"stat": {"path": "/"}}]), Some(json!({"sudo": true})))?;
+            let sudo_detail = sudo_refused[0]["err"]["detail"].as_str().unwrap_or("");
             check(
-                sudo_refused[0]["err"]["errno"] == "EPERM",
-                format!("non-wheel sudo must fail EPERM: {sudo_refused:?}"),
+                sudo_refused[0]["err"]["errno"] == "EACCES"
+                    && sudo_detail.contains("reauthentication"),
+                format!(
+                    "un-reauthenticated sudo must fail EACCES with reauthentication detail: {sudo_refused:?}"
+                ),
             )?;
             let retired_sudo = http_sys_one(
                 &mut ann,

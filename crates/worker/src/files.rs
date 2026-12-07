@@ -369,6 +369,98 @@ pub(crate) fn reject_claim_headers(
     Ok(())
 }
 
+/// Consult primary `AUTHORITY("filesystem")` for channel-scoped read-only routing of
+/// `/srv/present/<room>[/deck.{pdf,slides.md}]` to a host's bound secondary `cloudfs` DO.
+async fn present_deck_secondary_auth(
+    env: &Env,
+    req: &Request,
+    req_path: &str,
+) -> Result<std::result::Result<Option<SecondaryReadAuth>, Response>> {
+    if crate::ws_channels::parse_present_deck_path(req_path).is_none() {
+        return Ok(Ok(None));
+    }
+    let mut resp = authority(
+        env,
+        req,
+        Method::Post,
+        "/internal/present/authorize-deck",
+        Some(json!({ "path": req_path })),
+    )
+    .await?;
+    if resp.status_code() >= 400 {
+        return Ok(Err(resp));
+    }
+    let val: Value = resp.json().await?;
+    if val.get("routed").and_then(Value::as_bool) != Some(true) {
+        return Ok(Ok(None));
+    }
+    let Some(auth_val) = val.get("auth") else {
+        return Ok(Err(error_response("Invalid present deck auth payload", 500)?));
+    };
+    let Some(claim_generation) = val
+        .get("claim_generation")
+        .and_then(Value::as_u64)
+        .filter(|&g| g >= 1)
+    else {
+        return Ok(Err(error_response("Invalid present deck claim generation", 500)?));
+    };
+    let auth: crate::tenancy::AuthorizedSysroot = serde_json::from_value(auth_val.clone())
+        .map_err(|e| Error::RustError(format!("decode present deck auth: {e}")))?;
+    let auth_raw = serde_json::to_string(&auth)
+        .map_err(|e| Error::RustError(format!("encode present deck auth: {e}")))?;
+    Ok(Ok(Some(SecondaryReadAuth {
+        do_name: auth.do_name,
+        sysroot_id: auth.sysroot_id,
+        claim_generation,
+        auth_raw,
+        read_only: true,
+    })))
+}
+
+/// Read-only `/api/srv` metadata endpoint for `/mnt/public`, routing active `kind == "present"`
+/// channel deck paths strictly read-only to the channel's server-bound secondary `cloudfs` DO.
+pub async fn srv_read(req: Request, env: &Env) -> Result<Response> {
+    let raw_sr = req.headers().get("X-OS-Sysroot")?;
+    let raw_gen = req
+        .headers()
+        .get(crate::cloudfs_claims::SYSROOT_GENERATION_HEADER)?;
+    if let Err(err) = reject_claim_headers(raw_sr.as_deref(), raw_gen.as_deref()) {
+        return crate::cloudfs_claims::header_error_response(err);
+    }
+    let req_path = param(&req, "path")?;
+    let target_path = if req_path.is_empty() {
+        "/srv"
+    } else {
+        req_path.as_str()
+    };
+    if let Some(sec) = match present_deck_secondary_auth(env, &req, target_path).await? {
+        Ok(opt) => opt,
+        Err(refused) => return Ok(refused),
+    } {
+        let op = param(&req, "op")?;
+        let pq = if op.is_empty() {
+            format!("/api/srv?path={}", encode(target_path))
+        } else {
+            format!("/api/srv?op={}&path={}", encode(&op), encode(target_path))
+        };
+        return secondary_read_grant(
+            env,
+            &sec,
+            None,
+            None,
+            None,
+            req.headers().get("X-OS-Release")?.as_deref(),
+            &pq,
+        )
+        .await;
+    }
+    env.durable_object("AUTHORITY")?
+        .id_from_name("filesystem")?
+        .get_stub()?
+        .fetch_with_request(req)
+        .await
+}
+
 /// GET or HEAD a file, by its path or by a read descriptor's token: authorization precedes
 /// every HEAD, Range and conditional response, including 304; by a token, the kernel's word is
 /// taken for `TOKEN_FRESH` seconds. A file still uploading is read as it arrives: the response
@@ -382,7 +474,8 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
         return error_response("Unknown compiler version", 400);
     }
     let token = param(&req, "token")?;
-    let query = format!("path={}", encode(&param(&req, "path")?));
+    let req_path = param(&req, "path")?;
+    let query = format!("path={}", encode(&req_path));
     let raw_sr = req.headers().get("X-OS-Sysroot")?;
     let raw_gen = req
         .headers()
@@ -420,6 +513,22 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
                 req.headers().get("Cookie")?.as_deref(),
                 proc_tok.as_deref(),
                 req.headers().get("X-OS-Instance")?.as_deref(),
+                req.headers().get("X-OS-Release")?.as_deref(),
+                &format!("/internal/read?{query}"),
+            )
+            .await?;
+            secondary_auth = Some(sec);
+            resp
+        } else if let Some(sec) = match present_deck_secondary_auth(env, &req, &req_path).await? {
+            Ok(opt) => opt,
+            Err(refused) => return Ok(refused),
+        } {
+            let resp = secondary_read_grant(
+                env,
+                &sec,
+                None,
+                None,
+                None,
                 req.headers().get("X-OS-Release")?.as_deref(),
                 &format!("/internal/read?{query}"),
             )

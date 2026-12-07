@@ -2641,7 +2641,50 @@ self.openWindowMountTransport = (kind, options = {}) => {
     broadcast({ v: VERSION, type: 'event', event: 'mount-transport-open', value: { id, kind, p2p: options.p2p !== false } });
   });
 };
-const ACCOUNT_LOCAL_ONLY_ACTIONS = new Set(['status', 'switch_local_user', 'open_mounts']);
+const ACCOUNT_LOCAL_ONLY_ACTIONS = new Set(['status', 'switch_local_user', 'open_mounts', 'cloud_sign_out']);
+// Coalesce concurrent `cloud_mint_portal_auth` calls per `(pid, expectedUid)` so parallel
+// `portal_cloud_api` bursts (e.g. `loadIamOrgData`) do not self-revoke each other's freshly
+// minted service credentials mid-flight.
+const portalMintInFlight = new Map();
+const portalLastMintedToken = new Map();
+async function coalescePortalCloudMint(pid, expectedUid, forceRefresh, failedToken) {
+  const key = `${pid}:${expectedUid ?? ''}`;
+  while (portalMintInFlight.has(key)) {
+    const res = await portalMintInFlight.get(key);
+    if (!forceRefresh) return res;
+    if (res?.ok === true && res.token && res.token !== failedToken) return res;
+  }
+  if (forceRefresh) {
+    const latest = portalLastMintedToken.get(key);
+    if (latest && latest !== failedToken) {
+      forceRefresh = false;
+    }
+  }
+  const run = (async () => {
+    const raw = await kernel.cloud_mint_portal_auth(
+      'cloud_control',
+      pid >>> 0,
+      expectedUid !== null ? expectedUid >>> 0 : undefined,
+      undefined,
+      forceRefresh,
+    );
+    const parsed = JSON.parse(raw);
+    if (parsed?.ok === true && typeof parsed.token === 'string' && parsed.token) {
+      portalLastMintedToken.set(key, parsed.token);
+    } else {
+      portalLastMintedToken.delete(key);
+    }
+    return parsed;
+  })();
+  portalMintInFlight.set(key, run);
+  try {
+    return await run;
+  } finally {
+    if (portalMintInFlight.get(key) === run) {
+      portalMintInFlight.delete(key);
+    }
+  }
+}
 function accountActionRequiresCloudAccess(action) {
   const name = action?.action;
   if (ACCOUNT_LOCAL_ONLY_ACTIONS.has(name)) return false;
@@ -4769,18 +4812,17 @@ async function dispatch(message, host, tab, internal = false) {
         return { tooLarge: false, text: raw };
       };
       try {
+        let failedToken = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           if (!currentPortal(portal)) {
             return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
           }
-          const mintRaw = await kernel.cloud_mint_portal_auth(
-            'cloud_control',
+          const minted = await coalescePortalCloudMint(
             portal.pid >>> 0,
-            expectedUid !== null ? expectedUid >>> 0 : undefined,
-            undefined,
+            expectedUid,
             attempt > 0,
+            failedToken,
           );
-          const minted = JSON.parse(mintRaw);
           if (!minted || minted.ok !== true) {
             const st = Number.isInteger(minted?.status) ? minted.status : 403;
             return {
@@ -4846,7 +4888,13 @@ async function dispatch(message, host, tab, internal = false) {
               outBody = JSON.stringify({ error: read.text.slice(0, 512) || `HTTP ${httpStatus}` });
             }
           }
-          if (attempt === 0 && httpStatus === 401 && parsedErr && /policy epoch is stale/i.test(parsedErr)) {
+          if (
+            attempt === 0
+            && httpStatus === 401
+            && parsedErr
+            && /policy epoch is stale|invalid or expired service credential/i.test(parsedErr)
+          ) {
+            failedToken = minted.token;
             continue;
           }
           return { http_status: httpStatus, body_json: outBody };
@@ -5314,6 +5362,7 @@ const isConcurrentCall = type => (
     'boot_vfs', 'boot_status', 'flush_root', 'flush_pending_cloud_revocations',
     'system_power_action',
     'revoke_cloud_tokens_only',
+    'portal_cloud_api',
     'overlay_webrtc_port', 'overlay_debug_state',
     'set_active_session',
     'list_mounts', 'take_local_exec_bytes', 'release_exec_ticket',

@@ -23,6 +23,275 @@ use worker::*;
 const MAX_WS_PAYLOAD_BYTES: usize = 64 * 1024;
 const MAX_CHANNEL_NAME_JSON_BYTES: usize = 64 * 1024;
 const CHANNEL_TAG_PREFIX: &str = "ch:";
+/// Synthetic `AuthorizedSysroot.ns` prefix marking strictly read-only, single-room `present` deck
+/// routing from primary `AUTHORITY("filesystem")` to a host's secondary `cloudfs` DO.
+pub(crate) const PRESENT_DECK_NS_PREFIX: &str = "present-deck:";
+/// Supplementary GID matching `present.rs` `"authenticated"` POSIX ACL grants.
+const CLOUD_USERS_GID: u32 = 100;
+
+/// Match strictly `/srv/present/<room>`, `/srv/present/<room>/deck.pdf`, or
+/// `/srv/present/<room>/deck.slides.md` for a valid channel name `<room>`.
+pub(crate) fn parse_present_deck_path(path: &str) -> Option<(&str, Option<&str>)> {
+    let rest = path.strip_prefix("/srv/present/")?;
+    if rest.is_empty() || rest.contains("..") || rest.contains('\\') || rest.ends_with('/') {
+        return None;
+    }
+    match rest.split_once('/') {
+        None => valid_channel_name(rest).then_some((rest, None)),
+        Some((room, file)) => {
+            if valid_channel_name(room) && matches!(file, "deck.pdf" | "deck.slides.md") {
+                Some((room, Some(file)))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn read_bound_deck_meta(meta_json: &str) -> Option<(String, u64)> {
+    let val: Value = serde_json::from_str(meta_json).ok()?;
+    let obj = val.as_object()?;
+    let sr = obj.get("deck_sysroot")?.as_str()?.trim();
+    let claim_gen = obj.get("deck_generation")?.as_u64()?;
+    if sr.is_empty() || sr == abi::sysroot::DEFAULT_SYSROOT_ID || claim_gen == 0 {
+        return None;
+    }
+    Some((sr.to_owned(), claim_gen))
+}
+
+/// Strip untrusted server-managed deck binding fields (`deck_generation`, `deck_do_name`) and,
+/// when a `kind == "present"` channel specifies `meta.deck_sysroot`, verify write authorization
+/// on the active `cloudfs` claim and stamp the server-authoritative `deck_generation`.
+fn sanitize_and_bind_channel_meta(
+    db: &Db,
+    kind: &str,
+    is_owner: bool,
+    existing_meta_json: Option<&str>,
+    mut meta: Value,
+    creds: &ReqCreds,
+) -> std::result::Result<String, Reply> {
+    if let Some(obj) = meta.as_object_mut() {
+        obj.remove("deck_generation");
+        obj.remove("deck_do_name");
+        if kind != "present" {
+            obj.remove("deck_sysroot");
+        } else {
+            let prev_binding = existing_meta_json.and_then(read_bound_deck_meta);
+            match obj.get("deck_sysroot").cloned() {
+                None => {
+                    // Non-owner co-writers cannot clear or alter the owner's server-bound deck claim.
+                    if existing_meta_json.is_some()
+                        && !is_owner
+                        && let Some((prev_sr, prev_gen)) = prev_binding
+                    {
+                        obj.insert("deck_sysroot".into(), json!(prev_sr));
+                        obj.insert("deck_generation".into(), json!(prev_gen));
+                    }
+                }
+                Some(Value::Null) => {
+                    if existing_meta_json.is_some() && !is_owner && prev_binding.is_some() {
+                        return Err(Reply::error(
+                            "Only the channel owner may change deck_sysroot",
+                            403,
+                        ));
+                    }
+                    obj.remove("deck_sysroot");
+                }
+                Some(Value::String(raw_sr)) => {
+                    let sr_trimmed = raw_sr.trim();
+                    if existing_meta_json.is_some() && !is_owner {
+                        if let Some((prev_sr, prev_gen)) = prev_binding
+                            && prev_sr == sr_trimmed
+                        {
+                            obj.insert("deck_sysroot".into(), json!(prev_sr));
+                            obj.insert("deck_generation".into(), json!(prev_gen));
+                        } else {
+                            return Err(Reply::error(
+                                "Only the channel owner may change deck_sysroot",
+                                403,
+                            ));
+                        }
+                    } else {
+                        let valid_sr =
+                            match crate::cloudfs_claims::validate_explicit_sysroot(Some(sr_trimmed))
+                            {
+                                Ok(id) => id,
+                                Err((status, _, msg)) => return Err(Reply::error(msg, status)),
+                            };
+                        let grant = crate::tenancy::authorize_sysroot(
+                            db,
+                            valid_sr,
+                            creds.proc_token.as_deref(),
+                            creds.instance.as_deref(),
+                            creds.key.as_deref(),
+                            creds.guest_key.as_deref(),
+                        )
+                        .map_err(|e| {
+                            let status = if e == abi::Errno::ENOENT { 404 } else { 403 };
+                            Reply::error("Permission denied for deck_sysroot", status)
+                        })?;
+                        if grant.read_only {
+                            return Err(Reply::error(
+                                "Write access is required to bind deck_sysroot",
+                                403,
+                            ));
+                        }
+                        let Some(claim) = crate::cloudfs_claims::lookup_active_claim(db, valid_sr)
+                        else {
+                            return Err(Reply::error(
+                                "Active cloudfs claim not found for deck_sysroot",
+                                404,
+                            ));
+                        };
+                        if claim.generation == 0 {
+                            return Err(Reply::error(
+                                "Invalid cloudfs claim generation for deck_sysroot",
+                                409,
+                            ));
+                        }
+                        obj.insert("deck_sysroot".into(), json!(claim.id));
+                        obj.insert("deck_generation".into(), json!(claim.generation));
+                    }
+                }
+                Some(_) => {
+                    return Err(Reply::error("Invalid deck_sysroot", 400));
+                }
+            }
+        }
+    }
+    let s = meta.to_string();
+    if !within_channel_json_cap(s.len()) {
+        return Err(Reply::error("Channel payload exceeds 64 KiB limit", 413));
+    }
+    Ok(s)
+}
+
+/// Authorize a strictly read-only secondary `cloudfs` DO lookup for a `/srv/present/<room>` deck
+/// path registered on an active `kind == "present"` channel.
+///
+/// Returns:
+/// - `Ok(None)` when `req_path` is not a present deck path, no matching active `present` channel
+///   with a server-bound `(deck_sysroot, deck_generation)` exists, or the bound claim was deleted
+///   or recreated at a newer monotonic generation (`1 -> 2`).
+/// - `Err(Errno::EACCES)` when the caller lacks channel read access (`private` / `authenticated`).
+/// - `Ok(Some((AuthorizedSysroot, claim_generation)))` pinned strictly read-only to
+///   `ns = "present-deck:<room>"` with zero cross-tenant root escalation.
+fn authorize_present_deck_read(
+    db: &Db,
+    req_path: &str,
+    creds: &ReqCreds,
+) -> std::result::Result<Option<(crate::tenancy::AuthorizedSysroot, u64)>, abi::Errno> {
+    if db.meta("sysroot_id").is_some() {
+        return Err(abi::Errno::EACCES);
+    }
+    let Some((room, _)) = parse_present_deck_path(req_path) else {
+        return Ok(None);
+    };
+    let Some(ch) = get_channel(db, room) else {
+        return Ok(None);
+    };
+    if ch.kind != "present" {
+        return Ok(None);
+    }
+    let Some((sr_id, bound_gen)) = read_bound_deck_meta(&ch.meta_json) else {
+        return Ok(None);
+    };
+    let Some(caller) = resolve_caller(db, creds) else {
+        return Err(abi::Errno::EACCES);
+    };
+    if !can_read(db, &ch, &caller) {
+        return Err(abi::Errno::EACCES);
+    }
+    let Some(claim) = crate::cloudfs_claims::lookup_active_claim(db, &sr_id) else {
+        return Ok(None);
+    };
+    if claim.generation != bound_gen {
+        return Ok(None);
+    }
+    #[derive(Deserialize)]
+    struct SrRow {
+        generation: String,
+        do_name: Option<String>,
+    }
+    let Some(sr) = db
+        .rows::<SrRow>(
+            "SELECT generation, do_name FROM sysroots \
+             WHERE id = ? AND backing = 'cloudfs' AND state = 'ready'",
+            vec![text(&sr_id)],
+        )
+        .pop()
+    else {
+        return Ok(None);
+    };
+    let Some(do_name) = sr.do_name.filter(|d| d == &claim.do_name) else {
+        return Ok(None);
+    };
+    let (uid, gid, groups) = if caller.guest {
+        (GUEST, GUEST, vec![GUEST])
+    } else if let Ok(member_grant) = crate::tenancy::authorize_sysroot(
+        db,
+        &sr_id,
+        creds.proc_token.as_deref(),
+        creds.instance.as_deref(),
+        creds.key.as_deref(),
+        creds.guest_key.as_deref(),
+    ) {
+        let mut g = member_grant.groups;
+        if !g.contains(&CLOUD_USERS_GID) {
+            g.push(CLOUD_USERS_GID);
+        }
+        (member_grant.uid, member_grant.gid, g)
+    } else if caller.uid == 0 && caller.uid != ch.owner_uid && !is_db_writer(db, &ch.name, 0) {
+        // Never leak POSIX uid 0 bypass onto another user's secondary `cloudfs` DO.
+        (GUEST, GUEST, vec![GUEST, CLOUD_USERS_GID])
+    } else {
+        (caller.uid, caller.uid, vec![caller.uid, CLOUD_USERS_GID])
+    };
+    Ok(Some((
+        crate::tenancy::AuthorizedSysroot {
+            sysroot_id: claim.id,
+            generation: sr.generation,
+            do_name,
+            read_only: true,
+            root_squashed: true,
+            credential: None,
+            uid,
+            gid,
+            groups,
+            ns: format!("{PRESENT_DECK_NS_PREFIX}{room}"),
+        },
+        claim.generation,
+    )))
+}
+
+/// Primary-DO internal endpoint (`POST /internal/present/authorize-deck`) invoked by Worker edge
+/// read handlers (`files::read` and `files::srv_read`) for `/srv/present/<room>[/deck.*]`.
+pub(crate) async fn handle_internal_authorize_present_deck(
+    req: &mut Request,
+    state: &State,
+) -> Result<Response> {
+    #[derive(Deserialize)]
+    struct DeckAuthReq {
+        path: String,
+    }
+    let Ok(body) = req.json::<DeckAuthReq>().await else {
+        return Reply::error("Invalid present deck auth request", 400).response();
+    };
+    let creds = ReqCreds::from_request(req)?;
+    let res = transact(state, move |db| {
+        (authorize_present_deck_read(db, &body.path, &creds), false)
+    })?;
+    match res {
+        Ok(Some((auth, claim_gen))) => Reply::ok(json!({
+            "routed": true,
+            "auth": auth,
+            "claim_generation": claim_gen,
+        }))
+        .response(),
+        Ok(None) => Reply::ok(json!({ "routed": false })).response(),
+        Err(errno) => crate::api::errno_reply(&errno.into()).response(),
+    }
+}
 
 fn within_payload_cap(len: usize) -> bool {
     len <= MAX_WS_PAYLOAD_BYTES
@@ -622,9 +891,9 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
         if !valid_kind(&kind) {
             return Reply::error("Invalid channel kind", 400).response();
         }
-        let meta_json = body.meta.unwrap_or_else(|| json!({})).to_string();
+        let raw_meta = body.meta.unwrap_or_else(|| json!({}));
         let state_json = body.state.unwrap_or_else(|| json!({})).to_string();
-        if !within_channel_json_cap(meta_json.len()) || !within_channel_json_cap(state_json.len()) {
+        if !within_channel_json_cap(state_json.len()) {
             return Reply::error("Channel payload exceeds 64 KiB limit", 413).response();
         }
         let name_for_broadcast = body.name.clone();
@@ -648,6 +917,12 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                 let msg = format!("Channel '{ch_name}' is already owned by another account");
                 return (Err(Reply::error(&msg, 409)), false);
             }
+            let meta_json = match sanitize_and_bind_channel_meta(
+                db, &kind, true, None, raw_meta, &creds,
+            ) {
+                Ok(s) => s,
+                Err(r) => return (Err(r), false),
+            };
             let now = auth::now();
             let replaced = get_channel(db, &ch_name).is_some();
             db.run(
@@ -775,10 +1050,17 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                     ch.access = a.clone();
                 }
                 if let Some(ref m) = body.meta {
-                    let s = m.to_string();
-                    if !within_channel_json_cap(s.len()) {
-                        return (Err(Reply::error("Meta exceeds 64 KiB", 413)), false);
-                    }
+                    let s = match sanitize_and_bind_channel_meta(
+                        db,
+                        &ch.kind,
+                        is_owner,
+                        Some(&ch.meta_json),
+                        m.clone(),
+                        &creds,
+                    ) {
+                        Ok(s) => s,
+                        Err(r) => return (Err(r), false),
+                    };
                     ch.meta_json = s;
                 }
                 if let Some(ref st) = body.state {
@@ -1562,5 +1844,294 @@ mod credential_tests {
         db.run("DELETE FROM sessions", vec![]);
         assert!(!caller.auth.live(&db, 7));
         assert!(resolve_caller(&db, &req("secret", "inst")).is_none());
+    }
+
+    #[test]
+    fn present_deck_channel_binding_and_read_isolation() {
+        assert_eq!(
+            parse_present_deck_path("/srv/present/demo-1"),
+            Some(("demo-1", None))
+        );
+        assert_eq!(
+            parse_present_deck_path("/srv/present/demo-1/deck.slides.md"),
+            Some(("demo-1", Some("deck.slides.md")))
+        );
+        assert_eq!(
+            parse_present_deck_path("/srv/present/demo-1/deck.pdf"),
+            Some(("demo-1", Some("deck.pdf")))
+        );
+        for bad in [
+            "/srv",
+            "/srv/present",
+            "/srv/present/",
+            "/srv/present/demo-1/",
+            "/srv/present/demo-1/secret.txt",
+            "/srv/present/demo-1/sub/deck.pdf",
+            "/srv/present/../etc/passwd",
+            "/home/alice/deck.pdf",
+        ] {
+            assert_eq!(parse_present_deck_path(bad), None, "bad={bad}");
+        }
+
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 0, "root");
+        crate::test_sql::user(&mut db, 1001, "alice");
+        crate::test_sql::user(&mut db, 1002, "bob");
+        for (uid, key) in [(0u32, "k-root"), (1001, "k-alice"), (1002, "k-bob")] {
+            db.run(
+                "INSERT INTO sessions(key, uid, expires, sudo_until) VALUES(?, ?, ?, 0)",
+                vec![text(key), int(uid), int(now + 3600)],
+            );
+        }
+        let sr_id = "sr:personal-1001:default:live";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(sr_id);
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id,slug,display_name,created_at,is_personal,owner_uid,discoverable) \
+             VALUES('org:personal-1001','personal-1001','Alice',?,1,1001,0)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO namespaces(id,org_id,slug,display_name,created_at) \
+             VALUES('ns:personal-1001:default','org:personal-1001','default','Default',?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO org_members(org_id,uid,role,joined_at) VALUES('org:personal-1001',1001,'owner',?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,labels_json,created_by,created_at,generation,state) \
+             VALUES(?,'org:personal-1001','ns:personal-1001:default','live','Live','cloudfs',?,'{}',1001,?,'hexgen-1','ready')",
+            vec![text(sr_id), text(&do_name), int(now)],
+        );
+        crate::cloudfs_claims::allocate_or_recreate_claim(
+            &mut db,
+            "org:personal-1001",
+            "ns:personal-1001:default",
+            "live",
+            &do_name,
+            1001,
+        )
+        .unwrap();
+
+        let creds_for = |key: Option<&str>| ReqCreds {
+            key: key.map(str::to_owned),
+            guest_key: key.is_none().then(|| "guest-1".into()),
+            proc_token: None,
+            instance: None,
+        };
+        let alice = creds_for(Some("k-alice"));
+        let bob = creds_for(Some("k-bob"));
+        let root = creds_for(Some("k-root"));
+        let guest = creds_for(None);
+
+        // Cross-tenant spoofing (Bob and unmembered root uid==0) rejected 403.
+        for attacker in [&bob, &root] {
+            let err = sanitize_and_bind_channel_meta(
+                &db,
+                "present",
+                true,
+                None,
+                json!({ "deck_sysroot": sr_id, "deck_generation": 99, "deck_do_name": "sysroot:evil" }),
+                attacker,
+            )
+            .unwrap_err();
+            assert_eq!(err.status, 403);
+        }
+
+        // Retired default sysroot rejected 403.
+        let def_err = sanitize_and_bind_channel_meta(
+            &db,
+            "present",
+            true,
+            None,
+            json!({ "deck_sysroot": abi::sysroot::DEFAULT_SYSROOT_ID }),
+            &alice,
+        )
+        .unwrap_err();
+        assert_eq!(def_err.status, 403);
+
+        // Owner binds cleanly; forged `deck_generation` & `deck_do_name` are stripped/overwritten.
+        let bound_str = sanitize_and_bind_channel_meta(
+            &db,
+            "present",
+            true,
+            None,
+            json!({
+                "title": "Demo",
+                "deck": "/srv/present/talk/deck.pdf",
+                "deck_sysroot": sr_id,
+                "deck_generation": 999,
+                "deck_do_name": "filesystem",
+            }),
+            &alice,
+        )
+        .unwrap();
+        let bound_val: Value = serde_json::from_str(&bound_str).unwrap();
+        assert_eq!(bound_val["deck_sysroot"], sr_id);
+        assert_eq!(bound_val["deck_generation"], 1);
+        assert!(bound_val.get("deck_do_name").is_none());
+
+        // Non-owner co-writer PATCH cannot repoint or clear `deck_sysroot`.
+        assert_eq!(
+            sanitize_and_bind_channel_meta(
+                &db,
+                "present",
+                false,
+                Some(&bound_str),
+                json!({ "deck_sysroot": "sr:personal-1002:default:other" }),
+                &bob,
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            sanitize_and_bind_channel_meta(
+                &db,
+                "present",
+                false,
+                Some(&bound_str),
+                json!({ "deck_sysroot": Value::Null }),
+                &bob,
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        // Non-owner PATCH omitting `deck_sysroot` preserves existing server-bound binding.
+        let preserved: Value = serde_json::from_str(
+            &sanitize_and_bind_channel_meta(
+                &db,
+                "present",
+                false,
+                Some(&bound_str),
+                json!({ "title": "Updated" }),
+                &bob,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(preserved["deck_sysroot"], sr_id);
+        assert_eq!(preserved["deck_generation"], 1);
+
+        // Non-present channels strip deck binding metadata.
+        let chat_meta: Value = serde_json::from_str(
+            &sanitize_and_bind_channel_meta(
+                &db,
+                "chat",
+                true,
+                None,
+                json!({ "deck_sysroot": sr_id, "deck_generation": 1, "deck_do_name": "x" }),
+                &alice,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(chat_meta.get("deck_sysroot").is_none());
+        assert!(chat_meta.get("deck_generation").is_none());
+        assert!(chat_meta.get("deck_do_name").is_none());
+
+        // Create ws_channels tables in the unit-test authority DB (production `db::create` calls `ws_channels::schema`).
+        db.run(
+            "CREATE TABLE IF NOT EXISTS ws_channels (\
+             name TEXT PRIMARY KEY, owner_uid INTEGER NOT NULL, owner_name TEXT NOT NULL, \
+             access TEXT NOT NULL, kind TEXT NOT NULL, meta_json TEXT NOT NULL, \
+             state_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+            vec![],
+        );
+        db.run(
+            "CREATE TABLE IF NOT EXISTS ws_channel_writers (\
+             channel TEXT NOT NULL, uid INTEGER NOT NULL, username TEXT NOT NULL, \
+             PRIMARY KEY (channel, uid))",
+            vec![],
+        );
+        // Insert active `public` present channel.
+        db.run(
+            "INSERT INTO ws_channels(name,owner_uid,owner_name,access,kind,meta_json,state_json,created_at,updated_at) \
+             VALUES('talk',1001,'alice','public','present',?,'{}',?,?)",
+            vec![text(&bound_str), int(now), int(now)],
+        );
+        // Guest reads public deck strictly read-only with single-room namespace.
+        let (g_auth, g_gen) =
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &guest)
+                .unwrap()
+                .unwrap();
+        assert!(g_auth.read_only && g_auth.credential.is_none());
+        assert_eq!(g_auth.uid, GUEST);
+        assert_eq!(g_auth.sysroot_id, sr_id);
+        assert_eq!(g_auth.generation, "hexgen-1");
+        assert_eq!(g_auth.ns, "present-deck:talk");
+        assert_eq!(g_gen, 1);
+
+        // Unmembered `root` (uid==0) reading public deck is squashed to GUEST (no uid 0 bypass).
+        let (r_auth, _) =
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &root)
+                .unwrap()
+                .unwrap();
+        assert_eq!(r_auth.uid, GUEST);
+        assert!(r_auth.groups.contains(&CLOUD_USERS_GID));
+
+        // Non-deck sibling path never routes to secondary DO.
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/talk/notes.txt", &guest)
+                .unwrap()
+                .is_none()
+        );
+
+        // `authenticated` blocks guest with EACCES, allows signed-in Bob with CLOUD_USERS_GID.
+        db.run("UPDATE ws_channels SET access='authenticated' WHERE name='talk'", vec![]);
+        assert_eq!(
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.slides.md", &guest)
+                .unwrap_err(),
+            abi::Errno::EACCES
+        );
+        let (b_auth, _) =
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.slides.md", &bob)
+                .unwrap()
+                .unwrap();
+        assert!(b_auth.read_only && b_auth.uid == 1002 && b_auth.groups.contains(&CLOUD_USERS_GID));
+
+        // `private` blocks guest, Bob, and unmembered root with EACCES.
+        db.run("UPDATE ws_channels SET access='private' WHERE name='talk'", vec![]);
+        for denied in [&guest, &bob, &root] {
+            assert_eq!(
+                authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", denied).unwrap_err(),
+                abi::Errno::EACCES
+            );
+        }
+
+        // Retiring and recreating the claim (`gen 1 -> 2`) invalidates old channel binding.
+        db.run("UPDATE ws_channels SET access='public' WHERE name='talk'", vec![]);
+        crate::cloudfs_claims::retire_claim(&mut db, sr_id, now + 1).unwrap();
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &guest)
+                .unwrap()
+                .is_none()
+        );
+        let c2 = crate::cloudfs_claims::allocate_or_recreate_claim(
+            &mut db,
+            "org:personal-1001",
+            "ns:personal-1001:default",
+            "live",
+            &do_name,
+            1001,
+        )
+        .unwrap();
+        assert_eq!(c2.generation, 2);
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &guest)
+                .unwrap()
+                .is_none()
+        );
+
+        // Channel delete immediately stops routing.
+        db.run("DELETE FROM ws_channels WHERE name='talk'", vec![]);
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &guest)
+                .unwrap()
+                .is_none()
+        );
     }
 }

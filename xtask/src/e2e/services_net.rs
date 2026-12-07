@@ -4397,17 +4397,75 @@ fn svc_archive_sound(ctx: &SuiteContext<'_>) -> Result<()> {
                 POLL,
                 r#"/● \d\d:\d\d/.test(document.querySelector('#screen')?.innerText || '')"#,
             )?;
-            let mnt_recording = format!("/mnt/cloud{recording}");
+            let voice_origin = reg_client.origin();
+            let stat_hdrs = [
+                ("Origin", voice_origin.as_str()),
+                voice_hdrs[0],
+                voice_hdrs[1],
+            ];
+            let stat_voice_rec = |client: &mut HttpClient| -> Result<Option<Value>> {
+                let r = client.post_json(
+                    "/api/sys",
+                    &stat_hdrs,
+                    &json!({ "calls": [{ "stat": { "path": &recording } }] }),
+                )?;
+                if !r.ok() {
+                    return Ok(None);
+                }
+                let body: Value = r.json()?;
+                Ok(body
+                    .get("results")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|item| item.get("ok"))
+                    .cloned())
+            };
+            let check_stream_alive = || -> Result<()> {
+                if terminal_prompt_seq(&term)? > seq {
+                    let scr = term
+                        .evaluate("document.querySelector('#screen')?.innerText || ''")
+                        .ok()
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_default();
+                    return Err(CdpError::Message(format!(
+                        "stream talk.weba exited before recording grew:\n{scr}"
+                    )));
+                }
+                Ok(())
+            };
+            poll_until(
+                Duration::from_secs(15),
+                Duration::from_millis(250),
+                "recording=true on talk.weba",
+                || {
+                    check_stream_alive()?;
+                    let st = stat_voice_rec(&mut reg_client)?;
+                    Ok(st
+                        .as_ref()
+                        .is_some_and(|s| s["writing"]["recording"] == true)
+                        .then_some(()))
+                },
+            )?;
             let grown = poll_until(
-                Duration::from_secs(45),
+                Duration::from_secs(75),
                 Duration::from_millis(500),
                 "talk.weba size > 0",
                 || {
-                    let st = exec_cmd(&mic_page, &["/usr/bin/stat", "-c", "%s", &mnt_recording], ExecOpts::default())?;
-                    let size = st.stdout.trim().parse::<u64>().unwrap_or(0);
-                    Ok((st.status == 0 && size > 0).then_some(size))
+                    check_stream_alive()?;
+                    let st = stat_voice_rec(&mut reg_client)?;
+                    let size = st.as_ref().and_then(|s| s["size"].as_u64()).unwrap_or(0);
+                    Ok((size > 0).then_some(size))
                 },
-            )?;
+            )
+            .map_err(|e| {
+                let scr = term
+                    .evaluate("document.querySelector('#screen')?.innerText || ''")
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let st = stat_voice_rec(&mut reg_client).ok().flatten();
+                CdpError::Message(format!("{e}\nlast stat: {st:?}\nterminal:\n{scr}"))
+            })?;
 
             // Let more audio accrue, then Ctrl+C to finalize!
             thread::sleep(Duration::from_secs(2));

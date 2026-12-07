@@ -478,6 +478,7 @@ impl DurableObject for OsAuthority {
             return api::errno_reply(&abi::Errno::EACCES.into()).response();
         }
         self.ready(secondary_sysroot.as_deref()).await?;
+        let is_secondary = secondary_sysroot.is_some();
         if let Some(id) = secondary_sysroot {
             let deleting = req.path() == "/internal/sysroot-purge" && req.method() == Method::Post;
             let header_claim_gen = crate::cloudfs_claims::parse_internal_claim_generation(&req)?;
@@ -561,6 +562,16 @@ impl DurableObject for OsAuthority {
                 self.state.storage().set_alarm(1000).await?;
                 return Response::ok("");
             }
+        }
+        if req.path() == "/internal/present/authorize-deck" && req.method() == Method::Post {
+            if is_secondary {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            return crate::ws_channels::handle_internal_authorize_present_deck(
+                &mut req,
+                &self.state,
+            )
+            .await;
         }
         if req.path() == "/internal/cloud/authorize-sysroot" && req.method() == Method::Post {
             return crate::cloudfs_claims::handle_internal_authorize_sysroot(

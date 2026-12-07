@@ -748,8 +748,8 @@ pub(crate) async fn mint_for_service(
                 {
                     Err(Errno::EACCES)
                 }
-                Some((host, _, cur_id, cur_cg, _)) => {
-                    match s.table.set_cred(&host, pid, cur_id, Some(rem.clone())) {
+                Some((host, _, _, cur_cg, _)) => {
+                    match s.table.bind_minted_remote(&host, pid, rem.clone()) {
                         Ok(displaced) => Ok((
                             displaced,
                             cur_cg.clone(),

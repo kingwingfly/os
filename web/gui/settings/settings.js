@@ -99,6 +99,8 @@
   let iamActiveTab = 'members';
   let iamLoadedOrg = null;
   let iamLoading = false;
+  let iamLoadingOrg = null;
+  let iamLoadSeq = 0;
   let iamData = {
     epoch: 1,
     members: [],
@@ -1064,7 +1066,9 @@
 
   async function loadIamOrgData(orgSlug) {
     if (!orgSlug) return;
+    const reqSeq = ++iamLoadSeq;
     iamLoading = true;
+    iamLoadingOrg = orgSlug;
     try {
       const ctx = effectiveCloudContext(state?.cloud);
       const activeOrg = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === orgSlug) : null;
@@ -1093,6 +1097,9 @@
         safeCloudGet(`/api/cloud/orgs/${encOrg}/publisher-keys`),
         safeCloudGet(`/api/cloud/trust/publisher-pins?scope_org=${encOrg}`),
       ]);
+      if (iamOrgSlug !== orgSlug || iamLoadSeq !== reqSeq) {
+        return;
+      }
       const errors = {
         members: readRespError(mR, 'members'),
         inboxInvites: readRespError(inboxR, 'invitations'),
@@ -1139,9 +1146,17 @@
       populateIamDatalists(ctx, org);
       renderIamData();
     } catch (err) {
-      showToast('error', err?.message || 'Failed loading Cloud IAM data');
+      if (iamOrgSlug === orgSlug && iamLoadSeq === reqSeq) {
+        showToast('error', err?.message || 'Failed loading Cloud IAM data');
+      }
     } finally {
-      iamLoading = false;
+      if (iamLoadSeq === reqSeq) {
+        iamLoading = false;
+        iamLoadingOrg = null;
+        if (state?.section === 'iam' && iamOrgSlug && iamOrgSlug !== orgSlug && iamLoadedOrg !== iamOrgSlug) {
+          void loadIamOrgData(iamOrgSlug);
+        }
+      }
     }
   }
 
@@ -3143,7 +3158,9 @@
       iamLoadedOrg = null;
       syncIamScopeInputs(currentIamResourceId(), true);
       renderIamSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in));
-      loadIamOrgData(iamOrgSlug);
+      if (iamOrgSlug && iamLoadingOrg !== iamOrgSlug) {
+        void loadIamOrgData(iamOrgSlug);
+      }
     } else if (e.target.matches('[data-iam-ns]')) {
       iamNsSlug = e.target.value;
       iamSrSlug = '';

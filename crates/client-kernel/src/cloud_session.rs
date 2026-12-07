@@ -5748,7 +5748,7 @@ impl Kernel {
                         .proc(pid)
                         .and_then(|p| p.cred.remote.as_ref().map(|r| r.token.clone()));
                     if let Some(tok) = prev_tok {
-                        st.table.drop_revoked_remote_token(&tok);
+                        let _ = st.table.clear_remote_for_refresh(pid, &tok);
                         if !st.pending_revocations.contains(&tok) {
                             st.pending_revocations.push(tok);
                         }

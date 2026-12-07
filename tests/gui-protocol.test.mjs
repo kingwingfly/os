@@ -1352,6 +1352,9 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
   assert.ok(clientSrc.includes("reqHeaders['X-OS-Expected-Uid'] = String(expectedUid)"));
   assert.ok(clientSrc.includes("credentials: 'same-origin'") && clientSrc.includes("redirect: 'error'"));
   assert.ok(clientSrc.includes('accountActionRequiresCloudAccess(action) && !portal.cloudAccess'));
+  assert.ok(clientSrc.includes("'cloud_sign_out'"), 'cloud_sign_out remains allowed after token revocation');
+  assert.ok(clientSrc.includes("'portal_cloud_api'"), 'portal_cloud_api must be marked concurrent');
+  assert.ok(clientSrc.includes('coalescePortalCloudMint'), 'portal_cloud_api must coalesce concurrent auth mints');
   assert.ok(settingsBinRs.includes('SaKeyProbeStart') && settingsBinRs.includes('initial_expected_uid'));
   // H22: monotonic inviteScopeEpoch rejects late in-flight invite-link responses & org create clears token.
   assert.ok(settingsJs.includes('let inviteScopeEpoch = 0;'));

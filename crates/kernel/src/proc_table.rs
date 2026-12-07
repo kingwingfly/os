@@ -523,6 +523,19 @@ impl LocalProcessTable {
         }
     }
 
+    /// Clear `pid`'s cached remote token so a stale policy epoch or expired credential can be
+    /// re-minted in place WITHOUT attenuating `proc.cred.cloud_access` or `allowed_remote_scope`.
+    /// Returns `true` if `token` was cleared from `pid`.
+    pub fn clear_remote_for_refresh(&mut self, pid: u32, token: &str) -> bool {
+        if let Some(p) = self.procs.get_mut(&pid)
+            && p.cred.remote.as_ref().is_some_and(|r| r.token == token)
+        {
+            p.cred.remote = None;
+            return true;
+        }
+        false
+    }
+
     fn pid_in_use(&self, candidate: u32) -> bool {
         self.procs.contains_key(&candidate)
             || self
@@ -1888,6 +1901,50 @@ impl LocalProcessTable {
         explicit_remote: Option<RemoteCredRef>,
     ) -> Result<Vec<String>, Error> {
         self.set_cred_inner(caller_host, pid, identity, explicit_remote, true)
+    }
+
+    /// Bind a newly minted remote service credential onto `pid` WITHOUT mutating local identity
+    /// or poisoning `proc.cred.cloud_access` when the Cloud session has `cloud_fs: false` (e.g.
+    /// `CloudControl` / `Volumes` portal tokens carry `rem.cloud_access == false` while the
+    /// process itself retains its cloud portal capability `proc.cred.cloud_access == true`).
+    ///
+    /// Monotonicity is preserved strictly: a process with `cloud_access == false` can never gain
+    /// `cloud_access == true` or bind a remote credential with `rem.cloud_access == true`, and
+    /// `rem.scope` must fit within `allowed_remote_scope`.
+    pub fn bind_minted_remote(
+        &mut self,
+        caller_host: &str,
+        pid: u32,
+        rem: RemoteCredRef,
+    ) -> Result<Vec<String>, Error> {
+        let dropped_token = {
+            let proc = self.procs.get_mut(&pid).ok_or(Errno::ESRCH)?;
+            if proc.owner_host != caller_host || proc.state == ProcState::Zombie {
+                return Err(Errno::ESRCH.into());
+            }
+            let prev_cloud_access = proc.cred.cloud_access;
+            if (rem.cloud_access && !prev_cloud_access)
+                || proc
+                    .cred
+                    .allowed_remote_scope
+                    .as_ref()
+                    .is_some_and(|cap| !cap.contains(&rem.scope))
+            {
+                return Err(Errno::EPERM.into());
+            }
+            let old_token = proc.cred.remote.as_ref().map(|r| r.token.clone());
+            proc.cred.remote = Some(rem);
+            old_token.filter(|old| {
+                proc.cred.remote.as_ref().map(|r| r.token.as_str()) != Some(old.as_str())
+            })
+        };
+        let mut revoked = Vec::new();
+        if let Some(tok) = dropped_token
+            && !self.token_has_live_holder(&tok)
+        {
+            revoked.push(tok);
+        }
+        Ok(revoked)
     }
 
     fn set_cred_inner(
@@ -3704,5 +3761,93 @@ mod tests {
                 .unwrap()
                 .has_overlay()
         );
+    }
+
+    #[test]
+    fn bind_minted_remote_and_refresh_preserve_cloud_access_monotonically() {
+        let mut t = table_with_init();
+        t.boot_init("host-a", 1).unwrap();
+        let mut settings_cred = LocalCred::local_only(id(1000), 0o022);
+        settings_cred.cloud_access = true;
+        let p = t
+            .spawn(
+                SpawnSpec::new("/usr/bin/settings", settings_cred, "host-a"),
+                10,
+            )
+            .unwrap();
+        assert!(t.proc(p.pid).unwrap().cred.cloud_access);
+
+        // Minting a CloudControl token with `cloud_fs: false` (`rem.cloud_access == false`)
+        // must NOT poison `proc.cred.cloud_access` to `false`.
+        let ctrl_tok = RemoteCredRef {
+            token: "tok-ctrl-1".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "inst-1".into(),
+            lineage: "lin-1".into(),
+            cloud_access: false,
+            scope: RemoteScope::default(),
+        };
+        assert!(t.bind_minted_remote("host-a", p.pid, ctrl_tok).unwrap().is_empty());
+        let p_ref = t.proc(p.pid).unwrap();
+        assert!(p_ref.cred.cloud_access);
+        assert!(!p_ref.cred.remote.as_ref().unwrap().cloud_access);
+
+        // Refresh clears the stale token in place without flipping `cloud_access` to `false`.
+        assert!(!t.clear_remote_for_refresh(p.pid, "wrong-tok"));
+        assert!(t.clear_remote_for_refresh(p.pid, "tok-ctrl-1"));
+        assert!(t.proc(p.pid).unwrap().cred.cloud_access);
+        assert!(t.proc(p.pid).unwrap().cred.remote.is_none());
+
+        // Replacing a live token returns the displaced token for server revocation.
+        let tok2 = RemoteCredRef {
+            token: "tok-ctrl-2".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "inst-1".into(),
+            lineage: "lin-1".into(),
+            cloud_access: false,
+            scope: RemoteScope::default(),
+        };
+        let tok3 = RemoteCredRef {
+            token: "tok-ctrl-3".into(),
+            ..tok2.clone()
+        };
+        assert!(t.bind_minted_remote("host-a", p.pid, tok2).unwrap().is_empty());
+        assert_eq!(
+            t.bind_minted_remote("host-a", p.pid, tok3).unwrap(),
+            vec!["tok-ctrl-2".to_string()]
+        );
+
+        // Attenuated process (`cloud_access: false`) can NEVER escalate via `bind_minted_remote`.
+        let atten = t
+            .spawn(
+                SpawnSpec::new(
+                    "/usr/bin/worker",
+                    LocalCred::local_only(id(1000), 0o022),
+                    "host-a",
+                ),
+                11,
+            )
+            .unwrap();
+        let fs_tok = RemoteCredRef {
+            token: "tok-fs".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "inst-1".into(),
+            lineage: "lin-1".into(),
+            cloud_access: true,
+            scope: RemoteScope::full(),
+        };
+        assert_eq!(
+            t.bind_minted_remote("host-a", atten.pid, fs_tok)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert!(!t.proc(atten.pid).unwrap().cred.cloud_access);
     }
 }

@@ -9135,6 +9135,12 @@ fn validate_non_at_call_paths(call: &Call) -> std::result::Result<(), abi::Error
     }
 }
 
+enum PageForward {
+    Local,
+    Server,
+    Delegated(AuthorityPageFd),
+}
+
 impl Kernel {
     /// Execute a list of `abi::Call`s on `pid` (either a live process in `proc_sys` or a scoped
     /// page caller in `vfs_sys`).
@@ -9148,7 +9154,7 @@ impl Kernel {
         call: &mut Call,
         refs: &[Option<u32>],
         aliases: &mut Vec<u32>,
-    ) -> vfs::Result<bool> {
+    ) -> vfs::Result<PageForward> {
         let rt = self.vfs_rt.borrow();
         let session = rt.page_session(sid).ok_or(Errno::EBADF)?;
         let table = vfs.process_fds(pid)?;
@@ -9199,7 +9205,12 @@ impl Kernel {
             Call::Fstatfs { fd } | Call::Setns { fd, .. } | Call::Fchdir { fd } => {
                 let n = parse_fd_ref(*fd, refs)?;
                 if n < CLIENT_PAGE_FD_BASE {
-                    return Ok(true);
+                    return Ok(session
+                        .delegated_uploads
+                        .get(&n)
+                        .map_or(PageForward::Server, |(r, _)| {
+                            PageForward::Delegated(r.clone())
+                        }));
                 }
                 *fd = FdRef::Fd(bind(n)?);
             }
@@ -9216,21 +9227,26 @@ impl Kernel {
             | Call::Readlink { path: p }
             | Call::Access { path: p, .. }
             | Call::Open { path: p, .. } => p,
-            _ => return Ok(false),
+            _ => return Ok(PageForward::Local),
         };
         if let Some((prefix, n)) = path.rsplit_once('/')
             && matches!(prefix, "/proc/self/fdinfo" | "/proc/self/fd")
             && let Ok(n) = n.parse::<u32>()
         {
             if n < CLIENT_PAGE_FD_BASE {
-                return Ok(true);
+                return Ok(session
+                    .delegated_uploads
+                    .get(&n)
+                    .map_or(PageForward::Server, |(r, _)| {
+                        PageForward::Delegated(r.clone())
+                    }));
             }
             if prefix.ends_with("fdinfo") || !direct_link {
                 let kfd = bind(n).map_err(|_| Errno::ENOENT)?;
                 *path = format!("{prefix}/{kfd}");
             }
         }
-        Ok(false)
+        Ok(PageForward::Local)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9252,7 +9268,7 @@ impl Kernel {
         for mut call in calls {
             crate::cloudfs::clear_last_page_error();
             let mut aliases = Vec::new();
-            let bound = page_session_id.map_or(Ok(false), |sid| {
+            let bound = page_session_id.map_or(Ok(PageForward::Local), |sid| {
                 self.bind_page_descriptors(vfs, pid, sid, &mut call, &fd_refs, &mut aliases)
             });
 
@@ -9291,21 +9307,26 @@ impl Kernel {
             };
             let mut opened_fd: Option<u32> = None;
             let page_sid = page_session_id;
-            let outcome: std::result::Result<Value, abi::Error> = if let Err(e) = bound {
-                Err(e.into())
-            } else if matches!(bound, Ok(true)) {
-                let value = self.forward_server_call(pid, page_sudo, call).await;
-                opened_fd = value
-                    .as_ref()
-                    .ok()
-                    .and_then(|v| v.get("fd"))
-                    .and_then(Value::as_u64)
-                    .map(|n| n as u32);
-                value
-            } else if let Err(err) = validate_non_at_call_paths(&call) {
-                Err(err)
-            } else {
-                match call {
+            let outcome: std::result::Result<Value, abi::Error> = match bound {
+                Err(e) => Err(e.into()),
+                Ok(PageForward::Delegated(remote)) => {
+                    remote.call(call, page_sudo).await.map_err(Into::into)
+                }
+                Ok(PageForward::Server) => {
+                    let value = self.forward_server_call(pid, page_sudo, call).await;
+                    opened_fd = value
+                        .as_ref()
+                        .ok()
+                        .and_then(|v| v.get("fd"))
+                        .and_then(Value::as_u64)
+                        .map(|n| n as u32);
+                    value
+                }
+                Ok(PageForward::Local) => {
+                    if let Err(err) = validate_non_at_call_paths(&call) {
+                        Err(err)
+                    } else {
+                        match call {
                     Call::Stat { path } => {
                         if let Some(sid) = page_sid
                             && let Some(fd_str) = strip_proc_self_fd(&path)
@@ -10269,6 +10290,8 @@ impl Kernel {
                             .await
                     }
                     other => self.forward_server_call(pid, page_sudo, other).await,
+                        }
+                    }
                 }
             };
 
