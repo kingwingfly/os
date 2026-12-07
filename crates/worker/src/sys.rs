@@ -1511,7 +1511,7 @@ fn run(
                     }
                 }
             }
-            let mut value = crate::fds::call_in_namespace(
+            let mut value = crate::fds::call_in_namespace_with_access(
                 db,
                 sid,
                 &session.namespace(),
@@ -1519,6 +1519,7 @@ fn run(
                 acting.owner().as_deref(),
                 caller.as_ref(),
                 session.fs_auth(),
+                is_read_only(session, acting),
                 call,
             )?;
             if let Some((ino, path)) = fchmod_target {

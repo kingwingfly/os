@@ -2906,7 +2906,7 @@ mod tests {
                     name: "shared.txt".into(),
                     mode: 0o644,
                     umask: 0o022,
-                    options: opts_rw.clone(),
+                    options: opts_rw,
                     ticket: "t-create-1".into(),
                 },
             },
@@ -2993,7 +2993,7 @@ mod tests {
                     session: Some(conn.session.clone()),
                     call: Call::Open {
                         handle: entry.handle.clone(),
-                        options: opts_rw.clone(),
+                        options: opts_rw,
                         ticket: "t-open-revoked".into(),
                     },
                 },
