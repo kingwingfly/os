@@ -1,7 +1,7 @@
 (() => {
   'use strict';
 
-  const MAX_ASSEMBLED_BYTES = 256 * 1024;
+  const MAX_ASSEMBLED_BYTES = 520 * 1024;
   const root = document.getElementById('settings-app');
   if (!root) return;
 
@@ -16,6 +16,15 @@
   let selectedSrSlug = null;
   let pendingSelectSrSlug = null;
   let showCreateForm = false;
+  let showForkForm = false;
+  let pendingDeleteClaimId = null;
+  let pendingDeleteOrgSlug = null;
+  let pendingRevokePkId = null;
+  let richContext = null;
+  let richContextKey = null;
+  let richContextLoading = false;
+  let pendingVaultRefresh = null; // 'pubkeys' | 'dek' | null
+  let lastCreatedInviteToken = '';
   let localSection = null;
   let cloudAuthTab = 'signin'; // 'signin' | 'register'
   const CLOUD_USERNAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -104,7 +113,81 @@
     secPolicy: { disable_sa_key_creation: false, sso_only: false },
     oidcProviders: [],
     auditEvents: [],
+    inboxInvites: [],
+    orgInvites: [],
+    inviteLinks: [],
+    discoverableOrgs: [],
+    joinRequests: [],
+    publisherKeys: [],
+    publisherPins: [],
   };
+  let dekState = {
+    volumeId: '',
+    tenant: '',
+    loading: false,
+    data: null,
+    approvedCount: null,
+  };
+
+  function isPersonalOrg(org) {
+    if (!org) return false;
+    return org.is_personal === true || org.is_personal === 1 || String(org.slug || '').startsWith('personal-');
+  }
+
+  function effectiveCloudContext(cloud) {
+    const base = cloud?.context || null;
+    if (!base) return richContext && cloud?.signed_in ? richContext : null;
+    if (!richContext || richContext.uid !== base.uid) return base;
+    const richOrgById = new Map((Array.isArray(richContext.orgs) ? richContext.orgs : []).map(o => [o.id, o]));
+    const richSrById = new Map((Array.isArray(richContext.sysroots) ? richContext.sysroots : []).map(s => [s.id, s]));
+    const orgs = (Array.isArray(base.orgs) ? base.orgs : []).map(o => {
+      const r = richOrgById.get(o.id);
+      return r ? { ...o, is_personal: r.is_personal, owner_uid: r.owner_uid, discoverable: r.discoverable } : o;
+    });
+    const sysroots = (Array.isArray(base.sysroots) ? base.sysroots : []).map(s => {
+      const r = richSrById.get(s.id);
+      return r ? { ...s, storage_class: r.storage_class, zk_encrypted: r.zk_encrypted, claim_generation: r.claim_generation } : s;
+    });
+    return { ...base, orgs, sysroots };
+  }
+
+  function defaultWorkspaceResourceId(ctx) {
+    if (ctx?.default_org_id) return ctx.default_org_id;
+    const orgs = Array.isArray(ctx?.orgs) ? ctx.orgs : [];
+    const personal = orgs.find(isPersonalOrg) || orgs[0];
+    if (personal?.id) return personal.id;
+    if (typeof ctx?.uid === 'number') return `org:personal-${ctx.uid}`;
+    return 'org:personal';
+  }
+
+  async function refreshRichContext() {
+    if (!state?.cloud?.signed_in || richContextLoading) return;
+    richContextLoading = true;
+    try {
+      const resp = await cloudApiCall('GET', '/api/cloud/context');
+      if (resp.status === 200 && resp.body && resp.body.signed_in) {
+        richContext = resp.body;
+        const orgN = Array.isArray(resp.body.orgs) ? resp.body.orgs.length : 0;
+        const srN = Array.isArray(resp.body.sysroots) ? resp.body.sysroots.length : 0;
+        richContextKey = `${resp.body.uid ?? ''}:${orgN}:${srN}`;
+        render();
+      }
+    } catch { /* fallback cleanly to snapshot context */ } finally {
+      richContextLoading = false;
+    }
+  }
+
+  function formatEpochTs(sec) {
+    const n = Number(sec);
+    if (!Number.isFinite(n) || n <= 0) return '—';
+    const ms = n > 1e12 ? n : n * 1000;
+    try { return new Date(ms).toLocaleString(); } catch { return String(sec); }
+  }
+
+  function shortHex(hex, head = 12) {
+    const s = String(hex || '');
+    return s.length > head ? `${s.slice(0, head)}…` : (s || '—');
+  }
 
   function findDuplicateJsonObjectKey(raw) {
     const s = String(raw);
@@ -606,10 +689,12 @@
   }
 
   function syncIamScopeInputs(resId, force) {
-    if (!resId) return;
+    const fallbackPlaceholder = resId || defaultWorkspaceResourceId(effectiveCloudContext(state?.cloud));
     for (const sel of ['[data-iam-exp-res]', '[data-iam-bind-res]', '[data-iam-deny-res]']) {
       const inp = root.querySelector(sel);
-      if (inp && (force || !inp.value)) inp.value = resId;
+      if (!inp) continue;
+      if (fallbackPlaceholder) inp.placeholder = fallbackPlaceholder;
+      if (resId && (force || !inp.value)) inp.value = resId;
     }
   }
 
@@ -822,7 +907,7 @@
     const outCard = root.querySelector('[data-iam-signed-out]');
     const adminWrap = root.querySelector('[data-iam-admin-wrap]');
     if (!outCard || !adminWrap) return;
-    const ctx = signedIn ? cloud.context : null;
+    const ctx = signedIn ? effectiveCloudContext(cloud) : null;
     const orgs = ctx && Array.isArray(ctx.orgs) ? ctx.orgs : [];
     if (!signedIn || !orgs.length) {
       outCard.hidden = false;
@@ -833,12 +918,18 @@
     outCard.hidden = true;
     adminWrap.hidden = false;
 
-    const org = orgs.find(o => o.slug === iamOrgSlug) || orgs.find(o => o.slug === selectedOrgSlug) || orgs[0];
+    const org = orgs.find(o => o.slug === iamOrgSlug)
+      || orgs.find(o => o.slug === selectedOrgSlug)
+      || orgs.find(o => o.id === ctx.default_org_id)
+      || orgs[0];
     const orgChanged = iamOrgSlug !== org.slug;
     iamOrgSlug = org.slug;
     if (orgChanged) {
       iamNsSlug = '';
       iamSrSlug = '';
+      pendingDeleteOrgSlug = null;
+      pendingRevokePkId = null;
+      lastCreatedInviteToken = '';
     }
 
     const nss = (Array.isArray(ctx.namespaces) ? ctx.namespaces : []).filter(n => n.org_id === org.id);
@@ -914,6 +1005,13 @@
     if (scopeCode) scopeCode.textContent = scopeId;
     const tagScopeLbl = root.querySelector('[data-iam-tag-scope-label]');
     if (tagScopeLbl) tagScopeLbl.textContent = scopeId;
+    const kindBadge = root.querySelector('[data-iam-org-kind-badge]');
+    if (kindBadge) {
+      const personal = isPersonalOrg(org);
+      kindBadge.hidden = false;
+      kindBadge.textContent = personal ? 'Personal Workspace' : (org.discoverable ? 'Org · Discoverable' : 'Organization');
+      kindBadge.className = personal ? 'badge' : 'badge badge-accent';
+    }
 
     syncIamScopeInputs(scopeId, orgChanged);
     populateIamDatalists(ctx, org);
@@ -934,22 +1032,44 @@
     renderIamData();
   }
 
+  async function safeCloudGet(path) {
+    try {
+      return await cloudApiCall('GET', path);
+    } catch {
+      return { status: 0, body: {} };
+    }
+  }
+
   async function loadIamOrgData(orgSlug) {
     if (!orgSlug) return;
     iamLoading = true;
     try {
-      const [mR, gR, rR, bR, dR, tR, tbR, saR, spR, oidcR, audR] = await Promise.all([
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/members`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/groups`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/roles`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/bindings`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/iam/deny`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/tags/keys`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/tags/bindings`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/service-accounts`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/security-policy`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/oidc/providers`),
-        cloudApiCall('GET', `/api/cloud/orgs/${orgSlug}/audit?limit=40`),
+      const ctx = effectiveCloudContext(state?.cloud);
+      const activeOrg = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === orgSlug) : null;
+      const personal = isPersonalOrg(activeOrg);
+      const encOrg = encodeURIComponent(orgSlug);
+      const [
+        mR, gR, rR, bR, dR, tR, tbR, saR, spR, oidcR, audR,
+        inboxR, discR, orgInvR, linksR, joinsR, pkR, pinsR,
+      ] = await Promise.all([
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/members`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/groups`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/iam/roles`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/iam/bindings`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/iam/deny`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/tags/keys`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/tags/bindings`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/service-accounts`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/security-policy`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/oidc/providers`),
+        cloudApiCall('GET', `/api/cloud/orgs/${encOrg}/audit?limit=40`),
+        safeCloudGet('/api/cloud/invites'),
+        safeCloudGet('/api/cloud/orgs/discoverable'),
+        personal ? Promise.resolve({ status: 200, body: { invites: [] } }) : safeCloudGet(`/api/cloud/orgs/${encOrg}/invites`),
+        personal ? Promise.resolve({ status: 200, body: { invite_links: [] } }) : safeCloudGet(`/api/cloud/orgs/${encOrg}/invite-links`),
+        personal ? Promise.resolve({ status: 200, body: { join_requests: [] } }) : safeCloudGet(`/api/cloud/orgs/${encOrg}/join-requests`),
+        safeCloudGet(`/api/cloud/orgs/${encOrg}/publisher-keys`),
+        safeCloudGet(`/api/cloud/trust/publisher-pins?scope_org=${encOrg}`),
       ]);
       iamLoadedOrg = orgSlug;
       iamData = {
@@ -966,8 +1086,14 @@
         secPolicy: spR.body?.security_policy || { disable_sa_key_creation: false, sso_only: false },
         oidcProviders: Array.isArray(oidcR.body?.providers) ? oidcR.body.providers : [],
         auditEvents: Array.isArray(audR.body?.events) ? audR.body.events : [],
+        inboxInvites: Array.isArray(inboxR.body?.invites) ? inboxR.body.invites : [],
+        discoverableOrgs: Array.isArray(discR.body?.orgs) ? discR.body.orgs : [],
+        orgInvites: Array.isArray(orgInvR.body?.invites) ? orgInvR.body.invites : [],
+        inviteLinks: Array.isArray(linksR.body?.invite_links) ? linksR.body.invite_links : [],
+        joinRequests: Array.isArray(joinsR.body?.join_requests) ? joinsR.body.join_requests : [],
+        publisherKeys: Array.isArray(pkR.body?.publisher_keys) ? pkR.body.publisher_keys : [],
+        publisherPins: Array.isArray(pinsR.body?.pins) ? pinsR.body.pins : [],
       };
-      const ctx = state?.cloud?.context;
       const org = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === orgSlug) : null;
       populateIamDatalists(ctx, org);
       renderIamData();
@@ -976,6 +1102,42 @@
     } finally {
       iamLoading = false;
     }
+  }
+
+  async function loadDekRequests(volumeId, tenant) {
+    const vol = String(volumeId || '').trim();
+    const ten = String(tenant || '').trim();
+    if (!vol) {
+      dekState = { volumeId: '', tenant: ten, loading: false, data: null, approvedCount: null };
+      renderDekPanel();
+      return;
+    }
+    dekState = { ...dekState, volumeId: vol, tenant: ten, loading: true };
+    renderDekPanel();
+    try {
+      const qs = ten ? `?tenant=${encodeURIComponent(ten)}` : '';
+      const mkQs = ten ? `&tenant=${encodeURIComponent(ten)}` : '';
+      const [reqR, mkR] = await Promise.all([
+        cloudApiCall('GET', `/api/volumes/${encodeURIComponent(vol)}/dek-requests${qs}`),
+        safeCloudGet(`/api/volumes/members-keys?volume=${encodeURIComponent(vol)}${mkQs}`),
+      ]);
+      if (reqR.status >= 200 && reqR.status < 300) {
+        dekState = {
+          volumeId: vol,
+          tenant: reqR.body?.tenant || ten,
+          loading: false,
+          data: reqR.body,
+          approvedCount: Array.isArray(mkR.body?.members) ? mkR.body.members.length : null,
+        };
+      } else {
+        dekState = { volumeId: vol, tenant: ten, loading: false, data: null, approvedCount: null };
+        showToast('error', reqR.body?.error || `Failed loading DEK requests (HTTP ${reqR.status})`);
+      }
+    } catch (err) {
+      dekState = { volumeId: vol, tenant: ten, loading: false, data: null, approvedCount: null };
+      showToast('error', err?.message || 'Failed loading DEK requests');
+    }
+    renderDekPanel();
   }
 
   function renderIamData() {
@@ -1355,6 +1517,478 @@
         }
       }
     }
+
+    renderOrgLifecycle();
+    renderInvitesPanel();
+    renderPublisherKeysPanel();
+    renderDekPanel();
+  }
+
+  function renderOrgLifecycle() {
+    const ctx = effectiveCloudContext(state?.cloud);
+    const org = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === iamOrgSlug) : null;
+    if (!org) return;
+    const personal = isPersonalOrg(org);
+    const membership = Array.isArray(ctx?.memberships)
+      ? ctx.memberships.find(m => m.org_id === org.id)
+      : null;
+    const isOwner = membership?.role === 'owner';
+
+    const discBadge = root.querySelector('[data-iam-org-discoverable-badge]');
+    if (discBadge) {
+      discBadge.hidden = personal || !org.discoverable;
+      discBadge.className = 'badge badge-online';
+    }
+    const personalNote = root.querySelector('[data-iam-org-personal-note]');
+    if (personalNote) personalNote.hidden = !personal;
+    const manageWrap = root.querySelector('[data-iam-org-manage-wrap]');
+    if (manageWrap) manageWrap.hidden = personal;
+    if (personal) return;
+
+    const slugEl = root.querySelector('[data-iam-org-manage-slug]');
+    if (slugEl) slugEl.textContent = org.slug;
+    const nameInp = root.querySelector('[data-iam-org-edit-name]');
+    if (nameInp && document.activeElement !== nameInp) {
+      nameInp.value = org.display_name || '';
+    }
+    const discChk = root.querySelector('[data-iam-org-edit-discoverable]');
+    if (discChk && document.activeElement !== discChk) {
+      discChk.checked = Boolean(org.discoverable);
+    }
+
+    const transferRow = root.querySelector('[data-iam-org-transfer-row]');
+    const transferSel = root.querySelector('[data-iam-org-transfer-target]');
+    const transferBtn = root.querySelector('[data-iam-org-transfer-btn]');
+    if (transferRow) transferRow.hidden = !isOwner;
+    if (transferSel) {
+      const prev = transferSel.value;
+      transferSel.replaceChildren();
+      const others = iamData.members.filter(m => m.uid !== ctx?.uid);
+      if (!others.length) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'No other active org members';
+        transferSel.append(opt);
+        transferSel.disabled = true;
+        if (transferBtn) transferBtn.disabled = true;
+      } else {
+        for (const m of others) {
+          const opt = document.createElement('option');
+          opt.value = String(m.uid);
+          opt.textContent = `${m.username} (uid=${m.uid} · ${m.role})`;
+          if (String(m.uid) === prev) opt.selected = true;
+          transferSel.append(opt);
+        }
+        transferSel.disabled = false;
+        if (transferBtn) transferBtn.disabled = false;
+      }
+    }
+
+    const delBtn = root.querySelector('[data-iam-org-delete-btn]');
+    if (delBtn) {
+      delBtn.hidden = !isOwner;
+      delBtn.textContent = pendingDeleteOrgSlug === org.slug
+        ? `Confirm Delete "${org.slug}"`
+        : 'Delete Org';
+    }
+  }
+
+  function renderInvitesPanel() {
+    const ctx = effectiveCloudContext(state?.cloud);
+    const org = Array.isArray(ctx?.orgs) ? ctx.orgs.find(o => o.slug === iamOrgSlug) : null;
+    const personal = isPersonalOrg(org);
+    const pendingInbox = iamData.inboxInvites.filter(inv => !inv.status || inv.status === 'pending');
+
+    const tabCount = root.querySelector('[data-iam-inbox-count]');
+    if (tabCount) {
+      tabCount.hidden = pendingInbox.length === 0;
+      tabCount.textContent = String(pendingInbox.length);
+    }
+    const inboxBadge = root.querySelector('[data-iam-inbox-badge]');
+    if (inboxBadge) {
+      inboxBadge.textContent = `${pendingInbox.length} pending`;
+    }
+
+    const inboxList = root.querySelector('[data-iam-inbox-list]');
+    if (inboxList) {
+      inboxList.replaceChildren();
+      if (!pendingInbox.length) {
+        inboxList.append(el('div', 'iam-empty', 'No pending organization invitations.'));
+      } else {
+        for (const inv of pendingInbox) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('strong', null, inv.org_display_name || inv.org_slug || inv.org_id),
+            el('code', null, inv.org_id || `org:${inv.org_slug}`),
+            el('span', 'badge badge-accent', inv.role || 'member'),
+          );
+          main.append(title);
+          const by = inv.invited_by_username ? `Invited by ${inv.invited_by_username}` : `Invited by uid=${inv.invited_by ?? '?'}`;
+          main.append(el('span', 'iam-row-sub', `${by} · expires ${formatEpochTs(inv.expires_at)} · Joining exchanges zero volume DEKs`));
+          const acts = el('div', 'iam-row-actions');
+          const acc = el('button', 'btn-primary', 'Accept');
+          acc.type = 'button';
+          acc.dataset.iamInviteAccept = inv.id;
+          const dec = el('button', 'btn-secondary', 'Decline');
+          dec.type = 'button';
+          dec.dataset.iamInviteDecline = inv.id;
+          acts.append(acc, dec);
+          row.append(main, acts);
+          inboxList.append(row);
+        }
+      }
+    }
+
+    const invOrgLbl = root.querySelector('[data-iam-invites-org-label]');
+    if (invOrgLbl) invOrgLbl.textContent = iamOrgSlug || '—';
+    const linksOrgLbl = root.querySelector('[data-iam-links-org-label]');
+    if (linksOrgLbl) linksOrgLbl.textContent = iamOrgSlug || '—';
+    const joinOrgLbl = root.querySelector('[data-iam-join-org-label]');
+    if (joinOrgLbl) joinOrgLbl.textContent = iamOrgSlug || '—';
+
+    const invPersNote = root.querySelector('[data-iam-invites-personal-note]');
+    if (invPersNote) invPersNote.hidden = !personal;
+    const invOrgBody = root.querySelector('[data-iam-invites-org-body]');
+    if (invOrgBody) invOrgBody.hidden = personal;
+    const linksCard = root.querySelector('[data-iam-links-card]');
+    if (linksCard) linksCard.hidden = personal;
+    const joinReqsWrap = root.querySelector('[data-iam-join-reqs-wrap]');
+    if (joinReqsWrap) joinReqsWrap.hidden = personal;
+
+    const orgInvList = root.querySelector('[data-iam-org-invites-list]');
+    if (orgInvList && !personal) {
+      orgInvList.replaceChildren();
+      if (!iamData.orgInvites.length) {
+        orgInvList.append(el('div', 'iam-empty', 'No direct invites for this organization.'));
+      } else {
+        for (const inv of iamData.orgInvites) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          const st = inv.status || 'pending';
+          title.append(
+            el('strong', null, inv.invitee_username || `uid=${inv.invitee_uid}`),
+            el('span', 'badge badge-accent', inv.role || 'member'),
+            el('span', st === 'pending' ? 'badge badge-warn' : 'badge', st),
+          );
+          main.append(title);
+          main.append(el('span', 'iam-row-sub', `expires ${formatEpochTs(inv.expires_at)} · id=${inv.id}`));
+          const acts = el('div', 'iam-row-actions');
+          if (st === 'pending') {
+            const rev = el('button', 'btn-danger', 'Revoke');
+            rev.type = 'button';
+            rev.dataset.iamInviteRevoke = inv.id;
+            acts.append(rev);
+          }
+          row.append(main, acts);
+          orgInvList.append(row);
+        }
+      }
+    }
+
+    const tokBox = root.querySelector('[data-iam-link-token-box]');
+    const tokVal = root.querySelector('[data-iam-link-token-val]');
+    if (tokBox && tokVal) {
+      tokBox.hidden = !lastCreatedInviteToken;
+      tokVal.textContent = lastCreatedInviteToken;
+    }
+
+    const linksList = root.querySelector('[data-iam-links-list]');
+    if (linksList && !personal) {
+      linksList.replaceChildren();
+      if (!iamData.inviteLinks.length) {
+        linksList.append(el('div', 'iam-empty', 'No invite links created yet.'));
+      } else {
+        for (const lnk of iamData.inviteLinks) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          const maxLabel = lnk.max_uses ? `${lnk.uses_count ?? 0}/${lnk.max_uses} uses` : `${lnk.uses_count ?? 0} uses`;
+          title.append(
+            el('code', null, lnk.id),
+            el('span', 'badge badge-accent', lnk.role || 'member'),
+            el('span', 'badge', maxLabel),
+          );
+          if (lnk.revoked) title.append(el('span', 'badge badge-danger', 'Revoked'));
+          else if (lnk.expired) title.append(el('span', 'badge badge-warn', 'Expired'));
+          else title.append(el('span', 'badge badge-online', 'Active'));
+          main.append(title);
+          main.append(el('span', 'iam-row-sub', `Created by ${lnk.created_by_username || `uid=${lnk.created_by ?? '?'}`} · expires ${formatEpochTs(lnk.expires_at)}`));
+          const acts = el('div', 'iam-row-actions');
+          if (!lnk.revoked) {
+            const rev = el('button', 'btn-danger', 'Revoke');
+            rev.type = 'button';
+            rev.dataset.iamLinkRevoke = lnk.id;
+            acts.append(rev);
+          }
+          row.append(main, acts);
+          linksList.append(row);
+        }
+      }
+    }
+
+    const discList = root.querySelector('[data-iam-discover-list]');
+    if (discList) {
+      discList.replaceChildren();
+      if (!iamData.discoverableOrgs.length) {
+        discList.append(el('div', 'iam-empty', 'No discoverable organizations right now.'));
+      } else {
+        for (const d of iamData.discoverableOrgs) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('strong', null, d.display_name || d.slug),
+            el('code', null, d.id || `org:${d.slug}`),
+          );
+          if (d.is_member) title.append(el('span', 'badge badge-online', 'Member'));
+          else if (d.pending_join_request) title.append(el('span', 'badge badge-warn', 'Request pending'));
+          main.append(title);
+          const acts = el('div', 'iam-row-actions');
+          if (!d.is_member && !d.pending_join_request) {
+            const applyBtn = el('button', 'btn-secondary', 'Request to Join');
+            applyBtn.type = 'button';
+            applyBtn.dataset.iamJoinApply = d.slug;
+            acts.append(applyBtn);
+          }
+          row.append(main, acts);
+          discList.append(row);
+        }
+      }
+    }
+
+    const joinList = root.querySelector('[data-iam-join-reqs-list]');
+    if (joinList && !personal) {
+      joinList.replaceChildren();
+      if (!iamData.joinRequests.length) {
+        joinList.append(el('div', 'iam-empty', 'No join requests for this organization.'));
+      } else {
+        for (const jr of iamData.joinRequests) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          const st = jr.status || 'pending';
+          title.append(
+            el('strong', null, jr.requester_username || `uid=${jr.requester_uid}`),
+            el('span', 'badge badge-accent', jr.requested_role || 'member'),
+            el('span', st === 'pending' ? 'badge badge-warn' : (st === 'approved' ? 'badge badge-online' : 'badge badge-danger'), st),
+          );
+          main.append(title);
+          const notePart = jr.note ? ` · "${jr.note}"` : '';
+          main.append(el('span', 'iam-row-sub', `Requested ${formatEpochTs(jr.created_at)}${notePart}`));
+          const acts = el('div', 'iam-row-actions');
+          if (st === 'pending') {
+            const appBtn = el('button', 'btn-primary', 'Approve');
+            appBtn.type = 'button';
+            appBtn.dataset.iamJoinApprove = jr.id;
+            const denyBtn = el('button', 'btn-secondary', 'Deny');
+            denyBtn.type = 'button';
+            denyBtn.dataset.iamJoinDeny = jr.id;
+            acts.append(appBtn, denyBtn);
+          }
+          row.append(main, acts);
+          joinList.append(row);
+        }
+      }
+    }
+  }
+
+  function renderPublisherKeysPanel() {
+    const busy = Boolean(state?.busy);
+    const pkList = root.querySelector('[data-iam-pk-list]');
+    if (pkList) {
+      pkList.replaceChildren();
+      if (!iamData.publisherKeys.length) {
+        pkList.append(el('div', 'iam-empty', 'No publisher keys registered for this workspace yet.'));
+      } else {
+        for (const k of iamData.publisherKeys) {
+          const isRevoked = k.status === 'revoked' || Boolean(k.revoked_at);
+          const isOffline = k.custody_mode === 'offline_ci';
+          const needsRot = Boolean(k.rotation_required) && !isRevoked;
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('strong', null, k.slug || k.id),
+            el('span', isOffline ? 'badge' : 'badge badge-online', isOffline ? 'Offline CI (Pubkey Only)' : 'Wrapped (ZK Owners)'),
+            el('span', 'badge badge-accent', `v${k.key_version || 1}`),
+          );
+          if (needsRot) {
+            title.append(el('span', 'badge badge-warn', 'rotation_required'));
+          }
+          if (isRevoked) {
+            title.append(el('span', 'badge badge-danger', 'revoked'));
+          }
+          main.append(title);
+          const sub = el(
+            'span',
+            'iam-row-sub',
+            `id=${k.id} · ML-DSA-87 ${shortHex(k.dsa_kid_hex)} · SLH-DSA ${shortHex(k.slh_kid_hex)}${isOffline ? ' · 0 server wraps' : ` · ${k.wrap_count ?? 0} owner wrap(s)`}`,
+          );
+          sub.title = `dsa_kid=${k.dsa_kid_hex || ''}\nslh_kid=${k.slh_kid_hex || ''}`;
+          main.append(sub);
+          const acts = el('div', 'iam-row-actions');
+          if (!isRevoked) {
+            const rotBtn = el('button', 'btn-secondary', 'Rotate / Re-wrap');
+            rotBtn.type = 'button';
+            rotBtn.disabled = busy;
+            rotBtn.dataset.iamPkRotate = k.id;
+            const pinBtn = el('button', 'iam-mini-btn', 'Pin');
+            pinBtn.type = 'button';
+            pinBtn.dataset.iamPkPin = k.id;
+            const revBtn = el('button', 'btn-danger', pendingRevokePkId === k.id ? 'Confirm Revoke' : 'Revoke');
+            revBtn.type = 'button';
+            revBtn.disabled = busy;
+            revBtn.dataset.iamPkRevoke = k.id;
+            acts.append(rotBtn, pinBtn, revBtn);
+          }
+          row.append(main, acts);
+          pkList.append(row);
+        }
+      }
+    }
+
+    const pinsList = root.querySelector('[data-iam-pins-list]');
+    if (pinsList) {
+      pinsList.replaceChildren();
+      if (!iamData.publisherPins.length) {
+        pinsList.append(el('div', 'iam-empty', 'No pinned publisher keys yet. Pin keys here independently of catalog metadata.'));
+      } else {
+        for (const p of iamData.publisherPins) {
+          const row = el('div', 'iam-row');
+          const main = el('div', 'iam-row-main');
+          const title = el('div', 'iam-row-title');
+          title.append(
+            el('strong', null, p.label || p.publisher_key_id),
+            el('code', null, p.subject_org_id || '—'),
+            el('span', 'badge badge-online', 'Pinned'),
+          );
+          if (p.revoked_at) title.append(el('span', 'badge badge-danger', 'revoked'));
+          main.append(title);
+          const sub = el(
+            'span',
+            'iam-row-sub',
+            `key=${p.publisher_key_id} · ML-DSA-87 ${shortHex(p.dsa_kid_hex)} · SLH-DSA ${shortHex(p.slh_kid_hex)} · pinned by ${p.pinned_by_username || `uid=${p.pinned_by ?? '?'}`}`,
+          );
+          main.append(sub);
+          const acts = el('div', 'iam-row-actions');
+          const rmBtn = el('button', 'btn-danger', 'Unpin');
+          rmBtn.type = 'button';
+          rmBtn.dataset.iamPinDel = p.id;
+          acts.append(rmBtn);
+          row.append(main, acts);
+          pinsList.append(row);
+        }
+      }
+    }
+  }
+
+  function renderDekPanel() {
+    const ctx = effectiveCloudContext(state?.cloud);
+    const busy = Boolean(state?.busy);
+    const volSel = root.querySelector('[data-iam-dek-vol-select]');
+    const volInp = root.querySelector('[data-iam-dek-vol-id]');
+    const tenInp = root.querySelector('[data-iam-dek-tenant]');
+    const cowfsClaims = (Array.isArray(ctx?.sysroots) ? ctx.sysroots : []).filter(
+      s => s.backing === 'cowfs' && s.volume_id,
+    );
+    if (volSel) {
+      volSel.replaceChildren();
+      const blank = document.createElement('option');
+      blank.value = '';
+      blank.textContent = cowfsClaims.length ? 'Select encrypted os-cowfs claim…' : 'No os-cowfs claims in context (enter manually)';
+      volSel.append(blank);
+      for (const s of cowfsClaims) {
+        const opt = document.createElement('option');
+        opt.value = s.volume_id;
+        opt.dataset.tenant = s.tenant || `org-${s.org_slug}`;
+        opt.textContent = `${s.org_slug}/${s.namespace_slug}/${s.slug} (${s.volume_id})`;
+        if (s.volume_id === dekState.volumeId) opt.selected = true;
+        volSel.append(opt);
+      }
+    }
+    if (volInp && !volInp.value && dekState.volumeId) volInp.value = dekState.volumeId;
+    if (tenInp && !tenInp.value && dekState.tenant) tenInp.value = dekState.tenant;
+
+    const data = dekState.data;
+    const epochBadge = root.querySelector('[data-iam-dek-epoch-badge]');
+    if (epochBadge) {
+      epochBadge.textContent = data && data.key_epoch != null ? `Epoch ${data.key_epoch}` : 'Epoch —';
+    }
+    const holderBadge = root.querySelector('[data-iam-dek-holder-badge]');
+    if (holderBadge) {
+      holderBadge.hidden = !data;
+      if (data) {
+        holderBadge.textContent = data.caller_has_active_wrap ? 'Active DEK holder' : 'No active DEK wrap';
+        holderBadge.className = data.caller_has_active_wrap ? 'badge badge-online' : 'badge';
+      }
+    }
+    const appCount = root.querySelector('[data-iam-dek-approved-count]');
+    if (appCount) {
+      appCount.hidden = dekState.approvedCount === null;
+      if (dekState.approvedCount !== null) {
+        appCount.textContent = `${dekState.approvedCount} approved holder${dekState.approvedCount === 1 ? '' : 's'}`;
+      }
+    }
+    const rekeyBanner = root.querySelector('[data-iam-dek-rekey-banner]');
+    if (rekeyBanner) rekeyBanner.hidden = !data?.rekey_required;
+
+    const rotBtn = root.querySelector('[data-iam-dek-rotate]');
+    if (rotBtn) {
+      rotBtn.disabled = busy || dekState.loading || !data?.caller_has_active_wrap;
+    }
+
+    const list = root.querySelector('[data-iam-dek-list]');
+    if (list) {
+      list.replaceChildren();
+      if (dekState.loading) {
+        list.append(el('div', 'iam-empty', 'Loading DEK access requests…'));
+      } else if (!data) {
+        list.append(el('div', 'iam-empty', 'Select an encrypted os-cowfs volume (or enter a volume ID) and click Load Requests.'));
+      } else {
+        const reqs = Array.isArray(data.requests) ? data.requests : [];
+        if (!reqs.length) {
+          list.append(el('div', 'iam-empty', 'No DEK access requests for this volume.'));
+        } else {
+          for (const r of reqs) {
+            const st = r.status || 'pending';
+            const row = el('div', 'iam-row');
+            const main = el('div', 'iam-row-main');
+            const title = el('div', 'iam-row-title');
+            title.append(
+              el('strong', null, r.username || `uid=${r.requester_uid}`),
+              el('span', 'badge badge-accent', r.requested_role || 'reader'),
+              el('span', st === 'pending' ? 'badge badge-warn' : (st === 'approved' ? 'badge badge-online' : 'badge badge-danger'), st),
+            );
+            if (r.key_stale) {
+              title.append(el('span', 'badge badge-warn', 'Key stale — re-apply required'));
+            }
+            main.append(title);
+            main.append(el('span', 'iam-row-sub', `KEM ${shortHex(r.requester_kem_kid_hex)} · requested ${formatEpochTs(r.created_at)} · id=${r.id}`));
+            const acts = el('div', 'iam-row-actions');
+            if (st === 'pending' && data.caller_can_approve) {
+              const appBtn = el('button', 'btn-primary', 'Approve (Wrap DEK in Vault)');
+              appBtn.type = 'button';
+              appBtn.disabled = busy || Boolean(data.rekey_required) || Boolean(r.key_stale) || !r.requester_kem_pk_b64;
+              if (data.rekey_required) appBtn.title = 'Rotate DEK before approving new requests (rekey_required).';
+              else if (r.key_stale || !r.requester_kem_pk_b64) appBtn.title = 'Requester active KEM key does not match request.';
+              appBtn.dataset.iamDekApprove = r.id;
+              appBtn.dataset.iamDekKid = r.requester_kem_kid_hex || '';
+              appBtn.dataset.iamDekPk = r.requester_kem_pk_b64 || '';
+              const denyBtn = el('button', 'btn-secondary', 'Deny');
+              denyBtn.type = 'button';
+              denyBtn.disabled = busy;
+              denyBtn.dataset.iamDekDeny = r.id;
+              acts.append(appBtn, denyBtn);
+            }
+            row.append(main, acts);
+            list.append(row);
+          }
+        }
+      }
+    }
   }
 
   function ensureVaultCard() {
@@ -1651,11 +2285,17 @@
     const statusCard = root.querySelector('[data-security-recovery-card]');
     const verifyPanel = root.querySelector('[data-recovery-verify-panel]');
     const rotatePanel = root.querySelector('[data-recovery-rotate-panel]');
+    const sudoPanel = root.querySelector('[data-cloud-sudo-panel]');
     if (signedOutCard) signedOutCard.hidden = signedIn;
     if (keylessCard) keylessCard.hidden = !(signedIn && keyless);
     if (statusCard) statusCard.hidden = !hasEnrolled;
     if (verifyPanel) verifyPanel.hidden = !hasEnrolled;
     if (rotatePanel) rotatePanel.hidden = !hasEnrolled;
+    if (sudoPanel) sudoPanel.hidden = !hasEnrolled;
+    const sudoBtn = root.querySelector('[data-cloud-sudo-btn]');
+    const sudoInp = root.querySelector('[data-cloud-sudo-pass]');
+    if (sudoBtn) sudoBtn.disabled = busy;
+    if (sudoInp) sudoInp.disabled = busy;
 
     if (!hasEnrolled) return;
 
@@ -1784,7 +2424,7 @@
   function renderSysrootsCard(cloud, signedIn, busy) {
     const card = root.querySelector('[data-sysroots-card]');
     if (!card) return;
-    const ctx = signedIn ? cloud.context : null;
+    const ctx = signedIn ? effectiveCloudContext(cloud) : null;
     card.hidden = !ctx;
     if (!ctx) return;
 
@@ -1798,7 +2438,8 @@
       for (const o of sel.orgs) {
         const opt = document.createElement('option');
         opt.value = o.slug;
-        opt.textContent = o.display_name && o.display_name !== o.slug ? `${o.display_name} (${o.slug})` : o.slug;
+        const baseName = o.display_name && o.display_name !== o.slug ? `${o.display_name} (${o.slug})` : o.slug;
+        opt.textContent = isPersonalOrg(o) ? `${baseName} · Personal` : baseName;
         opt.selected = o.slug === sel.org.slug;
         orgSel.append(opt);
       }
@@ -1820,7 +2461,7 @@
       if (!sel.srs.length) {
         const opt = document.createElement('option');
         opt.value = '';
-        opt.textContent = 'No sysroots in namespace';
+        opt.textContent = 'No storage claims in namespace';
         srSel.append(opt);
         srSel.disabled = true;
       } else {
@@ -1828,8 +2469,10 @@
           const opt = document.createElement('option');
           const bootFlag = s.labels?.['os.bootable'];
           const isBoot = typeof bootFlag === 'string' && (bootFlag.toLowerCase() === 'true' || bootFlag === '1');
+          const gen = Number(s.claim_generation || 0);
+          const genTag = s.backing === 'cloudfs' && gen > 0 ? ` gen #${gen}` : '';
           opt.value = s.slug;
-          opt.textContent = `${s.slug} [${s.backing} · ${isBoot ? 'Bootable OS' : 'Data'}]`;
+          opt.textContent = `${s.slug} [${s.backing}${genTag} · ${isBoot ? 'Bootable OS' : 'Data'}]`;
           opt.selected = sel.sr && s.slug === sel.sr.slug;
           srSel.append(opt);
         }
@@ -1854,13 +2497,20 @@
       metaChips.replaceChildren();
       if (sel?.sr) {
         const sr = sel.sr;
+        const claimGen = Number(sr.claim_generation || 0);
         metaChips.append(el('span', selectedIsBootable ? 'chip chip-ok' : 'chip', selectedIsBootable ? 'Bootable OS' : 'Data Volume'));
-        metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
+        if (sr.backing === 'cowfs') {
+          metaChips.append(el('span', 'chip chip-ok', 'os-cowfs · ZK Encrypted · RWO/ROX'));
+        } else if (sr.backing === 'cloudfs') {
+          metaChips.append(el('span', 'chip chip-gen', `gen #${claimGen > 0 ? claimGen : 1}`));
+          metaChips.append(el('span', 'chip chip-warn', 'Non-ZK server-mediated concurrent RWX'));
+        } else {
+          metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
+        }
         metaChips.append(el('span', 'chip', sr.id));
-        const mp = sr.id === ctx.default_sysroot_id
-          ? '/mnt/cloud'
-          : `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
+        const mp = `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
         metaChips.append(el('span', 'chip', `attach: ${mp}`));
+        if (sr.volume_id) metaChips.append(el('span', 'chip', `volume: ${sr.volume_id}`));
         if (sr.image_ref) metaChips.append(el('span', 'chip', `image: ${sr.image_ref}`));
         if (sr.labels && typeof sr.labels === 'object') {
           for (const [k, v] of Object.entries(sr.labels)) {
@@ -1868,7 +2518,7 @@
           }
         }
       } else {
-        metaChips.append(el('span', 'chip', 'Create a sysroot in this namespace to attach it.'));
+        metaChips.append(el('span', 'chip', 'Create an explicit os-cowfs volume or cloudfs filestore claim in this namespace.'));
       }
     }
 
@@ -1884,11 +2534,22 @@
 
     const canWrite = !membership || membership.role !== 'viewer';
     const attachBtn = root.querySelector('[data-sr-attach]');
+    const forkToggleBtn = root.querySelector('[data-sr-toggle-fork]');
+    const deleteBtn = root.querySelector('[data-sr-delete]');
     const bootstrapBtn = root.querySelector('[data-sr-bootstrap]');
     const addBootBtn = root.querySelector('[data-sr-add-boot]');
     const resetLocalBootBtn = root.querySelector('[data-sr-reset-local-boot]');
     const toggleCreateBtn = root.querySelector('[data-sr-toggle-create]');
     if (attachBtn) attachBtn.disabled = busy || !sel?.sr;
+    if (forkToggleBtn) {
+      forkToggleBtn.hidden = !sel?.sr || !canWrite || sel.sr.backing !== 'cowfs';
+      forkToggleBtn.disabled = busy || !sel?.sr;
+    }
+    if (deleteBtn) {
+      deleteBtn.hidden = !sel?.sr || !canWrite;
+      deleteBtn.disabled = busy || !sel?.sr;
+      deleteBtn.textContent = sel?.sr && pendingDeleteClaimId === sel.sr.id ? 'Confirm Delete' : 'Delete Claim';
+    }
     if (bootstrapBtn) {
       bootstrapBtn.hidden = !sel?.sr || selectedIsBootable || !canWrite || sel.sr.backing === 'oci';
       bootstrapBtn.disabled = busy || !sel?.sr;
@@ -1907,6 +2568,11 @@
 
     const createForm = root.querySelector('[data-sr-create-form]');
     if (createForm) createForm.hidden = !showCreateForm;
+    const forkForm = root.querySelector('[data-sr-fork-form]');
+    if (forkForm) forkForm.hidden = !showForkForm || !sel?.sr || sel.sr.backing !== 'cowfs';
+    const backingSel = root.querySelector('#cloud-sr-new-backing');
+    const cfsWarn = root.querySelector('[data-sr-cloudfs-warn]');
+    if (cfsWarn && backingSel) cfsWarn.hidden = backingSel.value !== 'cloudfs';
 
     const bgRow = root.querySelector('[data-break-glass-row]');
     if (bgRow) {
@@ -2023,7 +2689,10 @@
     const actionBtn = e.target.closest('[data-action]');
     if (actionBtn) {
       const action = actionBtn.dataset.action;
-      if (action === 'refresh') send({ t: 'refresh' });
+      if (action === 'refresh') {
+        send({ t: 'refresh' });
+        if (state?.cloud?.signed_in) void refreshRichContext();
+      }
       else if (action === 'switch-user') send({ t: 'switch_local_user' });
       else if (action === 'open-mounts') send({ t: 'open_mounts', tab: 'mounted' });
       return;
@@ -2049,11 +2718,16 @@
     }
     if (e.target.closest('[data-signout-btn]')) {
       showCreateForm = false;
+      showForkForm = false;
+      pendingDeleteClaimId = null;
+      richContext = null;
+      richContextKey = null;
       send({ t: 'cloud_sign_out' });
       return;
     }
     if (e.target.closest('[data-sr-toggle-create]')) {
       showCreateForm = !showCreateForm;
+      if (showCreateForm) showForkForm = false;
       render();
       return;
     }
@@ -2062,15 +2736,29 @@
       render();
       return;
     }
+    if (e.target.closest('[data-sr-toggle-fork]')) {
+      showForkForm = !showForkForm;
+      if (showForkForm) showCreateForm = false;
+      render();
+      return;
+    }
+    if (e.target.closest('[data-sr-cancel-fork]')) {
+      showForkForm = false;
+      render();
+      return;
+    }
     if (e.target.closest('[data-sr-create-btn]') && state?.cloud?.context) {
-      const sel = getSelectedSysrootRecord(state.cloud.context);
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       const slugInput = root.querySelector('#cloud-sr-new-slug');
       const backingSel = root.querySelector('#cloud-sr-new-backing');
       const imgInput = root.querySelector('#cloud-sr-new-image');
       const bootableChk = root.querySelector('#cloud-sr-new-bootable');
       const slug = (slugInput?.value || '').trim();
-      const backing = backingSel?.value || 'cloudfs';
-      const image_ref = backing === 'oci' ? (imgInput?.value || '').trim() : null;
+      const backing = backingSel?.value || 'cowfs';
+      if (backing === 'oci') {
+        showToast('error', 'Image-backed (oci) claims are coming in Phase 3 after dual-signature verification.');
+        return;
+      }
       const bootable = Boolean(bootableChk?.checked);
       if (!sel || !slug) return;
       pendingSelectSrSlug = slug;
@@ -2085,12 +2773,11 @@
         slug,
         backing,
         bootable,
-        ...(image_ref ? { image_ref } : {}),
       });
       return;
     }
     if (e.target.closest('[data-sr-attach]') && state?.cloud?.context) {
-      const sel = getSelectedSysrootRecord(state.cloud.context);
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
       const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
       send({
@@ -2103,11 +2790,12 @@
         tenant: sel.sr.tenant ?? null,
         volume_id: sel.sr.volume_id ?? null,
         read_only: ro,
+        claim_generation: Number(sel.sr.claim_generation || 0),
       });
       return;
     }
     if (e.target.closest('[data-sr-bootstrap]') && state?.cloud?.context) {
-      const sel = getSelectedSysrootRecord(state.cloud.context);
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
       send({
         t: 'bootstrap_sysroot',
@@ -2118,6 +2806,7 @@
         backing: sel.sr.backing,
         tenant: sel.sr.tenant ?? null,
         volume_id: sel.sr.volume_id ?? null,
+        claim_generation: Number(sel.sr.claim_generation || 0),
       });
       return;
     }
@@ -2308,6 +2997,17 @@
       render();
       return;
     }
+    if (e.target.closest('[data-cloud-sudo-btn]')) {
+      const pInp = root.querySelector('[data-cloud-sudo-pass]');
+      const password = pInp?.value || '';
+      if (!password) {
+        showToast('error', 'Enter your Cloud password for step-up re-authentication.');
+        return;
+      }
+      if (pInp) pInp.value = '';
+      send({ t: 'cloud_sudo', password });
+      return;
+    }
   });
 
   const signinForm = root.querySelector('[data-signin-form]');
@@ -2343,10 +3043,23 @@
       render();
     } else if (e.target.matches('[data-sr-select]')) {
       selectedSrSlug = e.target.value;
+      pendingDeleteClaimId = null;
+      showForkForm = false;
       render();
     } else if (e.target.matches('#cloud-sr-new-backing')) {
       const wrap = root.querySelector('[data-sr-image-wrap]');
       if (wrap) wrap.hidden = e.target.value !== 'oci';
+      const warn = root.querySelector('[data-sr-cloudfs-warn]');
+      if (warn) warn.hidden = e.target.value !== 'cloudfs';
+    } else if (e.target.matches('[data-iam-dek-vol-select]')) {
+      const opt = e.target.selectedOptions?.[0];
+      const vol = e.target.value || '';
+      const ten = opt?.dataset?.tenant || '';
+      const volInp = root.querySelector('[data-iam-dek-vol-id]');
+      const tenInp = root.querySelector('[data-iam-dek-tenant]');
+      if (volInp) volInp.value = vol;
+      if (tenInp && ten) tenInp.value = ten;
+      if (vol) void loadDekRequests(vol, ten);
     } else if (e.target.matches('[data-iam-org]')) {
       iamOrgSlug = e.target.value;
       iamNsSlug = '';
@@ -2402,6 +3115,531 @@
   });
 
   root.addEventListener('click', async e => {
+    if (e.target.closest('[data-sr-fork-btn]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
+      if (!sel?.sr) return;
+      const slugInp = root.querySelector('[data-sr-fork-slug]');
+      const snapInp = root.querySelector('[data-sr-fork-snap]');
+      const newSlug = (slugInp?.value || '').trim();
+      const source_snapshot = (snapInp?.value || '').trim();
+      if (!newSlug) {
+        showToast('error', 'Enter a slug for the cloned os-cowfs volume.');
+        return;
+      }
+      const path = `/api/cloud/orgs/${encodeURIComponent(sel.sr.org_slug)}/namespaces/${encodeURIComponent(sel.sr.namespace_slug)}/sysroots/${encodeURIComponent(sel.sr.slug)}/fork`;
+      const resp = await cloudApiCall('POST', path, {
+        slug: newSlug,
+        ...(source_snapshot ? { source_snapshot } : {}),
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        pendingSelectSrSlug = newSlug;
+        showForkForm = false;
+        if (slugInp) slugInp.value = '';
+        if (snapInp) snapInp.value = '';
+        showToast('notice', `Cloned os-cowfs volume "${newSlug}"${source_snapshot ? ` from snapshot ${source_snapshot}` : ' from HEAD'}.`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+      } else {
+        showToast('error', resp.body?.error || `Fork failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-sr-delete]') && state?.cloud?.context) {
+      const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
+      if (!sel?.sr) return;
+      if (pendingDeleteClaimId !== sel.sr.id) {
+        pendingDeleteClaimId = sel.sr.id;
+        render();
+        return;
+      }
+      pendingDeleteClaimId = null;
+      const path = `/api/cloud/orgs/${encodeURIComponent(sel.sr.org_slug)}/namespaces/${encodeURIComponent(sel.sr.namespace_slug)}/sysroots/${encodeURIComponent(sel.sr.slug)}`;
+      const resp = await cloudApiCall('DELETE', path);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Deleted storage claim "${sel.sr.slug}".`);
+        selectedSrSlug = null;
+        send({ t: 'refresh' });
+        void refreshRichContext();
+      } else {
+        showToast('error', resp.body?.error || `Delete failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-org-create-btn]')) {
+      const slugInp = root.querySelector('[data-iam-org-create-slug]');
+      const nameInp = root.querySelector('[data-iam-org-create-name]');
+      const slug = (slugInp?.value || '').trim().toLowerCase();
+      const display_name = (nameInp?.value || '').trim();
+      if (!slug) {
+        showToast('error', 'Enter an organization slug.');
+        return;
+      }
+      if (slug === 'default' || slug.startsWith('personal-')) {
+        showToast('error', 'Organization slugs "default" and "personal-*" are reserved.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', '/api/cloud/orgs', {
+        slug,
+        ...(display_name ? { display_name } : {}),
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        if (slugInp) slugInp.value = '';
+        if (nameInp) nameInp.value = '';
+        iamOrgSlug = slug;
+        selectedOrgSlug = slug;
+        iamLoadedOrg = null;
+        showToast('notice', `Created organization "${slug}".`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+      } else {
+        showToast('error', resp.body?.error || `Create org failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-org-save-btn]') && iamOrgSlug) {
+      const display_name = (root.querySelector('[data-iam-org-edit-name]')?.value || '').trim();
+      const discoverable = Boolean(root.querySelector('[data-iam-org-edit-discoverable]')?.checked);
+      const resp = await cloudApiCall('PATCH', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}`, {
+        ...(display_name ? { display_name } : {}),
+        discoverable,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Updated organization "${iamOrgSlug}".`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Update org failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-org-transfer-btn]') && iamOrgSlug) {
+      const rawTarget = (root.querySelector('[data-iam-org-transfer-target]')?.value || '').trim();
+      const targetUid = rawTarget !== '' ? Number(rawTarget) : NaN;
+      if (!Number.isInteger(targetUid) || targetUid < 0) {
+        showToast('error', 'Select an active member to receive ownership.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/transfer-owner`, {
+        target_uid: targetUid,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Transferred ownership of "${iamOrgSlug}" to ${resp.body?.new_owner_username || `uid=${targetUid}`}.`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Transfer ownership failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-org-leave-btn]') && iamOrgSlug) {
+      const leaving = iamOrgSlug;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(leaving)}/leave`, {});
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Left organization "${leaving}".`);
+        iamOrgSlug = null;
+        iamLoadedOrg = null;
+        send({ t: 'refresh' });
+        void refreshRichContext();
+      } else if (resp.status === 409) {
+        showToast('error', resp.body?.error || 'You are the last owner of this organization. Transfer ownership to another active member or delete the organization first.');
+      } else {
+        showToast('error', resp.body?.error || `Leave org failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-org-delete-btn]') && iamOrgSlug) {
+      const slug = iamOrgSlug;
+      if (pendingDeleteOrgSlug !== slug) {
+        pendingDeleteOrgSlug = slug;
+        renderOrgLifecycle();
+        return;
+      }
+      pendingDeleteOrgSlug = null;
+      const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${encodeURIComponent(slug)}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Deleted organization "${slug}".`);
+        iamOrgSlug = null;
+        selectedOrgSlug = null;
+        iamLoadedOrg = null;
+        send({ t: 'refresh' });
+        void refreshRichContext();
+      } else {
+        showToast('error', resp.body?.error || `Delete org failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const invAccept = e.target.closest('[data-iam-invite-accept]');
+    if (invAccept) {
+      const id = invAccept.dataset.iamInviteAccept;
+      const resp = await cloudApiCall('POST', `/api/cloud/invites/${encodeURIComponent(id)}/accept`, {});
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Joined "${resp.body?.org_slug || 'organization'}" (${resp.body?.role || 'member'}). Zero encrypted volume DEKs exchanged.`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+        if (iamOrgSlug) void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Accept failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const invDecline = e.target.closest('[data-iam-invite-decline]');
+    if (invDecline) {
+      const id = invDecline.dataset.iamInviteDecline;
+      const resp = await cloudApiCall('POST', `/api/cloud/invites/${encodeURIComponent(id)}/decline`, {});
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Declined invitation.');
+        if (iamOrgSlug) void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Decline failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-redeem-btn]')) {
+      const inp = root.querySelector('[data-iam-redeem-token]');
+      const token = (inp?.value || '').trim();
+      if (!token) {
+        showToast('error', 'Paste an invite token to redeem.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', '/api/cloud/invites/redeem', { token });
+      if (resp.status >= 200 && resp.status < 300) {
+        if (inp) inp.value = '';
+        showToast('notice', `Redeemed invite token for "${resp.body?.org_slug || 'organization'}" (${resp.body?.role || 'member'}). Zero volume DEKs exchanged.`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+        if (iamOrgSlug) void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Redeem failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-invite-send]') && iamOrgSlug) {
+      const userInp = root.querySelector('[data-iam-invite-user]');
+      const username = (userInp?.value || '').trim();
+      const role = root.querySelector('[data-iam-invite-role]')?.value || 'member';
+      const ttl_secs = Number(root.querySelector('[data-iam-invite-ttl]')?.value || 604800);
+      if (!username) {
+        showToast('error', 'Enter a Cloud username to invite.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/invites`, {
+        username, role, ttl_secs,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        if (userInp) userInp.value = '';
+        showToast('notice', `Sent invite to ${username} (${role}). Zero volume DEKs exchanged.`);
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Invite failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const invRevoke = e.target.closest('[data-iam-invite-revoke]');
+    if (invRevoke && iamOrgSlug) {
+      const id = invRevoke.dataset.iamInviteRevoke;
+      const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/invites/${encodeURIComponent(id)}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Revoked direct invite.');
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Revoke failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-link-create]') && iamOrgSlug) {
+      const role = root.querySelector('[data-iam-link-role]')?.value || 'member';
+      const ttl_secs = Number(root.querySelector('[data-iam-link-ttl]')?.value || 86400);
+      const max_uses = Math.max(1, Number(root.querySelector('[data-iam-link-max-uses]')?.value || 5));
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/invite-links`, {
+        role, ttl_secs, max_uses,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        lastCreatedInviteToken = String(resp.body?.token || '');
+        showToast('notice', `Created revocable invite link (${role}, max ${max_uses} uses). Copy the one-time token now.`);
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Create invite link failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-link-token-copy]') && lastCreatedInviteToken) {
+      send({ t: 'copy_text', text: lastCreatedInviteToken });
+      showToast('notice', 'Copied invite token to clipboard.');
+      return;
+    }
+    if (e.target.closest('[data-iam-link-token-dismiss]')) {
+      lastCreatedInviteToken = '';
+      renderInvitesPanel();
+      return;
+    }
+    const linkRevoke = e.target.closest('[data-iam-link-revoke]');
+    if (linkRevoke && iamOrgSlug) {
+      const id = linkRevoke.dataset.iamLinkRevoke;
+      const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/invite-links/${encodeURIComponent(id)}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Revoked invite link.');
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Revoke link failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const joinApply = e.target.closest('[data-iam-join-apply]');
+    if (joinApply) {
+      const targetOrg = joinApply.dataset.iamJoinApply;
+      const note = (root.querySelector('[data-iam-discover-note]')?.value || '').trim();
+      const requested_role = root.querySelector('[data-iam-discover-role]')?.value || 'member';
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(targetOrg)}/join-requests`, {
+        requested_role,
+        ...(note ? { note } : {}),
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Submitted join request to "${targetOrg}".`);
+        if (iamOrgSlug) void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Join request failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const joinApprove = e.target.closest('[data-iam-join-approve]');
+    if (joinApprove && iamOrgSlug) {
+      const id = joinApprove.dataset.iamJoinApprove;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/join-requests/${encodeURIComponent(id)}/approve`, {});
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Approved join request for ${resp.body?.username || 'user'}. Zero volume DEKs exchanged.`);
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Approve failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const joinDeny = e.target.closest('[data-iam-join-deny]');
+    if (joinDeny && iamOrgSlug) {
+      const id = joinDeny.dataset.iamJoinDeny;
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/join-requests/${encodeURIComponent(id)}/deny`, {});
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Denied join request.');
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Deny failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-pk-gen-wrapped]') && iamOrgSlug) {
+      const lblInp = root.querySelector('[data-iam-pk-label]');
+      const label = (lblInp?.value || '').trim() || undefined;
+      if (lblInp) lblInp.value = '';
+      pendingVaultRefresh = 'pubkeys';
+      send({ t: 'generate_publisher_key', org_slug: iamOrgSlug, custody_mode: 'wrapped', ...(label ? { label } : {}) });
+      return;
+    }
+    if (e.target.closest('[data-iam-pk-gen-offline]') && iamOrgSlug) {
+      const lblInp = root.querySelector('[data-iam-pk-label]');
+      const label = (lblInp?.value || '').trim() || undefined;
+      if (lblInp) lblInp.value = '';
+      pendingVaultRefresh = 'pubkeys';
+      send({ t: 'generate_publisher_key', org_slug: iamOrgSlug, custody_mode: 'offline_ci', ...(label ? { label } : {}) });
+      return;
+    }
+    if (e.target.closest('[data-iam-pk-reg-btn]') && iamOrgSlug) {
+      const slugInp = root.querySelector('[data-iam-pk-reg-slug]');
+      const dsaInp = root.querySelector('[data-iam-pk-reg-dsa]');
+      const slhInp = root.querySelector('[data-iam-pk-reg-slh]');
+      const slug = (slugInp?.value || '').trim();
+      const ml_dsa_87_pk_b64 = (dsaInp?.value || '').trim();
+      const slh_dsa_sha2_256s_pk_b64 = (slhInp?.value || '').trim();
+      if (!slug || !ml_dsa_87_pk_b64 || !slh_dsa_sha2_256s_pk_b64) {
+        showToast('error', 'Enter key slug, ML-DSA-87 public key, and SLH-DSA-SHA2-256s public key.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/publisher-keys`, {
+        slug,
+        custody_mode: 'offline_ci',
+        ml_dsa_87_pk_b64,
+        slh_dsa_sha2_256s_pk_b64,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        if (slugInp) slugInp.value = '';
+        if (dsaInp) dsaInp.value = '';
+        if (slhInp) slhInp.value = '';
+        showToast('notice', `Registered Offline CI publisher key "${slug}" (pubkeys only).`);
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Register key failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const pkRotate = e.target.closest('[data-iam-pk-rotate]');
+    if (pkRotate && iamOrgSlug) {
+      pendingVaultRefresh = 'pubkeys';
+      send({ t: 'rewrap_publisher_key', org_slug: iamOrgSlug, publisher_key_id: pkRotate.dataset.iamPkRotate });
+      return;
+    }
+    const pkPin = e.target.closest('[data-iam-pk-pin]');
+    if (pkPin && iamOrgSlug) {
+      const k = iamData.publisherKeys.find(x => x.id === pkPin.dataset.iamPkPin);
+      if (!k) return;
+      const resp = await cloudApiCall('POST', '/api/cloud/trust/publisher-pins', {
+        scope_org: iamOrgSlug,
+        subject_org_id: k.owner_id || `org:${iamOrgSlug}`,
+        publisher_key_id: k.id,
+        label: k.slug || k.id,
+        ml_dsa_87_pk_b64: k.ml_dsa_87_pk_b64,
+        slh_dsa_sha2_256s_pk_b64: k.slh_dsa_sha2_256s_pk_b64,
+        dsa_kid_hex: k.dsa_kid_hex,
+        slh_kid_hex: k.slh_kid_hex,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Pinned publisher key "${k.slug || k.id}" independently of catalog metadata.`);
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Pin failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const pkRevoke = e.target.closest('[data-iam-pk-revoke]');
+    if (pkRevoke && iamOrgSlug) {
+      const id = pkRevoke.dataset.iamPkRevoke;
+      if (pendingRevokePkId !== id) {
+        pendingRevokePkId = id;
+        renderPublisherKeysPanel();
+        return;
+      }
+      pendingRevokePkId = null;
+      const resp = await cloudApiCall('DELETE', `/api/cloud/orgs/${encodeURIComponent(iamOrgSlug)}/publisher-keys/${encodeURIComponent(id)}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Revoked publisher key.');
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Revoke failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-pin-add]') && iamOrgSlug) {
+      const subjInp = root.querySelector('[data-iam-pin-subject]');
+      const keyIdInp = root.querySelector('[data-iam-pin-key-id]');
+      const lblInp = root.querySelector('[data-iam-pin-label]');
+      const dsaInp = root.querySelector('[data-iam-pin-dsa]');
+      const slhInp = root.querySelector('[data-iam-pin-slh]');
+      const subject_org_id = (subjInp?.value || '').trim();
+      const publisher_key_id = (keyIdInp?.value || '').trim();
+      const label = (lblInp?.value || '').trim();
+      const ml_dsa_87_pk_b64 = (dsaInp?.value || '').trim();
+      const slh_dsa_sha2_256s_pk_b64 = (slhInp?.value || '').trim();
+      if (!subject_org_id || !publisher_key_id || !ml_dsa_87_pk_b64 || !slh_dsa_sha2_256s_pk_b64) {
+        showToast('error', 'Enter subject org ID, publisher key ID, and both public keys.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', '/api/cloud/trust/publisher-pins', {
+        scope_org: iamOrgSlug,
+        subject_org_id,
+        publisher_key_id,
+        ...(label ? { label } : {}),
+        ml_dsa_87_pk_b64,
+        slh_dsa_sha2_256s_pk_b64,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        if (subjInp) subjInp.value = '';
+        if (keyIdInp) keyIdInp.value = '';
+        if (lblInp) lblInp.value = '';
+        if (dsaInp) dsaInp.value = '';
+        if (slhInp) slhInp.value = '';
+        showToast('notice', `Pinned publisher key "${publisher_key_id}" independently of catalog metadata.`);
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Pin failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const pinDel = e.target.closest('[data-iam-pin-del]');
+    if (pinDel && iamOrgSlug) {
+      const id = pinDel.dataset.iamPinDel;
+      const resp = await cloudApiCall('DELETE', `/api/cloud/trust/publisher-pins/${encodeURIComponent(id)}`);
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Removed pinned publisher key.');
+        void loadIamOrgData(iamOrgSlug);
+      } else {
+        showToast('error', resp.body?.error || `Unpin failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-dek-load]')) {
+      const vol = (root.querySelector('[data-iam-dek-vol-id]')?.value || '').trim();
+      const ten = (root.querySelector('[data-iam-dek-tenant]')?.value || '').trim();
+      if (!vol) {
+        showToast('error', 'Select or enter a volume ID.');
+        return;
+      }
+      await loadDekRequests(vol, ten);
+      return;
+    }
+    if (e.target.closest('[data-iam-dek-apply]')) {
+      const vol = (root.querySelector('[data-iam-dek-vol-id]')?.value || '').trim();
+      const ten = (root.querySelector('[data-iam-dek-tenant]')?.value || '').trim();
+      const requested_role = root.querySelector('[data-iam-dek-req-role]')?.value || 'reader';
+      if (!vol) {
+        showToast('error', 'Select or enter a volume ID to request DEK access.');
+        return;
+      }
+      const resp = await cloudApiCall('POST', `/api/volumes/${encodeURIComponent(vol)}/dek-requests`, {
+        ...(ten ? { tenant: ten } : {}),
+        requested_role,
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Submitted DEK access request for ${vol} (${requested_role}).`);
+        await loadDekRequests(vol, ten);
+      } else {
+        showToast('error', resp.body?.error || `Request DEK failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    const dekApprove = e.target.closest('[data-iam-dek-approve]');
+    if (dekApprove) {
+      const vol = dekState.volumeId || (root.querySelector('[data-iam-dek-vol-id]')?.value || '').trim();
+      const ten = dekState.tenant || (root.querySelector('[data-iam-dek-tenant]')?.value || '').trim();
+      if (!vol) return;
+      pendingVaultRefresh = 'dek';
+      send({
+        t: 'approve_dek_request',
+        volume_id: vol,
+        request_id: dekApprove.dataset.iamDekApprove,
+        ...(ten ? { tenant: ten } : {}),
+        requester_kem_kid_hex: dekApprove.dataset.iamDekKid || '',
+        requester_kem_pk_b64: dekApprove.dataset.iamDekPk || '',
+      });
+      return;
+    }
+    const dekDeny = e.target.closest('[data-iam-dek-deny]');
+    if (dekDeny) {
+      const vol = dekState.volumeId || (root.querySelector('[data-iam-dek-vol-id]')?.value || '').trim();
+      const ten = dekState.tenant || (root.querySelector('[data-iam-dek-tenant]')?.value || '').trim();
+      const id = dekDeny.dataset.iamDekDeny;
+      if (!vol || !id) return;
+      const resp = await cloudApiCall('POST', `/api/volumes/${encodeURIComponent(vol)}/dek-requests/${encodeURIComponent(id)}/deny`, {
+        ...(ten ? { tenant: ten } : {}),
+      });
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', 'Denied DEK access request.');
+        await loadDekRequests(vol, ten);
+      } else {
+        showToast('error', resp.body?.error || `Deny DEK request failed (HTTP ${resp.status})`);
+      }
+      return;
+    }
+    if (e.target.closest('[data-iam-dek-rotate]')) {
+      const vol = dekState.volumeId || (root.querySelector('[data-iam-dek-vol-id]')?.value || '').trim();
+      const ten = dekState.tenant || (root.querySelector('[data-iam-dek-tenant]')?.value || '').trim();
+      if (!vol) return;
+      pendingVaultRefresh = 'dek';
+      send({
+        t: 'rotate_volume_dek',
+        volume_id: vol,
+        ...(ten ? { tenant: ten } : {}),
+      });
+      return;
+    }
     const tabBtn = e.target.closest('[data-iam-tab]');
     if (tabBtn) {
       iamActiveTab = tabBtn.dataset.iamTab;
@@ -2763,7 +4001,28 @@
         recoveryVerifyFeedback = null;
         pendingRecoveryVerify = null;
         pendingRecoveryRotate = null;
-      } else if (!msg.busy) {
+        pendingVaultRefresh = null;
+        richContext = null;
+        richContextKey = null;
+        dekState = { volumeId: '', tenant: '', loading: false, data: null, approvedCount: null };
+      } else {
+        const snapCtx = cloudSnap.context;
+        const nextKey = snapCtx
+          ? `${snapCtx.uid ?? ''}:${(snapCtx.orgs || []).length}:${(snapCtx.sysroots || []).length}`
+          : null;
+        if (nextKey !== null && richContextKey !== nextKey && !richContextLoading) {
+          void refreshRichContext();
+        }
+        if (!msg.busy && pendingVaultRefresh) {
+          const which = pendingVaultRefresh;
+          pendingVaultRefresh = null;
+          if (!msg.error) {
+            if (which === 'pubkeys' && iamOrgSlug) void loadIamOrgData(iamOrgSlug);
+            else if (which === 'dek' && dekState.volumeId) void loadDekRequests(dekState.volumeId, dekState.tenant);
+          }
+        }
+      }
+      if (cloudSnap.signed_in && !msg.busy) {
         const noticeStr = typeof msg.notice === 'string' ? msg.notice : '';
         const errStr = typeof msg.error === 'string' ? msg.error : '';
         if (pendingRecoveryVerify) {

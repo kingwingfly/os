@@ -1270,3 +1270,102 @@ test('G-01..05, G-09..10 packaged WASI processes bind the seat, exchange private
   await assert.rejects(call('gui_picker_result', { request_id: oldLogin.request_id, surface_id: lock.surface_id, file: new File(['old'], 'old') }), e => e.errno === 'ECANCELED');
 
 });
+
+test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits, and storage class UI parity', async t => {
+  const prevAdd = globalThis.addEventListener;
+  const prevRemove = globalThis.removeEventListener;
+  if (typeof globalThis.addEventListener !== 'function') globalThis.addEventListener = () => {};
+  if (typeof globalThis.removeEventListener !== 'function') globalThis.removeEventListener = () => {};
+  t.after(() => {
+    if (prevAdd === undefined) delete globalThis.addEventListener;
+    else globalThis.addEventListener = prevAdd;
+    if (prevRemove === undefined) delete globalThis.removeEventListener;
+    else globalThis.removeEventListener = prevRemove;
+  });
+  const { isValidCloudApiPortalPath } = await import('../web/gui/compat-bridge.js');
+  for (const ok of [
+    '/api/cloud',
+    '/api/cloud/context',
+    '/api/cloud/orgs/acme/invites',
+    '/api/cloud/orgs/acme/invite-links',
+    '/api/cloud/orgs/acme/join-requests',
+    '/api/cloud/orgs/acme/publisher-keys',
+    '/api/cloud/trust/publisher-pins?scope_org=acme',
+    '/api/volumes/members-keys?volume=os-vol-1',
+    '/api/volumes/os-vol-1/dek-requests',
+    '/api/volumes/os-vol-1/dek-requests?tenant=org-acme',
+    '/api/volumes/os-vol-1/dek-requests/dr-1/approve',
+    '/api/volumes/os-vol-1/dek-requests/dr-1/deny',
+  ]) {
+    assert.equal(isValidCloudApiPortalPath(ok), true, `expected allowed: ${ok}`);
+  }
+  for (const bad of [
+    '',
+    'https://evil.example/api/cloud',
+    '//evil.example/api/cloud',
+    '/api/cloud-auth/status',
+    '/api/fs',
+    '/api/cloud/../fs',
+    '/api/cloud/%2e%2e/fs',
+    '/api/cloud/orgs/a//b',
+    '/api/cloud/orgs/a\0b',
+    '/api/cloud/orgs/a#frag',
+    '/api/cloud/orgs/a\\b',
+    '/api/volumes/rpc',
+    '/api/volumes/packs/deadbeef',
+    '/api/volumes/os-vol-1/dek-requests/dr-1/unknown',
+    '/api/volumes/../dek-requests',
+  ]) {
+    assert.equal(isValidCloudApiPortalPath(bad), false, `expected rejected: ${bad}`);
+  }
+
+  const [bridgeSrc, settingsCss, settingsHtml, settingsJs, mountsHtml, mountsJs, portalRs] = await Promise.all([
+    readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.css', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/mounts/index.html', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/mounts/mounts.js', import.meta.url), 'utf8'),
+    readFile(new URL('../crates/gui-proto/src/portal.rs', import.meta.url), 'utf8'),
+  ]);
+
+  // #987 polish nit #1: signed-out regStatus probe omits ambient cookies.
+  assert.match(bridgeSrc, /const opts = \{ cache: 'no-store', credentials: 'omit' \};/);
+  // CloudApi + vault-brokered portal dispatch present in compat-bridge.js.
+  for (const act of ['cloud_api', 'cloud_sudo', 'generate_publisher_key', 'rewrap_publisher_key', 'approve_dek_request', 'rotate_volume_dek']) {
+    assert.ok(bridgeSrc.includes(`action.action === '${act}'`), `missing compat-bridge handler for ${act}`);
+  }
+  assert.ok(bridgeSrc.includes("status: 'cloud_api_result'") && bridgeSrc.includes('http_status: httpStatus'));
+  assert.ok(bridgeSrc.includes("credentials: 'same-origin'"));
+
+  // #987 polish nit #2: active cloud auth tab hover specificity fix.
+  assert.ok(settingsCss.includes('.cloud-auth-tab:not(.active):hover:not(:disabled)'));
+  assert.ok(!settingsCss.includes('.cloud-auth-tab:hover:not(:disabled)'));
+
+  // Zero hardcoded org:default placeholders in Settings HTML.
+  assert.ok(!settingsHtml.includes('org:default'), 'Settings HTML must not hardcode org:default');
+  // cloud_fs remains unchecked by default.
+  assert.match(settingsHtml, /<input type="checkbox" name="cloud_fs">/);
+  // OCI disabled with Phase 3 dual-signature verification label.
+  assert.match(settingsHtml, /<option value="oci" disabled>[^<]*coming in Phase 3 after dual-signature verification/i);
+  // All existing + new IAM subtabs present.
+  for (const tab of ['members', 'invites', 'pubkeys', 'dek', 'policies', 'sa', 'audit']) {
+    assert.ok(settingsHtml.includes(`data-iam-tab="${tab}"`), `missing IAM tab ${tab}`);
+    assert.ok(settingsHtml.includes(`data-iam-panel="${tab}"`), `missing IAM panel ${tab}`);
+  }
+  assert.match(settingsHtml, /Pinned independently of catalog metadata/i);
+  assert.match(settingsHtml, /Joining an org exchanges zero encrypted volume DEKs/i);
+  assert.match(settingsHtml, /Unapproved org members never receive wraps/i);
+  assert.ok(settingsJs.includes('Non-ZK server-mediated concurrent RWX'));
+  assert.ok(settingsJs.includes('gen #'));
+
+  // Mounts Manager labels all 3 explicit storage classes.
+  assert.ok(mountsHtml.includes('os-cowfs') && mountsHtml.includes('cloudfs') && mountsHtml.includes('ShareFs'));
+  assert.ok(mountsJs.includes('os-cowfs · ZK RWO/ROX') && mountsJs.includes('cloudfs · Non-ZK RWX') && mountsJs.includes('ShareFs (osfs:) · P2P E2EE RWX'));
+  assert.ok(mountsJs.includes('gen #${'));
+
+  // Rust portal contract matches wire tags.
+  for (const variant of ['CloudApi {', 'CloudSudo {', 'GeneratePublisherKey {', 'RewrapPublisherKey {', 'ApproveDekRequest {', 'RotateVolumeDek {', 'CloudApiResult {']) {
+    assert.ok(portalRs.includes(variant), `missing portal.rs variant ${variant}`);
+  }
+});

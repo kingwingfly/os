@@ -51,14 +51,59 @@ async function faststartWarning(file) {
 
 const $ = id => document.getElementById(id);
 
+const MAX_CLOUD_API_PATH_BYTES = 1024;
+const MAX_CLOUD_API_REQ_BODY_BYTES = 256 * 1024;
+const MAX_CLOUD_API_RESP_BODY_BYTES = 512 * 1024;
+const CLOUD_API_METHODS = new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']);
+const SAFE_PATH_SEG_RE = /^[A-Za-z0-9._-]{1,128}$/;
+
+export function isValidCloudApiPortalPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/') || path.length > MAX_CLOUD_API_PATH_BYTES) {
+    return false;
+  }
+  if (path.includes('..') || /[\x00-\x20\x7f\\#]/.test(path)) {
+    return false;
+  }
+  const qIdx = path.indexOf('?');
+  const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+  if (pathname.includes('//') || /%(2e|2f|5c|00)/i.test(pathname)) {
+    return false;
+  }
+  if (pathname === '/api/cloud' || pathname.startsWith('/api/cloud/')) {
+    return pathname.split('/').slice(1).every(seg => seg !== '.' && seg !== '..');
+  }
+  if (pathname === '/api/volumes/members-keys') {
+    return true;
+  }
+  if (pathname.startsWith('/api/volumes/')) {
+    const segs = pathname.slice('/api/volumes/'.length).split('/');
+    const validSeg = s => SAFE_PATH_SEG_RE.test(s) && s !== '.' && s !== '..';
+    if (segs.length === 2 && segs[1] === 'dek-requests') {
+      return validSeg(segs[0]);
+    }
+    if (segs.length === 3 && segs[1] === 'dek-requests') {
+      return validSeg(segs[0]) && validSeg(segs[2]);
+    }
+    if (segs.length === 4 && segs[1] === 'dek-requests' && (segs[3] === 'approve' || segs[3] === 'deny')) {
+      return validSeg(segs[0]) && validSeg(segs[2]);
+    }
+  }
+  return false;
+}
+
 export function installDesktopCompatBridge({
   onSessionEnded,
   onChanged,
   onCloudSignIn,
   onCloudRegister,
   onCloudSignOut,
+  onCloudSudo,
   onCreateSaKey,
   onFinalizeSaKey,
+  onGeneratePublisherKey,
+  onRewrapPublisherKey,
+  onApproveDekRequest,
+  onRotateVolumeDek,
   onVaultAction,
   onLoginChanged,
 } = {}) {
@@ -676,7 +721,7 @@ export function installDesktopCompatBridge({
       // Settings → Accounts & Cloud reflects `open` / `invite` / `closed` accurately
       // (failing closed to `closed` offline or on non-2xx without polluting vault error
       // state or populating signed-in `authStatus` identity fields from ambient cookies).
-      const opts = { cache: 'no-store' };
+      const opts = { cache: 'no-store', credentials: 'omit' };
       if (typeof AbortSignal?.timeout === 'function') opts.signal = AbortSignal.timeout(3000);
       const pubRes = await fetch('/api/cloud-auth/status', opts).catch(() => null);
       if (pubRes?.ok) {
@@ -997,6 +1042,190 @@ export function installDesktopCompatBridge({
             local,
             cloud,
             notice: 'Signed out of Cloud; local processes unaffected.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'cloud_sudo') {
+        if (typeof onCloudSudo !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Cloud step-up sudo is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onCloudSudo(action);
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Cloud step-up sudo active.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'cloud_api') {
+        const reqId = Number.isInteger(action.request_id) ? action.request_id >>> 0 : 0;
+        const sendApiResult = (httpStatus, bodyObjOrStr) => {
+          let bodyJson = typeof bodyObjOrStr === 'string'
+            ? bodyObjOrStr
+            : JSON.stringify(bodyObjOrStr ?? {});
+          if (bodyJson.includes('\0')) {
+            bodyJson = JSON.stringify({ error: 'Upstream response contained invalid NUL byte.' });
+            httpStatus = 502;
+          } else if (new TextEncoder().encode(bodyJson).length > MAX_CLOUD_API_RESP_BODY_BYTES) {
+            bodyJson = JSON.stringify({ error: 'Upstream response exceeded Cloud API portal limit.' });
+            httpStatus = 502;
+          }
+          return sendOutcome({
+            status: 'cloud_api_result',
+            request_id: reqId,
+            http_status: httpStatus,
+            body_json: bodyJson,
+          });
+        };
+        const method = typeof action.method === 'string' ? action.method : '';
+        const path = typeof action.path === 'string' ? action.path : '';
+        if (!CLOUD_API_METHODS.has(method) || !isValidCloudApiPortalPath(path)) {
+          await sendApiResult(400, { error: 'Invalid Cloud API method or path.' });
+          return;
+        }
+        const hasBody = action.body_json != null;
+        if (method === 'GET' && hasBody) {
+          await sendApiResult(400, { error: 'GET requests cannot carry a body.' });
+          return;
+        }
+        if (hasBody && (typeof action.body_json !== 'string' || action.body_json.includes('\0') || new TextEncoder().encode(action.body_json).length > MAX_CLOUD_API_REQ_BODY_BYTES)) {
+          await sendApiResult(413, { error: 'Cloud API request body is invalid or exceeds limit.' });
+          return;
+        }
+        try {
+          const fetchOpts = {
+            method,
+            credentials: 'same-origin',
+            cache: 'no-store',
+            headers: { Accept: 'application/json' },
+          };
+          if (hasBody) {
+            fetchOpts.headers['Content-Type'] = 'application/json';
+            fetchOpts.body = action.body_json;
+          }
+          const resp = await fetch(path, fetchOpts);
+          if (sessionStale()) {
+            await sendApiResult(409, { error: 'cloud_session_changed' });
+            return;
+          }
+          const text = await resp.text();
+          let bodyJson = text.trim() ? text : '{}';
+          try {
+            JSON.parse(bodyJson);
+          } catch {
+            bodyJson = JSON.stringify({ error: text.slice(0, 512) || `HTTP ${resp.status}` });
+          }
+          await sendApiResult(resp.status, bodyJson);
+        } catch (err) {
+          await sendApiResult(502, { error: String(err?.message ?? err ?? 'Cloud API request failed.') });
+        }
+        return;
+      }
+      if (action.action === 'generate_publisher_key') {
+        if (typeof onGeneratePublisherKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Publisher key generation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onGeneratePublisherKey(action, { loginEpoch: beforeEpoch, getLoginEpoch: () => loginChangeEpoch, sessionStale });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Publisher key created.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'rewrap_publisher_key') {
+        if (typeof onRewrapPublisherKey !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Publisher key rotation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onRewrapPublisherKey(action, { loginEpoch: beforeEpoch, getLoginEpoch: () => loginChangeEpoch, sessionStale });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Publisher key rotated.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'approve_dek_request') {
+        if (typeof onApproveDekRequest !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Volume DEK request approval is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onApproveDekRequest(action, { sessionStale });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'DEK access request approved.',
+          });
+        } catch (err) {
+          await sendOutcome({
+            status: 'error',
+            errno: normalizeErrno(err?.errno),
+            detail: String(err?.message ?? err?.detail ?? err),
+          });
+        }
+        return;
+      }
+      if (action.action === 'rotate_volume_dek') {
+        if (typeof onRotateVolumeDek !== 'function') {
+          await sendOutcome({ status: 'error', errno: 'ENOSYS', detail: 'Volume DEK rotation is unavailable.' });
+          return;
+        }
+        try {
+          const result = await onRotateVolumeDek(action, { sessionStale });
+          if (sessionStale()) {
+            await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
+            return;
+          }
+          await sendOutcome({
+            status: 'action_done',
+            notice: result?.notice ?? 'Volume DEK rotated to approved holders.',
           });
         } catch (err) {
           await sendOutcome({

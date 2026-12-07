@@ -294,6 +294,8 @@ pub enum SettingsUiMsg {
         tenant: Option<String>,
         #[serde(default)]
         volume_id: Option<String>,
+        #[serde(default)]
+        claim_generation: u64,
     },
     AttachSysroot {
         org_slug: String,
@@ -307,6 +309,8 @@ pub enum SettingsUiMsg {
         volume_id: Option<String>,
         #[serde(default)]
         read_only: bool,
+        #[serde(default)]
+        claim_generation: u64,
     },
     SetCloudBootPref {
         #[serde(default)]
@@ -348,6 +352,32 @@ pub enum SettingsUiMsg {
         label: Option<String>,
         #[serde(default)]
         expires_at: Option<u64>,
+    },
+    CloudSudo {
+        password: String,
+    },
+    GeneratePublisherKey {
+        org_slug: String,
+        #[serde(default)]
+        label: Option<String>,
+        custody_mode: String,
+    },
+    RewrapPublisherKey {
+        org_slug: String,
+        publisher_key_id: String,
+    },
+    ApproveDekRequest {
+        volume_id: String,
+        request_id: String,
+        #[serde(default)]
+        tenant: Option<String>,
+        requester_kem_kid_hex: String,
+        requester_kem_pk_b64: String,
+    },
+    RotateVolumeDek {
+        volume_id: String,
+        #[serde(default)]
+        tenant: Option<String>,
     },
     VaultAction {
         op: String,
@@ -670,6 +700,9 @@ impl SettingsCore {
                     self.notice = notice;
                 }
             }
+            AccountPortalOutcome::CloudApiResult { .. } => {
+                // Handled directly in `bin/settings.rs` and dispatched by `request_id`.
+            }
             AccountPortalOutcome::SaKeyGenerated { .. } => {
                 // Handled directly in `bin/settings.rs` via scoped `/dev/cloud-ctl` + `FinalizeSaKey`.
                 self.busy = true;
@@ -904,6 +937,78 @@ mod tests {
                 username: None,
                 user_id: None,
             }
+        );
+
+        let sudo: SettingsUiMsg =
+            serde_json::from_str(r#"{"t":"cloud_sudo","password":"secret"}"#).unwrap();
+        assert_eq!(
+            sudo,
+            SettingsUiMsg::CloudSudo {
+                password: "secret".into()
+            }
+        );
+        let gen_pk: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"generate_publisher_key","org_slug":"acme","label":"ci","custody_mode":"offline_ci"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            gen_pk,
+            SettingsUiMsg::GeneratePublisherKey {
+                org_slug: "acme".into(),
+                label: Some("ci".into()),
+                custody_mode: "offline_ci".into(),
+            }
+        );
+        let rewrap_pk: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"rewrap_publisher_key","org_slug":"acme","publisher_key_id":"pk-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rewrap_pk,
+            SettingsUiMsg::RewrapPublisherKey {
+                org_slug: "acme".into(),
+                publisher_key_id: "pk-1".into(),
+            }
+        );
+        let approve: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"approve_dek_request","volume_id":"vol-1","request_id":"dr-1","tenant":"org-acme","requester_kem_kid_hex":"abcd","requester_kem_pk_b64":"AAAA"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            approve,
+            SettingsUiMsg::ApproveDekRequest {
+                volume_id: "vol-1".into(),
+                request_id: "dr-1".into(),
+                tenant: Some("org-acme".into()),
+                requester_kem_kid_hex: "abcd".into(),
+                requester_kem_pk_b64: "AAAA".into(),
+            }
+        );
+        let rotate: SettingsUiMsg =
+            serde_json::from_str(r#"{"t":"rotate_volume_dek","volume_id":"vol-1"}"#).unwrap();
+        assert_eq!(
+            rotate,
+            SettingsUiMsg::RotateVolumeDek {
+                volume_id: "vol-1".into(),
+                tenant: None,
+            }
+        );
+        let attach: SettingsUiMsg = serde_json::from_str(
+            r#"{"t":"attach_sysroot","org_slug":"acme","namespace_slug":"default","slug":"files","sysroot_id":"sr:acme:default:files","backing":"cloudfs","claim_generation":3}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            attach,
+            SettingsUiMsg::AttachSysroot {
+                claim_generation: 3,
+                ..
+            }
+        ));
+        assert!(
+            serde_json::from_str::<SettingsUiMsg>(
+                r#"{"t":"cloud_sudo","password":"x","rogue":true}"#
+            )
+            .is_err()
         );
 
         let reg: SettingsUiMsg = serde_json::from_str(

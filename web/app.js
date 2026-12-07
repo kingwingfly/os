@@ -51,8 +51,13 @@ const desktopBridge = installDesktopCompatBridge({
   onCloudSignIn: (username, password, scope) => cloudSignIn(username, password, scope),
   onCloudRegister: (username, password, scope) => cloudRegister(username, password, scope),
   onCloudSignOut: () => cloudSignOut(),
+  onCloudSudo: action => handleCloudSudo(action),
   onCreateSaKey: (action, ctx) => handleCreateSaKey(action, ctx),
   onFinalizeSaKey: (action, ctx) => handleFinalizeSaKey(action, ctx),
+  onGeneratePublisherKey: (action, ctx) => handleGeneratePublisherKey(action, ctx),
+  onRewrapPublisherKey: (action, ctx) => handleRewrapPublisherKey(action, ctx),
+  onApproveDekRequest: (action, ctx) => handleApproveDekRequest(action, ctx),
+  onRotateVolumeDek: (action, ctx) => handleRotateVolumeDek(action, ctx),
   onVaultAction: action => handleVaultAction(action),
   onLoginChanged: () => {
     purgeAllPendingSaKeys();
@@ -179,9 +184,9 @@ function purgeAllPendingSaKeys({ closeDisplayedSecrets = true } = {}) {
   }
   pendingSaKeys.clear();
   if (closeDisplayedSecrets) {
-    // Codex H1: Never let a displayed one-time SA private key dialog survive account switch,
-    // lock, logout, or poweroff (also revokes any pending download blob URLs & clears DOM text).
-    dismissOneTimeSecretDialogs({ kinds: ['sa-key'] });
+    // Codex H1: Never let a displayed one-time SA or offline CI publisher key dialog survive
+    // account switch, lock, logout, or poweroff (revokes pending blob URLs & clears DOM text).
+    dismissOneTimeSecretDialogs({ kinds: ['sa-key', 'publisher-key'] });
   }
 }
 
@@ -428,6 +433,463 @@ async function handleSessionRotated({ detachOnly = false, expectedUserId = null,
     changed();
     throw err;
   }
+}
+
+async function handleCloudSudo(action) {
+  const password = String(action?.password || '');
+  if (!password) throw new Error('Enter your Cloud password for step-up re-authentication.');
+  const res = await pqcSudo(password, { origin: location.origin, kernelPort: kernelPort() });
+  const until = typeof res?.sudo_until === 'number'
+    ? ` until ${new Date(res.sudo_until * 1000).toLocaleTimeString()}`
+    : '';
+  return { notice: `Cloud step-up sudo verified${until}.` };
+}
+
+function normalizePublisherKeySlug(rawLabel) {
+  const base = String(rawLabel || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32)
+    .replace(/-+$/, '');
+  if (base) return base;
+  const rand = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(36)}`).replace(/[^a-z0-9]/g, '').slice(0, 8);
+  return `pub-${rand || 'key'}`;
+}
+
+function makePublisherKeyId() {
+  const raw = (globalThis.crypto?.randomUUID?.() ?? `${Date.now().toString(16)}${Math.random().toString(16).slice(2)}`)
+    .replace(/[^a-zA-Z0-9]/g, '')
+    .slice(0, 24);
+  return `pk-${raw}`;
+}
+
+async function fetchSameOriginJson(path, options = {}) {
+  const resp = await fetch(path, {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    ...options,
+    headers: {
+      Accept: 'application/json',
+      ...(options.body ? { 'Content-Type': 'application/json' } : {}),
+      ...(options.headers || {}),
+    },
+  });
+  let body = {};
+  try { body = await resp.json(); } catch { body = {}; }
+  if (!resp.ok) {
+    const err = new Error(body?.error || `Request failed (HTTP ${resp.status})`);
+    err.status = resp.status;
+    err.errno = resp.status === 401 || resp.status === 403 ? 'EACCES'
+      : resp.status === 404 ? 'ENOENT'
+      : resp.status === 409 || resp.status === 412 ? 'ESTALE'
+      : 'EIO';
+    throw err;
+  }
+  return body;
+}
+
+function extractOwnerRecipients(owners) {
+  if (!Array.isArray(owners)) return [];
+  return owners
+    .map(o => ({
+      uid: o?.uid,
+      kem_kid_hex: String(o?.kem_kid_hex || '').trim(),
+      kem_pk_b64: String(o?.kem_pk_b64 || o?.ml_kem_1024_pk_b64 || '').trim(),
+    }))
+    .filter(r => r.kem_kid_hex && r.kem_pk_b64);
+}
+
+async function handleGeneratePublisherKey(action, ctx = {}) {
+  const orgSlug = String(action?.org_slug || '').trim();
+  const custodyMode = action?.custody_mode === 'offline_ci' ? 'offline_ci' : 'wrapped';
+  const slug = normalizePublisherKeySlug(action?.label);
+  if (!orgSlug) throw new Error('Organization slug is required.');
+
+  const ownerId = `org:${orgSlug}`;
+  const publisherKeyId = makePublisherKeyId();
+  let recipients = [];
+  if (custodyMode === 'wrapped') {
+    const listData = await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
+    recipients = extractOwnerRecipients(listData?.owners);
+    if (!recipients.length) {
+      throw new Error('No active unlocked organization owners with ML-KEM-1024 public keys are available for wrapping.');
+    }
+  }
+  if (ctx.sessionStale?.()) {
+    throw Object.assign(new Error('Session changed while preparing publisher key.'), { errno: 'ECANCELED' });
+  }
+
+  const rpcRes = await kernelPort().request('vault_generate_publisher_key', {
+    publisherKeyId,
+    ownerId,
+    keyVersion: 1,
+    custodyMode,
+    ...(custodyMode === 'wrapped' ? { recipients } : { recipients: [] }),
+  });
+  let offlineBundleB64 = custodyMode === 'offline_ci' ? String(rpcRes?.offline_bundle_b64 || '') : '';
+  if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
+  try {
+    if (ctx.sessionStale?.()) {
+      throw Object.assign(new Error('Session changed while generating publisher key.'), { errno: 'ECANCELED' });
+    }
+    const postBody = {
+      publisher_key_id: publisherKeyId,
+      slug,
+      custody_mode: custodyMode,
+      ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
+      slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
+      dsa_kid_hex: rpcRes.dsa_kid_hex,
+      slh_kid_hex: rpcRes.slh_kid_hex,
+      key_version: 1,
+      ...(custodyMode === 'wrapped' ? { wraps: rpcRes.wraps || [] } : {}),
+    };
+    const created = await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`, {
+      method: 'POST',
+      body: JSON.stringify(postBody),
+    });
+    const createdKey = created?.publisher_key || {};
+    const finalId = String(createdKey.id || publisherKeyId);
+    const dsaKid = String(createdKey.dsa_kid_hex || rpcRes.dsa_kid_hex || '');
+    const slhKid = String(createdKey.slh_kid_hex || rpcRes.slh_kid_hex || '');
+
+    if (custodyMode === 'offline_ci' && offlineBundleB64 && !ctx.sessionStale?.()) {
+      const secretDoc = JSON.stringify({
+        version: 1,
+        custody_mode: 'offline_ci',
+        publisher_key_id: finalId,
+        org_slug: orgSlug,
+        owner_id: ownerId,
+        slug,
+        key_version: 1,
+        ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
+        dsa_kid_hex: dsaKid,
+        slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
+        slh_kid_hex: slhKid,
+        offline_bundle_b64: offlineBundleB64,
+      }, null, 2);
+      void showOneTimeSecretDialog({
+        kind: 'publisher-key',
+        title: `Offline CI Publisher Key (${orgSlug}/${slug})`,
+        subtitle: 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s 128-byte seed bundle generated inside the isolated vault Worker. Only public keys were uploaded to Cloud. Download this bundle now — it will not be shown again.',
+        secretText: secretDoc,
+        filename: `${orgSlug}-${slug}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
+        requireAck: false,
+      });
+    }
+    return {
+      notice: custodyMode === 'offline_ci'
+        ? `Registered Offline CI publisher key "${slug}" (${dsaKid.slice(0, 12)}…) — save private bundle from dialog.`
+        : `Created ZK-wrapped publisher key "${slug}" (${dsaKid.slice(0, 12)}…) for ${recipients.length} owner(s).`,
+    };
+  } finally {
+    offlineBundleB64 = '';
+  }
+}
+
+async function handleRewrapPublisherKey(action, ctx = {}) {
+  const orgSlug = String(action?.org_slug || '').trim();
+  const publisherKeyId = String(action?.publisher_key_id || '').trim();
+  if (!orgSlug || !publisherKeyId) throw new Error('Organization and publisher key ID are required.');
+
+  const listData = await fetchSameOriginJson(`/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
+  const keys = Array.isArray(listData?.publisher_keys) ? listData.publisher_keys : [];
+  const target = keys.find(k => k?.id === publisherKeyId);
+  if (!target) throw new Error('Publisher key not found in this organization.');
+  if (target.status === 'revoked' || target.revoked_at) {
+    throw new Error('Cannot rotate a revoked publisher key.');
+  }
+  const ownerId = String(target.owner_id || `org:${orgSlug}`);
+  const newKeyVersion = (Number(target.key_version) || 1) + 1;
+
+  if (target.custody_mode === 'offline_ci') {
+    const rpcRes = await kernelPort().request('vault_generate_publisher_key', {
+      publisherKeyId: target.id,
+      ownerId,
+      keyVersion: newKeyVersion,
+      custodyMode: 'offline_ci',
+      recipients: [],
+    });
+    let offlineBundleB64 = String(rpcRes?.offline_bundle_b64 || '');
+    if (rpcRes && 'offline_bundle_b64' in rpcRes) rpcRes.offline_bundle_b64 = '';
+    try {
+      if (ctx.sessionStale?.()) {
+        throw Object.assign(new Error('Session changed while rotating publisher key.'), { errno: 'ECANCELED' });
+      }
+      await fetchSameOriginJson(
+        `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys/${encodeURIComponent(publisherKeyId)}/rotate`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            key_version: newKeyVersion,
+            ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
+            slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
+            dsa_kid_hex: rpcRes.dsa_kid_hex,
+            slh_kid_hex: rpcRes.slh_kid_hex,
+          }),
+        },
+      );
+      if (offlineBundleB64 && !ctx.sessionStale?.()) {
+        const dsaKid = String(rpcRes.dsa_kid_hex || '');
+        const secretDoc = JSON.stringify({
+          version: 1,
+          custody_mode: 'offline_ci',
+          publisher_key_id: target.id,
+          org_slug: orgSlug,
+          owner_id: ownerId,
+          slug: target.slug || target.id,
+          key_version: newKeyVersion,
+          ml_dsa_87_pk_b64: rpcRes.ml_dsa_87_pk_b64,
+          dsa_kid_hex: dsaKid,
+          slh_dsa_sha2_256s_pk_b64: rpcRes.slh_dsa_sha2_256s_pk_b64,
+          slh_kid_hex: rpcRes.slh_kid_hex,
+          offline_bundle_b64: offlineBundleB64,
+        }, null, 2);
+        void showOneTimeSecretDialog({
+          kind: 'publisher-key',
+          title: `Rotated Offline CI Publisher Key (${orgSlug}/${target.slug || target.id} v${newKeyVersion})`,
+          subtitle: 'New dual ML-DSA-87 + SLH-DSA-SHA2-256s seed bundle. Replace the previous exported CI key — this bundle is shown only once.',
+          secretText: secretDoc,
+          filename: `${orgSlug}-${target.slug || target.id}-v${newKeyVersion}-${dsaKid.slice(0, 12)}.pqc-publisher-key.json`,
+          requireAck: false,
+        });
+      }
+      return { notice: `Rotated Offline CI publisher key "${target.slug || target.id}" to v${newKeyVersion} — save new bundle from dialog.` };
+    } finally {
+      offlineBundleB64 = '';
+    }
+  }
+
+  if (!target.my_wrap) {
+    throw new Error('You do not hold an active owner wrap for this publisher key.');
+  }
+  const recipients = extractOwnerRecipients(listData?.owners);
+  if (!recipients.length) {
+    throw new Error('No active unlocked organization owners with ML-KEM-1024 public keys found.');
+  }
+  const rpcRes = await kernelPort().request('vault_rewrap_publisher_key', {
+    currentWrap: target.my_wrap,
+    publisherKeyId: target.id,
+    ownerId,
+    newKeyVersion,
+    recipients,
+  });
+  if (ctx.sessionStale?.()) {
+    throw Object.assign(new Error('Session changed while re-wrapping publisher key.'), { errno: 'ECANCELED' });
+  }
+  await fetchSameOriginJson(
+    `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys/${encodeURIComponent(publisherKeyId)}/rotate`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        key_version: newKeyVersion,
+        wraps: rpcRes.wraps || [],
+      }),
+    },
+  );
+  return {
+    notice: `Re-wrapped publisher key "${target.slug || target.id}" to v${newKeyVersion} for ${recipients.length} owner(s).`,
+  };
+}
+
+async function handleApproveDekRequest(action, ctx = {}) {
+  const volumeId = String(action?.volume_id || '').trim();
+  const requestId = String(action?.request_id || '').trim();
+  const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
+  if (!volumeId || !requestId) throw new Error('Volume ID and request ID are required.');
+
+  const qs = reqTenant ? `?tenant=${encodeURIComponent(reqTenant)}` : '';
+  const mkQs = reqTenant ? `&tenant=${encodeURIComponent(reqTenant)}` : '';
+  const [dekData, mkData] = await Promise.all([
+    fetchSameOriginJson(`/api/volumes/${encodeURIComponent(volumeId)}/dek-requests${qs}`),
+    fetchSameOriginJson(`/api/volumes/members-keys?volume=${encodeURIComponent(volumeId)}${mkQs}`).catch(() => null),
+  ]);
+  if (dekData?.rekey_required) {
+    throw Object.assign(
+      new Error('Volume requires DEK rotation before approving new access requests (rekey_required).'),
+      { errno: 'ESTALE' },
+    );
+  }
+  if (!dekData?.caller_active_wrap) {
+    throw Object.assign(
+      new Error('You do not hold an active DEK wrap for this volume at the current epoch.'),
+      { errno: 'EACCES' },
+    );
+  }
+  const effectiveTenant = String(dekData.tenant || reqTenant || '').trim() || undefined;
+  const rows = Array.isArray(dekData.requests) ? dekData.requests : [];
+  const row = rows.find(r => r?.id === requestId);
+  if (row?.key_stale) {
+    throw Object.assign(
+      new Error('Requester rotated identity keys after applying; ask them to submit a new DEK request.'),
+      { errno: 'ESTALE' },
+    );
+  }
+  const requesterKemKidHex = String(row?.requester_kem_kid_hex || action.requester_kem_kid_hex || '').trim();
+  const requesterKemPkB64 = String(row?.requester_kem_pk_b64 || action.requester_kem_pk_b64 || '').trim();
+  if (!requesterKemKidHex || !requesterKemPkB64) {
+    throw new Error('Requester active ML-KEM-1024 public key is unavailable.');
+  }
+  if (action.requester_kem_kid_hex && requesterKemKidHex !== action.requester_kem_kid_hex) {
+    throw Object.assign(new Error('Requester KEM key ID changed; refresh DEK requests and retry.'), { errno: 'ESTALE' });
+  }
+
+  const rpcRes = await kernelPort().request('vault_approve_dek_request', {
+    ...(effectiveTenant ? { tenant: effectiveTenant } : {}),
+    volumeId,
+    currentWrap: dekData.caller_active_wrap,
+    requesterKemKidHex,
+    requesterKemPkB64,
+    ...(Array.isArray(mkData?.granters) ? { granters: mkData.granters } : {}),
+  });
+  if (ctx.sessionStale?.()) {
+    throw Object.assign(new Error('Session changed while approving DEK request.'), { errno: 'ECANCELED' });
+  }
+  await fetchSameOriginJson(
+    `/api/volumes/${encodeURIComponent(volumeId)}/dek-requests/${encodeURIComponent(requestId)}/approve`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(effectiveTenant ? { tenant: effectiveTenant } : {}),
+        wrap: rpcRes.wrap,
+      }),
+    },
+  );
+  const who = row?.username ? ` for ${row.username}` : '';
+  return {
+    notice: `Approved DEK request${who} on ${volumeId} (epoch ${rpcRes.key_epoch ?? dekData.key_epoch}).`,
+  };
+}
+
+function bytesToBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+async function volumeRpcCall(volumeId, tenant, call) {
+  const headers = { 'X-OS-Volume': volumeId };
+  if (tenant) headers['X-OS-Tenant'] = tenant;
+  return fetchSameOriginJson('/api/volumes/rpc', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ version: 2, volume: volumeId, call }),
+  });
+}
+
+async function handleRotateVolumeDek(action, ctx = {}) {
+  const volumeId = String(action?.volume_id || '').trim();
+  const reqTenant = typeof action?.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null;
+  if (!volumeId) throw new Error('Volume ID is required.');
+
+  const qs = reqTenant ? `?tenant=${encodeURIComponent(reqTenant)}` : '';
+  const mkQs = reqTenant ? `&tenant=${encodeURIComponent(reqTenant)}` : '';
+  const [dekData, mkData] = await Promise.all([
+    fetchSameOriginJson(`/api/volumes/${encodeURIComponent(volumeId)}/dek-requests${qs}`),
+    fetchSameOriginJson(`/api/volumes/members-keys?volume=${encodeURIComponent(volumeId)}${mkQs}`),
+  ]);
+  if (!dekData?.caller_active_wrap) {
+    throw Object.assign(
+      new Error('You do not hold an active DEK wrap for this volume at the current epoch.'),
+      { errno: 'EACCES' },
+    );
+  }
+  const effectiveTenant = String(dekData.tenant || mkData?.tenant || reqTenant || '').trim() || undefined;
+  const members = Array.isArray(mkData?.members) ? mkData.members : [];
+  const recipients = members
+    .map(m => ({
+      kem_kid_hex: String(m?.kem_kid_hex || '').trim(),
+      kem_pk_b64: String(m?.kem_pk_b64 || m?.ml_kem_1024_pk_b64 || '').trim(),
+    }))
+    .filter(r => r.kem_kid_hex && r.kem_pk_b64);
+  if (!recipients.length) {
+    throw new Error('Server returned zero approved active wrap holders for DEK rotation.');
+  }
+  const newKeyEpoch = (Number(dekData.key_epoch) || 0) + 1;
+
+  // Best-effort fetch of existing sealed LineageKeyring so historical epochs stay wrapped.
+  let sealedKeyringB64;
+  const callerKid = String(dekData.caller_active_wrap?.recipient_kid_hex || '').trim();
+  if (callerKid) {
+    try {
+      const wrapsResp = await volumeRpcCall(volumeId, effectiveTenant, {
+        op: 'get_dek_wraps',
+        recipient_kid_hex: callerKid,
+      });
+      const rawKeyring = wrapsResp?.sealed_keyring ?? wrapsResp?.DekWraps?.sealed_keyring;
+      if (Array.isArray(rawKeyring) && rawKeyring.length > 0) {
+        sealedKeyringB64 = bytesToBase64Url(Uint8Array.from(rawKeyring));
+      }
+    } catch { /* commit step below will report access/lease constraints clearly */ }
+  }
+
+  const rpcRes = await kernelPort().request('vault_rotate_volume_dek', {
+    ...(effectiveTenant ? { tenant: effectiveTenant } : {}),
+    volumeId,
+    currentWrap: dekData.caller_active_wrap,
+    newKeyEpoch,
+    recipients,
+    approvedWrapKids: recipients.map(r => r.kem_kid_hex),
+    ...(Array.isArray(mkData?.granters) ? { granters: mkData.granters } : {}),
+    ...(sealedKeyringB64 ? { sealedKeyringB64 } : {}),
+  });
+  if (ctx.sessionStale?.()) {
+    throw Object.assign(new Error('Session changed while rotating volume DEK.'), { errno: 'ECANCELED' });
+  }
+
+  const storedWraps = Array.isArray(rpcRes?.stored_wraps) ? rpcRes.stored_wraps : [];
+  const originLineage = rpcRes?.origin_lineage_id || dekData.origin_lineage_id_hex;
+  if (!storedWraps.length || !originLineage) {
+    throw new Error('Vault Worker returned incomplete rotated DEK wrap batch.');
+  }
+  let sealedKeyringBytes = [];
+  if (Array.isArray(rpcRes?.sealed_keyring)) {
+    sealedKeyringBytes = rpcRes.sealed_keyring;
+  } else if (rpcRes?.sealed_keyring instanceof Uint8Array) {
+    sealedKeyringBytes = Array.from(rpcRes.sealed_keyring);
+  } else if (typeof rpcRes?.sealed_keyring_b64 === 'string' && rpcRes.sealed_keyring_b64) {
+    sealedKeyringBytes = Array.from(decodeBase64UrlStrict(rpcRes.sealed_keyring_b64));
+  }
+
+  let lease = null;
+  try {
+    const attached = await volumeRpcCall(volumeId, effectiveTenant, {
+      op: 'attach_rw',
+      mode: 'exclusive',
+    });
+    const head = attached?.head ?? attached?.Attached?.head;
+    if (!head || typeof head.incarnation !== 'number' || typeof head.fence !== 'number') {
+      throw new Error('Volume attach_rw returned no writer fence.');
+    }
+    lease = { incarnation: head.incarnation, fence: head.fence };
+    await volumeRpcCall(volumeId, effectiveTenant, {
+      op: 'rotate_key_epoch',
+      lease,
+      update: {
+        origin_lineage_id: originLineage,
+        new_key_epoch: newKeyEpoch,
+        wraps: storedWraps,
+        ...(sealedKeyringBytes.length ? { sealed_keyring: sealedKeyringBytes } : {}),
+      },
+    });
+  } catch (err) {
+    const detail = String(err?.message ?? err);
+    if (err?.status === 409 || /EBUSY/i.test(detail)) {
+      throw Object.assign(
+        new Error(`Volume ${volumeId} has an active writer lease elsewhere; unmount or let the writer commit epoch ${newKeyEpoch}.`),
+        { errno: 'EBUSY' },
+      );
+    }
+    throw new Error(`Failed committing rotated DEK epoch ${newKeyEpoch} for ${volumeId}: ${detail}`);
+  } finally {
+    if (lease) {
+      await volumeRpcCall(volumeId, effectiveTenant, { op: 'detach_rw', lease }).catch(() => {});
+    }
+  }
+  return {
+    notice: `Rotated DEK for ${volumeId} to epoch ${newKeyEpoch} (${storedWraps.length} approved holder${storedWraps.length === 1 ? '' : 's'} only).`,
+  };
 }
 
 async function handleVaultAction(action) {
@@ -1272,6 +1734,10 @@ window.os = {
   pqcRotateIdentity: (u, pw, rk, opts = {}) => pqcRotateIdentity(u, pw, rk, { origin: location.origin, kernelPort: kernelPort(), onSessionRotated: handleSessionRotated, ...opts }),
   pqcGenerateSaKeypair,
   pqcSignSaJwt,
+  vaultGeneratePublisherKey: args => kernelPort().request('vault_generate_publisher_key', args),
+  vaultRewrapPublisherKey: args => kernelPort().request('vault_rewrap_publisher_key', args),
+  vaultApproveDekRequest: args => kernelPort().request('vault_approve_dek_request', args),
+  vaultRotateVolumeDek: args => kernelPort().request('vault_rotate_volume_dek', args),
   restoreVaultOnReload: (opts = {}) => restoreVaultOnReload({ origin: location.origin, kernelPort: kernelPort(), ...opts }),
   setStrictVolatileMode: (enabled, opts = {}) => setStrictVolatileMode(enabled, { origin: location.origin, kernelPort: kernelPort(), ...opts }),
   isStrictVolatileMode,
