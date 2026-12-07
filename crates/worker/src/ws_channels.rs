@@ -48,63 +48,112 @@ pub(crate) fn parse_present_deck_path(path: &str) -> Option<(&str, Option<&str>)
     }
 }
 
-fn read_bound_deck_meta(meta_json: &str) -> Option<(String, u64)> {
-    let val: Value = serde_json::from_str(meta_json).ok()?;
-    let obj = val.as_object()?;
-    let sr = obj.get("deck_sysroot")?.as_str()?.trim();
-    let claim_gen = obj.get("deck_generation")?.as_u64()?;
-    if sr.is_empty() || sr == abi::sysroot::DEFAULT_SYSROOT_ID || claim_gen == 0 {
-        return None;
-    }
-    Some((sr.to_owned(), claim_gen))
+/// Server-managed secondary `cloudfs` deck binding persisted strictly in dedicated `ws_channels`
+/// columns (`deck_sysroot`, `deck_generation`, `deck_do_name`). Pre-upgrade rows have `NULL` in
+/// these columns and never route cross-tenant from legacy `meta_json`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeckBinding {
+    sysroot: String,
+    generation: u64,
+    do_name: String,
 }
 
-/// Strip untrusted server-managed deck binding fields (`deck_generation`, `deck_do_name`) and,
-/// when a `kind == "present"` channel specifies `meta.deck_sysroot`, verify write authorization
-/// on the active `cloudfs` claim and stamp the server-authoritative `deck_generation`.
+fn read_bound_deck(ch: &ChannelRow) -> Option<DeckBinding> {
+    let sr = ch.deck_sysroot.as_deref()?.trim();
+    let claim_gen = u64::try_from(ch.deck_generation?).ok()?;
+    let do_name = ch.deck_do_name.as_deref()?.trim();
+    if sr.is_empty()
+        || sr == abi::sysroot::DEFAULT_SYSROOT_ID
+        || claim_gen == 0
+        || do_name.is_empty()
+        || do_name != os_cloud_iam::tenancy::cloudfs_do_name(sr)
+    {
+        return None;
+    }
+    Some(DeckBinding {
+        sysroot: sr.to_owned(),
+        generation: claim_gen,
+        do_name: do_name.to_owned(),
+    })
+}
+
+fn set_bound_deck(ch: &mut ChannelRow, binding: Option<DeckBinding>) {
+    match binding {
+        Some(b) => {
+            ch.deck_sysroot = Some(b.sysroot);
+            ch.deck_generation = i64::try_from(b.generation).ok();
+            ch.deck_do_name = Some(b.do_name);
+        }
+        None => {
+            ch.deck_sysroot = None;
+            ch.deck_generation = None;
+            ch.deck_do_name = None;
+        }
+    }
+}
+
+fn deck_binding_sql(
+    sysroot: Option<&str>,
+    generation: Option<i64>,
+    do_name: Option<&str>,
+) -> [SqlStorageValue; 3] {
+    [
+        sysroot.map_or(SqlStorageValue::Null, text),
+        generation.map_or(SqlStorageValue::Null, int),
+        do_name.map_or(SqlStorageValue::Null, text),
+    ]
+}
+
+/// Strip untrusted server-managed deck binding fields (`deck_generation`, `deck_do_name`, plus
+/// `deck_sysroot` on non-`present` channels) from `meta_json` and compute the server-managed
+/// `(deck_sysroot, deck_generation, deck_do_name)` column tuple. Only the channel owner with live
+/// write IAM on the active `cloudfs` claim may set, change, or clear a binding.
 fn sanitize_and_bind_channel_meta(
     db: &Db,
     kind: &str,
     is_owner: bool,
-    existing_meta_json: Option<&str>,
+    existing_binding: Option<&DeckBinding>,
+    is_patch: bool,
     mut meta: Value,
     creds: &ReqCreds,
-) -> std::result::Result<String, Reply> {
-    if let Some(obj) = meta.as_object_mut() {
+) -> std::result::Result<(String, Option<DeckBinding>), Reply> {
+    let binding = if let Some(obj) = meta.as_object_mut() {
         obj.remove("deck_generation");
         obj.remove("deck_do_name");
         if kind != "present" {
             obj.remove("deck_sysroot");
+            None
         } else {
-            let prev_binding = existing_meta_json.and_then(read_bound_deck_meta);
             match obj.get("deck_sysroot").cloned() {
                 None => {
                     // Non-owner co-writers cannot clear or alter the owner's server-bound deck claim.
-                    if existing_meta_json.is_some()
-                        && !is_owner
-                        && let Some((prev_sr, prev_gen)) = prev_binding
-                    {
-                        obj.insert("deck_sysroot".into(), json!(prev_sr));
-                        obj.insert("deck_generation".into(), json!(prev_gen));
+                    if is_patch && !is_owner {
+                        if let Some(prev) = existing_binding {
+                            obj.insert("deck_sysroot".into(), json!(prev.sysroot));
+                        }
+                        existing_binding.cloned()
+                    } else {
+                        None
                     }
                 }
                 Some(Value::Null) => {
-                    if existing_meta_json.is_some() && !is_owner && prev_binding.is_some() {
+                    if is_patch && !is_owner && existing_binding.is_some() {
                         return Err(Reply::error(
                             "Only the channel owner may change deck_sysroot",
                             403,
                         ));
                     }
                     obj.remove("deck_sysroot");
+                    None
                 }
                 Some(Value::String(raw_sr)) => {
                     let sr_trimmed = raw_sr.trim();
-                    if existing_meta_json.is_some() && !is_owner {
-                        if let Some((prev_sr, prev_gen)) = prev_binding
-                            && prev_sr == sr_trimmed
+                    if is_patch && !is_owner {
+                        if let Some(prev) = existing_binding
+                            && prev.sysroot == sr_trimmed
                         {
-                            obj.insert("deck_sysroot".into(), json!(prev_sr));
-                            obj.insert("deck_generation".into(), json!(prev_gen));
+                            obj.insert("deck_sysroot".into(), json!(prev.sysroot));
+                            Some(prev.clone())
                         } else {
                             return Err(Reply::error(
                                 "Only the channel owner may change deck_sysroot",
@@ -143,14 +192,27 @@ fn sanitize_and_bind_channel_meta(
                                 404,
                             ));
                         };
-                        if claim.generation == 0 {
+                        if claim.generation == 0 || i64::try_from(claim.generation).is_err() {
                             return Err(Reply::error(
                                 "Invalid cloudfs claim generation for deck_sysroot",
                                 409,
                             ));
                         }
+                        if claim.do_name.is_empty()
+                            || claim.do_name != grant.do_name
+                            || claim.do_name != os_cloud_iam::tenancy::cloudfs_do_name(&claim.id)
+                        {
+                            return Err(Reply::error(
+                                "Inconsistent cloudfs claim route for deck_sysroot",
+                                409,
+                            ));
+                        }
                         obj.insert("deck_sysroot".into(), json!(claim.id));
-                        obj.insert("deck_generation".into(), json!(claim.generation));
+                        Some(DeckBinding {
+                            sysroot: claim.id,
+                            generation: claim.generation,
+                            do_name: claim.do_name,
+                        })
                     }
                 }
                 Some(_) => {
@@ -158,12 +220,17 @@ fn sanitize_and_bind_channel_meta(
                 }
             }
         }
-    }
+    } else if kind == "present" && is_patch && !is_owner {
+        // Non-object metadata from a non-owner co-writer cannot clear the owner's binding.
+        existing_binding.cloned()
+    } else {
+        None
+    };
     let s = meta.to_string();
     if !within_channel_json_cap(s.len()) {
         return Err(Reply::error("Channel payload exceeds 64 KiB limit", 413));
     }
-    Ok(s)
+    Ok((s, binding))
 }
 
 /// Authorize a strictly read-only secondary `cloudfs` DO lookup for a `/srv/present/<room>` deck
@@ -193,7 +260,7 @@ fn authorize_present_deck_read(
     if ch.kind != "present" {
         return Ok(None);
     }
-    let Some((sr_id, bound_gen)) = read_bound_deck_meta(&ch.meta_json) else {
+    let Some(bound) = read_bound_deck(&ch) else {
         return Ok(None);
     };
     let Some(caller) = resolve_caller(db, creds) else {
@@ -202,10 +269,10 @@ fn authorize_present_deck_read(
     if !can_read(db, &ch, &caller) {
         return Err(abi::Errno::EACCES);
     }
-    let Some(claim) = crate::cloudfs_claims::lookup_active_claim(db, &sr_id) else {
+    let Some(claim) = crate::cloudfs_claims::lookup_active_claim(db, &bound.sysroot) else {
         return Ok(None);
     };
-    if claim.generation != bound_gen {
+    if claim.generation != bound.generation || claim.do_name != bound.do_name {
         return Ok(None);
     }
     #[derive(Deserialize)]
@@ -217,20 +284,23 @@ fn authorize_present_deck_read(
         .rows::<SrRow>(
             "SELECT generation, do_name FROM sysroots \
              WHERE id = ? AND backing = 'cloudfs' AND state = 'ready'",
-            vec![text(&sr_id)],
+            vec![text(&bound.sysroot)],
         )
         .pop()
     else {
         return Ok(None);
     };
-    let Some(do_name) = sr.do_name.filter(|d| d == &claim.do_name) else {
+    let Some(do_name) = sr
+        .do_name
+        .filter(|d| d == &bound.do_name && d == &claim.do_name)
+    else {
         return Ok(None);
     };
     let (uid, gid, groups) = if caller.guest {
         (GUEST, GUEST, vec![GUEST])
     } else if let Ok(member_grant) = crate::tenancy::authorize_sysroot(
         db,
-        &sr_id,
+        &bound.sysroot,
         creds.proc_token.as_deref(),
         creds.instance.as_deref(),
         creds.key.as_deref(),
@@ -241,8 +311,9 @@ fn authorize_present_deck_read(
             g.push(CLOUD_USERS_GID);
         }
         (member_grant.uid, member_grant.gid, g)
-    } else if caller.uid == 0 && caller.uid != ch.owner_uid && !is_db_writer(db, &ch.name, 0) {
-        // Never leak POSIX uid 0 bypass onto another user's secondary `cloudfs` DO.
+    } else if caller.uid == 0 {
+        // Never confer POSIX uid 0 bypass onto a secondary `cloudfs` DO when `authorize_sysroot`
+        // fails, even if uid 0 owns the channel or is a recorded channel writer.
         (GUEST, GUEST, vec![GUEST, CLOUD_USERS_GID])
     } else {
         (caller.uid, caller.uid, vec![caller.uid, CLOUD_USERS_GID])
@@ -342,10 +413,16 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
             meta_json TEXT NOT NULL,
             state_json TEXT NOT NULL,
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            deck_sysroot TEXT,
+            deck_generation INTEGER,
+            deck_do_name TEXT
         )",
         None,
     )?;
+    crate::db::ensure_column(sql, "ws_channels", "deck_sysroot", "TEXT")?;
+    crate::db::ensure_column(sql, "ws_channels", "deck_generation", "INTEGER")?;
+    crate::db::ensure_column(sql, "ws_channels", "deck_do_name", "TEXT")?;
     sql.exec(
         "CREATE TABLE IF NOT EXISTS ws_channel_writers (
             channel TEXT NOT NULL,
@@ -401,6 +478,12 @@ struct ChannelRow {
     state_json: String,
     created_at: u64,
     updated_at: u64,
+    #[serde(default)]
+    deck_sysroot: Option<String>,
+    #[serde(default)]
+    deck_generation: Option<i64>,
+    #[serde(default)]
+    deck_do_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -536,7 +619,8 @@ fn valid_kind(s: &str) -> bool {
 
 fn get_channel(db: &Db, name: &str) -> Option<ChannelRow> {
     db.rows::<ChannelRow>(
-        "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
+        "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at, \
+         deck_sysroot, deck_generation, deck_do_name \
          FROM ws_channels WHERE name = ?",
         vec![text(name)],
     )
@@ -831,12 +915,14 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
             };
             let rows = match kind_filter.as_deref() {
                 Some(k) if valid_kind(k) => db.rows::<ChannelRow>(
-                    "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
+                    "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at, \
+                     deck_sysroot, deck_generation, deck_do_name \
                      FROM ws_channels WHERE kind = ? ORDER BY updated_at DESC",
                     vec![text(k)],
                 ),
                 _ => db.rows::<ChannelRow>(
-                    "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at \
+                    "SELECT name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at, \
+                     deck_sysroot, deck_generation, deck_do_name \
                      FROM ws_channels ORDER BY updated_at DESC",
                     vec![],
                 ),
@@ -917,21 +1003,30 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                 let msg = format!("Channel '{ch_name}' is already owned by another account");
                 return (Err(Reply::error(&msg, 409)), false);
             }
-            let meta_json = match sanitize_and_bind_channel_meta(
-                db, &kind, true, None, raw_meta, &creds,
+            let (meta_json, deck_binding) = match sanitize_and_bind_channel_meta(
+                db, &kind, true, None, false, raw_meta, &creds,
             ) {
-                Ok(s) => s,
+                Ok(v) => v,
                 Err(r) => return (Err(r), false),
             };
+            let [deck_sr_sql, deck_gen_sql, deck_do_sql] = deck_binding_sql(
+                deck_binding.as_ref().map(|b| b.sysroot.as_str()),
+                deck_binding
+                    .as_ref()
+                    .and_then(|b| i64::try_from(b.generation).ok()),
+                deck_binding.as_ref().map(|b| b.do_name.as_str()),
+            );
             let now = auth::now();
             let replaced = get_channel(db, &ch_name).is_some();
             db.run(
-                "INSERT INTO ws_channels(name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at) \
-                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                "INSERT INTO ws_channels(name, owner_uid, owner_name, access, kind, meta_json, state_json, created_at, updated_at, deck_sysroot, deck_generation, deck_do_name) \
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
                  ON CONFLICT(name) DO UPDATE SET \
                    owner_uid = excluded.owner_uid, owner_name = excluded.owner_name, \
                    access = excluded.access, kind = excluded.kind, \
                    meta_json = excluded.meta_json, state_json = excluded.state_json, \
+                   deck_sysroot = excluded.deck_sysroot, deck_generation = excluded.deck_generation, \
+                   deck_do_name = excluded.deck_do_name, \
                    updated_at = excluded.updated_at",
                 vec![
                     text(&ch_name),
@@ -943,6 +1038,9 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                     text(&state_json),
                     int(now),
                     int(now),
+                    deck_sr_sql,
+                    deck_gen_sql,
+                    deck_do_sql,
                 ],
             );
             let ch = get_channel(db, &ch_name).unwrap();
@@ -1050,18 +1148,21 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                     ch.access = a.clone();
                 }
                 if let Some(ref m) = body.meta {
-                    let s = match sanitize_and_bind_channel_meta(
+                    let prev_binding = read_bound_deck(&ch);
+                    let (s, next_binding) = match sanitize_and_bind_channel_meta(
                         db,
                         &ch.kind,
                         is_owner,
-                        Some(&ch.meta_json),
+                        prev_binding.as_ref(),
+                        true,
                         m.clone(),
                         &creds,
                     ) {
-                        Ok(s) => s,
+                        Ok(v) => v,
                         Err(r) => return (Err(r), false),
                     };
                     ch.meta_json = s;
+                    set_bound_deck(&mut ch, next_binding);
                 }
                 if let Some(ref st) = body.state {
                     let s = st.to_string();
@@ -1101,13 +1202,23 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                     );
                     writer_event = Some((u.id, false));
                 }
+                let [deck_sr_sql, deck_gen_sql, deck_do_sql] = deck_binding_sql(
+                    ch.deck_sysroot.as_deref(),
+                    ch.deck_generation,
+                    ch.deck_do_name.as_deref(),
+                );
                 let now = auth::now();
                 db.run(
-                    "UPDATE ws_channels SET access = ?, meta_json = ?, state_json = ?, updated_at = ? WHERE name = ?",
+                    "UPDATE ws_channels SET access = ?, meta_json = ?, state_json = ?, \
+                     deck_sysroot = ?, deck_generation = ?, deck_do_name = ?, updated_at = ? \
+                     WHERE name = ?",
                     vec![
                         text(&ch.access),
                         text(&ch.meta_json),
                         text(&ch.state_json),
+                        deck_sr_sql,
+                        deck_gen_sql,
+                        deck_do_sql,
                         int(now),
                         text(&ch.name),
                     ],
@@ -1933,6 +2044,7 @@ mod credential_tests {
                 "present",
                 true,
                 None,
+                false,
                 json!({ "deck_sysroot": sr_id, "deck_generation": 99, "deck_do_name": "sysroot:evil" }),
                 attacker,
             )
@@ -1940,24 +2052,48 @@ mod credential_tests {
             assert_eq!(err.status, 403);
         }
 
+        // Read-only sysroot member cannot bind `deck_sysroot` (live write IAM required).
+        db.run(
+            "INSERT OR IGNORE INTO org_members(org_id,uid,role,joined_at) VALUES('org:personal-1001',1002,'viewer',?)",
+            vec![int(now)],
+        );
+        let ro_err = sanitize_and_bind_channel_meta(
+            &db,
+            "present",
+            true,
+            None,
+            false,
+            json!({ "deck_sysroot": sr_id }),
+            &bob,
+        )
+        .unwrap_err();
+        assert_eq!(ro_err.status, 403);
+        db.run(
+            "DELETE FROM org_members WHERE org_id='org:personal-1001' AND uid=1002",
+            vec![],
+        );
+
         // Retired default sysroot rejected 403.
         let def_err = sanitize_and_bind_channel_meta(
             &db,
             "present",
             true,
             None,
+            false,
             json!({ "deck_sysroot": abi::sysroot::DEFAULT_SYSROOT_ID }),
             &alice,
         )
         .unwrap_err();
         assert_eq!(def_err.status, 403);
 
-        // Owner binds cleanly; forged `deck_generation` & `deck_do_name` are stripped/overwritten.
-        let bound_str = sanitize_and_bind_channel_meta(
+        // Owner binds cleanly; forged `deck_generation` & `deck_do_name` are stripped from
+        // `meta_json` and the verified tuple is returned strictly for server-managed columns.
+        let (bound_str, bound_cols) = sanitize_and_bind_channel_meta(
             &db,
             "present",
             true,
             None,
+            false,
             json!({
                 "title": "Demo",
                 "deck": "/srv/present/talk/deck.pdf",
@@ -1970,16 +2106,23 @@ mod credential_tests {
         .unwrap();
         let bound_val: Value = serde_json::from_str(&bound_str).unwrap();
         assert_eq!(bound_val["deck_sysroot"], sr_id);
-        assert_eq!(bound_val["deck_generation"], 1);
+        assert!(bound_val.get("deck_generation").is_none());
         assert!(bound_val.get("deck_do_name").is_none());
+        let expected_binding = DeckBinding {
+            sysroot: sr_id.into(),
+            generation: 1,
+            do_name: do_name.clone(),
+        };
+        assert_eq!(bound_cols.as_ref(), Some(&expected_binding));
 
-        // Non-owner co-writer PATCH cannot repoint or clear `deck_sysroot`.
+        // Non-owner co-writer PATCH cannot repoint, clear, or echo unbound `deck_sysroot`.
         assert_eq!(
             sanitize_and_bind_channel_meta(
                 &db,
                 "present",
                 false,
-                Some(&bound_str),
+                Some(&expected_binding),
+                true,
                 json!({ "deck_sysroot": "sr:personal-1002:default:other" }),
                 &bob,
             )
@@ -1992,7 +2135,8 @@ mod credential_tests {
                 &db,
                 "present",
                 false,
-                Some(&bound_str),
+                Some(&expected_binding),
+                true,
                 json!({ "deck_sysroot": Value::Null }),
                 &bob,
             )
@@ -2000,40 +2144,69 @@ mod credential_tests {
             .status,
             403
         );
-        // Non-owner PATCH omitting `deck_sysroot` preserves existing server-bound binding.
-        let preserved: Value = serde_json::from_str(
-            &sanitize_and_bind_channel_meta(
+        assert_eq!(
+            sanitize_and_bind_channel_meta(
                 &db,
                 "present",
                 false,
-                Some(&bound_str),
-                json!({ "title": "Updated" }),
+                None,
+                true,
+                json!({ "deck_sysroot": sr_id }),
                 &bob,
             )
-            .unwrap(),
+            .unwrap_err()
+            .status,
+            403
+        );
+        // Non-owner PATCH omitting `deck_sysroot` or sending non-object JSON preserves dedicated
+        // server-managed binding columns (and strips client-supplied deck_generation/deck_do_name).
+        let (preserved_str, preserved_cols) = sanitize_and_bind_channel_meta(
+            &db,
+            "present",
+            false,
+            Some(&expected_binding),
+            true,
+            json!({ "title": "Updated", "deck_generation": 99, "deck_do_name": "evil" }),
+            &bob,
         )
         .unwrap();
+        let preserved: Value = serde_json::from_str(&preserved_str).unwrap();
         assert_eq!(preserved["deck_sysroot"], sr_id);
-        assert_eq!(preserved["deck_generation"], 1);
+        assert!(preserved.get("deck_generation").is_none());
+        assert!(preserved.get("deck_do_name").is_none());
+        assert_eq!(preserved_cols.as_ref(), Some(&expected_binding));
 
-        // Non-present channels strip deck binding metadata.
-        let chat_meta: Value = serde_json::from_str(
-            &sanitize_and_bind_channel_meta(
-                &db,
-                "chat",
-                true,
-                None,
-                json!({ "deck_sysroot": sr_id, "deck_generation": 1, "deck_do_name": "x" }),
-                &alice,
-            )
-            .unwrap(),
+        let (_, non_obj_cols) = sanitize_and_bind_channel_meta(
+            &db,
+            "present",
+            false,
+            Some(&expected_binding),
+            true,
+            json!(["non-object"]),
+            &bob,
         )
         .unwrap();
+        assert_eq!(non_obj_cols.as_ref(), Some(&expected_binding));
+
+        // Non-present channels strip deck binding metadata and yield no binding columns.
+        let (chat_meta_str, chat_cols) = sanitize_and_bind_channel_meta(
+            &db,
+            "chat",
+            true,
+            None,
+            false,
+            json!({ "deck_sysroot": sr_id, "deck_generation": 1, "deck_do_name": "x" }),
+            &alice,
+        )
+        .unwrap();
+        let chat_meta: Value = serde_json::from_str(&chat_meta_str).unwrap();
         assert!(chat_meta.get("deck_sysroot").is_none());
         assert!(chat_meta.get("deck_generation").is_none());
         assert!(chat_meta.get("deck_do_name").is_none());
+        assert!(chat_cols.is_none());
 
-        // Create ws_channels tables in the unit-test authority DB (production `db::create` calls `ws_channels::schema`).
+        // B2 upgrade path: simulate pre-upgrade `affdd96` ws_channels row containing poisoned
+        // client-supplied `meta_json`, then add the 3 nullable server-managed columns (NULL default).
         db.run(
             "CREATE TABLE IF NOT EXISTS ws_channels (\
              name TEXT PRIMARY KEY, owner_uid INTEGER NOT NULL, owner_name TEXT NOT NULL, \
@@ -2041,17 +2214,62 @@ mod credential_tests {
              state_json TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
             vec![],
         );
+        let poisoned_meta = json!({
+            "deck_sysroot": sr_id,
+            "deck_generation": 1,
+            "deck_do_name": do_name,
+        })
+        .to_string();
+        db.run(
+            "INSERT INTO ws_channels(name,owner_uid,owner_name,access,kind,meta_json,state_json,created_at,updated_at) \
+             VALUES('legacy',1002,'bob','public','present',?,'{}',?,?)",
+            vec![text(&poisoned_meta), int(now), int(now)],
+        );
+        db.run("ALTER TABLE ws_channels ADD COLUMN deck_sysroot TEXT", vec![]);
+        db.run("ALTER TABLE ws_channels ADD COLUMN deck_generation INTEGER", vec![]);
+        db.run("ALTER TABLE ws_channels ADD COLUMN deck_do_name TEXT", vec![]);
         db.run(
             "CREATE TABLE IF NOT EXISTS ws_channel_writers (\
              channel TEXT NOT NULL, uid INTEGER NOT NULL, username TEXT NOT NULL, \
              PRIMARY KEY (channel, uid))",
             vec![],
         );
-        // Insert active `public` present channel.
+        // Pre-upgrade row with poisoned `meta_json` and NULL dedicated columns MUST NOT route!
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/legacy/deck.pdf", &guest)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/legacy/deck.pdf", &bob)
+                .unwrap()
+                .is_none()
+        );
+        // Partial NULL or mismatched `deck_do_name` dedicated columns also never route.
         db.run(
-            "INSERT INTO ws_channels(name,owner_uid,owner_name,access,kind,meta_json,state_json,created_at,updated_at) \
-             VALUES('talk',1001,'alice','public','present',?,'{}',?,?)",
-            vec![text(&bound_str), int(now), int(now)],
+            "UPDATE ws_channels SET deck_sysroot=?, deck_generation=1, deck_do_name=NULL WHERE name='legacy'",
+            vec![text(sr_id)],
+        );
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/legacy/deck.pdf", &guest)
+                .unwrap()
+                .is_none()
+        );
+        db.run(
+            "UPDATE ws_channels SET deck_do_name='sysroot:wrong' WHERE name='legacy'",
+            vec![],
+        );
+        assert!(
+            authorize_present_deck_read(&db, "/srv/present/legacy/deck.pdf", &guest)
+                .unwrap()
+                .is_none()
+        );
+
+        // Insert active `public` present channel with verified server-managed columns.
+        db.run(
+            "INSERT INTO ws_channels(name,owner_uid,owner_name,access,kind,meta_json,state_json,created_at,updated_at,deck_sysroot,deck_generation,deck_do_name) \
+             VALUES('talk',1001,'alice','public','present',?,'{}',?,?,?,1,?)",
+            vec![text(&bound_str), int(now), int(now), text(sr_id), text(&do_name)],
         );
         // Guest reads public deck strictly read-only with single-room namespace.
         let (g_auth, g_gen) =
@@ -2065,13 +2283,53 @@ mod credential_tests {
         assert_eq!(g_auth.ns, "present-deck:talk");
         assert_eq!(g_gen, 1);
 
-        // Unmembered `root` (uid==0) reading public deck is squashed to GUEST (no uid 0 bypass).
+        // H16: Unmembered `root` (uid==0) is ALWAYS squashed to GUEST when `authorize_sysroot`
+        // fails — as ordinary viewer, as DB writer, AND as channel owner (even on private room).
         let (r_auth, _) =
             authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &root)
                 .unwrap()
                 .unwrap();
         assert_eq!(r_auth.uid, GUEST);
+        assert_eq!(r_auth.gid, GUEST);
+        assert!(!r_auth.groups.contains(&0));
         assert!(r_auth.groups.contains(&CLOUD_USERS_GID));
+
+        db.run(
+            "INSERT INTO ws_channel_writers(channel,uid,username) VALUES('talk',0,'root')",
+            vec![],
+        );
+        for access in ["public", "authenticated", "private"] {
+            db.run(
+                "UPDATE ws_channels SET access=? WHERE name='talk'",
+                vec![text(access)],
+            );
+            let (rw_auth, _) =
+                authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &root)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(rw_auth.uid, GUEST, "writer uid 0 must be squashed on {access}");
+            assert_eq!(rw_auth.gid, GUEST);
+            assert!(!rw_auth.groups.contains(&0));
+        }
+        db.run(
+            "DELETE FROM ws_channel_writers WHERE channel='talk' AND uid=0",
+            vec![],
+        );
+        db.run(
+            "UPDATE ws_channels SET owner_uid=0, owner_name='root', access='private' WHERE name='talk'",
+            vec![],
+        );
+        let (ro_owner_auth, _) =
+            authorize_present_deck_read(&db, "/srv/present/talk/deck.pdf", &root)
+                .unwrap()
+                .unwrap();
+        assert_eq!(ro_owner_auth.uid, GUEST, "unmembered owner uid 0 must be squashed");
+        assert_eq!(ro_owner_auth.gid, GUEST);
+        assert!(!ro_owner_auth.groups.contains(&0));
+        db.run(
+            "UPDATE ws_channels SET owner_uid=1001, owner_name='alice', access='public' WHERE name='talk'",
+            vec![],
+        );
 
         // Non-deck sibling path never routes to secondary DO.
         assert!(

@@ -196,6 +196,7 @@ pub(crate) fn external_auth_sid(ext: &crate::tenancy::AuthorizedSysroot) -> Opti
 fn resolve_pwrite_caller(
     db: &mut Db,
     ext_auth: Option<crate::tenancy::AuthorizedSysroot>,
+    claim_generation: Option<u64>,
     proc_token: Option<&str>,
     instance_id: Option<&str>,
     key: Option<&str>,
@@ -212,6 +213,7 @@ fn resolve_pwrite_caller(
         if ext.ns.starts_with(crate::ws_channels::PRESENT_DECK_NS_PREFIX) {
             return Err(abi::Errno::EACCES.into());
         }
+        crate::store::current_generation_with_claim(db, Some(&ext), claim_generation)?;
         if ext.read_only {
             return Err(abi::Errno::EROFS.into());
         }
@@ -292,7 +294,18 @@ fn read_path(
     guest: Option<&str>,
     release: Option<&str>,
 ) -> Reply {
-    read_path_with_auth(db, path, sysroot_id, None, token, instance, key, guest, release)
+    read_path_with_auth(
+        db,
+        path,
+        sysroot_id,
+        None,
+        None,
+        token,
+        instance,
+        key,
+        guest,
+        release,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -301,6 +314,7 @@ fn read_path_with_auth(
     path: &str,
     sysroot_id: Option<&str>,
     external_auth: Option<crate::tenancy::AuthorizedSysroot>,
+    claim_generation: Option<u64>,
     token: Option<&str>,
     instance: Option<&str>,
     key: Option<&str>,
@@ -364,6 +378,11 @@ fn read_path_with_auth(
                 || db.meta("sysroot_id").as_deref() != Some(explicit_sr)
             {
                 return errno_reply(&abi::Errno::EACCES.into());
+            }
+            if let Err(e) =
+                crate::store::current_generation_with_claim(db, Some(&ext), claim_generation)
+            {
+                return errno_reply(&e.into());
             }
             let s = external_auth_sid(&ext);
             (ext, s)
@@ -559,6 +578,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
             let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
             if let Some(ref mut ext) = ext_auth
                 && req
                     .headers()
@@ -589,6 +609,13 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                         )
                     {
                         return errno_reply(&abi::Errno::EACCES.into());
+                    }
+                    if let Err(e) = crate::store::current_generation_with_claim(
+                        db,
+                        Some(&ext),
+                        claim_generation,
+                    ) {
+                        return errno_reply(&e.into());
                     }
                     if let Err(e) = crate::system::select(db, release.as_deref()) {
                         return errno_reply(&e);
@@ -1631,6 +1658,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let instance_id = req.headers().get("X-OS-Instance")?;
             let sysroot_id = req.headers().get("X-OS-Sysroot")?;
             let mut external_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
             if let Some(ref mut ext) = external_auth
                 && req
                     .headers()
@@ -1646,6 +1674,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     &path,
                     sysroot_id.as_deref(),
                     external_auth,
+                    claim_generation,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
@@ -1716,6 +1745,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?.filter(|s| !s.is_empty());
             let instance_id = req.headers().get("X-OS-Instance")?.filter(|s| !s.is_empty());
             let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
             if let Some(ref mut ext) = ext_auth
                 && req
                     .headers()
@@ -1729,6 +1759,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 let (row, who, sid) = match resolve_pwrite_caller(
                     db,
                     ext_auth,
+                    claim_generation,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
@@ -1768,6 +1799,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let proc_token = req.headers().get("X-Process-Token")?.filter(|s| !s.is_empty());
             let instance_id = req.headers().get("X-OS-Instance")?.filter(|s| !s.is_empty());
             let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+            let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
             if let Some(ref mut ext) = ext_auth
                 && req
                     .headers()
@@ -1781,6 +1813,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                 let (row, who, sid) = match resolve_pwrite_caller(
                     db,
                     ext_auth,
+                    claim_generation,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
@@ -10486,14 +10519,18 @@ mod cloud_auth_pqc_tests {
         assert!(db.consume_auth_challenge("ch-r3-1", now).is_none());
 
         // R2-2 / H1: resolve_pwrite_caller works on secondary DO, rejects RO with EROFS,
-        // rejects cross-DO / un-authorized secondary calls with EACCES, and accepts local JOBS token.
+        // rejects cross-DO / un-authorized secondary calls with EACCES, rejects stale
+        // `sysroot_generation` / `sysroot_claim_generation` with ESTALE, and accepts local JOBS token.
         let mut sec_db = Db::test_authority();
         let sr_id = "sr:personal-2901:default:uploads";
+        let sec_gen = "0123456789abcdef0123456789abcdef";
         sec_db.set_meta("sysroot_id", sr_id);
+        sec_db.set_meta("sysroot_generation", sec_gen);
+        sec_db.set_meta("sysroot_claim_generation", "1");
         let rw_grant = crate::tenancy::AuthorizedSysroot {
             sysroot_id: sr_id.into(),
             do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
-            generation: "0123456789abcdef0123456789abcdef".into(),
+            generation: sec_gen.into(),
             read_only: false,
             root_squashed: false,
             credential: None,
@@ -10503,28 +10540,95 @@ mod cloud_auth_pqc_tests {
             ns: format!("session.{sk}"),
         };
         assert_eq!(
-            resolve_pwrite_caller(&mut sec_db, None, None, None, Some(&sk), None, None)
+            resolve_pwrite_caller(&mut sec_db, None, None, None, None, Some(&sk), None, None)
                 .err()
                 .map(|e| e.errno),
             Some(abi::Errno::EACCES)
         );
         assert_eq!(
-            resolve_pwrite_caller(&mut db, Some(rw_grant.clone()), None, None, Some(&sk), None, None)
-                .err()
-                .map(|e| e.errno),
+            resolve_pwrite_caller(
+                &mut db,
+                Some(rw_grant.clone()),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
             Some(abi::Errno::EACCES)
+        );
+        // Stale or missing claim_generation / sysroot_generation must return ESTALE.
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(rw_grant.clone()),
+                None,
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(rw_grant.clone()),
+                Some(2),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        let mut stale_gen_grant = rw_grant.clone();
+        stale_gen_grant.generation = "fedcba9876543210fedcba9876543210".into();
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(stale_gen_grant),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
         );
         let mut ro_grant = rw_grant.clone();
         ro_grant.read_only = true;
         assert_eq!(
-            resolve_pwrite_caller(&mut sec_db, Some(ro_grant), None, None, Some(&sk), None, None)
-                .err()
-                .map(|e| e.errno),
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(ro_grant),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
             Some(abi::Errno::EROFS)
         );
         let (_, who, sid) = resolve_pwrite_caller(
             &mut sec_db,
             Some(rw_grant.clone()),
+            Some(1),
             None,
             None,
             Some(&sk),
@@ -10544,7 +10648,8 @@ mod cloud_auth_pqc_tests {
         );
         let (job_row, _, _) = resolve_pwrite_caller(
             &mut sec_db,
-            Some(rw_grant),
+            Some(rw_grant.clone()),
+            Some(1),
             Some(job_tok),
             None,
             None,
@@ -10553,5 +10658,36 @@ mod cloud_auth_pqc_tests {
         )
         .expect("secondary job caller");
         assert_eq!(job_row.and_then(|c| c.job()).as_deref(), Some("job-r3"));
+        // Post-await claim recreation bumps `sysroot_claim_generation` -> ESTALE.
+        sec_db.set_meta("sysroot_claim_generation", "2");
+        assert_eq!(
+            resolve_pwrite_caller(
+                &mut sec_db,
+                Some(rw_grant.clone()),
+                Some(1),
+                None,
+                None,
+                Some(&sk),
+                None,
+                None
+            )
+            .err()
+            .map(|e| e.errno),
+            Some(abi::Errno::ESTALE)
+        );
+        // `read_path_with_auth` also rejects stale claim_generation on secondary DO.
+        let stale_read = read_path_with_auth(
+            &mut sec_db,
+            "/file.txt",
+            Some(sr_id),
+            Some(rw_grant),
+            Some(1),
+            None,
+            None,
+            Some(&sk),
+            None,
+            None,
+        );
+        assert_eq!(stale_read.body["errno"], "ESTALE");
     }
 }
