@@ -1874,7 +1874,8 @@ export async function pqcLockVault(options = {}) {
 }
 
 export async function pqcWipeVaultOnLogout(options = {}) {
-  return pqcLockVault({ ...options, clearServerShare: true, reason: 'logout' });
+  const clearServerShare = options.clearServerShare !== false;
+  return pqcLockVault({ ...options, clearServerShare, reason: 'logout' });
 }
 
 // ---------------------------------------------------------------------------

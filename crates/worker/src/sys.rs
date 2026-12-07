@@ -604,7 +604,7 @@ impl Session {
                 .map(Credential::session)
                 .or_else(|| crate::api::external_auth_sid(ext));
             if let Some(epoch) = &self.fd_epoch {
-                crate::fds::check_epoch(sid.as_deref(), epoch)?;
+                crate::fds::check_epoch_for_db(db, sid.as_deref(), epoch)?;
             }
             return Ok(Acting {
                 process,
@@ -664,7 +664,7 @@ impl Session {
             credential.as_ref(),
         );
         if let Some(epoch) = &self.fd_epoch {
-            crate::fds::check_epoch(sid.as_deref(), epoch)?;
+            crate::fds::check_epoch_for_db(db, sid.as_deref(), epoch)?;
         }
         Ok(Acting {
             process,
@@ -783,13 +783,28 @@ async fn reauthorize_secondary_grant(
     let Some(ext) = session.ext_auth.as_ref() else {
         return Ok(session.clone());
     };
-    // Secondary `JobRunner` tokens live in the secondary DO's local `JOBS` table (re-verified
-    // together with `current_generation_with_claim` inside every `Session::of` transaction).
-    if session.token.is_some() && ext.credential.is_none() {
-        return Ok(session.clone());
-    }
     let expected_cg = session.claim_generation.ok_or(Errno::ESTALE)?;
     let io = |e: worker::Error| Error::because(Errno::EIO, e.to_string());
+    // R4 H1: Secondary `JobRunner` tokens live in the secondary DO's local `JOBS` table;
+    // revalidate live org/sysroot IAM against primary so same-generation downgrade/removal
+    // applies monotonically across awaits and post-R2-PUT commits.
+    if session.token.is_some() && ext.credential.is_none() {
+        return match crate::authorize_sysroot_job_edge(env, ext, expected_cg, internal_ro)
+            .await
+            .map_err(io)?
+        {
+            Ok(merged) => {
+                let mut next = (**session).clone();
+                next.ext_auth = Some(merged);
+                Ok(Rc::new(next))
+            }
+            Err(mut resp) => {
+                let status = resp.status_code();
+                let body = resp.text().await.ok();
+                Err(secondary_reauth_error(status, body.as_deref()))
+            }
+        };
+    }
     match crate::authorize_sysroot_edge_parts(
         env,
         cookie,
@@ -1545,7 +1560,10 @@ fn run(
                     db.bind_upload_target(&file, stat.ino);
                 }
                 value["stat"] = json!(stat);
-                value["fd_epoch"] = json!(os_image::digest(sid.ok_or(Errno::EBADF)?.as_bytes()));
+                value["fd_epoch"] = json!(crate::fds::compute_epoch_for_db(
+                    db,
+                    sid.ok_or(Errno::EBADF)?,
+                ));
             }
             Ok(value)
         }
@@ -1833,6 +1851,13 @@ async fn networked(
 ) -> Sys<serde_json::Value> {
     use crate::dev::{self, realtime};
     let io = |e: worker::Error| Error::because(Errno::EIO, e.to_string());
+    let cookie = req.headers().get("Cookie").map_err(io)?;
+    let internal_ro = req
+        .headers()
+        .get(crate::tenancy::HDR_INTERNAL_RO)
+        .map_err(io)?
+        .as_deref()
+        == Some("1");
     realtime::app(env).map_err(|why| Error::because(Errno::ENODEV, why))?;
     let limited = match asked.op {
         abi::SND_LISTEN => auth::limited_by(req, env, "LISTEN_LIMIT", "listen").await,
@@ -1868,6 +1893,9 @@ async fn networked(
                 }
                 Ok(match (op, rdev.as_str()) {
                     (abi::SND_PUBLISH, "snd") => {
+                        if is_read_only(&asker, &acting) {
+                            return Err(Errno::EROFS.into());
+                        }
                         dev::snd::may_publish(&request)?;
                         let sframe = dev::snd::parse_sframe_meta(&arg, &request.device.name)?;
                         Plan::Publish { sframe }
@@ -1916,9 +1944,15 @@ async fn networked(
             let (session, answer) = realtime::publish(env, &sdp(&arg)?, &mid)
                 .await
                 .map_err(unreached)?;
+            // R4 H2: Reauthorize secondary grants after external Realtime I/O and reject RO downgrade.
+            let asker = reauthorize_secondary_grant(env, &asker, cookie.as_deref(), internal_ro)
+                .await?;
             let made = transact(state, move |db| {
                 let made = (|| {
                     let acting = asker.of(db)?;
+                    if is_read_only(&asker, &acting) {
+                        return Err(Errno::EROFS.into());
+                    }
                     let sid = acting.sid.clone().ok_or(Errno::EBADF)?;
                     let mut request = dev::request(db, &sid, fd)?.ok_or(Errno::ENOTTY)?;
                     request.ns = asker.namespace();
@@ -1942,16 +1976,33 @@ async fn networked(
             let (session, offer) = realtime::pull(env, &speaker, &track)
                 .await
                 .map_err(unreached)?;
+            // R4 H2: Reauthorize secondary grant + verify `asker.of(db)` and descriptor liveness
+            // before persisting listener expiry or returning the SDP offer.
+            let asker = reauthorize_secondary_grant(env, &asker, cookie.as_deref(), internal_ro)
+                .await?;
             let kept = realtime::listener(&sid, &session);
             transact(state, move |db| {
-                db.set_expiry(
-                    realtime::LISTENER,
-                    &kept,
-                    auth::now() + realtime::ANSWER_TTL,
-                );
-                ((), true)
+                let verified: std::result::Result<(), Error> = (|| {
+                    let acting = asker.of(db)?;
+                    let cur_sid = acting.sid.as_deref().ok_or(Errno::EBADF)?;
+                    if cur_sid != sid {
+                        return Err(Errno::EBADF.into());
+                    }
+                    let request = dev::request(db, cur_sid, fd)?.ok_or(Errno::ENOTTY)?;
+                    if request.flags & abi::O_ACCMODE == abi::O_WRONLY {
+                        return Err(Errno::EBADF.into());
+                    }
+                    db.set_expiry(
+                        realtime::LISTENER,
+                        &kept,
+                        auth::now() + realtime::ANSWER_TTL,
+                    );
+                    Ok(())
+                })();
+                let commit = verified.is_ok();
+                (verified, commit)
             })
-            .map_err(io)?;
+            .map_err(io)??;
             Ok(json!({
                 "session": session,
                 "sdp": offer,
@@ -2769,6 +2820,8 @@ mod tests {
             gid: 101_001,
             groups: vec![101_001],
             ns: "session.test-sess".into(),
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         let ro_session = Session {
             page_target: None,
@@ -2905,6 +2958,8 @@ mod tests {
             gid: 101_001,
             groups: vec![101_001],
             ns: "session.test-h1".into(),
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         let mut session = Session {
             page_target: None,
@@ -3011,6 +3066,8 @@ mod tests {
             gid: uid,
             groups: vec![uid],
             ns: format!("session.{sid}"),
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         let rw_session = Session {
             page_target: None,

@@ -32,9 +32,35 @@ const ELSEWHERE: &str = "the upload goes on from another tab or device";
 
 type Result<T> = std::result::Result<T, Error>;
 
-/// An open reply's public cookie-epoch precondition. The request still authenticates normally.
-pub(crate) fn check_epoch(sid: Option<&str>, expected: &str) -> Result<()> {
-    if sid.is_some_and(|s| os_image::digest(s.as_bytes()) == expected) {
+/// Compute an authority-scoped public cookie-epoch precondition (R4 H7), domain-separated by
+/// `(sysroot_id, sysroot_claim_generation)` so a secondary claim's `fd_epoch` can NEVER validate
+/// on primary `AUTHORITY("filesystem")`, another claim, or a recreated generation.
+pub(crate) fn compute_epoch(
+    sid: &str,
+    sysroot_id: Option<&str>,
+    claim_generation: Option<u64>,
+) -> String {
+    match (
+        sysroot_id.filter(|s| !s.is_empty()),
+        claim_generation.filter(|&g| g >= 1),
+    ) {
+        (Some(sr), Some(cg)) => os_image::digest(format!("sysroot:{sr}@{cg}:{sid}").as_bytes()),
+        (Some(sr), None) => os_image::digest(format!("sysroot:{sr}:{sid}").as_bytes()),
+        _ => os_image::digest(format!("primary:{sid}").as_bytes()),
+    }
+}
+
+pub(crate) fn compute_epoch_for_db(db: &Db, sid: &str) -> String {
+    let sr = db.meta("sysroot_id");
+    let cg = db
+        .meta("sysroot_claim_generation")
+        .and_then(|s| s.parse::<u64>().ok());
+    compute_epoch(sid, sr.as_deref(), cg)
+}
+
+/// Verify an open reply's authority-scoped cookie-epoch precondition against `db`.
+pub(crate) fn check_epoch_for_db(db: &Db, sid: Option<&str>, expected: &str) -> Result<()> {
+    if sid.is_some_and(|s| compute_epoch_for_db(db, s) == expected) {
         Ok(())
     } else {
         Err(Errno::EBADF.into())
@@ -429,6 +455,14 @@ fn open(
         });
     }
     let append = flags & O_APPEND != 0;
+    // R4 H6: Streaming `O_APPEND` recordings cannot uphold fixed size or whole-file digest
+    // preconditions across incremental append/alarm finalization; fail closed with EINVAL.
+    if append && (sha256.is_some() || size.is_some()) {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "O_APPEND recordings do not accept size or digest preconditions",
+        ));
+    }
     // A writer that does not say the size writes in order, and the file grows as it does.
     let growing = size.is_none() && !append;
     let size = size.unwrap_or(0);
@@ -787,6 +821,13 @@ fn closing(db: &mut Db, who: &Identity, found: &crate::db::Fd, read_only: bool) 
         return Ok(closed(path, &file));
     }
     if file.recording() {
+        if file.sha256.is_some() {
+            cancel_scoped(db, &file);
+            return Err(Error::because(
+                Errno::EIO,
+                "digest-bound recording cannot be finalized without verification",
+            ));
+        }
         let path = db.showing(&file.id).pop().unwrap_or(found.path.clone());
         finish_recording(db, &file);
         let size = db.file(&file.id).map_or(0, |f| f.size);
@@ -1724,5 +1765,141 @@ mod chunk_scope_tests {
         assert_eq!(ro_trunc.size, 0);
         assert_eq!(db.node("/cfg.json").unwrap().size, 0);
         assert!(!db.fd(sid, ro_trunc.fd).unwrap().writes());
+    }
+
+    #[test]
+    fn r5_h6_h7_digest_append_prefix_and_scoped_fd_epoch() {
+        let mut db = Db::test_authority();
+        db.set_node("/", &Node::directory(0, 0, 0o777));
+        let proc = test_process(1001);
+        let sid = "sess-r5";
+        let expected_sha = os_image::digest(b"hello-world");
+
+        // H6a: `O_APPEND` combined with `sha256` or `size` is rejected with EINVAL.
+        for (size, sha256) in [
+            (None, Some(expected_sha.clone())),
+            (Some(11), None),
+            (Some(11), Some(expected_sha.clone())),
+        ] {
+            let err = call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/rec.bin".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT | abi::O_APPEND,
+                    mode: 0o644,
+                    size,
+                    sha256,
+                    version: None,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err.errno, Errno::EINVAL);
+        }
+
+        // H6b: Incomplete digest-verified create withholds unverified prefix via `db.readable()`.
+        let opened: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/new.bin".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: None,
+                    sha256: Some(expected_sha.clone()),
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let fid = db.fd(sid, opened.fd).unwrap().file.unwrap();
+        let (key, _) = pwrite(&mut db, sid, &proc.cred, opened.fd, 0, 11, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, opened.fd, 0, &key, Some(&expected_sha), 11, None).unwrap();
+        let mid_file = db.file(&fid).unwrap();
+        assert!(!mid_file.complete());
+        assert_eq!(db.readable(&mid_file), 0, "unverified prefix must stay withheld before close");
+
+        // H6c: Legacy pre-existing digest-bound recording is cancelled on `finish_recording` & `close`.
+        db.run(
+            "UPDATE files SET state = 'recording' WHERE id = ?",
+            vec![crate::db::text(&fid)],
+        );
+        let rec_file = db.file(&fid).unwrap();
+        assert!(rec_file.recording() && rec_file.sha256.is_some());
+        let close_err = call(
+            &mut db,
+            Some(sid),
+            &proc,
+            None,
+            Call::Close {
+                fd: abi::FdRef::Fd(opened.fd),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(close_err.errno, Errno::EIO);
+        assert!(db.file(&fid).is_none(), "digest-bound recording must be cancelled on close");
+        assert!(db.node("/new.bin").is_none());
+
+        // `api::finish_recording` also refuses to publish any digest-bound recording.
+        let opened2: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &proc,
+                None,
+                Call::Open {
+                    path: "/rec2.bin".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: None,
+                    sha256: Some(expected_sha),
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let fid2 = db.fd(sid, opened2.fd).unwrap().file.unwrap();
+        db.run(
+            "UPDATE files SET state = 'recording', size = 5 WHERE id = ?",
+            vec![crate::db::text(&fid2)],
+        );
+        let f2 = db.file(&fid2).unwrap();
+        crate::api::finish_recording(&mut db, &f2);
+        assert!(db.file(&fid2).is_none());
+
+        // H7: `fd_epoch` is strictly domain-separated by `(sysroot_id, sysroot_claim_generation, sid)`.
+        let ep_primary = compute_epoch_for_db(&db, sid);
+        let ep_sr_a1 = compute_epoch(sid, Some("sr:a:default:x"), Some(1));
+        let ep_sr_a2 = compute_epoch(sid, Some("sr:a:default:x"), Some(2));
+        let ep_sr_b1 = compute_epoch(sid, Some("sr:b:default:y"), Some(1));
+        assert_ne!(ep_primary, ep_sr_a1);
+        assert_ne!(ep_sr_a1, ep_sr_a2);
+        assert_ne!(ep_sr_a1, ep_sr_b1);
+        assert!(check_epoch_for_db(&db, Some(sid), &ep_primary).is_ok());
+        assert_eq!(
+            check_epoch_for_db(&db, Some(sid), &ep_sr_a1).unwrap_err().errno,
+            Errno::EBADF
+        );
+        db.set_meta("sysroot_id", "sr:a:default:x");
+        db.set_meta("sysroot_claim_generation", "2");
+        assert_eq!(compute_epoch_for_db(&db, sid), ep_sr_a2);
+        assert!(check_epoch_for_db(&db, Some(sid), &ep_sr_a2).is_ok());
+        assert_eq!(
+            check_epoch_for_db(&db, Some(sid), &ep_sr_a1).unwrap_err().errno,
+            Errno::EBADF
+        );
+        assert_eq!(
+            check_epoch_for_db(&db, Some(sid), &ep_primary).unwrap_err().errno,
+            Errno::EBADF
+        );
     }
 }

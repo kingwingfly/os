@@ -659,12 +659,17 @@ export function installDesktopCompatBridge({
     } catch { /* no saved settings yet */ }
   }
 
-  async function gatherAccountPortalState(cloudOverride = null, { cloudAccess = true } = {}) {
+  async function gatherAccountPortalState(cloudOverride = null, { cloudAccess = true, checkCloudAccess = null } = {}) {
     const [boot, cloudRaw, vaultRaw] = await Promise.all([
       kernelCall('boot_status').catch(() => null),
       cloudOverride ? Promise.resolve(cloudOverride) : kernelCall('cloud_status').catch(() => null),
       kernelCall('vault_status').catch(() => null),
     ]);
+    const isCloudLive = async () => {
+      if (!cloudAccess) return false;
+      if (typeof checkCloudAccess !== 'function') return true;
+      try { return Boolean(await checkCloudAccess()); } catch { return false; }
+    };
     const acct = boot?.account ?? {};
     const root = boot?.mounted_root ?? {};
     const local = {
@@ -684,46 +689,51 @@ export function installDesktopCompatBridge({
     let authStatus = null;
     let vaultStatusError = null;
     let vaultStatusCode = null;
-    // H8: Never run ambient-cookie cloud fetches when the portal lacks `cloudAccess`.
-    if (signedIn && cloudAccess) {
+    // H8 & R4 H9: Re-check live portal `cloudAccess` + cloud-session generation immediately before
+    // and after ambient-cookie cloud fetches so a mid-flight drop cannot fetch or leak remote data.
+    let liveCloudOk = await isCloudLive();
+    if (signedIn && liveCloudOk) {
       const [ctxRes, authRes] = await Promise.all([
         fetch('/api/cloud/context').catch(() => null),
         fetch('/api/cloud-auth/status', { cache: 'no-store' }).catch(err => ({ _networkError: err })),
       ]);
-      if (ctxRes?.ok) {
-        try {
-          const parsed = await ctxRes.json();
-          if (parsed && typeof parsed === 'object' && parsed.signed_in) {
-            context = parsed;
-          }
-        } catch { /* ignore */ }
-      }
-      // Codex L1: Propagate non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
-      // `vault_storage_integrity_error`) so Settings renders an explicit storage-integrity error
-      // banner instead of silently claiming "Unlocked in Kernel".
-      if (authRes && authRes._networkError) {
-        vaultStatusCode = 'vault_status_unreachable';
-        vaultStatusError = String(authRes._networkError?.message ?? authRes._networkError ?? 'Unable to reach /api/cloud-auth/status.');
-      } else if (authRes?.ok) {
-        try {
-          authStatus = await authRes.json();
-        } catch {
-          vaultStatusCode = 'vault_status_malformed';
-          vaultStatusError = 'Malformed JSON response from /api/cloud-auth/status.';
+      liveCloudOk = await isCloudLive();
+      if (liveCloudOk) {
+        if (ctxRes?.ok) {
+          try {
+            const parsed = await ctxRes.json();
+            if (parsed && typeof parsed === 'object' && parsed.signed_in) {
+              context = parsed;
+            }
+          } catch { /* ignore */ }
         }
-      } else if (authRes) {
-        let errBody = null;
-        try { errBody = await authRes.json(); } catch {}
-        vaultStatusCode = typeof errBody?.code === 'string' && errBody.code
-          ? errBody.code
-          : (authRes.status >= 500 ? 'vault_storage_integrity_error' : `http_${authRes.status}`);
-        vaultStatusError = typeof errBody?.error === 'string' && errBody.error
-          ? errBody.error
-          : `Cloud vault status check failed (HTTP ${authRes.status}).`;
+        // Codex L1: Propagate non-2xx `/api/cloud-auth/status` errors (especially HTTP 500
+        // `vault_storage_integrity_error`) so Settings renders an explicit storage-integrity error
+        // banner instead of silently claiming "Unlocked in Kernel".
+        if (authRes && authRes._networkError) {
+          vaultStatusCode = 'vault_status_unreachable';
+          vaultStatusError = String(authRes._networkError?.message ?? authRes._networkError ?? 'Unable to reach /api/cloud-auth/status.');
+        } else if (authRes?.ok) {
+          try {
+            authStatus = await authRes.json();
+          } catch {
+            vaultStatusCode = 'vault_status_malformed';
+            vaultStatusError = 'Malformed JSON response from /api/cloud-auth/status.';
+          }
+        } else if (authRes) {
+          let errBody = null;
+          try { errBody = await authRes.json(); } catch {}
+          vaultStatusCode = typeof errBody?.code === 'string' && errBody.code
+            ? errBody.code
+            : (authRes.status >= 500 ? 'vault_storage_integrity_error' : `http_${authRes.status}`);
+          vaultStatusError = typeof errBody?.error === 'string' && errBody.error
+            ? errBody.error
+            : `Cloud vault status check failed (HTTP ${authRes.status}).`;
+        }
       }
     }
     let regStatus = null;
-    if (!signedIn && cloudAccess && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+    if (!signedIn && liveCloudOk && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
       // Best-effort read of server-advertised `registration_mode` while signed out so
       // Settings → Accounts & Cloud reflects `open` / `invite` / `closed` accurately
       // (failing closed to `closed` offline or on non-2xx without polluting vault error
@@ -731,7 +741,7 @@ export function installDesktopCompatBridge({
       const opts = { cache: 'no-store', credentials: 'omit' };
       if (typeof AbortSignal?.timeout === 'function') opts.signal = AbortSignal.timeout(3000);
       const pubRes = await fetch('/api/cloud-auth/status', opts).catch(() => null);
-      if (pubRes?.ok) {
+      if (pubRes?.ok && await isCloudLive()) {
         try {
           const parsed = await pubRes.json();
           if (parsed && typeof parsed === 'object') regStatus = parsed;
@@ -961,15 +971,28 @@ export function installDesktopCompatBridge({
 
     if (portalKind === 'account') {
       const sendOutcome = outcome => sendResponse({ portal: 'account', outcome });
-      // H8: Fail closed to local-only when the kernel did not assert live `cloud_access: true`.
+      // H8 & R4 H9: Fail closed to local-only when the kernel did not assert live `cloud_access: true`,
+      // and re-query live `binding.cloudAccess` + cloud session gen across async awaits.
       const allowRemoteCloud = cmd.cloud_access === true;
+      const checkLiveCloudAccess = async () => {
+        if (!allowRemoteCloud || sessionStale()) return false;
+        try {
+          const res = await port.request('gui_portal_cloud_access', { request_id, surface_id });
+          return res?.alive === true && res?.cloud_access === true;
+        } catch {
+          return false;
+        }
+      };
       if (!action || typeof action.action !== 'string') {
         await sendOutcome({ status: 'error', errno: 'EINVAL', detail: 'Invalid account portal request.' });
         return;
       }
       if (action.action === 'status') {
         try {
-          const { local, cloud } = await gatherAccountPortalState(null, { cloudAccess: allowRemoteCloud });
+          const { local, cloud } = await gatherAccountPortalState(null, {
+            cloudAccess: allowRemoteCloud,
+            checkCloudAccess: checkLiveCloudAccess,
+          });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
@@ -1040,13 +1063,20 @@ export function installDesktopCompatBridge({
           return;
         }
         try {
-          // H8: When `!cloud_access`, wipe only local kernel/vault credentials (no ambient-cookie POST /api/cloud-auth/logout).
-          const status = await onCloudSignOut({ remoteLogout: allowRemoteCloud });
+          // H8 & R4 H9: When `!cloud_access` (initially or dropped mid-flight), wipe only local
+          // kernel/vault state without calling `DELETE /api/cloud-auth/unlock-share` or
+          // `POST /api/cloud-auth/logout`.
+          const status = await onCloudSignOut({
+            remoteLogout: allowRemoteCloud,
+            checkRemoteLogout: checkLiveCloudAccess,
+          });
           if (sessionStale()) {
             await sendOutcome({ status: 'canceled', errno: 'ECANCELED' });
             return;
           }
-          const { local, cloud } = await gatherAccountPortalState(status, { cloudAccess: allowRemoteCloud });
+          const { local, cloud } = await gatherAccountPortalState(status, {
+            cloudAccess: allowRemoteCloud && status?.local_only !== true,
+          });
           await sendOutcome({
             status: 'state',
             local,

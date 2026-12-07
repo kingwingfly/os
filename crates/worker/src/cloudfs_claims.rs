@@ -130,6 +130,12 @@ pub(crate) fn schema(sql: &SqlStorage) -> worker::Result<()> {
         "UPDATE cloudfs_cred_fanout_pending SET event_seq = id WHERE event_seq = 0",
         None,
     );
+    let _ = sql.exec(
+        "INSERT INTO cloudfs_cred_fanout_seq(do_name, last_seq) \
+         SELECT do_name, MAX(event_seq) FROM cloudfs_cred_fanout_pending GROUP BY do_name \
+         ON CONFLICT(do_name) DO UPDATE SET last_seq = MAX(cloudfs_cred_fanout_seq.last_seq, excluded.last_seq)",
+        None,
+    );
     Ok(())
 }
 
@@ -177,6 +183,12 @@ pub(crate) fn ensure_schema(db: &mut Db) {
     }
     db.run(
         "UPDATE cloudfs_cred_fanout_pending SET event_seq = id WHERE event_seq = 0",
+        vec![],
+    );
+    db.run(
+        "INSERT INTO cloudfs_cred_fanout_seq(do_name, last_seq) \
+         SELECT do_name, MAX(event_seq) FROM cloudfs_cred_fanout_pending GROUP BY do_name \
+         ON CONFLICT(do_name) DO UPDATE SET last_seq = MAX(cloudfs_cred_fanout_seq.last_seq, excluded.last_seq)",
         vec![],
     );
 }
@@ -1137,6 +1149,81 @@ pub(crate) fn header_error_response(
     .with_status(status))
 }
 
+/// Primary `AUTHORITY("filesystem")` handler for `POST /internal/cloud/authorize-sysroot-job`
+/// (R4 H1): re-validates live org/sysroot IAM and exact claim/hex generation for an active
+/// secondary `JobRunner` task so same-generation IAM downgrade or member removal takes effect.
+pub(crate) async fn handle_internal_authorize_sysroot_job(
+    req: &mut Request,
+    state: &State,
+) -> worker::Result<Response> {
+    #[derive(Deserialize)]
+    struct JobAuthReq {
+        sysroot_id: String,
+        expected_generation: u64,
+        expected_hex_gen: String,
+        #[serde(default)]
+        cloud_uid: Option<u32>,
+        #[serde(default)]
+        sa_principal: Option<String>,
+        #[serde(default)]
+        ns: String,
+        #[serde(default)]
+        read_only: bool,
+    }
+    let raw_body = req.text().await?;
+    let Ok(asked) = serde_json::from_str::<JobAuthReq>(&raw_body) else {
+        return api::errno_reply(&Errno::EINVAL.into()).response();
+    };
+    if let Err(err) = validate_explicit_sysroot(Some(&asked.sysroot_id)) {
+        return header_error_response(err);
+    }
+    if asked.expected_generation == 0 || asked.expected_generation > i64::MAX as u64 {
+        return header_error_response((400, "EINVAL", "invalid_sysroot_generation_header"));
+    }
+    enum JobAuthErr {
+        Errno(Errno),
+        Stale(Value),
+    }
+    let outcome = crate::db::transact(state, move |db| {
+        if db.meta("sysroot_id").is_some() {
+            return (Err(JobAuthErr::Errno(Errno::EACCES)), false);
+        }
+        let (read_only, live_hex) = match crate::tenancy::authorize_sysroot_for_job(
+            db,
+            &asked.sysroot_id,
+            asked.cloud_uid,
+            asked.sa_principal.as_deref(),
+            &asked.ns,
+            asked.read_only,
+        ) {
+            Ok(v) => v,
+            Err(e) => return (Err(JobAuthErr::Errno(e)), false),
+        };
+        if live_hex != asked.expected_hex_gen {
+            return (Err(JobAuthErr::Errno(Errno::ESTALE)), false);
+        }
+        let expected = active_generation_for_authorized_sysroot(db, &asked.sysroot_id);
+        match check_claim_generation(expected, asked.expected_generation) {
+            Ok(gen_val) => (Ok((read_only, gen_val, live_hex)), false),
+            Err(body) => (Err(JobAuthErr::Stale(body)), false),
+        }
+    })?;
+    match outcome {
+        Ok((read_only, gen_val, generation)) => {
+            let mut resp = Response::from_json(&json!({
+                "read_only": read_only,
+                "claim_generation": gen_val,
+                "generation": generation,
+            }))?;
+            resp.headers_mut()
+                .set(HDR_INTERNAL_CLAIM_GEN, &gen_val.to_string())?;
+            Ok(resp)
+        }
+        Err(JobAuthErr::Stale(body)) => Ok(Response::from_json(&body)?.with_status(409)),
+        Err(JobAuthErr::Errno(e)) => api::errno_reply(&e.into()).response(),
+    }
+}
+
 /// Primary `AUTHORITY("filesystem")` handler for `POST /internal/cloud/authorize-sysroot`.
 /// Enforces explicit non-default sysroot ID, central IAM authorization (checked before exposing
 /// any generation information), and exact `expected_generation` parity (HTTP `409` on mismatch).
@@ -1555,5 +1642,37 @@ mod tests {
         assert_eq!(rescued.len(), 1);
         release_fanout_lease(&mut db, "rescue", Some(&do_a));
         assert_eq!(claim_pending_fanout(&mut db, Some(sr_a), 16, "next", 131, 10).len(), 1);
+    }
+
+    #[test]
+    fn r5_m1_migration_seeds_fanout_seq_from_backfilled_rows() {
+        let mut db = Db::test_authority();
+        ensure_schema(&mut db);
+        let sr = "sr:acme:prod:migrated";
+        let do_name = os_cloud_iam::tenancy::cloudfs_do_name(sr);
+
+        // Simulate a pre-migration pending row (`id = 7, event_seq = 0`) with empty seq table.
+        db.run(
+            "INSERT INTO cloudfs_cred_fanout_pending(\
+                id, sysroot_id, do_name, claim_generation, op, ns, old_hash, new_hash, revoke_old, created_at, event_seq\
+             ) VALUES(7, ?, ?, 1, 'revoke', 'session.a', 'old-h', '', 1, 100, 0)",
+            vec![text(sr), text(&do_name)],
+        );
+        db.run(
+            "DELETE FROM cloudfs_cred_fanout_seq WHERE do_name = ?",
+            vec![text(&do_name)],
+        );
+
+        ensure_schema(&mut db);
+        let rows = list_pending_fanout(&db, Some(sr), 16);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_seq, 7);
+
+        // Drain the backfilled row so `pending` is empty, then enqueue a fresh row -> seq must be 8.
+        complete_pending_fanout(&mut db, 7);
+        enqueue_fanout_revoke(&mut db, sr, &do_name, 1, "session.a", "new-h", 101);
+        let next = list_pending_fanout(&db, Some(sr), 16);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].event_seq, 8);
     }
 }

@@ -330,6 +330,8 @@ fn authorize_present_deck_read(
             gid,
             groups,
             ns: format!("{PRESENT_DECK_NS_PREFIX}{room}"),
+            cloud_uid: None,
+            sa_principal: None,
         },
         claim.generation,
     )))

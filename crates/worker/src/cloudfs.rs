@@ -2389,6 +2389,8 @@ mod tests {
             gid: 1001,
             groups: vec![crate::tenancy::ORG_WRITER_GID],
             ns: alice_cred.ns.clone(),
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         let connect_req = wire::Request {
             version: wire::VERSION,
@@ -2578,6 +2580,8 @@ mod tests {
                 gid: 1001,
                 groups: vec![1001],
                 ns: ns.into(),
+                cloud_uid: Some(1001),
+                sa_principal: None,
             };
             (hash, ext)
         };
@@ -2866,6 +2870,8 @@ mod tests {
                 gid: 1001,
                 groups: vec![1001],
                 ns: ns.into(),
+                cloud_uid: Some(1001),
+                sa_principal: None,
             };
             (hash, ext)
         };

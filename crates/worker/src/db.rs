@@ -834,6 +834,10 @@ impl Db {
         if file.complete() {
             return file.size;
         }
+        // R4 H6: Never expose unchecked prefix bytes of a digest-verified file before `close`.
+        if file.sha256.is_some() {
+            return 0;
+        }
         let mut next = 0;
         for chunk in self.chunks(&file.id) {
             if chunk.idx != next {

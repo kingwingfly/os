@@ -11328,6 +11328,34 @@ impl Kernel {
         res
     }
 
+    fn check_existing_cloud_digest_open(
+        fstype: vfs::FsType,
+        truncates: bool,
+        has_sha256: bool,
+    ) -> std::result::Result<(), Errno> {
+        if fstype == vfs::FsType::Cloud && !truncates && has_sha256 {
+            return Err(Errno::EEXIST);
+        }
+        Ok(())
+    }
+
+    fn check_unstaged_verified_rollback(
+        has_staged: bool,
+        has_rollback: bool,
+        file_size: u64,
+        has_constraint: bool,
+    ) -> std::result::Result<(), Errno> {
+        if !has_staged && !has_rollback && has_constraint {
+            let err = if file_size > LOCAL_VERSIONED_ROLLBACK_MAX {
+                Errno::EFBIG
+            } else {
+                Errno::EIO
+            };
+            return Err(err);
+        }
+        Ok(())
+    }
+
     async fn read_local_file_for_rollback(
         fs: &Rc<dyn vfs::Filesystem>,
         cred: &vfs::Cred,
@@ -12157,22 +12185,25 @@ impl Kernel {
                     staged_open = Some((fref, tmp_entry));
                     local_rollback_bytes = None;
                 }
+                // R4 H10: Match server `fds.rs:471` by rejecting non-`O_TRUNC` digest-verified
+                // writes on existing CloudFS files (`EEXIST`) before paying any rollback read,
+                // and never permit an un-staged verified/versioned write (`size` / `sha256` /
+                // `version`) without a rollback copy even when `O_TRUNC` is absent (e.g. > 4 MiB).
+                Self::check_existing_cloud_digest_open(
+                    pin.fstype(),
+                    truncates,
+                    sha256.is_some(),
+                )?;
                 if staged_open.is_none() && local_rollback_bytes.is_none() {
                     local_rollback_bytes =
                         Self::read_local_file_for_rollback(pin.fs(), &cred, &entry.handle).await;
                 }
-                if staged_open.is_none()
-                    && local_rollback_bytes.is_none()
-                    && truncates
-                    && (size.is_some() || sha256.is_some() || version.is_some())
-                {
-                    let err = if entry.metadata.size > LOCAL_VERSIONED_ROLLBACK_MAX {
-                        Errno::EFBIG
-                    } else {
-                        Errno::EIO
-                    };
-                    return Err(err.into());
-                }
+                Self::check_unstaged_verified_rollback(
+                    staged_open.is_some(),
+                    local_rollback_bytes.is_some(),
+                    entry.metadata.size,
+                    size.is_some() || sha256.is_some() || version.is_some(),
+                )?;
             }
         }
         // Only an exclusive driver create establishes ownership for abort cleanup.
@@ -14552,5 +14583,63 @@ mod l25c_ioctl_validation_tests {
             assert_eq!(final_ent.metadata.mode & 0o777, 0o644);
         })
         .expect("future ready");
+    }
+
+    #[test]
+    fn r5_h10_existing_cloud_digest_and_unstaged_rollback_guards() {
+        // Non-O_TRUNC digest write on an existing CloudFS file -> EEXIST (matches fds.rs:471).
+        assert_eq!(
+            Kernel::check_existing_cloud_digest_open(vfs::FsType::Cloud, false, true),
+            Err(Errno::EEXIST)
+        );
+        assert_eq!(
+            Kernel::check_existing_cloud_digest_open(vfs::FsType::Cloud, true, true),
+            Ok(())
+        );
+        assert_eq!(
+            Kernel::check_existing_cloud_digest_open(vfs::FsType::Cloud, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            Kernel::check_existing_cloud_digest_open(vfs::FsType::TmpFs, false, true),
+            Ok(())
+        );
+
+        // Unstaged verified/versioned write without rollback bytes fails closed regardless of O_TRUNC.
+        assert_eq!(
+            Kernel::check_unstaged_verified_rollback(
+                false,
+                false,
+                LOCAL_VERSIONED_ROLLBACK_MAX + 1,
+                true,
+            ),
+            Err(Errno::EFBIG)
+        );
+        assert_eq!(
+            Kernel::check_unstaged_verified_rollback(false, false, 1024, true),
+            Err(Errno::EIO)
+        );
+        assert_eq!(
+            Kernel::check_unstaged_verified_rollback(
+                true,
+                false,
+                LOCAL_VERSIONED_ROLLBACK_MAX + 1,
+                true,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            Kernel::check_unstaged_verified_rollback(false, true, 1024, true),
+            Ok(())
+        );
+        assert_eq!(
+            Kernel::check_unstaged_verified_rollback(
+                false,
+                false,
+                LOCAL_VERSIONED_ROLLBACK_MAX + 1,
+                false,
+            ),
+            Ok(())
+        );
     }
 }

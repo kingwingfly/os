@@ -164,7 +164,12 @@ export function installLocalFiles() {
     const request = new Request(input, options);
     const url = new URL(request.url);
     if (url.origin !== location.origin || !url.pathname.startsWith('/api/')) return network(request);
-    if (request.headers.has('X-Process-Token') || request.headers.has('X-Registry')) {
+    if (
+      request.headers.has('X-Process-Token')
+      || request.headers.has('X-Registry')
+      || request.headers.has('X-OS-Sysroot')
+      || request.headers.has('X-OS-Sysroot-Generation')
+    ) {
       return network(request);
     }
 

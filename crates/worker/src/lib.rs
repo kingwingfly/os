@@ -171,6 +171,83 @@ pub(crate) async fn authorize_sysroot_edge_parts(
     Ok(Ok((auth, raw, verified_gen)))
 }
 
+/// Ask primary `AUTHORITY("filesystem")` to re-validate live org/sysroot IAM and exact
+/// monotonic + hex generation for an active secondary `JobRunner` task (R4 H1).
+/// Returns the monotonically merged `AuthorizedSysroot` (`read_only` may only tighten).
+pub(crate) async fn authorize_sysroot_job_edge(
+    env: &Env,
+    ext: &tenancy::AuthorizedSysroot,
+    expected_generation: u64,
+    prior_read_only: bool,
+) -> Result<std::result::Result<tenancy::AuthorizedSysroot, Response>> {
+    if let Err(err) = cloudfs_claims::validate_explicit_sysroot(Some(&ext.sysroot_id)) {
+        return Ok(Err(cloudfs_claims::header_error_response(err)?));
+    }
+    if expected_generation == 0 || expected_generation > i64::MAX as u64 {
+        return Ok(Err(cloudfs_claims::header_error_response((
+            400,
+            "EINVAL",
+            "invalid_sysroot_generation_header",
+        ))?));
+    }
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let body = serde_json::json!({
+        "sysroot_id": ext.sysroot_id,
+        "expected_generation": expected_generation,
+        "expected_hex_gen": ext.generation,
+        "cloud_uid": ext.cloud_uid,
+        "sa_principal": ext.sa_principal,
+        "ns": ext.ns,
+        "read_only": ext.read_only || prior_read_only,
+    })
+    .to_string();
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(wasm_bindgen::JsValue::from_str(&body)));
+    let sub =
+        Request::new_with_init("https://authority/internal/cloud/authorize-sysroot-job", &init)?;
+    let mut resp = env
+        .durable_object("AUTHORITY")?
+        .id_from_name("filesystem")?
+        .get_stub()?
+        .fetch_with_request(sub)
+        .await?;
+    if resp.status_code() != 200 {
+        return Ok(Err(resp));
+    }
+    let verified_gen = match cloudfs_claims::parse_generation_header(
+        resp.headers()
+            .get(cloudfs_claims::HDR_INTERNAL_CLAIM_GEN)?
+            .as_deref(),
+    ) {
+        Ok(g) if g == expected_generation => g,
+        _ => {
+            return Ok(Err(api::errno_reply(&abi::Errno::ESTALE.into()).response()?));
+        }
+    };
+    let val: serde_json::Value = resp.json().await?;
+    let Some(live_ro) = val.get("read_only").and_then(serde_json::Value::as_bool) else {
+        return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
+    };
+    if val
+        .get("generation")
+        .and_then(serde_json::Value::as_str)
+        != Some(ext.generation.as_str())
+        || val
+            .get("claim_generation")
+            .and_then(serde_json::Value::as_u64)
+            != Some(verified_gen)
+    {
+        return Ok(Err(api::errno_reply(&abi::Errno::ESTALE.into()).response()?));
+    }
+    let mut merged = ext.clone();
+    merged.read_only = ext.read_only || prior_read_only || live_ro;
+    merged.credential = None;
+    Ok(Ok(merged))
+}
+
 /// Require an explicit, non-default `X-OS-Sysroot` header (`400` if missing, `403` if retired
 /// `sr:default:default:default`).
 pub(crate) fn requested_sysroot(req: &Request) -> Result<std::result::Result<String, Response>> {

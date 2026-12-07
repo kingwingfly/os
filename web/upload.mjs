@@ -14,7 +14,11 @@ const RETRIES = 3;
 const writing = new Set();
 addEventListener('pagehide', () => {
   for (const opened of writing) {
-    closeOnLeaving([opened.remote_fd ?? opened.fd], opened.remote_fd_epoch ?? opened.fd_epoch);
+    if (typeof opened.fd === 'number' && opened.fd >= CLIENT_PAGE_FD_BASE) continue;
+    const sysroot = opened.sysroot_id && opened.claim_generation
+      ? { sysrootId: opened.sysroot_id, claimGeneration: opened.claim_generation }
+      : null;
+    closeOnLeaving([opened.remote_fd ?? opened.fd], opened.remote_fd_epoch ?? opened.fd_epoch, sysroot);
   }
 });
 

@@ -2709,6 +2709,18 @@ function portalMatchesLive(portal) {
       (!job || job.session === portal.session);
   } catch { return false; }
 }
+function livePortalCloudAccess(portal, { requireSameSessionGen = true } = {}) {
+  if (!portal || !currentPortal(portal)) return false;
+  try {
+    if (!Boolean(bindingFor(portal.surface).cloudAccess)) return false;
+  } catch {
+    return false;
+  }
+  if (requireSameSessionGen && portal.cloudSessionGen !== portalCloudMint.getSessionGen()) {
+    return false;
+  }
+  return true;
+}
 function currentPortal(portal) {
   return Boolean(portal && guiPortals.get(portal.request) === portal && portalMatchesLive(portal));
 }
@@ -3905,6 +3917,15 @@ async function guiRequest(type, args) {
     await kernel.gui_write_user_settings(sid, theme, dockAutohide);
     return { ok: true, theme, dock_autohide: dockAutohide };
   }
+  if (type === 'gui_portal_cloud_access') {
+    const reqId = Number(args?.request_id);
+    const portal = Number.isInteger(reqId) ? guiPortals.get(reqId) : null;
+    if (!portal || portal.surface !== args?.surface_id || !currentPortal(portal)) {
+      return { alive: false, cloud_access: false, cloud_session_gen: portalCloudMint.getSessionGen() };
+    }
+    const cloudAccess = livePortalCloudAccess(portal, { requireSameSessionGen: true });
+    return { alive: true, cloud_access: cloudAccess, cloud_session_gen: portalCloudMint.getSessionGen() };
+  }
   if (type === 'gui_portal_result') {
     const { request_id, surface_id, response } = args;
     if (
@@ -3918,16 +3939,22 @@ async function guiRequest(type, args) {
       if (portal) retirePortal(portal, true, Boolean(portal.session && portal.session !== guiSession()));
       throw { errno: 'ECANCELED' };
     }
+    // R4 H9: Evaluate live `binding.cloudAccess` (and session gen for non-session-mutating
+    // account actions) post-await rather than trusting the open-time snapshot `portal.cloudAccess`.
+    const requireSameGen = portal.kind === 'account' && !accountActionRequiresCloudAccess(portal.action);
+    const liveCloud = portal.kind === 'account'
+      ? livePortalCloudAccess(portal, { requireSameSessionGen: requireSameGen })
+      : Boolean(portal.cloudAccess);
     guiPortals.delete(request_id);
     if (portal.vaultGrantToken) {
       vaultHost.revokePortalVaultGrant(portal.vaultGrantToken);
       portal.vaultGrantToken = null;
     }
     let deliveredResponse = response;
-    // H8 defense-in-depth: never deliver remote cloud context fields to a `!cloudAccess` surface.
+    // H8/H9 defense-in-depth: never deliver remote cloud context fields to a `!cloudAccess` surface.
     if (
       portal.kind === 'account'
-      && !portal.cloudAccess
+      && (!portal.cloudAccess || !liveCloud)
       && response?.outcome?.status === 'state'
       && response.outcome.cloud
       && typeof response.outcome.cloud === 'object'
@@ -3937,6 +3964,8 @@ async function guiRequest(type, args) {
         user_id: _uid,
         key_version: _kv,
         recovery_key_verified_at: _rk,
+        vault_status_error: _vse,
+        vault_status_code: _vsc,
         ...localCloud
       } = response.outcome.cloud;
       deliveredResponse = {
@@ -5453,6 +5482,7 @@ const isConcurrentCall = type => (
     'system_power_action',
     'revoke_cloud_tokens_only',
     'portal_cloud_api',
+    'gui_portal_cloud_access',
     'overlay_webrtc_port', 'overlay_debug_state',
     'set_active_session',
     'list_mounts', 'take_local_exec_bytes', 'release_exec_ticket',

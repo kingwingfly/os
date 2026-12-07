@@ -1601,9 +1601,19 @@ test('Phase 2 (#133) Round-4 behavioral regressions: B1 vault grants, H3 hold(),
   assert.ok(clientSrc.includes('requirePortalGrant: true'), 'B1: kernel Worker vaultHost must require portal grants');
   assert.ok(clientSrc.includes('cmd.cloud_access = Boolean(portal.cloudAccess);'), 'H8: portal broadcast must advertise live cloudAccess');
   assert.ok(bridgeSrc.includes('const allowRemoteCloud = cmd.cloud_access === true;'), 'H8: compat-bridge must fail closed to local-only');
-  assert.ok(bridgeSrc.includes('if (signedIn && cloudAccess)'), 'H8: status must skip ambient-cookie fetches when !cloudAccess');
-  assert.ok(bridgeSrc.includes('onCloudSignOut({ remoteLogout: allowRemoteCloud })'), 'H8: cloud_sign_out must gate remote logout on cloudAccess');
-  assert.ok(appSrc.includes('if (remoteLogout)'), 'H8: cloudSignOut must skip POST /api/cloud-auth/logout when remoteLogout is false');
+  assert.ok(bridgeSrc.includes('if (signedIn && liveCloudOk)'), 'H8/R4-H9: status must gate ambient-cookie fetches on live cloudAccess');
+  assert.ok(bridgeSrc.includes('checkRemoteLogout: checkLiveCloudAccess'), 'H8/R4-H9: cloud_sign_out must pass live cloudAccess recheck');
+  assert.ok(appSrc.includes('clearServerShare: allowRemote'), 'R4-H8: local-only sign-out must skip server unlock-share DELETE');
+  assert.ok(appSrc.includes('if (allowRemote)'), 'H8/R4-H9: cloudSignOut must skip POST /api/cloud-auth/logout when allowRemote is false');
+  assert.ok(clientSrc.includes("if (type === 'gui_portal_cloud_access')"), 'R4-H9: client.js must expose concurrent gui_portal_cloud_access RPC');
+  assert.ok(clientSrc.includes('(!portal.cloudAccess || !liveCloud)'), 'R4-H9: gui_portal_result must redact using live post-await cloudAccess');
+  const localFilesSrc = await readFile(new URL('../web/local-files.js', import.meta.url), 'utf8');
+  assert.ok(
+    localFilesSrc.includes("request.headers.has('X-OS-Sysroot')")
+      && localFilesSrc.includes("request.headers.has('X-OS-Sysroot-Generation')")
+      && localFilesSrc.includes('return network(request);'),
+    'R4-H7: local-files.js must bypass mount_vfs_sys when X-OS-Sysroot is set',
+  );
   // Verify H17 post-mint recheck sits strictly between coalescePortalCloudMint and fetch.
   const mintIdx = clientSrc.indexOf('await coalescePortalCloudMint(');
   const fetchIdx = clientSrc.indexOf('const resp = await fetch(path, fetchOpts);', mintIdx);
@@ -1617,4 +1627,56 @@ test('Phase 2 (#133) Round-4 behavioral regressions: B1 vault grants, H3 hold(),
   assert.ok(settingsJs.includes('iamLoadSeq += 1;') && settingsJs.includes('iamData = emptyIamData();'));
   assert.ok(settingsJs.includes('currentCloudAccountKey() !== reqAcctKey'));
   assert.ok((settingsJs.match(/resetIamSessionState\(\);/g) || []).length >= 3, 'H18: sign-out click, signed-out snapshot, and account switch must all reset IAM state');
+});
+
+test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and pqcWipeVaultOnLogout skips server DELETE when clearServerShare is false', async () => {
+  const { closeOnLeaving } = await import('../web/http.mjs');
+  const { pqcWipeVaultOnLogout } = await import('../web/pqc-auth-client.js');
+
+  const fetchCalls = [];
+  const beaconCalls = [];
+  const origFetch = globalThis.fetch;
+  const origNav = globalThis.navigator;
+  globalThis.fetch = async (url, init) => {
+    fetchCalls.push({ url, init });
+    return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { sendBeacon: (url, body) => { beaconCalls.push({ url, body }); return true; } },
+  });
+  try {
+    // Secondary claim fd -> keepalive fetch with explicit claim headers; ZERO sendBeacon.
+    closeOnLeaving([3], 'sec-epoch', { sysrootId: 'sr:acme:prod:share', claimGeneration: 2 });
+    assert.equal(beaconCalls.length, 0);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(fetchCalls[0].url, '/api/sys');
+    assert.equal(fetchCalls[0].init.method, 'POST');
+    assert.equal(fetchCalls[0].init.keepalive, true);
+    assert.equal(fetchCalls[0].init.credentials, 'same-origin');
+    assert.equal(fetchCalls[0].init.headers['X-OS-Sysroot'], 'sr:acme:prod:share');
+    assert.equal(fetchCalls[0].init.headers['X-OS-Sysroot-Generation'], '2');
+    assert.equal(fetchCalls[0].init.headers['X-Fd-Epoch'], 'sec-epoch');
+
+    // Primary fd -> sendBeacon preserved.
+    closeOnLeaving([4], 'pri-epoch', null);
+    assert.equal(beaconCalls.length, 1);
+    assert.equal(beaconCalls[0].url, '/api/sys?fd_epoch=pri-epoch');
+
+    // R4 H8: local-only wipe skips `DELETE /api/cloud-auth/unlock-share`.
+    const wipeFetches = [];
+    await pqcWipeVaultOnLogout({
+      origin: 'https://os.example',
+      clearServerShare: false,
+      fetchFn: async (url, init) => {
+        wipeFetches.push({ url: String(url), method: init?.method });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(wipeFetches.length, 0, 'clearServerShare: false must not call DELETE /api/cloud-auth/unlock-share');
+  } finally {
+    globalThis.fetch = origFetch;
+    if (origNav === undefined) delete globalThis.navigator;
+    else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
+  }
 });

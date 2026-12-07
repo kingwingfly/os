@@ -315,15 +315,42 @@ impl JobRunner {
             let sec = validated
                 .secondary
                 .ok_or_else(|| Error::RustError("invalid runner secondary target".into()))?;
+            let stored_ro = storage.get::<bool>("internal_ro").await?.unwrap_or(false);
+            let parsed_auth: crate::tenancy::AuthorizedSysroot =
+                serde_json::from_str(&sec.internal_caller)
+                    .map_err(|_| Error::RustError("invalid runner internal_caller".into()))?;
+            // R4 H1: Revalidate live org/sysroot IAM against primary before every secondary DO call
+            // so same-generation downgrade to `mount_ro` or member removal applies immediately.
+            let fresh = match crate::authorize_sysroot_job_edge(
+                &self.env,
+                &parsed_auth,
+                sec.claim_generation,
+                sec.read_only || stored_ro,
+            )
+            .await?
+            {
+                Ok(auth) => auth,
+                Err(resp) => {
+                    return Err(Error::RustError(format!(
+                        "secondary job authorization revoked (HTTP {})",
+                        resp.status_code()
+                    )));
+                }
+            };
+            if fresh.read_only && !stored_ro {
+                let _ = storage.put("internal_ro", true).await;
+            }
+            let fresh_raw = serde_json::to_string(&fresh)
+                .map_err(|e| Error::RustError(format!("encode runner internal_caller: {e}")))?;
             headers.set(crate::tenancy::HDR_INTERNAL_SYSROOT, &sec.sysroot_id)?;
             headers.set(
                 crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
                 &sec.claim_generation.to_string(),
             )?;
-            headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &sec.internal_caller)?;
+            headers.set(crate::tenancy::HDR_INTERNAL_CALLER, &fresh_raw)?;
             headers.set(
                 crate::tenancy::HDR_INTERNAL_RO,
-                if sec.read_only { "1" } else { "0" },
+                if fresh.read_only { "1" } else { "0" },
             )?;
         }
         self.env

@@ -492,11 +492,18 @@ fn read_path_with_auth(
     let Some(file) = db.file(&id) else {
         return Reply::error("File content does not exist", 404);
     };
-    let chunks: Vec<_> = db
-        .chunks(&id)
-        .into_iter()
-        .map(|c| json!([c.idx, c.key]))
-        .collect();
+    // R4 H6: Never expose unchecked prefix chunks for digest-verified unfinished creates.
+    if !file.complete() && file.sha256.is_some() && (file.growing() || file.recording()) {
+        return errno_reply(&abi::Errno::EBUSY.into());
+    }
+    let chunks: Vec<_> = if !file.complete() && file.sha256.is_some() {
+        Vec::new()
+    } else {
+        db.chunks(&id)
+            .into_iter()
+            .map(|c| json!([c.idx, c.key]))
+            .collect()
+    };
     Reply::ok(json!({
         "file": id, "size": file.size, "chunk_size": file.chunk_size,
         "state": file.state, "etag": file.etag(), "mime": mime(&real), "chunks": chunks,
@@ -1755,6 +1762,28 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             {
                 ext.read_only = true;
             }
+            // R4 H1: Revalidate live primary IAM for secondary `JobRunner` binary writes.
+            if let Some(ref ext) = ext_auth
+                && proc_token.is_some()
+                && ext.credential.is_none()
+            {
+                let Some(cg) = claim_generation else {
+                    return Ok(errno_reply(&abi::Errno::ESTALE.into()));
+                };
+                match crate::authorize_sysroot_job_edge(env, ext, cg, ext.read_only).await? {
+                    Ok(fresh) => ext_auth = Some(fresh),
+                    Err(resp) => {
+                        let status = resp.status_code();
+                        let errno = match status {
+                            409 | 412 => abi::Errno::ESTALE,
+                            404 => abi::Errno::ENOENT,
+                            500..=599 => abi::Errno::EIO,
+                            _ => abi::Errno::EACCES,
+                        };
+                        return Ok(errno_reply(&errno.into()));
+                    }
+                }
+            }
             run(state, move |db| {
                 let (row, who, sid) = match resolve_pwrite_caller(
                     db,
@@ -1770,7 +1799,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     Err(error) => return errno_reply(&error).keep(),
                 };
                 if let Some(epoch) = &epoch
-                    && let Err(error) = crate::fds::check_epoch(Some(&sid), epoch)
+                    && let Err(error) = crate::fds::check_epoch_for_db(db, Some(&sid), epoch)
                 {
                     return errno_reply(&error).keep();
                 }
@@ -1809,6 +1838,28 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             {
                 ext.read_only = true;
             }
+            // R4 H1: Revalidate live primary IAM post-R2-PUT before committing a secondary job chunk.
+            if let Some(ref ext) = ext_auth
+                && proc_token.is_some()
+                && ext.credential.is_none()
+            {
+                let Some(cg) = claim_generation else {
+                    return Ok(errno_reply(&abi::Errno::ESTALE.into()));
+                };
+                match crate::authorize_sysroot_job_edge(env, ext, cg, ext.read_only).await? {
+                    Ok(fresh) => ext_auth = Some(fresh),
+                    Err(resp) => {
+                        let status = resp.status_code();
+                        let errno = match status {
+                            409 | 412 => abi::Errno::ESTALE,
+                            404 => abi::Errno::ENOENT,
+                            500..=599 => abi::Errno::EIO,
+                            _ => abi::Errno::EACCES,
+                        };
+                        return Ok(errno_reply(&errno.into()));
+                    }
+                }
+            }
             run(state, move |db| {
                 let (row, who, sid) = match resolve_pwrite_caller(
                     db,
@@ -1824,7 +1875,7 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
                     Err(error) => return errno_reply(&error).keep(),
                 };
                 if let Some(epoch) = &chunk.epoch
-                    && let Err(error) = crate::fds::check_epoch(Some(&sid), epoch)
+                    && let Err(error) = crate::fds::check_epoch_for_db(db, Some(&sid), epoch)
                 {
                     return errno_reply(&error).keep();
                 }
@@ -2039,7 +2090,8 @@ pub fn finish_recording(db: &mut Db, file: &File) {
         end_live(db, file, &path);
     }
     // A recording takes only its next chunk, so what arrived is all there, in order.
-    if file.size == 0 {
+    // R4 H6: Never silently publish an unverified digest-bound recording.
+    if file.size == 0 || file.sha256.is_some() {
         return cancel(db, file);
     }
     db.finish_file(&file.id);
@@ -10538,6 +10590,8 @@ mod cloud_auth_pqc_tests {
             gid: 102_901,
             groups: vec![102_901],
             ns: format!("session.{sk}"),
+            cloud_uid: Some(2901),
+            sa_principal: None,
         };
         assert_eq!(
             resolve_pwrite_caller(&mut sec_db, None, None, None, None, Some(&sk), None, None)

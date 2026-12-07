@@ -2617,6 +2617,7 @@ fn migrate_wave_e_columns(db: &mut Db) {
              volume_id IN (SELECT DISTINCT volume_id FROM volume_dek_wraps) \
              OR volume_id IN (SELECT DISTINCT volume_id FROM volume_keyrings) \
              OR volume_id IN (SELECT DISTINCT volume_id FROM volume_dek_request_receipts) \
+             OR volume_id IN (SELECT DISTINCT volume_id FROM volume_revoked_kids) \
              OR key_epoch > 1 \
              OR (rekey_required != 0 AND ancestor_lineages_json = '[]')\
          )",
@@ -3254,28 +3255,56 @@ fn infer_inherited_active_wrap_epoch(
         let Ok(best_u32) = u32::try_from(best) else {
             return InheritedWrapInference::Ambiguous;
         };
-        if non_wrap_best > wrap_best {
-            return InheritedWrapInference::Pinned(anc_hex, best_u32);
-        }
-        if has_revoked {
-            // Confirm no skipped intermediate ancestor could have held own-lineage wraps that were
-            // deleted before upgrade.
-            for skipped in &meta.ancestor_lineages[..idx] {
-                let skipped_hex = lineage_id_to_hex(skipped);
-                let skipped_unwrapped = number(
+        // R4 H3: Never skip past an intermediate ancestor that exhibits evidence of its own
+        // epoch-1 wrap (`fork_initial_seed`), revocation tombstone, pin to a different lineage,
+        // unpinned `wraps_initialized`, receipt, or own-lineage encrypted data — even when
+        // `has_revoked == false` on `v` or when `non_wrap_best > wrap_best`.
+        for skipped in &meta.ancestor_lineages[..idx] {
+            let skipped_hex = lineage_id_to_hex(skipped);
+            let skipped_dirty = number(
+                db,
+                "SELECT 1 n WHERE \
+                 EXISTS(SELECT 1 FROM volume_dek_wraps WHERE origin_lineage_id = ?1) \
+                 OR EXISTS(SELECT 1 FROM volume_keyrings WHERE origin_lineage_id = ?1) \
+                 OR EXISTS(SELECT 1 FROM volume_dek_request_receipts WHERE origin_lineage_id = ?1) \
+                 OR EXISTS(SELECT 1 FROM node_encryption WHERE origin_lineage_id = ?1) \
+                 OR EXISTS(SELECT 1 FROM pack_epochs WHERE origin_lineage_id = ?1) \
+                 OR EXISTS(\
+                     SELECT 1 FROM volume_encryption ve \
+                      WHERE ve.origin_lineage_id = ?1 \
+                        AND (ve.key_epoch != ?2 \
+                             OR (ve.active_wrap_lineage IS NOT NULL AND ve.active_wrap_lineage != ?3) \
+                             OR EXISTS(SELECT 1 FROM volume_revoked_kids rk WHERE rk.volume_id = ve.volume_id) \
+                             OR (ve.wraps_initialized != 0 \
+                                 AND (ve.active_wrap_lineage IS NULL \
+                                      OR ve.active_wrap_lineage != ?3 \
+                                      OR NOT EXISTS(SELECT 1 FROM volume_dek_wraps w WHERE w.volume_id = ve.volume_id AND w.origin_lineage_id = ?3))))\
+                 )",
+                vec![text(&skipped_hex), int(KEY_EPOCH_INITIAL), text(&anc_hex)],
+            )
+            .is_some();
+            if skipped_dirty {
+                return InheritedWrapInference::Ambiguous;
+            }
+            if has_revoked {
+                // Under revocation, additionally require a live matching clean ancestor row.
+                let skipped_row_present = number(
                     db,
                     "SELECT 1 n FROM volume_encryption \
                      WHERE origin_lineage_id = ?1 AND mode = 'encrypted' AND key_epoch = ?2 \
-                       AND NOT EXISTS(SELECT 1 FROM volume_dek_wraps WHERE origin_lineage_id = ?1) \
-                       AND NOT EXISTS(SELECT 1 FROM volume_keyrings WHERE origin_lineage_id = ?1) \
                      LIMIT 1",
                     vec![text(&skipped_hex), int(KEY_EPOCH_INITIAL)],
                 )
                 .is_some();
-                if !skipped_unwrapped {
+                if !skipped_row_present {
                     return InheritedWrapInference::Ambiguous;
                 }
             }
+        }
+        if non_wrap_best > wrap_best {
+            return InheritedWrapInference::Pinned(anc_hex, best_u32);
+        }
+        if has_revoked {
             // Confirm `anc_hex` never advanced past `best` (otherwise a revoked recipient could
             // have been the sole holder of a higher un-keyed epoch removed before upgrade).
             let parent_ep = number(
@@ -3292,7 +3321,7 @@ fn infer_inherited_active_wrap_epoch(
         }
         return InheritedWrapInference::Pinned(anc_hex, best_u32);
     }
-    if volume_ever_initialized_wraps(db, v) {
+    if has_revoked || volume_ever_initialized_wraps(db, v) {
         InheritedWrapInference::Ambiguous
     } else {
         InheritedWrapInference::None
@@ -3372,6 +3401,15 @@ fn volume_ever_initialized_wraps(db: &Db, v: &VolumeId) -> bool {
     if number(
         db,
         "SELECT 1 n FROM volume_keyrings WHERE volume_id = ? LIMIT 1",
+        vec![text(&v.0)],
+    )
+    .is_some()
+    {
+        return true;
+    }
+    if number(
+        db,
+        "SELECT 1 n FROM volume_revoked_kids WHERE volume_id = ? LIMIT 1",
         vec![text(&v.0)],
     )
     .is_some()
@@ -7248,6 +7286,11 @@ fn rpc_with_fork_policy(
             }
             ensure_volume_encryption(db, v)?;
             fence_volume_generation(db, &r.new_volume, g.fork_generation.as_deref(), false)?;
+            // R4 H5: Never let `Op::Fork` overwrite a deleted encrypted destination's
+            // initialization marker / revoked-holder set inside the same catalog generation.
+            if volume_ever_initialized_wraps(db, &r.new_volume) {
+                return Err(Errno::EEXIST.into());
+            }
             let mut h = fresh(db, &r.new_volume, root)?;
             h.parent_volume = Some(v.clone());
             h.ephemeral_if_unmodified = r.ephemeral_if_unmodified;
@@ -18856,5 +18899,206 @@ mod security_tests {
             std::slice::from_ref(&mallory.kem_kid_hex),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn r5_h3_h4_h5_revoked_intermediate_tombstone_and_fork_dest_guards() {
+        let mut db = init_test_db("org-r5-h345");
+        let alice = TestIdentity::generate();
+        let bob = TestIdentity::generate();
+        let mallory = TestIdentity::generate();
+        let gen1 = "c".repeat(32);
+        let gen2 = "d".repeat(32);
+        let alice_g = alice.grant("org-r5-h345", "tok-alice", false);
+        let mallory_g = mallory.grant("org-r5-h345", "tok-mallory", false);
+
+        // H3: `A -> B -> C` where clean pass-through `B` pins `A`, whereas revoked epoch-1
+        // intermediate `B` (e.g. sole `fork_initial_seed` wrap revoked leaving a tombstone)
+        // returns `Ambiguous` instead of pinning grandparent `A`.
+        let vol_a = VolumeId("vol-r5-a".into());
+        let lin_a = generate_lineage_id().unwrap();
+        let dek_a = cowtree::VolumeDek::generate().unwrap();
+        let ctx_a = cowtree::PackEncryptionCtx::new(lin_a, 1, dek_a.clone()).unwrap();
+        let (ra, _, na) = make_encrypted_tree(&vol_a, &ctx_a, b"root-a", None, false);
+        run_rpc_iam(
+            &mut db,
+            &alice_g,
+            &vol_a,
+            Op::CreateVolume {
+                head: empty_head(&vol_a, ra, 1),
+                nodes: na,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_a,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_a, 1, &dek_a)],
+                    sealed_keyring: vec![],
+                }),
+            },
+            std::slice::from_ref(&alice.kem_kid_hex),
+        )
+        .unwrap();
+        let fork_vol = |db: &mut Db, src: &VolumeId, dst: &VolumeId, g: &Grant| {
+            let mut fg = g.clone();
+            fg.fork_destination = Some(dst.0.clone());
+            let sh = head(db, src).unwrap();
+            run_rpc(
+                db,
+                &fg,
+                src,
+                Op::Fork {
+                    request: w::ForkRequest {
+                        source_volume: src.clone(),
+                        new_volume: dst.clone(),
+                        source_snapshot: None,
+                        source_root: sh.root,
+                        ephemeral_if_unmodified: false,
+                        created_at: now(),
+                    },
+                },
+            )
+        };
+        let vol_b = VolumeId("vol-r5-b".into());
+        let vol_c = VolumeId("vol-r5-c".into());
+        fork_vol(&mut db, &vol_a, &vol_b, &alice_g).unwrap();
+        fork_vol(&mut db, &vol_b, &vol_c, &alice_g).unwrap();
+        db.run(
+            "UPDATE volume_encryption SET wraps_initialized = 0, active_wrap_lineage = NULL, active_wrap_epoch = NULL WHERE volume_id IN (?, ?)",
+            vec![text(&vol_b.0), text(&vol_c.0)],
+        );
+        // Clean pass-through `B` still pins grandparent `A` (even after `B` itself migrates first).
+        migrate_wave_e_columns(&mut db);
+        let mc_clean = load_encryption_meta(&db, &vol_c).unwrap().unwrap();
+        assert_eq!(
+            resolve_active_wrap_epoch(&db, &vol_c, &mc_clean),
+            Some((lineage_id_to_hex(&lin_a), 1))
+        );
+        // Now simulate revoked epoch-1 intermediate `B` (`volume_revoked_kids` tombstone on `B`).
+        db.run(
+            "INSERT INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, 1)",
+            vec![text(&vol_b.0), text(&bob.kem_kid_hex)],
+        );
+        db.run(
+            "UPDATE volume_encryption SET wraps_initialized = 0, active_wrap_lineage = NULL, active_wrap_epoch = NULL WHERE volume_id IN (?, ?)",
+            vec![text(&vol_b.0), text(&vol_c.0)],
+        );
+        let mc_dirty = load_encryption_meta(&db, &vol_c).unwrap().unwrap();
+        assert!(matches!(
+            infer_inherited_active_wrap_epoch(&db, &vol_c, &mc_dirty),
+            InheritedWrapInference::Ambiguous
+        ));
+        // Even with `non_wrap_best > wrap_best` (grandparent node_encryption, zero wraps on `C`),
+        // revoked intermediate `B` must still yield `Ambiguous`.
+        db.run(
+            "DELETE FROM volume_dek_wraps WHERE volume_id = ?",
+            vec![text(&vol_c.0)],
+        );
+        assert!(matches!(
+            infer_inherited_active_wrap_epoch(&db, &vol_c, &mc_dirty),
+            InheritedWrapInference::Ambiguous
+        ));
+
+        // H4: Legacy epoch-1 fork whose only evidence is a `volume_revoked_kids` tombstone
+        // (zero wraps, keyrings, receipts, node_encryption, or pack_epochs).
+        let vol_tomb = VolumeId("vol-r5-tomb".into());
+        let tomb_lin = generate_lineage_id().unwrap();
+        let tomb_root = "55".repeat(48);
+        fork_vol(&mut db, &vol_a, &vol_tomb, &alice_g).unwrap();
+        db.run("DELETE FROM volume_dek_wraps WHERE volume_id = ?", vec![text(&vol_tomb.0)]);
+        db.run("DELETE FROM volume_keyrings WHERE volume_id = ?", vec![text(&vol_tomb.0)]);
+        db.run("DELETE FROM volume_dek_request_receipts WHERE volume_id = ?", vec![text(&vol_tomb.0)]);
+        db.run("DELETE FROM volume_nodes WHERE volume = ?", vec![text(&vol_tomb.0)]);
+        db.run("DELETE FROM volume_blocks WHERE volume = ?", vec![text(&vol_tomb.0)]);
+        db.run(
+            "UPDATE volumes SET root = ? WHERE volume = ?",
+            vec![text(&tomb_root), text(&vol_tomb.0)],
+        );
+        db.run(
+            "INSERT INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, 1)",
+            vec![text(&vol_tomb.0), text(&bob.kem_kid_hex)],
+        );
+        db.run(
+            "UPDATE volume_encryption SET origin_lineage_id = ?, wraps_initialized = 0, active_wrap_lineage = NULL, active_wrap_epoch = NULL WHERE volume_id = ?",
+            vec![text(&lineage_id_to_hex(&tomb_lin)), text(&vol_tomb.0)],
+        );
+        assert!(volume_ever_initialized_wraps(&db, &vol_tomb));
+        migrate_wave_e_columns(&mut db);
+        let tomb_meta = load_encryption_meta(&db, &vol_tomb).unwrap().unwrap();
+        assert_eq!(
+            number(
+                &db,
+                "SELECT wraps_initialized n FROM volume_encryption WHERE volume_id = ?",
+                vec![text(&vol_tomb.0)],
+            ),
+            Some(1)
+        );
+        assert!(matches!(
+            infer_inherited_active_wrap_epoch(&db, &vol_tomb, &tomb_meta),
+            InheritedWrapInference::Ambiguous
+        ));
+        assert_eq!(resolve_active_wrap_epoch(&db, &vol_tomb, &tomb_meta), None);
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &mallory_g,
+                &vol_tomb,
+                Op::DeleteVolume {
+                    expected: None,
+                    only_unmodified: false,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EACCES)
+        );
+
+        // H5: Authorized `DeleteVolume` preserves initialization marker so `Op::Fork` cannot
+        // overwrite the deleted destination in the same catalog generation (`EEXIST`).
+        let vol_dst = VolumeId("vol-r5-dst".into());
+        let mut alice_gen1 = alice_g.clone();
+        alice_gen1.volume_generation = Some(gen1.clone());
+        let lin_d = generate_lineage_id().unwrap();
+        let dek_d = cowtree::VolumeDek::generate().unwrap();
+        let ctx_d = cowtree::PackEncryptionCtx::new(lin_d, 1, dek_d.clone()).unwrap();
+        let (rd, _, nd) = make_encrypted_tree(&vol_dst, &ctx_d, b"dst-secret", None, false);
+        run_rpc_iam(
+            &mut db,
+            &alice_gen1,
+            &vol_dst,
+            Op::CreateVolume {
+                head: empty_head(&vol_dst, rd, 1),
+                nodes: nd,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_d,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_d, 1, &dek_d)],
+                    sealed_keyring: vec![],
+                }),
+            },
+            std::slice::from_ref(&alice.kem_kid_hex),
+        )
+        .unwrap();
+        run_rpc(
+            &mut db,
+            &alice_gen1,
+            &vol_dst,
+            Op::DeleteVolume {
+                expected: None,
+                only_unmodified: false,
+            },
+        )
+        .unwrap();
+        let mut fork_gen1 = alice_g.clone();
+        fork_gen1.fork_generation = Some(gen1.clone());
+        assert_eq!(
+            fork_vol(&mut db, &vol_a, &vol_dst, &fork_gen1).unwrap_err(),
+            VolErr::new(Errno::EEXIST),
+            "Op::Fork must not overwrite deleted encrypted destination in same catalog gen"
+        );
+        // After catalog retirement (`fence_volume_generation(..., true)`), `Op::Fork` succeeds.
+        assert!(fence_volume_generation(&mut db, &vol_dst, Some(&gen1), true).unwrap());
+        let mut fork_gen2 = alice_g.clone();
+        fork_gen2.fork_generation = Some(gen2);
+        fork_vol(&mut db, &vol_a, &vol_dst, &fork_gen2).unwrap();
     }
 }

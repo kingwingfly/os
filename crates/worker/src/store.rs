@@ -731,6 +731,16 @@ impl DurableObject for OsAuthority {
             )
             .await;
         }
+        if req.path() == "/internal/cloud/authorize-sysroot-job" && req.method() == Method::Post {
+            if is_secondary {
+                return api::errno_reply(&abi::Errno::EACCES.into()).response();
+            }
+            return crate::cloudfs_claims::handle_internal_authorize_sysroot_job(
+                &mut req,
+                &self.state,
+            )
+            .await;
+        }
         if req.path() == "/internal/volumes/members-keys-cookie"
             || req.path().starts_with("/internal/volumes/dek-requests")
         {
@@ -796,7 +806,7 @@ impl DurableObject for OsAuthority {
             let mut fanout_due = false;
             for (kind, id) in db.due(now) {
                 match (kind.as_str(), db.file(&id), db.job(&id)) {
-                    ("upload", Some(file), _) if file.recording() => {
+                    ("upload", Some(file), _) if file.recording() && file.sha256.is_none() => {
                         api::finish_recording(db, &file)
                     }
                     // A file whose writer went is what it wrote, as one a process that died
@@ -2442,6 +2452,8 @@ mod generation_tests {
             gid: 1001,
             groups: vec![1001],
             ns: "session.h1".into(),
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         // Primary DO must reject secondary grant.
         assert_eq!(

@@ -1114,18 +1114,33 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
   return status;
 }
 
-async function cloudSignOut({ remoteLogout = true } = {}) {
+async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = {}) {
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
   dismissMountSasDialogs();
+  // R4 H8 & H9: Re-check live portal `cloudAccess` + cloud-session generation across awaits so a
+  // cloud-attenuated or mid-flight-revoked portal cannot trigger ambient-cookie server calls
+  // (`DELETE /api/cloud-auth/unlock-share` or `POST /api/cloud-auth/logout`).
+  const canRunRemote = async () => {
+    if (!remoteLogout) return false;
+    if (typeof checkRemoteLogout !== 'function') return true;
+    try { return Boolean(await checkRemoteLogout()); } catch { return false; }
+  };
+  let allowRemote = await canRunRemote();
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
-  const lockRes = await pqcWipeVaultOnLogout({ origin: location.origin, kernelPort: kernelPort() }).catch(err => ({
+  const lockRes = await pqcWipeVaultOnLogout({
+    origin: location.origin,
+    kernelPort: kernelPort(),
+    clearServerShare: allowRemote,
+  }).catch(err => ({
     workerErased: false,
     workerError: String(err?.message ?? err),
   }));
+  // Re-check live portal cloudAccess right before ending the local kernel session.
+  allowRemote = allowRemote && await canRunRemote();
   const status = await cloudSignOutKernel();
-  if (remoteLogout) {
+  if (allowRemote) {
     pendingCloudLogout = true;
     try {
       const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
@@ -1134,9 +1149,9 @@ async function cloudSignOut({ remoteLogout = true } = {}) {
   }
   const combined = {
     ...status,
-    remote_signed_out: remoteLogout && !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
+    remote_signed_out: allowRemote && !pendingCloudLogout && Boolean(status?.remote_revoked ?? true),
     pending_logout: pendingCloudLogout,
-    ...(!remoteLogout ? { local_only: true } : {}),
+    ...(!allowRemote ? { local_only: true } : {}),
     vault_worker_erased: Boolean(lockRes?.workerErased),
   };
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: combined }));

@@ -67,6 +67,12 @@ pub struct AuthorizedSysroot {
     pub gid: u32,
     pub groups: Vec<u32>,
     pub ns: String,
+    /// Primary control-plane user ID (`users.id`) when authorized as a human user (H1 job reauth).
+    #[serde(default)]
+    pub cloud_uid: Option<u32>,
+    /// Canonical service account principal (`serviceAccount:<org>:<slug>`) when authorized as an SA.
+    #[serde(default)]
+    pub sa_principal: Option<String>,
 }
 
 fn default_read_only() -> bool {
@@ -3205,6 +3211,8 @@ pub(crate) fn authorize_sysroot(
     } else {
         Db::namespace(key, guest)
     };
+    let cloud_uid = caller.sa_principal.is_none().then_some(caller.uid);
+    let sa_principal = caller.sa_principal;
     Ok(AuthorizedSysroot {
         generation: sysroot_generation(db, &sr.id).ok_or(Errno::ESTALE)?,
         sysroot_id: sr.id,
@@ -3216,7 +3224,98 @@ pub(crate) fn authorize_sysroot(
         gid: posix.gid,
         groups: posix.groups,
         ns,
+        cloud_uid,
+        sa_principal,
     })
+}
+
+/// Re-evaluate live primary IAM authorization for a running secondary `JobRunner` task (R4 H1).
+/// Returns `(effective_read_only, live_hex_generation)` monotonically (`prior_read_only || !can_write`),
+/// failing closed (`EACCES`) when the submitting principal is absent, locked, disabled, removed from
+/// the org, blocked by SSO/deny policy, or lacks both `mount_rw` and `mount_ro`.
+pub(crate) fn authorize_sysroot_for_job(
+    db: &Db,
+    id: &str,
+    cloud_uid: Option<u32>,
+    sa_principal: Option<&str>,
+    ns: &str,
+    prior_read_only: bool,
+) -> std::result::Result<(bool, String), Errno> {
+    if id == DEFAULT_SYSROOT_ID {
+        return Err(Errno::EACCES);
+    }
+    let sr = get_sysroot_by_id(db, id).ok_or(Errno::ENOENT)?;
+    if sr.backing != SysrootBacking::Cloudfs {
+        return Err(Errno::EINVAL);
+    }
+    let generation = sysroot_generation(db, &sr.id).ok_or(Errno::ESTALE)?;
+    let caller = if let Some(sp) = sa_principal.map(str::trim).filter(|s| !s.is_empty()) {
+        let rest = sp.strip_prefix("serviceAccount:").ok_or(Errno::EACCES)?;
+        let (p_org, slug) = rest.split_once(':').ok_or(Errno::EACCES)?;
+        if p_org != sr.org_slug || !has_table(db, "service_accounts") {
+            return Err(Errno::EACCES);
+        }
+        #[derive(Deserialize)]
+        struct SaRow {
+            posix_uid: u32,
+            disabled: i64,
+        }
+        let sa = db
+            .rows::<SaRow>(
+                "SELECT posix_uid, disabled FROM service_accounts WHERE org_id = ? AND slug = ?",
+                vec![text(&sr.org_id), text(slug)],
+            )
+            .pop()
+            .filter(|r| r.disabled == 0)
+            .ok_or(Errno::EACCES)?;
+        ApiCaller {
+            uid: sa.posix_uid,
+            username: sp.to_owned(),
+            sa_principal: Some(sp.to_owned()),
+            session_key: None,
+            scope: None,
+            cred: None,
+        }
+    } else if let Some(uid) = cloud_uid {
+        let (username, user) = db.user_by_id(uid).ok_or(Errno::EACCES)?;
+        if user.locked {
+            return Err(Errno::EACCES);
+        }
+        ApiCaller {
+            uid,
+            username,
+            sa_principal: None,
+            session_key: ns
+                .strip_prefix("session.")
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            scope: None,
+            cred: None,
+        }
+    } else {
+        return Err(Errno::EACCES);
+    };
+    if !caller.allows_org(db, &sr.org_id) {
+        return Err(Errno::EACCES);
+    }
+    let check = |perm| {
+        crate::iam::check_permission_actor(
+            db,
+            &sr.org_id,
+            &sr.org_slug,
+            &sr.id,
+            Some("sysroot"),
+            Some(sr.backing.as_str()),
+            &caller,
+            perm,
+        )
+        .allowed
+    };
+    let can_write = check("sysroot.roots.mount_rw");
+    if !can_write && !check("sysroot.roots.mount_ro") {
+        return Err(Errno::EACCES);
+    }
+    Ok((prior_read_only || !can_write, generation))
 }
 
 // ---------------------------------------------------------------------------
@@ -8873,6 +8972,141 @@ mod security_tests {
         assert_eq!(
             crate::cloudfs_claims::max_generation_for_claim(&db, legacy_id),
             1
+        );
+    }
+
+    #[test]
+    fn r5_h1_authorize_sysroot_for_job_tracks_live_iam_lock_and_sa() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 711, "alice");
+        test_sql::user(&mut db, 712, "bob");
+        let alice = ApiCaller {
+            uid: 711,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "joborg".into(),
+                    display_name: "Job Org".into(),
+                },
+                Some(DEFAULT_MAX_ORGS_PER_USER),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice,
+                "joborg",
+                "default",
+                CreateSysrootReq {
+                    slug: "data".into(),
+                    display_name: "Data".into(),
+                    backing: SysrootBacking::Cloudfs,
+                    image_ref: None,
+                    labels: std::collections::BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            201
+        );
+        let sr_id = "sr:joborg:default:data";
+        let expected_hex = sysroot_generation(&db, sr_id).expect("hex gen");
+
+        // Owner starts RW; monotonic `prior_read_only = true` stays RO even for owner.
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(711), None, "", false).unwrap(),
+            (false, expected_hex.clone())
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(711), None, "", true).unwrap(),
+            (true, expected_hex.clone())
+        );
+
+        // Missing principal fails closed.
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, None, None, "", false).unwrap_err(),
+            Errno::EACCES
+        );
+
+        // Bob added as Member (RW), downgraded to Viewer (RO), locked (EACCES), unlocked & removed (EACCES).
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "joborg",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Member,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap(),
+            (false, expected_hex.clone())
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "joborg",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Viewer,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap(),
+            (true, expected_hex.clone())
+        );
+        let mut bob_u = db.user("bob").unwrap();
+        bob_u.locked = true;
+        db.set_user("bob", &bob_u);
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap_err(),
+            Errno::EACCES
+        );
+        bob_u.locked = false;
+        db.set_user("bob", &bob_u);
+        db.run("DELETE FROM org_members WHERE org_id = 'org:joborg' AND uid = 712", vec![]);
+        assert_eq!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap_err(),
+            Errno::EACCES
+        );
+
+        // Disabled service account fails closed.
+        db.run(
+            "INSERT INTO service_accounts(id, org_id, slug, display_name, posix_uid, disabled, created_by, created_at) \
+             VALUES('sa:joborg:ci', 'org:joborg', 'ci', 'CI', 200001, 1, 711, 1)",
+            vec![],
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(
+                &db,
+                sr_id,
+                Some(200001),
+                Some("serviceAccount:joborg:ci"),
+                "",
+                false,
+            )
+            .unwrap_err(),
+            Errno::EACCES
         );
     }
 }

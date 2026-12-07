@@ -955,6 +955,8 @@ mod isolation_tests {
             gid: 1001,
             groups: vec![],
             ns: cred.ns.clone(),
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         // Primary DO (`sysroot_id` unset) and retired DEFAULT_SYSROOT_ID both reject EACCES.
         assert_eq!(
@@ -985,6 +987,8 @@ mod isolation_tests {
             gid: 1001,
             groups: vec![],
             ns: default_grant.ns,
+            cloud_uid: Some(1001),
+            sa_principal: None,
         };
         // Stale session (gen 1 vs active gen 2) -> ESTALE on both prepare and commit.
         assert_eq!(

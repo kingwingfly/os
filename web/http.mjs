@@ -36,9 +36,32 @@ export function answered(answer) {
 // value, or an error with its errno.
 export async function call(name, args, options) { return answered((await sys([args === undefined ? name : { [name]: args }], options))[0]); }
 // Close the descriptors `fds` as the page goes, when no request may wait for an answer.
-export function closeOnLeaving(fds, fdEpoch) {
+// R4 H7: Secondary `cloudfs` claims MUST route with explicit `X-OS-Sysroot` +
+// `X-OS-Sysroot-Generation` headers (`keepalive` fetch) rather than a headerless `sendBeacon`
+// that would land on primary `AUTHORITY("filesystem")` and risk closing a primary descriptor.
+export function closeOnLeaving(fds, fdEpoch, sysroot = null) {
+  if (!fds.length) return;
+  const payload = JSON.stringify({ calls: fds.map(fd => ({ close: { fd } })) });
+  if (sysroot?.sysrootId && sysroot?.claimGeneration) {
+    const headers = {
+      'Content-Type': 'application/json',
+      'X-OS-Sysroot': String(sysroot.sysrootId),
+      'X-OS-Sysroot-Generation': String(sysroot.claimGeneration),
+    };
+    if (fdEpoch) headers['X-Fd-Epoch'] = String(fdEpoch);
+    try {
+      void fetch('/api/sys', {
+        method: 'POST',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers,
+        body: payload,
+      }).catch(() => {});
+    } catch {}
+    return;
+  }
   const url = fdEpoch ? '/api/sys?fd_epoch=' + encodeURIComponent(fdEpoch) : '/api/sys';
-  if (fds.length) navigator.sendBeacon(url, new Blob([JSON.stringify({ calls: fds.map(fd => ({ close: { fd } })) })], { type: 'application/json' }));
+  navigator.sendBeacon(url, new Blob([payload], { type: 'application/json' }));
 }
 // pwrite(2) of chunk `index` through the descriptor `fd`, which R2 checks against `sha384` if
 // given: the Worker's answer, or an error with its errno and HTTP status.

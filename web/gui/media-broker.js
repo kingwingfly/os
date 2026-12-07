@@ -432,7 +432,10 @@ async function recordToCloudFile(destination, microphone, { acl = null, progress
       throw new Error(why.replace(/^setfacl:/, 'stream -m:'));
     }
   }
-  const leaving = () => closeOnLeaving([remoteFd], remoteFdEpoch);
+  const claimSysroot = begun.sysroot_id && begun.claim_generation
+    ? { sysrootId: begun.sysroot_id, claimGeneration: begun.claim_generation }
+    : null;
+  const leaving = () => closeOnLeaving([remoteFd], remoteFdEpoch, claimSysroot);
   addEventListener('pagehide', leaving);
   onBegun(begun);
   let failure = null;
