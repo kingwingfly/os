@@ -13,11 +13,11 @@ use crate::{
     auth,
     db::{Db, int, text},
     tenancy::{
-        ApiCaller, active_owner_uids, get_org_view_by_id, get_org_view_by_slug, resolve_api_caller,
-        user_active_pqc_key,
+        ApiCaller, active_owner_uids, get_org_view_by_id, get_org_view_by_slug, member_role,
+        resolve_api_caller_checked, user_active_pqc_key,
     },
 };
-use abi::sysroot::valid_slug;
+use abi::sysroot::{OrgRole, valid_slug};
 use os_cloud_iam::tenancy::personal_org_id;
 use os_core::permissions::{Store, is_guest_id};
 use serde::{Deserialize, Serialize};
@@ -36,6 +36,7 @@ pub(crate) const KID_HEX_LEN: usize = 96;
 pub(crate) const MAX_PUBLISHER_KEY_ID_LEN: usize = 128;
 pub(crate) const MAX_PIN_LABEL_LEN: usize = 128;
 pub(crate) const MAX_PUBLISHER_WRAP_RECIPIENTS: usize = 256;
+pub(crate) const MAX_PUBLISHER_REWRAP_TOTAL_WRAPS: usize = 512;
 pub(crate) const MAX_PUBLISHER_KEY_REQ_BYTES: usize = 4 * 1024 * 1024;
 pub(crate) const MAX_PUBLISHER_PIN_REQ_BYTES: usize = 64 * 1024;
 
@@ -763,7 +764,14 @@ fn verify_wrap_batch(
 
 /// List active `wrapped` publisher keys where `uid` is currently an active owner and holds a wrap
 /// matching `kem_kid_hex` (either current active key or an archived prior key for recovery).
-pub(crate) fn list_rotation_publisher_keys(db: &Db, uid: u32, kem_kid_hex: &str) -> Vec<Value> {
+/// Enforces live session org SSO (`org_login_allowed`), `org_members.role == 'owner'`, and live
+/// IAM `org.owners.manage` (including explicit denies) via `require_org_owner` (H6).
+pub(crate) fn list_rotation_publisher_keys(
+    db: &Db,
+    uid: u32,
+    kem_kid_hex: &str,
+    session_key: Option<&str>,
+) -> Vec<Value> {
     if !has_sqlite_table(db, "publisher_keys") || !has_sqlite_table(db, "publisher_key_wraps") {
         return Vec::new();
     }
@@ -794,6 +802,14 @@ pub(crate) fn list_rotation_publisher_keys(db: &Db, uid: u32, kem_kid_hex: &str)
          ORDER BY k.owner_id, k.slug",
         vec![int(uid), text(kem_kid_hex)],
     );
+    let session_caller = ApiCaller {
+        uid,
+        username: db.username(uid),
+        sa_principal: None,
+        session_key: session_key.map(str::to_owned),
+        scope: None,
+        cred: None,
+    };
     let mut out = Vec::new();
     for row in rows {
         if !active_owner_uids(db, &row.owner_id).contains(&uid) {
@@ -802,6 +818,9 @@ pub(crate) fn list_rotation_publisher_keys(db: &Db, uid: u32, kem_kid_hex: &str)
         let Some(org_view) = get_org_view_by_id(db, &row.owner_id) else {
             continue;
         };
+        if require_org_owner(db, &session_caller, &org_view.org.id, &org_view.org.slug).is_err() {
+            continue;
+        }
         let Ok(my_wrap) = serde_json::from_str::<Value>(&row.wrap_json) else {
             continue;
         };
@@ -823,31 +842,55 @@ pub(crate) fn list_rotation_publisher_keys(db: &Db, uid: u32, kem_kid_hex: &str)
     out
 }
 
-/// True when `uid` is an active owner of at least one active `wrapped` publisher key whose current
-/// wrap for `uid` is still encrypted to `old_kem_kid_hex` (prevents auto-pruning archived prior key).
-pub(crate) fn has_pending_publisher_key_wraps(db: &Db, uid: u32, old_kem_kid_hex: &str) -> bool {
+/// Raw current-version wrap dependency IDs for `uid` targeting `old_kem_kid_hex` across ALL
+/// non-revoked `wrapped` publisher keys (H5).
+///
+/// Intentionally does NOT filter through `active_owner_uids`, org SSO policy, or IAM denies, so a
+/// temporarily locked owner or `uid == 0` lacking an org OIDC binding in Org B never loses the
+/// sole archived decrypting key for an active wrap. Also fails closed (retains the key!) whenever
+/// an active wrap row for `uid` contains malformed JSON.
+pub(crate) fn list_pending_publisher_key_wrap_ids(
+    db: &Db,
+    uid: u32,
+    old_kem_kid_hex: &str,
+) -> Vec<String> {
     if !has_sqlite_table(db, "publisher_keys") || !has_sqlite_table(db, "publisher_key_wraps") {
-        return false;
+        return Vec::new();
     }
     #[derive(Deserialize)]
-    struct OwnerIdRow {
-        owner_id: String,
+    struct PendingWrapRow {
+        id: String,
+        recipient_kem_kid_hex: String,
+        wrap_json: String,
     }
-    let rows = db.rows::<OwnerIdRow>(
-        "SELECT DISTINCT k.owner_id \
+    let rows = db.rows::<PendingWrapRow>(
+        "SELECT k.id, w.recipient_kem_kid_hex, w.wrap_json \
          FROM publisher_keys k \
          JOIN publisher_key_wraps w \
            ON w.owner_id = k.owner_id \
           AND w.publisher_key_id = k.id \
           AND w.key_version = k.key_version \
-         WHERE k.status = 'active' \
+         WHERE k.status != 'revoked' \
            AND k.custody_mode = 'wrapped' \
            AND w.recipient_uid = ? \
-           AND w.recipient_kem_kid_hex = ?",
-        vec![int(uid), text(old_kem_kid_hex)],
+         ORDER BY k.owner_id, k.slug, k.id",
+        vec![int(uid)],
     );
-    rows.into_iter()
-        .any(|r| active_owner_uids(db, &r.owner_id).contains(&uid))
+    let mut ids = Vec::new();
+    for r in rows {
+        let matches_old_kid = r.recipient_kem_kid_hex == old_kem_kid_hex;
+        let malformed_wrap = serde_json::from_str::<Value>(&r.wrap_json).is_err();
+        if matches_old_kid || malformed_wrap {
+            ids.push(r.id);
+        }
+    }
+    ids
+}
+
+/// True when `uid` has ANY non-revoked `wrapped` publisher key whose current-version wrap still
+/// depends on `old_kem_kid_hex` or has malformed wrap JSON (prevents auto-pruning prior key, H5).
+pub(crate) fn has_pending_publisher_key_wraps(db: &Db, uid: u32, old_kem_kid_hex: &str) -> bool {
+    !list_pending_publisher_key_wrap_ids(db, uid, old_kem_kid_hex).is_empty()
 }
 
 /// Validate `publisher_key_rewraps` submitted alongside `POST /api/cloud-auth/rotate-identity` or
@@ -863,6 +906,7 @@ pub(crate) fn has_pending_publisher_key_wraps(db: &Db, uid: u32, old_kem_kid_hex
 pub(crate) fn validate_publisher_key_rewraps(
     db: &Db,
     caller_uid: u32,
+    session_key: Option<&str>,
     old_kem_kids: &[String],
     new_kem_kid: &str,
     allowed_granter_vks: &[(String, [u8; pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN])],
@@ -877,9 +921,27 @@ pub(crate) fn validate_publisher_key_rewraps(
             400,
         ));
     }
+    let total_wraps = items.iter().try_fold(0usize, |acc, item| {
+        acc.checked_add(item.wraps.len())
+            .filter(|&sum| sum <= MAX_PUBLISHER_REWRAP_TOTAL_WRAPS)
+    });
+    if total_wraps.is_none() {
+        return Err(Reply::error(
+            "Too many total wraps across publisher_key_rewraps (maximum 512 per request)",
+            400,
+        ));
+    }
     if !has_sqlite_table(db, "publisher_keys") || !has_sqlite_table(db, "publisher_key_wraps") {
         return Err(Reply::error("Publisher key not found", 404));
     }
+    let session_caller = ApiCaller {
+        uid: caller_uid,
+        username: db.username(caller_uid),
+        sa_principal: None,
+        session_key: session_key.map(str::to_owned),
+        scope: None,
+        cred: None,
+    };
     let old_set: HashSet<&str> = old_kem_kids.iter().map(String::as_str).collect();
     let mut seen_keys: HashSet<(String, String)> = HashSet::with_capacity(items.len());
     let mut prepared = Vec::with_capacity(items.len());
@@ -945,12 +1007,16 @@ pub(crate) fn validate_publisher_key_rewraps(
         if crate::tenancy::is_org_deleting(db, &existing.owner_id) {
             return Err(Reply::error("Organization is being deleted", 409));
         }
+        let Some(org_view) = get_org_view_by_id(db, &existing.owner_id) else {
+            return Err(Reply::error("Organization not found", 404));
+        };
         if !active_owner_uids(db, &existing.owner_id).contains(&caller_uid) {
             return Err(Reply::error(
                 "Caller is not an active unlocked owner of publisher key organization",
                 403,
             ));
         }
+        require_org_owner(db, &session_caller, &org_view.org.id, &org_view.org.slug)?;
         let Some(expected_next_ver) = existing.key_version.checked_add(1) else {
             return Err(Reply::error("Publisher key version overflow", 409));
         };
@@ -1192,9 +1258,7 @@ fn hydrate_pub_key(
             let caller_kem = user_active_pqc_key(db, caller.uid).map(|k| k.kem_kid_hex);
             let exact = wraps.iter().find(|w| {
                 w.recipient_uid == caller.uid
-                    && caller_kem
-                        .as_deref()
-                        .is_none_or(|ck| ck == w.recipient_kem_kid_hex)
+                    && caller_kem.as_deref() == Some(w.recipient_kem_kid_hex.as_str())
             });
             if let Some(w) = exact {
                 (serde_json::from_str::<Value>(&w.wrap_json).ok(), false)
@@ -1265,6 +1329,9 @@ fn require_org_owner(db: &Db, caller: &ApiCaller, org_id: &str, org_slug: &str) 
     if !caller.allows_org(db, org_id) || caller.forced_ro() || caller.has_narrow_resource_pin() {
         return Err(Reply::error("Permission denied", 403));
     }
+    if member_role(db, org_id, caller.uid) != Some(OrgRole::Owner) {
+        return Err(Reply::error("Requires organization Owner role", 403));
+    }
     if crate::iam::require_iam(
         db,
         org_id,
@@ -1305,6 +1372,9 @@ pub(crate) fn list_publisher_keys_db(db: &Db, caller: &ApiCaller, org_slug: &str
     }
     let is_owner = caller.sa_principal.is_none()
         && !caller.machine_credential()
+        && !is_guest_id(caller.uid)
+        && !caller.has_narrow_resource_pin()
+        && member_role(db, &org.org.id, caller.uid) == Some(OrgRole::Owner)
         && crate::iam::require_iam(
             db,
             &org.org.id,
@@ -2037,7 +2107,7 @@ pub(crate) fn delete_pin_db(db: &mut Db, caller: &ApiCaller, pin_id: &str) -> Re
 // HTTP Route Dispatchers
 // ---------------------------------------------------------------------------
 
-async fn read_bounded_body_bytes(
+pub(crate) async fn read_bounded_body_bytes(
     req: &mut Request,
     max_bytes: usize,
 ) -> Result<std::result::Result<Vec<u8>, Reply>> {
@@ -2081,6 +2151,10 @@ pub(crate) async fn handle_top_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     match (method, segs) {
         // GET /api/cloud/trust/publisher-pins
@@ -2090,12 +2164,13 @@ pub(crate) async fn handle_top_route(
             let include_revoked = query_param(url, "include_revoked")
                 .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2113,12 +2188,13 @@ pub(crate) async fn handle_top_route(
             let key_pre = key.clone();
             let guest_pre = guest.clone();
             let auth_check = crate::db::transact(state, move |db| {
-                let res = match resolve_api_caller(
+                let res = match resolve_api_caller_checked(
                     db,
                     pt_pre.as_deref(),
                     iid_pre.as_deref(),
                     key_pre.as_deref(),
                     guest_pre.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => {
                         if c.sa_principal.is_some()
@@ -2151,12 +2227,13 @@ pub(crate) async fn handle_top_route(
                 return Ok(Some(Reply::error("Invalid publisher pin request", 400)));
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2170,12 +2247,13 @@ pub(crate) async fn handle_top_route(
         (Method::Delete, ["trust", "publisher-pins", pin_id]) => {
             let pin_id = (*pin_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2201,18 +2279,23 @@ pub(crate) async fn handle_org_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let org_slug_owned = org_slug.to_owned();
     match (method, sub) {
         // GET /api/cloud/orgs/:org/publisher-keys
         (Method::Get, ["publisher-keys"]) => {
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2231,12 +2314,13 @@ pub(crate) async fn handle_org_route(
             let key_pre = key.clone();
             let guest_pre = guest.clone();
             let auth_check = crate::db::transact(state, move |db| {
-                let res = match resolve_api_caller(
+                let res = match resolve_api_caller_checked(
                     db,
                     pt_pre.as_deref(),
                     iid_pre.as_deref(),
                     key_pre.as_deref(),
                     guest_pre.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => match get_org_view_by_slug(db, &org_pre) {
                         Some(org) => require_org_owner(db, &c, &org.org.id, &org.org.slug),
@@ -2258,12 +2342,13 @@ pub(crate) async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid create publisher key request", 400)));
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2283,12 +2368,13 @@ pub(crate) async fn handle_org_route(
             let key_pre = key.clone();
             let guest_pre = guest.clone();
             let auth_check = crate::db::transact(state, move |db| {
-                let res = match resolve_api_caller(
+                let res = match resolve_api_caller_checked(
                     db,
                     pt_pre.as_deref(),
                     iid_pre.as_deref(),
                     key_pre.as_deref(),
                     guest_pre.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => match get_org_view_by_slug(db, &org_pre) {
                         Some(org) => require_org_owner(db, &c, &org.org.id, &org.org.slug),
@@ -2310,12 +2396,13 @@ pub(crate) async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid rotate publisher key request", 400)));
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2329,12 +2416,13 @@ pub(crate) async fn handle_org_route(
         (Method::Delete, ["publisher-keys", key_id]) => {
             let key_id = (*key_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -3480,5 +3568,395 @@ mod tests {
                 .any(|g| g["dsa_kid_hex"].as_str() == Some(alice_dsa_kid.as_str()))
         );
         let _ = (dsa_kid1, slh_kid1);
+    }
+
+    #[test]
+    fn r3_h15_h5_h6_h7_low1_publisher_key_closures() {
+        let mut db = Db::test_authority();
+        let (root_seed, root_dsa_kid, root_kem_kid) = enroll_user(&mut db, 0, "root", 41);
+        let (alice_seed, alice_dsa_kid, alice_kem_kid) = enroll_user(&mut db, 901, "alice", 42);
+        let (_, _, _bob_kem_kid) = enroll_user(&mut db, 902, "bob", 43);
+        let alice = caller(901, "alice");
+        let bob = caller(902, "bob");
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "pkorg".into(),
+                    display_name: "PK Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "pkorg",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Admin,
+                }
+            )
+            .0
+            .status,
+            200
+        );
+        // Grant Bob a custom role carrying `org.owners.manage` WITHOUT `org_members.role == 'owner'` (H6).
+        db.run(
+            "INSERT INTO iam_custom_roles(id, org_id, slug, title, description, permissions_json, created_by, created_at) \
+             VALUES('role:pkorg:fakeowner', 'org:pkorg', 'fakeowner', 'FakeOwner', '', '[\"org.get\",\"org.owners.manage\"]', 901, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, principal, role, created_by, created_at) \
+             VALUES('bind-bob-fakeowner', 'org:pkorg', 'org:pkorg', 'user:bob', 'role:pkorg:fakeowner', 901, 1)",
+            vec![],
+        );
+        let (dsa1_b64, slh1_b64, dsa1_kid, slh1_kid) = fake_dual_pubkeys(71);
+        let key_id = "pk:pkorg:release";
+        let w_alice_1 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            key_id,
+            "org:pkorg",
+            1,
+            &dsa1_kid,
+            &slh1_kid,
+            &alice_kem_kid,
+            0x01,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        // Delegated non-owner Bob is REJECTED (403) on create!
+        let bob_create = create_publisher_key_db(
+            &mut db,
+            &bob,
+            "pkorg",
+            CreatePublisherKeyReq {
+                slug: "release".into(),
+                publisher_key_id: Some(key_id.into()),
+                key_version: None,
+                custody_mode: "wrapped".into(),
+                ml_dsa_87_pk_b64: dsa1_b64.clone(),
+                slh_dsa_sha2_256s_pk_b64: slh1_b64.clone(),
+                dsa_kid_hex: Some(dsa1_kid.clone()),
+                slh_kid_hex: Some(slh1_kid.clone()),
+                wraps: vec![w_alice_1.clone()],
+            },
+        );
+        assert_eq!(bob_create.status, 403);
+
+        // Real Owner Alice creates `pk:pkorg:release`.
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &alice,
+                "pkorg",
+                CreatePublisherKeyReq {
+                    slug: "release".into(),
+                    publisher_key_id: Some(key_id.into()),
+                    key_version: None,
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: dsa1_b64,
+                    slh_dsa_sha2_256s_pk_b64: slh1_b64,
+                    dsa_kid_hex: Some(dsa1_kid.clone()),
+                    slh_kid_hex: Some(slh1_kid.clone()),
+                    wraps: vec![w_alice_1],
+                },
+            )
+            .status,
+            201
+        );
+        // Delegated non-owner Bob does NOT receive owner custody `owners`/`granters` on list,
+        // and cannot rotate or revoke!
+        let bob_list = list_publisher_keys_db(&db, &bob, "pkorg");
+        assert_eq!(bob_list.status, 200);
+        assert!(bob_list.body.get("owners").is_none());
+        assert_eq!(
+            revoke_publisher_key_db(&mut db, &bob, "pkorg", key_id).status,
+            403
+        );
+
+        // R2-1 / H15: Percent-encoded canonical `pk%3Apkorg%3Arelease` decodes cleanly for rotate & delete;
+        // double-encoded `pk%253Apkorg%253Arelease` returns 400; `%2F`/`%00` rejected at decode boundary.
+        let rotate_segs = crate::tenancy::decode_cloud_path_segments(
+            "/api/cloud/orgs/pkorg/publisher-keys/pk%3Apkorg%3Arelease/rotate",
+        )
+        .expect("decode %3A rotate path");
+        assert_eq!(rotate_segs[3], "pk:pkorg:release");
+        let (dsa2_b64, slh2_b64, dsa2_kid, slh2_kid) = fake_dual_pubkeys(72);
+        let w_alice_2 = sign_wrap(
+            &alice_seed,
+            &alice_dsa_kid,
+            &rotate_segs[3],
+            "org:pkorg",
+            2,
+            &dsa2_kid,
+            &slh2_kid,
+            &alice_kem_kid,
+            0x02,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        assert_eq!(
+            rotate_publisher_key_db(
+                &mut db,
+                &alice,
+                "pkorg",
+                &rotate_segs[3],
+                RotatePublisherKeyReq {
+                    key_version: Some(2),
+                    ml_dsa_87_pk_b64: Some(dsa2_b64),
+                    slh_dsa_sha2_256s_pk_b64: Some(slh2_b64),
+                    dsa_kid_hex: Some(dsa2_kid.clone()),
+                    slh_kid_hex: Some(slh2_kid.clone()),
+                    wraps: vec![w_alice_2.clone()],
+                },
+            )
+            .status,
+            200
+        );
+        let dbl_segs = crate::tenancy::decode_cloud_path_segments(
+            "/api/cloud/orgs/pkorg/publisher-keys/pk%253Apkorg%253Arelease",
+        )
+        .expect("single-pass decode leaves %3A");
+        assert_eq!(
+            revoke_publisher_key_db(&mut db, &alice, "pkorg", &dbl_segs[3]).status,
+            400
+        );
+        assert_eq!(
+            crate::tenancy::decode_cloud_path_segments(
+                "/api/cloud/orgs/pkorg/publisher-keys/pk%2Fbad"
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+        assert_eq!(
+            crate::tenancy::decode_cloud_path_segments(
+                "/api/cloud/orgs/pkorg/publisher-keys/pk%00bad"
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
+
+        // H6: Explicit IAM deny on `org.owners.manage` hides key from `list_rotation_publisher_keys`
+        // and blocks `validate_publisher_key_rewraps` with 403!
+        let alice_dsa_pk: [u8; pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN] =
+            pqc_auth::ml_dsa_87_public_from_seed(&alice_seed)
+                .try_into()
+                .expect("ml-dsa-87 pk len");
+        assert_eq!(
+            list_rotation_publisher_keys(&db, 901, &alice_kem_kid, None).len(),
+            1
+        );
+        let deny_rules = json!([{
+            "denied_principals": ["user:alice"],
+            "exception_principals": [],
+            "denied_permissions": ["org.owners.manage"],
+            "condition": null
+        }])
+        .to_string();
+        db.run(
+            "INSERT INTO iam_deny_policies(id, org_id, resource_id, display_name, rules_json, created_by, created_at) \
+             VALUES('deny-alice-owner', 'org:pkorg', 'org:pkorg', 'Deny alice owner', ?, 901, 1)",
+            vec![text(&deny_rules)],
+        );
+        assert!(list_rotation_publisher_keys(&db, 901, &alice_kem_kid, None).is_empty());
+        let deny_rewrap = validate_publisher_key_rewraps(
+            &db,
+            901,
+            None,
+            std::slice::from_ref(&alice_kem_kid),
+            &"b".repeat(96),
+            &[(alice_dsa_kid.clone(), alice_dsa_pk)],
+            &[PublisherKeyRewrapItem {
+                owner_id: Some("org:pkorg".into()),
+                publisher_key_id: key_id.into(),
+                key_version: 2,
+                new_key_version: 3,
+                wraps: vec![w_alice_2.clone()],
+            }],
+        );
+        assert_eq!(deny_rewrap.err().unwrap().status, 403);
+        db.run("DELETE FROM iam_deny_policies WHERE id = 'deny-alice-owner'", vec![]);
+
+        // H7: Total wrap cap (MAX_PUBLISHER_REWRAP_TOTAL_WRAPS = 512) rejects inflated batches with 400.
+        let oversized_items: Vec<PublisherKeyRewrapItem> = (0..3)
+            .map(|i| PublisherKeyRewrapItem {
+                owner_id: Some("org:pkorg".into()),
+                publisher_key_id: format!("pk:pkorg:k{i}"),
+                key_version: 1,
+                new_key_version: 2,
+                wraps: vec![w_alice_2.clone(); 200],
+            })
+            .collect();
+        let cap_err = validate_publisher_key_rewraps(
+            &db,
+            901,
+            None,
+            std::slice::from_ref(&alice_kem_kid),
+            &"c".repeat(96),
+            &[(alice_dsa_kid.clone(), alice_dsa_pk)],
+            &oversized_items,
+        )
+        .err()
+        .expect("600 total wraps must exceed 512 cap");
+        assert_eq!(cap_err.status, 400);
+
+        // H5: Temporarily locked sole owner STILL retains prior key (`has_pending_publisher_key_wraps == true`).
+        let mut alice_u = db.user("alice").unwrap();
+        alice_u.locked = true;
+        db.set_user("alice", &alice_u);
+        assert!(has_pending_publisher_key_wraps(&db, 901, &alice_kem_kid));
+        alice_u.locked = false;
+        db.set_user("alice", &alice_u);
+
+        // H5 + H6: `uid == 0` under `break_glass_disabled`:
+        //  - With NO org OIDC binding in `org:rootorg`, `has_pending_publisher_key_wraps` is STILL true!
+        //  - With persisted org OIDC binding, global PQC session is excluded from
+        //    `list_rotation_publisher_keys` and rejected (403) by `validate_publisher_key_rewraps`,
+        //    while an org OIDC session sees the key!
+        let root_caller = caller(0, "root");
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &root_caller,
+                CreateOrgReq {
+                    slug: "rootorg".into(),
+                    display_name: "Root Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        let (rdsa_b64, rslh_b64, rdsa_kid, rslh_kid) = fake_dual_pubkeys(73);
+        let root_key_id = "pk:rootorg:main";
+        let w_root = sign_wrap(
+            &root_seed,
+            &root_dsa_kid,
+            root_key_id,
+            "org:rootorg",
+            1,
+            &rdsa_kid,
+            &rslh_kid,
+            &root_kem_kid,
+            0x03,
+            PUBLISHER_WRAP_SIG_DOMAIN.as_bytes(),
+        );
+        assert_eq!(
+            create_publisher_key_db(
+                &mut db,
+                &root_caller,
+                "rootorg",
+                CreatePublisherKeyReq {
+                    slug: "main".into(),
+                    publisher_key_id: Some(root_key_id.into()),
+                    key_version: None,
+                    custody_mode: "wrapped".into(),
+                    ml_dsa_87_pk_b64: rdsa_b64,
+                    slh_dsa_sha2_256s_pk_b64: rslh_b64,
+                    dsa_kid_hex: Some(rdsa_kid),
+                    slh_kid_hex: Some(rslh_kid),
+                    wraps: vec![w_root.clone()],
+                }
+            )
+            .status,
+            201
+        );
+        db.run(
+            "INSERT OR REPLACE INTO cloud_config(k, v) VALUES('break_glass_disabled', '1')",
+            vec![],
+        );
+        // No OIDC binding in rootorg -> prior key MUST STILL be retained (H5)!
+        assert!(has_pending_publisher_key_wraps(&db, 0, &root_kem_kid));
+        // Add enabled OIDC binding + test global PQC session vs org OIDC session (H6).
+        db.run(
+            "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, enabled, created_by, created_at) \
+             VALUES('prov-rootorg', 'org:rootorg', 'sso', 'SSO', 'https://sso.example', 'cid', 'aud', 'https://sso.example/jwks', 1, 0, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, linked_at) \
+             VALUES('lnk-r', 0, 'prov-rootorg', 'https://sso.example', 'sub-r', 1)",
+            vec![],
+        );
+        let (_, global_tok) = auth::issue(&mut db, None, 0);
+        let global_sk = auth::token_hash(&global_tok);
+        let (_, oidc_tok) = auth::issue(&mut db, None, 0);
+        let oidc_sk = auth::token_hash(&oidc_tok);
+        db.run(
+            "INSERT INTO session_auth_meta(session_key, auth_method, provider, org_id, created_at) \
+             VALUES(?, 'oidc', 'prov-rootorg', 'org:rootorg', 1)",
+            vec![text(&oidc_sk)],
+        );
+        assert!(
+            list_rotation_publisher_keys(&db, 0, &root_kem_kid, Some(&global_sk)).is_empty(),
+            "global PQC session must NOT see rootorg publisher key under break_glass_disabled"
+        );
+        let root_dsa_pk: [u8; pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN] =
+            pqc_auth::ml_dsa_87_public_from_seed(&root_seed)
+                .try_into()
+                .expect("ml-dsa-87 pk len");
+        assert_eq!(
+            validate_publisher_key_rewraps(
+                &db,
+                0,
+                Some(&global_sk),
+                std::slice::from_ref(&root_kem_kid),
+                &"d".repeat(96),
+                &[(root_dsa_kid, root_dsa_pk)],
+                &[PublisherKeyRewrapItem {
+                    owner_id: Some("org:rootorg".into()),
+                    publisher_key_id: root_key_id.into(),
+                    key_version: 1,
+                    new_key_version: 2,
+                    wraps: vec![w_root],
+                }],
+            )
+            .err()
+            .unwrap()
+            .status,
+            403
+        );
+        assert_eq!(
+            list_rotation_publisher_keys(&db, 0, &root_kem_kid, Some(&oidc_sk)).len(),
+            1
+        );
+
+        // Low #1: Missing active KEM must NOT treat stored wrap as current (`my_wrap: null, my_wrap_stale: true`).
+        db.run("UPDATE user_pqc_keys SET ml_kem_1024_pk_b64 = NULL WHERE uid = 901", vec![]);
+        let listed_no_kem = list_publisher_keys_db(&db, &alice, "pkorg");
+        assert_eq!(listed_no_kem.status, 200);
+        assert!(listed_no_kem.body["publisher_keys"][0]["my_wrap"].is_null());
+        assert_eq!(
+            listed_no_kem.body["publisher_keys"][0]["my_wrap_stale"],
+            json!(true)
+        );
+
+        // H5: Malformed `wrap_json` fails closed inside `list_pending_publisher_key_wrap_ids`.
+        db.run(
+            "UPDATE publisher_key_wraps SET wrap_json = '{corrupt' WHERE owner_id = 'org:pkorg' AND publisher_key_id = ?",
+            vec![text(key_id)],
+        );
+        assert_eq!(
+            list_pending_publisher_key_wrap_ids(&db, 901, &"0".repeat(96)),
+            vec![key_id.to_owned()]
+        );
+
+        // R2-1 / H15: Percent-encoded DELETE `pk%3Apkorg%3Arelease` revokes cleanly and clears pending wraps!
+        let del_segs = crate::tenancy::decode_cloud_path_segments(
+            "/api/cloud/orgs/pkorg/publisher-keys/pk%3Apkorg%3Arelease",
+        )
+        .expect("decode %3A delete path");
+        assert_eq!(
+            revoke_publisher_key_db(&mut db, &alice, "pkorg", &del_segs[3]).status,
+            200
+        );
+        assert!(!has_pending_publisher_key_wraps(&db, 901, &alice_kem_kid));
     }
 }

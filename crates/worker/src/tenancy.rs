@@ -420,29 +420,34 @@ struct UidRow {
     uid: u32,
 }
 
+/// True when `uid` is an active, unlocked, non-guest account that can actually authenticate into
+/// and administer `org_id`. Excludes `uid == 0` when `break_glass_disabled` is set and root has
+/// no active OIDC account binding for an enabled OIDC provider belonging to `org_id` (otherwise
+/// root is rejected by `identity::org_login_allowed`).
+pub(crate) fn is_usable_org_owner_uid(db: &Db, org_id: &str, uid: u32) -> bool {
+    if is_guest_id(uid) || !db.user_by_id(uid).is_some_and(|(_, u)| !u.locked) {
+        return false;
+    }
+    if uid == 0
+        && break_glass_disabled(db)
+        && !crate::identity::user_has_active_org_oidc_binding(db, org_id, 0)
+    {
+        return false;
+    }
+    true
+}
+
 /// Active, unlocked, usable, non-guest user IDs currently holding the `owner` role in `org_id`.
 /// Excludes `uid == 0` when `break_glass_disabled` is set and root has no active OIDC account
 /// binding for an enabled OIDC provider belonging to `org_id` (otherwise root is rejected by
 /// `identity::org_login_allowed` and counting it would let the last usable owner depart).
 pub(crate) fn active_owner_uids(db: &Db, org_id: &str) -> Vec<u32> {
-    let bg_disabled = break_glass_disabled(db);
     db.rows::<UidRow>(
         "SELECT uid FROM org_members WHERE org_id = ? AND role = 'owner' ORDER BY uid",
         vec![text(org_id)],
     )
     .into_iter()
-    .filter(|row| {
-        if is_guest_id(row.uid) || !db.user_by_id(row.uid).is_some_and(|(_, u)| !u.locked) {
-            return false;
-        }
-        if row.uid == 0
-            && bg_disabled
-            && !crate::identity::user_has_active_org_oidc_binding(db, org_id, 0)
-        {
-            return false;
-        }
-        true
-    })
+    .filter(|row| is_usable_org_owner_uid(db, org_id, row.uid))
     .map(|r| r.uid)
     .collect()
 }
@@ -2980,6 +2985,89 @@ pub(crate) fn resolve_api_caller(
     Ok(None)
 }
 
+/// Resolve the live API caller inside a transaction and atomically enforce optional
+/// `X-OS-Expected-Uid` binding (`409 {"error":"cloud_session_changed"}` on mismatch).
+pub(crate) fn resolve_api_caller_checked(
+    db: &Db,
+    proc_token: Option<&str>,
+    instance_id: Option<&str>,
+    key: Option<&str>,
+    guest: Option<&str>,
+    expected_uid: Option<u32>,
+) -> std::result::Result<Option<ApiCaller>, Reply> {
+    let caller = resolve_api_caller(db, proc_token, instance_id, key, guest)?;
+    if let Some(ref c) = caller {
+        auth::check_expected_uid_value(expected_uid, c.uid)?;
+    }
+    Ok(caller)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Strictly percent-decode a single URL path segment as UTF-8, rejecting malformed `%` escapes,
+/// `%00` (NUL), `%2f`/`%2F` (`/`), `%5c`/`%5C` (`\`), invalid UTF-8, and `.`/`..` traversal
+/// segments with HTTP `400`.
+pub(crate) fn decode_path_segment(raw: &str) -> std::result::Result<String, Reply> {
+    let decoded = if !raw.contains('%') {
+        if raw.bytes().any(|b| b == 0 || b == b'/' || b == b'\\') {
+            return Err(Reply::error("Invalid path segment", 400));
+        }
+        raw.to_owned()
+    } else {
+        let bytes = raw.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                if i + 2 >= bytes.len() {
+                    return Err(Reply::error("Invalid percent-encoding in path segment", 400));
+                }
+                let hi = hex_nibble(bytes[i + 1])
+                    .ok_or_else(|| Reply::error("Invalid percent-encoding in path segment", 400))?;
+                let lo = hex_nibble(bytes[i + 2])
+                    .ok_or_else(|| Reply::error("Invalid percent-encoding in path segment", 400))?;
+                let val = (hi << 4) | lo;
+                if val == 0 || val == b'/' || val == b'\\' {
+                    return Err(Reply::error(
+                        "Forbidden percent-encoded byte in path segment",
+                        400,
+                    ));
+                }
+                out.push(val);
+                i += 3;
+            } else {
+                let b = bytes[i];
+                if b == 0 || b == b'/' || b == b'\\' {
+                    return Err(Reply::error("Invalid path segment", 400));
+                }
+                out.push(b);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).map_err(|_| Reply::error("Invalid UTF-8 in path segment", 400))?
+    };
+    if decoded == "." || decoded == ".." {
+        return Err(Reply::error("Invalid path segment", 400));
+    }
+    Ok(decoded)
+}
+
+/// Split and strictly percent-decode `/api/cloud/*` path segments once at the Worker boundary.
+pub(crate) fn decode_cloud_path_segments(path: &str) -> std::result::Result<Vec<String>, Reply> {
+    let rest = path.strip_prefix("/api/cloud").unwrap_or("");
+    rest.split('/')
+        .filter(|s| !s.is_empty())
+        .map(decode_path_segment)
+        .collect()
+}
+
 pub(crate) fn clean_display_name(raw: &str, fallback: &str) -> std::result::Result<String, Reply> {
     let trimmed = raw.trim();
     let chosen = if trimmed.is_empty() {
@@ -3226,13 +3314,23 @@ fn begin_sysroot_delete(
 }
 
 fn finish_sysroot_delete(db: &mut Db, plan: &CatalogDelete) {
+    let matched = db.rows::<ConfigVal>(
+        "SELECT id AS v FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
+        vec![text(&plan.id), text(&plan.generation)],
+    );
+    if matched.is_empty() {
+        return;
+    }
+    if plan.do_name.is_some() {
+        // Retire BEFORE removing the `sysroots` row so legacy pre-Phase-2 rowless `cloudfs`
+        // sysroots are still visible to `retire_claim` when recording their gen-1 tombstone,
+        // while keeping both updates atomic in this single SQLite transaction.
+        let _ = crate::cloudfs_claims::retire_claim(db, &plan.id, auth::now());
+    }
     db.run(
         "DELETE FROM sysroots WHERE id=? AND generation=? AND state='deleting'",
         vec![text(&plan.id), text(&plan.generation)],
     );
-    if plan.do_name.is_some() {
-        let _ = crate::cloudfs_claims::retire_claim(db, &plan.id, auth::now());
-    }
 }
 
 /// Purge all catalog, IAM, identity, invite, and publisher-key rows belonging to a non-personal org
@@ -3898,6 +3996,12 @@ pub(crate) fn transfer_owner_db_with_limit(
     if target_user.locked {
         return Reply::error("Cannot transfer ownership to a locked account", 409);
     }
+    if !is_usable_org_owner_uid(db, &org.org.id, body.target_uid) {
+        return Reply::error(
+            "Cannot transfer ownership to an account that is ineligible to sign into this organization (root break-glass is disabled without an active org OIDC binding)",
+            409,
+        );
+    }
     let Some(target_role) = member_role(db, &org.org.id, body.target_uid) else {
         return Reply::error(
             "Target account must already be a member of this organization",
@@ -3917,6 +4021,12 @@ pub(crate) fn transfer_owner_db_with_limit(
         "UPDATE org_members SET role = 'admin' WHERE org_id = ? AND uid = ?",
         vec![text(&org.org.id), int(caller.uid)],
     );
+    if active_owner_uids(db, &org.org.id).is_empty() {
+        return Reply::error(
+            "Cannot transfer ownership: organization must retain at least one usable active Owner",
+            409,
+        );
+    }
     db.run(
         "UPDATE orgs SET owner_uid = ? WHERE id = ?",
         vec![int(body.target_uid), text(&org.org.id)],
@@ -4470,6 +4580,7 @@ async fn fork_error(
     Ok(api::errno_reply(&error.into()))
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_pats_list_db(
     db: &Db,
     proc_token: Option<&str>,
@@ -4479,6 +4590,7 @@ pub(crate) fn cloud_pats_list_db(
     crate::api::pat_list_reply(db, proc_token, auth_header, session_key)
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_pats_create_db(
     db: &mut Db,
     proc_token: Option<&str>,
@@ -4489,6 +4601,7 @@ pub(crate) fn cloud_pats_create_db(
     crate::api::pat_create_reply(db, proc_token, auth_header, session_key, req)
 }
 
+#[cfg(test)]
 pub(crate) fn cloud_pats_revoke_db(
     db: &mut Db,
     proc_token: Option<&str>,
@@ -4506,6 +4619,10 @@ pub async fn handle(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Reply> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(r),
+    };
     let url = req.url()?;
     let path = url.path().to_string();
     let method = req.method();
@@ -4515,8 +4632,11 @@ pub async fn handle(
         .get("X-OS-Instance")?
         .filter(|s| !s.is_empty());
 
-    let rest = path.strip_prefix("/api/cloud").unwrap_or("");
-    let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+    let decoded_segs = match decode_cloud_path_segments(&path) {
+        Ok(v) => v,
+        Err(r) => return Ok(r),
+    };
+    let segs: Vec<&str> = decoded_segs.iter().map(String::as_str).collect();
 
     // Phase B3 top-level token exchange & Two-Layer OIDC routes (`/api/cloud/auth/*`, `/api/cloud/oidc/*`).
     if let Some(reply) = crate::identity::handle_top_route(
@@ -4569,16 +4689,20 @@ pub async fn handle(
     // GET /api/cloud/context (returns signed_in: false cleanly when signed out)
     if method == Method::Get && segs.as_slice() == ["context"] {
         return api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
+            if caller.is_none() && expected_uid.is_some() {
+                return Reply::error("cloud_session_changed", 409);
+            }
             cloud_context_db(db, caller.as_ref())
         });
     }
@@ -4591,7 +4715,13 @@ pub async fn handle(
         match method {
             Method::Get => {
                 return api::run(state, move |db| {
-                    cloud_pats_list_db(db, proc_token.as_deref(), auth_hdr.as_deref(), key.as_deref())
+                    crate::api::pat_list_reply_checked(
+                        db,
+                        proc_token.as_deref(),
+                        auth_hdr.as_deref(),
+                        key.as_deref(),
+                        expected_uid,
+                    )
                 });
             }
             Method::Post => {
@@ -4601,11 +4731,12 @@ pub async fn handle(
                     Err(r) => return Ok(r),
                 };
                 return api::run(state, move |db| {
-                    cloud_pats_create_db(
+                    crate::api::pat_create_reply_checked(
                         db,
                         proc_token.as_deref(),
                         auth_hdr.as_deref(),
                         key.as_deref(),
+                        expected_uid,
                         parsed,
                     )
                 });
@@ -4617,11 +4748,12 @@ pub async fn handle(
         let auth_hdr = req.headers().get("Authorization")?;
         let pat_id = segs[1].to_owned();
         return api::run(state, move |db| {
-            cloud_pats_revoke_db(
+            crate::api::pat_revoke_reply_checked(
                 db,
                 proc_token.as_deref(),
                 auth_hdr.as_deref(),
                 key.as_deref(),
+                expected_uid,
                 &pat_id,
             )
         });
@@ -4633,12 +4765,13 @@ pub async fn handle(
             return Ok(Reply::error("Invalid break-glass request", 400));
         };
         return api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4653,12 +4786,13 @@ pub async fn handle(
         match method {
             Method::Get => {
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4679,12 +4813,13 @@ pub async fn handle(
                 };
                 let max_orgs = max_orgs_per_user_from_env(env);
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4700,12 +4835,13 @@ pub async fn handle(
     // GET /api/cloud/orgs/discoverable
     if method == Method::Get && segs.as_slice() == ["orgs", "discoverable"] {
         return api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4727,12 +4863,13 @@ pub async fn handle(
                     return Ok(Reply::error("Invalid update organization request", 400));
                 };
                 return api::run(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4744,12 +4881,13 @@ pub async fn handle(
             Method::Delete => {
                 let org_slug_prep = org_slug.clone();
                 let prepared = crate::db::transact(state, move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => {
@@ -4797,6 +4935,7 @@ pub async fn handle(
     // Phase 2 consent-based org invites, invite links, and discoverable join requests.
     if let Some(reply) = org_invites::handle_org_route(
         req,
+        env,
         state,
         &org_slug,
         &segs[2..],
@@ -4864,12 +5003,13 @@ pub async fn handle(
         // POST /api/cloud/orgs/:org/leave
         (Method::Post, ["leave"]) => {
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -4892,12 +5032,13 @@ pub async fn handle(
             };
             let max_orgs = max_orgs_per_user_from_env(env);
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4909,12 +5050,13 @@ pub async fn handle(
 
         // GET /api/cloud/orgs/:org/members
         (Method::Get, ["members"]) => api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -4947,12 +5089,13 @@ pub async fn handle(
             };
             let max_orgs = max_orgs_per_user_from_env(env);
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -4973,12 +5116,13 @@ pub async fn handle(
         (Method::Delete, ["members", target_name]) => {
             let target_name = (*target_name).to_string();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -4996,12 +5140,13 @@ pub async fn handle(
 
         // GET /api/cloud/orgs/:org/groups
         (Method::Get, ["groups"]) => api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5040,12 +5185,13 @@ pub async fn handle(
                 Err(r) => return Ok(r),
             };
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5122,12 +5268,13 @@ pub async fn handle(
                 return Ok(Reply::error("Invalid group member request", 400));
             };
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -5199,12 +5346,13 @@ pub async fn handle(
             let group_slug = (*group_slug).to_string();
             let target_name = (*target_name).to_string();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return ((Reply::error("Sign in to Cloud first", 401), None), false),
@@ -5271,12 +5419,13 @@ pub async fn handle(
 
         // GET /api/cloud/orgs/:org/namespaces
         (Method::Get, ["namespaces"]) => api::run(state, move |db| {
-            let caller = match resolve_api_caller(
+            let caller = match resolve_api_caller_checked(
                 db,
                 proc_token.as_deref(),
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(Some(c)) => c,
                 Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5334,12 +5483,13 @@ pub async fn handle(
                 Err(r) => return Ok(r),
             };
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5402,12 +5552,13 @@ pub async fn handle(
         (Method::Get, ["namespaces", ns_slug, "sysroots"]) => {
             let ns_slug = (*ns_slug).to_string();
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5464,12 +5615,13 @@ pub async fn handle(
                 return Ok(Reply::error("Invalid create sysroot request", 400));
             };
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5490,12 +5642,13 @@ pub async fn handle(
                 return Ok(Reply::error(msg, 400));
             }
             api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5566,12 +5719,13 @@ pub async fn handle(
             let ns_slug = (*ns_slug).to_string();
             let sr_slug = (*sr_slug).to_string();
             let prepared = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -5713,12 +5867,13 @@ pub async fn handle(
                 let key = key.clone();
                 let guest = guest.clone();
                 move |db| {
-                    let caller = match resolve_api_caller(
+                    let caller = match resolve_api_caller_checked(
                         db,
                         proc_token.as_deref(),
                         instance_id.as_deref(),
                         key.as_deref(),
                         guest.as_deref(),
+                        expected_uid,
                     ) {
                         Ok(Some(c)) => c,
                         Ok(None) => return (Err(Reply::error("Sign in to Cloud first", 401)), false),
@@ -5940,12 +6095,13 @@ pub async fn handle(
                     let commit = cleanup.is_some();
                     ((reply, cleanup), commit)
                 };
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return abort(db, Reply::error("Sign in to Cloud first", 401)),
@@ -8479,6 +8635,245 @@ mod security_tests {
         assert!(
             matches!(legacy_status, 401 | 403),
             "expected 401 or 403 for legacy sudo credential, got {legacy_status}"
+        );
+    }
+
+    #[test]
+    fn r3_b3_h3_h4_h15_tenancy_closures() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 701, "alice");
+        test_sql::user(&mut db, 702, "bob");
+        let (_, alice_tok) = auth::issue(&mut db, None, 701);
+        let alice_key = auth::token_hash(&alice_tok);
+
+        // B3: resolve_api_caller_checked atomically rejects mismatched expected_uid with 409 cloud_session_changed.
+        let ok = resolve_api_caller_checked(&db, None, None, Some(&alice_key), None, Some(701))
+            .expect("matching expected_uid allowed")
+            .expect("caller resolved");
+        assert_eq!(ok.uid, 701);
+        let mismatch =
+            resolve_api_caller_checked(&db, None, None, Some(&alice_key), None, Some(702))
+                .err()
+                .expect("mismatched expected_uid must fail");
+        assert_eq!(mismatch.status, 409);
+        assert_eq!(mismatch.body, json!({ "error": "cloud_session_changed" }));
+        assert!(
+            resolve_api_caller_checked(&db, None, None, None, None, Some(701))
+                .expect("unauthenticated remains Ok(None)")
+                .is_none()
+        );
+
+        // R2-1 / H15: strict single-pass percent-decoding of path segments.
+        assert_eq!(
+            decode_path_segment("pk%3Aorg%3Arelease").unwrap(),
+            "pk:org:release"
+        );
+        assert_eq!(
+            decode_path_segment("pk%3aorg%3arelease").unwrap(),
+            "pk:org:release"
+        );
+        assert_eq!(
+            decode_path_segment("pk%253Aorg%253Arelease").unwrap(),
+            "pk%3Aorg%3Arelease",
+            "must decode only once (no double-decode)"
+        );
+        let segs = decode_cloud_path_segments(
+            "/api/cloud/orgs/acme/publisher-keys/pk%3Aorg%3Arelease/rotate",
+        )
+        .unwrap();
+        assert_eq!(
+            segs,
+            vec!["orgs", "acme", "publisher-keys", "pk:org:release", "rotate"]
+        );
+        for bad in [
+            "pk%00id",
+            "pk%2fid",
+            "pk%2Fid",
+            "pk%5cid",
+            "pk%5Cid",
+            "pk%",
+            "pk%3",
+            "pk%ZZ",
+            "pk%FF",
+            ".",
+            "..",
+            "%2e%2e",
+            "a/b",
+            "a\\b",
+        ] {
+            let err = decode_path_segment(bad).err().unwrap_or_else(|| {
+                panic!("expected decode_path_segment({bad:?}) to reject with 400")
+            });
+            assert_eq!(err.status, 400);
+        }
+
+        // H4: transfer-owner rejects locked targets AND unlocked uid == 0 without active org OIDC
+        // binding under `break_glass_disabled`, leaving caller as Owner.
+        let alice = ApiCaller {
+            uid: 701,
+            username: "alice".into(),
+            sa_principal: None,
+            session_key: Some(alice_key.clone()),
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "h4org".into(),
+                    display_name: "H4 Org".into(),
+                },
+                Some(DEFAULT_MAX_ORGS_PER_USER),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "h4org",
+                UpsertMemberReq {
+                    username: "root".into(),
+                    role: OrgRole::Admin,
+                }
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "h4org",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Admin,
+                }
+            )
+            .0
+            .status,
+            200
+        );
+        // Lock bob -> transfer rejected with 409.
+        let mut bob_u = db.user("bob").unwrap();
+        bob_u.locked = true;
+        db.set_user("bob", &bob_u);
+        let r_locked = transfer_owner_db(
+            &mut db,
+            &alice,
+            "h4org",
+            os_cloud_iam::tenancy::TransferOwnerReq { target_uid: 702 },
+        );
+        assert_eq!(r_locked.status, 409);
+        assert_eq!(member_role(&db, "org:h4org", 701), Some(OrgRole::Owner));
+
+        // Enable `break_glass_disabled` without root OIDC link -> transfer to uid 0 MUST return 409!
+        db.run(
+            "INSERT OR REPLACE INTO cloud_config(k, v) VALUES('break_glass_disabled', '1')",
+            vec![],
+        );
+        let r_root_no_oidc = transfer_owner_db(
+            &mut db,
+            &alice,
+            "h4org",
+            os_cloud_iam::tenancy::TransferOwnerReq { target_uid: 0 },
+        );
+        assert_eq!(r_root_no_oidc.status, 409);
+        assert_eq!(member_role(&db, "org:h4org", 701), Some(OrgRole::Owner));
+        assert_eq!(member_role(&db, "org:h4org", 0), Some(OrgRole::Admin));
+
+        // Add enabled org OIDC provider + link for uid 0 -> transfer succeeds!
+        db.run(
+            "INSERT INTO org_oidc_providers(id, org_id, slug, display_name, issuer, client_id, audience, jwks_url, enabled, created_by, created_at) \
+             VALUES('prov-h4', 'org:h4org', 'idp', 'IdP', 'https://idp.example', 'cid', 'aud', 'https://idp.example/jwks', 1, 701, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO user_oidc_links(id, uid, provider_scope, issuer, subject, linked_at) \
+             VALUES('lnk-root-h4', 0, 'prov-h4', 'https://idp.example', 'root-sub', 1)",
+            vec![],
+        );
+        let r_root_ok = transfer_owner_db(
+            &mut db,
+            &alice,
+            "h4org",
+            os_cloud_iam::tenancy::TransferOwnerReq { target_uid: 0 },
+        );
+        assert_eq!(r_root_ok.status, 200);
+        assert_eq!(member_role(&db, "org:h4org", 0), Some(OrgRole::Owner));
+        assert_eq!(member_role(&db, "org:h4org", 701), Some(OrgRole::Admin));
+
+        // H3: delayed finish_sysroot_delete MUST NOT retire a recreated successor claim or drop
+        // its `cloudfs_cred_claims` mappings.
+        let sr_req = || CreateSysrootReq {
+            slug: "shared".into(),
+            display_name: "Shared".into(),
+            backing: SysrootBacking::Cloudfs,
+            image_ref: None,
+            labels: std::collections::BTreeMap::new(),
+            bootable: false,
+        };
+        assert_eq!(
+            create_sysroot_db(&mut db, &alice, "personal-701", "default", sr_req()).status,
+            201
+        );
+        let sr_id = "sr:personal-701:default:shared";
+        let sr1 = get_sysroot_by_id(&db, sr_id).expect("sr1");
+        let plan1 = begin_sysroot_delete(&mut db, &sr1, "user:alice").expect("begin delete 1");
+        finish_sysroot_delete(&mut db, &plan1);
+        assert!(crate::cloudfs_claims::lookup_active_claim(&db, sr_id).is_none());
+        assert_eq!(crate::cloudfs_claims::max_generation_for_claim(&db, sr_id), 1);
+
+        // Recreate same claim -> generation 2 + attach credential claim row.
+        assert_eq!(
+            create_sysroot_db(&mut db, &alice, "personal-701", "default", sr_req()).status,
+            201
+        );
+        let claim2 = crate::cloudfs_claims::lookup_active_claim(&db, sr_id).expect("active gen 2");
+        assert_eq!(claim2.generation, 2);
+        crate::cloudfs_claims::record_cred_claim(&mut db, "tok-hash-gen2", sr_id, &claim2.do_name);
+
+        // Replay stale delayed finalizer from generation 1 -> MUST be a complete no-op!
+        finish_sysroot_delete(&mut db, &plan1);
+        let still_active =
+            crate::cloudfs_claims::lookup_active_claim(&db, sr_id).expect("gen 2 still active");
+        assert_eq!(still_active.generation, 2);
+        assert_eq!(
+            crate::cloudfs_claims::list_cred_claims(&db, "tok-hash-gen2").len(),
+            1,
+            "successor cloudfs_cred_claims must remain intact"
+        );
+        assert!(get_sysroot_by_id(&db, sr_id).is_some());
+
+        // Legacy rowless pre-Phase-2 named cloudfs sysroot still receives a gen-1 tombstone.
+        let legacy_id = "sr:personal-701:default:legacy";
+        let legacy_do = os_cloud_iam::tenancy::cloudfs_do_name(legacy_id);
+        let legacy_gen = "abcdef0123456789abcdef0123456789";
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, do_name, labels_json, created_by, created_at, generation, state) \
+             VALUES(?, 'org:personal-701', 'ns:personal-701:default', 'legacy', 'Legacy', 'cloudfs', ?, '{}', 701, 1, ?, 'deleting')",
+            vec![text(legacy_id), text(&legacy_do), text(legacy_gen)],
+        );
+        finish_sysroot_delete(
+            &mut db,
+            &CatalogDelete {
+                id: legacy_id.into(),
+                generation: legacy_gen.into(),
+                tenant: None,
+                volume_id: None,
+                do_name: Some(legacy_do),
+                claim_generation: None,
+            },
+        );
+        assert!(get_sysroot_by_id(&db, legacy_id).is_none());
+        assert_eq!(
+            crate::cloudfs_claims::max_generation_for_claim(&db, legacy_id),
+            1
         );
     }
 }

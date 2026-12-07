@@ -76,9 +76,23 @@ pub async fn handle(
         .headers()
         .get("X-OS-Sysroot")?
         .filter(|s| !s.is_empty());
+    let mut ext_auth = crate::cloudfs::parse_external_auth(req)?;
+    let internal_ro = req
+        .headers()
+        .get(crate::tenancy::HDR_INTERNAL_RO)?
+        .as_deref()
+        == Some("1");
+    if let Some(ref mut ext) = ext_auth
+        && internal_ro
+    {
+        ext.read_only = true;
+    }
+    let claim_generation = crate::cloudfs_claims::parse_internal_claim_generation(req)?;
     let session = Rc::new(Session {
         page_target,
         sysroot_id,
+        ext_auth,
+        claim_generation,
         fd_epoch: req.headers().get("X-Fd-Epoch")?.or_else(|| {
             req.url()
                 .ok()?
@@ -106,13 +120,17 @@ pub async fn handle(
         let Ok(acting) = renewing.of(db) else {
             return ((), false);
         };
-        let browser_sid = auth::sid(db, renewing.key.as_deref(), renewing.guest.as_deref());
+        let browser_sid = if renewing.ext_auth.is_some() {
+            None
+        } else {
+            auth::sid(db, renewing.key.as_deref(), renewing.guest.as_deref())
+        };
         let now = auth::now();
         let mut renewed = false;
         if let Some(sid) = acting.sid.as_deref().filter(|sid| heard(sid)) {
             crate::fds::renew(db, sid, now);
             renewed = true;
-            if acting.credential.is_none() {
+            if acting.credential.is_none() && renewing.ext_auth.is_none() {
                 db.renew_lines(&renewing.namespace(), now);
             }
         }
@@ -195,6 +213,37 @@ pub async fn handle(
                 continue;
             }
         }
+        // Enforce `acting.read_only` and `session.page_target` STRICTLY BEFORE dispatching
+        // out-of-transaction byte transfers (`Pread`/`Pwrite`) or async `Ioctl` routes (H2).
+        if matches!(call, Call::Pread { .. } | Call::Pwrite { .. })
+            || matches!(
+                &call,
+                Call::Ioctl { request, arg, .. }
+                    if (*request == crate::system::CONTROL && arg["op"] == "stage")
+                        || crate::dev::networked(*request)
+            )
+        {
+            if let Call::Ioctl { request, arg, .. } = &call
+                && *request == crate::system::CONTROL
+                && arg["op"] == "stage"
+                && session.ext_auth.is_some()
+            {
+                results.push(Return::Err(Errno::EACCES.into()));
+                continue;
+            }
+            let checking = session.clone();
+            let probe = lightweight_call_probe(&call);
+            let gate = transact(state, move |db| {
+                let res = checking
+                    .of(db)
+                    .and_then(|acting| check_access_and_page_target(db, &checking, &acting, &probe));
+                (res, false)
+            })?;
+            if let Err(error) = gate {
+                results.push(Return::Err(error));
+                continue;
+            }
+        }
         // Bytes that go with the call move to or from R2 outside a transaction.
         if matches!(call, Call::Pread { .. } | Call::Pwrite { .. }) {
             results.push(match bytes(env, state, session.clone(), call).await {
@@ -261,11 +310,25 @@ pub async fn handle(
         let mut result = result;
         // A driver's private executor envelope never crosses the public syscall boundary.
         if let Return::Ok(value) = &mut result
-            && let Some(launch) = value
+            && let Some(mut launch) = value
                 .as_object_mut()
                 .and_then(|value| value.remove("_launch"))
         {
             let spawned = launch["token"].as_str().is_some();
+            if let Some(ext) = session.ext_auth.as_ref()
+                && let Some(obj) = launch.as_object_mut()
+            {
+                obj.insert("authority_do".into(), json!(ext.do_name));
+                obj.insert("sysroot_id".into(), json!(ext.sysroot_id));
+                if let Some(cg) = session.claim_generation {
+                    obj.insert("claim_generation".into(), json!(cg));
+                }
+                let mut job_caller = ext.clone();
+                job_caller.credential = None;
+                if let Ok(raw) = serde_json::to_string(&job_caller) {
+                    obj.insert("internal_caller".into(), json!(raw));
+                }
+            }
             if !crate::api::kick(env, &launch).await && spawned {
                 let id = launch["job"].as_str().unwrap_or_default().to_string();
                 transact(state, move |db| {
@@ -341,6 +404,8 @@ fn resolve(call: &mut Call, results: &[Return]) -> std::result::Result<(), Error
 pub struct Session {
     page_target: Option<os_vfs::cloud_http::PageTarget>,
     pub sysroot_id: Option<String>,
+    pub(crate) ext_auth: Option<crate::tenancy::AuthorizedSysroot>,
+    pub(crate) claim_generation: Option<u64>,
     fd_epoch: Option<String>,
     pub key: Option<String>,
     pub guest: Option<String>,
@@ -408,8 +473,11 @@ impl Acting {
 }
 
 impl Session {
-    /// The browser's process namespace.
+    /// The browser's process namespace (or edge-authorized namespace on a secondary DO).
     pub fn namespace(&self) -> String {
+        if let Some(ext) = self.ext_auth.as_ref() {
+            return ext.ns.clone();
+        }
         Db::namespace(self.key.as_deref(), self.guest.as_deref())
     }
     /// Optional authenticated `/api/fs` v2 session `(id, secret)` attached via HTTP headers.
@@ -421,6 +489,96 @@ impl Session {
     /// account (root under sudo, if it may). A token that names no process is EPERM, never
     /// taken for the page's.
     pub(crate) fn of(&self, db: &mut Db) -> std::result::Result<Acting, Error> {
+        if let Some(ext) = self.ext_auth.as_ref() {
+            if ext.sysroot_id.is_empty()
+                || ext.sysroot_id == abi::sysroot::DEFAULT_SYSROOT_ID
+                || db.meta("sysroot_id").as_deref() != Some(ext.sysroot_id.as_str())
+                || self
+                    .sysroot_id
+                    .as_deref()
+                    .is_some_and(|s| s != ext.sysroot_id)
+            {
+                return Err(Errno::EACCES.into());
+            }
+            let (process, credential) = match self.token.as_deref() {
+                Some(token) => {
+                    if let Some(cred) = ext.credential.clone() {
+                        cred.check_instance(self.instance_id.as_deref())?;
+                        (
+                            Process {
+                                cred: Identity {
+                                    id: ext.uid,
+                                    group: ext.gid,
+                                    groups: ext.groups.iter().copied().collect(),
+                                },
+                                umask: self.umask.unwrap_or(cred.umask),
+                            },
+                            Some(cred),
+                        )
+                    } else if let Some(job_cred) = db
+                        .credential(token, crate::creds::JOBS)
+                        .filter(|c| c.job().is_some())
+                    {
+                        job_cred.check_instance(self.instance_id.as_deref())?;
+                        (
+                            Process {
+                                cred: job_cred.identity(),
+                                umask: self.umask.unwrap_or(job_cred.umask),
+                            },
+                            Some(job_cred),
+                        )
+                    } else {
+                        return Err(Error::because(Errno::EPERM, "not this process's token"));
+                    }
+                }
+                None => {
+                    if ext.credential.is_some() {
+                        return Err(Error::because(Errno::EPERM, "not this process's token"));
+                    }
+                    // Never allow `self.sudo` to escalate on a secondary DO; POSIX identity and
+                    // `root_squash`/`posix_root` come strictly from the edge-authorized grant.
+                    (
+                        Process {
+                            cred: Identity {
+                                id: ext.uid,
+                                group: ext.gid,
+                                groups: ext.groups.iter().copied().collect(),
+                            },
+                            umask: self.umask.unwrap_or(0o022),
+                        },
+                        None,
+                    )
+                }
+            };
+            let release = credential
+                .as_ref()
+                .map(|c| c.generation.as_deref())
+                .unwrap_or(self.release.as_deref());
+            crate::system::select(db, release)?;
+            let sid = credential
+                .as_ref()
+                .map(Credential::session)
+                .or_else(|| crate::api::external_auth_sid(ext));
+            if let Some(epoch) = &self.fd_epoch {
+                crate::fds::check_epoch(sid.as_deref(), epoch)?;
+            }
+            return Ok(Acting {
+                process,
+                sid,
+                credential,
+                read_only: ext.read_only,
+            });
+        }
+        // Fail closed (H1): never execute an un-authorized request inside a secondary DO, and
+        // never execute a named `X-OS-Sysroot` claim or delegated `X-Fs-Target` page batch
+        // against the primary `filesystem` DO — the edge must authorize and route those to the
+        // target `sysroot:{id}` DO with `X-OS-Internal-Caller`.
+        if db.meta("sysroot_id").is_some()
+            || self.sysroot_id.is_some()
+            || self.page_target.is_some()
+        {
+            return Err(Errno::EACCES.into());
+        }
         let (process, credential, read_only) = match self.token.as_deref() {
             Some(token) => {
                 let credential = db
@@ -440,42 +598,14 @@ impl Session {
                 )
             }
             None => {
-                let mut proc = process(
+                let proc = process(
                     db,
                     self.key.as_deref(),
                     self.guest.as_deref(),
                     self.sudo,
                     self.umask.unwrap_or(0o022),
                 )?;
-                let mut read_only = false;
-                // CloudFS-delegated page batches (`X-Fs-Target`, used for streaming recordings
-                // and chunked uploads on named `cloudfs` claims) require an explicit non-default
-                // `X-OS-Sysroot` claim where user homes/files are owned by canonical OS Login
-                // POSIX UIDs/GIDs. Never bypass `authorize_sysroot` when `self.sudo` is set:
-                // Phase 2 (#133) removes cross-tenant root bypasses so stepped-up page batches
-                // must still hold a valid claim grant and adopt its POSIX identity and read_only.
-                if self.page_target.is_some() {
-                    let sysroot_id = self
-                        .sysroot_id
-                        .as_deref()
-                        .filter(|s| !s.is_empty() && *s != abi::sysroot::DEFAULT_SYSROOT_ID)
-                        .ok_or_else(|| Error::new(Errno::EACCES))?;
-                    let grant = crate::tenancy::authorize_sysroot(
-                        db,
-                        sysroot_id,
-                        None,
-                        self.instance_id.as_deref(),
-                        self.key.as_deref(),
-                        self.guest.as_deref(),
-                    )?;
-                    proc.cred = Identity {
-                        id: grant.uid,
-                        group: grant.gid,
-                        groups: grant.groups.into_iter().collect(),
-                    };
-                    read_only = grant.read_only;
-                }
-                (proc, None, read_only)
+                (proc, None, false)
             }
         };
         let release = credential
@@ -581,13 +711,14 @@ async fn bytes(
                     if acting.credential.as_ref().and_then(|c| c.job()).is_some() {
                         return Err(Errno::EPERM.into());
                     }
+                    let probe = Call::Pread {
+                        fd,
+                        path: path_arg.clone(),
+                        offset,
+                        count,
+                    };
+                    check_access_and_page_target(db, &asking, &acting, &probe)?;
                     if let Some(credential) = &acting.credential {
-                        let probe = Call::Pread {
-                            fd,
-                            path: path_arg.clone(),
-                            offset,
-                            count,
-                        };
                         authorize_process_v1(db, acting.sid.as_deref(), credential, &probe)?;
                     }
                     crate::fds::pread(
@@ -659,12 +790,13 @@ async fn bytes(
             let asking = session.clone();
             let target = transact(state, move |db| {
                 let target = asking.of(db).and_then(|acting| {
+                    let probe = Call::Pwrite {
+                        fd: fd_ref,
+                        index,
+                        data: Vec::new().into(),
+                    };
+                    check_access_and_page_target(db, &asking, &acting, &probe)?;
                     if let Some(credential) = &acting.credential {
-                        let probe = Call::Pwrite {
-                            fd: fd_ref,
-                            index,
-                            data: Vec::new().into(),
-                        };
                         authorize_process_v1(db, acting.sid.as_deref(), credential, &probe)?;
                     }
                     let sid = acting.sid.as_deref().ok_or(Errno::EBADF)?;
@@ -697,7 +829,16 @@ async fn bytes(
                 .await
                 .map_err(io)?;
             transact(state, move |db| {
+                let probe = Call::Pwrite {
+                    fd: fd_ref,
+                    index,
+                    data: Vec::new().into(),
+                };
                 let written = session.of(db).and_then(|acting| {
+                    check_access_and_page_target(db, &session, &acting, &probe)?;
+                    if let Some(credential) = &acting.credential {
+                        authorize_process_v1(db, acting.sid.as_deref(), credential, &probe)?;
+                    }
                     let sid = acting.sid.clone().ok_or(Errno::EBADF)?;
                     crate::fds::written(
                         db,
@@ -711,6 +852,9 @@ async fn bytes(
                         acting.owner().as_deref(),
                     )
                 });
+                if written.is_err() {
+                    db.discard(&object);
+                }
                 (written, true)
             })
             .map_err(io)?
@@ -928,6 +1072,74 @@ fn watch_sid<'a>(browser_sid: Option<&'a str>, acting_sid: Option<&'a str>) -> O
     browser_sid.or(acting_sid)
 }
 
+fn lightweight_call_probe(call: &Call) -> Call {
+    match call {
+        Call::Pwrite { fd, index, .. } => Call::Pwrite {
+            fd: *fd,
+            index: *index,
+            data: Vec::new().into(),
+        },
+        Call::Pread {
+            fd,
+            path,
+            offset,
+            count,
+        } => Call::Pread {
+            fd: *fd,
+            path: path.clone(),
+            offset: *offset,
+            count: *count,
+        },
+        Call::Ioctl { fd, request, .. } => Call::Ioctl {
+            fd: *fd,
+            request: *request,
+            arg: serde_json::Value::Null,
+        },
+        other => other.clone(),
+    }
+}
+
+/// Enforce `acting.read_only` (`EROFS`) and optional `session.page_target` inode/parent verification
+/// (`EINVAL` for disallowed call kinds including `Pread`/`Pwrite`/`Ioctl`, `ESTALE` on mismatch).
+/// Shared across `run()`, pre-dispatch byte/async gates, and `bytes()` pre-/post-I/O transactions.
+fn check_access_and_page_target(
+    db: &mut Db,
+    session: &Session,
+    acting: &Acting,
+    call: &Call,
+) -> std::result::Result<(), Error> {
+    if acting.read_only && changes(call) {
+        return Err(Errno::EROFS.into());
+    }
+    let Some(expected) = session.page_target else {
+        return Ok(());
+    };
+    use os_vfs::cloud_http::PageTarget;
+    let path = match call {
+        Call::Open { path, .. }
+        | Call::Lstat { path }
+        | Call::Unlink { path }
+        | Call::Chmod { path, .. }
+        | Call::Access { path, .. } => path,
+        _ => return Err(Errno::EINVAL.into()),
+    };
+    let name = kernel::namei(db, &acting.process.cred, path, false)?;
+    if name.path != *path
+        || !match expected {
+            PageTarget::Inode(ino) => name
+                .node
+                .as_ref()
+                .is_some_and(|n| n.ino == ino && n.link.is_none()),
+            PageTarget::MissingIn(ino) => {
+                name.node.is_none() && db.node(os_core::parent(path)).is_some_and(|n| n.ino == ino)
+            }
+        }
+    {
+        return Err(Errno::ESTALE.into());
+    }
+    Ok(())
+}
+
 /// The call `call`, as `acting` found it: a process's own snapshot, or the session's account
 /// (signed in or not, under sudo if it asked).
 fn run(
@@ -951,45 +1163,20 @@ fn run(
             "OS accounts are local; use /api/cloud-auth for cloud sign-in",
         ));
     }
-    if acting.read_only && changes(&call) {
-        return Err(Errno::EROFS.into());
-    }
     // Compare inside the same authority transaction as the open, before it creates or truncates.
-    if let Some(expected) = session.page_target {
-        use os_vfs::cloud_http::PageTarget;
-        let path = match &call {
-            Call::Open { path, .. }
-            | Call::Lstat { path }
-            | Call::Unlink { path }
-            | Call::Chmod { path, .. }
-            | Call::Access { path, .. } => path,
-            _ => return Err(Errno::EINVAL.into()),
-        };
+    check_access_and_page_target(db, session, acting, &call)?;
+    if session.page_target.is_some()
+        && let Call::Lstat { ref path } = call
+    {
         let name = kernel::namei(db, &process.cred, path, false)?;
-        if name.path != *path
-            || !match expected {
-                PageTarget::Inode(ino) => name
-                    .node
-                    .as_ref()
-                    .is_some_and(|n| n.ino == ino && n.link.is_none()),
-                PageTarget::MissingIn(ino) => {
-                    name.node.is_none()
-                        && db.node(os_core::parent(path)).is_some_and(|n| n.ino == ino)
-                }
-            }
-        {
-            return Err(Errno::ESTALE.into());
-        }
-        if matches!(call, Call::Lstat { .. }) {
-            let mut value = json!(kernel::stat(db, &process.cred, path, false)?);
-            value["version"] = json!(
-                name.node
-                    .and_then(|n| n.file)
-                    .as_deref()
-                    .map(crate::db::etag)
-            );
-            return Ok(value);
-        }
+        let mut value = json!(kernel::stat(db, &process.cred, path, false)?);
+        value["version"] = json!(
+            name.node
+                .and_then(|n| n.file)
+                .as_deref()
+                .map(crate::db::etag)
+        );
+        return Ok(value);
     }
     // /proc/self/fd/N names what the descriptor has open; /proc is procfs's.
     let mut call = call;
@@ -1028,7 +1215,11 @@ fn run(
             Ok(json!(statfs(db)))
         }
         Call::InotifyAddWatch { path, mask, handle } => {
-            let browser_sid = auth::sid(db, key, guest);
+            let browser_sid = if session.ext_auth.is_some() {
+                None
+            } else {
+                auth::sid(db, key, guest)
+            };
             let sid = watch_sid(browser_sid.as_deref(), sid).ok_or(Errno::EBADF)?;
             let real = if let Some(handle) = handle {
                 let node = crate::cloudfs::verify_handle(
@@ -1065,7 +1256,11 @@ fn run(
             Ok(json!(wd))
         }
         Call::InotifyRmWatch { wd } => {
-            let browser_sid = auth::sid(db, key, guest);
+            let browser_sid = if session.ext_auth.is_some() {
+                None
+            } else {
+                auth::sid(db, key, guest)
+            };
             let sid = watch_sid(browser_sid.as_deref(), sid).ok_or(Errno::EBADF)?;
             if db.rm_watch(sid, wd) {
                 Ok(serde_json::Value::Null)
@@ -1082,7 +1277,13 @@ fn run(
         call @ (Call::Kill { .. } | Call::Wait { .. }) => {
             // A job is its account's, not root's under sudo: the tab follows it, answers it and
             // cancels it without sudo, and `~` is the account's home.
-            let owner = owner(db, key, guest, caller.is_some(), process);
+            let owner = owner(
+                db,
+                key,
+                guest,
+                caller.is_some() || session.ext_auth.is_some(),
+                process,
+            );
             crate::executor::call(db, owner, process, call)
         }
         call @ (Call::Open { .. }
@@ -1178,9 +1379,14 @@ fn run(
 fn changes(call: &Call) -> bool {
     match call {
         Call::Open { flags, .. } => {
-            flags & abi::O_ACCMODE != abi::O_RDONLY || flags & abi::O_CREAT != 0
+            flags & abi::O_PATH == 0
+                && (flags & abi::O_ACCMODE != abi::O_RDONLY
+                    || flags & (abi::O_CREAT | abi::O_TRUNC) != 0)
         }
-        Call::Mkdir { .. }
+        Call::Pwrite { .. }
+        | Call::Discard { .. }
+        | Call::Fchmod { .. }
+        | Call::Mkdir { .. }
         | Call::Mknod { .. }
         | Call::Rmdir { .. }
         | Call::Unlink { .. }
@@ -1734,6 +1940,8 @@ mod tests {
             fs_secret: None,
             page_target: None,
             sysroot_id: None,
+            ext_auth: None,
+            claim_generation: None,
             fd_epoch: None,
         };
         assert_eq!(s.fs_auth(), None);
@@ -1836,6 +2044,8 @@ mod tests {
             let denied = Session {
                 page_target: Some(os_vfs::cloud_http::PageTarget::MissingIn(home_ino)),
                 sysroot_id: bad_sr,
+                ext_auth: None,
+                claim_generation: None,
                 fd_epoch: None,
                 key: Some(auth::token_hash(&token)),
                 guest: None,
@@ -1850,11 +2060,16 @@ mod tests {
             };
             assert_eq!(denied.of(&mut db).err().map(|e| e.errno), Some(Errno::EACCES));
         }
-        let session = Session {
+        let sess_key = auth::token_hash(&token);
+        // H1: Even a valid named `X-OS-Sysroot` MUST NOT execute against primary `filesystem` DO
+        // without edge-authorized `ext_auth` routed to the target secondary DO.
+        let primary_named = Session {
             page_target: Some(os_vfs::cloud_http::PageTarget::MissingIn(home_ino)),
             sysroot_id: Some(sr_id.into()),
+            ext_auth: None,
+            claim_generation: None,
             fd_epoch: None,
-            key: Some(auth::token_hash(&token)),
+            key: Some(sess_key.clone()),
             guest: None,
             sudo: false,
             umask: Some(0o022),
@@ -1865,13 +2080,62 @@ mod tests {
             fs_session: None,
             fs_secret: None,
         };
-        let acting = session.of(&mut db).expect("authorized page_target session");
+        assert_eq!(
+            primary_named.of(&mut db).err().map(|e| e.errno),
+            Some(Errno::EACCES)
+        );
+        // Authorize on primary, then execute on an isolated secondary DO DB.
+        let grant = crate::tenancy::authorize_sysroot(
+            &mut db,
+            sr_id,
+            None,
+            None,
+            Some(&sess_key),
+            None,
+        )
+        .expect("primary authorizes named cloudfs claim");
+        let mut sec_db = Db::test_authority();
+        sec_db.set_meta("sysroot_id", sr_id);
+        sec_db.set_node("/", &Node::directory(0, 0, 0o755));
+        sec_db.set_node("/guest", &Node::directory(0, 0, 0o755));
+        sec_db.set_node(
+            "/guest/voiceuser",
+            &Node::directory(profile.posix_uid, profile.posix_gid, 0o700),
+        );
+        let sec_home_ino = sec_db.node("/guest/voiceuser").expect("sec home dir").ino;
+        let session = Session {
+            page_target: Some(os_vfs::cloud_http::PageTarget::MissingIn(sec_home_ino)),
+            sysroot_id: Some(sr_id.into()),
+            ext_auth: Some(grant.clone()),
+            claim_generation: Some(1),
+            fd_epoch: None,
+            key: Some(sess_key.clone()),
+            guest: None,
+            sudo: false,
+            umask: Some(0o022),
+            pid: None,
+            token: None,
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        // Reject when `ext_auth` targets a different DO (`primary` has no `sysroot_id` meta).
+        assert_eq!(
+            session.of(&mut db).err().map(|e| e.errno),
+            Some(Errno::EACCES)
+        );
+        let acting = session
+            .of(&mut sec_db)
+            .expect("authorized secondary page_target session");
         assert_eq!(acting.process.cred.id, profile.posix_uid);
         assert_eq!(acting.process.cred.group, profile.posix_gid);
+        assert_eq!(acting.sid.as_deref(), Some(sess_key.as_str()));
         assert!(!acting.read_only);
-        // Delegated streaming open (e.g. `stream talk.weba`) succeeds against 0700 OS Login home.
+        // Delegated streaming open (e.g. `stream talk.weba`) succeeds against 0700 OS Login home
+        // on the secondary DO (and never touches primary DB).
         let opened = run(
-            &mut db,
+            &mut sec_db,
             &session,
             &acting,
             Call::Open {
@@ -1885,6 +2149,53 @@ mod tests {
         )
         .expect("delegated recording open in OS Login home");
         assert!(opened["fd"].as_u64().is_some());
+        assert!(db.node("/guest/voiceuser/talk.weba").is_none());
+        // Secondary `JobRunner` local `JOBS` token authenticates cleanly when `ext.credential` is None.
+        let mut job_grant = grant;
+        job_grant.credential = None;
+        let job_tok = "job-secret-token";
+        sec_db.job_credential(
+            "job-1",
+            &auth::token_hash(job_tok),
+            &Identity {
+                id: profile.posix_uid,
+                group: profile.posix_gid,
+                groups: [profile.posix_gid].into(),
+            },
+            0o022,
+            auth::now(),
+        );
+        let job_session = Session {
+            page_target: None,
+            sysroot_id: Some(sr_id.into()),
+            ext_auth: Some(job_grant),
+            claim_generation: Some(1),
+            fd_epoch: None,
+            key: None,
+            guest: None,
+            sudo: false,
+            umask: None,
+            pid: None,
+            token: Some(job_tok.into()),
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        let job_acting = job_session
+            .of(&mut sec_db)
+            .expect("secondary job credential resolves");
+        assert_eq!(
+            job_acting.credential.as_ref().and_then(|c| c.job()).as_deref(),
+            Some("job-1")
+        );
+        // Arbitrary non-job token with `ext.credential == None` fails closed with EPERM.
+        let mut bad_job_session = job_session;
+        bad_job_session.token = Some("not-a-job-token".into());
+        assert_eq!(
+            bad_job_session.of(&mut sec_db).err().map(|e| e.errno),
+            Some(Errno::EPERM)
+        );
     }
 
     #[test]
@@ -1924,6 +2235,8 @@ mod tests {
         let mk_session = |tok: &str| Session {
             page_target: None,
             sysroot_id: None,
+            ext_auth: None,
+            claim_generation: None,
             fd_epoch: None,
             key: Some(auth::token_hash(tok)),
             guest: None,
@@ -2181,6 +2494,8 @@ mod tests {
         let stepped_page = Session {
             page_target: Some(os_vfs::cloud_http::PageTarget::Inode(1)),
             sysroot_id: Some("sr:personal-801:default:data".into()),
+            ext_auth: None,
+            claim_generation: None,
             fd_epoch: None,
             key: Some(root_key.clone()),
             guest: None,
@@ -2201,10 +2516,161 @@ mod tests {
                 .errno,
             Errno::EACCES
         );
+        assert_eq!(
+            crate::tenancy::authorize_sysroot(
+                &mut db,
+                "sr:personal-801:default:data",
+                None,
+                None,
+                Some(&root_key),
+                None,
+            )
+            .err(),
+            Some(Errno::EACCES)
+        );
 
         // Missing sysroot_id on stepped-up page batch is also EACCES.
         let mut missing_sr = stepped_page;
         missing_sr.sysroot_id = None;
         assert_eq!(missing_sr.of(&mut db).err().unwrap().errno, Errno::EACCES);
+    }
+
+    #[test]
+    fn h2_pread_and_pwrite_enforce_read_only_and_page_target() {
+        let mut sec_db = Db::test_authority();
+        let sr_id = "sr:personal-1001:default:data";
+        sec_db.set_meta("sysroot_id", sr_id);
+        sec_db.set_node("/", &Node::directory(0, 0, 0o755));
+        sec_db.set_node(
+            "/file.txt",
+            &Node::file(101_001, 101_001, 0o644, "f1".to_string(), 5),
+        );
+        let file_ino = sec_db.node("/file.txt").unwrap().ino;
+
+        let ro_grant = crate::tenancy::AuthorizedSysroot {
+            sysroot_id: sr_id.into(),
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+            generation: "0123456789abcdef0123456789abcdef".into(),
+            read_only: true,
+            root_squashed: false,
+            credential: None,
+            uid: 101_001,
+            gid: 101_001,
+            groups: vec![101_001],
+            ns: "session.test-sess".into(),
+        };
+        let ro_session = Session {
+            page_target: None,
+            sysroot_id: Some(sr_id.into()),
+            ext_auth: Some(ro_grant.clone()),
+            claim_generation: Some(1),
+            fd_epoch: None,
+            key: Some("test-sess".into()),
+            guest: None,
+            sudo: true, // Must NOT escalate on secondary DO!
+            umask: Some(0o022),
+            pid: None,
+            token: None,
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        let ro_acting = ro_session.of(&mut sec_db).expect("ro secondary acting");
+        assert!(ro_acting.read_only);
+        assert_eq!(ro_acting.process.cred.id, 101_001);
+
+        // Read-only Pwrite MUST return EROFS even with an existing writable fd.
+        let pwrite = Call::Pwrite {
+            fd: FdRef::Fd(3),
+            index: 0,
+            data: b"abc".to_vec().into(),
+        };
+        assert_eq!(
+            check_access_and_page_target(&mut sec_db, &ro_session, &ro_acting, &pwrite)
+                .err()
+                .map(|e| e.errno),
+            Some(Errno::EROFS)
+        );
+        // Read-only O_RDONLY | O_TRUNC also returns EROFS, whereas O_PATH | O_TRUNC does not mutate.
+        let trunc_open = Call::Open {
+            path: "/file.txt".into(),
+            flags: abi::O_RDONLY | abi::O_TRUNC,
+            mode: 0,
+            size: None,
+            sha256: None,
+            version: None,
+        };
+        assert_eq!(
+            check_access_and_page_target(&mut sec_db, &ro_session, &ro_acting, &trunc_open)
+                .err()
+                .map(|e| e.errno),
+            Some(Errno::EROFS)
+        );
+        let path_open = Call::Open {
+            path: "/file.txt".into(),
+            flags: abi::O_PATH | abi::O_TRUNC,
+            mode: 0,
+            size: None,
+            sha256: None,
+            version: None,
+        };
+        assert!(check_access_and_page_target(&mut sec_db, &ro_session, &ro_acting, &path_open).is_ok());
+
+        // Read-only Pread without page_target is allowed by the gate.
+        let pread_path = Call::Pread {
+            fd: None,
+            path: Some("/file.txt".into()),
+            offset: 0,
+            count: 5,
+        };
+        assert!(check_access_and_page_target(&mut sec_db, &ro_session, &ro_acting, &pread_path).is_ok());
+
+        // With `page_target` set, path-based Pread and fd-based Pwrite are rejected (`EINVAL` / `EROFS`).
+        let mut rw_grant = ro_grant;
+        rw_grant.read_only = false;
+        let pt_session = Session {
+            page_target: Some(os_vfs::cloud_http::PageTarget::Inode(file_ino)),
+            sysroot_id: Some(sr_id.into()),
+            ext_auth: Some(rw_grant),
+            claim_generation: Some(1),
+            fd_epoch: None,
+            key: Some("test-sess".into()),
+            guest: None,
+            sudo: false,
+            umask: Some(0o022),
+            pid: None,
+            token: None,
+            instance_id: None,
+            release: None,
+            fs_session: None,
+            fs_secret: None,
+        };
+        let pt_acting = pt_session.of(&mut sec_db).expect("rw secondary acting");
+        assert_eq!(
+            check_access_and_page_target(&mut sec_db, &pt_session, &pt_acting, &pread_path)
+                .err()
+                .map(|e| e.errno),
+            Some(Errno::EINVAL)
+        );
+        assert_eq!(
+            check_access_and_page_target(&mut sec_db, &pt_session, &pt_acting, &pwrite)
+                .err()
+                .map(|e| e.errno),
+            Some(Errno::EINVAL)
+        );
+        // Matching Lstat passes; wrong inode returns ESTALE.
+        let lstat = Call::Lstat {
+            path: "/file.txt".into(),
+        };
+        assert!(check_access_and_page_target(&mut sec_db, &pt_session, &pt_acting, &lstat).is_ok());
+        let mut stale_session = pt_session;
+        stale_session.page_target = Some(os_vfs::cloud_http::PageTarget::Inode(file_ino + 99));
+        assert_eq!(
+            check_access_and_page_target(&mut sec_db, &stale_session, &pt_acting, &lstat)
+                .err()
+                .map(|e| e.errno),
+            Some(Errno::ESTALE)
+        );
     }
 }

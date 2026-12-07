@@ -10,7 +10,10 @@ use crate::{
     api::{self, Reply},
     auth,
     db::{Db, int, text},
-    tenancy::{ApiCaller, get_org_view_by_id, get_org_view_by_slug, member_role, resolve_api_caller},
+    tenancy::{
+        ApiCaller, get_org_view_by_id, get_org_view_by_slug, member_role,
+        resolve_api_caller_checked,
+    },
 };
 use abi::sysroot::OrgRole;
 use os_core::permissions::{Store, is_guest_id};
@@ -729,8 +732,8 @@ pub(crate) fn decline_invite_db(db: &mut Db, caller: &ApiCaller, invite_id: &str
     if let Err(r) = require_human_caller(caller) {
         return r;
     }
-    if caller.forced_ro() {
-        return Reply::error("Read-only credentials cannot decline invites", 403);
+    if caller.forced_ro() || caller.has_narrow_resource_pin() {
+        return Reply::error("Scoped or read-only credentials cannot decline invites", 403);
     }
     let Some(row) = db
         .rows::<InviteRow>(
@@ -982,7 +985,7 @@ pub(crate) fn redeem_invite_link_db(
     else {
         return Reply::error("Invite link not found", 404);
     };
-    if caller.pinned_org().is_some_and(|p| p != link.org_id) {
+    if caller.pinned_org().is_some_and(|p| p != link.org_id) || caller.has_narrow_resource_pin() {
         return Reply::error("Permission denied for credential org scope", 403);
     }
     let Some(org) = get_org_view_by_id(db, &link.org_id) else {
@@ -1112,7 +1115,7 @@ pub(crate) fn create_join_request_db(
     let Some(org) = get_org_view_by_slug(db, org_slug) else {
         return Reply::error("Organization not found", 404);
     };
-    if caller.pinned_org().is_some_and(|p| p != org.org.id) {
+    if caller.pinned_org().is_some_and(|p| p != org.org.id) || caller.has_narrow_resource_pin() {
         return Reply::error("Permission denied for credential org scope", 403);
     }
     if org.is_personal {
@@ -1227,12 +1230,31 @@ pub(crate) fn list_join_requests_db(db: &Db, caller: &ApiCaller, org_slug: &str)
     Reply::ok(json!({ "join_requests": join_requests }))
 }
 
+#[cfg(test)]
 pub(crate) fn approve_join_request_db(
     db: &mut Db,
     caller: &ApiCaller,
     org_slug: &str,
     request_id: &str,
     body: ApproveJoinRequestReq,
+) -> Reply {
+    approve_join_request_db_with_limit(
+        db,
+        caller,
+        org_slug,
+        request_id,
+        body,
+        Some(os_cloud_iam::tenancy::DEFAULT_MAX_ORGS_PER_USER),
+    )
+}
+
+pub(crate) fn approve_join_request_db_with_limit(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    request_id: &str,
+    body: ApproveJoinRequestReq,
+    max_orgs_per_user: Option<usize>,
 ) -> Reply {
     if !valid_id(request_id) {
         return Reply::error("Invalid join request id", 400);
@@ -1243,7 +1265,7 @@ pub(crate) fn approve_join_request_db(
     if org.is_personal {
         return Reply::error("Personal workspaces do not accept join requests", 403);
     }
-    if !caller.allows_org(db, &org.org.id) || caller.forced_ro() {
+    if !caller.allows_org(db, &org.org.id) || caller.forced_ro() || caller.has_narrow_resource_pin() {
         return Reply::error("Permission denied", 403);
     }
     if crate::iam::require_iam(
@@ -1304,6 +1326,12 @@ pub(crate) fn approve_join_request_db(
             vec![int(caller.uid), int(now), text(request_id)],
         );
         return Reply::error("Account is already a member of this organization", 409).keep();
+    }
+    if granted_role == OrgRole::Owner
+        && let Err(r) =
+            crate::tenancy::check_owner_org_quota(db, row.requester_uid, max_orgs_per_user)
+    {
+        return r;
     }
     // Zero DEKs exchanged on join.
     db.run(
@@ -1431,17 +1459,22 @@ pub(crate) async fn handle_top_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     match (method, segs) {
         // GET /api/cloud/invites
         (Method::Get, ["invites"]) => {
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1457,12 +1490,13 @@ pub(crate) async fn handle_top_route(
                 return Ok(Some(Reply::error("Invalid redeem invite request", 400)));
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1477,12 +1511,13 @@ pub(crate) async fn handle_top_route(
             let invite_id = (*invite_id).to_owned();
             let max_orgs = crate::tenancy::max_orgs_per_user_from_env(env);
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1496,12 +1531,13 @@ pub(crate) async fn handle_top_route(
         (Method::Post, ["invites", invite_id, "decline"]) => {
             let invite_id = (*invite_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1519,6 +1555,7 @@ pub(crate) async fn handle_top_route(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_org_route(
     req: &mut Request,
+    env: &Env,
     state: &State,
     org_slug: &str,
     sub: &[&str],
@@ -1527,18 +1564,23 @@ pub(crate) async fn handle_org_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let org_slug_owned = org_slug.to_owned();
     match (method, sub) {
         // GET /api/cloud/orgs/:org/invites
         (Method::Get, ["invites"]) => {
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1554,12 +1596,13 @@ pub(crate) async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid invite request", 400)));
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1573,12 +1616,13 @@ pub(crate) async fn handle_org_route(
         (Method::Delete, ["invites", invite_id]) => {
             let invite_id = (*invite_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1591,12 +1635,13 @@ pub(crate) async fn handle_org_route(
         // GET /api/cloud/orgs/:org/invite-links
         (Method::Get, ["invite-links"]) => {
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1626,12 +1671,13 @@ pub(crate) async fn handle_org_route(
                 }
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1645,12 +1691,13 @@ pub(crate) async fn handle_org_route(
         (Method::Delete, ["invite-links", link_id]) => {
             let link_id = (*link_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1663,12 +1710,13 @@ pub(crate) async fn handle_org_route(
         // GET /api/cloud/orgs/:org/join-requests
         (Method::Get, ["join-requests"]) => {
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1697,12 +1745,13 @@ pub(crate) async fn handle_org_route(
                 }
             };
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -1728,19 +1777,28 @@ pub(crate) async fn handle_org_route(
                     }
                 }
             };
+            let max_orgs = crate::tenancy::max_orgs_per_user_from_env(env);
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                approve_join_request_db(db, &caller, &org_slug_owned, &req_id, body)
+                approve_join_request_db_with_limit(
+                    db,
+                    &caller,
+                    &org_slug_owned,
+                    &req_id,
+                    body,
+                    max_orgs,
+                )
             })?;
             Ok(Some(reply))
         }
@@ -1748,12 +1806,13 @@ pub(crate) async fn handle_org_route(
         (Method::Post, ["join-requests", req_id, "deny"]) => {
             let req_id = (*req_id).to_owned();
             let reply = api::run(state, move |db| {
-                let caller = match resolve_api_caller(
+                let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(Some(c)) => c,
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
@@ -2202,5 +2261,52 @@ mod tests {
         assert_eq!(app.status, 200);
         assert_eq!(app.body["dek_exchanged"], json!(false));
         assert_eq!(member_role(&db, "org:acme", 104), Some(OrgRole::Viewer));
+
+        // Medium #2: join-request approval overriding role to Owner enforces MAX_ORGS_PER_USER,
+        // and narrow resource-pinned credentials are rejected on join/decline/approve mutations.
+        crate::test_sql::user(&mut db, 105, "erin");
+        let erin = caller(105, "erin");
+        let mut pinned_erin = caller(105, "erin");
+        pinned_erin.scope = Some(abi::auth_v2::RemoteScope {
+            org_id: Some("org:acme".into()),
+            namespace_id: Some("ns:acme:default".into()),
+            ..abi::auth_v2::RemoteScope::full()
+        });
+        assert_eq!(
+            create_join_request_db(
+                &mut db,
+                &pinned_erin,
+                "acme",
+                CreateJoinRequestReq {
+                    requested_role: OrgRole::Member,
+                    note: "narrow".into(),
+                },
+            )
+            .status,
+            403
+        );
+        let jr3 = create_join_request_db(
+            &mut db,
+            &erin,
+            "acme",
+            CreateJoinRequestReq {
+                requested_role: OrgRole::Member,
+                note: "owner quota".into(),
+            },
+        );
+        assert_eq!(jr3.status, 201);
+        let jr3_id = jr3.body["join_request"]["id"].as_str().unwrap().to_owned();
+        let owner_cap = approve_join_request_db_with_limit(
+            &mut db,
+            &alice,
+            "acme",
+            &jr3_id,
+            ApproveJoinRequestReq {
+                role: Some(OrgRole::Owner),
+            },
+            Some(0),
+        );
+        assert_eq!(owner_cap.status, 403);
+        assert_eq!(member_role(&db, "org:acme", 105), None);
     }
 }

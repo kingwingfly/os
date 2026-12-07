@@ -10,7 +10,8 @@ use crate::{
     db::{Db, int, text},
     tenancy::{
         ApiCaller, clean_display_name, get_namespace, get_org_by_slug, get_sysroot_by_id,
-        get_sysroot_by_slug, list_org_groups, list_org_members, member_role, resolve_api_caller,
+        get_sysroot_by_slug, list_org_groups, list_org_members, member_role,
+        resolve_api_caller_checked,
     },
 };
 use abi::{auth_v2::RemoteScope, sysroot::valid_slug};
@@ -1067,8 +1068,16 @@ fn require_caller(
     instance_id: Option<&str>,
     key: Option<&str>,
     guest: Option<&str>,
+    expected_uid: Option<u32>,
 ) -> std::result::Result<ApiCaller, Reply> {
-    match resolve_api_caller(db, proc_token, instance_id, key, guest) {
+    match resolve_api_caller_checked(
+        db,
+        proc_token,
+        instance_id,
+        key,
+        guest,
+        expected_uid,
+    ) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
         Err(r) => Err(r),
@@ -1176,6 +1185,10 @@ pub async fn handle_org_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let url = req.url()?;
     let org_slug_owned = org_slug.to_owned();
@@ -1191,6 +1204,7 @@ pub async fn handle_org_route(
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
@@ -1247,6 +1261,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1348,6 +1363,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1444,6 +1460,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1518,6 +1535,7 @@ pub async fn handle_org_route(
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
@@ -1555,6 +1573,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1613,6 +1632,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1673,6 +1693,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1739,6 +1760,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1792,6 +1814,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1848,6 +1871,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -1950,6 +1974,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -2007,6 +2032,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2067,6 +2093,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2196,6 +2223,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
@@ -2299,6 +2327,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2362,6 +2391,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return err_ret(r),
@@ -2524,6 +2554,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2591,6 +2622,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2678,6 +2710,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2764,6 +2797,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2853,6 +2887,7 @@ pub async fn handle_org_route(
                 instance_id.as_deref(),
                 key.as_deref(),
                 guest.as_deref(),
+                expected_uid,
             ) {
                 Ok(c) => c,
                 Err(r) => return r,
@@ -2881,6 +2916,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -2931,6 +2967,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,

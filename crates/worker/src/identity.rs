@@ -7,7 +7,9 @@ use crate::{
     creds::{self, Credential},
     db::{Db, int, text},
     iam::{bump_policy_epoch, check_permission, org_policy_epoch, revoke_stale_org_credentials},
-    tenancy::{ApiCaller, clean_display_name, get_org_by_slug, member_role, resolve_api_caller},
+    tenancy::{
+        ApiCaller, clean_display_name, get_org_by_slug, member_role, resolve_api_caller_checked,
+    },
 };
 use abi::{
     auth_v2::{RemoteScope, valid_id},
@@ -903,6 +905,17 @@ fn interactive_link_uid(
     Ok(uid)
 }
 
+fn interactive_link_uid_checked(
+    db: &Db,
+    process_token: Option<&str>,
+    session_key: Option<&str>,
+    expected_uid: Option<u32>,
+) -> std::result::Result<u32, Reply> {
+    let uid = interactive_link_uid(db, process_token, session_key)?;
+    auth::check_expected_uid_value(expected_uid, uid)?;
+    Ok(uid)
+}
+
 pub(crate) fn org_login_allowed(
     db: &Db,
     org_id: &str,
@@ -1117,8 +1130,16 @@ fn require_caller(
     instance_id: Option<&str>,
     key: Option<&str>,
     guest: Option<&str>,
+    expected_uid: Option<u32>,
 ) -> std::result::Result<ApiCaller, Reply> {
-    match resolve_api_caller(db, proc_token, instance_id, key, guest) {
+    match crate::tenancy::resolve_api_caller_checked(
+        db,
+        proc_token,
+        instance_id,
+        key,
+        guest,
+        expected_uid,
+    ) {
         Ok(Some(c)) => Ok(c),
         Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
         Err(r) => Err(r),
@@ -1167,6 +1188,10 @@ pub async fn handle_top_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let url = req.url()?;
     let https = url.scheme() == "https";
@@ -1500,6 +1525,7 @@ pub async fn handle_top_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -1525,7 +1551,12 @@ pub async fn handle_top_route(
         (Method::Delete, ["oidc", "links", link_id]) => {
             let link_id = (*link_id).to_owned();
             let reply = api::run(state, move |db| {
-                let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref()) {
+                let uid = match interactive_link_uid_checked(
+                    db,
+                    proc_token.as_deref(),
+                    key.as_deref(),
+                    expected_uid,
+                ) {
                     Ok(uid) => uid,
                     Err(r) => return r,
                 };
@@ -1549,7 +1580,12 @@ pub async fn handle_top_route(
                 let token = proc_token.clone();
                 if let Err(reply) = crate::db::transact(state, move |db| {
                     (
-                        interactive_link_uid(db, token.as_deref(), cookie.as_deref()),
+                        interactive_link_uid_checked(
+                            db,
+                            token.as_deref(),
+                            cookie.as_deref(),
+                            expected_uid,
+                        ),
                         false,
                     )
                 })? {
@@ -1724,8 +1760,12 @@ pub async fn handle_top_route(
 
                     // Mode A: Link this verified OIDC subject to the currently signed-in global user!
                     if body.link_to_current_user {
-                        let uid = match interactive_link_uid(db, proc_token.as_deref(), key.as_deref())
-                        {
+                        let uid = match interactive_link_uid_checked(
+                            db,
+                            proc_token.as_deref(),
+                            key.as_deref(),
+                            expected_uid,
+                        ) {
                             Ok(uid) => uid,
                             Err(r) => return r,
                         };
@@ -2656,6 +2696,10 @@ pub async fn handle_org_route(
     key: Option<String>,
     guest: Option<String>,
 ) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
     let method = req.method();
     let url = req.url()?;
     let org_slug_owned = org_slug.to_owned();
@@ -2665,7 +2709,7 @@ pub async fn handle_org_route(
         // Service Accounts CRUD
         // -------------------------------------------------------------------
         (Method::Get, ["service-accounts"]) => api::run(state, move |db| {
-            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
@@ -2699,7 +2743,7 @@ pub async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid description", 400)));
             }
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -2759,7 +2803,7 @@ pub async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid patch service account request", 400)));
             };
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -2843,7 +2887,7 @@ pub async fn handle_org_route(
         (Method::Delete, ["service-accounts", sa_slug]) => {
             let sa_slug = (*sa_slug).to_owned();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -2893,7 +2937,7 @@ pub async fn handle_org_route(
         (Method::Get, ["service-accounts", sa_slug, "keys"]) => {
             let sa_slug = (*sa_slug).to_owned();
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -2928,6 +2972,7 @@ pub async fn handle_org_route(
                     instance_id.as_deref(),
                     key.as_deref(),
                     guest.as_deref(),
+                    expected_uid,
                 ) {
                     Ok(c) => c,
                     Err(r) => return r,
@@ -3017,7 +3062,7 @@ pub async fn handle_org_route(
             let sa_slug = (*sa_slug).to_owned();
             let kid = (*kid).to_owned();
             let (reply, revoke_plan) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -3094,12 +3139,13 @@ pub async fn handle_org_route(
                 let key_c = key.clone();
                 let guest_c = guest.clone();
                 crate::db::transact(state, move |db| {
-                    let info = resolve_api_caller(
+                    let info = resolve_api_caller_checked(
                         db,
                         Some(&raw_tok_c),
                         inst_c.as_deref(),
                         key_c.as_deref(),
                         guest_c.as_deref(),
+                        expected_uid,
                     )
                     .ok()
                     .flatten()
@@ -3126,7 +3172,7 @@ pub async fn handle_org_route(
                 None => (None, None),
             };
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3191,7 +3237,7 @@ pub async fn handle_org_route(
         (Method::Get, ["service-accounts", sa_slug, "workload-identities"]) => {
             let sa_slug = (*sa_slug).to_owned();
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3221,7 +3267,7 @@ pub async fn handle_org_route(
                 Err(r) => return Ok(Some(r)),
             };
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3292,7 +3338,7 @@ pub async fn handle_org_route(
             let sa_slug = (*sa_slug).to_owned();
             let wi_id = (*wi_id).to_owned();
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3319,7 +3365,7 @@ pub async fn handle_org_route(
         // Org Security Policy (`disable_sa_key_creation`, `sso_only`)
         // -------------------------------------------------------------------
         (Method::Get, ["security-policy"]) => api::run(state, move |db| {
-            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
@@ -3337,7 +3383,7 @@ pub async fn handle_org_route(
                 return Ok(Some(Reply::error("Invalid org security policy request", 400)));
             };
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
@@ -3400,7 +3446,7 @@ pub async fn handle_org_route(
         // Org Custom OIDC Identity Providers (Layer 2)
         // -------------------------------------------------------------------
         (Method::Get, ["oidc", "providers"]) => api::run(state, move |db| {
-            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+            let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                 Ok(c) => c,
                 Err(r) => return r,
             };
@@ -3425,7 +3471,7 @@ pub async fn handle_org_route(
                 Err(r) => return Ok(Some(r)),
             };
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -3503,7 +3549,7 @@ pub async fn handle_org_route(
                 Err(r) => return Ok(Some(r)),
             };
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -3567,7 +3613,7 @@ pub async fn handle_org_route(
         (Method::Delete, ["oidc", "providers", prov_slug]) => {
             let prov_slug = (*prov_slug).to_owned();
             let (reply, drain_tenant) = crate::db::transact(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return ((r, None), false),
                 };
@@ -3631,7 +3677,7 @@ pub async fn handle_org_route(
                 .unwrap_or(AUDIT_DEFAULT_LIMIT);
             let action_filter = query_param(&url, "action");
             api::run(state, move |db| {
-                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref()) {
+                let caller = match require_caller(db, proc_token.as_deref(), instance_id.as_deref(), key.as_deref(), guest.as_deref(), expected_uid) {
                     Ok(c) => c,
                     Err(r) => return r,
                 };
