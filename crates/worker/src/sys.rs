@@ -2086,7 +2086,7 @@ mod tests {
         );
         // Authorize on primary, then execute on an isolated secondary DO DB.
         let grant = crate::tenancy::authorize_sysroot(
-            &mut db,
+            &db,
             sr_id,
             None,
             None,
@@ -2518,7 +2518,7 @@ mod tests {
         );
         assert_eq!(
             crate::tenancy::authorize_sysroot(
-                &mut db,
+                &db,
                 "sr:personal-801:default:data",
                 None,
                 None,

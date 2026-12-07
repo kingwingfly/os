@@ -962,9 +962,10 @@ pub(crate) fn validate_publisher_key_rewraps(
                 400,
             ));
         }
-        let owner_id = match item.owner_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(oid) => {
-                if !valid_org_id_ref(oid) {
+        let owner_id = match item.owner_id.as_deref() {
+            Some(raw) => {
+                let oid = raw.trim();
+                if oid.is_empty() || !valid_org_id_ref(oid) {
                     return Err(Reply::error("Invalid owner_id in publisher_key_rewraps", 400));
                 }
                 oid.to_owned()
@@ -3783,6 +3784,24 @@ mod tests {
         );
         assert_eq!(deny_rewrap.err().unwrap().status, 403);
         db.run("DELETE FROM iam_deny_policies WHERE id = 'deny-alice-owner'", vec![]);
+
+        // H14: Explicit blank `owner_id` fails closed with 400 rather than falling back to wrap JSON.
+        let blank_owner = validate_publisher_key_rewraps(
+            &db,
+            901,
+            None,
+            std::slice::from_ref(&alice_kem_kid),
+            &"b".repeat(96),
+            &[(alice_dsa_kid.clone(), alice_dsa_pk)],
+            &[PublisherKeyRewrapItem {
+                owner_id: Some("   ".into()),
+                publisher_key_id: key_id.into(),
+                key_version: 2,
+                new_key_version: 3,
+                wraps: vec![w_alice_2.clone()],
+            }],
+        );
+        assert_eq!(blank_owner.err().unwrap().status, 400);
 
         // H7: Total wrap cap (MAX_PUBLISHER_REWRAP_TOTAL_WRAPS = 512) rejects inflated batches with 400.
         let oversized_items: Vec<PublisherKeyRewrapItem> = (0..3)

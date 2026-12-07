@@ -4113,7 +4113,6 @@ mod security_tests {
             ttl_secs: None,
         };
         let validated = validate_create_sa_key_req(&valid_req, now)
-            .ok()
             .expect("valid RFC 9964 SA key");
         assert_eq!(validated.kid, kp.public_jwk.kid);
         assert_eq!(validated.label.as_deref(), Some("deploy-bot"));

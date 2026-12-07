@@ -2316,7 +2316,7 @@ pub(crate) fn clamp_derived_expires(
 }
 
 /// Request header binding a mutation or authenticated read to an expected account UID (`B3`/`H11`).
-pub(crate) const HDR_EXPECTED_UID: &str = "X-OS-Expected-Uid";
+pub(crate) use crate::auth::HDR_EXPECTED_UID;
 
 /// Parse optional `X-OS-Expected-Uid` header: canonical base-10 `u32` (`"0"` or no leading zeros),
 /// rejecting present empty or malformed values with HTTP `400`.
@@ -2326,24 +2326,11 @@ pub(crate) fn parse_expected_uid_header(
     let Some(value) = raw else {
         return Ok(None);
     };
-    if value.is_empty()
-        || !value.bytes().all(|b| b.is_ascii_digit())
-        || (value.len() > 1 && value.starts_with('0'))
-    {
-        return Err((
-            400,
-            "invalid_expected_uid",
-            "Invalid X-OS-Expected-Uid header",
-        ));
-    }
-    let parsed = value.parse::<u32>().map_err(|_| {
-        (
-            400,
-            "invalid_expected_uid",
-            "Invalid X-OS-Expected-Uid header",
-        )
-    })?;
-    Ok(Some(parsed))
+    crate::auth::parse_canonical_uid(value).map(Some).ok_or((
+        400,
+        "invalid_expected_uid",
+        "Invalid X-OS-Expected-Uid header",
+    ))
 }
 
 /// Reject with HTTP `409 cloud_session_changed` when `expected` is `Some(uid)` and `uid != actual`.

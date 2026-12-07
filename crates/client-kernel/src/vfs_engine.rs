@@ -10324,6 +10324,7 @@ impl Kernel {
         rt.cloud_mount.current_fs_session()
     }
 
+    #[allow(clippy::type_complexity)]
     fn resolve_process_server_fd_target(
         &self,
         pid: u32,

@@ -8122,7 +8122,6 @@ mod security_tests {
         // Deleting and recreating the same named `cloudfs` claim monotonically bumps `claim_generation` (`1 -> 2`).
         let nfs_sr = get_sysroot_by_id(&db, "sr:team-a:default:nfs").expect("nfs sysroot");
         let del_plan = begin_sysroot_delete(&mut db, &nfs_sr, "user:502")
-            .ok()
             .expect("begin delete");
         finish_sysroot_delete(&mut db, &del_plan);
         assert!(crate::cloudfs_claims::lookup_active_claim(&db, "sr:team-a:default:nfs").is_none());
