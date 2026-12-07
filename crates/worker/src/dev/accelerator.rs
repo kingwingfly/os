@@ -439,9 +439,7 @@ pub fn ioctl(
             let control: protocol::Control = decode(arg)?;
             let task = if op == protocol::ATTACH {
                 let task = db.device_task(&control.id).ok_or(Errno::ENOENT)?;
-                if task.device != request.device.name
-                    || (task.owner != process.cred.id && process.cred.id != 0)
-                {
+                if task.device != request.device.name || task.owner != process.cred.id {
                     return Err(Errno::EPERM.into());
                 }
                 if task.detached == 0

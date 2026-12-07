@@ -3099,6 +3099,7 @@ dependencies = [
  "os-vfs",
  "pqc-auth",
  "pqc-common",
+ "pqc-verify",
  "regex",
  "serde",
  "serde_json",

@@ -264,6 +264,8 @@ pub fn create(sql: &SqlStorage) -> Result<()> {
     crate::cloudfs::schema(sql)?;
     crate::system::schema(sql)?;
     crate::tenancy::schema(sql)?;
+    crate::tenancy::org_invites::schema(sql)?;
+    crate::tenancy::publisher_keys::schema(sql)?;
     crate::iam::schema(sql)?;
     crate::identity::schema(sql)?;
     crate::ws_channels::schema(sql)?;
@@ -654,6 +656,8 @@ impl Db {
             SCHEMA,
             crate::cloudfs::SCHEMA,
             crate::tenancy::SCHEMA,
+            crate::tenancy::org_invites::SCHEMA,
+            crate::tenancy::publisher_keys::SCHEMA,
             crate::iam::SCHEMA,
             crate::identity::SCHEMA,
         ]);
@@ -2056,7 +2060,7 @@ impl Store for Db {
             ],
         );
         if new_account {
-            crate::tenancy::add_default_org_member(self, user.id);
+            crate::tenancy::provision_personal_workspace(self, user.id, name);
         }
     }
     fn delete_user(&mut self, name: &str) {

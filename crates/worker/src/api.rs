@@ -55,7 +55,7 @@ impl Reply {
         self
     }
     /// Keep the writes of an error reply, such as a cleanup.
-    fn keep(mut self) -> Self {
+    pub(crate) fn keep(mut self) -> Self {
         self.commit = true;
         self
     }
@@ -172,9 +172,11 @@ fn in_srv(path: &str) -> bool {
     path == "/srv" || path.starts_with("/srv/")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_path(
     db: &mut Db,
     path: &str,
+    sysroot_id: Option<&str>,
     token: Option<&str>,
     instance: Option<&str>,
     key: Option<&str>,
@@ -205,9 +207,15 @@ fn read_path(
             .map_or_else(|| auth::identity_of(db, key, guest), |c| c.identity());
         (row, who)
     } else {
+        let Some(explicit_sr) = sysroot_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != abi::sysroot::DEFAULT_SYSROOT_ID)
+        else {
+            return errno_reply(&abi::Errno::EACCES.into());
+        };
         let grant = match crate::tenancy::authorize_sysroot(
             db,
-            abi::sysroot::DEFAULT_SYSROOT_ID,
+            explicit_sr,
             token,
             instance,
             key,
@@ -1133,10 +1141,12 @@ pub async fn handle(req: &mut Request, env: &Env, state: &State) -> Result<Reply
             let guest = auth::guest_key(req);
             let proc_token = req.headers().get("X-Process-Token")?;
             let instance_id = req.headers().get("X-OS-Instance")?;
+            let sysroot_id = req.headers().get("X-OS-Sysroot")?;
             run(state, move |db| {
                 read_path(
                     db,
                     &path,
+                    sysroot_id.as_deref(),
                     proc_token.as_deref(),
                     instance_id.as_deref(),
                     key.as_deref(),
@@ -2104,198 +2114,114 @@ pub(crate) fn cloud_auth_login_db(
         return consume_challenge_on_error(db, &body, Reply::error("Invalid login request", 400));
     };
     let now = auth::now();
-    let who = auth::identity(db, key);
-    let prev_sess = key.and_then(|k| db.session(k));
-    let mut consumed_sudo_challenge = false;
 
+    // Phase 2 (#133): cross-account `login.sudo` and `uid == 0` `login.switch` impersonation
+    // bypasses are removed. All cloud accounts are equal peers; switching to any account requires
+    // verifying that target account's own single-use PQC ML-DSA-87 login challenge.
     if login.sudo {
-        let has_ch = login.challenge_id.as_deref().is_some_and(|s| !s.is_empty());
-        let has_sig = login.signature_b64.as_deref().is_some_and(|s| !s.is_empty());
-        if has_ch || has_sig {
-            if !has_ch || !has_sig {
-                return consume_challenge_on_error(
-                    db,
-                    &body,
-                    Reply::error(
-                        "challenge_id and signature_b64 are required for sudo reauthentication",
-                        400,
-                    ),
-                );
-            }
-            let sudo_res = cloud_auth_sudo_db(
-                db,
-                key,
-                origin,
-                json!({
-                    "challenge_id": login.challenge_id.as_deref().unwrap_or_default(),
-                    "signature_b64": login.signature_b64.as_deref().unwrap_or_default(),
-                }),
-            );
-            if sudo_res.status != 200 {
-                return sudo_res;
-            }
-            consumed_sudo_challenge = true;
-        } else if let Err(message) = auth::elevated(db, key, true) {
-            return denied(&message, &who);
-        }
+        return consume_challenge_on_error(
+            db,
+            &body,
+            Reply::error(
+                "Cross-account sudo login is disabled; use POST /api/cloud-auth/sudo for self step-up reauthentication",
+                403,
+            ),
+        );
     }
 
-    let bypass_challenge = login.sudo || (login.switch && who.id == 0);
-    if !bypass_challenge {
-        let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
-            return Reply::error("challenge_id is required", 400);
-        };
-        let Some(sig_b64) = login.signature_b64.as_deref().filter(|s| !s.is_empty()) else {
-            return consume_challenge_on_error(
-                db,
-                &body,
-                Reply::error("signature_b64 is required", 400),
-            );
-        };
-        // Atomically consume single-use challenge FIRST; always `.keep()` after consuming
-        // so failed signature / origin / lock checks cannot allow challenge replay.
-        // Normalize ALL unauthenticated verification failures to identical 401 message (M8).
-        let Some(ch) = db.consume_auth_challenge(ch_id, now) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if ch.expires_at <= now
-            || ch.username != login.username
-            || ch.purpose != "login"
-            || ch.origin != origin
-        {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(sig_b64) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
-        else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        let Some(user) = db.user(&login.username) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if user.locked {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        let Some(pqc) = db.user_pqc_keys(user.id) else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if pqc.keyless || pqc.user_id != ch.user_id {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        let Some(auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        let Ok(auth_pk) =
-            auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
-        else {
-            // Never distinguish corrupt stored verification key before proof succeeds (M8).
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        };
-        if !pqc_auth::verify_login_challenge(
-            &auth_pk,
-            origin,
-            &pqc.user_id,
-            &ch.challenge_id,
-            &nonce_bytes,
-            &sig_bytes,
-        ) {
-            return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
-        }
-        if user.id == 0 && crate::tenancy::break_glass_disabled(db) {
+    let Some(ch_id) = login.challenge_id.as_deref().filter(|s| !s.is_empty()) else {
+        if login.switch {
             return Reply::error(
-                "Break-glass root cloud sign-in is disabled; sign in with an organization account",
+                "Cross-account switch requires the target account's PQC login challenge",
+                403,
+            );
+        }
+        return Reply::error("challenge_id is required", 400);
+    };
+    let Some(sig_b64) = login.signature_b64.as_deref().filter(|s| !s.is_empty()) else {
+        let err = if login.switch {
+            Reply::error(
+                "Cross-account switch requires the target account's PQC login signature",
                 403,
             )
-            .keep();
-        }
-        let pw_wrapped_keys = match open_wrapped_slot(
-            session_secret,
-            &pqc.user_id,
-            pqc_auth::SLOT_PASSWORD,
-            pqc.pw_wrapped_at_rest.as_deref(),
-        ) {
-            Ok(w) => w,
-            Err(r) => return r.keep(),
-        };
-        let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
-            return storage_integrity_error("missing persisted recovery_salt_b64").keep();
-        };
-        // NEVER reuse an OIDC or unattributed legacy session cookie on PQC password login:
-        // always revoke it and mint a brand-new PQC session so OIDC bearers cannot be relabeled
-        // as PQC to survive provider revocation! Report `session_preserved` accurately.
-        let can_reuse_pqc = key.is_some_and(|k| db.session_is_pqc_reusable(k));
-        let (mut reply_body, token, session_preserved) = if can_reuse_pqc {
-            let (body, tok) = auth::renew_or_issue(db, existing_token, key, user.id);
-            let preserved = existing_token.is_some_and(|prev| prev == tok);
-            (body, tok, preserved)
         } else {
-            let (body, tok) = auth::issue(db, key, user.id);
-            (body, tok, false)
+            Reply::error("signature_b64 is required", 400)
         };
-        record_pqc_session_meta(db, &token);
-        // Do NOT auto-mint a server unlock_share during login (H6).
-        if let Some(obj) = reply_body.as_object_mut() {
-            obj.insert("signed_in".into(), json!(true));
-            obj.insert("session_preserved".into(), json!(session_preserved));
-            obj.insert("cloud_user".into(), json!(login.username));
-            obj.insert("user_id".into(), json!(pqc.user_id));
-            obj.insert("key_version".into(), json!(pqc.key_version));
-            obj.insert("keyless".into(), json!(false));
-            obj.insert("ml_kem_1024_pk_b64".into(), json!(pqc.ml_kem_1024_pk_b64));
-            obj.insert("ml_dsa_87_pk_b64".into(), json!(pqc.ml_dsa_87_pk_b64));
-            obj.insert("pw_wrapped_keys".into(), json!(pw_wrapped_keys));
-            obj.insert("recovery_salt_b64".into(), json!(recovery_salt_b64));
-        }
-        return Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL));
-    }
-
-    // Elevated sudo or privileged root switch path (M1): if a `challenge_id` was submitted
-    // on the root switch bypass path (and not already consumed by sudo above), ALWAYS burn it
-    // persistently so submitted signed challenges can never remain valid until expiry.
-    let mut consumed_bypass_challenge = consumed_sudo_challenge;
-    if !consumed_sudo_challenge
-        && let Some(ch_id) = login
-            .challenge_id
-            .as_deref()
-            .filter(|s| !s.is_empty() && s.len() <= 96)
-        && db.consume_auth_challenge(ch_id, now).is_some()
+        return consume_challenge_on_error(db, &body, err);
+    };
+    // Atomically consume single-use challenge FIRST; always `.keep()` after consuming
+    // so failed signature / origin / lock checks cannot allow challenge replay.
+    // Normalize ALL unauthenticated verification failures to identical 401 message (M8).
+    let Some(ch) = db.consume_auth_challenge(ch_id, now) else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    if ch.expires_at <= now
+        || ch.username != login.username
+        || ch.purpose != "login"
+        || ch.origin != origin
     {
-        consumed_bypass_challenge = true;
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     }
-
-    // If any challenge was consumed above, persist its consumption independently of switch
-    // failure while reverting any temporary sudo_until bump (M1).
-    let fail_switch = |db: &mut Db, msg: &str, status: u16| -> Reply {
-        if consumed_sudo_challenge {
-            if let (Some(k), Some(prev)) = (key, &prev_sess) {
-                db.set_session(k, prev);
-            }
-            Reply::error(msg, status).keep()
-        } else if consumed_bypass_challenge {
-            Reply::error(msg, status).keep()
-        } else {
-            Reply::error(msg, status)
-        }
+    let Ok(sig_bytes) = auth::decode_ml_dsa_sig_b64(sig_b64) else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    let Ok(nonce_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&ch.nonce_b64)
+    else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     };
     let Some(user) = db.user(&login.username) else {
-        return fail_switch(db, "Account does not exist", 404);
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     };
     if user.locked {
-        return fail_switch(
-            db,
-            "Account is locked; use usermod -U to unlock it first",
-            403,
-        );
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
     }
-    if user.id == 0 && !login.sudo && crate::tenancy::break_glass_disabled(db) {
-        return fail_switch(
-            db,
+    let Some(pqc) = db.user_pqc_keys(user.id) else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    if pqc.keyless || pqc.user_id != ch.user_id {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    }
+    let Some(auth_pk_b64) = pqc.auth_pk_b64.as_deref() else {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    let Ok(auth_pk) =
+        auth::decode_b64url_exact::<{ pqc_auth::ML_DSA_87_PUBLIC_KEY_LEN }>(auth_pk_b64, "auth_pk")
+    else {
+        // Never distinguish corrupt stored verification key before proof succeeds (M8).
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    };
+    if !pqc_auth::verify_login_challenge(
+        &auth_pk,
+        origin,
+        &pqc.user_id,
+        &ch.challenge_id,
+        &nonce_bytes,
+        &sig_bytes,
+    ) {
+        return Reply::error(AUTH_LOGIN_FAILED_MSG, 401).keep();
+    }
+    if user.id == 0 && crate::tenancy::break_glass_disabled(db) {
+        return Reply::error(
             "Break-glass root cloud sign-in is disabled; sign in with an organization account",
             403,
-        );
+        )
+        .keep();
     }
+    let pw_wrapped_keys = match open_wrapped_slot(
+        session_secret,
+        &pqc.user_id,
+        pqc_auth::SLOT_PASSWORD,
+        pqc.pw_wrapped_at_rest.as_deref(),
+    ) {
+        Ok(w) => w,
+        Err(r) => return r.keep(),
+    };
+    let Some(recovery_salt_b64) = effective_recovery_salt_b64(&pqc) else {
+        return storage_integrity_error("missing persisted recovery_salt_b64").keep();
+    };
+    // NEVER reuse an OIDC or unattributed legacy session cookie on PQC password login:
+    // always revoke it and mint a brand-new PQC session so OIDC bearers cannot be relabeled
+    // as PQC to survive provider revocation! Report `session_preserved` accurately.
     let can_reuse_pqc = key.is_some_and(|k| db.session_is_pqc_reusable(k));
     let (mut reply_body, token, session_preserved) = if can_reuse_pqc {
         let (body, tok) = auth::renew_or_issue(db, existing_token, key, user.id);
@@ -2306,21 +2232,18 @@ pub(crate) fn cloud_auth_login_db(
         (body, tok, false)
     };
     record_pqc_session_meta(db, &token);
-    // Do NOT auto-mint a server unlock_share during login/switch (H6).
-    let pqc = (!is_guest_id(user.id)).then(|| ensure_user_pqc_row(db, user.id));
+    // Do NOT auto-mint a server unlock_share during login (H6).
     if let Some(obj) = reply_body.as_object_mut() {
         obj.insert("signed_in".into(), json!(true));
         obj.insert("session_preserved".into(), json!(session_preserved));
         obj.insert("cloud_user".into(), json!(login.username));
-        if let Some(k) = pqc {
-            let rec_salt = effective_recovery_salt_b64(&k);
-            obj.insert("user_id".into(), json!(k.user_id));
-            obj.insert("key_version".into(), json!(k.key_version));
-            obj.insert("keyless".into(), json!(k.keyless));
-            obj.insert("ml_kem_1024_pk_b64".into(), json!(k.ml_kem_1024_pk_b64));
-            obj.insert("ml_dsa_87_pk_b64".into(), json!(k.ml_dsa_87_pk_b64));
-            obj.insert("recovery_salt_b64".into(), json!(rec_salt));
-        }
+        obj.insert("user_id".into(), json!(pqc.user_id));
+        obj.insert("key_version".into(), json!(pqc.key_version));
+        obj.insert("keyless".into(), json!(false));
+        obj.insert("ml_kem_1024_pk_b64".into(), json!(pqc.ml_kem_1024_pk_b64));
+        obj.insert("ml_dsa_87_pk_b64".into(), json!(pqc.ml_dsa_87_pk_b64));
+        obj.insert("pw_wrapped_keys".into(), json!(pw_wrapped_keys));
+        obj.insert("recovery_salt_b64".into(), json!(recovery_salt_b64));
     }
     Reply::ok(reply_body).cookie(auth::cookie(https, &token, auth::TTL))
 }
@@ -4066,14 +3989,26 @@ fn assemble_rotation_volumes_response(
             };
             // Reuse canonical member/granter filtering helper so revoked granters are NEVER
             // labeled `active: true`.
-            let filtered =
+            let mut filtered =
                 crate::pack_gateway::filter_revoked_member_keys(dir, &vol.revoked_kids);
+            let other_wrap_kids: HashSet<&str> = vol
+                .other_active_wrap_kids
+                .iter()
+                .map(String::as_str)
+                .collect();
+            // Phase 2 (#133): approved-only rotation recipients. Never emit IAM-allowed org
+            // members who do not already hold an active non-revoked wrap (or pending handoff wrap).
+            let wrap_recipient_kids: HashSet<&str> = vol
+                .wraps
+                .iter()
+                .map(|w| w.recipient_kid_hex.as_str())
+                .collect();
+            filtered.members.retain(|m| {
+                (m.principal_kind == "user" && m.uid == uid)
+                    || other_wrap_kids.contains(m.kem_kid_hex.as_str())
+                    || wrap_recipient_kids.contains(m.kem_kid_hex.as_str())
+            });
             if !is_personal && !vol.sole_owner {
-                let other_wrap_kids: HashSet<&str> = vol
-                    .other_active_wrap_kids
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
                 let has_other_active_writer = filtered.members.iter().any(|m| {
                     let is_self = m.principal_kind == "user" && m.uid == uid;
                     if is_self || !other_wrap_kids.contains(m.kem_kid_hex.as_str()) {
@@ -4102,6 +4037,7 @@ fn assemble_rotation_volumes_response(
                 "meta": vol.meta,
                 "wraps": vol.wraps,
                 "sealed_keyring_b64": vol.sealed_keyring_b64,
+                "other_active_wrap_kids": vol.other_active_wrap_kids,
                 "members": filtered.members,
                 "granters": filtered.granters,
             }));
@@ -4618,11 +4554,13 @@ pub(crate) fn cloud_auth_sudo_db(
     if let Err(r) = reject_raw_password_field(&body) {
         return consume_challenge_on_error(db, &body, r);
     }
-    if !db.can_sudo(&who) {
+    // Phase 2 (#133): `pqcSudo` is self step-up reauthentication for ANY authenticated,
+    // unlocked, non-guest PQC cloud user (sets own `sessions.sudo_until`; no wheel/root elevation).
+    if db.user_by_id(who.id).is_none_or(|(_, u)| u.locked) {
         return consume_challenge_on_error(
             db,
             &body,
-            Reply::error("Current account is not in the wheel group", 403),
+            Reply::error("Account is locked or unavailable", 403),
         );
     }
     #[derive(Deserialize)]
@@ -4860,18 +4798,72 @@ mod path_read_tests {
     use abi::sysroot::{DEFAULT_ORG_ID, DEFAULT_SYSROOT_ID};
 
     #[test]
-    fn private_download_applies_default_mount_iam_sso_pins_and_posix_access() {
+    fn private_download_applies_explicit_mount_iam_sso_pins_and_posix_access() {
         let mut db = Db::test_authority();
         test_sql::user(&mut db, 0, "root");
+        let org_id = "org:acme";
+        let ns_id = "ns:acme:default";
+        let sr_id = "sr:acme:default:shared";
+        db.run(
+            "INSERT INTO orgs(id,slug,display_name,created_at,is_personal,owner_uid,discoverable) VALUES(?,'acme','Acme',0,0,0,0)",
+            vec![text(org_id)],
+        );
+        db.run(
+            "INSERT INTO org_members(org_id,uid,role,joined_at) VALUES(?,0,'owner',0)",
+            vec![text(org_id)],
+        );
+        db.run(
+            "INSERT INTO namespaces(id,org_id,slug,display_name,created_at) VALUES(?,?,'default','default',0)",
+            vec![text(ns_id), text(org_id)],
+        );
+        db.run(
+            "INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,do_name,created_by,created_at) VALUES(?,?,?,'shared','Shared','cloudfs',?,0,0)",
+            vec![
+                text(sr_id),
+                text(org_id),
+                text(ns_id),
+                text(&os_cloud_iam::tenancy::cloudfs_do_name(sr_id)),
+            ],
+        );
         let mut scope = abi::auth_v2::RemoteScope::full();
         test_sql::browser(&mut db, 0, &scope);
         db.set_node("/", &Node::directory(0, 0, 0o755));
         let file = db.create_file(1, 1, None, 0, "/private", None, auth::now());
         db.set_node("/private", &Node::file(0, 0, 0o600, file.clone(), 1));
+        // Missing sysroot header and retired DEFAULT_SYSROOT_ID must both fail closed (403).
+        assert_eq!(
+            read_path(
+                &mut db,
+                "/private",
+                None,
+                Some("secret"),
+                Some("inst"),
+                Some("sid"),
+                None,
+                None,
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            read_path(
+                &mut db,
+                "/private",
+                Some(DEFAULT_SYSROOT_ID),
+                Some("secret"),
+                Some("inst"),
+                Some("sid"),
+                None,
+                None,
+            )
+            .status,
+            403
+        );
         let read = |db: &mut Db| {
             read_path(
                 db,
                 "/private",
+                Some(sr_id),
                 Some("secret"),
                 Some("inst"),
                 Some("sid"),
@@ -4884,10 +4876,10 @@ mod path_read_tests {
         crate::tenancy::set_break_glass_disabled(&mut db, true);
         assert_eq!(read(&mut db), 403);
         crate::tenancy::set_break_glass_disabled(&mut db, false);
-        scope.org_id = Some(DEFAULT_ORG_ID.into());
+        scope.org_id = Some(org_id.into());
         crate::iam::stamp_epoch(&db, &mut scope).unwrap();
         test_sql::browser(&mut db, 0, &scope);
-        crate::iam::bump_policy_epoch(&mut db, DEFAULT_ORG_ID);
+        crate::iam::bump_policy_epoch(&mut db, org_id);
         assert_eq!(read(&mut db), 403);
         crate::iam::stamp_epoch(&db, &mut scope).unwrap();
         test_sql::browser(&mut db, 0, &scope);
@@ -4896,11 +4888,7 @@ mod path_read_tests {
                 json!([{"denied_principals":["allUsers"],"denied_permissions":permissions}]);
             db.run(
                 "INSERT OR REPLACE INTO iam_deny_policies VALUES('deny',?,?,'deny',?,0,0)",
-                vec![
-                    text(DEFAULT_ORG_ID),
-                    text(DEFAULT_SYSROOT_ID),
-                    text(&rules.to_string()),
-                ],
+                vec![text(org_id), text(sr_id), text(&rules.to_string())],
             );
         };
         deny(
@@ -4911,7 +4899,7 @@ mod path_read_tests {
         deny(&mut db, &["sysroot.roots.posix_root"]);
         assert_eq!(read(&mut db), 403);
         db.run("DELETE FROM iam_deny_policies", vec![]);
-        scope.sysroot_id = Some("sr:default:default:elsewhere".into());
+        scope.sysroot_id = Some("sr:acme:default:elsewhere".into());
         test_sql::browser(&mut db, 0, &scope);
         assert_eq!(read(&mut db), 403);
         scope.sysroot_id = None;
@@ -4919,12 +4907,17 @@ mod path_read_tests {
         db.run("UPDATE credentials SET cloud_access=0", vec![]);
         assert_eq!(read(&mut db), 403);
         test_sql::user(&mut db, 7, "reader");
+        db.run(
+            "INSERT INTO org_members(org_id,uid,role,joined_at) VALUES(?,7,'member',0)",
+            vec![text(org_id)],
+        );
+        crate::iam::stamp_epoch(&db, &mut scope).unwrap();
         test_sql::browser(&mut db, 7, &scope);
         db.set_node("/private", &Node::file(100007, 100007, 0o600, file, 1));
         assert_eq!(read(&mut db), 200);
         db.run(
             "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES(?,1,0)",
-            vec![text(DEFAULT_ORG_ID)],
+            vec![text(org_id)],
         );
         assert_eq!(read(&mut db), 403);
     }
@@ -4941,7 +4934,7 @@ mod path_read_tests {
         test_sql::browser(&mut db, 7, &scope);
         for cookie in [None, Some("sid")] {
             let read = |db: &mut Db, path| {
-                read_path(db, path, Some("secret"), Some("inst"), cookie, None, None).status
+                read_path(db, path, None, Some("secret"), Some("inst"), cookie, None, None).status
             };
             assert_eq!(read(&mut db, abi::accelerator::ARCHIVE), 200);
             assert_eq!(read(&mut db, abi::accelerator::MEDIA), 403);
@@ -4969,12 +4962,12 @@ mod path_read_tests {
         );
         for cookie in [None, Some("sid")] {
             assert_eq!(
-                read_path(&mut db, "/srv/slides", None, None, cookie, None, None).status,
+                read_path(&mut db, "/srv/slides", None, None, None, cookie, None, None).status,
                 200
             );
             for denied in ["/srv/out", "/srv/device", "/private"] {
                 assert_eq!(
-                    read_path(&mut db, denied, None, None, cookie, None, None).status,
+                    read_path(&mut db, denied, None, None, None, cookie, None, None).status,
                     403
                 );
             }
@@ -6412,9 +6405,9 @@ mod cloud_auth_pqc_tests {
 
         let pw1 = pqc_auth::derive_password_keys("m1-pw-1", &user_id, &enroll.kdf_params).unwrap();
 
-        // 1. M1: Valid sudo switch to missing or locked target MUST keep challenge consumed (`commit=true`)
-        //    and NOT leave `sudo_until` elevated on the caller's session!
-        for (target, expected_status) in [("no-such-user", 404u16), ("lockedtarget", 403u16)] {
+        // 1. Phase 2 (#133) + M1: cross-account `login.sudo` is disabled (403 for all targets)
+        //    and MUST keep any submitted challenge consumed (`commit=true`) without bumping `sudo_until`!
+        for target in ["no-such-user", "lockedtarget", "wheeluser"] {
             let ch = cloud_auth_challenge_db(
                 &mut db,
                 Some(&sess_key),
@@ -6449,7 +6442,7 @@ mod cloud_auth_pqc_tests {
                     "signature_b64": sig_b64,
                 }),
             );
-            assert_eq!(fail.status, expected_status);
+            assert_eq!(fail.status, 403);
             assert!(fail.commit, "consumed sudo challenge must be persisted on {target}");
             assert_eq!(db.session(&sess_key).unwrap().sudo_until, 0);
 
@@ -7064,7 +7057,8 @@ mod cloud_auth_pqc_tests {
         );
         assert_eq!(replay_after_sw.status, 401);
 
-        // Failed privileged root switch (missing target) with submitted `challenge_id` ALSO burns persistently!
+        // Failed root switch (without target's PQC signature) is rejected with 403 (Phase 2:
+        // no `uid == 0` impersonation bypass) and STILL burns any submitted `challenge_id` persistently!
         let (_, fresh_root_tok) = auth::issue(&mut db, None, 0);
         let fresh_root_sess = auth::token_hash(&fresh_root_tok);
         let ch_fail = cloud_auth_challenge_db(
@@ -7083,14 +7077,25 @@ mod cloud_auth_pqc_tests {
             SESSION_SECRET,
             true,
             json!({
-                "username": "missing-target-user",
+                "username": "aliceh2",
                 "switch": true,
                 "challenge_id": ch_fail_id,
             }),
         );
-        assert_eq!(sw_fail.status, 404);
+        assert_eq!(sw_fail.status, 403);
         assert!(sw_fail.commit, "burned challenge on failed root switch must commit");
         assert!(db.consume_auth_challenge(&ch_fail_id, auth::now()).is_none());
+        // Root switch with neither challenge_id nor signature_b64 is also 403.
+        let sw_no_ch = cloud_auth_login_db(
+            &mut db,
+            Some(&fresh_root_sess),
+            None,
+            ORIGIN,
+            SESSION_SECRET,
+            true,
+            json!({ "username": "aliceh2", "switch": true }),
+        );
+        assert_eq!(sw_no_ch.status, 403);
 
         // 4. M8: Synthetic login vs recovery challenges use distinct salts, and corrupt stored
         //    `auth_pk_b64` / `recovery_pk_b64` returns uniform 401 (NEVER 500) pre-proof!
@@ -7698,7 +7703,15 @@ mod cloud_auth_pqc_tests {
             });
         }
         db.run(
-            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:default', 10, 'owner', ?), ('org:default', 11, 'editor', ?), ('org:default', 12, 'viewer', ?)",
+            "INSERT INTO orgs(id, slug, display_name, created_at, is_personal, owner_uid, discoverable) VALUES('org:acme', 'acme', 'Acme', ?, 0, 10, 0)",
+            vec![crate::db::int(now)],
+        );
+        db.run(
+            "INSERT INTO namespaces(id, org_id, slug, display_name, created_at) VALUES('ns:acme:default', 'org:acme', 'default', 'default', ?)",
+            vec![crate::db::int(now)],
+        );
+        db.run(
+            "INSERT OR REPLACE INTO org_members(org_id, uid, role, joined_at) VALUES('org:acme', 10, 'owner', ?), ('org:acme', 11, 'editor', ?), ('org:acme', 12, 'viewer', ?)",
             vec![crate::db::int(now), crate::db::int(now), crate::db::int(now)],
         );
         let Ok(Some((uid, personal, kem_kid, tenants))) =
@@ -7709,7 +7722,9 @@ mod cloud_auth_pqc_tests {
         assert_eq!(uid, 10);
         assert_eq!(personal, "u10");
         assert!(tenants.contains(&"u10".to_string()));
-        assert!(tenants.contains(&"org-default".to_string()));
+        assert!(tenants.contains(&"org-personal-10".to_string()));
+        assert!(tenants.contains(&"org-acme".to_string()));
+        assert!(!tenants.contains(&"org-default".to_string()));
         assert!(!kem_kid.is_empty());
 
         let bob_pk = auth::decode_b64url_exact::<{ pqc_auth::ML_KEM_1024_PUBLIC_KEY_LEN }>(
@@ -7755,7 +7770,7 @@ mod cloud_auth_pqc_tests {
             vec![
                 ("u10".into(), vec![mk_info("home", true, vec![], vec![])]),
                 (
-                    "org-default".into(),
+                    "org-acme".into(),
                     vec![
                         mk_info("org-solo", true, vec![bob_kid.clone()], vec![]),
                         // Shared with active editor Bob -> omitted (Bob can recover).
@@ -7777,15 +7792,15 @@ mod cloud_auth_pqc_tests {
         assert_eq!(vols[0]["tenant"], json!("u10"));
         assert_eq!(vols[0]["volume_id"], json!("home"));
         assert_eq!(vols[0]["sealed_keyring_b64"], json!("Q09XSw"));
-        assert_eq!(vols[1]["tenant"], json!("org-default"));
+        assert_eq!(vols[1]["tenant"], json!("org-acme"));
         assert_eq!(vols[1]["volume_id"], json!("org-solo"));
         let org_members = vols[1]["members"].as_array().unwrap();
-        assert!(
-            !org_members
-                .iter()
-                .any(|m| m["kem_kid_hex"].as_str() == Some(bob_kid.as_str())),
-            "revoked member Bob must be filtered out of rotation-volumes members"
+        assert_eq!(
+            org_members.len(),
+            1,
+            "approved-only filter must exclude both revoked Bob and unapproved org member Carol"
         );
+        assert_eq!(org_members[0]["uid"], json!(10));
         let org_granters = vols[1]["granters"].as_array().unwrap();
         let bob_granter = org_granters
             .iter()
@@ -7796,8 +7811,19 @@ mod cloud_auth_pqc_tests {
             json!(false),
             "revoked granter Bob must NEVER be labeled active: true"
         );
-        assert_eq!(vols[2]["tenant"], json!("org-default"));
+        assert_eq!(vols[2]["tenant"], json!("org-acme"));
         assert_eq!(vols[2]["volume_id"], json!("org-viewer-only"));
+        let vo_members = vols[2]["members"].as_array().unwrap();
+        let vo_uids: Vec<u64> = vo_members
+            .iter()
+            .filter_map(|m| m["uid"].as_u64())
+            .collect();
+        assert_eq!(
+            vo_uids,
+            vec![10, 12],
+            "approved-only rotation MUST include self (Alice) + approved holder Carol, never unapproved editor Bob"
+        );
+        assert_eq!(vols[2]["other_active_wrap_kids"], json!([carol_kid]));
 
         // Viewer Carol cannot write org volumes, so org-viewer-only is excluded for Carol.
         let carol_reply = assemble_rotation_volumes_response(
@@ -7805,7 +7831,7 @@ mod cloud_auth_pqc_tests {
             12,
             "u12",
             vec![(
-                "org-default".into(),
+                "org-acme".into(),
                 vec![mk_info("org-viewer-only", true, vec![], vec![])],
             )],
         );
@@ -8988,5 +9014,88 @@ mod cloud_auth_pqc_tests {
             assert_eq!(r.body["cloud_user"], json!(allowed));
             assert!(db.user(allowed).is_some());
         }
+    }
+
+    #[test]
+    fn non_wheel_user_self_registration_personal_workspace_and_pqc_sudo_step_up() {
+        let mut db = setup_db();
+        let uid_str = auth::new_user_id();
+        let enroll = pqc_auth::generate_enrollment_with_params(
+            &uid_str,
+            "peer-password-1",
+            test_kdf([0xE1; 32]),
+        )
+        .unwrap();
+        let reg = cloud_auth_register_db_with_mode(
+            &mut db,
+            None,
+            SESSION_SECRET,
+            true,
+            RegistrationMode::Open,
+            json!({
+                "username": "peeruser",
+                "user_id": uid_str,
+                "kdf": enroll.kdf_params,
+                "recovery_salt_b64": enroll.recovery_salt_b64,
+                "auth_pk_b64": enroll.auth_pk_b64,
+                "recovery_pk_b64": enroll.recovery_pk_b64,
+                "ml_kem_1024_pk_b64": enroll.ml_kem_1024_pk_b64,
+                "ml_dsa_87_pk_b64": enroll.ml_dsa_87_pk_b64,
+                "pw_wrapped_keys": enroll.pw_wrapped_keys,
+                "recovery_wrapped_keys": enroll.recovery_wrapped_keys,
+            }),
+        );
+        assert_eq!(reg.status, 201);
+        let user = db.user("peeruser").unwrap();
+        // Zero org:default membership; isolated personal workspace only.
+        assert!(crate::tenancy::member_role(&db, abi::sysroot::DEFAULT_ORG_ID, user.id).is_none());
+        let personal_id = os_cloud_iam::tenancy::personal_org_id(user.id);
+        assert_eq!(
+            crate::tenancy::member_role(&db, &personal_id, user.id),
+            Some(abi::sysroot::OrgRole::Owner)
+        );
+        let (_, tok) = auth::issue(&mut db, None, user.id);
+        let sess_key = auth::token_hash(&tok);
+        let fake_secret = [0x55u8; 32];
+        let ch = cloud_auth_challenge_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            &fake_secret,
+            json!({ "purpose": "reauth", "action": "sudo" }),
+        );
+        assert_eq!(ch.status, 200);
+        let ch_id = ch.body["challenge_id"].as_str().unwrap().to_owned();
+        let nonce = URL_SAFE_NO_PAD
+            .decode(ch.body["nonce_b64"].as_str().unwrap())
+            .unwrap();
+        let pw = pqc_auth::derive_password_keys("peer-password-1", &uid_str, &enroll.kdf_params)
+            .unwrap();
+        let sig = pqc_auth::sign_reauth_challenge(
+            &pw.auth_sign_seed,
+            ORIGIN,
+            &uid_str,
+            "sudo",
+            &ch_id,
+            &nonce,
+            &pqc_auth::sha384(b""),
+        )
+        .unwrap();
+        let sudo = cloud_auth_sudo_db(
+            &mut db,
+            Some(&sess_key),
+            ORIGIN,
+            json!({
+                "challenge_id": ch_id,
+                "signature_b64": URL_SAFE_NO_PAD.encode(sig),
+            }),
+        );
+        assert_eq!(sudo.status, 200, "any non-wheel PQC user may step-up reauth");
+        assert_eq!(sudo.body["sudo_active"], json!(true));
+        let elevated_id = auth::elevated(&db, Some(&sess_key), true).unwrap();
+        assert_eq!(
+            elevated_id.id, user.id,
+            "self step-up reauth must NOT escalate to root (uid 0)"
+        );
     }
 }

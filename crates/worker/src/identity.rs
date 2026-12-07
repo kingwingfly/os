@@ -3771,9 +3771,21 @@ mod security_tests {
         assert!(crate::iam::caller_org_group_gids(&db, "org:default", 7)[0] > before[0]);
     }
 
+    fn seed_test_org_fixture(db: &mut Db) {
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id,slug,display_name,created_at) VALUES('org:default','default','Test Org',0)",
+            vec![],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO namespaces(id,org_id,slug,display_name,created_at) VALUES('ns:default:default','org:default','default','default',0)",
+            vec![],
+        );
+    }
+
     #[test]
     fn exchange_rechecks_live_key_account_and_policy_and_sa_revocation() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-ci','org:default','ci','ci',200001,0,0)",vec![]);
         db.run("INSERT INTO service_account_keys(kid,sa_id,org_id,algorithm,public_jwk,created_by,created_at,expires_at) VALUES('k','sa-ci','org:default','ML-DSA-87','{}',0,0,300)",vec![]);
         let sa = get_service_account_by_id(&db, "sa-ci").unwrap();
@@ -3853,6 +3865,7 @@ mod security_tests {
     #[test]
     fn replacing_org_idp_trust_material_rotates_id_and_invalidates_links_sessions_and_groups() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         db.run(
             "INSERT INTO org_security_policies(org_id,sso_only,updated_at) VALUES('org:default',1,0)",
             vec![],
@@ -4213,6 +4226,7 @@ mod security_tests {
 
         // 4. M7: PATCH /oidc/providers/:slug preserves valid static_jwks_json & custom audience while toggling allow_classical_rsa!
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let static_str = serde_json::to_string(&json!({
             "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": "k1", "pub": valid_pub}]
         }))
@@ -4290,6 +4304,7 @@ mod security_tests {
     #[test]
     fn oidc_trust_change_and_disable_immediately_revoke_browser_sessions_and_pat_access() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let static_str = serde_json::to_string(&json!({
             "keys": [{"kty": "AKP", "alg": "ML-DSA-87", "kid": kp.kid, "pub": kp.public_jwk.pub_b64}]
@@ -4464,6 +4479,7 @@ mod security_tests {
     #[test]
     fn high4_orphaned_keyless_oidc_sessions_revoked_and_legacy_malformed_jwks_can_be_disabled() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let now = auth::now();
 
@@ -4604,6 +4620,7 @@ mod security_tests {
         // 5. Provider deletion ALSO deletes orphaned keyless OIDC sessions on a clean store,
         //    and M6 scrubs malformed/private legacy `static_jwks_json` to NULL on disable!
         let mut clean_db = Db::test_authority();
+        seed_test_org_fixture(&mut clean_db);
         clean_db.set_group("deloidc", 44);
         clean_db.set_user(
             "deloidc",
@@ -4664,6 +4681,7 @@ mod security_tests {
     #[test]
     fn high4_m6_r4_vault_enrolled_and_multi_provider_revocation_and_disabled_jwks_scrub() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let kp = pqc_auth::generate_sa_keypair().unwrap();
         let now = auth::now();
 
@@ -4896,6 +4914,7 @@ mod security_tests {
         // clean store MUST ALSO cause unattributed legacy metadata-less cookies to fail closed on
         // `db.session()` while explicit PQC and live OIDC sessions remain valid!
         let mut upsert_db = Db::test_authority();
+        seed_test_org_fixture(&mut upsert_db);
         upsert_db.set_group("upsert_user", 52);
         upsert_db.set_user(
             "upsert_user",
@@ -4978,6 +4997,7 @@ mod security_tests {
     #[test]
     fn h3_oidc_group_sync_removal_and_provider_policy_change_enqueue_revocation() {
         let mut db = Db::test_authority();
+        seed_test_org_fixture(&mut db);
         let now = auth::now();
         crate::test_sql::user(&mut db, 3001, "owner_o");
         crate::test_sql::user(&mut db, 3002, "alice_o");

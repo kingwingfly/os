@@ -135,10 +135,11 @@ pub fn call(
 ) -> std::result::Result<Value, abi::Error> {
     use crate::db::JobColumn;
     use abi::{Call, Errno, Error};
-    // Its owner's, or root's, to see and signal.
+    let _ = process;
+    // Strictly owner-only: no `uid == 0` cross-tenant bypass.
     let theirs = |db: &Db, pid: &str| -> std::result::Result<Job, Error> {
         let job = db.job(pid).ok_or(Errno::ESRCH)?;
-        if job.owner != owner && process.cred.id != 0 {
+        if job.owner != owner {
             return Err(Errno::EPERM.into());
         }
         Ok(job)

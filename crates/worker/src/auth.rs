@@ -462,22 +462,29 @@ pub fn elevated_of(
 pub fn signed_in(c: &impl Store, key: Option<&str>) -> bool {
     live_session(c, key).is_some()
 }
+/// Whether the request's session has an active step-up reauthentication (`pqcSudo`) window.
+/// Never short-circuits on `uid == 0`.
+pub fn sudo_active(c: &impl Store, key: Option<&str>) -> bool {
+    live_session(c, key).is_some_and(|s| s.sudo_until > now())
+}
+/// Verify step-up reauthentication (`pqcSudo`) when `requested`.
+/// Never short-circuits on `uid == 0` and never escalates `wheel` to `Identity::root()` across tenants.
 pub fn elevated(
     c: &impl Store,
     key: Option<&str>,
     requested: bool,
 ) -> std::result::Result<Identity, String> {
     let who = identity(c, key);
-    if !requested || who.id == 0 {
+    if !requested {
         return Ok(who);
     }
-    if !c.can_sudo(&who) {
-        return Err("Current account is not in the wheel group".into());
+    if is_guest_id(who.id) || !signed_in(c, key) {
+        return Err("Sign in to Cloud first".into());
     }
-    if !live_session(c, key).is_some_and(|s| s.sudo_until > now()) {
+    if !sudo_active(c, key) {
         return Err("sudo requires reauthentication with your own password".into());
     }
-    Ok(Identity::root())
+    Ok(who)
 }
 pub fn cookie(https: bool, token: &str, age: u64) -> String {
     format!(
@@ -491,7 +498,7 @@ pub fn session_view(c: &impl Store, key: Option<&str>) -> Value {
         .user_by_id(who.id)
         .map(|(_, u)| u.home)
         .unwrap_or_else(|| "/".into());
-    json!({"writable":signed_in(c,key),"authenticated":signed_in(c,key),"username":c.username(who.id),"uid":who.id,"group":c.groupname(who.group),"groups":who.groups.iter().map(|g|c.groupname(*g)).collect::<Vec<_>>(),"home":home,"can_sudo":c.can_sudo(&who),"sudo_active":who.id==0||live_session(c,key).is_some_and(|s|s.sudo_until>now())})
+    json!({"writable":signed_in(c,key),"authenticated":signed_in(c,key),"username":c.username(who.id),"uid":who.id,"group":c.groupname(who.group),"groups":who.groups.iter().map(|g|c.groupname(*g)).collect::<Vec<_>>(),"home":home,"can_sudo":c.can_sudo(&who),"sudo_active":sudo_active(c,key)})
 }
 fn session_reply_body(c: &impl Store, uid: u32) -> Value {
     let (who, home) = match c.user_by_id(uid) {
@@ -1058,6 +1065,89 @@ mod tests {
             "extra": true,
         }))
         .is_err());
+    }
+
+    #[test]
+    fn elevated_and_session_view_have_no_root_shortcut_or_wheel_escalation() {
+        let mut store = MockStore::default();
+        store.set_group("root", 0);
+        store.set_group("wheel", 10);
+        store.set_group("alice", 1001);
+        store.set_user(
+            "root",
+            &User {
+                id: 0,
+                group: 0,
+                groups: BTreeSet::from([0]),
+                home: "/root".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        store.set_user(
+            "alice",
+            &User {
+                id: 1001,
+                group: 1001,
+                groups: BTreeSet::from([10, 1001]),
+                home: "/home/alice".into(),
+                locked: false,
+                salt: String::new(),
+                hash: String::new(),
+            },
+        );
+        store.set_session(
+            "root-sess",
+            &Session {
+                user: 0,
+                expires: now() + 3600,
+                sudo_until: 0,
+            },
+        );
+        store.set_session(
+            "alice-sess",
+            &Session {
+                user: 1001,
+                expires: now() + 3600,
+                sudo_until: 0,
+            },
+        );
+        // Root without active sudo_until must NOT bypass step-up reauth.
+        assert_eq!(
+            session_view(&store, Some("root-sess"))["sudo_active"],
+            json!(false)
+        );
+        assert!(elevated(&store, Some("root-sess"), true).is_err());
+        // With fresh sudo_until, root receives its own identity.
+        store.set_session(
+            "root-sess",
+            &Session {
+                user: 0,
+                expires: now() + 3600,
+                sudo_until: now() + 300,
+            },
+        );
+        assert_eq!(
+            session_view(&store, Some("root-sess"))["sudo_active"],
+            json!(true)
+        );
+        assert_eq!(elevated(&store, Some("root-sess"), true).unwrap().id, 0);
+
+        // Wheel member Alice with fresh sudo_until MUST stay uid 1001 (never Identity::root()!).
+        assert!(elevated(&store, Some("alice-sess"), true).is_err());
+        store.set_session(
+            "alice-sess",
+            &Session {
+                user: 1001,
+                expires: now() + 3600,
+                sudo_until: now() + 300,
+            },
+        );
+        let id = elevated(&store, Some("alice-sess"), true).unwrap();
+        assert_eq!(id.id, 1001, "pqcSudo must NEVER escalate wheel to uid 0");
+        assert!(store.can_sudo(&id));
+        assert!(!store.can_sudo(&Identity::guest()));
     }
 }
 

@@ -821,7 +821,7 @@ fn profile_access(db: &Db, org: &str, caller: &ApiCaller, target: u32, write: bo
     caller.sa_principal.is_none()
         && member_role(db, org, target).is_some()
         && db.user_by_id(target).is_some_and(|(_, u)| !u.locked)
-        && (!write || target == caller.uid || caller.uid == 0)
+        && (!write || target == caller.uid)
 }
 
 pub fn ensure_oslogin_profile(db: &mut Db, uid: u32) -> Option<OsLoginProfileRecord> {
@@ -2800,7 +2800,7 @@ pub async fn handle_org_route(
                 };
                 if !profile_access(db, &org.id, &caller, target_uid, true) {
                     return Reply::error(
-                        "Global profile update requires the member or platform administrator",
+                        "Global OS Login profile update is restricted to the member themselves",
                         403,
                     );
                 }
@@ -3018,6 +3018,16 @@ mod profile_tests {
         assert!(profile_access(&db, "org:a", &caller, 8, false));
         assert!(!profile_access(&db, "org:a", &caller, 8, true));
         assert!(profile_access(&db, "org:a", &caller, 7, true));
+        // Phase 2 (#133): `uid == 0` has NO cross-user write bypass on OS Login profiles.
+        let root_caller = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            scope: None,
+            cred: None,
+            session_key: None,
+        };
+        assert!(!profile_access(&db, "org:a", &root_caller, 8, true));
         db.run("UPDATE users SET locked=1 WHERE id=8", vec![]);
         assert!(!profile_access(&db, "org:a", &caller, 8, false));
     }
@@ -3050,6 +3060,14 @@ mod profile_tests {
         )
         .unwrap();
         let alice_kem = pqc_auth::volume_key_id_hex(&alice_pk);
+        db.run(
+            "INSERT OR IGNORE INTO orgs(id, slug, display_name, created_at) VALUES('org:default', 'default', 'Test Org', ?)",
+            vec![int(now)],
+        );
+        db.run(
+            "INSERT OR IGNORE INTO namespaces(id, org_id, slug, display_name, created_at) VALUES('ns:default:default', 'org:default', 'default', 'default', ?)",
+            vec![int(now)],
+        );
         db.run(
             "DELETE FROM org_members WHERE org_id = 'org:default' AND uid = 4002",
             vec![],

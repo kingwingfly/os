@@ -303,7 +303,7 @@ fn can_read_with(
     if !global_principal {
         return false;
     }
-    if caller_uid == owner_uid || caller_uid == 0 {
+    if caller_uid == owner_uid {
         return true;
     }
     if !is_guest_id(caller_uid) && is_writer(caller_uid) {
@@ -644,7 +644,6 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
             }
             if let Some(existing) = get_channel(db, &ch_name)
                 && existing.owner_uid != caller.uid
-                && caller.uid != 0
             {
                 let msg = format!("Channel '{ch_name}' is already owned by another account");
                 return (Err(Reply::error(&msg, 409)), false);
@@ -896,7 +895,7 @@ pub async fn handle(req: &mut Request, state: &State) -> Result<Response> {
                 let Some(ch) = get_channel(db, &name_q) else {
                     return (Err(Reply::error("Channel not found", 404)), false);
                 };
-                if caller.read_only || ch.owner_uid != caller.uid && caller.uid != 0 {
+                if caller.read_only || ch.owner_uid != caller.uid {
                     return (Err(Reply::error("Permission denied", 403)), false);
                 }
                 db.run("DELETE FROM ws_channel_writers WHERE channel = ?", vec![text(&name_q)]);
@@ -1191,7 +1190,7 @@ pub fn on_message(state: &State, ws: &WebSocket, raw: &str) {
             }
         }
         "close" => {
-            if !peer.is_owner && peer.uid != 0 {
+            if !peer.is_owner {
                 send_json(ws, &json!({ "event": "error", "error": "owner only" }));
                 return;
             }
@@ -1302,11 +1301,20 @@ mod tests {
             assert!(can_write_with(owner_uid, owner_uid, is_writer));
         }
 
-        // Root (uid 0) can read every channel, even private, without being owner or DB writer,
-        // while write permission still requires ownership or explicit writer grant.
-        for access in ["public", "authenticated", "private", "unknown"] {
-            assert!(can_read_with(owner_uid, access, 0, false, true, |_| false));
-        }
+        // Phase 2 (#133): Root (uid 0) is an equal peer with NO cross-tenant read bypass on
+        // private channels; it reads public/authenticated like any signed-in user unless owner/writer.
+        assert!(can_read_with(owner_uid, "public", 0, false, true, |_| false));
+        assert!(can_read_with(
+            owner_uid,
+            "authenticated",
+            0,
+            false,
+            true,
+            |_| false
+        ));
+        assert!(!can_read_with(owner_uid, "private", 0, false, true, |_| false));
+        assert!(!can_read_with(owner_uid, "unknown", 0, false, true, |_| false));
+        assert!(can_read_with(owner_uid, "private", 0, false, true, |u| u == 0));
         assert!(!can_write_with(owner_uid, 0, |_| false));
         assert!(can_write_with(owner_uid, 0, |u| u == 0));
 
@@ -1485,14 +1493,18 @@ mod credential_tests {
         let mut db = Db::test_authority();
         crate::test_sql::user(&mut db, 0, "root");
         crate::test_sql::enrolled_node(&mut db, 0);
-        db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-ci','org:default','ci','ci',200001,0,0)",vec![]);
+        db.run(
+            "INSERT INTO orgs(id,slug,display_name,created_at) VALUES('org:acme','acme','Acme',0)",
+            vec![],
+        );
+        db.run("INSERT INTO service_accounts(id,org_id,slug,display_name,posix_uid,created_by,created_at) VALUES('sa-ci','org:acme','ci','ci',200001,0,0)",vec![]);
         let mut scope = RemoteScope::full();
-        scope.org_id = Some("org:default".into());
+        scope.org_id = Some("org:acme".into());
         crate::iam::stamp_epoch(&db, &mut scope).unwrap();
-        let placement = json!({"kind":"service_account","instance_id":"inst","sa_id":"sa-ci","sa_principal":"serviceAccount:default:ci",
-                              "org_id":"org:default","cgroup":"/services/sa","scope":scope});
+        let placement = json!({"kind":"service_account","instance_id":"inst","sa_id":"sa-ci","sa_principal":"serviceAccount:acme:ci",
+                              "org_id":"org:acme","cgroup":"/services/sa","scope":scope});
         let now = auth::now();
-        db.run("INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,'sa.default',0,200001,200001,'[]',18,?,'line',?,?,1)",
+        db.run("INSERT INTO credentials(token,ns,pid,uid,gid,groups,umask,started,owner,expires,placement,cloud_access) VALUES(?,'sa.acme',0,200001,200001,'[]',18,?,'line',?,?,1)",
                vec![text(&auth::token_hash("sa-token")),int(now),int(now+60),text(&placement.to_string())]);
         for token in ["sa-token", "node-token"] {
             let c = crate::creds::resolve_service_cred(&db, token, false, "").unwrap();
