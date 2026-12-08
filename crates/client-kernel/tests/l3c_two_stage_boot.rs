@@ -2145,54 +2145,60 @@ fn b2_unsigned_boot_without_trust_fails_closed_into_recovery() {
     }
 }
 
+const L3C_TEST_SLH_SK_HEX: &str = "1635547392b1d0ef0e2d4c6b8aa9c8e70625446382a1c0dffe1d3c5b7a99b8d7f61534537291b0cfee0d2c4b6a89a8c7e60524436281a0bfdefd1c3b5a7998b7d6f51433527190afceed0c2b4a6988a7c6e504234261809fbeddfc1b3a5978970ba60f68a6b44ee491e7dded3de1eda5ac3d5a4851097cbccd8717961edffc8b";
+
+fn l3c_dual_trust(seed: &[u8; 32], min_release_seq: u64) -> (image::Trust, [u8; 128]) {
+    let slh_sk = image::unhex::<128>(L3C_TEST_SLH_SK_HEX).unwrap();
+    let pk = image::mldsa87_public_key_from_seed(seed);
+    let slh_pk = image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+    let mut trust = image::Trust {
+        epoch: 1,
+        min_release_seq,
+        ..image::Trust::default()
+    };
+    trust.add_release_key(&pk).unwrap();
+    trust.add_release_slh_key(&slh_pk).unwrap();
+    (trust, slh_sk)
+}
+
 #[test]
 fn b2_signed_kernel_descriptor_enforces_c2_binding_and_rejects_unsigned_alt_entry() {
     let (mut release, blobs) = synthetic_release();
     let release_seed = [0x77u8; 32];
-    let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-    let trust = image::Trust {
-        format: "os.trust".to_string(),
-        version: image::TRUST_VERSION,
-        epoch: 1,
-        min_release_seq: 0,
-        root_mldsa_keys: BTreeMap::new(),
-        root_slh_keys: BTreeMap::new(),
-        release_keys: BTreeMap::from([
-            image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
-        ]),
-        revoked: std::collections::BTreeSet::new(),
-    };
-    let kernel_wasm_sha = image::digest(b"signed-client-kernel-wasm-v3");
+    let (trust, slh_sk) = l3c_dual_trust(&release_seed, 0);
+    let kernel_wasm_sha = image::digest(b"signed-client-kernel-wasm-v4");
     let initramfs_raw = release.initramfs_raw.clone().unwrap();
     let initramfs_sha = image::digest(&initramfs_raw);
     let desc =
-        abi::boot::default_kernel_descriptor_with_digests("3.0.0", &kernel_wasm_sha, &initramfs_sha);
+        abi::boot::default_kernel_descriptor_with_digests("4.0.0", &kernel_wasm_sha, &initramfs_sha);
     let kernel_raw = serde_json::to_vec(&desc).unwrap();
     let kernel_desc_sha = image::digest(&kernel_raw);
     let kernel_sig = serde_json::to_vec(
-        &image::sign_mldsa87(
-            image::SIGNING_DOMAIN_KERNEL_V3,
+        &image::sign_dual_v4(
+            image::SIGNING_DOMAIN_KERNEL_V4,
             &kernel_raw,
             &release_seed,
+            &slh_sk,
         )
         .unwrap(),
     )
     .unwrap();
-    let initramfs_desc = abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &initramfs_sha);
+    let initramfs_desc = abi::boot::default_initramfs_descriptor_with_digest("4.0.0", &initramfs_sha);
     let initramfs_desc_raw = serde_json::to_vec(&initramfs_desc).unwrap();
     let initramfs_desc_sha = image::digest(&initramfs_desc_raw);
     let initramfs_sig = serde_json::to_vec(
-        &image::sign_mldsa87(
-            image::SIGNING_DOMAIN_KERNEL_V3,
+        &image::sign_dual_v4(
+            image::SIGNING_DOMAIN_KERNEL_V4,
             &initramfs_desc_raw,
             &release_seed,
+            &slh_sk,
         )
         .unwrap(),
     )
     .unwrap();
     let release_json = serde_json::json!({
         "format": "os.release",
-        "version": 3,
+        "version": image::RELEASE_VERSION,
         "release_seq": 1,
         "initramfs": initramfs_sha,
         "kernel_descriptor_sha384": kernel_desc_sha,
@@ -2201,10 +2207,11 @@ fn b2_signed_kernel_descriptor_enforces_c2_binding_and_rejects_unsigned_alt_entr
     });
     let release_bytes = serde_json::to_vec(&release_json).unwrap();
     let release_sig = serde_json::to_vec(
-        &image::sign_mldsa87(
-            image::SIGNING_DOMAIN_RELEASE_V3,
+        &image::sign_dual_v4(
+            image::SIGNING_DOMAIN_RELEASE_V4,
             &release_bytes,
             &release_seed,
+            &slh_sk,
         )
         .unwrap(),
     )
@@ -2385,19 +2392,7 @@ fn b2_signed_kernel_descriptor_enforces_c2_binding_and_rejects_unsigned_alt_entr
 fn f3_release_upgrade_with_new_kernel_and_initramfs_updates_esp_and_preserves_custom_entry() {
     let (base_release, blobs) = synthetic_release();
     let release_seed = [0x88u8; 32];
-    let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-    let trust = image::Trust {
-        format: "os.trust".to_string(),
-        version: image::TRUST_VERSION,
-        epoch: 1,
-        min_release_seq: 1,
-        root_mldsa_keys: BTreeMap::new(),
-        root_slh_keys: BTreeMap::new(),
-        release_keys: BTreeMap::from([
-            image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
-        ]),
-        revoked: std::collections::BTreeSet::new(),
-    };
+    let (trust, slh_sk) = l3c_dual_trust(&release_seed, 1);
 
     let build_signed = |mut rel: ReleaseImages, ver: &str, seq: u64, rev: &str, k_tag: &[u8]| {
         rel.initramfs.revision = rev.to_string();
@@ -2407,18 +2402,30 @@ fn f3_release_upgrade_with_new_kernel_and_initramfs_updates_esp_and_preserves_cu
         let k_desc = abi::boot::default_kernel_descriptor_with_digests(ver, &k_sha, &init_sha);
         let k_raw = serde_json::to_vec(&k_desc).unwrap();
         let k_sig = serde_json::to_vec(
-            &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &k_raw, &release_seed).unwrap(),
+            &image::sign_dual_v4(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &k_raw,
+                &release_seed,
+                &slh_sk,
+            )
+            .unwrap(),
         )
         .unwrap();
         let i_desc = abi::boot::default_initramfs_descriptor_with_digest(ver, &init_sha);
         let i_raw = serde_json::to_vec(&i_desc).unwrap();
         let i_sig = serde_json::to_vec(
-            &image::sign_mldsa87(image::SIGNING_DOMAIN_KERNEL_V3, &i_raw, &release_seed).unwrap(),
+            &image::sign_dual_v4(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &i_raw,
+                &release_seed,
+                &slh_sk,
+            )
+            .unwrap(),
         )
         .unwrap();
         let rel_bytes = serde_json::to_vec(&serde_json::json!({
             "format": "os.release",
-            "version": 3,
+            "version": image::RELEASE_VERSION,
             "release_seq": seq,
             "initramfs": init_sha,
             "kernel_descriptor_sha384": image::digest(&k_raw),
@@ -2427,8 +2434,13 @@ fn f3_release_upgrade_with_new_kernel_and_initramfs_updates_esp_and_preserves_cu
         }))
         .unwrap();
         let rel_sig = serde_json::to_vec(
-            &image::sign_mldsa87(image::SIGNING_DOMAIN_RELEASE_V3, &rel_bytes, &release_seed)
-                .unwrap(),
+            &image::sign_dual_v4(
+                image::SIGNING_DOMAIN_RELEASE_V4,
+                &rel_bytes,
+                &release_seed,
+                &slh_sk,
+            )
+            .unwrap(),
         )
         .unwrap();
         let binding = os_client_kernel::linux_boot::ReleaseKernelBinding::verify_authenticated_release(

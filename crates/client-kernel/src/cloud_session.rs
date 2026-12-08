@@ -451,6 +451,8 @@ struct Stage1BootAttempt {
     root_dirty: Option<DirtyFlushGuard>,
     esp: Option<crate::linux_boot::OpenedEsp<JsCowfsStore, JsCowfsStore>>,
     esp_dirty: Option<DirtyFlushGuard>,
+    cloud_esp: Option<vfs::MountedFs>,
+    policy_locked: bool,
 }
 
 impl Stage1BootAttempt {
@@ -502,6 +504,23 @@ impl Stage1BootAttempt {
             rt.esp_dirty_guard = self.esp_dirty;
             rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
             result = result.and(Err(e));
+        }
+        if let Some(cloud_esp) = self.cloud_esp {
+            drop(cloud_esp);
+            let ctx = kernel.vfs_rt.borrow().cowfs_ctx.clone();
+            if let Err(e) = crate::remote_volume_bridge::close_mounts(&ctx, false).await {
+                result = result.and(Err(e));
+            }
+        }
+        if self.policy_locked {
+            let vfs = {
+                let mut rt = kernel.vfs_rt.borrow_mut();
+                rt.boot_policy.reset_for_reboot();
+                rt.vfs.clone()
+            };
+            let _ = vfs
+                .unlinkat(INIT, StartAnchor::Root, abi::boot::BOOT_POLICY_PATH, false)
+                .await;
         }
         result
     }
@@ -877,11 +896,19 @@ async fn cloud_api(
     Ok(abi::sysroot::CloudApiIoctlResp { status, body })
 }
 
-async fn verified_cloud_context(
+#[derive(Clone, Debug, Default)]
+struct SysrootCatalogMeta {
+    catalog_id: Option<String>,
+    expected_root_sha384: Option<String>,
+    storage_class: Option<String>,
+    zk_encrypted: Option<bool>,
+}
+
+async fn verified_cloud_context_with_meta(
     instance: &str,
     token: &str,
     uid: u32,
-) -> Result<abi::sysroot::CloudContextResponse, Error> {
+) -> Result<(abi::sysroot::CloudContextResponse, HashMap<String, SysrootCatalogMeta>), Error> {
     let reply = cloud_api(instance, token, "GET", "/api/cloud/context", None).await?;
     if reply.status != 200 {
         return Err(Error::because(
@@ -889,12 +916,48 @@ async fn verified_cloud_context(
             format!("cloud context HTTP {}", reply.status),
         ));
     }
+    let mut meta_map = HashMap::new();
+    if let Some(arr) = reply.body.get("sysroots").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            meta_map.insert(
+                id.to_string(),
+                SysrootCatalogMeta {
+                    catalog_id: item
+                        .get("catalog_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    expected_root_sha384: item
+                        .get("expected_root_sha384")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    storage_class: item
+                        .get("storage_class")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned),
+                    zk_encrypted: item.get("zk_encrypted").and_then(|v| v.as_bool()),
+                },
+            );
+        }
+    }
     let ctx: abi::sysroot::CloudContextResponse =
         serde_json::from_value(reply.body).map_err(|_| Errno::EIO)?;
     if !ctx.signed_in || ctx.uid != uid {
         return Err(Errno::EACCES.into());
     }
-    Ok(ctx)
+    Ok((ctx, meta_map))
+}
+
+async fn verified_cloud_context(
+    instance: &str,
+    token: &str,
+    uid: u32,
+) -> Result<abi::sysroot::CloudContextResponse, Error> {
+    verified_cloud_context_with_meta(instance, token, uid)
+        .await
+        .map(|(ctx, _)| ctx)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -1188,6 +1251,119 @@ where
 }
 
 impl Kernel {
+    /// Open a remote Cloud `/boot` ESP `os-cowfs` volume strictly read-only (`#134` Phase 3).
+    /// Supports both Wave E ZK-encrypted private/org ESPs (`expected_public_root = None`) and
+    /// `official_public` pinned-root ESPs (`expected_public_root = Some(96-hex SHA-384)`).
+    async fn open_cloud_esp_ro(
+        &self,
+        tenant: &str,
+        volume_id: &str,
+        expected_public_root: Option<&str>,
+    ) -> Result<(vfs::MountedFs, u64), Error> {
+        if !abi::boot::valid_bls_source_segment(tenant) {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!("invalid Cloud ESP tenant segment '{tenant}'"),
+            ));
+        }
+        if !abi::auth_v2::valid_id(volume_id) || !abi::boot::valid_bls_source_segment(volume_id) {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!("invalid Cloud ESP volume_id '{volume_id}'"),
+            ));
+        }
+        let expected_root = match expected_public_root.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(hex_str) => {
+                let digest = parse_pinned_root_sha384(hex_str, "expectedPublicRoot")
+                    .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
+                if digest == cowtree::CasDigest::ZERO {
+                    return Err(Error::because(
+                        Errno::EINVAL,
+                        "expectedPublicRoot cannot be all-zero",
+                    ));
+                }
+                Some(digest)
+            }
+            None => None,
+        };
+        let (cs, generation) = {
+            let st = self.state.borrow();
+            let cs = st
+                .cloud_session
+                .clone()
+                .filter(|cs| !cs.revoked)
+                .ok_or_else(|| {
+                    Error::because(
+                        Errno::ENOTCONN,
+                        "Sign in to Cloud before loading a Cloud /boot ESP.",
+                    )
+                })?;
+            (cs, st.cloud_session_gen)
+        };
+        if !cs.scope.volumes || cs.page_token.is_empty() {
+            return Err(Error::because(
+                Errno::EACCES,
+                "Cloud session scope does not permit reading remote volumes.",
+            ));
+        }
+        if cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(volume_id, false) {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "Cloud session scope must explicitly authorize read-only access to boot volume '{volume_id}'."
+                ),
+            ));
+        }
+        let mut cred = Cred::root();
+        cred.token = Some(cs.page_token.clone());
+        let mount_opts = vfs::vblk::CowfsMountOptions {
+            subvol: "@".into(),
+            ro: true,
+            excl: false,
+            refresh: false,
+            remote: true,
+            takeover: false,
+            tenant: Some(tenant.to_string()),
+            public_unencrypted: expected_root.is_some(),
+        };
+        let (vblk, devfs, cowfs_ctx) = {
+            let rt = self.vfs_rt.borrow();
+            (
+                Rc::clone(&rt.vblk),
+                Rc::clone(&rt.dev_fs),
+                Rc::clone(&rt.cowfs_ctx),
+            )
+        };
+        let remote_src = format!("remote:volume:{volume_id}");
+        let mounted = crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
+            (&remote_src, None),
+            &mount_opts,
+            true,
+            expected_root,
+            (self.state.clone(), None, cred),
+            vblk,
+            devfs,
+            cowfs_ctx.clone(),
+        )
+        .await
+        .map_err(|errno| {
+            Error::because(
+                errno,
+                format!("cannot open Cloud /boot ESP volume '{volume_id}' read-only ({errno:?})"),
+            )
+        })?;
+        if self.state.borrow().cloud_session_gen != generation {
+            drop(mounted);
+            let _ = crate::remote_volume_bridge::close_mounts(&cowfs_ctx, false).await;
+            return Err(Error::because(
+                Errno::ESTALE,
+                "Cloud session changed while opening Cloud /boot ESP.",
+            ));
+        }
+        Ok((mounted, generation))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn mount_verified_oci_sysroot(
         &self,
         id: &str,
@@ -1195,11 +1371,190 @@ impl Kernel {
         read_only: bool,
         cs: &CloudSession,
         pid: Option<u32>,
+        expected_uki_root_sha384: Option<&str>,
+        expected_image_ref: Option<&str>,
+        expected_catalog_id: Option<&str>,
     ) -> Result<(vfs::MountedFs, String), Error> {
+        if !read_only {
+            return Err(Error::because(
+                Errno::EROFS,
+                "OCI roots require ro until a writable overlay is available",
+            ));
+        }
+        let (instance, generation) = {
+            let st = self.state.borrow();
+            (st.instance_id.clone(), st.cloud_session_gen)
+        };
+        let (ctx, meta_map) =
+            verified_cloud_context_with_meta(&instance, &cs.page_token, cs.cloud_uid).await?;
+        let record = ctx
+            .sysroots
+            .iter()
+            .find(|r| r.id == id && r.backing == abi::sysroot::SysrootBacking::Oci)
+            .ok_or_else(|| Error::because(Errno::ENOENT, format!("missing OCI sysroot {id}")))?;
+        let cat_meta = meta_map.get(id).cloned().unwrap_or_default();
+        if let Some(want_cat) = expected_catalog_id.map(str::trim).filter(|s| !s.is_empty())
+            && cat_meta.catalog_id.as_deref() != Some(want_cat)
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!("caller cloudCatalogId '{want_cat}' conflicts with authoritative sysroot catalog metadata"),
+            ));
+        }
+        if let Some(want_ref) = expected_image_ref.map(str::trim).filter(|s| !s.is_empty())
+            && record.image_ref.as_deref() != Some(want_ref)
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!("caller cloudImageRef '{want_ref}' conflicts with authoritative sysroot image_ref"),
+            ));
+        }
+
+        // Collect & cross-check any authoritative pinned root digest (`expected_root_sha384` from
+        // dual-signed catalog DDI claim, sysroot labels, and optional UKI `expected_root_sha384`).
+        let mut pinned_root: Option<cowtree::CasDigest> = None;
+        let mut merge_pin = |raw: &str, label: &str| -> Result<(), Error> {
+            let parsed = parse_pinned_root_sha384(raw, label)
+                .map_err(|msg| Error::because(Errno::EACCES, msg))?;
+            if parsed == cowtree::CasDigest::ZERO {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    format!("{label} cannot be all-zero"),
+                ));
+            }
+            if let Some(prev) = pinned_root
+                && prev != parsed
+            {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    format!("conflicting pinned root SHA-384 in {label}"),
+                ));
+            }
+            pinned_root = Some(parsed);
+            Ok(())
+        };
+        if let Some(ref exp) = cat_meta.expected_root_sha384 {
+            merge_pin(exp, "catalog.expected_root_sha384")?;
+        }
+        for key in ["os.root.sha384", "os.cowfs.root_sha384", "os.cowfs.pinned_root"] {
+            if let Some(raw) = record.labels.get(key) {
+                merge_pin(raw, key)?;
+            }
+        }
+        if let Some(uki_root) = expected_uki_root_sha384 {
+            merge_pin(uki_root, "uki.expected_root_sha384")?;
+        }
+
+        if self.state.borrow().cloud_session_gen != generation {
+            return Err(Errno::ESTALE.into());
+        }
+
+        // Path A: Image-backed `os-cowfs` catalog DDI claim (`#134` Phase 3, `volume_id` + verified
+        // `expected_root_sha384` bound to a dual-signed v4 catalog entry).
+        if let Some(raw_vol) = record.volume_id.as_deref().filter(|s| !s.is_empty())
+            && (cat_meta.catalog_id.is_some() || record.image_ref.is_none())
+        {
+            if !cs.scope.volumes {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "OCI os-cowfs DDI attach requires Volumes scope",
+                ));
+            }
+            let Some(expected_digest) = pinned_root else {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    format!(
+                        "OCI catalog sysroot '{id}' requires a verified expected_root_sha384 pin"
+                    ),
+                ));
+            };
+            let (vol_id, tenant) = resolve_canonical_remote_cowfs_coords(
+                &record.org_slug,
+                &record.namespace_slug,
+                &record.slug,
+                Some(raw_vol),
+                record.tenant.as_deref(),
+            )
+            .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
+            if pid.is_none()
+                && (cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(&vol_id, false))
+            {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    format!(
+                        "Cloud session scope must explicitly authorize read-only volume '{vol_id}'"
+                    ),
+                ));
+            }
+            let token = if let Some(caller_pid) = pid {
+                let rem = crate::mint_for_service(
+                    &self.state,
+                    caller_pid,
+                    crate::ServiceMintKind::CloudControl,
+                )
+                .await?;
+                if !rem.scope.volumes {
+                    return Err(Error::because(
+                        Errno::EACCES,
+                        "service scope does not permit remote volumes",
+                    ));
+                }
+                rem.token
+            } else {
+                cs.page_token.clone()
+            };
+            if token.is_empty() {
+                return Err(Error::because(Errno::EACCES, "missing remote volume token"));
+            }
+            let is_official_public = cat_meta.storage_class.as_deref()
+                == Some("os-cowfs-ddi-public")
+                || cat_meta.zk_encrypted == Some(false);
+            let mut cred = Cred::root();
+            cred.token = Some(token);
+            let opts = vfs::vblk::CowfsMountOptions {
+                subvol: subvol.into(),
+                ro: true,
+                excl: false,
+                refresh: false,
+                remote: true,
+                takeover: false,
+                tenant: Some(tenant),
+                public_unencrypted: is_official_public,
+            };
+            let (vblk, devfs, cowfs_ctx) = {
+                let rt = self.vfs_rt.borrow();
+                (
+                    Rc::clone(&rt.vblk),
+                    Rc::clone(&rt.dev_fs),
+                    Rc::clone(&rt.cowfs_ctx),
+                )
+            };
+            let remote_src = format!("remote:volume:{vol_id}");
+            let mounted = crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
+                (&remote_src, None),
+                &opts,
+                true,
+                Some(expected_digest),
+                (self.state.clone(), pid, cred),
+                vblk,
+                devfs,
+                cowfs_ctx.clone(),
+            )
+            .await
+            .map_err(Error::from)?;
+            if self.state.borrow().cloud_session_gen != generation {
+                drop(mounted);
+                let _ = crate::remote_volume_bridge::close_mounts(&cowfs_ctx, false).await;
+                return Err(Errno::ESTALE.into());
+            }
+            return Ok((mounted, format!("oci-cowfs:{vol_id}")));
+        }
+
+        // Path B: Digest-pinned OCI registry snapshot claim (`oci:<repo>@sha256:...`).
         if !cs.scope.registry_pull {
             return Err(Error::because(
                 Errno::EACCES,
-                "OCI boot requires registry_pull",
+                "OCI boot/attach requires registry_pull",
             ));
         }
         if pid.is_none()
@@ -1215,22 +1570,6 @@ impl Kernel {
                 "Stage 1 OCI boot requires explicit non-wildcard registry_repos scope",
             ));
         }
-        if !read_only {
-            return Err(Error::because(
-                Errno::EROFS,
-                "OCI roots require ro until a writable overlay is available",
-            ));
-        }
-        let (instance, generation) = {
-            let st = self.state.borrow();
-            (st.instance_id.clone(), st.cloud_session_gen)
-        };
-        let ctx = verified_cloud_context(&instance, &cs.page_token, cs.cloud_uid).await?;
-        let record = ctx
-            .sysroots
-            .iter()
-            .find(|r| r.id == id && r.backing == abi::sysroot::SysrootBacking::Oci)
-            .ok_or_else(|| Error::because(Errno::ENOENT, format!("missing OCI sysroot {id}")))?;
         let image = record
             .image_ref
             .as_deref()
@@ -1239,7 +1578,7 @@ impl Kernel {
             .ok_or_else(|| {
                 Error::because(
                     Errno::EINVAL,
-                    format!("{id} requires a digest-pinned image_ref"),
+                    format!("{id} requires a verified catalog volume or digest-pinned image_ref"),
                 )
             })?;
         if pid.is_none() && !cs.scope.allows_registry(&image.repo, false) {
@@ -1250,9 +1589,6 @@ impl Kernel {
                     image.repo
                 ),
             ));
-        }
-        if self.state.borrow().cloud_session_gen != generation {
-            return Err(Errno::ESTALE.into());
         }
         let source = format!("oci:{}@{}", image.repo, image.reference);
         let opts = vfs::vblk::CowfsMountOptions {
@@ -1436,13 +1772,26 @@ impl Kernel {
     fn boot_status_json(&self) -> Value {
         let rt = self.vfs_rt.borrow();
         let st = self.state.borrow();
+        let stage1_failure_val = match &rt.stage1_failure {
+            Some(f) => {
+                let mut v = serde_json::to_value(f).unwrap_or(Value::Null);
+                if let (Some(obj), Some(errno)) =
+                    (v.as_object_mut(), rt.stage1_failure_errno.as_deref())
+                {
+                    obj.insert("errno".to_string(), json!(errno));
+                }
+                v
+            }
+            None => Value::Null,
+        };
         json!({
             "stage": rt.boot_stage,
             "boot_profile": rt.boot_profile,
             "mounted_root": rt.mounted_root,
             "active_boot_entry": rt.active_boot_entry,
-            "stage1_failure": rt.stage1_failure,
-            "esp_mounted": rt.esp_cowfs.is_some(),
+            "locked_boot_policy": rt.boot_policy.get(),
+            "stage1_failure": stage1_failure_val,
+            "esp_mounted": rt.esp_cowfs.is_some() || rt.boot_policy.get().is_some_and(|p| p.source.is_cloud()),
             "recovery": rt.recovery,
             "banners": rt.banners,
             "last_shutdown": rt.last_shutdown,
@@ -1948,10 +2297,19 @@ impl Kernel {
                 )
             }
             SysrootBacking::Oci => {
-                return Err(Error::because(
-                    Errno::EOPNOTSUPP,
-                    "OCI image-backed sysroot attach is deferred to Phase 3; attach an os-cowfs or cloudfs storage claim instead",
-                ));
+                let (mounted, source) = self
+                    .mount_verified_oci_sysroot(
+                        &req.sysroot_id,
+                        "@",
+                        true,
+                        &cs,
+                        caller_pid,
+                        None,
+                        None,
+                        None,
+                    )
+                    .await?;
+                (mounted.backing, FsType::Cowfs, source, true)
             }
             SysrootBacking::Cowfs => {
                 if !cs.scope.volumes {
@@ -2617,6 +2975,7 @@ impl Kernel {
             _ => false,
         };
         Ok(json!({
+            "source": state.source,
             "esp_volume": state.esp_volume,
             "esp_read_only": state.esp_read_only,
             "loader": state.loader,
@@ -2625,6 +2984,95 @@ impl Kernel {
             "oneshot_used": state.oneshot_used,
             "selected": state.selected,
             "should_show_menu": should_show_menu,
+        })
+        .to_string())
+    }
+
+    /// Stage 0 explicit read-only inspection of a remote Cloud `/boot` ESP volume (`#134` Phase 3).
+    ///
+    /// Never called automatically offline (0 network RPCs until explicitly triggered after sign-in).
+    /// Supports both Wave E ZK-encrypted private/org ESPs (`expected_public_root = None`) and
+    /// pinned-root `official_public` ESPs (`expected_public_root = Some(96-hex SHA-384)`).
+    /// Emits source-qualified `cloud:<tenant>/<volume_id>/<entry_id>` entries and lex-ordered
+    /// per-entry `.extra.d/` sidecar SHA-384 manifests, closing the remote handle cleanly before returning.
+    pub async fn stage0_inspect_cloud_esp(
+        &self,
+        tenant: String,
+        volume_id: String,
+        expected_public_root: Option<String>,
+    ) -> Result<String, JsValue> {
+        let _guard = self.esp_lock.lock().await;
+        let tenant = tenant.trim().to_string();
+        let volume_id = volume_id.trim().to_string();
+        let (mounted, generation) = self
+            .open_cloud_esp_ro(&tenant, &volume_id, expected_public_root.as_deref())
+            .await
+            .map_err(fail)?;
+        let source = abi::boot::BlsEntrySource::Cloud {
+            tenant: tenant.clone(),
+            volume_id: volume_id.clone(),
+        };
+        let inspect_res: Result<
+            (
+                crate::linux_boot::EspBootState,
+                BTreeMap<String, Vec<abi::boot::ExtraSidecarEntry>>,
+            ),
+            Error,
+        > = async {
+            let state = crate::linux_boot::read_esp_boot_state_for_source(
+                &*mounted.backing.fs,
+                source.clone(),
+                &volume_id,
+                true,
+                None,
+                false,
+            )
+            .await?;
+            let mut extra_sidecars = BTreeMap::new();
+            for entry in &state.entries {
+                let qid = entry
+                    .effective_qualified_id()
+                    .map_err(|e| Error::because(Errno::EINVAL, e))?;
+                let sidecars = crate::linux_boot::discover_esp_entry_sidecars_fs(
+                    &*mounted.backing.fs,
+                    &entry.id,
+                )
+                .await
+                .map_err(|errno| {
+                    Error::because(
+                        errno,
+                        format!("invalid sidecar directory for {qid} ({errno:?})"),
+                    )
+                })?;
+                if !sidecars.is_empty() {
+                    extra_sidecars.insert(qid, sidecars);
+                }
+            }
+            Ok((state, extra_sidecars))
+        }
+        .await;
+        drop(mounted);
+        let cowfs_ctx = self.vfs_rt.borrow().cowfs_ctx.clone();
+        let close_res = crate::remote_volume_bridge::close_mounts(&cowfs_ctx, false).await;
+        if self.state.borrow().cloud_session_gen != generation {
+            return Err(fail(Error::because(
+                Errno::ESTALE,
+                "Cloud session changed while inspecting Cloud /boot ESP.",
+            )));
+        }
+        let (state, extra_sidecars) = inspect_res.map_err(fail)?;
+        close_res.map_err(|e| fail(Error::from(e)))?;
+        Ok(json!({
+            "ok": true,
+            "source": state.source,
+            "esp_volume": state.esp_volume,
+            "esp_read_only": true,
+            "loader": state.loader,
+            "entries": state.entries,
+            "oneshot": Value::Null,
+            "oneshot_used": false,
+            "selected": state.selected,
+            "extra_sidecars": extra_sidecars,
         })
         .to_string())
     }
@@ -2899,11 +3347,12 @@ impl Kernel {
         //    touching any root `/` volume (#128).
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
         // Helper to fail Stage 1 cleanly back into Stage 0 Boot Menu without silently falling back.
-        let fail_to_stage0 = |kind: abi::boot::Stage1FailureKind,
-                              message: String,
-                              detail: Option<String>,
-                              root_spec: Option<String>,
-                              entry_id: String| {
+        let fail_to_stage0_with_errno = |kind: abi::boot::Stage1FailureKind,
+                                         errno: Option<&str>,
+                                         message: String,
+                                         detail: Option<String>,
+                                         root_spec: Option<String>,
+                                         entry_id: String| {
             let mut rt = self.vfs_rt.borrow_mut();
             rt.boot_profile = initial_profile.clone();
             rt.boot_stage = BootStage::Stage0Menu;
@@ -2914,8 +3363,16 @@ impl Kernel {
                 root_spec,
                 detail,
             });
+            rt.stage1_failure_errno = errno.map(str::to_owned);
             drop(rt);
             self.boot_status_json().to_string()
+        };
+        let fail_to_stage0 = |kind: abi::boot::Stage1FailureKind,
+                              message: String,
+                              detail: Option<String>,
+                              root_spec: Option<String>,
+                              entry_id: String| {
+            fail_to_stage0_with_errno(kind, None, message, detail, root_spec, entry_id)
         };
 
         let boot_opts = opts.as_ref();
@@ -2946,60 +3403,280 @@ impl Kernel {
                 requested_label.unwrap_or_default().into(),
             ));
         }
-        let (esp_cfg, binder) = bind_dirty_flush_timer(
-            CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
-        );
-        let esp = match crate::linux_boot::open_or_create_esp_with_seed(
-            js_store.clone(),
-            js_store.clone(),
-            default_local_uuid_hint,
-            &version,
-            esp_cfg,
-            security.esp_seed_artifacts(),
-        )
-        .await
-        {
-            Ok(esp) => esp,
-            Err(e) => {
-                return Ok(fail_to_stage0(
-                    abi::boot::Stage1FailureKind::MountFailed,
-                    format!("Cannot open /boot ESP ({e:?})."),
-                    Some(format!("{}: {e:?}", abi::boot::ESP_VOLUME_ID)),
-                    None,
-                    requested_label.unwrap_or_default().into(),
-                ));
-            }
-        };
-        if !esp.read_only {
-            attempt.esp_dirty = Some(binder.attach(&esp.fs));
-        }
-        let esp = attempt.esp.insert(esp);
-        let state = match crate::linux_boot::read_esp_boot_state(
-            &esp.fs,
-            if preset.is_some() {
-                None
-            } else {
-                explicit_entry_id
-            },
-            preset.is_some() || custom_cmdline.is_some(),
-        )
-        .await
-        {
-            Ok(state) => state,
-            Err(e) => {
+        // Determine authoritative ESP origin (`Local` vs explicit `Cloud { tenant, volume_id }`).
+        // Local ESP (`os-esp-boot-v1`) remains primary with ZERO network RPCs offline!
+        // Legacy bare `<name>.conf` resolves strictly to `Local`.
+        let opt_cloud_esp_tenant = boot_opts
+            .and_then(|o| o.cloud_esp_tenant.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let opt_cloud_esp_vol = boot_opts
+            .and_then(|o| o.cloud_esp_volume_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let opt_cloud_esp_pin = boot_opts
+            .and_then(|o| o.cloud_esp_expected_public_root.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_esp_source = if let Some(p) = preset {
+            if let Err(e) = p.effective_qualified_id() {
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
-                    "Cannot select a boot entry from the ESP.".into(),
-                    Some(e.to_string()),
+                    "Invalid Stage 0 boot entry preset source/qualified_id.".into(),
+                    Some(e),
                     None,
-                    requested_label.unwrap_or_default().into(),
+                    p.id.clone(),
                 ));
             }
+            p.source.clone()
+        } else if let Some(raw_id) = explicit_entry_id {
+            match abi::boot::parse_local_or_qualified_bls_id(raw_id) {
+                Ok((src, _)) => src,
+                Err(e) => {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Invalid Stage 0 boot entry identifier.".into(),
+                        Some(e),
+                        None,
+                        raw_id.to_string(),
+                    ));
+                }
+            }
+        } else {
+            abi::boot::BlsEntrySource::Local
         };
-        let chosen_bls_entry = preset.unwrap_or(&state.selected);
-        let chosen_oneshot_used = preset.is_none() && state.oneshot_used;
-        let effective_cmdline =
-            crate::linux_boot::effective_cmdline(chosen_bls_entry, custom_cmdline);
+        if let (Some(t), Some(v)) = (opt_cloud_esp_tenant, opt_cloud_esp_vol) {
+            match &requested_esp_source {
+                abi::boot::BlsEntrySource::Cloud { tenant, volume_id }
+                    if tenant == t && volume_id == v => {}
+                _ => {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Conflicting Cloud /boot ESP coordinates in boot options.".into(),
+                        Some(format!("opts={t}/{v}, entry={requested_esp_source:?}")),
+                        None,
+                        requested_label.unwrap_or_default().into(),
+                    ));
+                }
+            }
+        }
+
+        let (state, kernel_desc, extra_sidecars, esp_read_only_flag) = match &requested_esp_source {
+            abi::boot::BlsEntrySource::Local => {
+                let (esp_cfg, binder) = bind_dirty_flush_timer(
+                    CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
+                );
+                let esp = match crate::linux_boot::open_or_create_esp_with_seed(
+                    js_store.clone(),
+                    js_store.clone(),
+                    default_local_uuid_hint,
+                    &version,
+                    esp_cfg,
+                    security.esp_seed_artifacts(),
+                )
+                .await
+                {
+                    Ok(esp) => esp,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            format!("Cannot open /boot ESP ({e:?})."),
+                            Some(format!("{}: {e:?}", abi::boot::ESP_VOLUME_ID)),
+                            None,
+                            requested_label.unwrap_or_default().into(),
+                        ));
+                    }
+                };
+                if !esp.read_only {
+                    attempt.esp_dirty = Some(binder.attach(&esp.fs));
+                }
+                let esp_ro = esp.read_only;
+                let esp = attempt.esp.insert(esp);
+                let state = match crate::linux_boot::read_esp_boot_state(
+                    &esp.fs,
+                    if preset.is_some() {
+                        None
+                    } else {
+                        explicit_entry_id
+                    },
+                    preset.is_some() || custom_cmdline.is_some(),
+                )
+                .await
+                {
+                    Ok(state) => state,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            "Cannot select a boot entry from the ESP.".into(),
+                            Some(e.to_string()),
+                            None,
+                            requested_label.unwrap_or_default().into(),
+                        ));
+                    }
+                };
+                let chosen = preset.unwrap_or(&state.selected);
+                let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
+                    &esp.fs,
+                    chosen,
+                    &security.policy(),
+                )
+                .await
+                {
+                    Ok(kernel) => kernel,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            format!("Cannot boot kernel {} ({e:?}).", chosen.kernel_path()),
+                            Some(format!("{e:?}")),
+                            None,
+                            chosen.id.clone(),
+                        ));
+                    }
+                };
+                let sidecars = match crate::linux_boot::discover_esp_entry_sidecars(
+                    &esp.fs,
+                    &chosen.id,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            format!(
+                                "Invalid ESP sidecar directory for {} ({e:?}).",
+                                chosen.id
+                            ),
+                            Some(format!("{e:?}")),
+                            None,
+                            chosen.id.clone(),
+                        ));
+                    }
+                };
+                (state, kernel_desc, sidecars, esp_ro)
+            }
+            abi::boot::BlsEntrySource::Cloud { tenant, volume_id } => {
+                // Strictly verify UKI + `<entry>.extra.d/` from THIS exact Cloud ESP volume
+                // (never falling back to the local ESP!).
+                let (mounted_cloud_esp, _esp_gen) = match self
+                    .open_cloud_esp_ro(tenant, volume_id, opt_cloud_esp_pin)
+                    .await
+                {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        let kind = match e.errno {
+                            Errno::ENOTCONN => abi::boot::Stage1FailureKind::CloudAuthRequired,
+                            Errno::EACCES | Errno::EPERM => {
+                                abi::boot::Stage1FailureKind::CloudAccessDenied
+                            }
+                            Errno::ENOENT => abi::boot::Stage1FailureKind::VolumeMissing,
+                            _ => abi::boot::Stage1FailureKind::CloudOffline,
+                        };
+                        return Ok(fail_to_stage0(
+                            kind,
+                            e.to_string(),
+                            Some(format!("cloud:{tenant}/{volume_id}: {:?}", e.errno)),
+                            None,
+                            requested_label.unwrap_or_default().into(),
+                        ));
+                    }
+                };
+                let cloud_esp = attempt.cloud_esp.insert(mounted_cloud_esp);
+                let state = match crate::linux_boot::read_esp_boot_state_for_source(
+                    &*cloud_esp.backing.fs,
+                    requested_esp_source.clone(),
+                    volume_id,
+                    true,
+                    if preset.is_some() {
+                        None
+                    } else {
+                        explicit_entry_id
+                    },
+                    preset.is_some() || custom_cmdline.is_some(),
+                )
+                .await
+                {
+                    Ok(state) => state,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            format!(
+                                "Cannot select a boot entry from Cloud /boot ESP {tenant}/{volume_id}."
+                            ),
+                            Some(e.to_string()),
+                            None,
+                            requested_label.unwrap_or_default().into(),
+                        ));
+                    }
+                };
+                let chosen = preset.unwrap_or(&state.selected);
+                let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel_fs(
+                    &*cloud_esp.backing.fs,
+                    chosen,
+                    &security.policy(),
+                )
+                .await
+                {
+                    Ok(kernel) => kernel,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            format!(
+                                "Cannot verify kernel {} on Cloud /boot ESP {tenant}/{volume_id} ({e:?}).",
+                                chosen.kernel_path()
+                            ),
+                            Some(format!("{e:?}")),
+                            None,
+                            chosen.qualified_id.clone(),
+                        ));
+                    }
+                };
+                let sidecars = match crate::linux_boot::discover_esp_entry_sidecars_fs(
+                    &*cloud_esp.backing.fs,
+                    &chosen.id,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            format!(
+                                "Invalid Cloud ESP sidecar directory for {} ({e:?}).",
+                                chosen.qualified_id
+                            ),
+                            Some(format!("{e:?}")),
+                            None,
+                            chosen.qualified_id.clone(),
+                        ));
+                    }
+                };
+                (state, kernel_desc, sidecars, true)
+            }
+        };
+        let chosen_bls_entry_owned = match preset {
+            Some(p) => match p.clone().with_source(requested_esp_source.clone()) {
+                Ok(e) => e,
+                Err(msg) => {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Invalid Stage 0 boot entry source qualification.".into(),
+                        Some(msg),
+                        None,
+                        p.id.clone(),
+                    ));
+                }
+            },
+            None => state.selected.clone(),
+        };
+        let chosen_bls_entry = &chosen_bls_entry_owned;
+        let chosen_oneshot_used =
+            requested_esp_source.is_local() && preset.is_none() && state.oneshot_used;
+        let effective_cmdline = crate::linux_boot::effective_cmdline_with_kernel(
+            chosen_bls_entry,
+            Some(&kernel_desc),
+            custom_cmdline,
+        );
         let init_path = abi::boot::parse_init_from_cmdline(&effective_cmdline);
         let parsed_bls_target = match abi::boot::parse_root_target_from_cmdline(&effective_cmdline)
         {
@@ -3014,27 +3691,51 @@ impl Kernel {
                 ));
             }
         };
-        let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
-            &esp.fs,
+        // Phase 3 (#134): Lock immutable `LockedBootPolicy` + `/run/os/boot-policy.json` (`0444`)
+        // immediately after UKI + same-ESP `.extra.d/` verification & cmdline finalization —
+        // strictly BEFORE consuming oneshot, mounting `/sysroot`, any `crypttab` prompt, or `/var` unlock!
+        let locked_policy = match crate::linux_boot::build_locked_boot_policy(
             chosen_bls_entry,
-            &security.policy(),
-        )
-        .await
-        {
-            Ok(kernel) => kernel,
+            &kernel_desc,
+            extra_sidecars,
+            &effective_cmdline,
+        ) {
+            Ok(p) => p,
             Err(e) => {
                 return Ok(fail_to_stage0(
                     abi::boot::Stage1FailureKind::NotBootable,
-                    format!(
-                        "Cannot boot kernel {} ({e:?}).",
-                        chosen_bls_entry.kernel_path()
-                    ),
-                    Some(format!("{e:?}")),
-                    None,
+                    format!("Invalid Stage 1 boot policy: {e}"),
+                    Some(format!("{:?}", e.errno)),
+                    Some(effective_cmdline),
                     chosen_bls_entry.id.clone(),
                 ));
             }
         };
+        if let Err(e) = self.vfs_rt.borrow_mut().boot_policy.lock(locked_policy.clone()) {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::NotBootable,
+                format!("Cannot lock Stage 1 boot policy: {e}"),
+                Some(format!("{:?}", e.errno)),
+                None,
+                chosen_bls_entry.id.clone(),
+            ));
+        }
+        attempt.policy_locked = true;
+        if let Err(e) = self
+            .with_page_scope(
+                false,
+                crate::linux_boot::publish_locked_boot_policy_file(&vfs, &locked_policy),
+            )
+            .await
+        {
+            return Ok(fail_to_stage0(
+                abi::boot::Stage1FailureKind::MountFailed,
+                format!("Cannot publish {}: {e}", abi::boot::BOOT_POLICY_PATH),
+                Some(format!("{:?}", e.errno)),
+                None,
+                chosen_bls_entry.id.clone(),
+            ));
+        }
         if profile.recovery {
             let vol = match &profile.root {
                 RootSpec::CowFs { volume_uuid, .. } => volume_uuid.clone(),
@@ -3059,7 +3760,9 @@ impl Kernel {
             ));
         }
 
-        if let Err(e) = crate::linux_boot::consume_esp_oneshot(&esp.fs, &state).await {
+        if let Some(ref local_esp) = attempt.esp
+            && let Err(e) = crate::linux_boot::consume_esp_oneshot(&local_esp.fs, &state).await
+        {
             return Ok(fail_to_stage0(
                 abi::boot::Stage1FailureKind::MountFailed,
                 format!("Cannot commit {} ({e:?}).", abi::boot::BOOT_ONESHOT_PATH),
@@ -3285,7 +3988,16 @@ impl Kernel {
                     ));
                 };
                 match self
-                    .mount_verified_oci_sysroot(&id, subvol, *read_only, &cs, None)
+                    .mount_verified_oci_sysroot(
+                        &id,
+                        subvol,
+                        *read_only,
+                        &cs,
+                        None,
+                        kernel_desc.expected_root_sha384.as_deref(),
+                        boot_opts.and_then(|o| o.cloud_image_ref.as_deref()),
+                        boot_opts.and_then(|o| o.cloud_catalog_id.as_deref()),
+                    )
                     .await
                 {
                     Ok((mounted, source)) => {
@@ -4421,11 +5133,9 @@ impl Kernel {
             //    with `os.usr=<spec>` on the kernel cmdline, OR explicit Snapshot/Ephemeral recovery.
             // 3. Plain data volumes fail cleanly (`Stage1FailureKind::NotBootable`) back to Stage 0
             //    Boot Menu WITHOUT creating any directories or mutating the volume!
-            let (has_native_init, sysroot_fstab_text, has_os_root_files) = self
+            let (native_init_check, sysroot_fstab_text, has_os_root_files) = self
                 .with_page_scope(false, async {
-                    let native = validate_stage2_init_in_sysroot(&vfs, &init_path)
-                        .await
-                        .is_ok();
+                    let native = validate_stage2_init_in_sysroot_detailed(&vfs, &init_path).await;
                     let fstab_text =
                         crate::linux_boot::read_optional_text(&vfs, "/sysroot/etc/fstab").await;
                     let os_files = vfs
@@ -4439,6 +5149,26 @@ impl Kernel {
                     (native, fstab_text, os_files)
                 })
                 .await;
+            // Never swallow an explicit ELF / non-Wasm `/sysroot<init>` `ENOEXEC` behind `os.usr`!
+            if let Err(ref init_err) = native_init_check
+                && init_err.errno == Errno::ENOEXEC
+            {
+                return Ok(fail_to_stage0_with_errno(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    Some("ENOEXEC"),
+                    format!(
+                        "Root filesystem '{}' is not bootable (ENOEXEC): {}.",
+                        info.volume_uuid, init_err.message
+                    ),
+                    Some(format!(
+                        "errno=ENOEXEC, init={init_path}, reason={}",
+                        init_err.message
+                    )),
+                    Some(mounted_root_source.clone()),
+                    chosen_bls_entry.qualified_id.clone(),
+                ));
+            }
+            let has_native_init = native_init_check.is_ok();
             let sysroot_fstab_text = match sysroot_fstab_text {
                 Ok(text) => text,
                 Err(e) => {
@@ -4579,15 +5309,43 @@ impl Kernel {
             }
 
             {
-                let esp_ro = esp.read_only || mounted_root_rdonly;
-                let mut esp_backing =
-                    MountBacking::new(Rc::clone(&esp.fs) as Rc<dyn Filesystem>, FsType::Cowfs)
+                let (esp_backing_rc, esp_ro, esp_mount_src) =
+                    if let Some(ref cloud_esp) = attempt.cloud_esp {
+                        let vol_label = match &requested_esp_source {
+                            abi::boot::BlsEntrySource::Cloud { volume_id, .. } => {
+                                format!("remote-cowfs:{volume_id}")
+                            }
+                            abi::boot::BlsEntrySource::Local => {
+                                format!("cowfs:{}", abi::boot::ESP_VOLUME_ID)
+                            }
+                        };
+                        (Rc::clone(&cloud_esp.backing), true, vol_label)
+                    } else if let Some(ref local_esp) = attempt.esp {
+                        let ro = esp_read_only_flag || mounted_root_rdonly;
+                        let mut b = MountBacking::new(
+                            Rc::clone(&local_esp.fs) as Rc<dyn Filesystem>,
+                            FsType::Cowfs,
+                        )
                         .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
-                            &esp.fs,
+                            &local_esp.fs,
                         ))));
-                if esp_ro {
-                    esp_backing = esp_backing.with_ceilings(true, false);
-                }
+                        if ro {
+                            b = b.with_ceilings(true, false);
+                        }
+                        (
+                            Rc::new(b),
+                            ro,
+                            format!("cowfs:{}", abi::boot::ESP_VOLUME_ID),
+                        )
+                    } else {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            "No /boot ESP handle available for Stage 1 mount.".into(),
+                            None,
+                            None,
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    };
                 if let Err(e) = self
                     .with_page_scope(false, async {
                         if !preserve_unmodified {
@@ -4603,9 +5361,9 @@ impl Kernel {
                         vfs.mount_on_namespace(
                             &sys_ns,
                             &root_cred,
-                            Rc::new(esp_backing),
+                            esp_backing_rc,
                             None,
-                            &format!("cowfs:{}", abi::boot::ESP_VOLUME_ID),
+                            &esp_mount_src,
                             "/sysroot/boot",
                             MountFlags {
                                 rdonly: esp_ro,
@@ -4794,20 +5552,23 @@ impl Kernel {
             // BEFORE moving mounts or committing Stage 2!
             // If missing or unexecutable, fail cleanly back to Stage 0 Boot Menu with `NotBootable` (#128).
             let init_validation = self
-                .with_page_scope(false, validate_stage2_init_in_sysroot(&vfs, &init_path))
+                .with_page_scope(false, validate_stage2_init_in_sysroot_detailed(&vfs, &init_path))
                 .await;
-            if let Err(reason) = init_validation {
-                return Ok(fail_to_stage0(
+            if let Err(init_err) = init_validation {
+                let errno_str = (init_err.errno == Errno::ENOEXEC).then_some("ENOEXEC");
+                return Ok(fail_to_stage0_with_errno(
                     abi::boot::Stage1FailureKind::NotBootable,
+                    errno_str,
                     format!(
-                        "Root filesystem '{}' is not bootable: invalid init {init_path} ({reason}).",
-                        info.volume_uuid
+                        "Root filesystem '{}' is not bootable: invalid init {init_path} ({}).",
+                        info.volume_uuid, init_err.message
                     ),
                     Some(format!(
-                        "init={init_path}, usr_ddi={resolved_usr_ddi:?}, reason={reason}"
+                        "errno={:?}, init={init_path}, usr_ddi={resolved_usr_ddi:?}, reason={}",
+                        init_err.errno, init_err.message
                     )),
                     Some(mounted_root_source.clone()),
-                    chosen_bls_entry.id.clone(),
+                    chosen_bls_entry.qualified_id.clone(),
                 ));
             }
 
@@ -4913,6 +5674,10 @@ impl Kernel {
                         for (dir, mode) in [
                             ("/sysroot/etc", 0o755),
                             ("/sysroot/etc/cryptsetup-keys.d", 0o700),
+                        ] {
+                            crate::linux_boot::ensure_dir_ro_tolerant(&vfs, dir, mode).await?;
+                        }
+                        for (dir, mode) in [
                             ("/sysroot/mnt", 0o755),
                             ("/sysroot/mnt/public", 0o755),
                             ("/sysroot/mnt/sysroots", 0o755),
@@ -4938,7 +5703,7 @@ impl Kernel {
                 let published = self
                     .with_page_scope(
                         false,
-                        crate::linux_boot::publish_active_boot_entry_tracked(
+                        crate::linux_boot::publish_active_boot_entry_tracked_with_policy(
                             &vfs,
                             &dm_reg,
                             "/sysroot",
@@ -4947,6 +5712,7 @@ impl Kernel {
                             chosen_oneshot_used,
                             &version,
                             kernel_desc,
+                            &locked_policy,
                         ),
                     )
                     .await;
@@ -5091,7 +5857,18 @@ impl Kernel {
                 rt.usr_fs_id = usr_fs_id;
                 rt.usr_blob_paths = usr_blob_paths;
                 rt.trusted_service_digests = trusted_service_digests;
-                rt.active_boot_entry = active_boot_entry_opt;
+                if let Some(active) = active_boot_entry_opt
+                    && let Err(e) = rt.try_set_active_boot_entry(active)
+                {
+                    drop(rt);
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        e.to_string(),
+                        Some(format!("{:?}", e.errno)),
+                        None,
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
             } else {
                 let oldroot_fd = match vfs
                     .openat(
@@ -5180,11 +5957,27 @@ impl Kernel {
                 }
                 attempt.sysroot = None;
                 oldroot = Some((oldroot_fd, oldroot_dev));
-                let mut rt = self.vfs_rt.borrow_mut();
-                rt.usr_fs_id = usr_fs_id;
-                rt.usr_blob_paths = usr_blob_paths;
-                rt.trusted_service_digests = trusted_service_digests;
-                rt.active_boot_entry = active_boot_entry_opt;
+                let set_active_res = {
+                    let mut rt = self.vfs_rt.borrow_mut();
+                    rt.usr_fs_id = usr_fs_id;
+                    rt.usr_blob_paths = usr_blob_paths;
+                    rt.trusted_service_digests = trusted_service_digests;
+                    if let Some(active) = active_boot_entry_opt {
+                        rt.try_set_active_boot_entry(active)
+                    } else {
+                        Ok(())
+                    }
+                };
+                if let Err(e) = set_active_res {
+                    let _ = vfs.close(INIT, oldroot_fd).await;
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        e.to_string(),
+                        Some(format!("{:?}", e.errno)),
+                        None,
+                        chosen_bls_entry.id.clone(),
+                    ));
+                }
             }
         }
 
@@ -5197,10 +5990,13 @@ impl Kernel {
         {
             let mut rt = self.vfs_rt.borrow_mut();
             attempt.crypt_mappers.clear();
+            attempt.policy_locked = false;
+            attempt.cloud_esp.take();
             rt.root_cowfs = attempt.root.take();
             rt.root_dirty_guard = attempt.root_dirty.take();
-            rt.esp_mount_read_only =
-                mounted_root_rdonly || attempt.esp.as_ref().is_some_and(|e| e.read_only);
+            rt.esp_mount_read_only = mounted_root_rdonly
+                || esp_read_only_flag
+                || attempt.esp.as_ref().is_some_and(|e| e.read_only);
             rt.esp_cowfs = attempt.esp.take().map(|e| e.fs);
             rt.esp_dirty_guard = attempt.esp_dirty.take();
             rt.mounted_root = Some(info);
@@ -5211,6 +6007,7 @@ impl Kernel {
                 BootStage::Stage2
             };
             rt.stage1_failure = None;
+            rt.stage1_failure_errno = None;
             rt.recovery = None;
             rt.banners = banners;
         }
@@ -6495,8 +7292,11 @@ impl Kernel {
                 ));
             }
         };
-        let mut effective_cmdline =
-            crate::linux_boot::effective_cmdline(&chosen_bls_entry, custom_cmdline);
+        let mut effective_cmdline = crate::linux_boot::effective_cmdline_with_kernel(
+            &chosen_bls_entry,
+            Some(&kernel_desc),
+            custom_cmdline,
+        );
         let mut parsed_bls_target =
             match abi::boot::parse_root_target_from_cmdline(&effective_cmdline) {
                 Ok(t) => t,
@@ -6565,6 +7365,80 @@ impl Kernel {
                 profile_vol_hint,
                 Vec::new(),
                 format!("Invalid init= parameter on boot cmdline: {raw_init}"),
+                None,
+            ));
+        }
+        // Phase 3 (#134): Discover lex-ordered `<entry>.extra.d/` sidecars from the same ESP and
+        // lock immutable `LockedBootPolicy` + `/run/os/boot-policy.json` (`0444`) strictly BEFORE
+        // oneshot consumption, `/sysroot` mount, or any `crypttab` prompt!
+        let extra_sidecars = match crate::linux_boot::discover_esp_entry_sidecars(
+            &esp.fs,
+            &chosen_bls_entry.id,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(enter_recovery(
+                    &profile,
+                    RecoveryReason::IoError {
+                        errno: format!("{e:?}"),
+                        detail: format!("invalid ESP sidecar directory: {e:?}"),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    format!("Refusing to boot: invalid ESP .extra.d sidecar ({e:?})."),
+                    None,
+                ));
+            }
+        };
+        let locked_policy = match crate::linux_boot::build_locked_boot_policy(
+            &chosen_bls_entry,
+            &kernel_desc,
+            extra_sidecars,
+            &effective_cmdline,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                return Ok(enter_recovery(
+                    &profile,
+                    RecoveryReason::IoError {
+                        errno: format!("{:?}", e.errno),
+                        detail: e.to_string(),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    format!("Invalid Stage 1 boot policy: {e}"),
+                    None,
+                ));
+            }
+        };
+        if let Err(e) = self.vfs_rt.borrow_mut().boot_policy.lock(locked_policy.clone()) {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: format!("{:?}", e.errno),
+                    detail: e.to_string(),
+                },
+                profile_vol_hint,
+                Vec::new(),
+                format!("Cannot lock Stage 1 boot policy: {e}"),
+                None,
+            ));
+        }
+        attempt.policy_locked = true;
+        if let Err(e) =
+            crate::linux_boot::publish_locked_boot_policy_file(&vfs, &locked_policy).await
+        {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: format!("{:?}", e.errno),
+                    detail: e.to_string(),
+                },
+                profile_vol_hint,
+                Vec::new(),
+                format!("Cannot publish {}: {e}", abi::boot::BOOT_POLICY_PATH),
                 None,
             ));
         }
@@ -7488,6 +8362,10 @@ impl Kernel {
                 for (dir, mode) in [
                     ("/sysroot/etc", 0o755u16),
                     ("/sysroot/etc/cryptsetup-keys.d", 0o700u16),
+                ] {
+                    crate::linux_boot::ensure_dir_ro_tolerant(&vfs, dir, mode).await?;
+                }
+                for (dir, mode) in [
                     ("/sysroot/mnt", 0o755u16),
                     ("/sysroot/mnt/public", 0o755u16),
                     ("/sysroot/mnt/sysroots", 0o755u16),
@@ -7514,7 +8392,7 @@ impl Kernel {
             }
         }
         let dm_reg = self.vfs_rt.borrow().dm_reg.clone();
-        let active_boot_entry = match crate::linux_boot::publish_active_boot_entry_tracked(
+        let active_boot_entry = match crate::linux_boot::publish_active_boot_entry_tracked_with_policy(
             &vfs,
             &dm_reg,
             "/sysroot",
@@ -7523,6 +8401,7 @@ impl Kernel {
             chosen_oneshot_used,
             &version,
             kernel_desc,
+            &locked_policy,
         )
         .await
         {
@@ -7548,6 +8427,7 @@ impl Kernel {
         // Commit Stage 1 attempt handles cleanly into live kernel state (disarming cleanup).
         attempt.sysroot = None;
         attempt.crypt_mappers.clear();
+        attempt.policy_locked = false;
         {
             let mut rt = self.vfs_rt.borrow_mut();
             rt.root_cowfs = attempt.root.take();
@@ -7555,7 +8435,7 @@ impl Kernel {
             rt.esp_mount_read_only = esp_mount_ro;
             rt.esp_cowfs = attempt.esp.take().map(|e| e.fs);
             rt.esp_dirty_guard = attempt.esp_dirty.take();
-            rt.active_boot_entry = Some(active_boot_entry);
+            rt.try_set_active_boot_entry(active_boot_entry).map_err(fail)?;
             rt.mounted_root = Some(info);
             rt.boot_profile = profile;
             rt.boot_stage = BootStage::Stage1;
@@ -8251,50 +9131,82 @@ pub(crate) fn resolve_stage1_usr_ddi(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct InitValidationError {
+    pub(crate) errno: Errno,
+    pub(crate) message: String,
+}
+
 async fn read_exec_header_in_sysroot(
     vfs: &Vfs,
     sysroot_rel_path: &str,
-) -> std::result::Result<Vec<u8>, String> {
+) -> std::result::Result<Vec<u8>, InitValidationError> {
     if !sysroot_rel_path.starts_with('/')
         || sysroot_rel_path.contains('\0')
-        || sysroot_rel_path
-            .split('/')
-            .any(|seg| seg == "..")
+        || sysroot_rel_path.split('/').any(|seg| seg == "..")
     {
-        return Err(format!("invalid executable path '{sysroot_rel_path}'"));
+        return Err(InitValidationError {
+            errno: Errno::EINVAL,
+            message: format!("invalid executable path '{sysroot_rel_path}'"),
+        });
     }
     let full = format!("/sysroot{sysroot_rel_path}");
     let st = vfs
         .statat(INIT, StartAnchor::Root, &full, true)
         .await
-        .map_err(|e| format!("{sysroot_rel_path}: {e:?}"))?;
+        .map_err(|e| InitValidationError {
+            errno: e,
+            message: format!("{sysroot_rel_path}: {e:?}"),
+        })?;
     if st.kind() != S_IFREG {
-        return Err(format!("{sysroot_rel_path} is not a regular file"));
+        return Err(InitValidationError {
+            errno: Errno::EACCES,
+            message: format!("{sysroot_rel_path} is not a regular file"),
+        });
     }
     if (st.mode & 0o111) == 0 {
-        return Err(format!("{sysroot_rel_path} is not executable"));
+        return Err(InitValidationError {
+            errno: Errno::EACCES,
+            message: format!("{sysroot_rel_path} is not executable"),
+        });
     }
     let fd = vfs
         .openat(INIT, StartAnchor::Root, &full, abi::O_RDONLY, 0)
         .await
-        .map_err(|e| format!("open {sysroot_rel_path}: {e:?}"))?;
+        .map_err(|e| InitValidationError {
+            errno: e,
+            message: format!("open {sysroot_rel_path}: {e:?}"),
+        })?;
     let mut buf = [0u8; 256];
     let n = vfs.pread(INIT, fd, &mut buf, 0).await;
     let _ = vfs.close(INIT, fd).await;
-    let n = n.map_err(|e| format!("read {sysroot_rel_path}: {e:?}"))?;
+    let n = n.map_err(|e| InitValidationError {
+        errno: e,
+        message: format!("read {sysroot_rel_path}: {e:?}"),
+    })?;
     Ok(buf[..n].to_vec())
 }
 
 /// Validate that `/sysroot<init_path>` is an executable WASM module (`\0asm`) or a `#!` script
-/// whose target interpreter under `/sysroot` is an executable WASM module (`BOOT-R2-P1-06`).
-pub(crate) async fn validate_stage2_init_in_sysroot(
+/// whose target interpreter under `/sysroot` is an executable WASM module, explicitly returning
+/// `Errno::ENOEXEC` when given a native ELF binary (`\x7fELF`) or non-Wasm executable (`#134` Phase 3).
+pub(crate) async fn validate_stage2_init_in_sysroot_detailed(
     vfs: &Vfs,
     init_path: &str,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), InitValidationError> {
     const WASM_MAGIC: [u8; 4] = [0x00, b'a', b's', b'm'];
+    const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
     let header = read_exec_header_in_sysroot(vfs, init_path).await?;
     if header.len() >= 8 && header[..4] == WASM_MAGIC {
         return Ok(());
+    }
+    if header.starts_with(&ELF_MAGIC) {
+        return Err(InitValidationError {
+            errno: Errno::ENOEXEC,
+            message: format!(
+                "{init_path} is a native ELF binary (\\x7fELF); ENOEXEC: Stage 2 init must be a WebAssembly (\\0asm) module or #! script"
+            ),
+        });
     }
     if let Some(rest) = header.strip_prefix(b"#!") {
         let line_end = rest
@@ -8302,25 +9214,60 @@ pub(crate) async fn validate_stage2_init_in_sysroot(
             .position(|&b| b == b'\n' || b == b'\r')
             .unwrap_or(rest.len());
         let line = std::str::from_utf8(&rest[..line_end])
-            .map_err(|_| format!("{init_path} has non-UTF8 #! shebang"))?
+            .map_err(|_| InitValidationError {
+                errno: Errno::ENOEXEC,
+                message: format!("{init_path} has non-UTF8 #! shebang (ENOEXEC)"),
+            })?
             .trim();
         let Some(interp) = line.split_whitespace().next() else {
-            return Err(format!("{init_path} has empty #! interpreter"));
+            return Err(InitValidationError {
+                errno: Errno::ENOEXEC,
+                message: format!("{init_path} has empty #! interpreter (ENOEXEC)"),
+            });
         };
         if !interp.starts_with('/') || interp == init_path {
-            return Err(format!("{init_path} has invalid #! interpreter '{interp}'"));
+            return Err(InitValidationError {
+                errno: Errno::ENOEXEC,
+                message: format!("{init_path} has invalid #! interpreter '{interp}' (ENOEXEC)"),
+            });
         }
         let interp_header = read_exec_header_in_sysroot(vfs, interp).await?;
         if interp_header.len() >= 8 && interp_header[..4] == WASM_MAGIC {
             return Ok(());
         }
-        return Err(format!(
-            "{init_path} interpreter '{interp}' is not a valid WASM binary"
-        ));
+        if interp_header.starts_with(&ELF_MAGIC) {
+            return Err(InitValidationError {
+                errno: Errno::ENOEXEC,
+                message: format!(
+                    "{init_path} interpreter '{interp}' is a native ELF binary (\\x7fELF); ENOEXEC"
+                ),
+            });
+        }
+        return Err(InitValidationError {
+            errno: Errno::ENOEXEC,
+            message: format!(
+                "{init_path} interpreter '{interp}' is not a valid WASM binary (ENOEXEC)"
+            ),
+        });
     }
-    Err(format!(
-        "{init_path} is neither a WASM binary (\\0asm) nor a valid #! script"
-    ))
+    Err(InitValidationError {
+        errno: Errno::ENOEXEC,
+        message: format!(
+            "{init_path} is neither a WASM binary (\\0asm) nor a valid #! script (ENOEXEC)"
+        ),
+    })
+}
+
+/// Validate that `/sysroot<init_path>` is an executable WASM module (`\0asm`) or a `#!` script
+/// whose target interpreter under `/sysroot` is an executable WASM module (`BOOT-R2-P1-06`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) async fn validate_stage2_init_in_sysroot(
+    vfs: &Vfs,
+    init_path: &str,
+) -> std::result::Result<(), String> {
+    validate_stage2_init_in_sysroot_detailed(vfs, init_path)
+        .await
+        .map_err(|e| e.message)
 }
 
 #[cfg(test)]
@@ -8539,6 +9486,51 @@ mod stage1_validation_tests {
                     .await
                     .is_err()
             );
+
+            // Phase 3 (#134): ELF `/usr/bin/init` and ELF `#!` interpreter explicitly return ENOEXEC!
+            let elf_bytes = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+            let efd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/sysroot/sbin/elf-init",
+                    abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
+                    0o755,
+                )
+                .await
+                .unwrap();
+            vfs.pwrite(INIT, efd, elf_bytes, 0).await.unwrap();
+            vfs.close(INIT, efd).await.unwrap();
+            let elf_err = validate_stage2_init_in_sysroot_detailed(&vfs, "/sbin/elf-init")
+                .await
+                .unwrap_err();
+            assert_eq!(elf_err.errno, Errno::ENOEXEC);
+            assert!(
+                elf_err.message.contains("ELF") && elf_err.message.contains("ENOEXEC"),
+                "got: {}",
+                elf_err.message
+            );
+
+            let sfd = vfs
+                .openat(
+                    INIT,
+                    StartAnchor::Root,
+                    "/sysroot/sbin/elf-shebang",
+                    abi::O_CREAT | abi::O_WRONLY | abi::O_TRUNC,
+                    0o755,
+                )
+                .await
+                .unwrap();
+            vfs.pwrite(INIT, sfd, b"#!/sbin/elf-init\necho hi\n", 0)
+                .await
+                .unwrap();
+            vfs.close(INIT, sfd).await.unwrap();
+            let shebang_elf_err =
+                validate_stage2_init_in_sysroot_detailed(&vfs, "/sbin/elf-shebang")
+                    .await
+                    .unwrap_err();
+            assert_eq!(shebang_elf_err.errno, Errno::ENOEXEC);
+            assert!(shebang_elf_err.message.contains("ELF"));
         });
     }
 
@@ -8610,19 +9602,7 @@ mod stage1_validation_tests {
         // 3. Valid trust + authenticated releaseJson/releaseSig + signed kernel/initramfs descriptors
         //    passes; unauthenticated/tampered/mismatched/below-floor fails closed!
         let release_seed = [0x66u8; 32];
-        let release_pk = image::mldsa87_public_key_from_seed(&release_seed);
-        let trust = image::Trust {
-            format: "os.trust".to_string(),
-            version: image::TRUST_VERSION,
-            epoch: 1,
-            min_release_seq: 1,
-            root_mldsa_keys: std::collections::BTreeMap::new(),
-            root_slh_keys: std::collections::BTreeMap::new(),
-            release_keys: std::collections::BTreeMap::from([
-                image::TrustKeyEntry::new(image::ALG_ML_DSA_87, &release_pk).unwrap(),
-            ]),
-            revoked: std::collections::BTreeSet::new(),
-        };
+        let (trust, slh_sk) = crate::linux_boot::test_dual_trust(&release_seed, 0, 1);
         let trust_str = serde_json::to_string(&trust).unwrap();
         let k_sha = image::digest(b"wasm-kernel-bytes");
         let init_img_raw = b"{\"format\":\"os.image\",\"kind\":\"initramfs\"}";
@@ -8630,30 +9610,26 @@ mod stage1_validation_tests {
         let desc = abi::boot::default_kernel_descriptor_with_digests("3.0.0", &k_sha, &i_sha);
         let kernel_str = serde_json::to_string(&desc).unwrap();
         let kernel_sha = image::digest(kernel_str.as_bytes());
-        let sig_str = serde_json::to_string(
-            &image::sign_mldsa87(
-                image::SIGNING_DOMAIN_KERNEL_V3,
-                kernel_str.as_bytes(),
-                &release_seed,
-            )
-            .unwrap(),
-        )
+        let sig_str = String::from_utf8(crate::linux_boot::test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_KERNEL_V4,
+            kernel_str.as_bytes(),
+            &release_seed,
+            &slh_sk,
+        ))
         .unwrap();
         let init_desc = abi::boot::default_initramfs_descriptor_with_digest("3.0.0", &i_sha);
         let init_desc_str = serde_json::to_string(&init_desc).unwrap();
         let init_desc_sha = image::digest(init_desc_str.as_bytes());
-        let init_sig_str = serde_json::to_string(
-            &image::sign_mldsa87(
-                image::SIGNING_DOMAIN_KERNEL_V3,
-                init_desc_str.as_bytes(),
-                &release_seed,
-            )
-            .unwrap(),
-        )
+        let init_sig_str = String::from_utf8(crate::linux_boot::test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_KERNEL_V4,
+            init_desc_str.as_bytes(),
+            &release_seed,
+            &slh_sk,
+        ))
         .unwrap();
         let release_str = json!({
             "format": "os.release",
-            "version": 3,
+            "version": image::RELEASE_VERSION,
             "release_seq": 1,
             "initramfs": i_sha,
             "kernel_descriptor_sha384": kernel_sha,
@@ -8661,14 +9637,12 @@ mod stage1_validation_tests {
             "loader": { "client_kernel_sha384": k_sha },
         })
         .to_string();
-        let release_sig_str = serde_json::to_string(
-            &image::sign_mldsa87(
-                image::SIGNING_DOMAIN_RELEASE_V3,
-                release_str.as_bytes(),
-                &release_seed,
-            )
-            .unwrap(),
-        )
+        let release_sig_str = String::from_utf8(crate::linux_boot::test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_RELEASE_V4,
+            release_str.as_bytes(),
+            &release_seed,
+            &slh_sk,
+        ))
         .unwrap();
 
         let good_opts = json!({

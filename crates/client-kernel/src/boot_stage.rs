@@ -452,6 +452,7 @@ pub struct TwoStageBoot<
     esp_cowfs: Option<Rc<CowFs<H, P>>>,
     esp_dirty_guard: Option<DirtyFlushGuard>,
     active_boot_entry: Option<abi::boot::ActiveBootEntry>,
+    boot_policy: crate::linux_boot::BootPolicyCell,
     selected_init_path: String,
     home_cowfs: Option<Rc<dyn Filesystem>>,
     mounted_root: Option<MountedRootInfo>,
@@ -786,7 +787,7 @@ async fn validate_init_executable_in_root(
     let _ = vfs.close(1, fd).await;
     let n = n?;
     let head = &hdr[..n];
-    if head.starts_with(b"\0asm") {
+    if head.len() >= 8 && head.starts_with(b"\0asm") {
         return Ok(());
     }
     if let Some(rest) = head.strip_prefix(b"#!") {
@@ -1087,6 +1088,7 @@ struct PreparedEspPlan<H: HeadStore + 'static, P: PackStore + 'static> {
     esp_dirty_guard: Option<DirtyFlushGuard>,
     entry: abi::boot::BlsEntry,
     kernel: abi::boot::WasmKernelDescriptor,
+    locked_policy: abi::boot::LockedBootPolicy,
     effective_cmdline: String,
     oneshot_used: bool,
     version: String,
@@ -1612,6 +1614,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             esp_cowfs: None,
             esp_dirty_guard: None,
             active_boot_entry: None,
+            boot_policy: crate::linux_boot::BootPolicyCell::new(),
             selected_init_path: DEFAULT_STAGE2_INIT.to_string(),
             home_cowfs: None,
             mounted_root: None,
@@ -1637,6 +1640,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         available_snapshots: Vec<String>,
         message: impl Into<String>,
     ) -> BootStage {
+        // Roll back any Stage 1 locked boot policy written during the aborted boot attempt so
+        // explicit recovery actions (`fork_from_recovery`, `rollback_to_snapshot`) can retry cleanly.
+        self.boot_policy.reset_for_reboot();
+        let _ = self
+            .vfs
+            .unlinkat(1, StartAnchor::Root, abi::boot::BOOT_POLICY_PATH, false)
+            .await;
         let state = RecoveryState {
             reason,
             volume_uuid,
@@ -1948,6 +1958,76 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 .await);
         }
         let init_path = abi::boot::parse_init_from_cmdline(&effective_cmdline);
+        // Phase 3 (#134): Discover lex-ordered `<entry>.extra.d/` sidecars strictly from the
+        // same ESP and lock immutable `LockedBootPolicy` + `/run/os/boot-policy.json` (`0444`)
+        // BEFORE consuming oneshot, mounting `/sysroot`, or prompting for `crypttab`!
+        let extra_sidecars = match crate::linux_boot::discover_esp_entry_sidecars(
+            &esp.fs,
+            &esp_state.selected.id,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                drop(esp_dirty_guard);
+                let _ = esp.fs.close_clean().await;
+                return Ok(self
+                    .enter_recovery(
+                        RecoveryReason::IoError {
+                            errno: errno_name(e),
+                            detail: format!("invalid ESP .extra.d sidecar: {e:?}"),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        format!("Refusing to boot: invalid ESP sidecar directory ({e:?})."),
+                    )
+                    .await);
+            }
+        };
+        let locked_policy = match crate::linux_boot::build_locked_boot_policy(
+            &esp_state.selected,
+            &kernel_desc,
+            extra_sidecars,
+            &effective_cmdline,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                drop(esp_dirty_guard);
+                let _ = esp.fs.close_clean().await;
+                return Ok(self
+                    .enter_recovery(
+                        RecoveryReason::IoError {
+                            errno: errno_name(e.errno),
+                            detail: e.to_string(),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        format!("Invalid Stage 1 boot policy: {e}"),
+                    )
+                    .await);
+            }
+        };
+        if let Err(e) = crate::linux_boot::lock_and_publish_boot_policy(
+            &self.vfs,
+            &mut self.boot_policy,
+            locked_policy.clone(),
+        )
+        .await
+        {
+            drop(esp_dirty_guard);
+            let _ = esp.fs.close_clean().await;
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: errno_name(e.errno),
+                        detail: e.to_string(),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    format!("Failed to lock Stage 1 boot policy: {e}"),
+                )
+                .await);
+        }
         // Fail closed on read-only ESP oneshot consumption (`BOOT-R3-P1-03`).
         if let Err(e) = crate::linux_boot::consume_esp_oneshot(&esp.fs, &esp_state).await {
             drop(esp_dirty_guard);
@@ -2036,6 +2116,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             esp_dirty_guard,
             entry: esp_state.selected,
             kernel: kernel_desc,
+            locked_policy,
             effective_cmdline,
             oneshot_used: esp_state.oneshot_used,
             version,
@@ -2355,6 +2436,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             for (dir, mode) in [
                 ("/sysroot/etc", 0o755u16),
                 ("/sysroot/etc/cryptsetup-keys.d", 0o700u16),
+            ] {
+                crate::linux_boot::ensure_dir_ro_tolerant(&self.vfs, dir, mode).await?;
+            }
+            for (dir, mode) in [
                 ("/sysroot/mnt", 0o755u16),
                 ("/sysroot/mnt/public", 0o755u16),
                 ("/sysroot/mnt/sysroots", 0o755u16),
@@ -2366,7 +2451,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             crate::linux_boot::seed_local_tables(&self.vfs, "/sysroot", concrete_uuid).await?;
         }
 
-        crate::linux_boot::publish_active_boot_entry_tracked(
+        crate::linux_boot::publish_active_boot_entry_tracked_with_policy(
             &self.vfs,
             &self.dm_reg,
             "/sysroot",
@@ -2375,6 +2460,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             plan.oneshot_used,
             &plan.version,
             plan.kernel.clone(),
+            &plan.locked_policy,
         )
         .await
     }
@@ -3441,6 +3527,39 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
     pub fn active_boot_entry(&self) -> Option<&abi::boot::ActiveBootEntry> {
         self.active_boot_entry.as_ref()
+    }
+
+    pub fn locked_boot_policy(&self) -> Option<&abi::boot::LockedBootPolicy> {
+        self.boot_policy.get()
+    }
+
+    /// Attempt to lock or replace the Stage 1 boot policy; fails closed with `Errno::EPERM` once locked.
+    pub fn try_lock_boot_policy(
+        &mut self,
+        policy: abi::boot::LockedBootPolicy,
+    ) -> Result<&abi::boot::LockedBootPolicy, abi::Error> {
+        self.boot_policy.lock(policy)
+    }
+
+    /// Guard `/proc/cmdline` updates against mutation after Stage 1 boot policy lock (`Errno::EPERM`).
+    pub fn try_set_cmdline(&self, cmdline: impl Into<String>) -> Result<(), abi::Error> {
+        self.boot_policy.try_set_cmdline(&self.vfs, cmdline)
+    }
+
+    /// Guard active boot entry mutation after Stage 1 boot policy lock (`Errno::EPERM`).
+    pub fn try_set_active_boot_entry(
+        &mut self,
+        entry: abi::boot::ActiveBootEntry,
+    ) -> Result<(), abi::Error> {
+        if self.boot_policy.is_locked() && self.active_boot_entry.is_some() {
+            return Err(abi::Error::because(
+                Errno::EPERM,
+                "active boot entry is immutable after boot policy lock",
+            ));
+        }
+        self.boot_policy.verify_active_entry_matches(&entry)?;
+        self.active_boot_entry = Some(entry);
+        Ok(())
     }
 
     pub fn selected_init_path(&self) -> &str {

@@ -1568,6 +1568,18 @@ pub(crate) struct BootVfsOptions {
     pub(crate) cloud_volume_id: Option<String>,
     #[serde(default, alias = "cloud_tenant")]
     pub(crate) cloud_tenant: Option<String>,
+    /// Optional Cloud `/boot` ESP source coordinates & pinned root (`#134` Phase 3).
+    #[serde(default, alias = "cloud_esp_tenant")]
+    pub(crate) cloud_esp_tenant: Option<String>,
+    #[serde(default, alias = "cloud_esp_volume_id")]
+    pub(crate) cloud_esp_volume_id: Option<String>,
+    #[serde(default, alias = "cloud_esp_expected_public_root")]
+    pub(crate) cloud_esp_expected_public_root: Option<String>,
+    /// Optional OCI image/catalog hint for `oci:sr:...` boots (`#134` Phase 3).
+    #[serde(default, alias = "cloud_image_ref")]
+    pub(crate) cloud_image_ref: Option<String>,
+    #[serde(default, alias = "cloud_catalog_id")]
+    pub(crate) cloud_catalog_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -2230,7 +2242,9 @@ pub(crate) struct VfsRuntime {
     pub(crate) esp_mount_read_only: bool,
     pub(crate) esp_dirty_guard: Option<crate::cowfs_bridge::DirtyFlushGuard>,
     pub(crate) active_boot_entry: Option<abi::boot::ActiveBootEntry>,
+    pub(crate) boot_policy: crate::linux_boot::BootPolicyCell,
     pub(crate) stage1_failure: Option<abi::boot::Stage1Failure>,
+    pub(crate) stage1_failure_errno: Option<String>,
     pub(crate) mounted_root: Option<crate::boot_stage::MountedRootInfo>,
     pub(crate) boot_profile: crate::boot_stage::BootProfile,
     pub(crate) boot_stage: crate::boot_stage::BootStage,
@@ -2276,6 +2290,30 @@ pub(crate) struct VfsRuntime {
     pub(crate) gid_names: HashMap<u32, String>,
     next_tmp_id: u64,
     next_scoped_pid: u32,
+}
+
+impl VfsRuntime {
+    /// Guard `/proc/cmdline` writes against mutation after Stage 1 boot policy lock (`EPERM`).
+    #[allow(dead_code)]
+    pub(crate) fn try_set_cmdline(&self, cmdline: impl Into<String>) -> Result<(), abi::Error> {
+        self.boot_policy.try_set_cmdline(&self.vfs, cmdline)
+    }
+
+    /// Guard active boot entry assignment against post-lock mutation or policy divergence (`EPERM`).
+    pub(crate) fn try_set_active_boot_entry(
+        &mut self,
+        entry: abi::boot::ActiveBootEntry,
+    ) -> Result<(), abi::Error> {
+        if self.boot_policy.is_locked() && self.active_boot_entry.is_some() {
+            return Err(abi::Error::because(
+                Errno::EPERM,
+                "active boot entry is immutable after boot policy lock",
+            ));
+        }
+        self.boot_policy.verify_active_entry_matches(&entry)?;
+        self.active_boot_entry = Some(entry);
+        Ok(())
+    }
 }
 
 fn install_vfs_proc_hooks(vfs: &Vfs, state: &Rc<RefCell<crate::State>>) {
@@ -3511,7 +3549,9 @@ impl VfsRuntime {
             esp_mount_read_only: false,
             esp_dirty_guard: None,
             active_boot_entry: None,
+            boot_policy: crate::linux_boot::BootPolicyCell::new(),
             stage1_failure: None,
+            stage1_failure_errno: None,
             mounted_root: None,
             boot_profile: crate::boot_stage::BootProfile::default(),
             boot_stage: crate::boot_stage::BootStage::Stage1,

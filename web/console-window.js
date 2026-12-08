@@ -25,6 +25,75 @@ async function sha384Hex(bytes) {
   return bytesToHex(new Uint8Array(digest));
 }
 
+function entryQualifiedId(entry) {
+  if (!entry || typeof entry !== 'object') return '';
+  if (typeof entry.qualified_id === 'string' && entry.qualified_id) {
+    return entry.qualified_id;
+  }
+  const id = typeof entry.id === 'string'
+    ? entry.id
+    : typeof entry.entry_id === 'string'
+      ? entry.entry_id
+      : '';
+  if (entry.source?.kind === 'cloud' && entry.source.tenant && entry.source.volume_id) {
+    return `cloud:${entry.source.tenant}/${entry.source.volume_id}/${id}`;
+  }
+  return id ? `local:${id}` : '';
+}
+
+function isCloudEspEntry(entry) {
+  if (!entry || typeof entry !== 'object') return false;
+  return (
+    entry.source?.kind === 'cloud'
+    || (typeof entry.qualified_id === 'string' && entry.qualified_id.startsWith('cloud:'))
+  );
+}
+
+function parseCloudSourceFromEntry(entry) {
+  if (entry?.source?.kind === 'cloud' && entry.source.tenant && entry.source.volume_id) {
+    return { tenant: entry.source.tenant, volumeId: entry.source.volume_id };
+  }
+  const qid = entryQualifiedId(entry);
+  if (qid.startsWith('cloud:')) {
+    const parts = qid.slice('cloud:'.length).split('/');
+    if (parts.length === 3 && parts[0] && parts[1]) {
+      return { tenant: parts[0], volumeId: parts[1] };
+    }
+  }
+  return { tenant: '', volumeId: '' };
+}
+
+function normalizeTargetQualifiedId(id) {
+  if (typeof id !== 'string' || !id) return null;
+  if (id.startsWith('local:') || id.startsWith('cloud:')) return id;
+  return `local:${id}`;
+}
+
+function stripLocalPrefix(id) {
+  if (typeof id !== 'string') return '';
+  return id.startsWith('local:') ? id.slice('local:'.length) : id;
+}
+
+function isEnoexecFailure(failureOrText) {
+  if (typeof failureOrText === 'string') {
+    return /\bENOEXEC\b/i.test(failureOrText) || /\bELF\b/.test(failureOrText);
+  }
+  if (!failureOrText || typeof failureOrText !== 'object') return false;
+  if (failureOrText.errno === 'ENOEXEC') return true;
+  if (failureOrText.kind === 'not_bootable') {
+    const combined = `${failureOrText.message ?? ''} ${failureOrText.detail ?? ''}`;
+    return /\bENOEXEC\b/i.test(combined) || /\bELF\b/.test(combined);
+  }
+  return false;
+}
+
+function zeroizeBufferSafe(buf) {
+  if (!buf) return;
+  try {
+    if (buf.buffer && buf.buffer.byteLength > 0) buf.fill(0);
+  } catch { /* detached or already zeroized */ }
+}
+
 // =============================================================================
 // Dedicated Worker entrypoint: hosts real OPFS FileSystemSyncAccessHandle +
 // strict IndexedDB + Web Locks (`os-vol:<uuid>`) + compiled `OfflineBootRuntime`
@@ -47,6 +116,71 @@ if (IS_WORKER) {
   let pid1SwitchedToStage2 = false;
   let standaloneSessionId = '';
   const kernelId = self.crypto?.randomUUID?.() ?? `standalone-${Date.now()}-${Math.random()}`;
+  const pendingCrypttabPrompts = new Map();
+  let nextCrypttabId = 1;
+  const CRYPTTAB_PROMPT_TIMEOUT_MS = 5 * 60 * 1000;
+
+  function cancelPendingCrypttabPrompts(reason = 'cancelled') {
+    for (const [requestId, waiter] of pendingCrypttabPrompts.entries()) {
+      clearTimeout(waiter.timer);
+      try {
+        self.postMessage({
+          type: 'event',
+          event: 'stage1-crypttab-prompt-closed',
+          value: { requestId, reason },
+        });
+      } catch { /* ignore post failure */ }
+      waiter.resolve(null);
+    }
+    pendingCrypttabPrompts.clear();
+  }
+
+  self.stage1_prompt_crypttab = async reqJson => {
+    let req = {};
+    try {
+      req = typeof reqJson === 'string' ? JSON.parse(reqJson) : (reqJson ?? {});
+    } catch {
+      return null;
+    }
+    const requestId = `standalone-crypttab-${nextCrypttabId++}`;
+    const payload = {
+      requestId,
+      qualifiedEntryId: String(req.qualifiedEntryId ?? req.qualified_entry_id ?? ''),
+      mapperName: String(req.mapperName ?? req.mapper_name ?? ''),
+      device: String(req.device ?? ''),
+      attempt: Number.isInteger(req.attempt) && req.attempt > 0 ? req.attempt : 1,
+      maxTries: Number.isInteger(req.maxTries ?? req.max_tries) && (req.maxTries ?? req.max_tries) > 0
+        ? (req.maxTries ?? req.max_tries)
+        : 1,
+      readonly: Boolean(req.readonly),
+      error: typeof req.error === 'string' && req.error ? req.error : null,
+    };
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        if (!pendingCrypttabPrompts.delete(requestId)) return;
+        try {
+          self.postMessage({
+            type: 'event',
+            event: 'stage1-crypttab-prompt-closed',
+            value: { requestId, reason: 'timeout' },
+          });
+        } catch { /* ignore */ }
+        resolve(null);
+      }, CRYPTTAB_PROMPT_TIMEOUT_MS);
+      pendingCrypttabPrompts.set(requestId, { resolve, timer });
+      try {
+        self.postMessage({
+          type: 'event',
+          event: 'stage1-crypttab-prompt',
+          value: payload,
+        });
+      } catch {
+        clearTimeout(timer);
+        pendingCrypttabPrompts.delete(requestId);
+        resolve(null);
+      }
+    });
+  };
 
   // H3: Subscribe to cross-tab trust-rotation broadcasts so standalone workers also pick up
   // committed revocations immediately for live OCI pulls/mounts.
@@ -272,6 +406,7 @@ if (IS_WORKER) {
   }
 
   async function bootStandaloneOnKernel(bootProfile, bootArgs) {
+    cancelPendingCrypttabPrompts('reboot');
     await stopStandalonePid1();
     if (executorMod) {
       if (standaloneSessionId) {
@@ -298,17 +433,26 @@ if (IS_WORKER) {
     pid1SwitchedToStage2 = false;
     standaloneSessionId = '';
 
-    const stage1Status = JSON.parse(await kernel.boot_stage1_standalone(
-      store,
-      JSON.stringify(bootProfile),
-      bootArgs.initramfsJson,
-      bootArgs.rootTemplateJson,
-      bootArgs.baseJson,
-      bootArgs.extensionsJson ?? [],
-      bootArgs.bootOptsJson ?? undefined,
-    ));
+    let stage1Status;
+    try {
+      stage1Status = JSON.parse(await kernel.boot_stage1_standalone(
+        store,
+        JSON.stringify(bootProfile),
+        bootArgs.initramfsJson,
+        bootArgs.rootTemplateJson,
+        bootArgs.baseJson,
+        bootArgs.extensionsJson ?? [],
+        bootArgs.bootOptsJson ?? undefined,
+      ));
+    } finally {
+      cancelPendingCrypttabPrompts('stage1_complete');
+    }
     if (stage1Status.stage !== 'stage1') {
-      return { status: stage1Status, bootHealthy: false, pagerStats: pager.stats() };
+      let bootMenu = stage1Status.esp ?? null;
+      if (!bootMenu && stage1Status.stage === 'stage0_menu') {
+        try { bootMenu = JSON.parse(await kernel.boot_menu_inspect()); } catch { /* best-effort */ }
+      }
+      return { status: stage1Status, bootHealthy: false, ...(bootMenu ? { bootMenu } : {}), pagerStats: pager.stats() };
     }
 
     // Execute real packaged Stage 1 `/init` (`early_init.wasm`) -> `/bin/switch_root` ->
@@ -347,8 +491,39 @@ if (IS_WORKER) {
       requireStage2: true,
       isStage2Verified: () => pid1SwitchedToStage2,
     });
+    cancelPendingCrypttabPrompts('pid1_complete');
     if (pid1Ended) {
-      throw new Error(`PID 1 init exited prematurely before boot-healthy: ${pid1Error.trim() || 'exit'}`);
+      const detail = pid1Error.trim() || 'exit';
+      const enoexec = isEnoexecFailure(detail);
+      await stopStandalonePid1();
+      let esp = null;
+      try {
+        esp = JSON.parse(await kernel.boot_menu_inspect());
+      } catch { /* best-effort inspect for standalone Stage 0 menu */ }
+      const attemptedId = bootArgs.bootEntry
+        ?? esp?.active?.qualified_id
+        ?? esp?.active?.entry_id
+        ?? null;
+      const failure = {
+        kind: 'not_bootable',
+        ...(enoexec ? { errno: 'ENOEXEC' } : {}),
+        message: enoexec
+          ? 'Executable Format Not Supported (ENOEXEC): native ELF binaries cannot execute as WebAssembly Stage 2 init.'
+          : 'PID 1 init exited prematurely before boot-healthy.',
+        detail,
+        ...(attemptedId ? { entry_id: stripLocalPrefix(attemptedId), qualified_id: normalizeTargetQualifiedId(attemptedId) } : {}),
+      };
+      return {
+        status: {
+          stage: 'stage0_menu',
+          failure,
+          esp,
+          banners: [],
+        },
+        bootHealthy: false,
+        bootMenu: esp,
+        pagerStats: pager.stats(),
+      };
     }
     if (!health.healthy) {
       throw new Error(`Timed out waiting for PID 1 /usr/bin/init boot-healthy (${pid1Error.trim() || 'no stderr'})`);
@@ -437,6 +612,26 @@ if (IS_WORKER) {
     try {
       let result;
       switch (cmd) {
+        case 'stage1_crypttab_reply': {
+          const reqId = typeof args.requestId === 'string' ? args.requestId : '';
+          const pass = args.passphrase instanceof Uint8Array ? args.passphrase : null;
+          const waiter = pendingCrypttabPrompts.get(reqId);
+          if (!waiter) {
+            zeroizeBufferSafe(pass);
+            result = { ok: false, stale: true };
+            break;
+          }
+          clearTimeout(waiter.timer);
+          pendingCrypttabPrompts.delete(reqId);
+          if (args.cancelled === true || pass === null) {
+            zeroizeBufferSafe(pass);
+            waiter.resolve(null);
+          } else {
+            waiter.resolve(pass);
+          }
+          result = { ok: true };
+          break;
+        }
         case 'boot': {
           pager = createImagePager({
             fetch: async () => {
@@ -464,6 +659,7 @@ if (IS_WORKER) {
             releaseSigText: args.releaseSigText ?? null,
             initramfsDescText: args.initramfsDescText ?? null,
             initramfsSigText: args.initramfsSigText ?? null,
+            bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
             bootOptsJson: args.bootOptsJson ?? null,
           };
           if (!lastBootArgs.bootOptsJson) {
@@ -545,7 +741,11 @@ if (IS_WORKER) {
             cmdlineOverride: args.cmdlineOverride,
           });
           if (globalThis.crossOriginIsolated) {
-            const nextArgs = { ...lastBootArgs, bootOptsJson };
+            const nextArgs = {
+              ...lastBootArgs,
+              bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
+              bootOptsJson,
+            };
             result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, nextArgs);
           } else {
             if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) {
@@ -555,9 +755,16 @@ if (IS_WORKER) {
               );
             }
             if (runtime && typeof args.bootEntry === 'string' && args.bootEntry.trim()) {
+              const rawEntry = args.bootEntry.trim();
+              if (rawEntry.startsWith('cloud:')) {
+                throw Object.assign(
+                  new Error('Cloud ESP boot entries cannot be written to local /boot/loader/oneshot.'),
+                  { errno: 'EOPNOTSUPP' },
+                );
+              }
               await runtime.write_file(
                 '/boot/loader/oneshot',
-                new TextEncoder().encode(`${args.bootEntry.trim()}\n`),
+                new TextEncoder().encode(`${stripLocalPrefix(rawEntry)}\n`),
                 0o644,
                 true,
               );
@@ -697,6 +904,7 @@ if (IS_WORKER) {
             : (runtime ? await runtime.flush_for_suspend() : null);
           break;
         case 'close_clean_with_prune':
+          cancelPendingCrypttabPrompts('shutdown');
           if (kernel) {
             await stopStandalonePid1();
             result = JSON.parse(await kernel.close_clean_root());
@@ -802,8 +1010,15 @@ function runAttachedConsole(owner) {
 function createWorkerRpc() {
   const worker = new Worker(import.meta.url, { type: 'module' });
   const pending = new Map();
+  const listeners = new Map();
   let nextId = 1;
   worker.onmessage = ({ data }) => {
+    if (data?.type === 'event' && typeof data.event === 'string') {
+      for (const fn of listeners.get(data.event) ?? []) {
+        try { fn(data.value); } catch { /* ignore listener failure */ }
+      }
+      return;
+    }
     const waiter = pending.get(data.id);
     if (!waiter) return;
     pending.delete(data.id);
@@ -826,7 +1041,12 @@ function createWorkerRpc() {
       worker.postMessage({ id, cmd, args }, transfer);
     });
   }
-  return { worker, call };
+  function on(event, fn) {
+    if (!listeners.has(event)) listeners.set(event, new Set());
+    listeners.get(event).add(fn);
+    return () => listeners.get(event)?.delete(fn);
+  }
+  return { worker, call, on };
 }
 
 function el(tag, attrs = {}, ...children) {
@@ -883,9 +1103,202 @@ async function runStandaloneOfflineBoot(params) {
   let bootMenuEditing = false;
   let bootMenuCmdlineDraft = '';
   let bootMenuBusy = false;
+  let activeCrypttabPrompt = null;
+  let crypttabSubmitting = false;
+  let crypttabOverlayEl = null;
   let closed = false;
 
   const transcriptLines = [];
+
+  function unmountCrypttabModal() {
+    if (crypttabOverlayEl) {
+      const input = crypttabOverlayEl.querySelector('[data-crypttab-input]');
+      if (input) input.value = '';
+      crypttabOverlayEl.remove();
+      crypttabOverlayEl = null;
+    }
+  }
+
+  async function submitCrypttabPassphrase(inputEl) {
+    const prompt = activeCrypttabPrompt;
+    if (!prompt || crypttabSubmitting) return;
+    crypttabSubmitting = true;
+    const submitBtn = crypttabOverlayEl?.querySelector('[data-crypttab-submit]');
+    const cancelBtn = crypttabOverlayEl?.querySelector('[data-crypttab-cancel]');
+    if (submitBtn) submitBtn.disabled = true;
+    if (cancelBtn) cancelBtn.disabled = true;
+    const val = inputEl ? inputEl.value : '';
+    const rawBuf = new Uint8Array(val.length * 3 + 16);
+    let passBuf = null;
+    try {
+      const { written } = new TextEncoder().encodeInto(val, rawBuf);
+      passBuf = new Uint8Array(written);
+      passBuf.set(rawBuf.subarray(0, written));
+      if (inputEl) inputEl.value = '';
+      rawBuf.fill(0);
+      await rpc.call(
+        'stage1_crypttab_reply',
+        { requestId: prompt.requestId, cancelled: false, passphrase: passBuf },
+        [passBuf.buffer],
+      );
+      if (activeCrypttabPrompt?.requestId === prompt.requestId) {
+        activeCrypttabPrompt = null;
+        unmountCrypttabModal();
+      }
+    } catch {
+      if (activeCrypttabPrompt?.requestId === prompt.requestId) {
+        activeCrypttabPrompt = null;
+        unmountCrypttabModal();
+      }
+    } finally {
+      if (inputEl) inputEl.value = '';
+      rawBuf.fill(0);
+      zeroizeBufferSafe(passBuf);
+      crypttabSubmitting = false;
+    }
+  }
+
+  async function cancelCrypttabPrompt(inputEl = null) {
+    const prompt = activeCrypttabPrompt;
+    if (!prompt || crypttabSubmitting) return;
+    crypttabSubmitting = true;
+    if (inputEl) inputEl.value = '';
+    const existingInput = crypttabOverlayEl?.querySelector('[data-crypttab-input]');
+    if (existingInput) existingInput.value = '';
+    activeCrypttabPrompt = null;
+    unmountCrypttabModal();
+    try {
+      await rpc.call('stage1_crypttab_reply', {
+        requestId: prompt.requestId,
+        cancelled: true,
+        passphrase: null,
+      });
+    } catch { /* ignore late cancel failure */ }
+    finally {
+      crypttabSubmitting = false;
+    }
+  }
+
+  function mountCrypttabModal() {
+    const prompt = activeCrypttabPrompt;
+    unmountCrypttabModal();
+    if (!prompt || closed) return;
+    const titleId = `sc-crypttab-title-${String(prompt.requestId).replace(/[^A-Za-z0-9_-]/g, '')}`;
+    const inputId = `sc-crypttab-input-${String(prompt.requestId).replace(/[^A-Za-z0-9_-]/g, '')}`;
+    const input = el('input', {
+      id: inputId,
+      className: 'standalone-input',
+      type: 'password',
+      name: 'passphrase',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      required: 'required',
+      placeholder: 'Enter LUKS2 passphrase',
+      'data-crypttab-input': '1',
+    });
+    const metaRow = (label, value, attr) => el('div', { className: 'standalone-crypttab-row' },
+      el('dt', {}, label),
+      el('dd', {}, el('code', attr ? { [attr]: value } : {}, value)),
+    );
+    const meta = el('dl', { className: 'standalone-crypttab-meta' },
+      metaRow('Locked Boot Entry', prompt.qualifiedEntryId || '(unknown)', 'data-crypttab-entry-id'),
+      metaRow('Mapper', prompt.mapperName ? `/dev/mapper/${prompt.mapperName}` : '(unknown)', 'data-crypttab-mapper'),
+      metaRow('Device', prompt.device || '(unknown)', 'data-crypttab-device'),
+      metaRow('Attempt', `${prompt.attempt} / ${prompt.maxTries}`, 'data-crypttab-attempt'),
+    );
+    const form = el('form', {
+      className: 'standalone-crypttab-form',
+      'data-crypttab-form': '1',
+      onSubmit: ev => {
+        ev.preventDefault();
+        void submitCrypttabPassphrase(input);
+      },
+    },
+      el('label', { for: inputId, className: 'standalone-boot-hint' }, 'LUKS2 Passphrase'),
+      input,
+      el('div', { className: 'standalone-crypttab-actions' },
+        el('button', {
+          className: 'standalone-btn primary',
+          type: 'submit',
+          'data-crypttab-submit': '1',
+        }, 'Unlock'),
+        el('button', {
+          className: 'standalone-btn',
+          type: 'button',
+          'data-crypttab-cancel': '1',
+          onClick: () => { void cancelCrypttabPrompt(input); },
+        }, 'Cancel (Esc)'),
+      ),
+    );
+    const head = el('div', { className: 'standalone-crypttab-head' },
+      el('h2', { id: titleId, className: 'standalone-crypttab-title' }, 'Unlock Encrypted Volume (crypttab)'),
+      prompt.readonly ? el('span', { className: 'standalone-badge ro', 'data-crypttab-readonly': '1' }, 'Read-Only') : null,
+    );
+    const errBox = prompt.error
+      ? el('div', { className: 'standalone-crypttab-error', role: 'alert', 'data-crypttab-error': '1' }, prompt.error)
+      : null;
+    const dialog = el('div', {
+      className: 'standalone-crypttab-dialog',
+      role: 'dialog',
+      'aria-modal': 'true',
+      'aria-labelledby': titleId,
+    }, head, meta, errBox, form);
+    const backdrop = el('div', {
+      className: 'standalone-crypttab-backdrop',
+      'data-stage1-crypttab-modal': '1',
+      'data-crypttab-request-id': prompt.requestId,
+    }, dialog);
+    document.body.append(backdrop);
+    crypttabOverlayEl = backdrop;
+    input.focus();
+  }
+
+  rpc.on('stage1-crypttab-prompt', ev => {
+    if (!ev || typeof ev !== 'object' || !ev.requestId) return;
+    crypttabSubmitting = false;
+    activeCrypttabPrompt = {
+      requestId: String(ev.requestId),
+      qualifiedEntryId: String(ev.qualifiedEntryId ?? ev.qualified_entry_id ?? ''),
+      mapperName: String(ev.mapperName ?? ev.mapper_name ?? ''),
+      device: String(ev.device ?? ''),
+      attempt: Number.isInteger(ev.attempt) && ev.attempt > 0 ? ev.attempt : 1,
+      maxTries: Number.isInteger(ev.maxTries ?? ev.max_tries) && (ev.maxTries ?? ev.max_tries) > 0
+        ? (ev.maxTries ?? ev.max_tries)
+        : 1,
+      readonly: Boolean(ev.readonly),
+      error: typeof ev.error === 'string' && ev.error ? ev.error : null,
+    };
+    mountCrypttabModal();
+  });
+
+  rpc.on('stage1-crypttab-prompt-closed', ev => {
+    const reqId = ev?.requestId ?? ev?.request_id ?? null;
+    if (!activeCrypttabPrompt) return;
+    if (reqId && activeCrypttabPrompt.requestId !== reqId) return;
+    activeCrypttabPrompt = null;
+    crypttabSubmitting = false;
+    unmountCrypttabModal();
+  });
+
+  function normalizedBootEntries(data = bootMenuData) {
+    const seen = new Set();
+    const out = [];
+    const rawLocal = Array.isArray(data?.entries) ? data.entries : [];
+    const rawCloud = Array.isArray(data?.cloudEntries) ? data.cloudEntries : [];
+    for (const raw of [...rawLocal, ...rawCloud]) {
+      if (!raw || typeof raw !== 'object') continue;
+      const isCloud = isCloudEspEntry(raw);
+      const entry = {
+        ...raw,
+        source: isCloud ? raw.source : { kind: 'local' },
+      };
+      entry.qualified_id = entryQualifiedId(entry);
+      if (!entry.qualified_id || seen.has(entry.qualified_id)) continue;
+      seen.add(entry.qualified_id);
+      out.push(entry);
+    }
+    return out;
+  }
 
   function entryOptionsText(entry) {
     if (!entry) return '';
@@ -893,19 +1306,31 @@ async function runStandaloneOfflineBoot(params) {
     return typeof entry.options === 'string' ? entry.options.trim() : '';
   }
 
-  async function refreshBootMenu({ autoOpen = true } = {}) {
+  function applyBootMenuData(nextData, { autoOpen = true, preferredQualifiedId = null } = {}) {
+    bootMenuData = nextData;
+    const entries = normalizedBootEntries(bootMenuData);
+    const activeQid = preferredQualifiedId
+      ?? (bootMenuData?.active ? entryQualifiedId(bootMenuData.active) : null)
+      ?? normalizeTargetQualifiedId(currentStatus?.failure?.qualified_id ?? currentStatus?.failure?.entry_id)
+      ?? normalizeTargetQualifiedId(bootMenuData?.loader?.default);
+    const idx = activeQid ? entries.findIndex(e => entryQualifiedId(e) === activeQid) : -1;
+    bootMenuSelectedIdx = idx >= 0 ? idx : 0;
+    bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]) || bootMenuData?.cmdline || '';
+    if (autoOpen && (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force')) {
+      bootMenuVisible = true;
+    }
+  }
+
+  async function refreshBootMenu({ autoOpen = true, fallbackData = null, preferredQualifiedId = null } = {}) {
     try {
-      bootMenuData = await api.bootMenuInspect();
-      const entries = bootMenuData?.entries ?? [];
-      const activeId = bootMenuData?.active?.entry_id ?? bootMenuData?.loader?.default ?? null;
-      const idx = entries.findIndex(e => e.id === activeId);
-      bootMenuSelectedIdx = idx >= 0 ? idx : 0;
-      bootMenuCmdlineDraft = entryOptionsText(entries[bootMenuSelectedIdx]) || bootMenuData?.cmdline || '';
-      if (autoOpen && (bootMenuData?.loader?.timeout === 'menu_force' || bootMenuData?.loader?.timeout === 'menu-force')) {
-        bootMenuVisible = true;
-      }
+      const inspected = await api.bootMenuInspect();
+      applyBootMenuData(inspected, { autoOpen, preferredQualifiedId });
     } catch {
-      bootMenuData = null;
+      if (fallbackData) {
+        applyBootMenuData(fallbackData, { autoOpen, preferredQualifiedId });
+      } else {
+        bootMenuData = null;
+      }
     }
   }
 
@@ -931,27 +1356,45 @@ async function runStandaloneOfflineBoot(params) {
   }
 
   async function bootSelectedEntry(customCmdline = null) {
-    const entries = bootMenuData?.entries ?? [];
+    const entries = normalizedBootEntries();
     const entry = entries[bootMenuSelectedIdx];
     if (!entry || bootMenuBusy) return;
+    const qid = entryQualifiedId(entry);
     bootMenuBusy = true;
     const cmdlineOverride = customCmdline != null && customCmdline.trim() && customCmdline.trim() !== entryOptionsText(entry)
       ? customCmdline.trim()
       : null;
     transcriptLines.push(
-      `[stage0] Rebooting into BLS entry ${entry.id} (${entry.title})${cmdlineOverride ? ` [cmdline override: ${cmdlineOverride}]` : ''}...`,
+      `[stage0] Rebooting into BLS entry ${qid} (${entry.title})${cmdlineOverride ? ` [cmdline override: ${cmdlineOverride}]` : ''}...`,
     );
     render();
     try {
-      const rb = await api.rebootWithBootEntry(entry.id, cmdlineOverride);
+      const rb = await api.rebootWithBootEntry(qid, cmdlineOverride);
       currentStatus = rb.status;
-      await refreshBootMenu();
-      bootMenuVisible = false;
-      bootMenuEditing = false;
-      if (currentStatus?.stage === 'stage2') {
-        transcriptLines.push(
-          `[stage2] Booted BLS entry ${bootMenuData?.active?.entry_id ?? entry.id} · cmdline: ${bootMenuData?.cmdline ?? ''}`,
-        );
+      if (currentStatus?.stage === 'stage0_menu') {
+        await refreshBootMenu({
+          autoOpen: false,
+          fallbackData: rb.bootMenu ?? currentStatus.esp ?? bootMenuData,
+          preferredQualifiedId: qid,
+        });
+        bootMenuVisible = true;
+        bootMenuEditing = false;
+        const fail = currentStatus.failure;
+        if (isEnoexecFailure(fail)) {
+          transcriptLines.push(`[stage1] Executable Format Not Supported (ENOEXEC): ${fail?.detail || fail?.message || 'ELF init binary rejected'}`);
+        } else if (fail) {
+          transcriptLines.push(`[stage1] Boot halted: ${fail.message || fail.kind}${fail.detail ? ` (${fail.detail})` : ''}`);
+        }
+      } else {
+        await refreshBootMenu();
+        bootMenuVisible = false;
+        bootMenuEditing = false;
+        if (currentStatus?.stage === 'stage2') {
+          const activeLabel = bootMenuData?.active ? entryQualifiedId(bootMenuData.active) : qid;
+          transcriptLines.push(
+            `[stage2] Booted BLS entry ${activeLabel} · cmdline: ${bootMenuData?.cmdline ?? ''}`,
+          );
+        }
       }
     } catch (err) {
       transcriptLines.push(`[boot-menu] reboot failed: ${err?.message ?? String(err)}`);
@@ -962,16 +1405,22 @@ async function runStandaloneOfflineBoot(params) {
   }
 
   async function setSelectedAsDefault() {
-    const entries = bootMenuData?.entries ?? [];
+    const entries = normalizedBootEntries();
     const entry = entries[bootMenuSelectedIdx];
     if (!entry || bootMenuBusy) return;
+    if (isCloudEspEntry(entry)) {
+      transcriptLines.push('[boot-menu] set-default skipped: Cloud ESP entries cannot be set as the local /boot ESP default.');
+      render();
+      return;
+    }
+    const qid = entryQualifiedId(entry);
     bootMenuBusy = true;
     try {
-      const text = formatLoaderConf(bootMenuData?.loader, entry.id);
+      const text = formatLoaderConf(bootMenuData?.loader, stripLocalPrefix(entry.id));
       await api.writeFile('/boot/loader/loader.conf', text, 0o644, { sudo: true });
       await api.syncFs().catch(() => {});
-      await refreshBootMenu();
-      transcriptLines.push(`[boot-menu] Default boot entry set to ${entry.id}`);
+      await refreshBootMenu({ autoOpen: false, preferredQualifiedId: qid });
+      transcriptLines.push(`[boot-menu] Default boot entry set to ${qid}`);
     } catch (err) {
       transcriptLines.push(`[boot-menu] set-default failed: ${err?.message ?? String(err)}`);
     } finally {
@@ -1000,7 +1449,12 @@ async function runStandaloneOfflineBoot(params) {
       }
     }
     if (bootMenuData?.active?.entry_id) {
-      badges.append(el('span', { className: 'standalone-badge', 'data-active-bls-entry': bootMenuData.active.entry_id }, `BLS: ${bootMenuData.active.entry_id}`));
+      const activeQid = entryQualifiedId(bootMenuData.active);
+      badges.append(el('span', {
+        className: 'standalone-badge',
+        'data-active-bls-entry': bootMenuData.active.entry_id,
+        'data-active-bls-qualified-id': activeQid,
+      }, `BLS: ${activeQid}`));
     }
 
     const actions = el('div', { className: 'standalone-actions' });
@@ -1015,7 +1469,7 @@ async function runStandaloneOfflineBoot(params) {
         render();
       },
     }, currentTheme === 'dark' ? 'Light theme' : 'Dark theme'));
-    if (!closed && (stage === 'stage2' || bootMenuData)) {
+    if (!closed && (stage === 'stage2' || stage === 'stage0_menu' || bootMenuData)) {
       actions.append(el('button', {
         className: 'standalone-btn',
         type: 'button',
@@ -1050,35 +1504,73 @@ async function runStandaloneOfflineBoot(params) {
       }
     }
 
-    if (!closed && bootMenuVisible && bootMenuData) {
-      const entries = bootMenuData?.entries ?? [];
+    if (!closed && (bootMenuVisible || stage === 'stage0_menu') && (bootMenuData || stage === 'stage0_menu')) {
+      const entries = normalizedBootEntries();
+      if (bootMenuSelectedIdx >= entries.length) bootMenuSelectedIdx = Math.max(0, entries.length - 1);
       const selected = entries[bootMenuSelectedIdx] ?? null;
+      const selectedIsCloud = isCloudEspEntry(selected);
       const menuBox = el('div', {
         className: 'standalone-boot-menu',
         'data-stage0-boot-menu': '1',
         tabindex: '0',
       });
-      const defaultId = bootMenuData?.loader?.default ?? '(auto)';
-      const activeId = bootMenuData?.active?.entry_id ?? '(none)';
+      const defaultRaw = bootMenuData?.loader?.default ?? null;
+      const localDefaultQid = defaultRaw ? normalizeTargetQualifiedId(defaultRaw) : null;
+      const oneshotRaw = bootMenuData?.oneshot ?? null;
+      const localOneshotQid = oneshotRaw ? normalizeTargetQualifiedId(oneshotRaw) : null;
+      const activeQid = bootMenuData?.active ? entryQualifiedId(bootMenuData.active) : null;
       menuBox.append(
         el('div', { className: 'standalone-boot-menu-head' },
           el('strong', {}, 'Stage 0 · systemd-boot (/boot/loader/entries/*.conf)'),
-          el('span', {}, `Active: ${activeId} · Default: ${defaultId}`),
+          el('span', {}, `Active: ${activeQid ?? '(none)'} · Default: ${localDefaultQid ?? '(auto)'}`),
         ),
       );
+      if (currentStatus?.failure) {
+        const fail = currentStatus.failure;
+        const enoexec = isEnoexecFailure(fail);
+        const alertAttrs = {
+          className: 'standalone-boot-alert',
+          role: 'alert',
+          'data-stage0-failure': fail.kind ?? 'boot_error',
+          ...(enoexec
+            ? { 'data-stage0-failure-errno': 'ENOEXEC' }
+            : fail.errno
+              ? { 'data-stage0-failure-errno': fail.errno }
+              : {}),
+        };
+        const titleText = enoexec
+          ? 'Executable Format Not Supported (ENOEXEC)'
+          : (fail.kind === 'not_bootable' ? 'Root Filesystem Is Not Bootable' : 'Stage 1 Boot Halted');
+        const msgText = fail.message || (enoexec
+          ? 'Native ELF binaries cannot execute as WebAssembly Stage 2 init.'
+          : 'Stage 1 boot did not complete.');
+        menuBox.append(el('div', alertAttrs,
+          el('div', { className: 'standalone-boot-alert-title' }, titleText),
+          el('div', {}, msgText),
+          fail.detail ? el('div', { className: 'standalone-boot-alert-detail' }, fail.detail) : null,
+        ));
+      }
       const list = el('ul', { className: 'standalone-boot-menu-list' });
       if (entries.length === 0) {
         list.append(el('li', { className: 'standalone-boot-entry-meta' }, 'No BLS entries found in /boot/loader/entries/.'));
       } else {
         entries.forEach((entry, idx) => {
           const isSel = idx === bootMenuSelectedIdx;
+          const qid = entryQualifiedId(entry);
+          const isCloud = isCloudEspEntry(entry);
           const tags = [];
-          if (entry.id === activeId) tags.push('active');
-          if (entry.id === defaultId) tags.push('default');
-          if (entry.id === bootMenuData?.oneshot) tags.push('oneshot');
+          if (activeQid && qid === activeQid) tags.push('active');
+          if (!isCloud && localDefaultQid && (qid === localDefaultQid || entry.id === defaultRaw)) tags.push('default');
+          if (!isCloud && localOneshotQid && (qid === localOneshotQid || entry.id === oneshotRaw)) tags.push('oneshot');
+          const { tenant, volumeId } = isCloud ? parseCloudSourceFromEntry(entry) : { tenant: '', volumeId: '' };
+          const sourceBadge = isCloud
+            ? el('span', { className: 'standalone-badge cloud-esp' }, `Cloud ESP${tenant && volumeId ? ` · ${tenant}/${volumeId}` : ''}`)
+            : el('span', { className: 'standalone-badge local' }, 'Local');
           const li = el('li', {
             className: `standalone-boot-entry${isSel ? ' selected' : ''}`,
-            'data-bls-entry-id': entry.id,
+            'data-bls-entry-id': qid,
+            'data-bls-entry-bare-id': entry.id,
+            'data-bls-entry-source': isCloud ? 'cloud' : 'local',
             'data-bls-selected': isSel ? '1' : '0',
             onClick: () => {
               bootMenuSelectedIdx = idx;
@@ -1087,8 +1579,11 @@ async function runStandaloneOfflineBoot(params) {
             },
           },
             el('div', {},
-              el('div', {}, `${isSel ? '▸ ' : '  '}${entry.title || entry.id}${tags.length ? ` [${tags.join(', ')}]` : ''}`),
-              el('div', { className: 'standalone-boot-entry-meta' }, `${entry.id} · linux ${entry.linux}${entry.version ? ` · v${entry.version}` : ''}`),
+              el('div', { className: 'standalone-boot-entry-title-row' },
+                el('span', {}, `${isSel ? '▸ ' : '  '}${entry.title || entry.id}${tags.length ? ` [${tags.join(', ')}]` : ''}`),
+                sourceBadge,
+              ),
+              el('div', { className: 'standalone-boot-entry-meta' }, `${qid} · linux ${entry.linux}${entry.version ? ` · v${entry.version}` : ''}`),
             ),
             el('span', { className: 'standalone-boot-entry-meta' }, entryOptionsText(entry)),
           );
@@ -1130,18 +1625,20 @@ async function runStandaloneOfflineBoot(params) {
           className: 'standalone-btn',
           type: 'button',
           'data-boot-menu-set-default': '1',
-          ...(bootMenuBusy || !selected ? { disabled: 'disabled' } : {}),
+          ...(bootMenuBusy || !selected || selectedIsCloud ? { disabled: 'disabled' } : {}),
+          ...(selectedIsCloud ? { title: 'Local /boot ESP default only accepts local: entries' } : {}),
           onClick: () => { void setSelectedAsDefault(); },
         }, 'Set Default (d)'),
         el('button', {
           className: 'standalone-btn',
           type: 'button',
           'data-boot-menu-close': '1',
+          ...(stage === 'stage0_menu' ? { disabled: 'disabled' } : {}),
           onClick: () => { bootMenuVisible = false; render(); },
         }, 'Close (Esc)'),
       );
       menuBox.append(menuActions);
-      menuBox.append(el('div', { className: 'standalone-boot-hint' }, 'Keys: ↑/↓ select entry · Enter boot · e edit kernel options · d set default · Esc close'));
+      menuBox.append(el('div', { className: 'standalone-boot-hint' }, 'Keys: ↑/↓ select entry · Enter boot · e edit kernel options · d set default (local only) · Esc close'));
       container.append(menuBox);
     }
 
@@ -1230,7 +1727,7 @@ async function runStandaloneOfflineBoot(params) {
     const overrideRecovery = params.get('recovery') === '1';
     if (overrideRecovery) bootProfile.recovery = true;
 
-    transcriptLines.push('[stage0] Verifying installed Release v3 offline (zero network)...');
+    transcriptLines.push('[stage0] Verifying installed Release v4 offline (zero network)...');
     render();
     const boot = await installer.resolveInstalledForBoot({
       generation: bootProfile.generation,
@@ -1306,6 +1803,7 @@ async function runStandaloneOfflineBoot(params) {
           releaseSigText,
           initramfsDescText,
           initramfsSigText,
+          bootEntry: qBootEntry,
           bootOptsJson,
           clientKernelJsBytes: jBuf,
           clientKernelWasmBytes: wBuf,
@@ -1353,14 +1851,32 @@ async function runStandaloneOfflineBoot(params) {
       await installer.markBootHealthy(boot.releaseId).catch(() => {});
     }
 
-    await refreshBootMenu();
+    await refreshBootMenu({
+      autoOpen: currentStatus.stage !== 'stage0_menu',
+      fallbackData: bootRes.bootMenu ?? currentStatus.esp ?? null,
+      preferredQualifiedId: normalizeTargetQualifiedId(
+        currentStatus.failure?.qualified_id ?? currentStatus.failure?.entry_id ?? qBootEntry,
+      ),
+    });
     if (currentStatus.stage === 'stage2') {
       transcriptLines.push(
         `[stage2] Ready on os-cowfs volume ${currentStatus.mounted_root.volume_uuid} (PID 1 = ${currentStatus.pid1.path}, started=${currentStatus.pid1.started})`,
       );
       if (bootMenuData?.active?.entry_id) {
         transcriptLines.push(
-          `[boot] Active BLS entry: ${bootMenuData.active.entry_id} (${bootMenuData.active.title || 'OS'}) · cmdline: ${bootMenuData.cmdline || ''}`,
+          `[boot] Active BLS entry: ${entryQualifiedId(bootMenuData.active)} (${bootMenuData.active.title || 'OS'}) · cmdline: ${bootMenuData.cmdline || ''}`,
+        );
+      }
+    } else if (currentStatus.stage === 'stage0_menu') {
+      bootMenuVisible = true;
+      const fail = currentStatus.failure;
+      if (isEnoexecFailure(fail)) {
+        transcriptLines.push(
+          `[stage1] Executable Format Not Supported (ENOEXEC): ${fail?.detail || fail?.message || 'native ELF init rejected'} — dropped back to Stage 0 menu.`,
+        );
+      } else {
+        transcriptLines.push(
+          `[stage1] Dropped back to Stage 0 menu: ${fail?.message || 'select a boot entry'}${fail?.detail ? ` (${fail.detail})` : ''}`,
         );
       }
     } else if (currentStatus.stage === 'stage1_recovery') {
@@ -1389,7 +1905,16 @@ async function runStandaloneOfflineBoot(params) {
     rebootWithBootEntry: async (bootEntry, cmdlineOverride = null) => {
       const rb = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
       currentStatus = rb.status;
-      await refreshBootMenu();
+      if (currentStatus?.stage === 'stage0_menu') {
+        bootMenuVisible = true;
+        await refreshBootMenu({
+          autoOpen: false,
+          fallbackData: rb.bootMenu ?? currentStatus.esp ?? bootMenuData,
+          preferredQualifiedId: normalizeTargetQualifiedId(bootEntry),
+        });
+      } else {
+        await refreshBootMenu();
+      }
       render();
       return rb;
     },
@@ -1428,6 +1953,8 @@ async function runStandaloneOfflineBoot(params) {
     closeClean: async () => {
       if (closed) return null;
       closed = true;
+      activeCrypttabPrompt = null;
+      unmountCrypttabModal();
       const outcome = await rpc.call('close_clean_with_prune');
       rpc.worker.terminate();
       return outcome;
@@ -1444,7 +1971,15 @@ async function runStandaloneOfflineBoot(params) {
   });
 
   window.addEventListener('keydown', ev => {
-    if (!bootMenuVisible || closed || currentStatus?.stage !== 'stage2') return;
+    if (activeCrypttabPrompt) {
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        void cancelCrypttabPrompt();
+      }
+      return;
+    }
+    const stage = currentStatus?.stage;
+    if (!bootMenuVisible || closed || (stage !== 'stage2' && stage !== 'stage0_menu')) return;
     if (document.activeElement?.matches?.('[data-boot-menu-cmdline], [data-console-input]')) {
       if (ev.key === 'Escape') {
         bootMenuEditing = false;
@@ -1452,7 +1987,7 @@ async function runStandaloneOfflineBoot(params) {
       }
       return;
     }
-    const entries = bootMenuData?.entries ?? [];
+    const entries = normalizedBootEntries();
     if (ev.key === 'ArrowDown' && entries.length > 0) {
       ev.preventDefault();
       bootMenuSelectedIdx = (bootMenuSelectedIdx + 1) % entries.length;
@@ -1474,7 +2009,7 @@ async function runStandaloneOfflineBoot(params) {
     } else if ((ev.key === 'd' || ev.key === 'D') && entries.length > 0) {
       ev.preventDefault();
       void setSelectedAsDefault();
-    } else if (ev.key === 'Escape') {
+    } else if (ev.key === 'Escape' && stage === 'stage2') {
       ev.preventDefault();
       bootMenuVisible = false;
       render();

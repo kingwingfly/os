@@ -28,8 +28,12 @@ export const CACHE_PREFIX = 'os-release-v3:';
 export const PQC_VERIFY_CACHE_NAME = 'os-pqc-verify-v1';
 export const BOOT_LOCK_PREFIX = 'os-boot-attempt:';
 
-export const RELEASE_VERSION = 3;
-export const IMAGE_VERSION = 3;
+export const RELEASE_VERSION = 4;
+export const IMAGE_VERSION = 4;
+export const TRUST_VERSION = 4;
+export const SIGNATURE_VERSION = 4;
+export const DELEGATION_VERSION = 4;
+export const ROTATION_VERSION = 3;
 export const IMAGE_ABI = 1;
 export const IMAGE_LEVEL = 1;
 export const PROTOCOL_VERSION = 2;
@@ -48,9 +52,61 @@ export const SLH_DSA_SHA2_256S_SIG_LEN = 29792;
 
 export const SIGNING_DOMAIN_RELEASE_V3 = 'os.release.v3';
 export const SIGNING_DOMAIN_IMAGE_V3 = 'os.image.v3';
+export const SIGNING_DOMAIN_OCI_ARTIFACT_V3 = 'os.oci.artifact.v3';
 export const SIGNING_DOMAIN_KERNEL_V3 = 'os.kernel.v3';
 export const SIGNING_DOMAIN_TRUST_ROTATION_V3 = 'os.trust.rotation.v3';
+
+export const SIGNING_DOMAIN_RELEASE_V4 = 'os.release.v4';
+export const SIGNING_DOMAIN_IMAGE_V4 = 'os.image.v4';
+export const SIGNING_DOMAIN_OCI_ARTIFACT_V4 = 'os.oci.artifact.v4';
+export const SIGNING_DOMAIN_KERNEL_V4 = 'os.kernel.v4';
+export const SIGNING_DOMAIN_CATALOG_DDI_V4 = 'os.catalog.ddi.v4';
+export const SIGNING_DOMAIN_DELEGATION_V4 = 'os.delegation.v4';
+
+export const KERNEL_KIND_KERNEL = 'os.wasm.kernel';
+export const KERNEL_KIND_INITRAMFS = 'os.wasm.initramfs';
+export const KERNEL_KIND_UKI = 'os.wasm.uki';
+
+export function isV4SigningDomain(domain) {
+  return (
+    domain === SIGNING_DOMAIN_RELEASE_V4
+    || domain === SIGNING_DOMAIN_IMAGE_V4
+    || domain === SIGNING_DOMAIN_OCI_ARTIFACT_V4
+    || domain === SIGNING_DOMAIN_KERNEL_V4
+    || domain === SIGNING_DOMAIN_CATALOG_DDI_V4
+    || domain === SIGNING_DOMAIN_DELEGATION_V4
+  );
+}
+
+export function isV4ArtifactDomain(domain) {
+  return (
+    domain === SIGNING_DOMAIN_RELEASE_V4
+    || domain === SIGNING_DOMAIN_IMAGE_V4
+    || domain === SIGNING_DOMAIN_OCI_ARTIFACT_V4
+    || domain === SIGNING_DOMAIN_KERNEL_V4
+  );
+}
+
+export function isLegacyV3ArtifactDomain(domain) {
+  return (
+    domain === SIGNING_DOMAIN_RELEASE_V3
+    || domain === SIGNING_DOMAIN_IMAGE_V3
+    || domain === SIGNING_DOMAIN_OCI_ARTIFACT_V3
+    || domain === SIGNING_DOMAIN_KERNEL_V3
+  );
+}
+
 export const EMPTY_SHA384 = '38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b';
+
+const MAX_TRUST_DELEGATIONS = 256;
+const MAX_REVOKED_DELEGATIONS = 4096;
+const MAX_KERNEL_CMDLINE_LEN = 4096;
+const OFFICIAL_PUBLISHER = 'root';
+const SCOPE_OFFICIAL_PUBLIC = 'official_public';
+const UTF8_ENCODER = new TextEncoder();
+const PUBLISHER_ID_RE = /^[A-Za-z0-9:._-]+$/;
+const DELEGATION_ID_RE = /^[A-Za-z0-9._-]+$/;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/;
 
 const PQC_VERIFY_JS_V = typeof __OS_PQC_VERIFY_JS_V__ === 'string' && __OS_PQC_VERIFY_JS_V__ ? `?v=${__OS_PQC_VERIFY_JS_V__}` : '';
 const PQC_VERIFY_WASM_V = typeof __OS_PQC_VERIFY_WASM_V__ === 'string' && __OS_PQC_VERIFY_WASM_V__ ? `?v=${__OS_PQC_VERIFY_WASM_V__}` : '';
@@ -815,14 +871,259 @@ function validateTrustKeyMap(map, expectedAlg, expectedPkLen, label, pqc) {
   return normalized;
 }
 
-export function validateTrustV3(trust, pqc) {
+function validPublisherId(id) {
+  return (
+    typeof id === 'string'
+    && id.length > 0
+    && id.length <= 128
+    && id !== '.'
+    && id !== '..'
+    && !id.includes('..')
+    && PUBLISHER_ID_RE.test(id)
+  );
+}
+
+function validDelegationId(id) {
+  return (
+    typeof id === 'string'
+    && id.length > 0
+    && id.length <= 128
+    && id !== '.'
+    && id !== '..'
+    && !id.includes('..')
+    && DELEGATION_ID_RE.test(id)
+  );
+}
+
+function validBootCmdline(cmdline) {
+  return (
+    typeof cmdline === 'string'
+    && UTF8_ENCODER.encode(cmdline).byteLength <= MAX_KERNEL_CMDLINE_LEN
+    && !cmdline.includes('\0')
+    && !CONTROL_CHAR_RE.test(cmdline)
+  );
+}
+
+function resolveNowSec(options) {
+  if (options && options.nowSec !== undefined && options.nowSec !== null) {
+    if (typeof options.nowSec !== 'number' || !Number.isSafeInteger(options.nowSec) || Object.is(options.nowSec, -0) || options.nowSec < 0) {
+      throw new Error('Invalid nowSec timestamp.');
+    }
+    return options.nowSec;
+  }
+  return Math.floor(Date.now() / 1000);
+}
+
+export function encodeFields(fields) {
+  if (!Array.isArray(fields) || fields.length > 0xffffffff) {
+    throw new Error('Invalid encodeFields input.');
+  }
+  const normalized = fields.map(f => {
+    const bytes = f instanceof Uint8Array
+      ? f
+      : typeof f === 'string'
+        ? UTF8_ENCODER.encode(f)
+        : ArrayBuffer.isView(f)
+          ? new Uint8Array(f.buffer, f.byteOffset, f.byteLength)
+          : new Uint8Array(f);
+    if (bytes.byteLength > 0xffffffff) throw new Error('encodeFields field exceeds u32 max length.');
+    return bytes;
+  });
+  let totalLen = 4;
+  for (const field of normalized) totalLen += 4 + field.byteLength;
+  const out = new Uint8Array(totalLen);
+  const view = new DataView(out.buffer, out.byteOffset, out.byteLength);
+  view.setUint32(0, normalized.length >>> 0, false);
+  let pos = 4;
+  for (const field of normalized) {
+    view.setUint32(pos, field.byteLength >>> 0, false);
+    pos += 4;
+    out.set(field, pos);
+    pos += field.byteLength;
+  }
+  return out;
+}
+
+function u32BeBytes(n) {
+  const buf = new Uint8Array(4);
+  new DataView(buf.buffer).setUint32(0, n >>> 0, false);
+  return buf;
+}
+
+function u64BeBytes(n) {
+  const buf = new Uint8Array(8);
+  new DataView(buf.buffer).setBigUint64(0, BigInt(n), false);
+  return buf;
+}
+
+function validateDetachedHeaderV4(sigObj, requiredAlg, label = 'os.signature v4') {
+  assertPlainObjectWithKeys(sigObj, ['format', 'version', 'alg', 'key', 'signature'], [], label);
+  if (sigObj.format === 'os.signature' && isStrictU32Field(sigObj, 'version') && sigObj.version === 3) {
+    throw new Error('Legacy v3 signature rejected; v4 dual signature required.');
+  }
+  if (sigObj.format !== 'os.signature' || !isStrictU32Field(sigObj, 'version') || sigObj.version !== SIGNATURE_VERSION) {
+    throw new Error('Unsupported signature format.');
+  }
+  if (sigObj.alg !== requiredAlg) {
+    throw new Error(`Signature algorithm mismatch (expected '${requiredAlg}', got '${sigObj.alg}').`);
+  }
+  if (typeof sigObj.key !== 'string' || !HEX96.test(sigObj.key)) {
+    throw new Error('Invalid publisher key identifier.');
+  }
+  const sigLen = requiredAlg === ALG_ML_DSA_87 ? ML_DSA_87_SIG_LEN : SLH_DSA_SHA2_256S_SIG_LEN;
+  return decodeBase64UrlStrict(sigObj.signature, sigLen);
+}
+
+export function validateDualSignatureV4Structure(sigObj, expectedDomain) {
+  if (sigObj && typeof sigObj === 'object' && !Array.isArray(sigObj) && sigObj.format === 'os.signature') {
+    throw new Error(
+      'Legacy single-signature payload rejected; mandatory dual ML-DSA-87 + SLH-DSA-SHA2-256s v4 signature required.',
+    );
+  }
+  assertPlainObjectWithKeys(sigObj, ['version', 'domain', 'mldsa', 'slh'], [], 'DualSignatureV4');
+  if (isLegacyV3ArtifactDomain(expectedDomain) || isLegacyV3ArtifactDomain(sigObj.domain)) {
+    throw new Error('Legacy v3 single-signature domain rejected; dual-signed v4 domain required.');
+  }
+  if (isStrictU32Field(sigObj, 'version') && sigObj.version === 3) {
+    throw new Error('Legacy v3 signature version rejected; v4 dual signature required.');
+  }
+  if (!isStrictU32Field(sigObj, 'version') || sigObj.version !== SIGNATURE_VERSION) {
+    throw new Error('Unsupported dual signature version.');
+  }
+  if (typeof expectedDomain !== 'string' || !isV4SigningDomain(expectedDomain)) {
+    throw new Error('Unknown or disallowed v4 signing domain.');
+  }
+  if (typeof sigObj.domain !== 'string' || sigObj.domain !== expectedDomain) {
+    throw new Error(`Signature domain mismatch (expected '${expectedDomain}', got '${sigObj.domain}').`);
+  }
+  const mldsaSigBytes = validateDetachedHeaderV4(sigObj.mldsa, ALG_ML_DSA_87, 'DualSignatureV4.mldsa');
+  const slhSigBytes = validateDetachedHeaderV4(sigObj.slh, ALG_SLH_DSA_SHA2_256S, 'DualSignatureV4.slh');
+  return { mldsaSigBytes, slhSigBytes };
+}
+
+function normalizeDetached(detached) {
+  return {
+    format: detached.format,
+    version: detached.version,
+    alg: detached.alg,
+    key: detached.key,
+    signature: detached.signature,
+  };
+}
+
+function normalizeDualSignature(sigObj) {
+  return {
+    version: sigObj.version,
+    domain: sigObj.domain,
+    mldsa: normalizeDetached(sigObj.mldsa),
+    slh: normalizeDetached(sigObj.slh),
+  };
+}
+
+function validateColdRootDelegationV4(del, pqc) {
+  assertPlainObjectWithKeys(
+    del,
+    [
+      'version', 'delegation_id', 'scope', 'publisher', 'publisher_key_id', 'key_epoch',
+      'ml_dsa_87_pk_b64', 'dsa_kid_hex', 'slh_dsa_sha2_256s_pk_b64', 'slh_kid_hex',
+      'not_before', 'expires_at', 'revocation_seq',
+    ],
+    [],
+    'ColdRootDelegationV4',
+  );
+  if (isStrictU32Field(del, 'version') && del.version === 3) {
+    throw new Error('Legacy v3 delegation rejected; version 4 required.');
+  }
+  if (!isStrictU32Field(del, 'version') || del.version !== DELEGATION_VERSION) {
+    throw new Error('Unsupported delegation version (expected 4).');
+  }
+  if (!validDelegationId(del.delegation_id)) {
+    throw new Error('Invalid delegation_id.');
+  }
+  if (del.scope !== SCOPE_OFFICIAL_PUBLIC) {
+    throw new Error('Delegation scope must be official_public.');
+  }
+  if (del.publisher !== OFFICIAL_PUBLISHER) {
+    throw new Error('Delegation publisher must be root.');
+  }
+  if (!validPublisherId(del.publisher_key_id)) {
+    throw new Error('Invalid delegation publisher_key_id.');
+  }
+  if (!isStrictU32Field(del, 'key_epoch') || del.key_epoch < 1) {
+    throw new Error('Delegation key_epoch must be >= 1.');
+  }
+  if (!isStrictU64Field(del, 'not_before') || !isStrictU64Field(del, 'expires_at') || !isStrictU64Field(del, 'revocation_seq')) {
+    throw new Error('Invalid delegation timestamp or revocation_seq.');
+  }
+  if (del.not_before >= del.expires_at) {
+    throw new Error('Delegation not_before must be strictly less than expires_at.');
+  }
+  if (typeof del.dsa_kid_hex !== 'string' || !HEX96.test(del.dsa_kid_hex)) {
+    throw new Error('Invalid delegation dsa_kid_hex.');
+  }
+  if (typeof del.slh_kid_hex !== 'string' || !HEX96.test(del.slh_kid_hex)) {
+    throw new Error('Invalid delegation slh_kid_hex.');
+  }
+  const mldsaPk = decodeBase64UrlStrict(del.ml_dsa_87_pk_b64, ML_DSA_87_PK_LEN);
+  const slhPk = decodeBase64UrlStrict(del.slh_dsa_sha2_256s_pk_b64, SLH_DSA_SHA2_256S_PK_LEN);
+  if (pqc.key_id_hex(ALG_ML_DSA_87, mldsaPk) !== del.dsa_kid_hex) {
+    throw new Error('Delegation dsa_kid_hex does not match ml_dsa_87_pk_b64.');
+  }
+  if (pqc.key_id_hex(ALG_SLH_DSA_SHA2_256S, slhPk) !== del.slh_kid_hex) {
+    throw new Error('Delegation slh_kid_hex does not match slh_dsa_sha2_256s_pk_b64.');
+  }
+  return {
+    normalized: {
+      version: del.version,
+      delegation_id: del.delegation_id,
+      scope: del.scope,
+      publisher: del.publisher,
+      publisher_key_id: del.publisher_key_id,
+      key_epoch: del.key_epoch,
+      ml_dsa_87_pk_b64: del.ml_dsa_87_pk_b64,
+      dsa_kid_hex: del.dsa_kid_hex,
+      slh_dsa_sha2_256s_pk_b64: del.slh_dsa_sha2_256s_pk_b64,
+      slh_kid_hex: del.slh_kid_hex,
+      not_before: del.not_before,
+      expires_at: del.expires_at,
+      revocation_seq: del.revocation_seq,
+    },
+    mldsaPk,
+    slhPk,
+  };
+}
+
+export function delegationV4Transcript(delegation, pqc) {
+  const { normalized, mldsaPk, slhPk } = validateColdRootDelegationV4(delegation, pqc);
+  return encodeFields([
+    UTF8_ENCODER.encode(SIGNING_DOMAIN_DELEGATION_V4),
+    UTF8_ENCODER.encode('4'),
+    UTF8_ENCODER.encode(normalized.delegation_id),
+    UTF8_ENCODER.encode(normalized.scope),
+    UTF8_ENCODER.encode(normalized.publisher),
+    UTF8_ENCODER.encode(normalized.publisher_key_id),
+    u32BeBytes(normalized.key_epoch),
+    UTF8_ENCODER.encode(normalized.dsa_kid_hex),
+    UTF8_ENCODER.encode(normalized.slh_kid_hex),
+    u64BeBytes(normalized.not_before),
+    u64BeBytes(normalized.expires_at),
+    u64BeBytes(normalized.revocation_seq),
+    mldsaPk,
+    slhPk,
+  ]);
+}
+
+export function validateTrustV4(trust, pqc) {
   assertPlainObjectWithKeys(
     trust,
     ['format', 'version', 'epoch', 'min_release_seq', 'root_mldsa_keys', 'root_slh_keys', 'release_keys', 'revoked'],
-    [],
-    'os.trust v3',
+    ['release_slh_keys', 'min_delegation_revocation_seq', 'revoked_delegations', 'delegations'],
+    'os.trust v4',
   );
-  if (trust.format !== 'os.trust' || !isStrictU32Field(trust, 'version') || trust.version !== 3) {
+  if (trust.format === 'os.trust' && isStrictU32Field(trust, 'version') && trust.version === 3) {
+    throw new Error('Legacy v3 trust bundle rejected; v4 trust bundle required.');
+  }
+  if (trust.format !== 'os.trust' || !isStrictU32Field(trust, 'version') || trust.version !== TRUST_VERSION) {
     throw new Error('Unsupported trust bundle format or version.');
   }
   if (!isStrictU64Field(trust, 'epoch') || trust.epoch < 1) {
@@ -834,6 +1135,9 @@ export function validateTrustV3(trust, pqc) {
   const root_mldsa_keys = validateTrustKeyMap(trust.root_mldsa_keys, ALG_ML_DSA_87, ML_DSA_87_PK_LEN, 'root_mldsa_keys', pqc);
   const root_slh_keys = validateTrustKeyMap(trust.root_slh_keys, ALG_SLH_DSA_SHA2_256S, SLH_DSA_SHA2_256S_PK_LEN, 'root_slh_keys', pqc);
   const release_keys = validateTrustKeyMap(trust.release_keys, ALG_ML_DSA_87, ML_DSA_87_PK_LEN, 'release_keys', pqc);
+  const release_slh_keys = trust.release_slh_keys === undefined
+    ? {}
+    : validateTrustKeyMap(trust.release_slh_keys, ALG_SLH_DSA_SHA2_256S, SLH_DSA_SHA2_256S_PK_LEN, 'release_slh_keys', pqc);
   if (!Array.isArray(trust.revoked)) throw new Error('Invalid revoked key list in trust policy.');
   const revokedSet = new Set();
   for (const r of trust.revoked) {
@@ -842,21 +1146,68 @@ export function validateTrustV3(trust, pqc) {
     }
     revokedSet.add(r);
   }
+  let min_delegation_revocation_seq = 0;
+  if (trust.min_delegation_revocation_seq !== undefined) {
+    if (!isStrictU64Field(trust, 'min_delegation_revocation_seq')) {
+      throw new Error('Invalid trust bundle min_delegation_revocation_seq.');
+    }
+    min_delegation_revocation_seq = trust.min_delegation_revocation_seq;
+  }
+  const revokedDelegationsSet = new Set();
+  if (trust.revoked_delegations !== undefined) {
+    if (!Array.isArray(trust.revoked_delegations) || trust.revoked_delegations.length > MAX_REVOKED_DELEGATIONS) {
+      throw new Error('Invalid or oversized revoked_delegations in trust policy.');
+    }
+    for (const delId of trust.revoked_delegations) {
+      if (!validDelegationId(delId)) {
+        throw new Error('Invalid revoked delegation_id in trust policy.');
+      }
+      revokedDelegationsSet.add(delId);
+    }
+  }
+  const delegations = [];
+  if (trust.delegations !== undefined) {
+    if (!Array.isArray(trust.delegations) || trust.delegations.length > MAX_TRUST_DELEGATIONS) {
+      throw new Error('Invalid or oversized delegations list in trust policy.');
+    }
+    const seenDelegations = new Set();
+    for (const item of trust.delegations) {
+      assertPlainObjectWithKeys(item, ['delegation', 'signature'], [], 'SignedColdRootDelegationV4');
+      const { normalized } = validateColdRootDelegationV4(item.delegation, pqc);
+      validateDualSignatureV4Structure(item.signature, SIGNING_DOMAIN_DELEGATION_V4);
+      if (seenDelegations.has(normalized.delegation_id)) {
+        throw new Error(`Duplicate delegation_id '${normalized.delegation_id}' in trust bundle.`);
+      }
+      seenDelegations.add(normalized.delegation_id);
+      delegations.push({
+        delegation: normalized,
+        signature: normalizeDualSignature(item.signature),
+      });
+    }
+  }
   return {
     format: 'os.trust',
-    version: 3,
+    version: TRUST_VERSION,
     epoch: trust.epoch,
     min_release_seq: trust.min_release_seq,
     root_mldsa_keys,
     root_slh_keys,
     release_keys,
+    release_slh_keys,
     revoked: [...revokedSet].sort(),
+    min_delegation_revocation_seq,
+    revoked_delegations: [...revokedDelegationsSet].sort(),
+    delegations,
   };
 }
 
+export function validateTrustV3(trust, pqc) {
+  return validateTrustV4(trust, pqc);
+}
+
 function keyMapsEqual(a, b) {
-  const aKeys = Object.keys(a).sort();
-  const bKeys = Object.keys(b).sort();
+  const aKeys = Object.keys(a ?? {}).sort();
+  const bKeys = Object.keys(b ?? {}).sort();
   if (aKeys.length !== bKeys.length) return false;
   for (let i = 0; i < aKeys.length; i++) {
     const k = aKeys[i];
@@ -866,41 +1217,86 @@ function keyMapsEqual(a, b) {
   return true;
 }
 
-function trustsEqual(a, b) {
-  if (a.epoch !== b.epoch || a.min_release_seq !== b.min_release_seq) return false;
-  const aRev = [...new Set(a.revoked)].sort();
-  const bRev = [...new Set(b.revoked)].sort();
-  if (aRev.length !== bRev.length || aRev.some((v, i) => v !== bRev[i])) return false;
-  return keyMapsEqual(a.root_mldsa_keys, b.root_mldsa_keys)
-    && keyMapsEqual(a.root_slh_keys, b.root_slh_keys)
-    && keyMapsEqual(a.release_keys, b.release_keys);
+function detachedEqual(a, b) {
+  return Boolean(
+    a && b
+    && a.format === b.format
+    && a.version === b.version
+    && a.alg === b.alg
+    && a.key === b.key
+    && a.signature === b.signature,
+  );
 }
 
-function verifyPqcDetachedWith(pqc, domain, bytes, sigObj, trust, { requiredAlg = null, keyMap = null } = {}) {
-  if (!requiredAlg || !keyMap) {
+function delegationsEqual(aList, bList) {
+  const a = Array.isArray(aList) ? aList : [];
+  const b = Array.isArray(bList) ? bList : [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const da = a[i]?.delegation;
+    const db = b[i]?.delegation;
+    const sa = a[i]?.signature;
+    const sb = b[i]?.signature;
+    if (!da || !db || !sa || !sb) return false;
     if (
-      domain === SIGNING_DOMAIN_RELEASE_V3
-      || domain === SIGNING_DOMAIN_IMAGE_V3
-      || domain === SIGNING_DOMAIN_KERNEL_V3
+      da.version !== db.version
+      || da.delegation_id !== db.delegation_id
+      || da.scope !== db.scope
+      || da.publisher !== db.publisher
+      || da.publisher_key_id !== db.publisher_key_id
+      || da.key_epoch !== db.key_epoch
+      || da.ml_dsa_87_pk_b64 !== db.ml_dsa_87_pk_b64
+      || da.dsa_kid_hex !== db.dsa_kid_hex
+      || da.slh_dsa_sha2_256s_pk_b64 !== db.slh_dsa_sha2_256s_pk_b64
+      || da.slh_kid_hex !== db.slh_kid_hex
+      || da.not_before !== db.not_before
+      || da.expires_at !== db.expires_at
+      || da.revocation_seq !== db.revocation_seq
     ) {
-      requiredAlg = ALG_ML_DSA_87;
-      keyMap = trust?.release_keys;
-    } else if (domain === SIGNING_DOMAIN_TRUST_ROTATION_V3) {
-      throw new Error('Use verifyTrustRotationV3 for dual-signed os.trust.rotation.v3 verification.');
-    } else {
-      throw new Error(`Unsupported signing domain: ${domain}`);
+      return false;
+    }
+    if (
+      sa.version !== sb.version
+      || sa.domain !== sb.domain
+      || !detachedEqual(sa.mldsa, sb.mldsa)
+      || !detachedEqual(sa.slh, sb.slh)
+    ) {
+      return false;
     }
   }
-  assertPlainObjectWithKeys(sigObj, ['format', 'version', 'alg', 'key', 'signature'], [], 'os.signature v3');
-  if (sigObj.format !== 'os.signature' || !isStrictU32Field(sigObj, 'version') || sigObj.version !== 3) {
-    throw new Error('Unsupported signature format.');
+  return true;
+}
+
+function trustsEqual(a, b) {
+  if (
+    a.version !== b.version
+    || a.epoch !== b.epoch
+    || a.min_release_seq !== b.min_release_seq
+    || (a.min_delegation_revocation_seq ?? 0) !== (b.min_delegation_revocation_seq ?? 0)
+  ) {
+    return false;
   }
-  if (sigObj.alg !== requiredAlg) {
-    throw new Error(`Signature algorithm mismatch (expected '${requiredAlg}', got '${sigObj.alg}').`);
+  const aRev = [...new Set(a.revoked ?? [])].sort();
+  const bRev = [...new Set(b.revoked ?? [])].sort();
+  if (aRev.length !== bRev.length || aRev.some((v, i) => v !== bRev[i])) return false;
+  const aRevDel = [...new Set(a.revoked_delegations ?? [])].sort();
+  const bRevDel = [...new Set(b.revoked_delegations ?? [])].sort();
+  if (aRevDel.length !== bRevDel.length || aRevDel.some((v, i) => v !== bRevDel[i])) return false;
+  return keyMapsEqual(a.root_mldsa_keys, b.root_mldsa_keys)
+    && keyMapsEqual(a.root_slh_keys, b.root_slh_keys)
+    && keyMapsEqual(a.release_keys, b.release_keys)
+    && keyMapsEqual(a.release_slh_keys, b.release_slh_keys)
+    && delegationsEqual(a.delegations, b.delegations);
+}
+
+function verifySingleDetachedV4With(pqc, domain, bytes, sigObj, trust, { requiredAlg, keyMap }) {
+  if (isLegacyV3ArtifactDomain(domain)) {
+    throw new Error('Legacy v3 single-signature domain rejected; dual-signed v4 domain required.');
   }
-  if (typeof sigObj.key !== 'string' || !HEX96.test(sigObj.key)) {
-    throw new Error('Invalid publisher key identifier.');
+  if (domain !== SIGNING_DOMAIN_TRUST_ROTATION_V3 && !isV4SigningDomain(domain)) {
+    throw new Error(`Unsupported signing domain: ${domain}`);
   }
+  const sigBytes = validateDetachedHeaderV4(sigObj, requiredAlg, 'os.signature v4');
   if (!trust || typeof trust !== 'object') {
     throw new Error('Missing publisher trust configuration.');
   }
@@ -919,12 +1315,10 @@ function verifyPqcDetachedWith(pqc, domain, bytes, sigObj, trust, { requiredAlg 
     throw new Error('Publisher key algorithm mismatch.');
   }
   const pkLen = requiredAlg === ALG_ML_DSA_87 ? ML_DSA_87_PK_LEN : SLH_DSA_SHA2_256S_PK_LEN;
-  const sigLen = requiredAlg === ALG_ML_DSA_87 ? ML_DSA_87_SIG_LEN : SLH_DSA_SHA2_256S_SIG_LEN;
   const pkBytes = decodeBase64UrlStrict(entry.public_key, pkLen);
   if (pqc.key_id_hex(entry.alg, pkBytes) !== sigObj.key) {
     throw new Error('Publisher key identifier mismatch.');
   }
-  const sigBytes = decodeBase64UrlStrict(sigObj.signature, sigLen);
   const payload = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   const ok = requiredAlg === ALG_ML_DSA_87
     ? pqc.verify_ml_dsa_87(domain, payload, pkBytes, sigBytes)
@@ -935,12 +1329,207 @@ function verifyPqcDetachedWith(pqc, domain, bytes, sigObj, trust, { requiredAlg 
   return sigObj.key;
 }
 
+export function verifyColdRootDelegationV4(signedDelegation, trust, pqc, nowSec = Math.floor(Date.now() / 1000)) {
+  const validTrust = validateTrustV4(trust, pqc);
+  if (typeof nowSec !== 'number' || !Number.isSafeInteger(nowSec) || Object.is(nowSec, -0) || nowSec < 0) {
+    throw new Error('Invalid delegation verification timestamp.');
+  }
+  assertPlainObjectWithKeys(signedDelegation, ['delegation', 'signature'], [], 'SignedColdRootDelegationV4');
+  const { normalized: del, mldsaPk, slhPk } = validateColdRootDelegationV4(signedDelegation.delegation, pqc);
+  if (nowSec < del.not_before) {
+    throw new Error('Cold-root delegation is not yet valid.');
+  }
+  if (nowSec >= del.expires_at) {
+    throw new Error('Cold-root delegation has expired.');
+  }
+  if (del.revocation_seq < validTrust.min_delegation_revocation_seq) {
+    throw new Error('Cold-root delegation revocation_seq is below trust min_delegation_revocation_seq floor.');
+  }
+  if (validTrust.revoked_delegations.includes(del.delegation_id)) {
+    throw new Error('Cold-root delegation has been revoked.');
+  }
+  if (validTrust.revoked.includes(del.dsa_kid_hex)) {
+    throw new Error('Cold-root delegation ML-DSA-87 key is revoked.');
+  }
+  if (validTrust.revoked.includes(del.slh_kid_hex)) {
+    throw new Error('Cold-root delegation SLH-DSA-SHA2-256s key is revoked.');
+  }
+  validateDualSignatureV4Structure(signedDelegation.signature, SIGNING_DOMAIN_DELEGATION_V4);
+  const transcript = encodeFields([
+    UTF8_ENCODER.encode(SIGNING_DOMAIN_DELEGATION_V4),
+    UTF8_ENCODER.encode('4'),
+    UTF8_ENCODER.encode(del.delegation_id),
+    UTF8_ENCODER.encode(del.scope),
+    UTF8_ENCODER.encode(del.publisher),
+    UTF8_ENCODER.encode(del.publisher_key_id),
+    u32BeBytes(del.key_epoch),
+    UTF8_ENCODER.encode(del.dsa_kid_hex),
+    UTF8_ENCODER.encode(del.slh_kid_hex),
+    u64BeBytes(del.not_before),
+    u64BeBytes(del.expires_at),
+    u64BeBytes(del.revocation_seq),
+    mldsaPk,
+    slhPk,
+  ]);
+  verifySingleDetachedV4With(pqc, SIGNING_DOMAIN_DELEGATION_V4, transcript, signedDelegation.signature.mldsa, validTrust, {
+    requiredAlg: ALG_ML_DSA_87,
+    keyMap: validTrust.root_mldsa_keys,
+  });
+  verifySingleDetachedV4With(pqc, SIGNING_DOMAIN_DELEGATION_V4, transcript, signedDelegation.signature.slh, validTrust, {
+    requiredAlg: ALG_SLH_DSA_SHA2_256S,
+    keyMap: validTrust.root_slh_keys,
+  });
+  return { delegation: del, mldsaPk, slhPk, dsaKid: del.dsa_kid_hex, slhKid: del.slh_kid_hex };
+}
+
+function verifyDualWithRawKeys(pqc, domain, payload, sigObj, mldsaPk, slhPk) {
+  if (payload.byteLength > MANIFEST_MAX) {
+    throw new Error(`Payload exceeds byte limit (${MANIFEST_MAX}).`);
+  }
+  const { mldsaSigBytes, slhSigBytes } = validateDualSignatureV4Structure(sigObj, domain);
+  if (mldsaPk.byteLength !== ML_DSA_87_PK_LEN) {
+    throw new Error('Invalid ML-DSA-87 public key length.');
+  }
+  if (slhPk.byteLength !== SLH_DSA_SHA2_256S_PK_LEN) {
+    throw new Error('Invalid SLH-DSA-SHA2-256s public key length.');
+  }
+  const dsaKid = pqc.key_id_hex(ALG_ML_DSA_87, mldsaPk);
+  const slhKid = pqc.key_id_hex(ALG_SLH_DSA_SHA2_256S, slhPk);
+  if (sigObj.mldsa.key !== dsaKid) {
+    throw new Error('ML-DSA-87 key identifier mismatch.');
+  }
+  if (sigObj.slh.key !== slhKid) {
+    throw new Error('SLH-DSA-SHA2-256s key identifier mismatch.');
+  }
+  if (!pqc.verify_ml_dsa_87(domain, payload, mldsaPk, mldsaSigBytes)) {
+    throw new Error(`Invalid ${ALG_ML_DSA_87} signature.`);
+  }
+  if (!pqc.verify_slh_dsa_sha2_256s(domain, payload, slhPk, slhSigBytes)) {
+    throw new Error(`Invalid ${ALG_SLH_DSA_SHA2_256S} signature.`);
+  }
+  return { mldsaKey: dsaKid, slhKey: slhKid };
+}
+
+function verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, options = {}) {
+  const validTrust = validateTrustV4(trust, pqc);
+  if (isLegacyV3ArtifactDomain(domain)) {
+    throw new Error('Legacy v3 single-signature domain rejected; dual-signed v4 domain required.');
+  }
+  if (!isV4ArtifactDomain(domain)) {
+    throw new Error(`Unsupported signing domain: ${domain}`);
+  }
+  const payload = bytes instanceof Uint8Array
+    ? bytes
+    : ArrayBuffer.isView(bytes)
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : new Uint8Array(bytes);
+  if (payload.byteLength > MANIFEST_MAX) {
+    throw new Error(`Payload exceeds byte limit (${MANIFEST_MAX}).`);
+  }
+  validateDualSignatureV4Structure(sigObj, domain);
+  if (validTrust.revoked.includes(sigObj.mldsa.key)) {
+    throw new Error('Publisher ML-DSA-87 key is revoked.');
+  }
+  if (validTrust.revoked.includes(sigObj.slh.key)) {
+    throw new Error('Publisher SLH-DSA-SHA2-256s key is revoked.');
+  }
+
+  // Source 1: direct paired release keys (never mixed with delegation keys).
+  if (
+    Object.hasOwn(validTrust.release_keys, sigObj.mldsa.key)
+    && Object.hasOwn(validTrust.release_slh_keys, sigObj.slh.key)
+  ) {
+    const mldsaKey = verifySingleDetachedV4With(pqc, domain, payload, sigObj.mldsa, validTrust, {
+      requiredAlg: ALG_ML_DSA_87,
+      keyMap: validTrust.release_keys,
+    });
+    const slhKey = verifySingleDetachedV4With(pqc, domain, payload, sigObj.slh, validTrust, {
+      requiredAlg: ALG_SLH_DSA_SHA2_256S,
+      keyMap: validTrust.release_slh_keys,
+    });
+    return { mldsaKey, slhKey, source: 'release_keys', delegationId: null };
+  }
+
+  // Source 2: single embedded verified ColdRootDelegationV4 whose paired keys match BOTH signatures.
+  const hasExplicitNow = options && options.nowSec !== undefined && options.nowSec !== null;
+  if (hasExplicitNow || options?.allowDelegations !== false) {
+    const ts = resolveNowSec(options);
+    let lastErr = null;
+    for (const del of validTrust.delegations) {
+      if (
+        del.delegation.dsa_kid_hex === sigObj.mldsa.key
+        && del.delegation.slh_kid_hex === sigObj.slh.key
+      ) {
+        try {
+          const { mldsaPk, slhPk } = verifyColdRootDelegationV4(del, validTrust, pqc, ts);
+          const verified = verifyDualWithRawKeys(pqc, domain, payload, sigObj, mldsaPk, slhPk);
+          return { ...verified, source: 'delegation', delegationId: del.delegation.delegation_id };
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+    if (lastErr) throw lastErr;
+  }
+
+  throw new Error('Release publisher key pair is not trusted.');
+}
+
+export async function verifyDualSignatureV4(domain, bytes, sigObj, trust, options = {}) {
+  const pqc = options.pqc ?? await ensurePqcVerify({ cryptoApi: options.cryptoApi });
+  return verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, options);
+}
+
+function verifyPqcDetachedWith(pqc, domain, bytes, sigObj, trust, { requiredAlg = null, keyMap = null, nowSec = null } = {}) {
+  if (requiredAlg && keyMap) {
+    return verifySingleDetachedV4With(pqc, domain, bytes, sigObj, trust, { requiredAlg, keyMap });
+  }
+  if (domain === SIGNING_DOMAIN_TRUST_ROTATION_V3) {
+    throw new Error('Use verifyTrustRotationV3 for dual-signed os.trust.rotation.v3 verification.');
+  }
+  return verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, {
+    nowSec,
+    allowDelegations: true,
+  }).mldsaKey;
+}
+
 export async function verifyPqcDetached(domain, bytes, sigObj, trust, options = {}) {
   const pqc = await ensurePqcVerify({ cryptoApi: options.cryptoApi });
   return verifyPqcDetachedWith(pqc, domain, bytes, sigObj, trust, {
     requiredAlg: options.requiredAlg ?? null,
     keyMap: options.keyMap ?? null,
+    nowSec: options.nowSec ?? null,
   });
+}
+
+function validateRotationDelegationFields(rotation, nextTrust) {
+  if (rotation.revoked_delegations !== undefined) {
+    if (!Array.isArray(rotation.revoked_delegations) || rotation.revoked_delegations.length > MAX_REVOKED_DELEGATIONS) {
+      throw new Error('Invalid or oversized revoked_delegations in rotation payload.');
+    }
+    const nextRevSet = new Set(nextTrust.revoked_delegations ?? []);
+    const seen = new Set();
+    for (const id of rotation.revoked_delegations) {
+      if (!validDelegationId(id)) {
+        throw new Error('Invalid revoked delegation_id in rotation payload.');
+      }
+      if (seen.has(id)) {
+        throw new Error(`Duplicate revoked delegation_id '${id}' in rotation payload.`);
+      }
+      seen.add(id);
+      if (!nextRevSet.has(id)) {
+        throw new Error(`Rotation revoked_delegations entry '${id}' missing from next trust bundle.`);
+      }
+    }
+  }
+  if (rotation.min_delegation_revocation_seq !== undefined && rotation.min_delegation_revocation_seq !== null) {
+    if (!isStrictU64Field(rotation, 'min_delegation_revocation_seq')) {
+      throw new Error('Invalid min_delegation_revocation_seq in rotation payload.');
+    }
+    if (rotation.min_delegation_revocation_seq !== nextTrust.min_delegation_revocation_seq) {
+      throw new Error('Rotation min_delegation_revocation_seq mismatch with next trust bundle.');
+    }
+  }
 }
 
 export function checkTrustMinReleaseSeq(trust, explicitSeq) {
@@ -973,9 +1562,9 @@ async function verifyTrustRotationV3With(
     ? currentRawTrustBytes
     : new Uint8Array(currentRawTrustBytes.buffer, currentRawTrustBytes.byteOffset, currentRawTrustBytes.byteLength);
   // Derive keys, revocations, epoch, and min_release_seq strictly from the exact predecessor bytes.
-  const validCurrent = validateTrustV3(parseStrictJsonBytes(prevBytes, 'predecessor os.trust v3'), pqc);
+  const validCurrent = validateTrustV4(parseStrictJsonBytes(prevBytes, 'predecessor os.trust v4'), pqc);
   if (currentTrust !== null && currentTrust !== undefined) {
-    const suppliedCurrent = validateTrustV3(currentTrust, pqc);
+    const suppliedCurrent = validateTrustV4(currentTrust, pqc);
     if (!trustsEqual(validCurrent, suppliedCurrent)) {
       throw new Error('Predecessor trust object does not match predecessor raw bytes.');
     }
@@ -986,7 +1575,7 @@ async function verifyTrustRotationV3With(
       ? parseStrictJsonText(rotationSigObj, 'os.rotation-signatures v3')
       : rotationSigObj;
   assertPlainObjectWithKeys(parsedSig, ['format', 'version', 'mldsa', 'slh'], [], 'os.rotation-signatures v3');
-  if (parsedSig.format !== 'os.rotation-signatures' || !isStrictU32Field(parsedSig, 'version') || parsedSig.version !== 3) {
+  if (parsedSig.format !== 'os.rotation-signatures' || !isStrictU32Field(parsedSig, 'version') || parsedSig.version !== ROTATION_VERSION) {
     throw new Error('Unsupported rotation signatures format.');
   }
   const rotBytes = rawRotationBytes instanceof Uint8Array ? rawRotationBytes : new Uint8Array(rawRotationBytes);
@@ -994,10 +1583,10 @@ async function verifyTrustRotationV3With(
   assertPlainObjectWithKeys(
     payload,
     ['format', 'version', 'epoch', 'previous_trust_sha384', 'trust_b64'],
-    [],
+    ['min_delegation_revocation_seq', 'revoked_delegations'],
     'os.trust.rotation v3',
   );
-  if (payload.format !== 'os.trust.rotation' || !isStrictU32Field(payload, 'version') || payload.version !== 3) {
+  if (payload.format !== 'os.trust.rotation' || !isStrictU32Field(payload, 'version') || payload.version !== ROTATION_VERSION) {
     throw new Error('Unsupported trust rotation format.');
   }
   if (!isStrictU64Field(payload, 'epoch') || payload.epoch !== validCurrent.epoch + 1) {
@@ -1010,8 +1599,8 @@ async function verifyTrustRotationV3With(
   if (payload.previous_trust_sha384 !== currentSha384) {
     throw new Error('Trust rotation previous_trust_sha384 mismatch.');
   }
-  // Dual-signed trust rotation: BOTH ML-DSA-87 AND SLH-DSA-SHA2-256s MUST verify over exact raw bytes!
-  const mldsaSigner = verifyPqcDetachedWith(
+  // Dual-signed trust rotation: BOTH ML-DSA-87 AND SLH-DSA-SHA2-256s (v4 Detached) MUST verify over exact raw bytes!
+  const mldsaSigner = verifySingleDetachedV4With(
     pqc,
     SIGNING_DOMAIN_TRUST_ROTATION_V3,
     rotBytes,
@@ -1019,7 +1608,7 @@ async function verifyTrustRotationV3With(
     validCurrent,
     { requiredAlg: ALG_ML_DSA_87, keyMap: validCurrent.root_mldsa_keys },
   );
-  const slhSigner = verifyPqcDetachedWith(
+  const slhSigner = verifySingleDetachedV4With(
     pqc,
     SIGNING_DOMAIN_TRUST_ROTATION_V3,
     rotBytes,
@@ -1031,8 +1620,8 @@ async function verifyTrustRotationV3With(
     throw new Error('Invalid trust_b64 in trust rotation.');
   }
   const nextRawTrustBytes = decodeBase64UrlStrict(payload.trust_b64);
-  const nextTrustRaw = parseStrictJsonBytes(nextRawTrustBytes, 'rotated os.trust v3');
-  const nextTrust = validateTrustV3(nextTrustRaw, pqc);
+  const nextTrustRaw = parseStrictJsonBytes(nextRawTrustBytes, 'rotated os.trust v4');
+  const nextTrust = validateTrustV4(nextTrustRaw, pqc);
   if (nextTrust.epoch !== payload.epoch) {
     throw new Error('Rotated trust bundle epoch does not match rotation payload epoch.');
   }
@@ -1045,6 +1634,16 @@ async function verifyTrustRotationV3With(
       throw new Error(`Trust rotation dropped revoked key ${revKey}.`);
     }
   }
+  if (nextTrust.min_delegation_revocation_seq < validCurrent.min_delegation_revocation_seq) {
+    throw new Error('Trust rotation attempted min_delegation_revocation_seq downgrade.');
+  }
+  const nextRevokedDelegations = new Set(nextTrust.revoked_delegations);
+  for (const revDel of validCurrent.revoked_delegations) {
+    if (!nextRevokedDelegations.has(revDel)) {
+      throw new Error(`Trust rotation dropped revoked delegation ${revDel}.`);
+    }
+  }
+  validateRotationDelegationFields(payload, nextTrust);
   return {
     rawTrustBytes: nextRawTrustBytes,
     rawTrustB64: payload.trust_b64,
@@ -1172,10 +1771,10 @@ async function selectIdempotentRotationSuffix(headBytes, headTrust, rotations, c
     assertPlainObjectWithKeys(
       payload,
       ['format', 'version', 'epoch', 'previous_trust_sha384', 'trust_b64'],
-      [],
+      ['min_delegation_revocation_seq', 'revoked_delegations'],
       'os.trust.rotation v3',
     );
-    if (payload.format !== 'os.trust.rotation' || !isStrictU32Field(payload, 'version') || payload.version !== 3) {
+    if (payload.format !== 'os.trust.rotation' || !isStrictU32Field(payload, 'version') || payload.version !== ROTATION_VERSION) {
       throw new Error('Unsupported trust rotation format.');
     }
     if (!isStrictU64Field(payload, 'epoch') || payload.epoch < 2) {
@@ -1319,19 +1918,58 @@ async function reconcileTrustRoot(existingRoot, incomingTrust, {
   return { trustRoot: root, trust: structuredClone(root.trust), rawTrustBytes: headBytes, rotated };
 }
 
-function isGenerationRevoked(gen, trustRoot) {
+function isSignerPairTrusted(mldsaKey, slhKey, trust, revoked, revokedDelegations, nowSec) {
+  if (typeof mldsaKey !== 'string' || !HEX96.test(mldsaKey)) return false;
+  if (typeof slhKey !== 'string' || !HEX96.test(slhKey)) return false;
+  if (revoked.has(mldsaKey) || revoked.has(slhKey)) return false;
+  const releaseKeys = trust.release_keys ?? {};
+  const releaseSlhKeys = trust.release_slh_keys ?? {};
+  if (Object.hasOwn(releaseKeys, mldsaKey) && Object.hasOwn(releaseSlhKeys, slhKey)) {
+    return true;
+  }
+  const minDelSeq = Number.isSafeInteger(trust.min_delegation_revocation_seq) ? trust.min_delegation_revocation_seq : 0;
+  const delegations = Array.isArray(trust.delegations) ? trust.delegations : [];
+  for (const item of delegations) {
+    const del = item?.delegation;
+    if (!del || del.dsa_kid_hex !== mldsaKey || del.slh_kid_hex !== slhKey) continue;
+    if (del.scope !== SCOPE_OFFICIAL_PUBLIC || del.publisher !== OFFICIAL_PUBLISHER) continue;
+    if (revokedDelegations.has(del.delegation_id)) continue;
+    if (!Number.isSafeInteger(del.revocation_seq) || del.revocation_seq < minDelSeq) continue;
+    if (!Number.isSafeInteger(del.not_before) || !Number.isSafeInteger(del.expires_at)) continue;
+    if (del.not_before < del.expires_at && nowSec >= del.not_before && nowSec < del.expires_at) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isGenerationRevoked(gen, trustRoot, nowSec = Math.floor(Date.now() / 1000)) {
   if (!gen || !hasTrustRoot(trustRoot)) return true;
   const trust = trustRoot.trust;
   const revoked = new Set(Array.isArray(trust.revoked) ? trust.revoked : []);
-  const keys = trust.release_keys ?? {};
-  // Missing or malformed signer metadata is NEVER trusted; force recovery.
-  if (typeof gen.signer !== 'string' || !HEX96.test(gen.signer)) return true;
-  if (typeof gen.kernelSigner !== 'string' || !HEX96.test(gen.kernelSigner)) return true;
-  if (typeof gen.initramfsSigner !== 'string' || !HEX96.test(gen.initramfsSigner)) return true;
+  const revokedDelegations = new Set(Array.isArray(trust.revoked_delegations) ? trust.revoked_delegations : []);
+  // Missing or malformed dual-signer metadata is NEVER trusted; force recovery.
+  if (!isSignerPairTrusted(gen.signer, gen.slhSigner, trust, revoked, revokedDelegations, nowSec)) return true;
+  if (!isSignerPairTrusted(gen.kernelSigner, gen.kernelSlhSigner, trust, revoked, revokedDelegations, nowSec)) return true;
+  if (!isSignerPairTrusted(gen.initramfsSigner, gen.initramfsSlhSigner, trust, revoked, revokedDelegations, nowSec)) return true;
   if (!Array.isArray(gen.imageSigners) || gen.imageSigners.length === 0) return true;
-  const signers = [gen.signer, gen.kernelSigner, gen.initramfsSigner, ...gen.imageSigners];
-  if (!signers.every(k => typeof k === 'string' && HEX96.test(k))) return true;
-  return signers.some(k => revoked.has(k) || !Object.hasOwn(keys, k));
+  if (!Array.isArray(gen.imageSlhSigners) || gen.imageSlhSigners.length === 0) return true;
+  if (!gen.imageSigners.every(k => typeof k === 'string' && HEX96.test(k) && !revoked.has(k))) return true;
+  if (!gen.imageSlhSigners.every(k => typeof k === 'string' && HEX96.test(k) && !revoked.has(k))) return true;
+  if (Array.isArray(gen.imageSignerPairs) && gen.imageSignerPairs.length > 0) {
+    return gen.imageSignerPairs.some(
+      pair => !isSignerPairTrusted(pair?.mldsaKey, pair?.slhKey, trust, revoked, revokedDelegations, nowSec),
+    );
+  }
+  const releaseKeys = trust.release_keys ?? {};
+  const releaseSlhKeys = trust.release_slh_keys ?? {};
+  if (
+    gen.imageSigners.every(k => Object.hasOwn(releaseKeys, k))
+    && gen.imageSlhSigners.every(k => Object.hasOwn(releaseSlhKeys, k))
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isGenerationBelowSignedFloor(gen, trustRoot) {
@@ -1401,7 +2039,7 @@ function checkAndAdvanceAntiDowngrade(root, releaseId, explicitSeq, { allowDowng
   return next;
 }
 
-export function validateReleaseV3Manifest(release) {
+export function validateReleaseV4Manifest(release) {
   assertPlainObjectWithKeys(
     release,
     [
@@ -1410,8 +2048,11 @@ export function validateReleaseV3Manifest(release) {
       'protocol', 'schema', 'kernel_descriptor_sha384', 'initramfs_descriptor_sha384', 'provenance',
     ],
     ['release_seq'],
-    'os.release v3',
+    'os.release v4',
   );
+  if (release.format === 'os.release' && isStrictU32Field(release, 'version') && release.version === 3) {
+    throw new Error('Legacy v3 release manifest rejected; v4 required.');
+  }
   if (release.format !== 'os.release' || !isStrictU32Field(release, 'version') || release.version !== RELEASE_VERSION) {
     throw new Error(`Unsupported release format/version (${release.format} v${release.version}).`);
   }
@@ -1463,17 +2104,21 @@ export function validateReleaseV3Manifest(release) {
   return all;
 }
 
-export function validateKernelDescriptorV3(desc, release = null) {
+export function validateReleaseV3Manifest(release) {
+  return validateReleaseV4Manifest(release);
+}
+
+export function validateKernelDescriptorV4(desc, release = null, expectedRootSha384 = null) {
   assertPlainObjectWithKeys(
     desc,
     ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'capabilities'],
+    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'capabilities'],
     'WasmKernelDescriptor',
   );
   if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
     throw new Error(`Unsupported kernel boot ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`);
   }
-  if (desc.kind !== 'os.wasm.kernel') {
+  if (desc.kind !== KERNEL_KIND_KERNEL && desc.kind !== KERNEL_KIND_UKI) {
     throw new Error(`Unsupported kernel descriptor kind '${desc.kind}'.`);
   }
   if (typeof desc.name !== 'string' || !desc.name.trim()) {
@@ -1494,13 +2139,23 @@ export function validateKernelDescriptorV3(desc, release = null) {
   if (desc.initramfs !== undefined && desc.initramfs !== null && typeof desc.initramfs !== 'string') {
     throw new Error('Invalid kernel descriptor initramfs path.');
   }
-  if (desc.initramfs !== undefined && desc.initramfs !== null) {
+  if ((desc.initramfs !== undefined && desc.initramfs !== null) || desc.kind === KERNEL_KIND_UKI) {
     if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
-      throw new Error('Kernel descriptor with initramfs requires valid 96-hex initramfs_sha384.');
+      throw new Error('Kernel descriptor with initramfs or UKI kind requires valid 96-hex initramfs_sha384.');
     }
   } else if (desc.initramfs_sha384 !== undefined && desc.initramfs_sha384 !== null) {
     if (typeof desc.initramfs_sha384 !== 'string' || !HEX96.test(desc.initramfs_sha384)) {
       throw new Error('Kernel descriptor has invalid initramfs_sha384.');
+    }
+  }
+  if (desc.default_cmdline !== undefined && desc.default_cmdline !== null) {
+    if (!validBootCmdline(desc.default_cmdline)) {
+      throw new Error('Kernel descriptor default_cmdline contains NUL/control characters or exceeds max length.');
+    }
+  }
+  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
+    if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
+      throw new Error('Kernel descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.');
     }
   }
   if (desc.capabilities !== undefined) {
@@ -1515,21 +2170,34 @@ export function validateKernelDescriptorV3(desc, release = null) {
     if (typeof desc.initramfs_sha384 !== 'string' || desc.initramfs_sha384 !== release.initramfs) {
       throw new Error('Kernel descriptor initramfs_sha384 does not match release.initramfs.');
     }
+    const targetRoot = expectedRootSha384 ?? release.root_template;
+    if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
+      if (typeof targetRoot !== 'string' || !HEX96.test(targetRoot)) {
+        throw new Error('Invalid expected root SHA-384 digest.');
+      }
+      if (desc.expected_root_sha384 !== targetRoot) {
+        throw new Error('Kernel descriptor expected_root_sha384 does not match release root image digest.');
+      }
+    }
   }
   return desc;
 }
 
-export function validateInitramfsDescriptorV3(desc, release = null) {
+export function validateKernelDescriptorV3(desc, release = null, expectedRootSha384 = null) {
+  return validateKernelDescriptorV4(desc, release, expectedRootSha384);
+}
+
+export function validateInitramfsDescriptorV4(desc, release = null) {
   assertPlainObjectWithKeys(
     desc,
     ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'capabilities'],
+    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'capabilities'],
     'InitramfsDescriptor',
   );
   if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
     throw new Error(`Unsupported initramfs boot ABI version ${desc.abi_version} (expected ${KERNEL_ABI_VERSION}).`);
   }
-  if (desc.kind !== 'os.wasm.initramfs') {
+  if (desc.kind !== KERNEL_KIND_INITRAMFS) {
     throw new Error(`Unsupported initramfs descriptor kind '${desc.kind}'.`);
   }
   if (typeof desc.name !== 'string' || !desc.name.trim()) {
@@ -1555,6 +2223,16 @@ export function validateInitramfsDescriptorV3(desc, release = null) {
       throw new Error('Initramfs descriptor has invalid initramfs_sha384.');
     }
   }
+  if (desc.default_cmdline !== undefined && desc.default_cmdline !== null) {
+    if (!validBootCmdline(desc.default_cmdline)) {
+      throw new Error('Initramfs descriptor default_cmdline contains NUL/control characters or exceeds max length.');
+    }
+  }
+  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
+    if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
+      throw new Error('Initramfs descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.');
+    }
+  }
   if (desc.capabilities !== undefined) {
     if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
       throw new Error('Invalid initramfs descriptor capabilities.');
@@ -1566,7 +2244,11 @@ export function validateInitramfsDescriptorV3(desc, release = null) {
   return desc;
 }
 
-async function verifyKernelDescriptorBytes(kernelBytes, kernelSigBytes, release, trust, pqc, cryptoApi) {
+export function validateInitramfsDescriptorV3(desc, release = null) {
+  return validateInitramfsDescriptorV4(desc, release);
+}
+
+async function verifyKernelDescriptorBytes(kernelBytes, kernelSigBytes, release, trust, pqc, cryptoApi, options = {}) {
   if (
     kernelBytes.byteLength >= 4
     && kernelBytes[0] === 0x00
@@ -1582,13 +2264,24 @@ async function verifyKernelDescriptorBytes(kernelBytes, kernelSigBytes, release,
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const kernelSigText = decoder.decode(kernelSigBytes);
   const kernelSigObj = parseStrictJsonText(kernelSigText, 'kernel.sig');
-  const kernelSigner = verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_KERNEL_V3, kernelBytes, kernelSigObj, trust);
+  const kernelSigVerified = verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_KERNEL_V4, kernelBytes, kernelSigObj, trust, options);
   const kernelText = decoder.decode(kernelBytes);
-  const kernelDesc = validateKernelDescriptorV3(parseStrictJsonText(kernelText, 'kernel.json'), release);
-  return { kernelText, kernelSigText, kernelSigObj, kernelDesc, kernelSigner };
+  const kernelDesc = validateKernelDescriptorV4(
+    parseStrictJsonText(kernelText, 'kernel.json'),
+    release,
+    options.expectedRootSha384 ?? null,
+  );
+  return {
+    kernelText,
+    kernelSigText,
+    kernelSigObj,
+    kernelDesc,
+    kernelSigner: kernelSigVerified.mldsaKey,
+    kernelSlhSigner: kernelSigVerified.slhKey,
+  };
 }
 
-async function verifyInitramfsDescriptorBytes(initramfsDescBytes, initramfsSigBytes, release, trust, pqc, cryptoApi) {
+async function verifyInitramfsDescriptorBytes(initramfsDescBytes, initramfsSigBytes, release, trust, pqc, cryptoApi, options = {}) {
   if (
     initramfsDescBytes.byteLength >= 4
     && initramfsDescBytes[0] === 0x00
@@ -1604,10 +2297,17 @@ async function verifyInitramfsDescriptorBytes(initramfsDescBytes, initramfsSigBy
   const decoder = new TextDecoder('utf-8', { fatal: true });
   const initramfsSigText = decoder.decode(initramfsSigBytes);
   const initramfsSigObj = parseStrictJsonText(initramfsSigText, 'initramfs.sig');
-  const initramfsSigner = verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_KERNEL_V3, initramfsDescBytes, initramfsSigObj, trust);
+  const initramfsSigVerified = verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_KERNEL_V4, initramfsDescBytes, initramfsSigObj, trust, options);
   const initramfsDescText = decoder.decode(initramfsDescBytes);
-  const initramfsDesc = validateInitramfsDescriptorV3(parseStrictJsonText(initramfsDescText, 'initramfs.json'), release);
-  return { initramfsDescText, initramfsSigText, initramfsSigObj, initramfsDesc, initramfsSigner };
+  const initramfsDesc = validateInitramfsDescriptorV4(parseStrictJsonText(initramfsDescText, 'initramfs.json'), release);
+  return {
+    initramfsDescText,
+    initramfsSigText,
+    initramfsSigObj,
+    initramfsDesc,
+    initramfsSigner: initramfsSigVerified.mldsaKey,
+    initramfsSlhSigner: initramfsSigVerified.slhKey,
+  };
 }
 
 function resolveInMap(entriesMap, path) {
@@ -1687,13 +2387,16 @@ function allowsImagePath(kind, path, isDir) {
   }
 }
 
-export function validateImageV3Manifest(image, expectedKind) {
+export function validateImageV4Manifest(image, expectedKind) {
   assertPlainObjectWithKeys(
     image,
     ['format', 'version', 'kind', 'name', 'revision', 'abi', 'features', 'level', 'provenance', 'entries'],
     [],
-    'os.image v3',
+    'os.image v4',
   );
+  if (image.format === 'os.image' && isStrictU32Field(image, 'version') && image.version === 3) {
+    throw new Error('Legacy v3 image manifest rejected; v4 required.');
+  }
   if (image.format !== 'os.image' || !isStrictU32Field(image, 'version') || image.version !== IMAGE_VERSION) {
     throw new Error(`Unsupported image format/version (${image.format} v${image.version}).`);
   }
@@ -1825,6 +2528,10 @@ export function validateImageV3Manifest(image, expectedKind) {
     }
   }
   return byPath;
+}
+
+export function validateImageV3Manifest(image, expectedKind) {
+  return validateImageV4Manifest(image, expectedKind);
 }
 
 function validateBootLoaderBinding(release, bootByPath) {
@@ -2517,7 +3224,8 @@ function decodeAssetPath(encoded) {
   return validPath(path) ? path : null;
 }
 
-async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi) {
+async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi, options = {}) {
+  const verifySigOpts = { nowSec: resolveNowSec(options), allowDelegations: true };
   const dir = `os-releases/releases/${releaseId}`;
   const manifestBytes = await opfs.readFile(`${dir}/manifest.json`);
   const sigBytes = await opfs.readFile(`${dir}/signature.json`);
@@ -2531,14 +3239,14 @@ async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi) 
   const signatureText = decoder.decode(sigBytes);
   const manifestText = decoder.decode(manifestBytes);
   const sigObj = parseStrictJsonText(signatureText, 'pinned release signature');
-  verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_RELEASE_V3, manifestBytes, sigObj, trust);
+  verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_RELEASE_V4, manifestBytes, sigObj, trust, verifySigOpts);
   const release = parseStrictJsonText(manifestText, 'pinned release manifest');
-  const imageHashes = validateReleaseV3Manifest(release);
+  const imageHashes = validateReleaseV4Manifest(release);
   // H1: Unconditionally enforce the signed trust min_release_seq floor before boot, rollback, or SW serving!
   checkTrustMinReleaseSeq(trust, extractReleaseSeq(release));
 
   // C2/C3: Verify persisted kernel.json + kernel.sig against release.kernel_descriptor_sha384,
-  // os.kernel.v3 ML-DSA-87 signature, and release artifact bindings!
+  // os.kernel.v4 dual signature, and release/UKI artifact bindings!
   const kernelBytes = await opfs.readFile(`${dir}/kernel.json`);
   const kernelSigBytes = await opfs.readFile(`${dir}/kernel.sig`);
   if (!kernelBytes || !kernelSigBytes) {
@@ -2551,10 +3259,11 @@ async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi) 
     trust,
     pqc,
     cryptoApi,
+    verifySigOpts,
   );
 
   // F1/H2: Verify persisted initramfs.json + initramfs.sig against release.initramfs_descriptor_sha384,
-  // os.kernel.v3 ML-DSA-87 signature, and release.initramfs binding!
+  // os.kernel.v4 dual signature, and release.initramfs binding!
   const initramfsDescBytes = await opfs.readFile(`${dir}/initramfs.json`);
   const initramfsSigBytes = await opfs.readFile(`${dir}/initramfs.sig`);
   if (!initramfsDescBytes || !initramfsSigBytes) {
@@ -2567,6 +3276,7 @@ async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi) 
     trust,
     pqc,
     cryptoApi,
+    verifySigOpts,
   );
 
   const expectedKinds = [
@@ -2590,10 +3300,10 @@ async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi) 
     if (await sha384Hex(imgBytes, cryptoApi) !== hash) throw new Error(`Pinned image ${hash} digest mismatch.`);
     const sigText = decoder.decode(imgSigBytes);
     const imgSigObj = parseStrictJsonText(sigText, `pinned image ${hash} signature`);
-    verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_IMAGE_V3, imgBytes, imgSigObj, trust);
+    verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_IMAGE_V4, imgBytes, imgSigObj, trust, verifySigOpts);
     const imageText = decoder.decode(imgBytes);
     const parsed = parseStrictJsonText(imageText, `pinned image ${hash} manifest`);
-    const byPath = validateImageV3Manifest(parsed, expectedKinds[i]);
+    const byPath = validateImageV4Manifest(parsed, expectedKinds[i]);
     imagesRaw.push(imageText);
     sigsRaw.push(sigText);
     parsedImages.push(parsed);
@@ -3035,23 +3745,27 @@ export function createOfflineInstaller(options = {}) {
       let activeTrust = await reconcileAndPersistAnchoredTrust(existingState);
       const trust = activeTrust.trust;
 
-      // 2. Fetch & cryptographically verify Release v3 manifest + ML-DSA-87 signature (`os.release.v3`).
+      // 2. Fetch & cryptographically verify Release v4 manifest + mandatory dual signature (`os.release.v4`).
+      const installNowSec = resolveNowSec(installOpts);
+      const verifySigOpts = { nowSec: installNowSec, allowDelegations: true };
       const manifestBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/manifest.json`, MANIFEST_MAX);
       if (await sha384Hex(manifestBytes, cryptoApi) !== releaseId) {
         throw new Error('Release manifest SHA-384 digest mismatch.');
       }
       const sigBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/signature.json`, MANIFEST_MAX);
       const sigObj = parseStrictJsonBytes(sigBytes, 'release signature');
-      let releaseSigner = verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_RELEASE_V3, manifestBytes, sigObj, trust);
+      const relSigVerified = verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_RELEASE_V4, manifestBytes, sigObj, trust, verifySigOpts);
+      let releaseSigner = relSigVerified.mldsaKey;
+      let releaseSlhSigner = relSigVerified.slhKey;
       const release = parseStrictJsonBytes(manifestBytes, 'release manifest');
-      const imageHashes = validateReleaseV3Manifest(release);
+      const imageHashes = validateReleaseV4Manifest(release);
       const explicitSeq = extractReleaseSeq(release);
 
       // Enforce monotonic anti-downgrade & unconditional signed min_release_seq policy before fetching blobs.
       const sequencePolicy = { allowDowngrade: Boolean(installOpts.allowDowngrade) };
       checkAndAdvanceAntiDowngrade(activeTrust.trustRoot, releaseId, explicitSeq, sequencePolicy);
 
-      // 2b. C2/C3: Fetch & cryptographically verify Release kernel descriptor (`kernel.json` + `kernel.sig`).
+      // 2b. C2/C3: Fetch & cryptographically verify Release kernel/UKI descriptor (`kernel.json` + `kernel.sig`).
       const kernelBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/kernel.json`, MANIFEST_MAX);
       const kernelSigBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/kernel.sig`, MANIFEST_MAX);
       const kernelVerified = await verifyKernelDescriptorBytes(
@@ -3061,8 +3775,10 @@ export function createOfflineInstaller(options = {}) {
         trust,
         pqc,
         cryptoApi,
+        verifySigOpts,
       );
       let kernelSigner = kernelVerified.kernelSigner;
+      let kernelSlhSigner = kernelVerified.kernelSlhSigner;
 
       // 2c. F1/H2: Fetch & cryptographically verify Release initramfs descriptor (`initramfs.json` + `initramfs.sig`).
       const initramfsDescBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/initramfs.json`, MANIFEST_MAX);
@@ -3074,8 +3790,10 @@ export function createOfflineInstaller(options = {}) {
         trust,
         pqc,
         cryptoApi,
+        verifySigOpts,
       );
       let initramfsSigner = initramfsVerified.initramfsSigner;
+      let initramfsSlhSigner = initramfsVerified.initramfsSlhSigner;
 
       // 3. Fetch & verify every image manifest (`Boot`, `Initramfs`, `RootTemplate`, `Base`, `Sysext`, `Confext`).
       const expectedKinds = [
@@ -3088,6 +3806,8 @@ export function createOfflineInstaller(options = {}) {
       ];
       const imageRecords = [];
       const imageSignerSet = new Set();
+      const imageSlhSignerSet = new Set();
+      const imageSignerPairMap = new Map();
       for (let i = 0; i < imageHashes.length; i++) {
         const hash = imageHashes[i];
         const imgBytes = await fetchBytesStrict(`/boot/images/${hash}.json`, MANIFEST_MAX);
@@ -3096,10 +3816,15 @@ export function createOfflineInstaller(options = {}) {
         }
         const imgSigBytes = await fetchBytesStrict(`/boot/images/${hash}.sig`, MANIFEST_MAX);
         const imgSigObj = parseStrictJsonBytes(imgSigBytes, `image ${hash} signature`);
-        const imgSigner = verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_IMAGE_V3, imgBytes, imgSigObj, trust);
-        imageSignerSet.add(imgSigner);
+        const imgSigVerified = verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_IMAGE_V4, imgBytes, imgSigObj, trust, verifySigOpts);
+        imageSignerSet.add(imgSigVerified.mldsaKey);
+        imageSlhSignerSet.add(imgSigVerified.slhKey);
+        imageSignerPairMap.set(`${imgSigVerified.mldsaKey}:${imgSigVerified.slhKey}`, {
+          mldsaKey: imgSigVerified.mldsaKey,
+          slhKey: imgSigVerified.slhKey,
+        });
         const parsed = parseStrictJsonBytes(imgBytes, `image ${hash} manifest`);
-        const byPath = validateImageV3Manifest(parsed, expectedKinds[i]);
+        const byPath = validateImageV4Manifest(parsed, expectedKinds[i]);
         imageRecords.push({ hash, bytes: imgBytes, sigBytes: imgSigBytes, sigObj: imgSigObj, parsed, byPath });
       }
 
@@ -3241,6 +3966,8 @@ export function createOfflineInstaller(options = {}) {
           // and re-verify release + kernel + every image against the committed root before retrying CAS.
           const activate = installOpts.activate !== false;
           let activeImageSigners = [...imageSignerSet];
+          let activeImageSlhSigners = [...imageSlhSignerSet];
+          let activeImageSignerPairs = [...imageSignerPairMap.values()];
           let nextState = null;
 
           for (let attempt = 0; attempt < MAX_TRUST_CAS_RETRIES; attempt++) {
@@ -3257,11 +3984,16 @@ export function createOfflineInstaller(options = {}) {
                 : cloneTrustRoot(activeTrust.trustRoot);
               const signers = {
                 signer: releaseSigner,
+                slhSigner: releaseSlhSigner,
                 kernelSigner,
+                kernelSlhSigner,
                 initramfsSigner,
+                initramfsSlhSigner,
                 imageSigners: activeImageSigners,
+                imageSlhSigners: activeImageSlhSigners,
+                imageSignerPairs: activeImageSignerPairs,
               };
-              if (isGenerationRevoked(signers, root)) {
+              if (isGenerationRevoked(signers, root, installNowSec)) {
                 throw new Error('Release, kernel, initramfs, or image publisher is no longer trusted.');
               }
               state.trustRoot = checkAndAdvanceAntiDowngrade(root, releaseId, explicitSeq, sequencePolicy);
@@ -3308,30 +4040,43 @@ export function createOfflineInstaller(options = {}) {
 
             // CAS conflict: reload committed trust root and re-verify EVERYTHING against it!
             activeTrust = await reconcileAndPersistAnchoredTrust(conflictState);
-            releaseSigner = verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_RELEASE_V3, manifestBytes, sigObj, activeTrust.trust);
-            kernelSigner = (await verifyKernelDescriptorBytes(
+            const recheckedRel = verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_RELEASE_V4, manifestBytes, sigObj, activeTrust.trust, verifySigOpts);
+            releaseSigner = recheckedRel.mldsaKey;
+            releaseSlhSigner = recheckedRel.slhKey;
+            const recheckedKernel = await verifyKernelDescriptorBytes(
               kernelBytes,
               kernelSigBytes,
               release,
               activeTrust.trust,
               pqc,
               cryptoApi,
-            )).kernelSigner;
-            initramfsSigner = (await verifyInitramfsDescriptorBytes(
+              verifySigOpts,
+            );
+            kernelSigner = recheckedKernel.kernelSigner;
+            kernelSlhSigner = recheckedKernel.kernelSlhSigner;
+            const recheckedInitramfs = await verifyInitramfsDescriptorBytes(
               initramfsDescBytes,
               initramfsSigBytes,
               release,
               activeTrust.trust,
               pqc,
               cryptoApi,
-            )).initramfsSigner;
+              verifySigOpts,
+            );
+            initramfsSigner = recheckedInitramfs.initramfsSigner;
+            initramfsSlhSigner = recheckedInitramfs.initramfsSlhSigner;
             const recheckedImageSigners = new Set();
+            const recheckedImageSlhSigners = new Set();
+            const recheckedImagePairs = new Map();
             for (const rec of imageRecords) {
-              recheckedImageSigners.add(
-                verifyPqcDetachedWith(pqc, SIGNING_DOMAIN_IMAGE_V3, rec.bytes, rec.sigObj, activeTrust.trust),
-              );
+              const v = verifyDualSignatureV4With(pqc, SIGNING_DOMAIN_IMAGE_V4, rec.bytes, rec.sigObj, activeTrust.trust, verifySigOpts);
+              recheckedImageSigners.add(v.mldsaKey);
+              recheckedImageSlhSigners.add(v.slhKey);
+              recheckedImagePairs.set(`${v.mldsaKey}:${v.slhKey}`, { mldsaKey: v.mldsaKey, slhKey: v.slhKey });
             }
             activeImageSigners = [...recheckedImageSigners];
+            activeImageSlhSigners = [...recheckedImageSlhSigners];
+            activeImageSignerPairs = [...recheckedImagePairs.values()];
             checkAndAdvanceAntiDowngrade(activeTrust.trustRoot, releaseId, explicitSeq, sequencePolicy);
             await writeFileIfChanged(`${committedDir}/trust.json`, activeTrust.rawTrustBytes);
           }
@@ -3370,7 +4115,7 @@ export function createOfflineInstaller(options = {}) {
    * - Cache Storage loader asset integrity (`entry`, `client_kernel_js`, `client_kernel_wasm`, `pqc_verify_js`, `pqc_verify_wasm`)
    * - Streaming bounded full + per-chunk SHA-384 verification of every pinned OPFS blob.
    */
-  async function verifyInstalledOffline(releaseId, { verifyAllBlobs = true, verifyCache = true } = {}) {
+  async function verifyInstalledOffline(releaseId, { verifyAllBlobs = true, verifyCache = true, nowSec = null } = {}) {
     for (let attempt = 0; attempt < MAX_TRUST_CAS_RETRIES; attempt++) {
       const state = await stateStore.read();
       const initialSnapshot = trustSnapshot(state?.trustRoot ?? null);
@@ -3393,7 +4138,7 @@ export function createOfflineInstaller(options = {}) {
         sigsRaw,
         parsedImages,
         bootMap,
-      } = await verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi);
+      } = await verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi, { nowSec });
       if (verifyAllBlobs) {
         const checkedBlobs = new Set();
         for (const parsed of parsedImages) {
@@ -3849,7 +4594,7 @@ function hasTrustRoot(root) {
     && root.trust
     && typeof root.trust === 'object'
     && root.trust.format === 'os.trust'
-    && root.trust.version === 3,
+    && root.trust.version === TRUST_VERSION,
   );
 }
 
@@ -4001,10 +4746,14 @@ export function createOfflineSwHandler({
       .map(([id, g]) => [
         id,
         g?.signer ?? null,
+        g?.slhSigner ?? null,
         g?.kernelSigner ?? null,
+        g?.kernelSlhSigner ?? null,
         g?.initramfsSigner ?? null,
+        g?.initramfsSlhSigner ?? null,
         g?.releaseSeq ?? null,
         Array.isArray(g?.imageSigners) ? g.imageSigners : null,
+        Array.isArray(g?.imageSlhSigners) ? g.imageSlhSigners : null,
       ]);
     const key = JSON.stringify([state.revision ?? 0, state.active, state.previous, genMeta,
       state.trustRoot.rawTrustB64, state.trustRoot.trust]);

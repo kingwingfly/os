@@ -209,6 +209,67 @@ pub struct KernelActor {
     pub closed: bool,
 }
 
+thread_local! {
+    static NATIVE_LOCKED_BOOT_POLICIES: RefCell<HashMap<String, abi::boot::LockedBootPolicy>> =
+        RefCell::new(HashMap::new());
+}
+
+impl Drop for KernelActor {
+    fn drop(&mut self) {
+        NATIVE_LOCKED_BOOT_POLICIES.with(|map| {
+            map.borrow_mut().remove(&self.instance_id);
+        });
+    }
+}
+
+impl KernelActor {
+    /// Return a clone of this actor's immutable Stage 1 [`abi::boot::LockedBootPolicy`] once locked.
+    pub fn locked_boot_policy(&self) -> Option<abi::boot::LockedBootPolicy> {
+        NATIVE_LOCKED_BOOT_POLICIES.with(|map| map.borrow().get(&self.instance_id).cloned())
+    }
+
+    /// Write-once lock of this actor's [`abi::boot::LockedBootPolicy`]; rejects any second lock
+    /// attempt with `Errno::EPERM`.
+    pub fn lock_boot_policy(
+        &self,
+        policy: abi::boot::LockedBootPolicy,
+    ) -> Result<(), abi::Error> {
+        policy
+            .validate()
+            .map_err(|e| abi::Error::because(Errno::EINVAL, e))?;
+        NATIVE_LOCKED_BOOT_POLICIES.with(|map| {
+            let mut m = map.borrow_mut();
+            if m.contains_key(&self.instance_id) {
+                return Err(abi::Error::because(
+                    Errno::EPERM,
+                    "boot policy is already locked",
+                ));
+            }
+            m.insert(self.instance_id.clone(), policy);
+            Ok(())
+        })
+    }
+
+    /// Guarded `/proc/cmdline` setter: rejects any post-lock mutation with `Errno::EPERM`.
+    pub fn try_set_cmdline(&self, cmdline: impl Into<String>) -> Result<(), abi::Error> {
+        if self.locked_boot_policy().is_some() {
+            return Err(abi::Error::because(
+                Errno::EPERM,
+                "cannot mutate /proc/cmdline after boot policy lock",
+            ));
+        }
+        self.vfs.set_cmdline(cmdline);
+        Ok(())
+    }
+
+    /// Clear the write-once boot policy lock strictly on reboot / rollback.
+    pub fn reset_boot_policy_for_reboot(&self) {
+        NATIVE_LOCKED_BOOT_POLICIES.with(|map| {
+            map.borrow_mut().remove(&self.instance_id);
+        });
+    }
+}
+
 fn canonical_gui_service_path(path: &str) -> Option<(&'static str, &'static str)> {
     let stripped = path.strip_suffix(".wasm").unwrap_or(path);
     let tail = stripped
@@ -804,6 +865,7 @@ struct NativeEspReleaseBinding<'a> {
     client_kernel_sha384: &'a str,
     initramfs_sha384: &'a str,
     initramfs_descriptor_sha384: Option<&'a str>,
+    root_template_sha384: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -1016,9 +1078,16 @@ async fn open_or_create_native_esp(
     Ok((fs, read_only))
 }
 
+fn native_unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 fn validate_native_esp_kernel(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     let kernel = abi::boot::parse_kernel_descriptor(raw).map_err(|_| Errno::ENOEXEC)?;
-    if kernel.kind != "os.wasm.kernel"
+    if !kernel.is_bootable_kernel()
         || kernel.architecture != "wasm32"
         || kernel.wasm_path.trim().is_empty()
     {
@@ -1044,7 +1113,12 @@ fn verify_native_esp_kernel(
     trust: &os_image::Trust,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     trust
-        .verify(os_image::SIGNING_DOMAIN_KERNEL_V3, raw, sig)
+        .verify_dual_at(
+            os_image::SIGNING_DOMAIN_KERNEL_V4,
+            raw,
+            sig,
+            native_unix_now_secs(),
+        )
         .map_err(|_| Errno::EACCES)?;
     validate_native_esp_kernel(raw)
 }
@@ -1055,17 +1129,155 @@ fn verify_native_esp_initramfs(
     trust: &os_image::Trust,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
     trust
-        .verify(os_image::SIGNING_DOMAIN_KERNEL_V3, raw, sig)
+        .verify_dual_at(
+            os_image::SIGNING_DOMAIN_KERNEL_V4,
+            raw,
+            sig,
+            native_unix_now_secs(),
+        )
         .map_err(|_| Errno::EACCES)?;
     validate_native_esp_initramfs(raw)
 }
 
-/// Open/seed (and on authenticated Release v3 upgrades, atomically update default OS files on)
+fn classify_sidecar_kind(name: &str) -> &'static str {
+    if name.ends_with(".addon.wasm") || name.ends_with(".addon") {
+        "addon"
+    } else if name.ends_with(".raw") {
+        "sysext"
+    } else if name.ends_with(".conf") || name.ends_with(".cmdline") {
+        "cmdline"
+    } else if name.ends_with(".cred") || name.ends_with(".creds") {
+        "credential"
+    } else if name.ends_with(".sig") {
+        "signature"
+    } else {
+        "extra"
+    }
+}
+
+async fn discover_native_esp_entry_sidecars(
+    esp: &NativeCowFs,
+    entry_id: &str,
+) -> Result<Vec<abi::boot::ExtraSidecarEntry>, String> {
+    const MAX_SIDECARS: usize = 64;
+    const MAX_SIDECAR_BYTES: usize = 512 * 1024;
+    if !abi::boot::valid_bls_entry_id(entry_id) {
+        return Err(format!("invalid BLS entry id '{entry_id}'"));
+    }
+    let dir_name = format!("{entry_id}.extra.d");
+    let cred = Cred::root();
+    let loader_dir = match esp.lookup(&cred, &esp.root(), "loader").await {
+        Ok(e) if e.metadata.file_type == abi::fs::FileType::Dir => e.handle,
+        Ok(_) => return Err("ESP /loader is not a directory".into()),
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("lookup /loader: {e:?}")),
+    };
+    let entries_dir = match esp.lookup(&cred, &loader_dir, "entries").await {
+        Ok(e) if e.metadata.file_type == abi::fs::FileType::Dir => e.handle,
+        Ok(_) => return Err("ESP /loader/entries is not a directory".into()),
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("lookup /loader/entries: {e:?}")),
+    };
+    let extra_dir = match esp.lookup(&cred, &entries_dir, &dir_name).await {
+        Ok(e) if e.metadata.file_type == abi::fs::FileType::Dir => e.handle,
+        Ok(_) => {
+            return Err(format!(
+                "ESP sidecar path /boot/loader/entries/{dir_name} is not a regular directory (symlinks rejected)"
+            ));
+        }
+        Err(Errno::ENOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(format!("lookup /loader/entries/{dir_name}: {e:?}")),
+    };
+    let mut names: Vec<String> = Vec::new();
+    let listed = esp
+        .read_dir(&cred, &extra_dir)
+        .await
+        .map_err(|e| format!("readdir /loader/entries/{dir_name}: {e:?}"))?;
+    for de in listed {
+        if de.name == "." || de.name == ".." {
+            continue;
+        }
+        if de.name.is_empty()
+            || de.name.len() > 128
+            || de.name.contains("..")
+            || de.name.contains(['/', '\\', '\0'])
+            || de.name.chars().any(char::is_control)
+        {
+            return Err(format!("invalid sidecar filename '{}'", de.name));
+        }
+        names.push(de.name);
+    }
+    names.sort();
+    if names.len() > MAX_SIDECARS {
+        return Err(format!(
+            "too many sidecar files under /boot/loader/entries/{dir_name} (max {MAX_SIDECARS})"
+        ));
+    }
+    let mut out = Vec::with_capacity(names.len());
+    for name in names {
+        let child = esp
+            .lookup(&cred, &extra_dir, &name)
+            .await
+            .map_err(|e| format!("lookup sidecar {dir_name}/{name}: {e:?}"))?;
+        if child.metadata.file_type != abi::fs::FileType::File {
+            return Err(format!(
+                "sidecar /boot/loader/entries/{dir_name}/{name} must be a regular file (symlinks/dirs rejected)"
+            ));
+        }
+        if child.metadata.size > MAX_SIDECAR_BYTES as u64 {
+            return Err(format!(
+                "sidecar /boot/loader/entries/{dir_name}/{name} exceeds {MAX_SIDECAR_BYTES} byte limit"
+            ));
+        }
+        let mut ro = OpenOptions::new();
+        ro.read(true);
+        let open = esp
+            .open(&cred, &child.handle, &ro)
+            .await
+            .map_err(|e| format!("open sidecar {dir_name}/{name}: {e:?}"))?;
+        let mut raw = Vec::new();
+        let mut off = 0u64;
+        let mut buf = vec![0u8; 65_536];
+        loop {
+            let n = match esp.read_at(&open, &mut buf, off).await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = esp.release(&open).await;
+                    return Err(format!("read sidecar {dir_name}/{name}: {e:?}"));
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            if raw.len().saturating_add(n) > MAX_SIDECAR_BYTES {
+                let _ = esp.release(&open).await;
+                return Err(format!(
+                    "sidecar /boot/loader/entries/{dir_name}/{name} exceeds {MAX_SIDECAR_BYTES} byte limit"
+                ));
+            }
+            raw.extend_from_slice(&buf[..n]);
+            off += n as u64;
+        }
+        let _ = esp.release(&open).await;
+        let sidecar = abi::boot::ExtraSidecarEntry {
+            kind: classify_sidecar_kind(&name).to_string(),
+            sha384: os_image::digest(&raw),
+            path: format!("/boot/loader/entries/{dir_name}/{name}"),
+            name,
+        };
+        sidecar.validate()?;
+        out.push(sidecar);
+    }
+    Ok(out)
+}
+
+/// Open/seed (and on authenticated Release v4 upgrades, atomically update default OS files on)
 /// the independent native ESP (`os-esp-boot-v1`), resolve the single BLS entry + cmdline
 /// (`root=`, `os.usr=`, `init=`), validate (and when `trust` is present, cryptographically verify
-/// under `os.kernel.v3`) its kernel and ALL initramfs descriptors against the selected release,
-/// and fail closed if a selected one-shot entry cannot be consumed because the ESP is read-only
-/// (`BOOT-R3-P1-03`).
+/// under `os.kernel.v4` dual-sig) its kernel and ALL initramfs descriptors against the selected
+/// release, and fail closed if a selected one-shot entry cannot be consumed because the ESP is
+/// read-only (`BOOT-R3-P1-03`).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn resolve_native_stage1_esp(
     head_store: Rc<NativeSqliteHeadStore>,
@@ -1077,6 +1289,40 @@ async fn resolve_native_stage1_esp(
     signed_initramfs: Option<(&[u8], &[u8])>,
     release_binding: Option<NativeEspReleaseBinding<'_>>,
 ) -> Result<(NativeCowFs, bool, abi::boot::ActiveBootEntry, String), String> {
+    let (esp, ro, active, cmdline, _policy) = resolve_native_stage1_esp_with_policy(
+        head_store,
+        pack_store,
+        boot_profile,
+        clock,
+        trust,
+        signed_kernel,
+        signed_initramfs,
+        release_binding,
+    )
+    .await?;
+    Ok((esp, ro, active, cmdline))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_native_stage1_esp_with_policy(
+    head_store: Rc<NativeSqliteHeadStore>,
+    pack_store: Rc<NativePackStore>,
+    boot_profile: &NativeBootProfile,
+    clock: Rc<dyn Fn() -> Timespec>,
+    trust: Option<&os_image::Trust>,
+    signed_kernel: Option<(&[u8], &[u8])>,
+    signed_initramfs: Option<(&[u8], &[u8])>,
+    release_binding: Option<NativeEspReleaseBinding<'_>>,
+) -> Result<
+    (
+        NativeCowFs,
+        bool,
+        abi::boot::ActiveBootEntry,
+        String,
+        abi::boot::LockedBootPolicy,
+    ),
+    String,
+> {
     let version = abi::boot::boot_version_for_generation(boot_profile.generation.as_deref())?;
     let authenticated_upgrade = if let Some(trust) = trust {
         match (signed_kernel, signed_initramfs) {
@@ -1093,9 +1339,10 @@ async fn resolve_native_stage1_esp(
                         );
                     }
                     k_desc
-                        .validate_release_binding(
+                        .validate_uki_binding(
                             binding.client_kernel_sha384,
-                            Some(binding.initramfs_sha384),
+                            binding.initramfs_sha384,
+                            binding.root_template_sha384,
                         )
                         .map_err(|e| format!("release kernel descriptor binding mismatch: {e}"))?;
                     let expected_init_desc =
@@ -1154,7 +1401,8 @@ async fn resolve_native_stage1_esp(
     .await
     .map_err(|e| format!("open independent ESP {}: {e:?}", abi::boot::ESP_VOLUME_ID))?;
 
-    let resolved: Result<(abi::boot::ActiveBootEntry, String), String> = async {
+    let resolved: Result<(abi::boot::ActiveBootEntry, String, abi::boot::LockedBootPolicy), String> =
+        async {
         let loader_raw = native_cowfs_read_file(&esp, &["loader", "loader.conf"])
             .await
             .map_err(|e| format!("read {}: {e:?}", abi::boot::BOOT_LOADER_CONF))?;
@@ -1193,15 +1441,20 @@ async fn resolve_native_stage1_esp(
             let text = std::str::from_utf8(&raw)
                 .map_err(|_| format!("invalid UTF-8 in {}/{}", abi::boot::BOOT_ENTRIES_DIR, de.name))?;
             entries.push(
-                abi::boot::parse_bls_entry(&de.name, text)
-                    .map_err(|e| format!("parse {}/{}: {e}", abi::boot::BOOT_ENTRIES_DIR, de.name))?,
+                abi::boot::parse_bls_entry_with_source(
+                    abi::boot::BlsEntrySource::Local,
+                    &de.name,
+                    text,
+                )
+                .map_err(|e| format!("parse {}/{}: {e}", abi::boot::BOOT_ENTRIES_DIR, de.name))?,
             );
         }
         abi::boot::sort_bls_entries(&mut entries);
         let selected = abi::boot::resolve_boot_entry(&entries, &loader, oneshot.as_deref())
             .ok_or_else(|| format!("no selectable BLS entry under {}", abi::boot::BOOT_ENTRIES_DIR))?
             .clone();
-        let oneshot_used = oneshot.as_deref() == Some(selected.id.as_str());
+        let oneshot_used = oneshot.as_deref() == Some(selected.id.as_str())
+            || oneshot.as_deref() == Some(selected.qualified_id.as_str());
 
         let kpath = selected.kernel_path();
         let rel = kpath
@@ -1246,6 +1499,15 @@ async fn resolve_native_stage1_esp(
                 return Err(format!(
                     "ESP kernel descriptor {kpath} initramfs_sha384 does not match selected release initramfs"
                 ));
+            }
+            if let Some(exp_root) = binding.root_template_sha384 {
+                kernel
+                    .validate_uki_binding(
+                        binding.client_kernel_sha384,
+                        binding.initramfs_sha384,
+                        Some(exp_root),
+                    )
+                    .map_err(|e| format!("ESP kernel descriptor {kpath} UKI binding: {e}"))?;
             }
         }
         let mut initrd_paths: Vec<String> = selected
@@ -1324,7 +1586,18 @@ async fn resolve_native_stage1_esp(
             }
         }
 
-        let mut cmdline = selected.full_proc_cmdline();
+        let mut cmdline = if selected.cmdline().is_empty()
+            && let Some(def_cmd) = kernel.default_cmdline.as_deref()
+        {
+            let trimmed = def_cmd.trim();
+            if trimmed.is_empty() {
+                selected.full_proc_cmdline()
+            } else {
+                format!("BOOT_IMAGE={} {trimmed}", selected.kernel_path())
+            }
+        } else {
+            selected.full_proc_cmdline()
+        };
         let parsed_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
             .map_err(|e| format!("invalid BLS cmdline root=: {e}"))?;
         if let Some(raw_init) = abi::boot::cmdline_param(&cmdline, "init")
@@ -1385,8 +1658,37 @@ async fn resolve_native_stage1_esp(
             }
         }
 
+        let final_root_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
+            .map_err(|e| format!("invalid finalized BLS cmdline root=: {e}"))?;
+        let volatile_mode = abi::boot::parse_systemd_volatile(&cmdline)
+            .map_err(|e| format!("invalid systemd.volatile parameter: {e}"))?;
+        let init_path = abi::boot::parse_init_from_cmdline(&cmdline);
+        let extra_sidecars = discover_native_esp_entry_sidecars(&esp, &selected.id).await?;
+        let qualified_id = selected.effective_qualified_id()?;
+        let locked_policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: qualified_id.clone(),
+            source: selected.source.clone(),
+            entry_id: selected.id.clone(),
+            uki_sha384: kernel.sha384.clone(),
+            initrd_sha384: kernel.initramfs_sha384.clone(),
+            default_cmdline: kernel.default_cmdline.clone(),
+            expected_root_sha384: kernel.expected_root_sha384.clone(),
+            extra_sidecars,
+            effective_cmdline: cmdline.clone(),
+            root_target: final_root_target,
+            volatile_mode,
+            init_path,
+            locked_at_stage: "stage1".to_string(),
+        };
+        locked_policy
+            .validate()
+            .map_err(|e| format!("invalid locked boot policy: {e}"))?;
+
         let active = abi::boot::ActiveBootEntry {
             entry_id: selected.id.clone(),
+            source: selected.source.clone(),
+            qualified_id,
             title: selected.title.clone(),
             version: selected.version.clone().unwrap_or_else(|| version.clone()),
             linux: selected.kernel_path(),
@@ -1396,12 +1698,12 @@ async fn resolve_native_stage1_esp(
             fallback_used: false,
             kernel: Some(kernel),
         };
-        Ok((active, cmdline))
+        Ok((active, cmdline, locked_policy))
     }
     .await;
 
     match resolved {
-        Ok((active, cmdline)) => Ok((esp, esp_ro, active, cmdline)),
+        Ok((active, cmdline, locked_policy)) => Ok((esp, esp_ro, active, cmdline, locked_policy)),
         Err(err) => {
             let _ = esp.close_clean().await;
             Err(err)
@@ -2558,6 +2860,7 @@ impl KernelActor {
         //     entry + cmdline (`root=`, `os.usr=`, `init=`), fail closed on RO oneshot
         //     consumption, mount ESP at Stage 1 `/boot`, write `/run/os/boot-entry.json`, and
         //     set `/proc/cmdline` (`BOOT-R3-P1-03`).
+        let mut initial_locked_policy: Option<abi::boot::LockedBootPolicy> = None;
         if !boot_profile.recovery {
             if release.initramfs_sha384 != release.release.initramfs {
                 return Err(
@@ -2578,18 +2881,20 @@ impl KernelActor {
                 client_kernel_sha384: &release.release.loader.client_kernel_sha384,
                 initramfs_sha384: &release.initramfs_sha384,
                 initramfs_descriptor_sha384: release.initramfs_descriptor_sha384.as_deref(),
+                root_template_sha384: Some(&release.release.root_template),
             };
-            let (esp_fs, esp_ro, active_entry, effective_cmdline) = resolve_native_stage1_esp(
-                Rc::clone(&head_store),
-                Rc::clone(&pack_store),
-                &boot_profile,
-                Rc::clone(&clock),
-                release.trust.as_ref(),
-                signed_kernel,
-                signed_initramfs,
-                Some(release_binding),
-            )
-            .await?;
+            let (esp_fs, esp_ro, active_entry, effective_cmdline, locked_policy) =
+                resolve_native_stage1_esp_with_policy(
+                    Rc::clone(&head_store),
+                    Rc::clone(&pack_store),
+                    &boot_profile,
+                    Rc::clone(&clock),
+                    release.trust.as_ref(),
+                    signed_kernel,
+                    signed_initramfs,
+                    Some(release_binding),
+                )
+                .await?;
             let esp_backing = Rc::new(
                 MountBacking::new(Rc::clone(&esp_fs) as Rc<dyn Filesystem>, FsType::Cowfs)
                     .with_ceilings(esp_ro, false)
@@ -2617,6 +2922,19 @@ impl KernelActor {
                 let _ = esp_fs.close_clean().await;
                 return Err(format!("mount Stage 1 /boot ESP: {e:?}"));
             }
+            let policy_bytes = match serde_json::to_vec_pretty(&locked_policy) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = esp_fs.close_clean().await;
+                    return Err(format!("boot-policy json: {e}"));
+                }
+            };
+            if let Err(e) =
+                write_file_on_vfs(&vfs, abi::boot::BOOT_POLICY_PATH, &policy_bytes, 0o444).await
+            {
+                let _ = esp_fs.close_clean().await;
+                return Err(format!("write {}: {e:?}", abi::boot::BOOT_POLICY_PATH));
+            }
             let entry_bytes = match serde_json::to_vec_pretty(&active_entry) {
                 Ok(b) => b,
                 Err(e) => {
@@ -2635,6 +2953,7 @@ impl KernelActor {
                 ));
             }
             vfs.set_cmdline(effective_cmdline);
+            initial_locked_policy = Some(locked_policy);
             *esp_cowfs_cell.borrow_mut() = Some(Rc::clone(&esp_fs));
             cowfs_mounts.borrow_mut().push(esp_fs);
         }
@@ -2727,6 +3046,11 @@ impl KernelActor {
             clock,
             closed: false,
         };
+        if let Some(policy) = initial_locked_policy {
+            actor
+                .lock_boot_policy(policy)
+                .map_err(|e| format!("lock boot policy: {e}"))?;
+        }
 
         // Load `/init` (`early_init.wasm`) for PID 1.
         let pid1_image = match actor
@@ -7087,19 +7411,12 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
             let profile = NativeBootProfile::default();
 
             let seed = [0x55u8; 32];
+            let slh_sk = crate::release::test_slh_secret_key(0x55);
             let pk = os_image::mldsa87_public_key_from_seed(&seed);
-            let trust = os_image::Trust {
-                format: "os.trust".into(),
-                version: os_image::TRUST_VERSION,
-                epoch: 1,
-                min_release_seq: 0,
-                root_mldsa_keys: BTreeMap::new(),
-                root_slh_keys: BTreeMap::new(),
-                release_keys: BTreeMap::from([
-                    os_image::TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &pk).unwrap(),
-                ]),
-                revoked: std::collections::BTreeSet::new(),
-            };
+            let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+            let mut trust = os_image::Trust::default();
+            trust.add_release_key(&pk).unwrap();
+            trust.add_release_slh_key(&slh_pk).unwrap();
             let client_kernel_sha = os_image::digest(b"\0asm\x01\0\0\0client-kernel");
             let initramfs_img_sha = os_image::digest(b"initramfs-image-manifest");
             let kernel_raw = serde_json::to_vec(&abi::boot::default_kernel_descriptor_with_digests(
@@ -7109,8 +7426,13 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
             ))
             .unwrap();
             let kernel_sig = serde_json::to_vec(
-                &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &kernel_raw, &seed)
-                    .unwrap(),
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &kernel_raw,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
             )
             .unwrap();
             let kernel_desc_sha = os_image::digest(&kernel_raw);
@@ -7119,8 +7441,13 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
             )
             .unwrap();
             let initrd_sig = serde_json::to_vec(
-                &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &initrd_raw, &seed)
-                    .unwrap(),
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &initrd_raw,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
             )
             .unwrap();
             let initrd_desc_sha = os_image::digest(&initrd_raw);
@@ -7129,6 +7456,7 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 client_kernel_sha384: &client_kernel_sha,
                 initramfs_sha384: &initramfs_img_sha,
                 initramfs_descriptor_sha384: Some(&initrd_desc_sha),
+                root_template_sha384: None,
             };
 
             let (esp, _, active, _) = resolve_native_stage1_esp(
@@ -7164,8 +7492,13 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
             let bad_initrd =
                 serde_json::to_vec(&abi::boot::default_initramfs_descriptor("3.0.0-os")).unwrap();
             let bad_initrd_sig = serde_json::to_vec(
-                &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &bad_initrd, &seed)
-                    .unwrap(),
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
+                    &bad_initrd,
+                    &seed,
+                    &slh_sk,
+                )
+                .unwrap(),
             )
             .unwrap();
             native_cowfs_write_file(&esp, &[], "initramfs-os.img", &bad_initrd, 0o644)
@@ -7285,10 +7618,11 @@ async fn native_stage1_esp_enforces_pqc_kernel_v3_signature_and_rejects_raw_wasm
                 ))
                 .unwrap();
             let transplanted_sig = serde_json::to_vec(
-                &os_image::sign_mldsa87(
-                    os_image::SIGNING_DOMAIN_KERNEL_V3,
+                &os_image::sign_dual_v4(
+                    os_image::SIGNING_DOMAIN_KERNEL_V4,
                     &transplanted_raw,
                     &seed,
+                    &slh_sk,
                 )
                 .unwrap(),
             )
@@ -7383,19 +7717,12 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
             let profile = NativeBootProfile::default();
 
             let seed = [0x61u8; 32];
+            let slh_sk = crate::release::test_slh_secret_key(0x61);
             let pk = os_image::mldsa87_public_key_from_seed(&seed);
-            let trust = os_image::Trust {
-                format: "os.trust".into(),
-                version: os_image::TRUST_VERSION,
-                epoch: 1,
-                min_release_seq: 0,
-                root_mldsa_keys: BTreeMap::new(),
-                root_slh_keys: BTreeMap::new(),
-                release_keys: BTreeMap::from([
-                    os_image::TrustKeyEntry::new(os_image::ALG_ML_DSA_87, &pk).unwrap(),
-                ]),
-                revoked: std::collections::BTreeSet::new(),
-            };
+            let slh_pk = os_image::slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+            let mut trust = os_image::Trust::default();
+            trust.add_release_key(&pk).unwrap();
+            trust.add_release_slh_key(&slh_pk).unwrap();
 
             let mk_pair = |ver: &str, k_tag: &[u8], i_tag: &[u8]| {
                 let k_sha = os_image::digest(k_tag);
@@ -7405,8 +7732,13 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 ))
                 .unwrap();
                 let k_sig = serde_json::to_vec(
-                    &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &k_raw, &seed)
-                        .unwrap(),
+                    &os_image::sign_dual_v4(
+                        os_image::SIGNING_DOMAIN_KERNEL_V4,
+                        &k_raw,
+                        &seed,
+                        &slh_sk,
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
                 let i_raw = serde_json::to_vec(
@@ -7414,8 +7746,13 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 )
                 .unwrap();
                 let i_sig = serde_json::to_vec(
-                    &os_image::sign_mldsa87(os_image::SIGNING_DOMAIN_KERNEL_V3, &i_raw, &seed)
-                        .unwrap(),
+                    &os_image::sign_dual_v4(
+                        os_image::SIGNING_DOMAIN_KERNEL_V4,
+                        &i_raw,
+                        &seed,
+                        &slh_sk,
+                    )
+                    .unwrap(),
                 )
                 .unwrap();
                 let k_desc_sha = os_image::digest(&k_raw);
@@ -7435,12 +7772,14 @@ async fn native_stage1_esp_upgrades_changed_kernel_and_initramfs_preserving_cust
                 client_kernel_sha384: &k_sha_a,
                 initramfs_sha384: &i_sha_a,
                 initramfs_descriptor_sha384: Some(&id_a),
+                root_template_sha384: None,
             };
             let bind_b = NativeEspReleaseBinding {
                 kernel_descriptor_sha384: &kd_b,
                 client_kernel_sha384: &k_sha_b,
                 initramfs_sha384: &i_sha_b,
                 initramfs_descriptor_sha384: Some(&id_b),
+                root_template_sha384: None,
             };
 
             // 1. Boot Release A -> seeds fresh ESP; add custom user BLS entry & custom kernel file.

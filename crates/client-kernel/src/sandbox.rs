@@ -3339,12 +3339,14 @@ mod store_tests {
     }
 
     fn make_trust_and_sig(seed: &[u8; 32], subject_bytes: &[u8]) -> (image::Trust, String, Vec<u8>) {
-        let pk = image::mldsa87_public_key_from_seed(seed);
-        let mut trust = image::Trust::default();
-        let key_id = trust.add_release_key(&pk).unwrap();
-        let sig = image::sign_mldsa87(image::SIGNING_DOMAIN_OCI_ARTIFACT_V3, subject_bytes, seed)
-            .unwrap();
-        let sig_json = serde_json::to_vec(&sig).unwrap();
+        let (trust, slh_sk) = crate::linux_boot::test_dual_trust(seed, seed[0] % 3, 0);
+        let key_id = trust.release_keys.keys().next().unwrap().clone();
+        let sig_json = crate::linux_boot::test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+            subject_bytes,
+            seed,
+            &slh_sk,
+        );
         (trust, key_id, sig_json)
     }
 
