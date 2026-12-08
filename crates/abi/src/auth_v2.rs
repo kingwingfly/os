@@ -497,6 +497,46 @@ impl RemoteScope {
         self.devices.iter().any(|d| d == driver)
     }
 
+    /// Returns `true` when deriving `effective` from `self` with `requested` does NOT erase a
+    /// non-empty positive `volume_ids` pin (via `volumes: false` or disjoint `volume_ids`) while
+    /// retaining control-plane capabilities (`R6-H12`). A pure single exact-repo OCI registry
+    /// transport scope (`!cloud_fs && !volumes && registry_repos.len() == 1` without `*`) is
+    /// permitted strictly when the server records a monotonic `volume_pin_restricted` bit so
+    /// `has_narrow_resource_pin()` stays enforced on control-plane routes.
+    pub fn preserves_volume_pin_for_control(
+        &self,
+        requested: &RemoteScope,
+        effective: &RemoteScope,
+    ) -> bool {
+        if self.volume_ids.is_empty() || !effective.volume_ids.is_empty() {
+            return true;
+        }
+        // Disjoint positive volume_ids intersection collapsed to empty: always reject.
+        if requested.volumes && !requested.volume_ids.is_empty() {
+            return false;
+        }
+        if effective.cloud_fs
+            || effective.containers
+            || effective.relay
+            || !effective.devices.is_empty()
+            || effective.cluster_read
+            || effective.cluster_write
+            || effective.cluster_watch
+            || effective.cluster_lease
+            || effective.cluster_compact
+        {
+            return false;
+        }
+        if effective.registry_pull || effective.registry_push {
+            let single_exact_repo = effective.registry_repos.len() == 1
+                && !effective.registry_repos[0].contains('*');
+            if !single_exact_repo {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Monotonic attenuation without `NetScope` intersection (always collapses `net` to `None`,
     /// failing closed). Callers supporting outbound network policies should use
     /// `os_net_policy::RemoteScopeExt::attenuate` (which delegates to [`Self::attenuate_with_net`]).
@@ -1781,5 +1821,85 @@ mod tests {
         );
         assert!(stripped.contains(&merged));
         assert!(!merged.contains(&stripped));
+    }
+
+    #[test]
+    fn r7_r6_h12_preserves_volume_pin_for_control() {
+        let parent = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["v1".into()],
+            cloud_fs: true,
+            registry_pull: true,
+            registry_push: true,
+            registry_repos: vec!["acme/*".into()],
+            containers: true,
+            relay: true,
+            cluster_read: true,
+            ..Default::default()
+        };
+        for req in [
+            RemoteScope {
+                volumes: false,
+                cloud_fs: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: true,
+                volume_ids: vec!["v2".into()],
+                cloud_fs: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                registry_pull: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                registry_push: true,
+                registry_repos: vec!["acme/*".into()],
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                containers: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                relay: true,
+                ..Default::default()
+            },
+            RemoteScope {
+                volumes: false,
+                cluster_read: true,
+                ..Default::default()
+            },
+        ] {
+            let eff = parent.attenuate_without_net(&req);
+            assert!(
+                !parent.preserves_volume_pin_for_control(&req, &eff),
+                "expected rejection for req={req:?} -> eff={eff:?}"
+            );
+        }
+        let same_vol = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["v1".into()],
+            cloud_fs: true,
+            ..Default::default()
+        };
+        assert!(
+            parent.preserves_volume_pin_for_control(&same_vol, &parent.attenuate_without_net(&same_vol))
+        );
+        let single_repo = RemoteScope {
+            volumes: false,
+            registry_pull: true,
+            registry_repos: vec!["acme/app".into()],
+            ..Default::default()
+        };
+        assert!(parent.preserves_volume_pin_for_control(
+            &single_repo,
+            &parent.attenuate_without_net(&single_repo)
+        ));
     }
 }

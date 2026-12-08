@@ -2863,6 +2863,8 @@ mod tests {
                 ml_dsa_87_pk_b64: None,
                 caller_keys: Vec::new(),
                 allow_public_unencrypted: false,
+                expected_public_root_sha384: None,
+                public_staging_revision: None,
             },
         };
         assert!(mk(Some("pat")).io_req(true, 1024).is_none());

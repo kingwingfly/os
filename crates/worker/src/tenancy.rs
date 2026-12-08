@@ -611,6 +611,7 @@ pub(crate) fn scope_matches_resource(
         && volume_ok
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn authorize_tenant(
     db: &Db,
     cred_uid: u32,
@@ -637,6 +638,36 @@ pub fn authorize_tenant(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_tenant_with_trust_pin(
+    db: &Db,
+    cred_uid: u32,
+    is_node: bool,
+    sa_principal: Option<&str>,
+    scope: &mut RemoteScope,
+    session_key: Option<&str>,
+    asked_tenant: Option<&str>,
+    allow_unrestricted_other_user: bool,
+    service: TenantService<'_>,
+    pinned_trust_sha384: Option<&str>,
+    require_trust_pin: bool,
+) -> Option<TenantGrant> {
+    authorize_tenant_at_with_pin(
+        db,
+        cred_uid,
+        is_node,
+        sa_principal,
+        scope,
+        session_key,
+        asked_tenant,
+        allow_unrestricted_other_user,
+        service,
+        pinned_trust_sha384,
+        require_trust_pin,
+        auth::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn authorize_tenant_at(
     db: &Db,
     cred_uid: u32,
@@ -647,6 +678,37 @@ pub(crate) fn authorize_tenant_at(
     asked_tenant: Option<&str>,
     allow_unrestricted_other_user: bool,
     service: TenantService<'_>,
+    now: u64,
+) -> Option<TenantGrant> {
+    authorize_tenant_at_with_pin(
+        db,
+        cred_uid,
+        is_node,
+        sa_principal,
+        scope,
+        session_key,
+        asked_tenant,
+        allow_unrestricted_other_user,
+        service,
+        None,
+        false,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_tenant_at_with_pin(
+    db: &Db,
+    cred_uid: u32,
+    is_node: bool,
+    sa_principal: Option<&str>,
+    scope: &mut RemoteScope,
+    session_key: Option<&str>,
+    asked_tenant: Option<&str>,
+    allow_unrestricted_other_user: bool,
+    service: TenantService<'_>,
+    pinned_trust_sha384: Option<&str>,
+    require_trust_pin: bool,
     now: u64,
 ) -> Option<TenantGrant> {
     if is_guest_id(cred_uid) {
@@ -771,23 +833,36 @@ pub(crate) fn authorize_tenant_at(
             false
         };
         if used_companion_exception {
-            // If the pinned digest-only OCI claim is catalog-backed, require it to remain active
-            // (non-revoked DDI, active delegation/pin, and cross-workspace visibility).
-            if let Some(claim_id) = scope.sysroot_id.as_deref()
-                && lookup_sysroot_catalog_meta(db, claim_id).0.is_some()
-                && !catalog::verify_oci_sysroot_claim_active_for_grant(
-                    db,
-                    claim_id,
-                    &org.id,
-                    cred_uid,
-                    is_node,
-                    sa_principal,
-                    session_key,
-                    scope.org_id.as_deref(),
-                    None,
-                    false,
-                    now,
-                )
+            // Phase 3 R7 (`R6-H4`): Always validate the pinned source digest-only OCI claim
+            // (`scope.sysroot_id`) against live trust anchor (`pinned_trust_sha384` +
+            // `require_trust_pin`) AND live local pin status (`oci_pin_verified == 1`, no
+            // `oci_pin_error`), failing closed even if `catalog_id` is absent!
+            let claim_id = scope.sysroot_id.as_deref()?;
+            if !catalog::verify_oci_sysroot_claim_active_for_grant(
+                db,
+                claim_id,
+                &org.id,
+                cred_uid,
+                is_node,
+                sa_principal,
+                session_key,
+                scope.org_id.as_deref(),
+                pinned_trust_sha384,
+                require_trust_pin,
+                now,
+            ) {
+                return None;
+            }
+            if has_column(db, "sysroots", "oci_pin_verified")
+                && has_column(db, "sysroots", "oci_pin_error")
+                && db
+                    .rows::<serde_json::Value>(
+                        "SELECT 1 FROM sysroots \
+                         WHERE id = ? AND org_id = ? AND state = 'ready' \
+                           AND oci_pin_verified = 1 AND oci_pin_error IS NULL LIMIT 1",
+                        vec![text(claim_id), text(&org.id)],
+                    )
+                    .is_empty()
             {
                 return None;
             }
@@ -844,8 +919,8 @@ pub(crate) fn authorize_tenant_at(
                             sa_principal,
                             session_key,
                             scope.org_id.as_deref(),
-                            None,
-                            false,
+                            pinned_trust_sha384,
+                            require_trust_pin,
                             now,
                         )
                     {
@@ -3291,6 +3366,10 @@ impl ApiCaller {
                 .scope
                 .as_ref()
                 .is_some_and(|s| !s.volume_ids.is_empty())
+            || self
+                .cred
+                .as_ref()
+                .is_some_and(|c| c.volume_pin_restricted())
     }
     pub(crate) fn allows_org(&self, db: &Db, org_id: &str) -> bool {
         self.pinned_org().is_none_or(|p| p == org_id)
@@ -6440,6 +6519,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                     },
                     source_snapshot: None,
                     dst_allow_public_unencrypted: false,
+                    dst_expected_public_root_sha384: None,
                     source_is_catalog_volume,
                 },
             )
@@ -6574,6 +6654,8 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                 },
                 source_snapshot: None,
                 dst_allow_public_unencrypted,
+                dst_expected_public_root_sha384: dst_allow_public_unencrypted
+                    .then(|| expected_root_sha384.clone()),
                 source_is_catalog_volume,
             };
             match storage_fork(env, commit_cmd).await {
@@ -8359,6 +8441,7 @@ pub async fn handle(
                             },
                             source_snapshot: source_snapshot.clone(),
                             dst_allow_public_unencrypted: false,
+                            dst_expected_public_root_sha384: None,
                             source_is_catalog_volume: false,
                         },
                     )
@@ -8438,6 +8521,9 @@ pub async fn handle(
                 },
                 source_snapshot: source_snapshot.clone(),
                 dst_allow_public_unencrypted: dst_allow_public,
+                dst_expected_public_root_sha384: dst_allow_public
+                    .then(|| plan.expected_root_sha384.clone())
+                    .flatten(),
                 source_is_catalog_volume: false,
             };
             match storage_fork(env, command).await {
@@ -12064,7 +12150,6 @@ mod security_tests {
         assert!(!is_unmaterialized_claim_fork_err(Errno::EBUSY, "", true));
 
         let mut db = Db::test_authority();
-        let now = auth::now();
         crate::test_sql::user(&mut db, 701, "r5alice");
         crate::test_sql::user(&mut db, 702, "r5outsider");
         let mk_alice = |scope: Option<RemoteScope>| ApiCaller {
@@ -12145,10 +12230,13 @@ mod security_tests {
         );
         let dig = "ab".repeat(32);
         let root_hex = "cd".repeat(48);
+        let oci_ref = format!("official/base@sha256:{dig}");
+        let (oci_catalog_id, trust_sha384, now) =
+            catalog::tests::seed_verified_official_oci_ddi(&mut db, "r5-base", &oci_ref, &root_hex);
         db.run(
             "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, labels_json, created_by, created_at, state, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
-             VALUES('sr:r5org:default:oci-root', 'org:r5org', 'ns:r5org:default', 'oci-root', 'OCI Root', 'oci', NULL, NULL, ?, '{}', 701, ?, 'ready', 'g-oci-1', NULL, ?, 1)",
-            vec![text(&format!("official/base@sha256:{dig}")), int(now), text(&root_hex)],
+             VALUES('sr:r5org:default:oci-root', 'org:r5org', 'ns:r5org:default', 'oci-root', 'OCI Root', 'oci', NULL, NULL, ?, '{}', 701, ?, 'ready', 'g-oci-1', ?, ?, 1)",
+            vec![text(&oci_ref), int(now), text(&oci_catalog_id), text(&root_hex)],
         );
 
         // R4-B1: Pinned `scope.org_id` routes omitted `asked_tenant` to `org-r5org`, accepts exact
@@ -12307,7 +12395,7 @@ mod security_tests {
         let mut rw_companion = RemoteScope {
             volumes_ro: false,
             sysroot_ro: false,
-            ..merged_scope
+            ..merged_scope.clone()
         };
         assert!(
             authorize_tenant_at(
@@ -12325,6 +12413,115 @@ mod security_tests {
                 now,
             )
             .is_none()
+        );
+
+        // R6-H4: Companion RO volume authorization enforces live `pinned_trust_sha384` +
+        // `require_trust_pin`, rejects `catalog_id = NULL` non-catalog digest claims, rejects
+        // unpinned (`oci_pin_verified = 0`) claims, and rejects wildcard/writable parent attenuation!
+        let mut s_pin_ok = merged_scope.clone();
+        assert!(
+            authorize_tenant_at_with_pin(
+                &db,
+                701,
+                false,
+                None,
+                &mut s_pin_ok,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("sr_r5org_default_esp"),
+                },
+                Some(&trust_sha384),
+                true,
+                now,
+            )
+            .is_some(),
+            "R6-H4: matching live pinned_trust_sha384 must pass companion RO check"
+        );
+        let wrong_pin = "fe".repeat(48);
+        for bad_pin in [None, Some(wrong_pin.as_str())] {
+            let mut s_bad_pin = merged_scope.clone();
+            assert!(
+                authorize_tenant_at_with_pin(
+                    &db,
+                    701,
+                    false,
+                    None,
+                    &mut s_bad_pin,
+                    None,
+                    Some("org-r5org"),
+                    false,
+                    TenantService::Volume {
+                        volume_id: Some("sr_r5org_default_esp"),
+                    },
+                    bad_pin,
+                    true,
+                    now,
+                )
+                .is_none(),
+                "R6-H4: missing or mismatched trust pin must fail closed on companion RO volume"
+            );
+        }
+        // Unpinned / quarantined digest claim fails closed on companion RO check!
+        db.run(
+            "UPDATE sysroots SET oci_pin_verified = 0 WHERE id = 'sr:r5org:default:oci-root'",
+            vec![],
+        );
+        let mut s_unpinned = merged_scope.clone();
+        assert!(
+            authorize_tenant_at_with_pin(
+                &db,
+                701,
+                false,
+                None,
+                &mut s_unpinned,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("sr_r5org_default_esp"),
+                },
+                Some(&trust_sha384),
+                true,
+                now,
+            )
+            .is_none(),
+            "R6-H4: oci_pin_verified=0 claim must fail closed on companion RO volume"
+        );
+        db.run(
+            "UPDATE sysroots SET oci_pin_verified = 1 WHERE id = 'sr:r5org:default:oci-root'",
+            vec![],
+        );
+        // Non-catalog (`catalog_id = NULL`) digest claim MUST also fail closed!
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, labels_json, created_by, created_at, state, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
+             VALUES('sr:r5org:default:oci-nocat', 'org:r5org', 'ns:r5org:default', 'oci-nocat', 'NoCat', 'oci', NULL, NULL, ?, '{}', 701, ?, 'ready', 'g-nocat', NULL, ?, 1)",
+            vec![text(&oci_ref), int(now), text(&root_hex)],
+        );
+        let mut s_nocat = RemoteScope {
+            sysroot_id: Some("sr:r5org:default:oci-nocat".into()),
+            ..merged_scope.clone()
+        };
+        assert!(
+            authorize_tenant_at_with_pin(
+                &db,
+                701,
+                false,
+                None,
+                &mut s_nocat,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("sr_r5org_default_esp"),
+                },
+                Some(&trust_sha384),
+                true,
+                now,
+            )
+            .is_none(),
+            "R6-H4: catalog_id=NULL digest OCI claim must fail closed on companion RO volume"
         );
 
         // Unpinned `sysroot_id: None` with `registry_pull` + repo match also admits OCI claim.

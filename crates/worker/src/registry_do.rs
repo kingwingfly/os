@@ -1218,11 +1218,17 @@ pub(crate) fn dispatch_scoped(
             // pinned claim (and active generation when known), with unverified manifest
             // annotations stripped so late unverified referrers can never leak content.
             if let Some(pinned_sr) = g.scope.sysroot_id.as_deref() {
+                // Phase 3 R7 (`R6-M3`): Fail closed when active claim generation is missing/empty
+                // so scoped `ListReferrers` NEVER widens across retired generations.
+                let Some(active_gen) = active_claim_generation.filter(|s| !s.is_empty()) else {
+                    return Err(Errno::EACCES);
+                };
                 if let Some(ref want_at) = artifact_type
                     && want_at != os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4
                 {
                     return Ok(RegistryReply::Referrers(Vec::new()));
                 }
+                let cur_restore_epoch = crate::storage_do::current_oci_restore_epoch_db(db);
                 let rows = db.rows::<ManifestRow>(
                     "SELECT rm.digest, rm.media_type, rm.artifact_type, rm.subject_digest, CAST(rm.size AS TEXT) size, rm.annotations_json
                      FROM registry_manifests rm
@@ -1231,16 +1237,20 @@ pub(crate) fn dispatch_scoped(
                          SELECT 1 FROM oci_claim_pins cp
                          WHERE cp.repo=rm.repo AND cp.digest=rm.digest
                            AND cp.sysroot_id=?5 AND cp.readable_by_claim=1
-                           AND (?6 IS NULL OR cp.generation=?6)
+                           AND cp.generation=?6
+                           AND cp.verifier_version>=?7
+                           AND cp.restore_epoch=?8
                        )
-                     ORDER BY rm.digest LIMIT ?7",
+                     ORDER BY rm.digest LIMIT ?9",
                     vec![
                         text(&repo),
                         text(&subject_digest),
                         text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
                         text(&last),
                         text(pinned_sr),
-                        active_claim_generation.into(),
+                        text(active_gen),
+                        int(crate::storage_do::OCI_CLAIM_VERIFIER_VERSION),
+                        int(cur_restore_epoch),
                         int(limit as u64),
                     ],
                 );
@@ -1305,6 +1315,8 @@ mod security_tests {
             ml_dsa_87_pk_b64: None,
             caller_keys: Vec::new(),
             allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
         };
         dispatch(db, RegistryCommand { grant, action }, 1000000, 60)
     }
@@ -1814,6 +1826,8 @@ mod security_tests {
             ml_dsa_87_pk_b64: None,
             caller_keys: Vec::new(),
             allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
         };
         assert_eq!(
             dispatch(

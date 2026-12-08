@@ -72,12 +72,12 @@ const VOLUME_PENDING_ROTATION_HANDOFFS_TABLE: &str = "CREATE TABLE IF NOT EXISTS
 const VOLUME_STAGED_ROTATION_HANDOFFS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_staged_rotation_handoffs(volume_id TEXT NOT NULL,old_recipient_kid_hex TEXT NOT NULL,update_json TEXT NOT NULL,granter_dsa_pks_json TEXT NOT NULL,staged_at INTEGER NOT NULL,raw_tenant TEXT NOT NULL DEFAULT '',handoff_sha384_hex TEXT NOT NULL DEFAULT '',PRIMARY KEY(volume_id,old_recipient_kid_hex))";
 const NODE_ENCRYPTION_TABLE: &str = "CREATE TABLE IF NOT EXISTS node_encryption(digest TEXT PRIMARY KEY,encrypted INTEGER NOT NULL,origin_lineage_id TEXT NOT NULL,key_epoch INTEGER NOT NULL)";
 const PACK_EPOCHS_TABLE: &str = "CREATE TABLE IF NOT EXISTS pack_epochs(pack_id TEXT PRIMARY KEY,key_epoch INTEGER NOT NULL,origin_lineage_id TEXT)";
-const OCI_CLAIM_PINS_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_pins(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 0,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))";
+const OCI_CLAIM_PINS_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_pins(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 0,readable_by_claim INTEGER NOT NULL DEFAULT 0,restore_epoch INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(sysroot_id,generation,repo,digest))";
 const OCI_CLAIM_PINS_INDEX: &str = "CREATE INDEX IF NOT EXISTS oci_claim_pins_manifest ON oci_claim_pins(repo,digest)";
-const OCI_CLAIM_PIN_BLOBS_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))";
+const OCI_CLAIM_PIN_BLOBS_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 0,readable_by_claim INTEGER NOT NULL DEFAULT 0,restore_epoch INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(sysroot_id,generation,repo,digest))";
 const OCI_CLAIM_PIN_BLOBS_REPO_INDEX: &str = "CREATE INDEX IF NOT EXISTS oci_claim_pin_blobs_repo_digest ON oci_claim_pin_blobs(repo,digest)";
 const OCI_CLAIM_PIN_BLOBS_INDEX: &str = "CREATE INDEX IF NOT EXISTS oci_claim_pin_blobs_digest ON oci_claim_pin_blobs(digest)";
-const OCI_CLAIM_META_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0, scan_complete INTEGER NOT NULL DEFAULT 0, reconcile_restore INTEGER NOT NULL DEFAULT 0, backfill_cursor TEXT NOT NULL DEFAULT '', verifier_version INTEGER NOT NULL DEFAULT 0, scan_target_version INTEGER NOT NULL DEFAULT 0, orphan_prune_pending INTEGER NOT NULL DEFAULT 0)";
+const OCI_CLAIM_META_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0, scan_complete INTEGER NOT NULL DEFAULT 0, reconcile_restore INTEGER NOT NULL DEFAULT 0, backfill_cursor TEXT NOT NULL DEFAULT '', verifier_version INTEGER NOT NULL DEFAULT 0, scan_target_version INTEGER NOT NULL DEFAULT 0, orphan_prune_pending INTEGER NOT NULL DEFAULT 0, restore_epoch INTEGER NOT NULL DEFAULT 0)";
 const OCI_CLAIM_UNRESOLVED_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_unresolved(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,reason TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(sysroot_id,generation))";
 const OCI_CLAIM_UNRESOLVED_INDEX: &str = "CREATE INDEX IF NOT EXISTS oci_claim_unresolved_manifest ON oci_claim_unresolved(repo,digest)";
 const OCI_CLAIM_ACK_OUTBOX_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_ack_outbox(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,outcome TEXT NOT NULL,error_text TEXT NOT NULL DEFAULT '',verified_signer_ids_json TEXT NOT NULL DEFAULT '',updated_at INTEGER NOT NULL,PRIMARY KEY(sysroot_id,generation))";
@@ -208,6 +208,13 @@ pub(crate) struct Grant {
     /// (immutable signed `cowfs:sr` sysroot catalog volumes or authorized public exports).
     #[serde(default)]
     pub allow_public_unencrypted: bool,
+    /// Dual-signed expected SHA-384 root digest (96 lowercase hex) required on the initial
+    /// epoch-0 -> epoch-1 `PublicUnencrypted` seal and `PublicUnencrypted` fork destinations (`R6-H5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_public_root_sha384: Option<String>,
+    /// Verified staging revision when authorized via `catalog_official_staging` (`R6-H5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_staging_revision: Option<u64>,
 }
 
 /// Wire reply returned by `/internal/service-auth/verify-volume` (flattened over [`Grant`] so
@@ -577,6 +584,10 @@ pub(crate) struct CatalogForkRequest {
     /// with an active cold-root delegation; all `private`/`org` forks MUST pass `false`.
     #[serde(default)]
     pub dst_allow_public_unencrypted: bool,
+    /// Dual-signed expected SHA-384 root digest (96 lowercase hex) required when sealing a
+    /// `PublicUnencrypted` fork destination (`R6-H5`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_expected_public_root_sha384: Option<String>,
     /// When `true` and `fork.source_generation` is empty, `fork.source` is a standalone catalog
     /// volume (not a `sysroots` row), verified to have no `volume_generations` fence row.
     #[serde(default)]
@@ -592,6 +603,12 @@ pub(crate) struct ClaimPinHolder {
     pub repo: String,
     pub sysroot_id: String,
     pub generation: String,
+    /// True ONLY when backed by a local pin with `readable_by_claim = 1`, current
+    /// `verifier_version >= OCI_CLAIM_VERIFIER_VERSION`, and current `restore_epoch` (`R6-H1`/`R6-H3`).
+    /// Retention-only rows (`readable = false`) remain GC-retained and block the empty-holder
+    /// shortcut without ever granting read access.
+    #[serde(default)]
+    pub readable: bool,
 }
 
 /// Phase 3 R3 B4/H1: Internal `/internal/oci-claim-pin` request sent by `AUTHORITY` to `STORAGE`
@@ -675,6 +692,8 @@ const OCI_EMPTY_JSON_SHA256_HEX: &str =
 const OCI_ACK_OUTBOX_BATCH_LIMIT: usize = 64;
 const OCI_CLAIM_MAX_MANIFESTS: usize = 512;
 const OCI_CLAIM_MAX_BLOBS: usize = 65_536;
+/// Shared inspected-edge SQL row budget across one entire forward OCI manifest graph walk (`R6-H6`).
+const OCI_CLAIM_MAX_GRAPH_EDGES: usize = 65_536;
 const OCI_SNAPSHOT_MAX_NODES: usize = 250_000;
 const OCI_SNAPSHOT_MAX_NODE_BYTES: usize = 64 * 1024 * 1024;
 const OCI_BACKFILL_BATCH_LIMIT: usize = 32;
@@ -1438,10 +1457,124 @@ pub(crate) fn verify_volume_backing_db(
     OciSnapshotRootCheck::Matched
 }
 
-/// Phase 3 R6 (R5-H3 + R5-H9): Paged bounded reverse-parent walk collecting any
-/// `oci_claim_unresolved` holder tuples `(repo, sysroot_id, generation)` that reach `digest`
-/// directly, as an ancestor index, or via a v4 signature referrer (`subject_digest`).
-/// Returns `(holders, limit_hit)` where `limit_hit == true` means callers must fail closed.
+fn consume_edge_budget(remaining: &mut usize, count: usize) -> bool {
+    if *remaining < count {
+        *remaining = 0;
+        false
+    } else {
+        *remaining -= count;
+        true
+    }
+}
+
+/// Phase 3 R6/R7 (R5-H3 + R5-H9 + R6-H6): Paged reverse-parent walk collecting any
+/// `oci_claim_unresolved` holder tuples `(repo, sysroot_id, generation)` (`readable: false`)
+/// reaching `digest` directly, as an ancestor index, or via a v4 signature referrer, charging
+/// every scanned SQL edge row against a single shared `edges_remaining` work budget.
+fn manifest_unresolved_claim_holders_budget(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    edges_remaining: &mut usize,
+    visited: &mut HashSet<String>,
+) -> (Vec<ClaimPinHolder>, bool) {
+    #[derive(Deserialize)]
+    struct UnresRow {
+        repo: String,
+        sysroot_id: String,
+        generation: String,
+    }
+    let mut out: Vec<ClaimPinHolder> = Vec::new();
+    let mut seen_holders: HashSet<(String, String)> = HashSet::new();
+    let mut record_direct = |dig: &str, budget: &mut usize| -> bool {
+        if !consume_edge_budget(budget, 1) {
+            return false;
+        }
+        let rows = db.rows::<UnresRow>(
+            "SELECT repo, sysroot_id, generation FROM oci_claim_unresolved WHERE repo=? AND digest=? LIMIT 64",
+            vec![text(repo), text(dig)],
+        );
+        for h in rows {
+            if seen_holders.insert((h.sysroot_id.clone(), h.generation.clone())) {
+                out.push(ClaimPinHolder {
+                    repo: h.repo,
+                    sysroot_id: h.sysroot_id,
+                    generation: h.generation,
+                    readable: false,
+                });
+            }
+        }
+        true
+    };
+    if !record_direct(digest, edges_remaining) {
+        return (out, true);
+    }
+    let mut queue = std::collections::VecDeque::new();
+    if visited.insert(digest.to_owned()) {
+        if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
+            return (out, true);
+        }
+        queue.push_back(digest.to_owned());
+    }
+    while let Some(cur) = queue.pop_front() {
+        if let Some(subj) = string(
+            db,
+            "SELECT subject_digest v FROM registry_manifests
+             WHERE repo=?1 AND digest=?2 AND artifact_type=?3 AND subject_digest IS NOT NULL",
+            vec![
+                text(repo),
+                text(&cur),
+                text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
+            ],
+        ) {
+            if !consume_edge_budget(edges_remaining, 1)
+                || !record_direct(&subj, edges_remaining)
+            {
+                return (out, true);
+            }
+            if visited.insert(subj.clone()) {
+                if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
+                    return (out, true);
+                }
+                queue.push_back(subj);
+            }
+        }
+        let mut cursor = String::new();
+        loop {
+            let page_limit = OCI_SQL_PAGE_SIZE.min((*edges_remaining).saturating_add(1));
+            let parents = strings(
+                db,
+                "SELECT manifest_digest v FROM registry_manifest_refs
+                 WHERE repo=?1 AND ref_kind='manifest' AND ref_digest=?2 AND manifest_digest > ?3
+                 ORDER BY manifest_digest ASC LIMIT ?4",
+                vec![text(repo), text(&cur), text(&cursor), int(page_limit)],
+            );
+            if parents.is_empty() {
+                break;
+            }
+            let got = parents.len();
+            cursor = parents.last().cloned().unwrap_or_default();
+            for p in parents {
+                if !consume_edge_budget(edges_remaining, 1)
+                    || !record_direct(&p, edges_remaining)
+                {
+                    return (out, true);
+                }
+                if visited.insert(p.clone()) {
+                    if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
+                        return (out, true);
+                    }
+                    queue.push_back(p);
+                }
+            }
+            if got < page_limit {
+                break;
+            }
+        }
+    }
+    (out, false)
+}
+
 fn manifest_unresolved_claim_holders_db(
     db: &Db,
     repo: &str,
@@ -1456,82 +1589,21 @@ fn manifest_unresolved_claim_holders_db(
     {
         return (Vec::new(), false);
     }
-    let mut out: Vec<ClaimPinHolder> = Vec::new();
-    let mut seen_holders: HashSet<(String, String)> = HashSet::new();
-    let mut record_direct = |dig: &str| {
-        let rows = db.rows::<ClaimPinHolder>(
-            "SELECT repo, sysroot_id, generation FROM oci_claim_unresolved WHERE repo=? AND digest=? LIMIT 64",
-            vec![text(repo), text(dig)],
-        );
-        for h in rows {
-            if seen_holders.insert((h.sysroot_id.clone(), h.generation.clone())) {
-                out.push(h);
-            }
-        }
-    };
-    record_direct(digest);
-    let mut queue = std::collections::VecDeque::new();
+    let mut budget = OCI_REVERSE_WALK_MAX_EDGES;
     let mut visited = HashSet::new();
-    let mut edges_scanned: usize = 0;
-    queue.push_back(digest.to_owned());
-    visited.insert(digest.to_owned());
-    while let Some(cur) = queue.pop_front() {
-        if let Some(subj) = string(
-            db,
-            "SELECT subject_digest v FROM registry_manifests
-             WHERE repo=?1 AND digest=?2 AND artifact_type=?3 AND subject_digest IS NOT NULL",
-            vec![
-                text(repo),
-                text(&cur),
-                text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
-            ],
-        ) {
-            edges_scanned = edges_scanned.saturating_add(1);
-            if edges_scanned > OCI_REVERSE_WALK_MAX_EDGES {
-                return (out, true);
-            }
-            record_direct(&subj);
-            if visited.insert(subj.clone()) {
-                if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
-                    return (out, true);
-                }
-                queue.push_back(subj);
-            }
-        }
-        let mut cursor = String::new();
-        loop {
-            let page_limit = OCI_SQL_PAGE_SIZE;
-            let parents = strings(
-                db,
-                "SELECT manifest_digest v FROM registry_manifest_refs
-                 WHERE repo=?1 AND ref_kind='manifest' AND ref_digest=?2 AND manifest_digest > ?3
-                 ORDER BY manifest_digest ASC LIMIT ?4",
-                vec![text(repo), text(&cur), text(&cursor), int(page_limit)],
-            );
-            if parents.is_empty() {
-                break;
-            }
-            let got = parents.len();
-            cursor = parents.last().cloned().unwrap_or_default();
-            for p in parents {
-                edges_scanned = edges_scanned.saturating_add(1);
-                if edges_scanned > OCI_REVERSE_WALK_MAX_EDGES {
-                    return (out, true);
-                }
-                record_direct(&p);
-                if visited.insert(p.clone()) {
-                    if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
-                        return (out, true);
-                    }
-                    queue.push_back(p);
-                }
-            }
-            if got < page_limit {
-                break;
-            }
-        }
-    }
-    (out, false)
+    manifest_unresolved_claim_holders_budget(db, repo, digest, &mut budget, &mut visited)
+}
+
+fn is_oci_manifest_under_unresolved_budget(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    edges_remaining: &mut usize,
+) -> bool {
+    let mut visited = HashSet::new();
+    let (holders, limit_hit) =
+        manifest_unresolved_claim_holders_budget(db, repo, digest, edges_remaining, &mut visited);
+    limit_hit || !holders.is_empty()
 }
 
 fn is_oci_manifest_under_unresolved_db(db: &Db, repo: &str, digest: &str) -> bool {
@@ -1572,26 +1644,25 @@ pub(crate) fn is_oci_manifest_pinned(db: &Db, repo: &str, digest: &str) -> bool 
     is_oci_manifest_under_unresolved_db(db, repo, digest)
 }
 
-/// Phase 3 R5/R6 (R4-H4 + R5-H3 + R5-H9): Returns `true` if `digest` in `repo` is a child manifest
-/// reachable from at least one ordinary (unpinned and non-unresolved, including not under any
-/// `oci_claim_unresolved` ancestor) parent repository index/manifest in `repo`.
-/// Uses SQL `LIMIT` keyset pagination and enforces `OCI_CLAIM_MAX_MANIFESTS` on enqueue.
-pub(crate) fn manifest_referenced_by_unpinned_index(db: &Db, repo: &str, digest: &str) -> bool {
-    let has_unresolved = number(
-        db,
-        "SELECT 1 n FROM oci_claim_unresolved WHERE repo=? LIMIT 1",
-        vec![text(repo)],
-    )
-    .is_some();
+fn manifest_referenced_by_unpinned_index_budget(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    has_unresolved: bool,
+    edges_remaining: &mut usize,
+    visited: &mut HashSet<String>,
+) -> bool {
     let mut queue = std::collections::VecDeque::new();
-    let mut visited = HashSet::new();
-    let mut edges_scanned: usize = 0;
-    queue.push_back(digest.to_owned());
-    visited.insert(digest.to_owned());
+    if visited.insert(digest.to_owned()) {
+        if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
+            return false;
+        }
+        queue.push_back(digest.to_owned());
+    }
     while let Some(cur) = queue.pop_front() {
         let mut cursor = String::new();
         loop {
-            let page_limit = OCI_SQL_PAGE_SIZE;
+            let page_limit = OCI_SQL_PAGE_SIZE.min((*edges_remaining).saturating_add(1));
             let parents = strings(
                 db,
                 "SELECT manifest_digest v FROM registry_manifest_refs
@@ -1605,8 +1676,7 @@ pub(crate) fn manifest_referenced_by_unpinned_index(db: &Db, repo: &str, digest:
             let got = parents.len();
             cursor = parents.last().cloned().unwrap_or_default();
             for p in parents {
-                edges_scanned = edges_scanned.saturating_add(1);
-                if edges_scanned > OCI_REVERSE_WALK_MAX_EDGES {
+                if !consume_edge_budget(edges_remaining, 1) {
                     return false;
                 }
                 let exists_and_unpinned = number(
@@ -1619,9 +1689,13 @@ pub(crate) fn manifest_referenced_by_unpinned_index(db: &Db, repo: &str, digest:
                     vec![text(repo), text(&p)],
                 )
                 .is_some()
-                    && (!has_unresolved || !is_oci_manifest_under_unresolved_db(db, repo, &p));
+                    && (!has_unresolved
+                        || !is_oci_manifest_under_unresolved_budget(db, repo, &p, edges_remaining));
                 if exists_and_unpinned {
                     return true;
+                }
+                if *edges_remaining == 0 {
+                    return false;
                 }
                 if visited.insert(p.clone()) {
                     if visited.len() > OCI_CLAIM_MAX_MANIFESTS {
@@ -1638,11 +1712,43 @@ pub(crate) fn manifest_referenced_by_unpinned_index(db: &Db, repo: &str, digest:
     false
 }
 
-/// Phase 3 R5/R6 (R4-H4 + R5-H3 + R5-H9): Returns `true` if `digest` in `repo` is referenced by an
-/// ordinary unpinned manifest directly (excluding descendants of `oci_claim_unresolved`), OR via a
-/// shared child manifest reachable from an ordinary unpinned index (keyset-paged up to
-/// `OCI_CLAIM_MAX_MANIFESTS`).
+/// Phase 3 R5/R6/R7 (R4-H4 + R5-H3 + R5-H9 + R6-H6): Returns `true` if `digest` in `repo` is a
+/// child manifest reachable from at least one ordinary (unpinned and non-unresolved, including not
+/// under any `oci_claim_unresolved` ancestor) parent repository index/manifest in `repo`, using a
+/// single shared inspected-edge budget across the call.
+pub(crate) fn manifest_referenced_by_unpinned_index(db: &Db, repo: &str, digest: &str) -> bool {
+    let has_unresolved = number(
+        db,
+        "SELECT 1 n FROM oci_claim_unresolved WHERE repo=? LIMIT 1",
+        vec![text(repo)],
+    )
+    .is_some();
+    let mut edges_remaining = OCI_REVERSE_WALK_MAX_EDGES;
+    let mut visited = HashSet::new();
+    manifest_referenced_by_unpinned_index_budget(
+        db,
+        repo,
+        digest,
+        has_unresolved,
+        &mut edges_remaining,
+        &mut visited,
+    )
+}
+
+/// Phase 3 R5/R6/R7 (R4-H4 + R5-H3 + R5-H9 + R6-H6): Returns `true` if `digest` in `repo` is
+/// referenced by an ordinary unpinned manifest directly (excluding descendants of
+/// `oci_claim_unresolved`), OR via a shared child manifest reachable from an ordinary unpinned
+/// index, enforcing ONE shared inspected-edge SQL work budget across the entire call.
 pub(crate) fn blob_used_by_unpinned_manifest(db: &Db, repo: &str, digest: &str) -> bool {
+    blob_used_by_unpinned_manifest_with_budget(db, repo, digest, OCI_REVERSE_WALK_MAX_EDGES)
+}
+
+fn blob_used_by_unpinned_manifest_with_budget(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    max_edges: usize,
+) -> bool {
     let has_unresolved = number(
         db,
         "SELECT 1 n FROM oci_claim_unresolved WHERE repo=? LIMIT 1",
@@ -1669,8 +1775,12 @@ pub(crate) fn blob_used_by_unpinned_manifest(db: &Db, repo: &str, digest: &str) 
     }
     let mut cursor = String::new();
     let mut examined: usize = 0;
+    let mut edges_remaining = max_edges;
+    let mut visited = HashSet::new();
     while examined < OCI_CLAIM_MAX_MANIFESTS {
-        let page_limit = OCI_SQL_PAGE_SIZE.min(OCI_CLAIM_MAX_MANIFESTS - examined);
+        let page_limit = OCI_SQL_PAGE_SIZE
+            .min(OCI_CLAIM_MAX_MANIFESTS - examined)
+            .min(edges_remaining.saturating_add(1));
         let manifests = strings(
             db,
             "SELECT DISTINCT mr.manifest_digest v FROM registry_manifest_refs mr
@@ -1685,6 +1795,9 @@ pub(crate) fn blob_used_by_unpinned_manifest(db: &Db, repo: &str, digest: &str) 
         let got = manifests.len();
         cursor = manifests.last().cloned().unwrap_or_default();
         for m in manifests {
+            if !consume_edge_budget(&mut edges_remaining, 1) {
+                return false;
+            }
             examined = examined.saturating_add(1);
             if has_unresolved {
                 let not_directly_pinned = number(
@@ -1694,12 +1807,27 @@ pub(crate) fn blob_used_by_unpinned_manifest(db: &Db, repo: &str, digest: &str) 
                     vec![text(repo), text(&m)],
                 )
                 .is_some();
-                if not_directly_pinned && !is_oci_manifest_under_unresolved_db(db, repo, &m) {
+                if not_directly_pinned
+                    && !is_oci_manifest_under_unresolved_budget(db, repo, &m, &mut edges_remaining)
+                {
                     return true;
                 }
+                if edges_remaining == 0 {
+                    return false;
+                }
             }
-            if manifest_referenced_by_unpinned_index(db, repo, &m) {
+            if manifest_referenced_by_unpinned_index_budget(
+                db,
+                repo,
+                &m,
+                has_unresolved,
+                &mut edges_remaining,
+                &mut visited,
+            ) {
                 return true;
+            }
+            if edges_remaining == 0 {
+                return false;
             }
         }
         if got < page_limit {
@@ -1709,19 +1837,42 @@ pub(crate) fn blob_used_by_unpinned_manifest(db: &Db, repo: &str, digest: &str) 
     false
 }
 
-/// Phase 3 R6 (R5-H3): Collect any `oci_claim_unresolved` holder tuples that reach blob `digest`
-/// through `registry_manifest_refs` (paged and bounded). Returns `(holders, limit_hit)`.
+/// Phase 3 R6/R7 (R5-H3 + R6-H6): Collect any `oci_claim_unresolved` holder tuples (`readable: false`)
+/// that reach blob `digest` through `registry_manifest_refs`, enforcing ONE shared inspected-edge
+/// work budget across all referencing manifests. Returns `(holders, limit_hit)`.
 fn blob_unresolved_claim_holders_db(
     db: &Db,
     repo: &str,
     digest: &str,
 ) -> (Vec<ClaimPinHolder>, bool) {
+    blob_unresolved_claim_holders_with_budget(db, repo, digest, OCI_REVERSE_WALK_MAX_EDGES)
+}
+
+fn blob_unresolved_claim_holders_with_budget(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    max_edges: usize,
+) -> (Vec<ClaimPinHolder>, bool) {
+    if number(
+        db,
+        "SELECT 1 n FROM oci_claim_unresolved WHERE repo=? LIMIT 1",
+        vec![text(repo)],
+    )
+    .is_none()
+    {
+        return (Vec::new(), false);
+    }
     let mut out: Vec<ClaimPinHolder> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut visited: HashSet<String> = HashSet::new();
+    let mut edges_remaining = max_edges;
     let mut cursor = String::new();
     let mut examined: usize = 0;
     while examined < OCI_CLAIM_MAX_MANIFESTS {
-        let page_limit = OCI_SQL_PAGE_SIZE.min(OCI_CLAIM_MAX_MANIFESTS - examined);
+        let page_limit = OCI_SQL_PAGE_SIZE
+            .min(OCI_CLAIM_MAX_MANIFESTS - examined)
+            .min(edges_remaining.saturating_add(1));
         let manifests = strings(
             db,
             "SELECT DISTINCT manifest_digest v FROM registry_manifest_refs
@@ -1735,8 +1886,17 @@ fn blob_unresolved_claim_holders_db(
         let got = manifests.len();
         cursor = manifests.last().cloned().unwrap_or_default();
         for m in manifests {
+            if !consume_edge_budget(&mut edges_remaining, 1) {
+                return (out, true);
+            }
             examined = examined.saturating_add(1);
-            let (hs, hit) = manifest_unresolved_claim_holders_db(db, repo, &m);
+            let (hs, hit) = manifest_unresolved_claim_holders_budget(
+                db,
+                repo,
+                &m,
+                &mut edges_remaining,
+                &mut visited,
+            );
             for h in hs {
                 if seen.insert((h.sysroot_id.clone(), h.generation.clone())) {
                     out.push(h);
@@ -1779,8 +1939,9 @@ pub(crate) fn pin_referrer_for_existing_claims_db(
         generation: String,
     }
     let holders = db.rows::<HolderRow>(
-        "SELECT DISTINCT sysroot_id, generation FROM oci_claim_pins WHERE repo=? AND digest=? AND readable_by_claim=1",
-        vec![text(repo), text(subj)],
+        "SELECT DISTINCT sysroot_id, generation FROM oci_claim_pins
+         WHERE repo=?1 AND digest=?2 AND (readable_by_claim=1 OR verifier_version < ?3)",
+        vec![text(repo), text(subj), int(OCI_CLAIM_VERIFIER_VERSION)],
     );
     let mut unique_blob_refs: Vec<&str> = Vec::new();
     for (kind, ref_digest) in refs {
@@ -1827,13 +1988,14 @@ pub(crate) fn pin_referrer_for_existing_claims_db(
             }
         }
     }
+    let restore_epoch = current_oci_restore_epoch_db(db);
     for h in holders {
-        // Phase 3 R6 (R5-H4): Late structurally-validated v4 referrers are GC-retained with
-        // `readable_by_claim = 0` via `INSERT OR IGNORE` so they NEVER grant claim-scoped bearers
-        // access to unverified referrers or ancillary layers AND never downgrade an existing
-        // `readable_by_claim = 1` row belonging to the verified snapshot DAG!
+        // Phase 3 R6/R7 (R5-H4 + R6-H1): Late structurally-validated v4 referrers are GC-retained
+        // with `readable_by_claim = 0` via `INSERT OR IGNORE` so they NEVER grant claim-scoped or
+        // unpinned bearers access to unverified referrers or ancillary layers AND never downgrade
+        // an existing `readable_by_claim = 1` row belonging to the verified snapshot DAG!
         db.run(
-            "INSERT OR IGNORE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at, verifier_version, readable_by_claim) VALUES(?,?,?,?,?,?,0)",
+            "INSERT OR IGNORE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at, verifier_version, readable_by_claim, restore_epoch) VALUES(?,?,?,?,?,?,0,?)",
             vec![
                 text(&h.sysroot_id),
                 text(&h.generation),
@@ -1841,12 +2003,20 @@ pub(crate) fn pin_referrer_for_existing_claims_db(
                 text(referrer_digest),
                 int(now),
                 int(OCI_CLAIM_VERIFIER_VERSION),
+                int(restore_epoch),
             ],
         );
         for bd in &unique_blob_refs {
             db.run(
-                "INSERT OR IGNORE INTO oci_claim_pin_blobs(sysroot_id, generation, repo, digest, readable_by_claim) VALUES(?,?,?,?,0)",
-                vec![text(&h.sysroot_id), text(&h.generation), text(repo), text(bd)],
+                "INSERT OR IGNORE INTO oci_claim_pin_blobs(sysroot_id, generation, repo, digest, verifier_version, readable_by_claim, restore_epoch) VALUES(?,?,?,?,?,0,?)",
+                vec![
+                    text(&h.sysroot_id),
+                    text(&h.generation),
+                    text(repo),
+                    text(bd),
+                    int(OCI_CLAIM_VERIFIER_VERSION),
+                    int(restore_epoch),
+                ],
             );
         }
     }
@@ -1930,6 +2100,7 @@ pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
     for sql in OCI_CLAIM_SCHEMA {
         db.run(sql, vec![]);
     }
+    let mut added_restore_epoch = false;
     for (table, col, ddl) in [
         (
             "oci_claim_pins",
@@ -1939,12 +2110,27 @@ pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
         (
             "oci_claim_pins",
             "readable_by_claim",
-            "ALTER TABLE oci_claim_pins ADD COLUMN readable_by_claim INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE oci_claim_pins ADD COLUMN readable_by_claim INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "oci_claim_pins",
+            "restore_epoch",
+            "ALTER TABLE oci_claim_pins ADD COLUMN restore_epoch INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "oci_claim_pin_blobs",
+            "verifier_version",
+            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN verifier_version INTEGER NOT NULL DEFAULT 0",
         ),
         (
             "oci_claim_pin_blobs",
             "readable_by_claim",
-            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN readable_by_claim INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN readable_by_claim INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "oci_claim_pin_blobs",
+            "restore_epoch",
+            "ALTER TABLE oci_claim_pin_blobs ADD COLUMN restore_epoch INTEGER NOT NULL DEFAULT 0",
         ),
         (
             "oci_claim_meta",
@@ -1976,11 +2162,32 @@ pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
             "orphan_prune_pending",
             "ALTER TABLE oci_claim_meta ADD COLUMN orphan_prune_pending INTEGER NOT NULL DEFAULT 0",
         ),
+        (
+            "oci_claim_meta",
+            "restore_epoch",
+            "ALTER TABLE oci_claim_meta ADD COLUMN restore_epoch INTEGER NOT NULL DEFAULT 0",
+        ),
     ] {
         let check_sql = format!("SELECT 1 n FROM pragma_table_info('{table}') WHERE name=?");
         if number(db, &check_sql, vec![text(col)]).is_none() {
             db.run(ddl, vec![]);
+            if matches!(
+                (table, col),
+                ("oci_claim_pins", "restore_epoch") | ("oci_claim_pin_blobs", "restore_epoch")
+            ) {
+                added_restore_epoch = true;
+            }
         }
+    }
+    // Phase 3 R7 (R6-H1): When migrating an existing pre-R7 database that lacked `restore_epoch`,
+    // invalidate any pre-existing `readable_by_claim = 1` rows in O(1) by bumping `restore_epoch`
+    // and forcing a full verification scan (while preserving GC pins).
+    let had_existing_pins = added_restore_epoch
+        && (number(db, "SELECT 1 n FROM oci_claim_pins LIMIT 1", vec![]).is_some()
+            || number(db, "SELECT 1 n FROM oci_claim_pin_blobs LIMIT 1", vec![]).is_some());
+    if had_existing_pins {
+        mark_oci_restore_reconcile_pending_db(db);
+        return;
     }
     // Phase 3 R6 (R5-H1 + R5-M1): Any pre-R6 / R4 database (even with `backfill_pending = 0` and
     // zero `repo = ''` blobs after skipping an unpinned ready claim!) has `verifier_version < 2`,
@@ -2011,7 +2218,19 @@ pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
          LIMIT 1",
         vec![int(OCI_CLAIM_VERIFIER_VERSION)],
     )
-    .is_some();
+    .is_some()
+        || number(
+            db,
+            "SELECT 1 n FROM oci_claim_pin_blobs b
+             WHERE b.verifier_version < ?1
+               AND NOT EXISTS(
+                 SELECT 1 FROM oci_claim_unresolved u
+                 WHERE u.sysroot_id = b.sysroot_id AND u.generation = b.generation
+               )
+             LIMIT 1",
+            vec![int(OCI_CLAIM_VERIFIER_VERSION)],
+        )
+        .is_some();
     let meta_needs_upgrade = has_meta_row
         && number(
             db,
@@ -2046,6 +2265,129 @@ pub(crate) fn migrate_oci_claim_schema(db: &mut Db) {
             vec![int(OCI_CLAIM_VERIFIER_VERSION)],
         );
     }
+}
+
+pub(crate) fn current_oci_restore_epoch_db(db: &Db) -> u64 {
+    number(
+        db,
+        "SELECT restore_epoch n FROM oci_claim_meta WHERE id=1",
+        vec![],
+    )
+    .unwrap_or(0)
+}
+
+/// Phase 3 R7 (`R6-H1` + `R6-H3`): Query local manifest claim holders. A row is marked
+/// `readable = true` ONLY when `readable_by_claim = 1`, `verifier_version >= OCI_CLAIM_VERIFIER_VERSION`,
+/// AND `restore_epoch == current_oci_restore_epoch_db(db)`.
+pub(crate) fn query_oci_manifest_claim_holders_db(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    is_claim_scoped: bool,
+) -> Vec<ClaimPinHolder> {
+    #[derive(Deserialize)]
+    struct HolderRow {
+        repo: String,
+        sysroot_id: String,
+        generation: String,
+        readable: i64,
+    }
+    let cur_epoch = current_oci_restore_epoch_db(db);
+    let rows = if is_claim_scoped {
+        db.rows::<HolderRow>(
+            "SELECT DISTINCT repo, sysroot_id, generation, 1 AS readable
+             FROM oci_claim_pins
+             WHERE repo=?1 AND digest=?2
+               AND readable_by_claim=1
+               AND verifier_version >= ?3
+               AND restore_epoch = ?4",
+            vec![
+                text(repo),
+                text(digest),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(cur_epoch),
+            ],
+        )
+    } else {
+        db.rows::<HolderRow>(
+            "SELECT repo, sysroot_id, generation,
+                    MAX(CASE WHEN readable_by_claim=1 AND verifier_version >= ?3 AND restore_epoch = ?4 THEN 1 ELSE 0 END) AS readable
+             FROM oci_claim_pins
+             WHERE repo=?1 AND digest=?2
+             GROUP BY repo, sysroot_id, generation",
+            vec![
+                text(repo),
+                text(digest),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(cur_epoch),
+            ],
+        )
+    };
+    rows.into_iter()
+        .map(|r| ClaimPinHolder {
+            repo: r.repo,
+            sysroot_id: r.sysroot_id,
+            generation: r.generation,
+            readable: r.readable != 0,
+        })
+        .collect()
+}
+
+/// Phase 3 R7 (`R6-H1` + `R6-H3`): Query local blob claim holders, distinguishing verified
+/// readable holders (`readable = true`) from GC retention-only / pre-verification holders
+/// (`readable = false`).
+pub(crate) fn query_oci_blob_claim_holders_db(
+    db: &Db,
+    repo: &str,
+    digest: &str,
+    is_claim_scoped: bool,
+) -> Vec<ClaimPinHolder> {
+    #[derive(Deserialize)]
+    struct HolderRow {
+        repo: String,
+        sysroot_id: String,
+        generation: String,
+        readable: i64,
+    }
+    let cur_epoch = current_oci_restore_epoch_db(db);
+    let rows = if is_claim_scoped {
+        db.rows::<HolderRow>(
+            "SELECT DISTINCT repo, sysroot_id, generation, 1 AS readable
+             FROM oci_claim_pin_blobs
+             WHERE repo=?1 AND digest=?2
+               AND readable_by_claim=1
+               AND verifier_version >= ?3
+               AND restore_epoch = ?4",
+            vec![
+                text(repo),
+                text(digest),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(cur_epoch),
+            ],
+        )
+    } else {
+        db.rows::<HolderRow>(
+            "SELECT repo, sysroot_id, generation,
+                    MAX(CASE WHEN readable_by_claim=1 AND verifier_version >= ?3 AND restore_epoch = ?4 THEN 1 ELSE 0 END) AS readable
+             FROM oci_claim_pin_blobs
+             WHERE repo=?1 AND digest=?2
+             GROUP BY repo, sysroot_id, generation",
+            vec![
+                text(repo),
+                text(digest),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(cur_epoch),
+            ],
+        )
+    };
+    rows.into_iter()
+        .map(|r| ClaimPinHolder {
+            repo: r.repo,
+            sysroot_id: r.sysroot_id,
+            generation: r.generation,
+            readable: r.readable != 0,
+        })
+        .collect()
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -2085,6 +2427,18 @@ pub(crate) fn oci_claim_needs_verifier_upgrade(db: &Db) -> bool {
                AND NOT EXISTS(
                  SELECT 1 FROM oci_claim_unresolved u
                  WHERE u.sysroot_id = p.sysroot_id AND u.generation = p.generation
+               )
+             LIMIT 1",
+            vec![int(OCI_CLAIM_VERIFIER_VERSION)],
+        )
+        .is_some()
+        || number(
+            db,
+            "SELECT 1 n FROM oci_claim_pin_blobs b
+             WHERE b.verifier_version < ?1
+               AND NOT EXISTS(
+                 SELECT 1 FROM oci_claim_unresolved u
+                 WHERE u.sysroot_id = b.sysroot_id AND u.generation = b.generation
                )
              LIMIT 1",
             vec![int(OCI_CLAIM_VERIFIER_VERSION)],
@@ -2450,9 +2804,12 @@ pub(crate) fn mark_oci_restore_reconcile_pending_db(db: &mut Db) {
         {
             db.run("DELETE FROM oci_claim_ack_outbox", vec![]);
         }
+        // Bump `restore_epoch` (`R6-H1`) so ALL pre-restore `oci_claim_pins` / `oci_claim_pin_blobs`
+        // rows become retention-only (`readable = false`) in O(1) until their generation is
+        // re-verified by the new full reconciliation scan!
         db.run(
-            "INSERT INTO oci_claim_meta(id, backfill_pending, scan_complete, reconcile_restore, backfill_cursor, verifier_version, scan_target_version, orphan_prune_pending)
-             VALUES(1, 1, 0, 1, '', 0, ?1, 0)
+            "INSERT INTO oci_claim_meta(id, backfill_pending, scan_complete, reconcile_restore, backfill_cursor, verifier_version, scan_target_version, orphan_prune_pending, restore_epoch)
+             VALUES(1, 1, 0, 1, '', 0, ?1, 0, 1)
              ON CONFLICT(id) DO UPDATE SET
                backfill_pending=1,
                scan_complete=0,
@@ -2460,7 +2817,8 @@ pub(crate) fn mark_oci_restore_reconcile_pending_db(db: &mut Db) {
                backfill_cursor='',
                verifier_version=0,
                scan_target_version=?1,
-               orphan_prune_pending=0",
+               orphan_prune_pending=0,
+               restore_epoch=oci_claim_meta.restore_epoch + 1",
             vec![int(OCI_CLAIM_VERIFIER_VERSION)],
         );
     }
@@ -2474,11 +2832,12 @@ fn has_local_oci_claim_pin_db(
     repo: &str,
     root_digest: &str,
 ) -> bool {
+    let cur_epoch = current_oci_restore_epoch_db(db);
     let has_root = number(
         db,
         "SELECT 1 n FROM oci_claim_pins
          WHERE sysroot_id=? AND generation=? AND repo=? AND digest=?
-           AND verifier_version >= ? AND readable_by_claim=1
+           AND verifier_version >= ? AND readable_by_claim=1 AND restore_epoch=?
          LIMIT 1",
         vec![
             text(sysroot_id),
@@ -2486,6 +2845,7 @@ fn has_local_oci_claim_pin_db(
             text(repo),
             text(root_digest),
             int(OCI_CLAIM_VERIFIER_VERSION),
+            int(cur_epoch),
         ],
     )
     .is_some();
@@ -2494,14 +2854,24 @@ fn has_local_oci_claim_pin_db(
     }
     number(
         db,
-        "SELECT 1 n FROM oci_claim_pins WHERE sysroot_id=? AND generation=? AND verifier_version < ? LIMIT 1",
-        vec![text(sysroot_id), text(generation), int(OCI_CLAIM_VERIFIER_VERSION)],
+        "SELECT 1 n FROM oci_claim_pins WHERE sysroot_id=? AND generation=? AND (verifier_version < ? OR restore_epoch != ?) LIMIT 1",
+        vec![
+            text(sysroot_id),
+            text(generation),
+            int(OCI_CLAIM_VERIFIER_VERSION),
+            int(cur_epoch),
+        ],
     )
     .is_none()
         && number(
             db,
-            "SELECT 1 n FROM oci_claim_pin_blobs WHERE sysroot_id=? AND generation=? AND repo='' LIMIT 1",
-            vec![text(sysroot_id), text(generation)],
+            "SELECT 1 n FROM oci_claim_pin_blobs WHERE sysroot_id=? AND generation=? AND (repo='' OR verifier_version < ? OR restore_epoch != ?) LIMIT 1",
+            vec![
+                text(sysroot_id),
+                text(generation),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(cur_epoch),
+            ],
         )
         .is_none()
 }
@@ -2512,6 +2882,7 @@ fn has_local_oci_claim_pin_db(
 /// - `referrer_manifests` / `referrer_blobs`: inbound `application/vnd.os.signature.v4+json`
 ///   referrers and their outgoing objects (`readable_by_claim = 0` for GC retention unless
 ///   individually promoted after cryptographic dual-signature verification against release trust!).
+#[derive(Debug)]
 pub(crate) struct OciManifestGraph {
     pub snapshot_manifests: Vec<String>,
     pub snapshot_blobs: Vec<String>,
@@ -2529,6 +2900,22 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
     tenant: &str,
     repo: &str,
     root_digest: &str,
+) -> VResult<OciManifestGraph> {
+    collect_oci_manifest_graph_split_db_with_edge_limit(
+        db,
+        tenant,
+        repo,
+        root_digest,
+        OCI_CLAIM_MAX_GRAPH_EDGES,
+    )
+}
+
+fn collect_oci_manifest_graph_split_db_with_edge_limit(
+    db: &Db,
+    tenant: &str,
+    repo: &str,
+    root_digest: &str,
+    max_graph_edges: usize,
 ) -> VResult<OciManifestGraph> {
     if !os_oci::valid_repo_name(repo) {
         return Err(Errno::EINVAL);
@@ -2555,6 +2942,9 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
     let mut referrer_blobs: Vec<String> = Vec::new();
     let mut snap_queue = std::collections::VecDeque::new();
     let mut ref_queue = std::collections::VecDeque::new();
+    // Phase 3 R7 (`R6-H6`): Single shared inspected-edge SQL row budget across the entire call
+    // (Pass 1 outgoing refs + Pass 2 inbound referrers + Pass 2 referrer outgoing refs).
+    let mut edges_remaining = max_graph_edges;
 
     seen_manifests.insert(root_digest.to_owned());
     snap_queue.push_back(root_digest.to_owned());
@@ -2589,6 +2979,7 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
         let mut last_kind = String::new();
         let mut last_dig = String::new();
         loop {
+            let page_limit = OCI_SQL_PAGE_SIZE.min(edges_remaining.saturating_add(1));
             let refs = db.rows::<RefRow>(
                 "SELECT ref_kind, ref_digest FROM registry_manifest_refs
                  WHERE repo=?1 AND manifest_digest=?2
@@ -2599,13 +2990,16 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
                     text(&md),
                     text(&last_kind),
                     text(&last_dig),
-                    int(OCI_SQL_PAGE_SIZE),
+                    int(page_limit),
                 ],
             );
             if refs.is_empty() {
                 break;
             }
             let got = refs.len();
+            if !consume_edge_budget(&mut edges_remaining, got) {
+                return Err(Errno::EINVAL);
+            }
             if let Some(last) = refs.last() {
                 last_kind = last.ref_kind.clone();
                 last_dig = last.ref_digest.clone();
@@ -2634,7 +3028,7 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
                     _ => return Err(Errno::EINVAL),
                 }
             }
-            if got < OCI_SQL_PAGE_SIZE {
+            if got < page_limit {
                 break;
             }
         }
@@ -2645,6 +3039,7 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
     for sm in &snapshot_manifests {
         let mut last_ref_dig = String::new();
         loop {
+            let page_limit = OCI_SQL_PAGE_SIZE.min(edges_remaining.saturating_add(1));
             let referrers = strings(
                 db,
                 "SELECT digest v FROM registry_manifests
@@ -2661,13 +3056,16 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
                     text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
                     text(&last_ref_dig),
                     text(tenant),
-                    int(OCI_SQL_PAGE_SIZE),
+                    int(page_limit),
                 ],
             );
             if referrers.is_empty() {
                 break;
             }
             let got = referrers.len();
+            if !consume_edge_budget(&mut edges_remaining, got) {
+                return Err(Errno::EINVAL);
+            }
             last_ref_dig = referrers.last().cloned().unwrap_or_default();
             for rdig in referrers {
                 oci_sha256_from_hex(&rdig)?;
@@ -2679,7 +3077,7 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
                     ref_queue.push_back(rdig);
                 }
             }
-            if got < OCI_SQL_PAGE_SIZE {
+            if got < page_limit {
                 break;
             }
         }
@@ -2691,6 +3089,7 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
         let mut last_kind = String::new();
         let mut last_dig = String::new();
         loop {
+            let page_limit = OCI_SQL_PAGE_SIZE.min(edges_remaining.saturating_add(1));
             let refs = db.rows::<RefRow>(
                 "SELECT ref_kind, ref_digest FROM registry_manifest_refs
                  WHERE repo=?1 AND manifest_digest=?2
@@ -2701,13 +3100,16 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
                     text(&rmd),
                     text(&last_kind),
                     text(&last_dig),
-                    int(OCI_SQL_PAGE_SIZE),
+                    int(page_limit),
                 ],
             );
             if refs.is_empty() {
                 break;
             }
             let got = refs.len();
+            if !consume_edge_budget(&mut edges_remaining, got) {
+                return Err(Errno::EINVAL);
+            }
             if let Some(last) = refs.last() {
                 last_kind = last.ref_kind.clone();
                 last_dig = last.ref_digest.clone();
@@ -2736,7 +3138,7 @@ pub(crate) fn collect_oci_manifest_graph_split_db(
                     _ => return Err(Errno::EINVAL),
                 }
             }
-            if got < OCI_SQL_PAGE_SIZE {
+            if got < page_limit {
                 break;
             }
         }
@@ -2815,9 +3217,10 @@ pub(crate) fn pin_oci_claim_with_verified_referrers_db(
         "DELETE FROM oci_claim_pin_blobs WHERE sysroot_id=? AND generation=?",
         vec![text(sysroot_id), text(generation)],
     );
+    let restore_epoch = current_oci_restore_epoch_db(db);
     for md in &g.snapshot_manifests {
         db.run(
-            "INSERT OR REPLACE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at, verifier_version, readable_by_claim) VALUES(?,?,?,?,?,?,1)",
+            "INSERT OR REPLACE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at, verifier_version, readable_by_claim, restore_epoch) VALUES(?,?,?,?,?,?,1,?)",
             vec![
                 text(sysroot_id),
                 text(generation),
@@ -2825,12 +3228,13 @@ pub(crate) fn pin_oci_claim_with_verified_referrers_db(
                 text(md),
                 int(now),
                 int(OCI_CLAIM_VERIFIER_VERSION),
+                int(restore_epoch),
             ],
         );
     }
     for md in &g.referrer_manifests {
         db.run(
-            "INSERT OR IGNORE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at, verifier_version, readable_by_claim) VALUES(?,?,?,?,?,?,0)",
+            "INSERT OR IGNORE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at, verifier_version, readable_by_claim, restore_epoch) VALUES(?,?,?,?,?,?,0,?)",
             vec![
                 text(sysroot_id),
                 text(generation),
@@ -2838,19 +3242,34 @@ pub(crate) fn pin_oci_claim_with_verified_referrers_db(
                 text(md),
                 int(now),
                 int(OCI_CLAIM_VERIFIER_VERSION),
+                int(restore_epoch),
             ],
         );
     }
     for bd in &g.snapshot_blobs {
         db.run(
-            "INSERT OR REPLACE INTO oci_claim_pin_blobs(sysroot_id, generation, repo, digest, readable_by_claim) VALUES(?,?,?,?,1)",
-            vec![text(sysroot_id), text(generation), text(repo), text(bd)],
+            "INSERT OR REPLACE INTO oci_claim_pin_blobs(sysroot_id, generation, repo, digest, verifier_version, readable_by_claim, restore_epoch) VALUES(?,?,?,?,?,1,?)",
+            vec![
+                text(sysroot_id),
+                text(generation),
+                text(repo),
+                text(bd),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(restore_epoch),
+            ],
         );
     }
     for bd in &g.referrer_blobs {
         db.run(
-            "INSERT OR IGNORE INTO oci_claim_pin_blobs(sysroot_id, generation, repo, digest, readable_by_claim) VALUES(?,?,?,?,0)",
-            vec![text(sysroot_id), text(generation), text(repo), text(bd)],
+            "INSERT OR IGNORE INTO oci_claim_pin_blobs(sysroot_id, generation, repo, digest, verifier_version, readable_by_claim, restore_epoch) VALUES(?,?,?,?,?,0,?)",
+            vec![
+                text(sysroot_id),
+                text(generation),
+                text(repo),
+                text(bd),
+                int(OCI_CLAIM_VERIFIER_VERSION),
+                int(restore_epoch),
+            ],
         );
     }
     if !verified_referrers.is_empty() {
@@ -3460,6 +3879,56 @@ fn rotate(db: &mut Db, anchor: &Checkpoint) -> VResult<()> {
     Ok(())
 }
 
+/// Phase 3 R7 (`R6-M1`): Require explicit `ok == true` AND explicit `rejected_signers` array
+/// in AUTHORITY's HTTP 200 ack before deleting `oci_claim_ack_outbox` rows so a mixed-version or
+/// truncated 200 can never silently discard unacknowledged outcomes.
+fn parse_oci_claim_ack_response(resp_body: &str) -> VResult<Vec<(String, String)>> {
+    let parsed_ack: serde_json::Value = serde_json::from_str(resp_body).map_err(|_| Errno::EIO)?;
+    if parsed_ack.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(Errno::EIO);
+    }
+    let rejected_val = parsed_ack
+        .get("rejected_signers")
+        .filter(|v| v.is_array())
+        .cloned()
+        .ok_or(Errno::EIO)?;
+    serde_json::from_value(rejected_val).map_err(|_| Errno::EIO)
+}
+
+/// Phase 3 R7 (`R6-M1`): Require explicit `backfill` array and `has_more` bool (plus non-empty
+/// `next_cursor` when `has_more == true`) before advancing/completing a backfill scan.
+fn parse_oci_claim_backfill_list_response(
+    body: &str,
+) -> VResult<(Vec<serde_json::Value>, Option<String>, Option<String>)> {
+    let parsed: serde_json::Value = serde_json::from_str(body).map_err(|_| Errno::EIO)?;
+    let claims = parsed
+        .get("backfill")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .ok_or(Errno::EIO)?;
+    let has_more = parsed
+        .get("has_more")
+        .and_then(|v| v.as_bool())
+        .ok_or(Errno::EIO)?;
+    let next_cur = if has_more {
+        Some(
+            parsed
+                .get("next_cursor")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or(Errno::EIO)?,
+        )
+    } else {
+        None
+    };
+    let release_trust_json = parsed
+        .get("release_trust_json")
+        .and_then(|v| v.as_str())
+        .map(str::to_owned);
+    Ok((claims, next_cur, release_trust_json))
+}
+
 #[durable_object]
 pub struct StorageVolume {
     state: State,
@@ -3589,6 +4058,7 @@ impl DurableObject for StorageVolume {
         // if a new IAM revocation outbox row arrived; if one is pending, release `self.gate` once,
         // let Authority drain into this DO, then re-acquire and revalidate (failing closed).
         let mut fork_allow_public = false;
+        let mut fork_expected_public_root: Option<String> = None;
         let mut live_iam_allowed_kids: Option<Vec<String>> = None;
         if !matches!(cmd.action, Action::Abandon { .. }) {
             let mut drained_once = false;
@@ -3652,6 +4122,7 @@ impl DurableObject for StorageVolume {
                                 return error(Errno::ESTALE);
                             }
                             fork_allow_public = other.allow_public_unencrypted;
+                            fork_expected_public_root = other.expected_public_root_sha384;
                             live.fork_generation = other.volume_generation;
                             live.fork_destination = Some(dest);
                         }
@@ -3745,6 +4216,7 @@ impl DurableObject for StorageVolume {
                 quota,
                 retain,
                 fork_allow_public,
+                fork_expected_public_root.as_deref(),
                 live_iam_allowed_kids.as_deref(),
             )?;
             if let Some(previous) = previous {
@@ -4510,13 +4982,7 @@ impl StorageVolume {
             if st != 200 {
                 return Err(Errno::EIO);
             }
-            let rejected_signers: Vec<(String, String)> = serde_json::from_str::<serde_json::Value>(
-                &resp_body,
-            )
-            .ok()
-            .and_then(|v| v.get("rejected_signers").cloned())
-            .and_then(|v| serde_json::from_value(v).ok())
-            .unwrap_or_default();
+            let rejected_signers = parse_oci_claim_ack_response(&resp_body)?;
             let now = auth::now();
             tx(&self.state, move |db| {
                 let before = checkpoint(db)?;
@@ -4627,6 +5093,8 @@ impl StorageVolume {
             allow_public_unencrypted: bool,
             #[serde(default)]
             already_verified: bool,
+            #[serde(default)]
+            invalid_reason: Option<String>,
         }
         struct PendingPin {
             sysroot_id: String,
@@ -4645,6 +5113,22 @@ impl StorageVolume {
             let _ = claim.already_verified;
             if reconcile_restore {
                 seen_pairs.push((claim.sysroot_id.clone(), claim.generation.clone()));
+            }
+            // Phase 3 R7 (`R6-H2`): Durably quarantine explicit invalid-generation entries emitted
+            // by AUTHORITY (NULL/malformed `expected_root_sha384` or malformed `image_ref`) inside
+            // the same transaction BEFORE advancing the backfill cursor!
+            if let Some(reason) = claim.invalid_reason.filter(|s| !s.is_empty()) {
+                if !strict_fail_on_invalid {
+                    to_unresolved.push((
+                        claim.sysroot_id,
+                        claim.generation,
+                        claim.repo,
+                        claim.digest,
+                        reason,
+                    ));
+                    continue;
+                }
+                return Err(Errno::EACCES);
             }
             // Phase 3 R6 (R5-H1): NEVER skip rechecking descendants, root hash, or release
             // signature during `reconcile_restore` / versioned upgrade scan just because a local
@@ -4937,30 +5421,8 @@ impl StorageVolume {
             if st != 200 {
                 return Err(Errno::EIO);
             }
-            let parsed: serde_json::Value =
-                serde_json::from_str(&body).map_err(|_| Errno::EIO)?;
-            let claims = parsed
-                .get("backfill")
-                .and_then(|v| v.as_array())
-                .cloned()
-                .unwrap_or_default();
-            let has_more = parsed
-                .get("has_more")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let next_cur = if has_more {
-                parsed
-                    .get("next_cursor")
-                    .and_then(|v| v.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            } else {
-                None
-            };
-            let release_trust_json = parsed
-                .get("release_trust_json")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
+            let (claims, next_cur, release_trust_json) =
+                parse_oci_claim_backfill_list_response(&body)?;
             self.pin_backfill_claims_locally(
                 tenant,
                 claims,
@@ -5035,27 +5497,24 @@ impl StorageVolume {
                             dig
                         };
                         let migration_incomplete = oci_claim_migration_incomplete_db(db);
-                        let mut holders = if is_claim_scoped {
-                            db.rows::<ClaimPinHolder>(
-                                "SELECT DISTINCT repo, sysroot_id, generation FROM oci_claim_pins WHERE repo=? AND digest=? AND readable_by_claim=1",
-                                vec![text(&r), text(&resolved)],
-                            )
-                        } else {
-                            db.rows::<ClaimPinHolder>(
-                                "SELECT DISTINCT repo, sysroot_id, generation FROM oci_claim_pins WHERE repo=? AND digest=?",
-                                vec![text(&r), text(&resolved)],
-                            )
-                        };
-                        let mut require_pinned = false;
+                        let mut holders = query_oci_manifest_claim_holders_db(
+                            db,
+                            &r,
+                            &resolved,
+                            is_claim_scoped,
+                        );
+                        let mut require_pinned = migration_incomplete;
                         if !is_claim_scoped {
                             let (unres_holders, limit_hit) =
                                 manifest_unresolved_claim_holders_db(db, &r, &resolved);
                             for uh in unres_holders {
-                                if !holders.iter().any(|h| {
+                                if let Some(existing) = holders.iter_mut().find(|h| {
                                     h.repo == uh.repo
                                         && h.sysroot_id == uh.sysroot_id
                                         && h.generation == uh.generation
                                 }) {
+                                    existing.readable = false;
+                                } else {
                                     holders.push(uh);
                                 }
                             }
@@ -5086,27 +5545,20 @@ impl StorageVolume {
                     let s = subject_digest.clone();
                     tx(&self.state, move |db| {
                         let migration_incomplete = oci_claim_migration_incomplete_db(db);
-                        let mut holders = if is_claim_scoped {
-                            db.rows::<ClaimPinHolder>(
-                                "SELECT DISTINCT repo, sysroot_id, generation FROM oci_claim_pins WHERE repo=? AND digest=? AND readable_by_claim=1",
-                                vec![text(&r), text(&s)],
-                            )
-                        } else {
-                            db.rows::<ClaimPinHolder>(
-                                "SELECT DISTINCT repo, sysroot_id, generation FROM oci_claim_pins WHERE repo=? AND digest=?",
-                                vec![text(&r), text(&s)],
-                            )
-                        };
-                        let mut require_pinned = false;
+                        let mut holders =
+                            query_oci_manifest_claim_holders_db(db, &r, &s, is_claim_scoped);
+                        let mut require_pinned = migration_incomplete;
                         if !is_claim_scoped {
                             let (unres_holders, limit_hit) =
                                 manifest_unresolved_claim_holders_db(db, &r, &s);
                             for uh in unres_holders {
-                                if !holders.iter().any(|h| {
+                                if let Some(existing) = holders.iter_mut().find(|h| {
                                     h.repo == uh.repo
                                         && h.sysroot_id == uh.sysroot_id
                                         && h.generation == uh.generation
                                 }) {
+                                    existing.readable = false;
+                                } else {
                                     holders.push(uh);
                                 }
                             }
@@ -5137,17 +5589,8 @@ impl StorageVolume {
                             vec![text(&r)],
                         )
                         .is_some();
-                        let holders = if is_claim_scoped {
-                            db.rows::<ClaimPinHolder>(
-                                "SELECT DISTINCT repo, sysroot_id, generation FROM oci_claim_pin_blobs WHERE repo=? AND digest=? AND readable_by_claim=1",
-                                vec![text(&r), text(&d)],
-                            )
-                        } else {
-                            db.rows::<ClaimPinHolder>(
-                                "SELECT DISTINCT repo, sysroot_id, generation FROM oci_claim_pin_blobs WHERE repo=? AND digest=?",
-                                vec![text(&r), text(&d)],
-                            )
-                        };
+                        let holders =
+                            query_oci_blob_claim_holders_db(db, &r, &d, is_claim_scoped);
                         if !is_claim_scoped {
                             let used_by_unpinned = !migration_incomplete
                                 && blob_used_by_unpinned_manifest(db, &r, &d);
@@ -5242,6 +5685,17 @@ impl StorageVolume {
                         }
                     }
                     if !allowed {
+                        return Err(Errno::EACCES);
+                    }
+                    // Phase 3 R7 (`R6-M3`): Fail closed when `claim_generation` is missing on
+                    // scoped `ListReferrers` so stale generations can never be enumerated.
+                    if is_claim_scoped
+                        && matches!(
+                            action,
+                            crate::registry_do::RegistryAction::ListReferrers { .. }
+                        )
+                        && claim_generation.is_none()
+                    {
                         return Err(Errno::EACCES);
                     }
                     return Ok(claim_generation);
@@ -5708,6 +6162,7 @@ impl StorageVolume {
         let cmd = wire.fork;
         let source_snapshot = wire.source_snapshot;
         let dst_allow_public_unencrypted = wire.dst_allow_public_unencrypted;
+        let dst_expected_public_root_sha384 = wire.dst_expected_public_root_sha384;
         let source_is_catalog_volume = wire.source_is_catalog_volume;
         let tenant = cmd.tenant.clone();
         if self
@@ -5729,6 +6184,7 @@ impl StorageVolume {
                 cmd,
                 source_snapshot.as_deref(),
                 dst_allow_public_unencrypted,
+                dst_expected_public_root_sha384.as_deref(),
                 source_is_catalog_volume,
             )
         });
@@ -6249,7 +6705,7 @@ impl StorageVolume {
                 || number(db, "SELECT 1 n FROM oci_claim_meta WHERE id=1", vec![]).is_none()
             {
                 db.run(
-                    "INSERT OR REPLACE INTO oci_claim_meta(id, backfill_pending, scan_complete, reconcile_restore, backfill_cursor, verifier_version, scan_target_version, orphan_prune_pending) VALUES(1, 1, 0, 1, '', 0, ?1, 0)",
+                    "INSERT OR REPLACE INTO oci_claim_meta(id, backfill_pending, scan_complete, reconcile_restore, backfill_cursor, verifier_version, scan_target_version, orphan_prune_pending, restore_epoch) VALUES(1, 1, 0, 1, '', 0, ?1, 0, 1)",
                     vec![int(OCI_CLAIM_VERIFIER_VERSION)],
                 );
             }
@@ -6692,7 +7148,7 @@ fn save_inventory_cursor(db: &mut Db, prefix: &str, cursor: Option<&str>) {
 
 #[allow(dead_code)]
 fn apply_catalog_fork(db: &mut Db, cmd: CatalogFork) -> VResult<Option<VolumeHead>> {
-    apply_catalog_fork_with_options(db, cmd, None, false, false)
+    apply_catalog_fork_with_options(db, cmd, None, false, None, false)
 }
 
 #[allow(dead_code)]
@@ -6701,7 +7157,7 @@ fn apply_catalog_fork_with_snapshot(
     cmd: CatalogFork,
     source_snapshot: Option<&str>,
 ) -> VResult<Option<VolumeHead>> {
-    apply_catalog_fork_with_options(db, cmd, source_snapshot, false, false)
+    apply_catalog_fork_with_options(db, cmd, source_snapshot, false, None, false)
 }
 
 fn apply_catalog_fork_with_options(
@@ -6709,6 +7165,7 @@ fn apply_catalog_fork_with_options(
     cmd: CatalogFork,
     source_snapshot: Option<&str>,
     dst_allow_public_unencrypted: bool,
+    dst_expected_public_root_sha384: Option<&str>,
     source_is_catalog_volume: bool,
 ) -> VResult<Option<VolumeHead>> {
     if let Some(snap) = source_snapshot
@@ -6788,6 +7245,7 @@ fn apply_catalog_fork_with_options(
             &res.target,
             &mut fork,
             dst_allow_public_unencrypted,
+            dst_expected_public_root_sha384,
         )?;
         // Phase 3 R2 H6: Forked `PublicUnencrypted` catalog children start sealed at `epoch >= 1`
         // (never `0`) so the immutable `EROFS` guard in `Op::AttachRw` applies immediately.
@@ -7242,6 +7700,7 @@ fn copy_volume_encryption_for_fork(
     dst: &VolumeId,
     dst_head: &mut VolumeHead,
     dst_allow_public_unencrypted: bool,
+    dst_expected_public_root_sha384: Option<&str>,
 ) -> VResult<()> {
     let src_meta = load_encryption_meta(db, src)?;
     if let Some(dst_meta) = load_encryption_meta(db, dst)?
@@ -7256,6 +7715,15 @@ fn copy_volume_encryption_for_fork(
     let child_meta = match meta.mode {
         VolumeEncryptionMode::PublicUnencrypted => {
             if !dst_allow_public_unencrypted {
+                return Err(Errno::EACCES);
+            }
+            // Phase 3 R7 (`R6-H5`): Require every `PublicUnencrypted` fork seal to match the
+            // dual-signed `expected_public_root_sha384` carried in the verified grant/request.
+            let Some(exp_hex) = dst_expected_public_root_sha384 else {
+                return Err(Errno::EACCES);
+            };
+            let expected = digest_from_hex(exp_hex).map_err(|_| Errno::EACCES)?;
+            if dst_head.root != expected {
                 return Err(Errno::EACCES);
             }
             // Phase 3 R2 H6: Initialize every `PublicUnencrypted` forked child at `epoch >= 1`
@@ -10909,7 +11377,16 @@ pub(crate) fn test_storage_db(tenant: &str) -> Db {
 #[cfg(test)]
 fn dispatch(db: &mut Db, cmd: Command, quota: u64, retain: u64) -> VolResult<serde_json::Value> {
     let fork_allow_public = cmd.grant.allow_public_unencrypted;
-    dispatch_with_fork_policy(db, cmd, quota, retain, fork_allow_public, None)
+    let fork_expected_public_root = cmd.grant.expected_public_root_sha384.clone();
+    dispatch_with_fork_policy(
+        db,
+        cmd,
+        quota,
+        retain,
+        fork_allow_public,
+        fork_expected_public_root.as_deref(),
+        None,
+    )
 }
 
 fn dispatch_with_fork_policy(
@@ -10918,6 +11395,7 @@ fn dispatch_with_fork_policy(
     quota: u64,
     retain: u64,
     fork_allow_public: bool,
+    fork_expected_public_root: Option<&str>,
     iam_allowed_kids: Option<&[String]>,
 ) -> VolResult<serde_json::Value> {
     let Command {
@@ -10964,6 +11442,7 @@ fn dispatch_with_fork_policy(
             &v,
             op,
             fork_allow_public,
+            fork_expected_public_root,
             iam_allowed_kids,
         )?),
         Action::Begin {
@@ -11172,7 +11651,15 @@ fn dispatch_with_fork_policy(
     value.map_err(|_| Errno::EIO.into())
 }
 fn rpc(db: &mut Db, g: &Grant, v: &VolumeId, op: Op) -> VolResult<Reply> {
-    rpc_with_fork_policy(db, g, v, op, g.allow_public_unencrypted, None)
+    rpc_with_fork_policy(
+        db,
+        g,
+        v,
+        op,
+        g.allow_public_unencrypted,
+        g.expected_public_root_sha384.as_deref(),
+        None,
+    )
 }
 
 fn rpc_with_fork_policy(
@@ -11181,6 +11668,7 @@ fn rpc_with_fork_policy(
     v: &VolumeId,
     op: Op,
     fork_allow_public: bool,
+    fork_expected_public_root: Option<&str>,
     iam_allowed_kids: Option<&[String]>,
 ) -> VolResult<Reply> {
     let scoped = !g.scope.volume_ids.is_empty();
@@ -11373,6 +11861,7 @@ fn rpc_with_fork_policy(
                             &dest,
                             &mut h,
                             fork_allow_public,
+                            fork_expected_public_root,
                         )?;
                         if h.encryption.as_ref().is_some_and(|m| !m.mode.is_encrypted())
                             && h.epoch >= 1
@@ -11391,11 +11880,28 @@ fn rpc_with_fork_policy(
         Op::BeginReceive {} => {
             let mut h = fresh(db, v, CasDigest::ZERO)?;
             h.fence = 1;
-            h.encryption = Some(ensure_volume_encryption(db, v)?);
+            let meta = ensure_volume_encryption(db, v)?;
+            // Phase 3 R7 (`R6-M8`): Re-verify active unexpired staging/official authorization on
+            // `BeginReceive` for `PublicUnencrypted` volumes.
+            if !meta.mode.is_encrypted() && !g.can_use_public_unencrypted(v) {
+                return Err(Errno::EACCES.into());
+            }
+            h.encryption = Some(meta);
             Ok(grant_writer(db, g, h, None))
         }
         Op::Renew { lease } => {
-            verify_lease(db, &writer_head(db, v, g)?, lease, g)?;
+            let h = writer_head(db, v, g)?;
+            verify_lease(db, &h, lease, g)?;
+            let meta = ensure_volume_encryption(db, v)?;
+            // Phase 3 R7 (`R6-M8`): Do not renew writer leases or staging pins past public staging expiry.
+            if !meta.mode.is_encrypted() {
+                if h.epoch >= 1 {
+                    return Err(Errno::EROFS.into());
+                }
+                if !g.can_use_public_unencrypted(v) {
+                    return Err(Errno::EACCES.into());
+                }
+            }
             let expires = auth::now() + w::WRITER_LEASE_TTL_SECS;
             db.run(
                 "UPDATE writer_leases SET expires=? WHERE volume=?",
@@ -11618,6 +12124,7 @@ fn rpc_with_fork_policy(
                 &r.new_volume,
                 &mut h,
                 fork_allow_public,
+                fork_expected_public_root,
             )?;
             save(db, &h);
             Ok(Reply::Head(h))
@@ -12762,8 +13269,18 @@ fn stage_objects(
     packs: Vec<PackMeta>,
     blocks: Vec<(Digest, BlockLoc)>,
 ) -> VolResult<Reply> {
-    verify_lease(db, &writer_head(db, v, g)?, lease, g)?;
+    let h = writer_head(db, v, g)?;
+    verify_lease(db, &h, lease, g)?;
     let meta = ensure_volume_encryption(db, v)?;
+    // Phase 3 R7 (`R6-M8`): Require live `can_use_public_unencrypted` on `StageObjects`.
+    if !meta.mode.is_encrypted() {
+        if h.epoch >= 1 {
+            return Err(Errno::EROFS.into());
+        }
+        if !g.can_use_public_unencrypted(v) {
+            return Err(Errno::EACCES.into());
+        }
+    }
     if meta.mode.is_encrypted() && meta.rekey_required {
         return Err(VolErr::rekey_required());
     }
@@ -13102,9 +13619,17 @@ fn commit(
         if h.epoch >= 1 {
             return Err(Errno::EROFS.into());
         }
-        // Phase 3 R6 (R5-H8): Re-verify active unexpired staging/official authorization on the
-        // initial epoch-0 -> epoch-1 seal so a lease grabbed prior to expiry cannot commit later.
+        // Phase 3 R6/R7 (R5-H8 + R6-H5): Re-verify active unexpired staging/official authorization
+        // AND enforce the dual-signed `expected_public_root_sha384` on every initial epoch-0 -> epoch-1
+        // `PublicUnencrypted` seal so a staging grant for root A can never permanently seal root B!
         if !g.can_use_public_unencrypted(v) {
+            return Err(Errno::EACCES.into());
+        }
+        let Some(exp_hex) = g.expected_public_root_sha384.as_deref() else {
+            return Err(Errno::EACCES.into());
+        };
+        let expected = digest_from_hex(exp_hex).map_err(|_| Errno::EACCES)?;
+        if r.new_root != expected {
             return Err(Errno::EACCES.into());
         }
     }
@@ -13287,8 +13812,17 @@ fn begin(
     size: u32,
     quota: u64,
 ) -> VolResult<BeginReply> {
-    verify_lease(db, &writer_head(db, v, g)?, lease, g)?;
+    let h = writer_head(db, v, g)?;
+    verify_lease(db, &h, lease, g)?;
     let meta = ensure_volume_encryption(db, v)?;
+    if !meta.mode.is_encrypted() {
+        if h.epoch >= 1 {
+            return Err(Errno::EROFS.into());
+        }
+        if !g.can_use_public_unencrypted(v) {
+            return Err(Errno::EACCES.into());
+        }
+    }
     if meta.mode.is_encrypted() && meta.rekey_required {
         return Err(VolErr::rekey_required());
     }
@@ -13399,7 +13933,17 @@ fn seal_with_lineage(
     origin_lineage_id: Option<LineageId>,
     (etag, entries): (String, Vec<PackIndexEntry>),
 ) -> VolResult<PackMeta> {
-    verify_lease(db, &writer_head(db, v, g)?, lease, g)?;
+    let h = writer_head(db, v, g)?;
+    verify_lease(db, &h, lease, g)?;
+    let seal_meta = ensure_volume_encryption(db, v)?;
+    if !seal_meta.mode.is_encrypted() {
+        if h.epoch >= 1 {
+            return Err(Errno::EROFS.into());
+        }
+        if !g.can_use_public_unencrypted(v) {
+            return Err(Errno::EACCES.into());
+        }
+    }
     let sql = "SELECT 1 n FROM staging_pins WHERE id=? AND volume=? AND incarnation=? AND fence=? AND pack_id=? AND expires>?";
     let args = vec![
         text(id),
@@ -13814,6 +14358,8 @@ mod security_tests {
                 ml_dsa_87_pk_b64: None,
                 caller_keys: Vec::new(),
                 allow_public_unencrypted: false,
+                expected_public_root_sha384: None,
+                public_staging_revision: None,
             };
             let actions = [
                 Action::Rpc(Op::ReadHead {}),
@@ -14100,6 +14646,8 @@ mod security_tests {
                     ml_dsa_87_pk_b64: self.dsa_pk_b64.clone(),
                 }],
                 allow_public_unencrypted: false,
+                expected_public_root_sha384: None,
+                public_staging_revision: None,
             }
         }
 
@@ -14321,6 +14869,7 @@ mod security_tests {
         iam_allowed_kids: &[String],
     ) -> VolResult<Reply> {
         let fork_allow_public = grant.allow_public_unencrypted;
+        let fork_expected_public_root = grant.expected_public_root_sha384.clone();
         let v = dispatch_with_fork_policy(
             db,
             Command {
@@ -14331,6 +14880,7 @@ mod security_tests {
             64 * 1024 * 1024,
             60,
             fork_allow_public,
+            fork_expected_public_root.as_deref(),
             Some(iam_allowed_kids),
         )?;
         Ok(serde_json::from_value(v).unwrap())
@@ -16093,7 +16643,7 @@ mod security_tests {
         let pub_lease = w::Fence::from(&pub_att);
         let pub_begin = begin(
             &mut db,
-            &alice_g,
+            &alice_pub_g,
             &pub_sr,
             pub_lease,
             &pt_pack.pack_id,
@@ -16103,7 +16653,7 @@ mod security_tests {
         .unwrap();
         let pub_pmeta = seal(
             &mut db,
-            &alice_g,
+            &alice_pub_g,
             &pub_sr,
             pub_lease,
             &pt_pack.pack_id,
@@ -16118,6 +16668,7 @@ mod security_tests {
             Some((pt_blk_d, pt_block_data.len() as u32)),
         );
         let pub_leaf_d = pub_nodes1[0].0;
+        alice_pub_g.expected_public_root_sha384 = Some(hex(&pub_root1));
         run_rpc(
             &mut db,
             &alice_pub_g,
@@ -16335,6 +16886,7 @@ mod security_tests {
         }
         .encode()
         .unwrap();
+        alice_pub_g.expected_public_root_sha384 = Some(hex(&rev_root_fd));
         assert_eq!(
             run_rpc(
                 &mut db,
@@ -16983,6 +17535,7 @@ mod security_tests {
                 },
                 false,
                 None,
+                None,
             )
             .unwrap_err(),
             VolErr::new(Errno::EACCES)
@@ -17057,6 +17610,7 @@ mod security_tests {
         // Initial Commit (epoch 0 -> 1) publishes the immutable sysroot cleanly.
         sr_grant.volume_generation = Some("a".repeat(32));
         let (r1, n1) = make_plaintext_tree(&sr_src, b"published-v1", None);
+        sr_grant.expected_public_root_sha384 = Some(hex(&r1));
         run_rpc(
             &mut db,
             &sr_grant,
@@ -18201,6 +18755,7 @@ mod security_tests {
             panic!("expected Attached");
         };
         let (r1, n1) = make_plaintext_tree(&vol, b"sysroot-published", None);
+        g.expected_public_root_sha384 = Some(hex(&r1));
         let Reply::Receipt(rec) = run_rpc(
             &mut db,
             &g,
@@ -19557,6 +20112,7 @@ mod security_tests {
             panic!("expected Attached");
         };
         let (rp1, np1) = make_plaintext_tree(&v_pub, b"v1", None);
+        writer.expected_public_root_sha384 = Some(hex(&rp1));
         let Reply::Receipt(rec) = run_rpc(
             &mut db,
             &writer,
@@ -21564,6 +22120,7 @@ mod security_tests {
                     }),
                 },
                 false,
+                None,
                 Some(&iam_all),
             )
             .unwrap_err(),
@@ -21587,6 +22144,7 @@ mod security_tests {
                 }),
             },
             false,
+            None,
             Some(&iam_all),
         )
         .unwrap();
@@ -21707,6 +22265,7 @@ mod security_tests {
                     },
                 },
                 false,
+                None,
                 Some(&iam_after_bob),
             )
             .unwrap_err(),
@@ -21728,6 +22287,7 @@ mod security_tests {
                 },
             },
             false,
+            None,
             Some(&iam_after_bob),
         )
         .unwrap() else {
@@ -23710,6 +24270,7 @@ mod security_tests {
             },
             None,
             false,
+            None,
             true,
         )
         .unwrap();
@@ -23731,6 +24292,7 @@ mod security_tests {
                 },
                 None,
                 false,
+                None,
                 true,
             )
             .unwrap_err(),
@@ -23746,6 +24308,7 @@ mod security_tests {
             "INSERT INTO volume_generations VALUES(?, ?, 0)",
             vec![text(&pub_dst.0), text(&g_pub)],
         );
+        let src_root_hex = hex(&src_root);
         let committed = apply_catalog_fork_with_options(
             &mut db,
             CatalogFork {
@@ -23761,6 +24324,7 @@ mod security_tests {
             },
             None,
             true,
+            Some(&src_root_hex),
             true,
         )
         .unwrap();
@@ -23806,6 +24370,7 @@ mod security_tests {
                 },
                 None,
                 false,
+                None,
                 true,
             )
             .unwrap_err(),
@@ -23832,6 +24397,7 @@ mod security_tests {
                 },
             },
             true,
+            Some(&src_root_hex),
             None,
         )
         .unwrap() else {
@@ -24302,6 +24868,8 @@ mod security_tests {
             ml_dsa_87_pk_b64: None,
             caller_keys: Vec::new(),
             allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
         };
         // Deleting the inbound v4 signature referrer while subject is pinned MUST fail with EBUSY.
         assert_eq!(
@@ -25027,6 +25595,8 @@ mod security_tests {
             ml_dsa_87_pk_b64: None,
             caller_keys: Vec::new(),
             allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
         };
         let crate::registry_do::RegistryReply::Referrers(refs_out) =
             crate::registry_do::dispatch_scoped(
@@ -25183,6 +25753,8 @@ mod security_tests {
             ml_dsa_87_pk_b64: None,
             caller_keys: Vec::new(),
             allow_public_unencrypted: true,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
         };
         let vol = VolumeId("official-stage-test".into());
         let (pub_root0, pub_nodes0) = make_plaintext_tree(&vol, b"official-init", None);
@@ -25271,5 +25843,526 @@ mod security_tests {
         mark_oci_restore_reconcile_pending_db(&mut pub_db);
         assert!(!oci_claim_has_pending_outbox(&pub_db));
         assert!(oci_claim_backfill_needs_scan(&pub_db));
+    }
+
+    #[test]
+    fn r7_worker_r6_h1_h2_h3_h5_h6_m1_m3_m8_closures() {
+        // 1. R6-H1: Legacy pre-R6 migration defaults `readable_by_claim = 0` AND pre-R7 R6 DB
+        // migration bumps `restore_epoch` so pre-verification `readable_by_claim = 1` pins CANNOT
+        // authorize reads until re-pinned under the current `verifier_version` + `restore_epoch`.
+        let mut mig_db = init_test_db("org-acme");
+        mig_db.run("DROP TABLE IF EXISTS oci_claim_meta", vec![]);
+        mig_db.run("DROP TABLE IF EXISTS oci_claim_pins", vec![]);
+        mig_db.run("DROP TABLE IF EXISTS oci_claim_pin_blobs", vec![]);
+        mig_db.run(
+            "CREATE TABLE oci_claim_pins(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,verifier_version INTEGER NOT NULL DEFAULT 2,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))",
+            vec![],
+        );
+        mig_db.run(
+            "CREATE TABLE oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,readable_by_claim INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(sysroot_id,generation,repo,digest))",
+            vec![],
+        );
+        mig_db.run(
+            "CREATE TABLE oci_claim_meta(id INTEGER PRIMARY KEY CHECK(id = 1), backfill_pending INTEGER NOT NULL DEFAULT 0, scan_complete INTEGER NOT NULL DEFAULT 1, reconcile_restore INTEGER NOT NULL DEFAULT 0, backfill_cursor TEXT NOT NULL DEFAULT '', verifier_version INTEGER NOT NULL DEFAULT 2, scan_target_version INTEGER NOT NULL DEFAULT 2, orphan_prune_pending INTEGER NOT NULL DEFAULT 0)",
+            vec![],
+        );
+        let leg_m = "a1".repeat(32);
+        let leg_b = "a2".repeat(32);
+        let leg_ref = "a3".repeat(32);
+        let leg_sig = "a4".repeat(32);
+        let leg_anc = "a5".repeat(32);
+        mig_db.run(
+            "INSERT INTO oci_claim_meta(id,backfill_pending,scan_complete,reconcile_restore,backfill_cursor,verifier_version,scan_target_version,orphan_prune_pending) VALUES(1,0,1,0,'',2,2,0)",
+            vec![],
+        );
+        mig_db.run(
+            "INSERT INTO oci_claim_pins(sysroot_id,generation,repo,digest,created_at,verifier_version,readable_by_claim) VALUES('sr:acme:default:leg','g1','acme/app',?,1,2,1)",
+            vec![text(&leg_m)],
+        );
+        mig_db.run(
+            "INSERT INTO oci_claim_pin_blobs(sysroot_id,generation,repo,digest,readable_by_claim) VALUES('sr:acme:default:leg','g1','acme/app',?,1)",
+            vec![text(&leg_b)],
+        );
+        migrate_oci_claim_schema(&mut mig_db);
+        assert!(current_oci_restore_epoch_db(&mig_db) >= 1);
+        assert!(oci_claim_backfill_needs_scan(&mig_db));
+        assert!(
+            query_oci_manifest_claim_holders_db(&mig_db, "acme/app", &leg_m, true).is_empty(),
+            "R6-H1: pre-R7 manifest pin must not be claim-readable prior to re-verification"
+        );
+        let unpinned_m = query_oci_manifest_claim_holders_db(&mig_db, "acme/app", &leg_m, false);
+        assert_eq!(unpinned_m.len(), 1);
+        assert!(!unpinned_m[0].readable, "R6-H1: unpinned view must mark legacy pin retention-only");
+        assert!(
+            query_oci_blob_claim_holders_db(&mig_db, "acme/app", &leg_b, true).is_empty(),
+            "R6-H1: pre-R7 blob pin must not be claim-readable prior to re-verification"
+        );
+        let unpinned_b = query_oci_blob_claim_holders_db(&mig_db, "acme/app", &leg_b, false);
+        assert_eq!(unpinned_b.len(), 1);
+        assert!(!unpinned_b[0].readable);
+        assert!(is_oci_manifest_pinned(&mig_db, "acme/app", &leg_m), "GC retention preserved");
+
+        // Freshly pin at current restore epoch -> readable == true; restore bumps epoch -> readable == false!
+        for b in [&leg_b, &leg_sig, &leg_anc] {
+            mig_db.run(
+                "INSERT INTO registry_blobs(digest,size,etag,status,created_at) VALUES(?,10,'e','sealed',1)",
+                vec![text(b)],
+            );
+        }
+        mig_db.run(
+            "INSERT INTO registry_manifests(repo,digest,media_type,size,annotations_json,created_at) VALUES('acme/app',?,'application/vnd.oci.image.manifest.v1+json',10,'{}',1)",
+            vec![text(&leg_m)],
+        );
+        mig_db.run(
+            "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/app',?,'blob',?)",
+            vec![text(&leg_m), text(&leg_b)],
+        );
+        mig_db.run(
+            "INSERT INTO registry_manifests(repo,digest,media_type,artifact_type,subject_digest,size,annotations_json,created_at) VALUES('acme/app',?,'application/vnd.oci.image.manifest.v1+json',?,?,10,'{}',1)",
+            vec![
+                text(&leg_ref),
+                text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                text(&leg_m),
+            ],
+        );
+        mig_db.run(
+            "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/app',?,'blob',?)",
+            vec![text(&leg_ref), text(&leg_sig)],
+        );
+        mig_db.run(
+            "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/app',?,'blob',?)",
+            vec![text(&leg_ref), text(&leg_anc)],
+        );
+        pin_oci_claim_with_verified_referrers_db(
+            &mut mig_db,
+            "org-acme",
+            "sr:acme:default:leg",
+            "g1",
+            "acme/app",
+            &leg_m,
+            &[(leg_ref.clone(), leg_sig.clone())],
+            100,
+        )
+        .unwrap();
+        assert!(has_local_oci_claim_pin_db(&mig_db, "sr:acme:default:leg", "g1", "acme/app", &leg_m));
+        assert!(query_oci_blob_claim_holders_db(&mig_db, "acme/app", &leg_b, false)[0].readable);
+        // R6-H3: Ancillary blob in referrer stays retained (`len == 1`) with `readable == false`!
+        let anc_holders = query_oci_blob_claim_holders_db(&mig_db, "acme/app", &leg_anc, false);
+        assert_eq!(anc_holders.len(), 1);
+        assert!(!anc_holders[0].readable, "R6-H3: unverified ancillary blob must be readable=false");
+        // Missing `readable` field on wire JSON defaults to `false` (fail-closed!).
+        let decoded_h: ClaimPinHolder = serde_json::from_str(
+            r#"{"repo":"acme/app","sysroot_id":"sr:acme:default:leg","generation":"g1"}"#,
+        )
+        .unwrap();
+        assert!(!decoded_h.readable);
+
+        // R6-M3: Scoped ListReferrers MUST fail closed with EACCES when generation is None or empty!
+        let scoped_grant = Grant {
+            tenant: "org-acme".into(),
+            ns: "session.s".into(),
+            owner: "owner".into(),
+            scope: RemoteScope {
+                org_id: Some("org:acme".into()),
+                sysroot_id: Some("sr:acme:default:leg".into()),
+                registry_pull: true,
+                registry_repos: vec!["acme/app".into()],
+                ..Default::default()
+            },
+            admin: false,
+            tenant_admin: false,
+            can_read: false,
+            can_write: false,
+            volume_generation: None,
+            fork_destination: None,
+            fork_generation: None,
+            kem_kid_hex: None,
+            dsa_kid_hex: None,
+            ml_dsa_87_pk_b64: None,
+            caller_keys: Vec::new(),
+            allow_public_unencrypted: false,
+            expected_public_root_sha384: None,
+            public_staging_revision: None,
+        };
+        let list_cmd = crate::registry_do::RegistryCommand {
+            grant: scoped_grant,
+            action: crate::registry_do::RegistryAction::ListReferrers {
+                repo: "acme/app".into(),
+                subject_digest: leg_m.clone(),
+                artifact_type: None,
+                n: 20,
+                last: String::new(),
+            },
+        };
+        assert_eq!(
+            crate::registry_do::dispatch_scoped(&mut mig_db, list_cmd.clone(), u64::MAX, 0, None)
+                .unwrap_err(),
+            Errno::EACCES,
+            "R6-M3: missing claim_generation must fail closed on scoped ListReferrers"
+        );
+        assert_eq!(
+            crate::registry_do::dispatch_scoped(&mut mig_db, list_cmd.clone(), u64::MAX, 0, Some(""))
+                .unwrap_err(),
+            Errno::EACCES,
+            "R6-M3: empty claim_generation must fail closed on scoped ListReferrers"
+        );
+        // After restore (`mark_oci_restore_reconcile_pending_db`), `restore_epoch` bumps ->
+        // previously verified pins immediately lose readability (including scoped ListReferrers!).
+        let prev_epoch = current_oci_restore_epoch_db(&mig_db);
+        mark_oci_restore_reconcile_pending_db(&mut mig_db);
+        assert_eq!(current_oci_restore_epoch_db(&mig_db), prev_epoch + 1);
+        assert!(!has_local_oci_claim_pin_db(&mig_db, "sr:acme:default:leg", "g1", "acme/app", &leg_m));
+        assert!(query_oci_manifest_claim_holders_db(&mig_db, "acme/app", &leg_m, true).is_empty());
+        assert!(!query_oci_blob_claim_holders_db(&mig_db, "acme/app", &leg_b, false)[0].readable);
+        let crate::registry_do::RegistryReply::Referrers(post_restore_refs) =
+            crate::registry_do::dispatch_scoped(&mut mig_db, list_cmd, u64::MAX, 0, Some("g1"))
+                .unwrap()
+        else {
+            panic!("expected Referrers reply");
+        };
+        assert!(
+            post_restore_refs.is_empty(),
+            "R6-H1: pre-restore referrer pin must not appear in scoped ListReferrers"
+        );
+
+        // 2. R6-M1: Strict AUTHORITY ack & list response parsing (never drop outbox on `{"ok":true}`).
+        assert_eq!(parse_oci_claim_ack_response(r#"{"ok":true}"#).unwrap_err(), Errno::EIO);
+        assert_eq!(
+            parse_oci_claim_ack_response(r#"{"ok":false,"rejected_signers":[]}"#).unwrap_err(),
+            Errno::EIO
+        );
+        assert_eq!(
+            parse_oci_claim_ack_response(r#"{"ok":true,"rejected_signers":"bad"}"#).unwrap_err(),
+            Errno::EIO
+        );
+        assert_eq!(
+            parse_oci_claim_ack_response(r#"{"ok":true,"rejected_signers":[["sr:1","g1"]]}"#)
+                .unwrap(),
+            vec![("sr:1".to_owned(), "g1".to_owned())]
+        );
+        assert_eq!(
+            parse_oci_claim_backfill_list_response(r#"{"ok":true}"#).unwrap_err(),
+            Errno::EIO
+        );
+        assert_eq!(
+            parse_oci_claim_backfill_list_response(r#"{"backfill":[],"has_more":true}"#)
+                .unwrap_err(),
+            Errno::EIO
+        );
+        assert!(
+            parse_oci_claim_backfill_list_response(r#"{"backfill":[],"has_more":false}"#).is_ok()
+        );
+
+        // 3. R6-H6: Shared inspected-edge work budget bounds dense DAGs (many manifests sharing
+        // few distinct blobs) and multi-manifest reverse blob walks!
+        let mut g_db = init_test_db("org-acme");
+        let idx_root = "b0".repeat(32);
+        g_db.run(
+            "INSERT INTO registry_manifests(repo,digest,media_type,size,annotations_json,created_at) VALUES('acme/dense',?,'application/vnd.oci.image.index.v1+json',10,'{}',1)",
+            vec![text(&idx_root)],
+        );
+        let shared_blobs: Vec<String> = (0..10).map(|j| format!("b2{j:062x}")).collect();
+        for sb in &shared_blobs {
+            g_db.run(
+                "INSERT INTO registry_blobs(digest,size,etag,status,created_at) VALUES(?,1,'e','sealed',1)",
+                vec![text(sb)],
+            );
+        }
+        for i in 0..10 {
+            let child = format!("b1{i:062x}");
+            g_db.run(
+                "INSERT INTO registry_manifests(repo,digest,media_type,size,annotations_json,created_at) VALUES('acme/dense',?,'application/vnd.oci.image.manifest.v1+json',10,'{}',1)",
+                vec![text(&child)],
+            );
+            g_db.run(
+                "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/dense',?,'manifest',?)",
+                vec![text(&idx_root), text(&child)],
+            );
+            for sb in &shared_blobs {
+                g_db.run(
+                    "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/dense',?,'blob',?)",
+                    vec![text(&child), text(sb)],
+                );
+            }
+        }
+        // Only 11 distinct manifests and 10 distinct blobs, but 110 total edges!
+        assert!(
+            collect_oci_manifest_graph_split_db_with_edge_limit(
+                &g_db, "org-acme", "acme/dense", &idx_root, 110
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            collect_oci_manifest_graph_split_db_with_edge_limit(
+                &g_db, "org-acme", "acme/dense", &idx_root, 50
+            )
+            .unwrap_err(),
+            Errno::EINVAL,
+            "R6-H6: dense repeated edges exceeding shared budget must fail with EINVAL"
+        );
+        // Reverse shared budget across multiple referencing manifests:
+        record_oci_claim_unresolved_db(
+            &mut g_db,
+            "sr:acme:default:dense",
+            "gd",
+            "acme/dense",
+            &idx_root,
+            "graph_limit_exceeded",
+            1,
+        );
+        let (_, hit_tight) =
+            blob_unresolved_claim_holders_with_budget(&g_db, "acme/dense", &shared_blobs[0], 5);
+        assert!(hit_tight, "R6-H6: shared reverse budget exhaustion must return limit_hit=true");
+        let (found_hs, hit_wide) =
+            blob_unresolved_claim_holders_with_budget(&g_db, "acme/dense", &shared_blobs[0], 200);
+        assert!(!hit_wide && found_hs.len() == 1 && !found_hs[0].readable);
+        assert!(
+            !blob_used_by_unpinned_manifest_with_budget(&g_db, "acme/dense", &shared_blobs[0], 5),
+            "R6-H6: shared reverse unpinned check must fail closed on tight budget"
+        );
+        // Also verify real `OCI_CLAIM_MAX_GRAPH_EDGES` (65_536) via dense shared-blob graph
+        // (260 manifests × 260 shared blobs = 67_600 edges; 261 < 512 manifests, 260 < 65_536 blobs)!
+        let real_root = "c0".repeat(32);
+        g_db.run("BEGIN", vec![]);
+        g_db.run(
+            "INSERT INTO registry_manifests(repo,digest,media_type,size,annotations_json,created_at) VALUES('acme/realdense',?,'application/vnd.oci.image.index.v1+json',10,'{}',1)",
+            vec![text(&real_root)],
+        );
+        let real_blobs: Vec<String> = (0..260).map(|j| format!("c2{j:062x}")).collect();
+        for i in 0..260 {
+            let child = format!("c1{i:062x}");
+            g_db.run(
+                "INSERT INTO registry_manifests(repo,digest,media_type,size,annotations_json,created_at) VALUES('acme/realdense',?,'application/vnd.oci.image.manifest.v1+json',10,'{}',1)",
+                vec![text(&child)],
+            );
+            g_db.run(
+                "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/realdense',?,'manifest',?)",
+                vec![text(&real_root), text(&child)],
+            );
+            for sb in &real_blobs {
+                g_db.run(
+                    "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/realdense',?,'blob',?)",
+                    vec![text(&child), text(sb)],
+                );
+            }
+        }
+        g_db.run("COMMIT", vec![]);
+        assert_eq!(
+            collect_oci_manifest_graph_db(&g_db, "org-acme", "acme/realdense", &real_root)
+                .unwrap_err(),
+            Errno::EINVAL,
+            "R6-H6: > OCI_CLAIM_MAX_GRAPH_EDGES repeated edges must fail with EINVAL"
+        );
+
+        // 4. R6-H5 + R6-M8: Enforced `expected_public_root_sha384` on epoch-0 -> epoch-1 seal AND
+        // fork destinations, plus live `can_use_public_unencrypted` on BeginReceive/Renew/StageObjects!
+        let mut p_db = init_test_db("org-personal-0");
+        let vol = VolumeId("official-r7-seal".into());
+        let (root_a, nodes_a) = make_plaintext_tree(&vol, b"signed-root-a", None);
+        let (root_b, nodes_b) = make_plaintext_tree(&vol, b"wrong-root-b", None);
+        let root_a_hex = hex(&root_a);
+        let root_b_hex = hex(&root_b);
+        let mut p_grant = Grant {
+            tenant: "org-personal-0".into(),
+            ns: "session.r".into(),
+            owner: "root".into(),
+            scope: RemoteScope::full(),
+            admin: true,
+            tenant_admin: true,
+            can_read: true,
+            can_write: true,
+            volume_generation: None,
+            fork_destination: None,
+            fork_generation: None,
+            kem_kid_hex: None,
+            dsa_kid_hex: None,
+            ml_dsa_87_pk_b64: None,
+            caller_keys: Vec::new(),
+            allow_public_unencrypted: true,
+            expected_public_root_sha384: Some(root_a_hex.clone()),
+            public_staging_revision: Some(1),
+        };
+        rpc(
+            &mut p_db,
+            &p_grant,
+            &vol,
+            Op::InitVolumeMode {
+                mode: VolumeEncryptionMode::PublicUnencrypted,
+                initial_epoch: None,
+            },
+        )
+        .unwrap();
+        // R6-M8: Expired staging (`allow_public_unencrypted = false`) rejects `BeginReceive`!
+        let mut expired_g = p_grant.clone();
+        expired_g.allow_public_unencrypted = false;
+        assert_eq!(
+            rpc(&mut p_db, &expired_g, &vol, Op::BeginReceive {})
+                .unwrap_err()
+                .errno(),
+            Errno::EACCES,
+            "R6-M8: BeginReceive must fail after staging expiry"
+        );
+        // While staged, BeginReceive succeeds; once expired, Renew and StageObjects fail EACCES!
+        let Reply::Attached { head: rcv_h, .. } =
+            rpc(&mut p_db, &p_grant, &vol, Op::BeginReceive {}).unwrap()
+        else {
+            panic!("expected Attached");
+        };
+        let rcv_lease = w::Fence::from(&rcv_h);
+        assert_eq!(
+            rpc(&mut p_db, &expired_g, &vol, Op::Renew { lease: rcv_lease })
+                .unwrap_err()
+                .errno(),
+            Errno::EACCES,
+            "R6-M8: Renew must fail after staging expiry"
+        );
+        assert_eq!(
+            rpc(
+                &mut p_db,
+                &expired_g,
+                &vol,
+                Op::StageObjects {
+                    lease: rcv_lease,
+                    nodes: nodes_b.clone(),
+                    packs: vec![],
+                    blocks: vec![],
+                },
+            )
+            .unwrap_err()
+            .errno(),
+            Errno::EACCES,
+            "R6-M8: StageObjects must fail after staging expiry"
+        );
+        // R6-H5: Grant without `expected_public_root_sha384` fails EACCES (fail-closed!).
+        let mut no_exp_g = p_grant.clone();
+        no_exp_g.expected_public_root_sha384 = None;
+        assert_eq!(
+            rpc(
+                &mut p_db,
+                &no_exp_g,
+                &vol,
+                Op::Receive {
+                    request: w::CommitRequest {
+                        op_id: [0x51; 16],
+                        volume: vol.clone(),
+                        expected_incarnation: rcv_h.incarnation,
+                        expected_fence: rcv_h.fence,
+                        expected_epoch: 0,
+                        new_root: root_a,
+                        put_nodes: nodes_a.clone(),
+                        put_packs: vec![],
+                        put_blocks: vec![],
+                        committed_at: now(),
+                    },
+                    snapshot: None,
+                },
+            )
+            .unwrap_err()
+            .errno(),
+            Errno::EACCES,
+            "R6-H5: missing expected_public_root_sha384 must fail closed"
+        );
+        // R6-H5: Grant for `root_a` rejects sealing `root_b` WITHOUT sealing epoch 1!
+        assert_eq!(
+            rpc(
+                &mut p_db,
+                &p_grant,
+                &vol,
+                Op::Receive {
+                    request: w::CommitRequest {
+                        op_id: [0x52; 16],
+                        volume: vol.clone(),
+                        expected_incarnation: rcv_h.incarnation,
+                        expected_fence: rcv_h.fence,
+                        expected_epoch: 0,
+                        new_root: root_b,
+                        put_nodes: nodes_b,
+                        put_packs: vec![],
+                        put_blocks: vec![],
+                        committed_at: now(),
+                    },
+                    snapshot: None,
+                },
+            )
+            .unwrap_err()
+            .errno(),
+            Errno::EACCES,
+            "R6-H5: mismatched root_b must NOT seal PublicUnencrypted volume"
+        );
+        assert_eq!(head(&p_db, &vol).unwrap_err(), Errno::ENOENT);
+        // Exact signed `root_a` succeeds and seals epoch == 1!
+        let Reply::Receipt(sealed) = rpc(
+            &mut p_db,
+            &p_grant,
+            &vol,
+            Op::Receive {
+                request: w::CommitRequest {
+                    op_id: [0x53; 16],
+                    volume: vol.clone(),
+                    expected_incarnation: rcv_h.incarnation,
+                    expected_fence: rcv_h.fence,
+                    expected_epoch: 0,
+                    new_root: root_a,
+                    put_nodes: nodes_a,
+                    put_packs: vec![],
+                    put_blocks: vec![],
+                    committed_at: now(),
+                },
+                snapshot: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Receipt");
+        };
+        assert_eq!(sealed.head.epoch, 1);
+        assert_eq!(sealed.head.root, root_a);
+        // R6-H5: Fork destination rejects missing OR mismatched `expected_public_root_sha384`!
+        let f_dst = VolumeId("official-r7-fork".into());
+        p_grant.fork_destination = Some(f_dst.0.clone());
+        let fork_op = Op::Fork {
+            request: w::ForkRequest {
+                source_volume: vol.clone(),
+                source_snapshot: None,
+                source_root: root_a,
+                new_volume: f_dst.clone(),
+                ephemeral_if_unmodified: false,
+                created_at: now(),
+            },
+        };
+        assert_eq!(
+            rpc_with_fork_policy(&mut p_db, &p_grant, &vol, fork_op.clone(), true, None, None)
+                .unwrap_err()
+                .errno(),
+            Errno::EACCES
+        );
+        assert_eq!(
+            rpc_with_fork_policy(
+                &mut p_db,
+                &p_grant,
+                &vol,
+                fork_op.clone(),
+                true,
+                Some(&root_b_hex),
+                None,
+            )
+            .unwrap_err()
+            .errno(),
+            Errno::EACCES
+        );
+        assert_eq!(head(&p_db, &f_dst).unwrap_err(), Errno::ENOENT);
+        let Reply::Head(fh) = rpc_with_fork_policy(
+            &mut p_db,
+            &p_grant,
+            &vol,
+            fork_op,
+            true,
+            Some(&root_a_hex),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Head");
+        };
+        assert_eq!(fh.epoch, 1);
+        assert_eq!(fh.root, root_a);
     }
 }
