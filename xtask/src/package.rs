@@ -1,8 +1,9 @@
 use crate::Result;
 use os_image::{
     ABI, CHUNK_SIZE_DEFAULT, Composition, Entry, HOST_ADAPTER, IMAGE_VERSION, Image, Kind, LEVEL,
-    LoaderMeta, Node, PROTOCOL, RELEASE_VERSION, Range, Release, SCHEMA, SIGNING_DOMAIN_IMAGE_V3,
-    SIGNING_DOMAIN_KERNEL_V3, SIGNING_DOMAIN_RELEASE_V3, Trust, chunk_digests, digest, hex,
+    LoaderMeta, Node, PROTOCOL, RELEASE_VERSION, Range, Release, SCHEMA, SIGNING_DOMAIN_IMAGE_V4,
+    SIGNING_DOMAIN_KERNEL_V4, SIGNING_DOMAIN_RELEASE_V4, Trust, chunk_digests, digest, hex,
+    sha384_hex,
 };
 use sha2::{Digest, Sha384};
 use std::{
@@ -376,7 +377,7 @@ fn root_template_with_digests(
         (
             "/etc/os-release",
             0o644,
-            b"NAME=\"OS\"\nID=os\nVERSION_ID=\"2\"\nPRETTY_NAME=\"OS Release v2\"\n",
+            b"NAME=\"OS\"\nID=os\nVERSION_ID=\"3\"\nPRETTY_NAME=\"OS Release v3\"\n",
         ),
     ];
     for &(path, mode, content) in defaults {
@@ -728,6 +729,8 @@ fn build_boot_entries_from_inventory(
     Ok(entries)
 }
 
+/// Assemble a verifiable pure-PQC v4 release bundle with UKI (`os.wasm.uki`) descriptor binding
+/// kernel digest, initramfs digest, default cmdline, and `expected_root_sha384`.
 pub fn boot(
     assets: &Path,
     out: &Path,
@@ -735,6 +738,20 @@ pub fn boot(
     sysext: &[PathBuf],
     confext: &[PathBuf],
     release_seq: Option<u64>,
+) -> Result<String> {
+    boot_with_options(assets, out, name, sysext, confext, release_seq, false)
+}
+
+/// Like [`boot`], optionally configuring an offline recovery UKI default command line and
+/// emitting `recovery-manifest.json` (`--recovery`).
+pub fn boot_with_options(
+    assets: &Path,
+    out: &Path,
+    name: &str,
+    sysext: &[PathBuf],
+    confext: &[PathBuf],
+    release_seq: Option<u64>,
+    recovery: bool,
 ) -> Result<String> {
     no_overlap(assets, out)?;
     let verified = crate::build::verify_build(assets)?;
@@ -779,12 +796,20 @@ pub fn boot(
     let mut root_template_img =
         root_template_with_digests(out, name, &client_kernel_sha384, &initramfs_id)?;
     root_template_img.provenance = p.clone();
+    let root_template_id = write_image(out, &root_template_img)?;
     let mut base = installed(assets, out, name)?;
     base.provenance = p.clone();
-    let kernel_desc = abi::boot::default_kernel_descriptor_with_digests(
+    let default_cmdline = if recovery {
+        "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1"
+    } else {
+        "root=cowfs:UUID=auto rw rootflags=subvol=@ init=/usr/bin/init"
+    };
+    let kernel_desc = abi::boot::default_uki_descriptor(
         "3.0.0-os",
         &client_kernel_sha384,
         &initramfs_id,
+        Some(default_cmdline),
+        Some(&root_template_id),
     );
     let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
     let kernel_descriptor_sha384 = digest(&kernel_bytes);
@@ -813,7 +838,7 @@ pub fn boot(
         initramfs_descriptor_sha384,
         boot: write_image(out, &boot)?,
         initramfs: initramfs_id,
-        root_template: write_image(out, &root_template_img)?,
+        root_template: root_template_id.clone(),
         base: write_image(out, &base)?,
         sysext: vec![],
         confext: vec![],
@@ -864,6 +889,19 @@ pub fn boot(
     )?;
     immutable(&out.join(format!("releases/{id}/manifest.json")), &bytes)?;
     replace(&out.join("release.json"), &bytes)?;
+    if recovery {
+        let rec_meta = serde_json::to_vec_pretty(&serde_json::json!({
+            "format": "os.recovery-manifest",
+            "version": RELEASE_VERSION,
+            "release_id": id,
+            "name": name,
+            "uki_kind": abi::boot::KERNEL_KIND_UKI,
+            "default_cmdline": default_cmdline,
+            "expected_root_sha384": root_template_id,
+            "offline_only": true,
+        }))?;
+        replace(&out.join("recovery-manifest.json"), &rec_meta)?;
+    }
     // No activation here. The authority must independently verify and approve this release.
     verify(out, None)?;
     Ok(id)
@@ -954,6 +992,25 @@ fn check_contents(root: &Path, image: &Image) -> Result<()> {
     Ok(())
 }
 pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
+    verify_at(bundle, trust, None)
+}
+
+/// Verify a pure-PQC v4 release bundle using mandatory dual `ML-DSA-87` + `SLH-DSA-SHA2-256s`
+/// signatures (`os.release.v4`, `os.kernel.v4`, `os.image.v4`). When `now` is `Some(ts)`,
+/// embedded [`os_image::SignedColdRootDelegationV4`] entries in `trust.delegations` are also
+/// evaluated at Unix timestamp `ts`.
+pub fn verify_at(bundle: &Path, trust: Option<&Trust>, now: Option<u64>) -> Result<String> {
+    let verify_sig = |t: &Trust, domain: &str, data: &[u8], sig: &[u8]| -> Result<()> {
+        match now {
+            Some(ts) => {
+                t.verify_dual_at(domain, data, sig, ts)?;
+            }
+            None => {
+                t.verify_dual(domain, data, sig)?;
+            }
+        }
+        Ok(())
+    };
     let bytes = read_regular(&bundle.join("release.json"))?;
     let release = Release::parse(&bytes)?;
     let id = digest(&bytes);
@@ -961,8 +1018,9 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
         return Err("release projection mismatch".into());
     }
     if let Some(trust) = trust {
-        trust.verify(
-            SIGNING_DOMAIN_RELEASE_V3,
+        verify_sig(
+            trust,
+            SIGNING_DOMAIN_RELEASE_V4,
             &bytes,
             &read_regular(&bundle.join(format!("releases/{id}/signature.json")))?,
         )?;
@@ -972,17 +1030,25 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
     let kernel_bytes = read_regular(&kernel_path)?;
     let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_bytes)
         .map_err(|e| format!("invalid kernel descriptor: {e}"))?;
-    if kernel_desc.kind != "os.wasm.kernel" || kernel_desc.architecture != "wasm32" {
+    if !kernel_desc.is_bootable_kernel() || kernel_desc.architecture != "wasm32" {
         return Err("kernel descriptor kind/architecture mismatch".into());
     }
+    kernel_desc
+        .validate_uki_binding(
+            &release.loader.client_kernel_sha384,
+            &release.initramfs,
+            Some(&release.root_template),
+        )
+        .map_err(|e| format!("UKI binding validation failed: {e}"))?;
     release.verify_kernel_descriptor_binding(
         &kernel_bytes,
         &kernel_desc.sha384,
         kernel_desc.initramfs_sha384.as_deref(),
     )?;
     if let Some(trust) = trust {
-        trust.verify(
-            SIGNING_DOMAIN_KERNEL_V3,
+        verify_sig(
+            trust,
+            SIGNING_DOMAIN_KERNEL_V4,
             &kernel_bytes,
             &read_regular(&bundle.join(format!("releases/{id}/kernel.sig")))?,
         )?;
@@ -998,8 +1064,9 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
         &initramfs_desc.sha384,
     )?;
     if let Some(trust) = trust {
-        trust.verify(
-            SIGNING_DOMAIN_KERNEL_V3,
+        verify_sig(
+            trust,
+            SIGNING_DOMAIN_KERNEL_V4,
             &initramfs_desc_bytes,
             &read_regular(&bundle.join(format!("releases/{id}/initramfs.sig")))?,
         )?;
@@ -1011,8 +1078,9 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
             return Err("image digest mismatch".into());
         }
         if let Some(trust) = trust {
-            trust.verify(
-                SIGNING_DOMAIN_IMAGE_V3,
+            verify_sig(
+                trust,
+                SIGNING_DOMAIN_IMAGE_V4,
                 &bytes,
                 &read_regular(&bundle.join(format!("images/{hash}.sig")))?,
             )?;
@@ -1065,6 +1133,140 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
         }
     }
     Ok(id)
+}
+
+fn ct_eq_hex(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Stage a self-contained, dual-signed v4 offline recovery media bundle alongside its pinned
+/// external `trust.json` and `OS_IMAGE_TRUST_SHA384` anchor file.
+///
+/// Checks `expected_trust_sha384` in constant time BEFORE parsing `trust_path` JSON, verifies the
+/// source bundle with mandatory dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` signatures (`verify_at`),
+/// copies only verified files into `out/bundle` (never copying an untrusted in-bundle
+/// `publisher.json` as the anchor), writes `out/trust.json`, `out/OS_IMAGE_TRUST_SHA384`, and
+/// `out/recovery-bundle.json`, and re-verifies the staged bundle offline.
+pub fn stage_recovery_media(
+    bundle: &Path,
+    trust_path: &Path,
+    out: &Path,
+    expected_trust_sha384: Option<&str>,
+    now: Option<u64>,
+) -> Result<(String, String)> {
+    let trust_bytes = read_regular(trust_path)?;
+    let trust_sha384 = sha384_hex(&trust_bytes);
+    if let Some(pin) = expected_trust_sha384 {
+        os_image::unhex::<48>(pin)?;
+        if !ct_eq_hex(&trust_sha384, pin) {
+            return Err(format!(
+                "OS_IMAGE_TRUST_SHA384 mismatch: expected {pin}, got {trust_sha384}"
+            )
+            .into());
+        }
+    }
+    let trust = Trust::parse(&trust_bytes)?;
+    let id = verify_at(bundle, Some(&trust), now)?;
+
+    let staged_bundle = out.join("bundle");
+    fs::create_dir_all(&staged_bundle)?;
+
+    let release_bytes = read_regular(&bundle.join("release.json"))?;
+    let release = Release::parse(&release_bytes)?;
+    replace(&staged_bundle.join("release.json"), &release_bytes)?;
+    for rel_file in [
+        "manifest.json",
+        "signature.json",
+        "kernel.json",
+        "kernel.sig",
+        "initramfs.json",
+        "initramfs.sig",
+    ] {
+        let rel = format!("releases/{id}/{rel_file}");
+        replace(&staged_bundle.join(&rel), &read_regular(&bundle.join(&rel))?)?;
+    }
+    let mut copied_blobs: BTreeSet<String> = BTreeSet::new();
+    for hash in release.images() {
+        let img_rel = format!("images/{hash}.json");
+        let sig_rel = format!("images/{hash}.sig");
+        let img_bytes = read_regular(&bundle.join(&img_rel))?;
+        let sig_bytes = read_regular(&bundle.join(&sig_rel))?;
+        replace(&staged_bundle.join(&img_rel), &img_bytes)?;
+        replace(&staged_bundle.join(&sig_rel), &sig_bytes)?;
+        let img = Image::parse(&img_bytes)?;
+        for entry in &img.entries {
+            if let Node::File { sha384, .. } = &entry.node {
+                if copied_blobs.insert(sha384.clone()) {
+                    let blob_rel = format!("blobs/{sha384}");
+                    replace(
+                        &staged_bundle.join(&blob_rel),
+                        &read_regular(&bundle.join(&blob_rel))?,
+                    )?;
+                }
+                if img.kind == Kind::Boot {
+                    let asset_rel = format!("releases/{id}/assets{}", entry.path);
+                    replace(
+                        &staged_bundle.join(&asset_rel),
+                        &read_regular(&bundle.join(&asset_rel))?,
+                    )?;
+                }
+            }
+        }
+    }
+    let rotations_src = bundle.join("trust-rotations.json");
+    if rotations_src.exists() {
+        let rot_bytes = read_regular(&rotations_src)?;
+        os_image::parse_trust_rotations(&rot_bytes)?;
+        replace(&staged_bundle.join("trust-rotations.json"), &rot_bytes)?;
+    }
+    let rec_src = bundle.join("recovery-manifest.json");
+    if rec_src.exists() {
+        replace(&staged_bundle.join("recovery-manifest.json"), &read_regular(&rec_src)?)?;
+    }
+    replace(&out.join("trust.json"), &trust_bytes)?;
+    replace(
+        &out.join("OS_IMAGE_TRUST_SHA384"),
+        format!("{trust_sha384}\n").as_bytes(),
+    )?;
+    let kernel_desc = abi::boot::parse_kernel_descriptor(&read_regular(
+        &staged_bundle.join(format!("releases/{id}/kernel.json")),
+    )?)
+    .map_err(|e| format!("invalid UKI kernel descriptor: {e}"))?;
+    let meta = serde_json::to_vec_pretty(&serde_json::json!({
+        "format": "os.recovery-media",
+        "version": RELEASE_VERSION,
+        "release_id": id,
+        "release_name": release.name,
+        "release_seq": release.release_seq,
+        "trust_file": "trust.json",
+        "trust_sha384": trust_sha384,
+        "uki_kind": kernel_desc.kind,
+        "default_cmdline": kernel_desc.default_cmdline,
+        "expected_root_sha384": kernel_desc.expected_root_sha384,
+        "dual_signature_required": true,
+        "domains": [
+            SIGNING_DOMAIN_RELEASE_V4,
+            SIGNING_DOMAIN_IMAGE_V4,
+            SIGNING_DOMAIN_KERNEL_V4,
+        ],
+    }))?;
+    replace(&out.join("recovery-bundle.json"), &meta)?;
+
+    // Re-verify the staged offline recovery bundle against its pinned external trust.json.
+    let reverified = verify_at(&staged_bundle, Some(&trust), now)?;
+    if reverified != id {
+        return Err("staged recovery release_id mismatch".into());
+    }
+    Ok((id, trust_sha384))
 }
 
 #[cfg(test)]
@@ -1227,6 +1429,10 @@ mod tests {
             (0, 0, 0o600)
         );
         assert!(!read_blob(crypttab_entry).is_empty());
+
+        let os_release = find("/etc/os-release");
+        assert_eq!((os_release.uid, os_release.gid, os_release.mode), (0, 0, 0o644));
+        assert!(read_blob(os_release).contains("VERSION_ID=\"3\""));
 
         let _ = fs::remove_dir_all(&dir);
     }

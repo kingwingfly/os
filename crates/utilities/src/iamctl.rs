@@ -4,7 +4,7 @@
 //! Communicates with the kernel-mediated `/dev/cloud-ctl` device (`CLOUD_CTL_IOCTL`),
 //! inheriting the calling process's real `ServiceAuth v2` credential.
 use crate::sysrootctl::{
-    OCI_PHASE3_MSG, cloud_path, format_cloud_ctl_open_error, storage_class_label, url_encode_param,
+    cloud_path, format_cloud_ctl_open_error, storage_class_label, url_encode_param,
     validate_segment,
 };
 use abi::sysroot::{
@@ -70,9 +70,16 @@ Usage:
   iamctl join-request approve <ORG> <REQ_ID> [--role <ROLE>] [--json]
   iamctl join-request deny <ORG> <REQ_ID> [--json]
   iamctl claim list [<ORG> <NS>] [--json]
-  iamctl claim create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs> [--name <DISPLAY>] [--label K=V]... [--json]
+  iamctl claim create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--catalog-id <ID>] [--image-ref <REF>] [--name <DISPLAY>] [--label K=V]... [--json]
   iamctl claim clone <ORG> <NS> <SLUG> <TARGET_SLUG> [--target-ns <NS>] [--snapshot <SNAP>] [--name <DISPLAY>] [--json]
   iamctl claim delete <ORG> <NS> <SLUG> [--json]
+  iamctl catalog list [--scope official_public|private|org] [--kind rootfs|boot|sysext|confext|home] [--org <ORG>] [--include-revoked] [--json]
+  iamctl catalog get <ID> [--json]
+  iamctl catalog claim <ID> <ORG> <NS> <SLUG> [--name <DISPLAY>] [--bootable] [--label K=V]... [--json]
+  iamctl catalog delete <ID> [--json]
+  iamctl delegation list [--include-revoked] [--json]
+  iamctl delegation add [--trust <TRUST_JSON>] [--delegation <DELEGATION_JSON>] [--json]
+  iamctl delegation revoke <ID> [--bump-min-seq] [--json]
   iamctl publisher-key list <ORG> [--json]
   iamctl publisher-key generate-offline <ORG> <SLUG> --out <PATH> [--id <KEY_ID>] [--json]
   iamctl publisher-key register-offline <ORG> <SLUG> --dsa-pk <B64|PATH> --slh-pk <B64|PATH> [--id <KEY_ID>] [--version <N>] [--json]
@@ -205,6 +212,8 @@ fn dispatch(args: &[String], as_json: bool) -> Result<(), String> {
         "invite-link" => cmd_invite_link(&args[1..], as_json),
         "join-request" => cmd_join_request(&args[1..], as_json),
         "claim" => cmd_claim(&args[1..], as_json),
+        "catalog" => cmd_catalog(&args[1..], as_json),
+        "delegation" => cmd_delegation(&args[1..], as_json),
         "publisher-key" => cmd_publisher_key(&args[1..], as_json),
         "dek" => cmd_dek(&args[1..], as_json),
         other => Err(format!("unknown subcommand '{other}'\n{USAGE}")),
@@ -2713,23 +2722,36 @@ fn cmd_claim(args: &[String], as_json: bool) -> Result<(), String> {
         Some("create") => {
             let (Some(org), Some(ns), Some(slug)) = (args.get(1), args.get(2), args.get(3)) else {
                 return Err(
-                    "usage: iamctl claim create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs> [--name <DISPLAY>] [--label K=V]..."
+                    "usage: iamctl claim create <ORG> <NS> <SLUG> --backing <cowfs|cloudfs|oci> [--catalog-id <ID>] [--image-ref <REF>] [--name <DISPLAY>] [--label K=V]..."
                         .into(),
                 );
             };
             validate_segment(slug)?;
             let mut backing: Option<SysrootBacking> = None;
+            let mut catalog_id: Option<String> = None;
+            let mut image_ref: Option<String> = None;
             let mut display_name = String::new();
             let mut labels: BTreeMap<String, String> = BTreeMap::new();
             let mut i = 4;
             while i < args.len() {
                 match args[i].as_str() {
                     "--backing" => {
-                        let raw = args.get(i + 1).ok_or("--backing requires cowfs or cloudfs")?;
-                        backing = Some(
-                            SysrootBacking::parse(raw)
-                                .ok_or_else(|| format!("invalid --backing '{raw}' (expected cowfs|cloudfs)"))?,
-                        );
+                        let raw = args
+                            .get(i + 1)
+                            .ok_or("--backing requires cowfs, cloudfs, or oci")?;
+                        backing = Some(SysrootBacking::parse(raw).ok_or_else(|| {
+                            format!("invalid --backing '{raw}' (expected cowfs|cloudfs|oci)")
+                        })?);
+                        i += 2;
+                    }
+                    "--catalog-id" => {
+                        catalog_id =
+                            Some(args.get(i + 1).ok_or("--catalog-id requires a value")?.clone());
+                        i += 2;
+                    }
+                    "--image-ref" | "--image" => {
+                        image_ref =
+                            Some(args.get(i + 1).ok_or("--image-ref requires a value")?.clone());
                         i += 2;
                     }
                     "--name" => {
@@ -2747,20 +2769,33 @@ fn cmd_claim(args: &[String], as_json: bool) -> Result<(), String> {
                     other => return Err(format!("unknown option '{other}'")),
                 }
             }
-            let backing = backing.ok_or("missing required --backing <cowfs|cloudfs>")?;
-            if backing == SysrootBacking::Oci {
-                return Err(OCI_PHASE3_MSG.into());
+            let backing = backing.ok_or("missing required --backing <cowfs|cloudfs|oci>")?;
+            if backing == SysrootBacking::Oci && catalog_id.is_none() && image_ref.is_none() {
+                return Err(
+                    "--backing oci requires --catalog-id <ID> or --image-ref <REF> referencing a verified dual-signed catalog entry"
+                        .into(),
+                );
+            }
+            if backing != SysrootBacking::Oci && catalog_id.is_some() {
+                return Err("--catalog-id is only valid with --backing oci".into());
+            }
+            let mut payload = json!({
+                "slug": slug,
+                "display_name": display_name,
+                "backing": backing,
+                "labels": labels,
+                "bootable": false,
+            });
+            if let Some(cid) = catalog_id {
+                payload["catalog_id"] = json!(cid);
+            }
+            if let Some(img) = image_ref {
+                payload["image_ref"] = json!(img);
             }
             let body = check_status(cloud_api(
                 "POST",
                 &cloud_path(&["orgs", org, "namespaces", ns, "sysroots"])?,
-                Some(json!({
-                    "slug": slug,
-                    "display_name": display_name,
-                    "backing": backing,
-                    "labels": labels,
-                    "bootable": false,
-                })),
+                Some(payload),
             )?)?;
             if as_json {
                 print_json(&body)
@@ -2856,6 +2891,328 @@ fn cmd_claim(args: &[String], as_json: bool) -> Result<(), String> {
             }
         }
         _ => Err("usage: iamctl claim <list|create|clone|delete> ...".into()),
+    }
+}
+
+fn cmd_catalog(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let mut scope: Option<String> = None;
+            let mut kind: Option<String> = None;
+            let mut org: Option<String> = None;
+            let mut include_revoked = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--scope" => {
+                        let raw = args.get(i + 1).ok_or("--scope requires a value")?;
+                        if !matches!(raw.as_str(), "official_public" | "private" | "org") {
+                            return Err(format!(
+                                "disallowed catalog scope '{raw}' (only official_public, private, org are permitted; 3rd-party public images are disabled)"
+                            ));
+                        }
+                        scope = Some(raw.clone());
+                        i += 2;
+                    }
+                    "--kind" => {
+                        let raw = args.get(i + 1).ok_or("--kind requires a value")?;
+                        if !matches!(raw.as_str(), "rootfs" | "boot" | "sysext" | "confext" | "home")
+                        {
+                            return Err(format!(
+                                "invalid --kind '{raw}' (expected rootfs|boot|sysext|confext|home)"
+                            ));
+                        }
+                        kind = Some(raw.clone());
+                        i += 2;
+                    }
+                    "--org" => {
+                        let raw = args.get(i + 1).ok_or("--org requires a value")?;
+                        validate_segment(raw)?;
+                        org = Some(raw.clone());
+                        i += 2;
+                    }
+                    "--include-revoked" => {
+                        include_revoked = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut q = Vec::new();
+            if let Some(ref s) = scope {
+                q.push(format!("scope={s}"));
+            }
+            if let Some(ref k) = kind {
+                q.push(format!("kind={k}"));
+            }
+            if let Some(ref o) = org {
+                q.push(format!("org={}", url_encode_param(o)));
+            }
+            if include_revoked {
+                q.push("include_revoked=1".into());
+            }
+            let path = if q.is_empty() {
+                "/api/cloud/catalog".to_owned()
+            } else {
+                format!("/api/cloud/catalog?{}", q.join("&"))
+            };
+            let body = check_status(cloud_api("GET", &path, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!("{:<36} {:<16} {:<8} {:<18} ROOT", "ID", "SCOPE", "KIND", "ENCRYPTION");
+            for it in body["items"].as_array().into_iter().flatten() {
+                let root = it["root_digest_sha384"].as_str().unwrap_or("");
+                let short_root = if root.len() >= 16 { &root[..16] } else { root };
+                let rev = if matches!(it.get("revoked_at"), Some(v) if !v.is_null()) {
+                    " [revoked]"
+                } else {
+                    ""
+                };
+                println!(
+                    "{:<36} {:<16} {:<8} {:<18} {}{}",
+                    it["id"].as_str().unwrap_or(""),
+                    it["scope"].as_str().unwrap_or(""),
+                    it["kind"].as_str().unwrap_or(""),
+                    it["encryption_mode"].as_str().unwrap_or(""),
+                    short_root,
+                    rev,
+                );
+            }
+            Ok(())
+        }
+        Some("get") => {
+            let id = args.get(1).ok_or("usage: iamctl catalog get <ID>")?;
+            let body = check_status(cloud_api("GET", &cloud_path(&["catalog", id])?, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            let it = &body["item"];
+            println!(
+                "id={} scope={} kind={} key={} epoch={} enc={} root={}",
+                it["id"].as_str().unwrap_or(""),
+                it["scope"].as_str().unwrap_or(""),
+                it["kind"].as_str().unwrap_or(""),
+                it["publisher_key_id"].as_str().unwrap_or(""),
+                it["key_epoch"].as_u64().unwrap_or(0),
+                it["encryption_mode"].as_str().unwrap_or(""),
+                it["root_digest_sha384"].as_str().unwrap_or(""),
+            );
+            Ok(())
+        }
+        Some("claim") => {
+            let (Some(id), Some(org), Some(ns), Some(slug)) =
+                (args.get(1), args.get(2), args.get(3), args.get(4))
+            else {
+                return Err(
+                    "usage: iamctl catalog claim <ID> <ORG> <NS> <SLUG> [--name <DISPLAY>] [--bootable] [--label K=V]..."
+                        .into(),
+                );
+            };
+            validate_segment(org)?;
+            validate_segment(ns)?;
+            validate_segment(slug)?;
+            let mut display_name = String::new();
+            let mut bootable = false;
+            let mut labels: BTreeMap<String, String> = BTreeMap::new();
+            let mut i = 5;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--name" => {
+                        display_name = args.get(i + 1).ok_or("--name requires a value")?.clone();
+                        i += 2;
+                    }
+                    "--bootable" => {
+                        bootable = true;
+                        i += 1;
+                    }
+                    "--label" => {
+                        let pair = args.get(i + 1).ok_or("--label requires KEY=VALUE")?;
+                        let (k, v) = pair
+                            .split_once('=')
+                            .ok_or("--label must be formatted as KEY=VALUE")?;
+                        labels.insert(k.to_owned(), v.to_owned());
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                &cloud_path(&["catalog", id, "claim"])?,
+                Some(json!({
+                    "org": org,
+                    "namespace": ns,
+                    "slug": slug,
+                    "display_name": display_name,
+                    "labels": labels,
+                    "bootable": bootable,
+                })),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "claimed catalog {id} as {org}/{ns}/{slug} id={}",
+                body["sysroot"]["id"].as_str().unwrap_or("")
+            );
+            Ok(())
+        }
+        Some("delete") => {
+            let id = args.get(1).ok_or("usage: iamctl catalog delete <ID>")?;
+            let body = check_status(cloud_api("DELETE", &cloud_path(&["catalog", id])?, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "revoked catalog entry {} at {}",
+                body["revoked"].as_str().unwrap_or(id),
+                body["revoked_at"].as_u64().unwrap_or(0)
+            );
+            Ok(())
+        }
+        _ => Err(
+            "usage: iamctl catalog <list|get|claim|delete> ... (run with sudo for 0600 /dev/cloud-ctl)"
+                .into(),
+        ),
+    }
+}
+
+fn cmd_delegation(args: &[String], as_json: bool) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("list") => {
+            let mut include_revoked = false;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--include-revoked" => {
+                        include_revoked = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let path = if include_revoked {
+                "/api/cloud/trust/delegations?include_revoked=1"
+            } else {
+                "/api/cloud/trust/delegations"
+            };
+            let body = check_status(cloud_api("GET", path, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "trust_sha384={} min_revocation_seq={}",
+                body["trust_sha384"].as_str().unwrap_or("(unset)"),
+                body["min_delegation_revocation_seq"].as_u64().unwrap_or(0)
+            );
+            for d in body["delegations"].as_array().into_iter().flatten() {
+                let rev = if matches!(d.get("revoked_at"), Some(v) if !v.is_null()) {
+                    " [revoked]"
+                } else {
+                    ""
+                };
+                println!(
+                    "  {} key={} epoch={} seq={} valid={}..{}{}",
+                    d["delegation_id"].as_str().unwrap_or(""),
+                    d["publisher_key_id"].as_str().unwrap_or(""),
+                    d["key_epoch"].as_u64().unwrap_or(0),
+                    d["revocation_seq"].as_u64().unwrap_or(0),
+                    d["not_before"].as_u64().unwrap_or(0),
+                    d["expires_at"].as_u64().unwrap_or(0),
+                    rev,
+                );
+            }
+            Ok(())
+        }
+        Some("add") => {
+            let mut trust_file: Option<String> = None;
+            let mut delegation_file: Option<String> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--trust" => {
+                        trust_file =
+                            Some(args.get(i + 1).ok_or("--trust requires a file path")?.clone());
+                        i += 2;
+                    }
+                    "--delegation" => {
+                        delegation_file = Some(
+                            args.get(i + 1)
+                                .ok_or("--delegation requires a file path")?
+                                .clone(),
+                        );
+                        i += 2;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            if trust_file.is_none() && delegation_file.is_none() {
+                return Err(
+                    "usage: iamctl delegation add [--trust <TRUST_JSON>] [--delegation <DELEGATION_JSON>]"
+                        .into(),
+                );
+            }
+            let mut payload = serde_json::Map::new();
+            if let Some(tf) = trust_file {
+                let raw = std::fs::read_to_string(&tf)
+                    .map_err(|e| format!("cannot read trust file '{tf}': {e}"))?;
+                payload.insert("trust_json".into(), json!(raw));
+            }
+            if let Some(df) = delegation_file {
+                let raw = std::fs::read_to_string(&df)
+                    .map_err(|e| format!("cannot read delegation file '{df}': {e}"))?;
+                payload.insert("delegation_json".into(), json!(raw));
+            }
+            let body = check_status(cloud_api(
+                "POST",
+                "/api/cloud/trust/delegations",
+                Some(Value::Object(payload)),
+            )?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "registered cold-root delegation (trust_sha384={} min_seq={})",
+                body["trust_sha384"].as_str().unwrap_or(""),
+                body["min_delegation_revocation_seq"].as_u64().unwrap_or(0),
+            );
+            Ok(())
+        }
+        Some("revoke") => {
+            let id = args
+                .get(1)
+                .ok_or("usage: iamctl delegation revoke <ID> [--bump-min-seq]")?;
+            let mut bump = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--bump-min-seq" => {
+                        bump = true;
+                        i += 1;
+                    }
+                    other => return Err(format!("unknown option '{other}'")),
+                }
+            }
+            let mut path = cloud_path(&["trust", "delegations", id])?;
+            if bump {
+                path.push_str("?bump_min_seq=1");
+            }
+            let body = check_status(cloud_api("DELETE", &path, None)?)?;
+            if as_json {
+                return print_json(&body);
+            }
+            println!(
+                "revoked delegation {} (min_seq={})",
+                body["revoked"].as_str().unwrap_or(id),
+                body["min_delegation_revocation_seq"].as_u64().unwrap_or(0),
+            );
+            Ok(())
+        }
+        _ => Err(
+            "usage: iamctl delegation <list|add|revoke> ... (requires root sudo over 0600 /dev/cloud-ctl)"
+                .into(),
+        ),
     }
 }
 
@@ -4453,9 +4810,9 @@ mod tests {
                 assert_eq!(run(&s(&["join-request", "approve", "acme", "jr-1", "--role", "member"])), 0);
                 assert_eq!(run(&s(&["join-request", "deny", "acme", "jr-2"])), 0);
 
-                // Reject `oci` claim before issuing any HTTP request.
+                // Reject `oci` claim missing `--catalog-id` / `--image-ref` before issuing any HTTP request.
                 let err = dispatch(&s(&["claim", "create", "acme", "prod", "img", "--backing", "oci"]), false).unwrap_err();
-                assert!(err.contains("Phase 3"));
+                assert!(err.contains("--catalog-id"), "unexpected error: {err}");
 
                 assert_eq!(run(&s(&["claim", "create", "acme", "prod", "nfs", "--backing", "cloudfs"])), 0);
                 assert_eq!(run(&s(&["claim", "clone", "acme", "prod", "vol", "clone", "--snapshot", "s1"])), 0);
@@ -4592,5 +4949,130 @@ mod tests {
             let _ = std::fs::remove_file(p);
         }
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn phase3_oci_claim_catalog_and_delegation_subcommands() {
+        // OCI claim requires --catalog-id or --image-ref.
+        assert_ne!(
+            run(&s(&["claim", "create", "acme", "prod", "img", "--backing", "oci"])),
+            0
+        );
+        // 3rd-party public scope rejected on catalog list.
+        assert_ne!(run(&s(&["catalog", "list", "--scope", "public"])), 0);
+
+        let dir = std::env::temp_dir().join(format!("iamctl-p3-del-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let del_file = dir.join("del.json");
+        std::fs::write(&del_file, r#"{"delegation":{},"signature":{}}"#).unwrap();
+
+        let calls = with_mock(
+            vec![
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({
+                        "sysroot": {
+                            "id": "sr-oci-1",
+                            "storage_class": "os-cowfs-ddi-public",
+                            "claim_generation": 1
+                        }
+                    }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "items": [] }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "item": { "id": "ddi:acme:app:1.0.0", "scope": "org", "kind": "rootfs" } }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "sysroot": { "id": "sr-claimed-1" } }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "revoked": "ddi:acme:app:1.0.0", "revoked_at": 1700000001 }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "delegations": [], "min_delegation_revocation_seq": 1 }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 201,
+                    body: json!({ "trust_sha384": "aa", "min_delegation_revocation_seq": 1 }),
+                }),
+                Ok(CloudApiIoctlResp {
+                    status: 200,
+                    body: json!({ "revoked": "del-1", "min_delegation_revocation_seq": 2 }),
+                }),
+            ],
+            || {
+                assert_eq!(
+                    run(&s(&[
+                        "claim",
+                        "create",
+                        "acme",
+                        "prod",
+                        "img",
+                        "--backing",
+                        "oci",
+                        "--catalog-id",
+                        "ddi:official_public:base:1.0.0",
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&["catalog", "list", "--scope", "official_public", "--kind", "rootfs"])),
+                    0
+                );
+                assert_eq!(run(&s(&["catalog", "get", "ddi:acme:app:1.0.0"])), 0);
+                assert_eq!(
+                    run(&s(&[
+                        "catalog",
+                        "claim",
+                        "ddi:acme:app:1.0.0",
+                        "acme",
+                        "prod",
+                        "app-sr",
+                        "--bootable",
+                    ])),
+                    0
+                );
+                assert_eq!(run(&s(&["catalog", "delete", "ddi:acme:app:1.0.0"])), 0);
+                assert_eq!(run(&s(&["delegation", "list", "--include-revoked"])), 0);
+                assert_eq!(
+                    run(&s(&[
+                        "delegation",
+                        "add",
+                        "--delegation",
+                        del_file.to_str().unwrap(),
+                    ])),
+                    0
+                );
+                assert_eq!(
+                    run(&s(&["delegation", "revoke", "del-1", "--bump-min-seq"])),
+                    0
+                );
+            },
+        );
+        assert_eq!(calls.len(), 8);
+        assert_eq!(calls[0].body.as_ref().unwrap()["backing"], json!("oci"));
+        assert_eq!(
+            calls[0].body.as_ref().unwrap()["catalog_id"],
+            json!("ddi:official_public:base:1.0.0")
+        );
+        assert_eq!(
+            calls[1].path,
+            "/api/cloud/catalog?scope=official_public&kind=rootfs"
+        );
+        assert_eq!(calls[3].method, "POST");
+        assert!(calls[3].path.ends_with("/claim"));
+        assert_eq!(calls[4].method, "DELETE");
+        assert_eq!(calls[5].path, "/api/cloud/trust/delegations?include_revoked=1");
+        assert_eq!(calls[6].method, "POST");
+        assert_eq!(calls[6].path, "/api/cloud/trust/delegations");
+        assert_eq!(calls[7].path, "/api/cloud/trust/delegations/del-1?bump_min_seq=1");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

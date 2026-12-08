@@ -11,7 +11,9 @@ use abi::registry::{
     CowfsOciPullResp, CowfsOciPushReq, CowfsOciPushResp,
 };
 use os_oci::{
-    COWFS_PACK_LAYER_MEDIA_TYPE, OCI_IMAGE_INDEX_MEDIA_TYPE, OciDescriptor, OciImageIndex,
+    COWFS_PACK_LAYER_MEDIA_TYPE, OCI_EMPTY_CONFIG_MEDIA_TYPE, OCI_EMPTY_JSON_BYTES,
+    OCI_EMPTY_JSON_DIGEST, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+    OS_SIGNATURE_ARTIFACT_TYPE_V3, OS_SIGNATURE_ARTIFACT_TYPE_V4, OciDescriptor, OciImageIndex,
     OciImageManifest, OciTokenResponse, parse_sha256_digest,
 };
 use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
@@ -23,8 +25,11 @@ use os_cowfs::{
     push_cowfs_snapshot, verify_pqc_referrers, verify_volume, verify_volume_strict,
 };
 use os_image::{
-    SIGNING_DOMAIN_OCI_ARTIFACT_V3, Trust, mldsa87_public_key_from_seed, sign_mldsa87,
+    DualSignatureV4, SIGNING_DOMAIN_OCI_ARTIFACT_V4, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust,
+    mldsa87_public_key_from_seed, sign_dual_v4, sign_mldsa87, slh_dsa_keygen,
+    slh_dsa_public_key_from_secret,
 };
+use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -441,13 +446,82 @@ impl OciTransport for RegTransport {
     }
 }
 
+struct TestDrbg {
+    seed: [u8; 32],
+    counter: u64,
+    buf: [u8; 48],
+    pos: usize,
+}
+
+impl TestDrbg {
+    fn new(seed: [u8; 32]) -> Self {
+        Self {
+            seed,
+            counter: 0,
+            buf: [0u8; 48],
+            pos: 48,
+        }
+    }
+
+    fn refill(&mut self) {
+        let mut input = Vec::with_capacity(64);
+        input.extend_from_slice(b"os-cowfs-oci-test-drbg-v4");
+        input.extend_from_slice(&self.seed);
+        input.extend_from_slice(&self.counter.to_be_bytes());
+        self.counter += 1;
+        self.buf = *cowtree::sha384(&input);
+        self.pos = 0;
+    }
+}
+
+impl TryRng for TestDrbg {
+    type Error = Infallible;
+
+    fn try_next_u32(&mut self) -> std::result::Result<u32, Self::Error> {
+        let mut b = [0u8; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn try_next_u64(&mut self) -> std::result::Result<u64, Self::Error> {
+        let mut b = [0u8; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> std::result::Result<(), Self::Error> {
+        let mut off = 0;
+        while off < dst.len() {
+            if self.pos >= self.buf.len() {
+                self.refill();
+            }
+            let take = (dst.len() - off).min(self.buf.len() - self.pos);
+            dst[off..off + take].copy_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            off += take;
+        }
+        Ok(())
+    }
+}
+
+impl TryCryptoRng for TestDrbg {}
+
+fn slh_key_from_seed(seed: &[u8; 32]) -> [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN] {
+    let mut drbg = TestDrbg::new(*seed);
+    slh_dsa_keygen(&mut drbg)
+}
+
 fn sign_bytes(seed: &[u8; 32], subject_bytes: &[u8]) -> (Vec<u8>, Trust, String) {
-    let pk = mldsa87_public_key_from_seed(seed);
-    let sig_json =
-        serde_json::to_vec(&sign_mldsa87(SIGNING_DOMAIN_OCI_ARTIFACT_V3, subject_bytes, seed).unwrap())
-            .unwrap();
+    let mldsa_pk = mldsa87_public_key_from_seed(seed);
+    let slh_sk = slh_key_from_seed(seed);
+    let slh_pk = slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+    let sig_json = serde_json::to_vec(
+        &sign_dual_v4(SIGNING_DOMAIN_OCI_ARTIFACT_V4, subject_bytes, seed, &slh_sk).unwrap(),
+    )
+    .unwrap();
     let mut trust = Trust::default();
-    let key_id = trust.add_release_key(&pk).unwrap();
+    let key_id = trust.add_release_key(&mldsa_pk).unwrap();
+    trust.add_release_slh_key(&slh_pk).unwrap();
     (sig_json, trust, key_id)
 }
 
@@ -2207,6 +2281,243 @@ fn wave_e_h8_ioctl_pull_forwards_initial_epoch_and_adopts_lineage() {
         assert_eq!(
             read_file_from_fs(&restored_fs, "restored.txt").await.unwrap(),
             b"encrypted-ioctl-restore"
+        );
+    });
+}
+
+#[test]
+fn oci_v4_rejects_single_sig_v3_and_corrupted_half_signatures() {
+    run(async {
+        let head = Rc::new(MemoryHeadStore::new());
+        let packs = Rc::new(MemoryPackStore::new());
+        let vol = VolumeId("v4-sig-vol".into());
+        let pub_ctx = cowtree::VolumeCryptoContext::public_unencrypted();
+        CowFs::format_volume_with_crypto(
+            &*head,
+            &*packs,
+            vol.clone(),
+            0,
+            0,
+            0o755,
+            (test_clock())(),
+            None,
+            Some(&pub_ctx),
+        )
+        .await
+        .unwrap();
+        let fs = CowFs::open(
+            Rc::clone(&head),
+            Rc::clone(&packs),
+            vol.clone(),
+            CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+            CowFsConfig::local_native(test_clock()).with_crypto(pub_ctx),
+        )
+        .await
+        .unwrap();
+        let cred = root_cred();
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create_new(true);
+        let (_, fh) = fs.create(&cred, &fs.root(), "hello.txt", 0o644, &opts).await.unwrap();
+        fs.write_at(&fh, b"dual-sig-v4", WriteAt::Offset(0)).await.unwrap();
+        fs.release(&fh).await.unwrap();
+        fs.close_clean().await.unwrap();
+
+        let reg = MockRegistry::new();
+        let client = reg.client("v4-client");
+        let pub_push = OciPushOptions {
+            allow_public_unencrypted: true,
+            ..Default::default()
+        };
+        push_cowfs_snapshot(&*head, &*packs, &vol, None, &client, "org/v4", "latest", pub_push)
+            .await
+            .unwrap();
+        let (sub_dig, sub_mt, sub_bytes) = client.get_manifest("org/v4", "latest").await.unwrap();
+
+        let seed = [0x33u8; 32];
+        let (valid_dual_json, trust, _mldsa_kid) = sign_bytes(&seed, &sub_bytes);
+        let valid_dual: DualSignatureV4 = DualSignatureV4::parse(&valid_dual_json).unwrap();
+
+        // 1. Single-sig os.signature payload rejected by attach_pqc_signature.
+        let single_sig = serde_json::to_vec(
+            &sign_mldsa87(SIGNING_DOMAIN_OCI_ARTIFACT_V4, &sub_bytes, &seed).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            attach_pqc_signature(
+                &client,
+                "org/v4",
+                &sub_dig,
+                &sub_mt,
+                sub_bytes.len() as u64,
+                &single_sig,
+            )
+            .await
+            .unwrap_err(),
+            Errno::EINVAL
+        );
+
+        // 2. Legacy v3 referrer (application/vnd.os.signature.v3+json) manually uploaded is strictly rejected.
+        client
+            .put_blob_monolithic("org/v4", OCI_EMPTY_JSON_DIGEST, OCI_EMPTY_JSON_BYTES)
+            .await
+            .unwrap();
+        let single_dig = oci_sha256(&single_sig).to_prefixed();
+        client
+            .put_blob_monolithic("org/v4", &single_dig, &single_sig)
+            .await
+            .unwrap();
+        let v3_manifest = OciImageManifest {
+            schema_version: 2,
+            media_type: Some(OCI_IMAGE_MANIFEST_MEDIA_TYPE.into()),
+            artifact_type: Some(OS_SIGNATURE_ARTIFACT_TYPE_V3.into()),
+            config: OciDescriptor {
+                media_type: OCI_EMPTY_CONFIG_MEDIA_TYPE.into(),
+                digest: OCI_EMPTY_JSON_DIGEST.into(),
+                size: OCI_EMPTY_JSON_BYTES.len() as u64,
+                urls: None,
+                annotations: None,
+                artifact_type: None,
+                platform: None,
+                data: None,
+            },
+            layers: vec![OciDescriptor {
+                media_type: OS_SIGNATURE_ARTIFACT_TYPE_V3.into(),
+                digest: single_dig.clone(),
+                size: single_sig.len() as u64,
+                urls: None,
+                annotations: None,
+                artifact_type: None,
+                platform: None,
+                data: None,
+            }],
+            subject: Some(OciDescriptor {
+                media_type: sub_mt.clone(),
+                digest: sub_dig.clone(),
+                size: sub_bytes.len() as u64,
+                urls: None,
+                annotations: None,
+                artifact_type: None,
+                platform: None,
+                data: None,
+            }),
+            annotations: None,
+        };
+        let v3_bytes = serde_json::to_vec(&v3_manifest).unwrap();
+        let v3_dig = oci_sha256(&v3_bytes).to_prefixed();
+        client
+            .put_manifest("org/v4", &v3_dig, OCI_IMAGE_MANIFEST_MEDIA_TYPE, &v3_bytes)
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_pqc_referrers(&client, "org/v4", "latest", &trust)
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // 3. v4 referrer wrapping a single-sig blob is strictly rejected.
+        let mut fake_v4 = v3_manifest;
+        fake_v4.artifact_type = Some(OS_SIGNATURE_ARTIFACT_TYPE_V4.into());
+        fake_v4.layers[0].media_type = OS_SIGNATURE_ARTIFACT_TYPE_V4.into();
+        let fake_v4_bytes = serde_json::to_vec(&fake_v4).unwrap();
+        let fake_v4_dig = oci_sha256(&fake_v4_bytes).to_prefixed();
+        client
+            .put_manifest(
+                "org/v4",
+                &fake_v4_dig,
+                OCI_IMAGE_MANIFEST_MEDIA_TYPE,
+                &fake_v4_bytes,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            verify_pqc_referrers(&client, "org/v4", "latest", &trust)
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // 4. Corrupted SLH-DSA half (valid ML-DSA-87!) fails closed.
+        let mut bad_slh = valid_dual.clone();
+        let mut slh_raw = os_image::b64url_decode_strict(&bad_slh.slh.signature).unwrap();
+        slh_raw[0] ^= 0xff;
+        bad_slh.slh.signature = os_image::b64url_encode(&slh_raw);
+        let bad_slh_json = serde_json::to_vec(&bad_slh).unwrap();
+        attach_pqc_signature(
+            &client,
+            "org/v4",
+            &sub_dig,
+            &sub_mt,
+            sub_bytes.len() as u64,
+            &bad_slh_json,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verify_pqc_referrers(&client, "org/v4", "latest", &trust)
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // 5. Corrupted ML-DSA-87 half (valid SLH-DSA!) fails closed.
+        let mut bad_ml = valid_dual.clone();
+        let mut ml_raw = os_image::b64url_decode_strict(&bad_ml.mldsa.signature).unwrap();
+        ml_raw[0] ^= 0xff;
+        bad_ml.mldsa.signature = os_image::b64url_encode(&ml_raw);
+        let bad_ml_json = serde_json::to_vec(&bad_ml).unwrap();
+        attach_pqc_signature(
+            &client,
+            "org/v4",
+            &sub_dig,
+            &sub_mt,
+            sub_bytes.len() as u64,
+            &bad_ml_json,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            verify_pqc_referrers(&client, "org/v4", "latest", &trust)
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        // 6. Valid dual-sig v4 referrer verifies, and missing/revoked SLH key fails closed.
+        attach_pqc_signature(
+            &client,
+            "org/v4",
+            &sub_dig,
+            &sub_mt,
+            sub_bytes.len() as u64,
+            &valid_dual_json,
+        )
+        .await
+        .unwrap();
+        let (vd, ml_kid, slh_kid) =
+            os_cowfs::oci_client::verify_pqc_referrers_dual(&client, "org/v4", "latest", &trust)
+                .await
+                .unwrap();
+        assert_eq!(vd, sub_dig);
+        assert_eq!(ml_kid, valid_dual.mldsa.key);
+        assert_eq!(slh_kid, valid_dual.slh.key);
+
+        let mut no_slh_trust = trust.clone();
+        no_slh_trust.release_slh_keys.clear();
+        assert_eq!(
+            verify_pqc_referrers(&client, "org/v4", "latest", &no_slh_trust)
+                .await
+                .unwrap_err(),
+            Errno::EACCES
+        );
+
+        let mut revoked_slh_trust = trust.clone();
+        revoked_slh_trust.revoked.insert(slh_kid);
+        assert_eq!(
+            verify_pqc_referrers(&client, "org/v4", "latest", &revoked_slh_trust)
+                .await
+                .unwrap_err(),
+            Errno::EACCES
         );
     });
 }

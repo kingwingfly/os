@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const CONTAINER_HELP: &str = "Usage: cargo xtask container --bundle BUNDLE --out STAGE_DIR (--trust EXTERNAL_TRUST_JSON | --unsigned-development) [OPTIONS]\n\
-  --bundle DIR             Verified Release v3 bundle directory (required)\n\
+  --bundle DIR             Verified Release v4 dual-signed bundle directory (required)\n\
   --out DIR                Output build-context directory (required)\n\
   --bin PATH               Prebuilt os-native binary (default: cargo build --release --locked --offline -p os-native)\n\
   --trust FILE             External public trust JSON outside --bundle (required unless --unsigned-development)\n\
@@ -51,8 +51,13 @@ fn load_external_trust(bundle: &Path, path: &Path) -> Result<(Vec<u8>, Trust)> {
     }
     let bytes = fs::read(&anchor)?;
     let trust = Trust::parse(&bytes)?;
-    if trust.release_keys.is_empty() {
-        return Err("--trust contains no release keys".into());
+    if (trust.release_keys.is_empty() || trust.release_slh_keys.is_empty())
+        && trust.delegations.is_empty()
+    {
+        return Err(
+            "--trust contains no dual release key pair (release_keys + release_slh_keys) or delegations"
+                .into(),
+        );
     }
     Ok((bytes, trust))
 }

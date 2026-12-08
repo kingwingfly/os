@@ -57,6 +57,10 @@ pub struct OciTarImportOptions {
     pub max_layer_uncompressed_bytes: u64,
     pub max_total_uncompressed_bytes: u64,
     pub max_entries: usize,
+    /// Maximum number of distinct inodes allocated across all layers (including implicit parent
+    /// directories, explicit directories, regular files, and symlinks; hard links do not allocate
+    /// a new inode). Defends against deep implicit-directory / inode-exhaustion zip bombs.
+    pub max_inodes: usize,
     pub max_file_bytes: u64,
     pub max_path_bytes: usize,
     pub max_component_bytes: usize,
@@ -70,6 +74,7 @@ impl Default for OciTarImportOptions {
             max_layer_uncompressed_bytes: 256 * 1024 * 1024,
             max_total_uncompressed_bytes: 512 * 1024 * 1024,
             max_entries: 65_536,
+            max_inodes: 65_536,
             max_file_bytes: 128 * 1024 * 1024,
             max_path_bytes: abi::PATH_MAX,
             max_component_bytes: abi::NAME_MAX,
@@ -367,11 +372,22 @@ fn rm_rf_lower_only<'a, H: HeadStore + 'static, P: PackStore + 'static>(
     })
 }
 
+fn charge_inode(inodes_created: &mut usize, max_inodes: usize) -> Result<()> {
+    let next = inodes_created.checked_add(1).ok_or(Errno::EFBIG)?;
+    if next > max_inodes {
+        return Err(Errno::EFBIG);
+    }
+    *inodes_created = next;
+    Ok(())
+}
+
 async fn ensure_parent_dir<H: HeadStore + 'static, P: PackStore + 'static>(
     fs: &CowFs<H, P>,
     cred: &Cred,
     comps: &[String],
     created_in_layer: &mut HashSet<String>,
+    inodes_created: &mut usize,
+    max_inodes: usize,
 ) -> Result<Handle> {
     let mut cur = fs.root();
     let mut path_acc = String::new();
@@ -390,6 +406,7 @@ async fn ensure_parent_dir<H: HeadStore + 'static, P: PackStore + 'static>(
                 cur = entry.handle;
             }
             Err(Errno::ENOENT) => {
+                charge_inode(inodes_created, max_inodes)?;
                 let created = fs.mkdir(cred, &cur, comp, 0o755).await?;
                 created_in_layer.insert(path_acc.clone());
                 cur = created.handle;
@@ -541,6 +558,7 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
     let cred = root_cred_zero_umask();
     let mut total_uncompressed = 0u64;
     let mut total_entries = 0usize;
+    let mut inodes_created = 0usize;
     let mut diff_ids = Vec::with_capacity(layers.len());
 
     for layer in layers {
@@ -610,8 +628,15 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
                 if parent_comps.iter().any(|c| c.starts_with(".wh.")) {
                     return Err(Errno::EINVAL);
                 }
-                let parent_handle =
-                    ensure_parent_dir(fs, &cred, parent_comps, &mut created_in_layer).await?;
+                let parent_handle = ensure_parent_dir(
+                    fs,
+                    &cred,
+                    parent_comps,
+                    &mut created_in_layer,
+                    &mut inodes_created,
+                    opts.max_inodes,
+                )
+                .await?;
                 let canon_path = format!("/{}", comps.join("/"));
 
                 // Handle OCI whiteouts BEFORE mode/type processing.
@@ -661,10 +686,12 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
                                 existing.handle
                             }
                             Ok(_) => {
+                                charge_inode(&mut inodes_created, opts.max_inodes)?;
                                 rm_rf(fs, &cred, parent_handle.clone(), name.clone()).await?;
                                 fs.mkdir(&cred, &parent_handle, name, mode).await?.handle
                             }
                             Err(Errno::ENOENT) => {
+                                charge_inode(&mut inodes_created, opts.max_inodes)?;
                                 fs.mkdir(&cred, &parent_handle, name, mode).await?.handle
                             }
                             Err(e) => return Err(e),
@@ -691,6 +718,7 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
                         if size > opts.max_file_bytes {
                             return Err(Errno::EFBIG);
                         }
+                        charge_inode(&mut inodes_created, opts.max_inodes)?;
                         if fs.lookup(&cred, &parent_handle, name).await.is_ok() {
                             rm_rf(fs, &cred, parent_handle.clone(), name.clone()).await?;
                         }
@@ -720,6 +748,9 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
                                 fs.write_at(&open_ref, &buf[..n], WriteAt::Offset(offset))
                                     .await?;
                                 offset = next_off;
+                            }
+                            if offset != size {
+                                return Err(Errno::EIO);
                             }
                             Ok(())
                         }
@@ -775,6 +806,7 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
                             opts.symlink_policy,
                             opts.max_path_bytes,
                         )?;
+                        charge_inode(&mut inodes_created, opts.max_inodes)?;
                         if fs.lookup(&cred, &parent_handle, name).await.is_ok() {
                             rm_rf(fs, &cred, parent_handle.clone(), name.clone()).await?;
                         }
@@ -802,6 +834,9 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
 
         let budget = archive.into_inner();
         let (actual_diff_id, layer_bytes) = budget.drain_and_finish()?;
+        if layer_bytes > 0 && !layer_bytes.is_multiple_of(512) {
+            return Err(Errno::EIO);
+        }
         if let Some(expected) = layer.expected_diff_id
             && actual_diff_id != expected
         {
@@ -1558,4 +1593,964 @@ pub async fn export_and_push_oci_image<
         packs_pushed: 1,
         bytes_pushed,
     })
+}
+
+/// Summary returned by [`import_tar_to_directory`].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirImportReport {
+    pub entries_imported: u64,
+    pub inodes_created: u64,
+    pub uncompressed_bytes: u64,
+    pub diff_id: String,
+    pub tree_sha384: String,
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn create_host_symlink(target: &str, link_path: &std::path::Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link_path).map_err(|_| Errno::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, link_path);
+        Err(Errno::EOPNOTSUPP)
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn set_host_mode(path: &std::path::Path, mode: u16) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(u32::from(mode)))
+            .map_err(|_| Errno::EIO)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+        Ok(())
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn host_mode(meta: &std::fs::Metadata) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta.mode() & 0o7777
+    }
+    #[cfg(not(unix))]
+    {
+        if meta.is_dir() { 0o755 } else { 0o644 }
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn remove_host_entry(path: &std::path::Path) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(path).map_err(|_| Errno::EIO)
+            } else {
+                std::fs::remove_file(path).map_err(|_| Errno::EIO)
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(Errno::EIO),
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn remove_host_lower_only(
+    dir: &std::path::Path,
+    dir_prefix: &str,
+    created_in_layer: &HashSet<String>,
+) -> Result<()> {
+    let entries = std::fs::read_dir(dir).map_err(|_| Errno::EIO)?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|_| Errno::EIO)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            return Err(Errno::EINVAL);
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        let child_path = format!("{dir_prefix}/{name}");
+        let desc_prefix = format!("{child_path}/");
+        let has_desc = created_in_layer.iter().any(|p| p.starts_with(&desc_prefix));
+        let created_here = created_in_layer.contains(&child_path);
+        let full = dir.join(name);
+        let meta = std::fs::symlink_metadata(&full).map_err(|_| Errno::EIO)?;
+        if (created_here || has_desc) && meta.file_type().is_dir() {
+            remove_host_lower_only(&full, &child_path, created_in_layer)?;
+            continue;
+        }
+        if created_here {
+            continue;
+        }
+        remove_host_entry(&full)?;
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn ensure_host_parent_dir(
+    root: &std::path::Path,
+    comps: &[String],
+    created_in_layer: &mut HashSet<String>,
+    inodes_created: &mut usize,
+    max_inodes: usize,
+) -> Result<std::path::PathBuf> {
+    let mut cur = root.to_path_buf();
+    let mut path_acc = String::new();
+    for comp in comps {
+        path_acc.push('/');
+        path_acc.push_str(comp);
+        cur.push(comp);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(Errno::EACCES);
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(Errno::ENOTDIR);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                charge_inode(inodes_created, max_inodes)?;
+                std::fs::create_dir(&cur).map_err(|_| Errno::EIO)?;
+                set_host_mode(&cur, 0o755)?;
+                created_in_layer.insert(path_acc.clone());
+            }
+            Err(_) => return Err(Errno::EIO),
+        }
+    }
+    Ok(cur)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn verify_host_multihop_symlink(
+    root: &std::path::Path,
+    start_dir: &[String],
+    initial_target: &str,
+    policy: SymlinkPolicy,
+    max_path_bytes: usize,
+) -> Result<()> {
+    validate_symlink_target(initial_target, start_dir.len(), policy, max_path_bytes)?;
+    let mut stack: Vec<String> = if initial_target.starts_with('/') {
+        Vec::new()
+    } else {
+        start_dir.to_vec()
+    };
+    let mut queue: std::collections::VecDeque<String> = initial_target
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut hops = 0usize;
+    while let Some(comp) = queue.pop_front() {
+        match comp.as_str() {
+            "." => continue,
+            ".." => {
+                if stack.pop().is_none() {
+                    return Err(Errno::EACCES);
+                }
+                continue;
+            }
+            _ => stack.push(comp),
+        }
+        let mut candidate = root.to_path_buf();
+        for seg in &stack {
+            candidate.push(seg);
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+            && meta.file_type().is_symlink()
+        {
+            hops += 1;
+            if hops > abi::MAXSYMLINKS {
+                return Err(Errno::ELOOP);
+            }
+            let next_raw = std::fs::read_link(&candidate).map_err(|_| Errno::EIO)?;
+            let next_target = next_raw.to_str().ok_or(Errno::EINVAL)?.to_owned();
+            stack.pop();
+            validate_symlink_target(&next_target, stack.len(), policy, max_path_bytes)?;
+            if next_target.starts_with('/') {
+                stack.clear();
+            }
+            let next_parts: Vec<String> = next_target
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|c| !c.is_empty())
+                .map(str::to_owned)
+                .collect();
+            for p in next_parts.into_iter().rev() {
+                queue.push_front(p);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn verify_host_symlinks_in_tree(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    dir_comps: &[String],
+    policy: SymlinkPolicy,
+    max_path_bytes: usize,
+    depth: usize,
+) -> Result<()> {
+    if depth > 256 {
+        return Err(Errno::ELOOP);
+    }
+    let entries = std::fs::read_dir(dir).map_err(|_| Errno::EIO)?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|_| Errno::EIO)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            return Err(Errno::EINVAL);
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        let child = dir.join(name);
+        let meta = std::fs::symlink_metadata(&child).map_err(|_| Errno::EIO)?;
+        let mut child_comps = dir_comps.to_vec();
+        child_comps.push(name.to_owned());
+        if meta.file_type().is_dir() {
+            verify_host_symlinks_in_tree(
+                root,
+                &child,
+                &child_comps,
+                policy,
+                max_path_bytes,
+                depth + 1,
+            )?;
+        } else if meta.file_type().is_symlink() {
+            let target = std::fs::read_link(&child).map_err(|_| Errno::EIO)?;
+            let target_str = target.to_str().ok_or(Errno::EINVAL)?;
+            verify_host_multihop_symlink(root, dir_comps, target_str, policy, max_path_bytes)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn hash_dir_recursive(
+    dir: &std::path::Path,
+    rel_prefix: &str,
+    hasher: &mut sha2::Sha384,
+    entries: &mut u64,
+    total_bytes: &mut u64,
+    depth: usize,
+) -> Result<()> {
+    if depth > 256 {
+        return Err(Errno::ELOOP);
+    }
+    let mut names = Vec::new();
+    for entry_res in std::fs::read_dir(dir).map_err(|_| Errno::EIO)? {
+        let entry = entry_res.map_err(|_| Errno::EIO)?;
+        let fname = entry.file_name();
+        let Some(name) = fname.to_str() else {
+            return Err(Errno::EINVAL);
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    names.sort();
+    let mut buf = vec![0u8; 64 * 1024];
+    for name in names {
+        let full = dir.join(&name);
+        let rel = if rel_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_prefix}/{name}")
+        };
+        let meta = std::fs::symlink_metadata(&full).map_err(|_| Errno::EIO)?;
+        *entries = entries.saturating_add(1);
+        hasher.update((rel.len() as u64).to_be_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(host_mode(&meta).to_be_bytes());
+        let ft = meta.file_type();
+        if ft.is_dir() {
+            hasher.update(b"D");
+            hash_dir_recursive(&full, &rel, hasher, entries, total_bytes, depth + 1)?;
+        } else if ft.is_symlink() {
+            hasher.update(b"L");
+            let target = std::fs::read_link(&full).map_err(|_| Errno::EIO)?;
+            let target_str = target.to_str().ok_or(Errno::EINVAL)?;
+            hasher.update((target_str.len() as u64).to_be_bytes());
+            hasher.update(target_str.as_bytes());
+        } else if ft.is_file() {
+            hasher.update(b"F");
+            let mut f = std::fs::File::open(&full).map_err(|_| Errno::EIO)?;
+            let mut fh = sha2::Sha384::new();
+            let mut file_len = 0u64;
+            loop {
+                let n = f.read(&mut buf).map_err(|_| Errno::EIO)?;
+                if n == 0 {
+                    break;
+                }
+                fh.update(&buf[..n]);
+                file_len = file_len.saturating_add(n as u64);
+            }
+            *total_bytes = total_bytes.saturating_add(file_len);
+            hasher.update(file_len.to_be_bytes());
+            hasher.update(fh.finalize());
+        } else {
+            return Err(Errno::EPERM);
+        }
+    }
+    Ok(())
+}
+
+/// Compute a deterministic canonical SHA-384 digest over a directory tree without following
+/// symlinks, returning `(sha384_hex, entry_count, total_file_bytes)`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn compute_directory_tree_sha384(dir: &std::path::Path) -> Result<(String, u64, u64)> {
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => Errno::ENOENT,
+        io::ErrorKind::PermissionDenied => Errno::EACCES,
+        _ => Errno::EIO,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(Errno::ENOTDIR);
+    }
+    let mut hasher = sha2::Sha384::new();
+    hasher.update(b"os.ddi.tree.sha384.v1");
+    let mut entries = 0u64;
+    let mut total_bytes = 0u64;
+    hash_dir_recursive(dir, "", &mut hasher, &mut entries, &mut total_bytes, 0)?;
+    let out: [u8; 48] = hasher.finalize().into();
+    Ok((os_image::hex(&out), entries, total_bytes))
+}
+
+/// Extract a `.tar` or `.tar.gz`/`.tgz` archive faithfully into `target_dir` (native Linux and
+/// WASI `importctl`), enforcing **ONLY** archive safety (malformed/truncated headers & payloads,
+/// `..` traversal, NUL bytes, invalid UTF-8, symlink length/loop limits, device/FIFO rejection,
+/// setuid policy, byte & inode quotas). Never inspects or rejects ELF binaries (`\x7fELF`),
+/// `.so`/`.a` libraries, scripts, or arbitrary data blobs.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn import_tar_to_directory(
+    bytes: &[u8],
+    target_dir: &std::path::Path,
+    opts: &OciTarImportOptions,
+) -> Result<DirImportReport> {
+    import_tar_to_directory_with_symlink(bytes, target_dir, opts, create_host_symlink)
+}
+
+/// Like [`import_tar_to_directory`], accepting an explicit symlink-creation callback so stable
+/// `wasm32-wasip1` callers (`importctl`) can create symlinks via `os_posix::symlinkat` without
+/// relying on unstable `wasi_ext`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn import_tar_to_directory_with_symlink<F>(
+    bytes: &[u8],
+    target_dir: &std::path::Path,
+    opts: &OciTarImportOptions,
+    mut make_symlink: F,
+) -> Result<DirImportReport>
+where
+    F: FnMut(&str, &std::path::Path) -> Result<()>,
+{
+    if target_dir.as_os_str().is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    let created_root = match std::fs::symlink_metadata(target_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(Errno::EACCES);
+            }
+            if !meta.file_type().is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            false
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir_all(target_dir).map_err(|e| match e.kind() {
+                io::ErrorKind::PermissionDenied => Errno::EACCES,
+                _ => Errno::EIO,
+            })?;
+            true
+        }
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(Errno::EACCES),
+        Err(_) => return Err(Errno::EIO),
+    };
+
+    let res = (|| -> Result<DirImportReport> {
+        let exceeded = Rc::new(Cell::new(false));
+        let reader: Box<dyn Read + '_> = if is_gzip(bytes) {
+            Box::new(MultiGzDecoder::new(Cursor::new(bytes)))
+        } else {
+            Box::new(Cursor::new(bytes))
+        };
+        let budget = BudgetReader::new(
+            reader,
+            opts.max_layer_uncompressed_bytes,
+            opts.max_total_uncompressed_bytes,
+            Rc::clone(&exceeded),
+        );
+        let mut archive = tar::Archive::new(budget);
+        let mut created_in_layer: HashSet<String> = HashSet::new();
+        let mut total_entries = 0usize;
+        let mut inodes_created = 0usize;
+
+        {
+            let entries_iter = archive.entries().map_err(|_| {
+                if exceeded.get() {
+                    Errno::EFBIG
+                } else {
+                    Errno::EIO
+                }
+            })?;
+            for entry_res in entries_iter {
+                let mut entry = entry_res.map_err(|_| {
+                    if exceeded.get() {
+                        Errno::EFBIG
+                    } else {
+                        Errno::EIO
+                    }
+                })?;
+                total_entries += 1;
+                if total_entries > opts.max_entries {
+                    return Err(Errno::EFBIG);
+                }
+                let etype = entry.header().entry_type();
+                if matches!(
+                    etype,
+                    tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo
+                ) {
+                    return Err(Errno::EPERM);
+                }
+                if matches!(
+                    etype,
+                    tar::EntryType::GNULongName
+                        | tar::EntryType::GNULongLink
+                        | tar::EntryType::XHeader
+                        | tar::EntryType::XGlobalHeader
+                ) {
+                    continue;
+                }
+                let raw_path = entry.path_bytes();
+                let comps =
+                    normalize_tar_path(&raw_path, opts.max_path_bytes, opts.max_component_bytes)?;
+                if comps.is_empty() {
+                    continue;
+                }
+                let (parent_comps, name) = (&comps[..comps.len() - 1], &comps[comps.len() - 1]);
+                if parent_comps.iter().any(|c| c.starts_with(".wh.")) {
+                    return Err(Errno::EINVAL);
+                }
+                let parent_path = ensure_host_parent_dir(
+                    target_dir,
+                    parent_comps,
+                    &mut created_in_layer,
+                    &mut inodes_created,
+                    opts.max_inodes,
+                )?;
+                let canon_path = format!("/{}", comps.join("/"));
+                if name == ".wh..wh..opq" {
+                    let parent_prefix = if parent_comps.is_empty() {
+                        String::new()
+                    } else {
+                        format!("/{}", parent_comps.join("/"))
+                    };
+                    remove_host_lower_only(&parent_path, &parent_prefix, &created_in_layer)?;
+                    continue;
+                }
+                if let Some(victim) = name.strip_prefix(".wh.") {
+                    if victim.is_empty()
+                        || victim == "."
+                        || victim == ".."
+                        || victim.starts_with(".wh.")
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    check_component(victim)?;
+                    remove_host_entry(&parent_path.join(victim))?;
+                    continue;
+                }
+
+                let raw_mode = entry.header().mode().map_err(|_| Errno::EIO)? & 0o7777;
+                if raw_mode & 0o6000 != 0 {
+                    match opts.setuid_policy {
+                        SetuidPolicy::Reject => return Err(Errno::EPERM),
+                        SetuidPolicy::Strip => {}
+                    }
+                }
+                let mode = (raw_mode & 0o1777) as u16;
+                let dest = parent_path.join(name);
+                match etype {
+                    tar::EntryType::Directory => {
+                        match std::fs::symlink_metadata(&dest) {
+                            Ok(meta) if meta.file_type().is_dir() => {}
+                            Ok(_) => {
+                                charge_inode(&mut inodes_created, opts.max_inodes)?;
+                                remove_host_entry(&dest)?;
+                                std::fs::create_dir(&dest).map_err(|_| Errno::EIO)?;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                charge_inode(&mut inodes_created, opts.max_inodes)?;
+                                std::fs::create_dir(&dest).map_err(|_| Errno::EIO)?;
+                            }
+                            Err(_) => return Err(Errno::EIO),
+                        }
+                        set_host_mode(&dest, mode)?;
+                        created_in_layer.insert(canon_path);
+                    }
+                    tar::EntryType::Regular | tar::EntryType::Continuous => {
+                        let size = entry.header().size().map_err(|_| Errno::EIO)?;
+                        if size > opts.max_file_bytes {
+                            return Err(Errno::EFBIG);
+                        }
+                        charge_inode(&mut inodes_created, opts.max_inodes)?;
+                        remove_host_entry(&dest)?;
+                        let mut f = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&dest)
+                            .map_err(|_| Errno::EIO)?;
+                        let mut offset = 0u64;
+                        let mut buf = vec![0u8; 64 * 1024];
+                        loop {
+                            let n = entry.read(&mut buf).map_err(|_| {
+                                if exceeded.get() {
+                                    Errno::EFBIG
+                                } else {
+                                    Errno::EIO
+                                }
+                            })?;
+                            if n == 0 {
+                                break;
+                            }
+                            let next_off = offset.checked_add(n as u64).ok_or(Errno::EFBIG)?;
+                            if next_off > opts.max_file_bytes {
+                                return Err(Errno::EFBIG);
+                            }
+                            f.write_all(&buf[..n]).map_err(|_| Errno::EIO)?;
+                            offset = next_off;
+                        }
+                        if offset != size {
+                            return Err(Errno::EIO);
+                        }
+                        drop(f);
+                        set_host_mode(&dest, mode)?;
+                        created_in_layer.insert(canon_path);
+                    }
+                    tar::EntryType::Link => {
+                        let raw_link = entry.link_name_bytes().ok_or(Errno::EINVAL)?;
+                        let target_comps = normalize_tar_path(
+                            &raw_link,
+                            opts.max_path_bytes,
+                            opts.max_component_bytes,
+                        )?;
+                        if target_comps.is_empty() {
+                            return Err(Errno::EPERM);
+                        }
+                        let mut target_path = target_dir.to_path_buf();
+                        for (idx, seg) in target_comps.iter().enumerate() {
+                            target_path.push(seg);
+                            let meta =
+                                std::fs::symlink_metadata(&target_path).map_err(|_| Errno::ENOENT)?;
+                            if idx + 1 < target_comps.len() {
+                                if meta.file_type().is_symlink() {
+                                    return Err(Errno::EACCES);
+                                }
+                                if !meta.file_type().is_dir() {
+                                    return Err(Errno::ENOTDIR);
+                                }
+                            } else if !meta.file_type().is_file() {
+                                return Err(Errno::EPERM);
+                            }
+                        }
+                        remove_host_entry(&dest)?;
+                        std::fs::hard_link(&target_path, &dest).map_err(|_| Errno::EIO)?;
+                        created_in_layer.insert(canon_path);
+                    }
+                    tar::EntryType::Symlink => {
+                        let raw_link = entry.link_name_bytes().ok_or(Errno::EINVAL)?;
+                        let target_str =
+                            std::str::from_utf8(&raw_link).map_err(|_| Errno::EINVAL)?;
+                        validate_symlink_target(
+                            target_str,
+                            parent_comps.len(),
+                            opts.symlink_policy,
+                            opts.max_path_bytes,
+                        )?;
+                        charge_inode(&mut inodes_created, opts.max_inodes)?;
+                        remove_host_entry(&dest)?;
+                        make_symlink(target_str, &dest)?;
+                        created_in_layer.insert(canon_path);
+                    }
+                    _ => return Err(Errno::EPERM),
+                }
+            }
+        }
+
+        let budget = archive.into_inner();
+        let (diff_id, layer_bytes) = budget.drain_and_finish()?;
+        if layer_bytes > 0 && !layer_bytes.is_multiple_of(512) {
+            return Err(Errno::EIO);
+        }
+        verify_host_symlinks_in_tree(
+            target_dir,
+            target_dir,
+            &[],
+            opts.symlink_policy,
+            opts.max_path_bytes,
+            0,
+        )?;
+        let (tree_sha384, _, _) = compute_directory_tree_sha384(target_dir)?;
+        Ok(DirImportReport {
+            entries_imported: total_entries as u64,
+            inodes_created: inodes_created as u64,
+            uncompressed_bytes: layer_bytes,
+            diff_id,
+            tree_sha384,
+        })
+    })();
+
+    if res.is_err() && created_root {
+        let _ = std::fs::remove_dir_all(target_dir);
+    }
+    res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
+    use vfs::now_or_never;
+
+    fn test_clock() -> crate::CowFsClock {
+        Rc::new(|| Timespec {
+            sec: 1_700_000_000,
+            nsec: 0,
+        })
+    }
+
+    fn build_tar(f: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        f(&mut builder);
+        builder.into_inner().unwrap()
+    }
+
+    fn gzip_bytes(raw: &[u8]) -> Vec<u8> {
+        let mut enc = GzBuilder::new().write(Vec::new(), Compression::fast());
+        enc.write_all(raw).unwrap();
+        enc.finish().unwrap()
+    }
+
+    fn append_file(b: &mut tar::Builder<Vec<u8>>, path: &str, mode: u32, data: &[u8]) {
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_mode(mode);
+        h.set_size(data.len() as u64);
+        h.set_mtime(1_700_000_000);
+        h.set_cksum();
+        b.append_data(&mut h, path, Cursor::new(data)).unwrap();
+    }
+
+    fn append_pax_path_entry(b: &mut tar::Builder<Vec<u8>>, raw_path: &[u8], data: &[u8]) {
+        // PAX extended header record: "<len> path=<raw_path>\n"
+        let body_len_no_digits = b" path=".len() + raw_path.len() + 1;
+        let mut total = body_len_no_digits + 1;
+        loop {
+            let digits = total.to_string().len();
+            if digits + body_len_no_digits == total {
+                break;
+            }
+            total = digits + body_len_no_digits;
+        }
+        let mut pax = Vec::with_capacity(total);
+        pax.extend_from_slice(total.to_string().as_bytes());
+        pax.extend_from_slice(b" path=");
+        pax.extend_from_slice(raw_path);
+        pax.push(b'\n');
+
+        let mut ph = tar::Header::new_ustar();
+        ph.set_entry_type(tar::EntryType::XHeader);
+        ph.set_size(pax.len() as u64);
+        ph.set_mode(0o644);
+        ph.set_cksum();
+        b.append_data(&mut ph, "PaxHeader", Cursor::new(&pax))
+            .unwrap();
+
+        let mut h = tar::Header::new_ustar();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(data.len() as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        b.append_data(&mut h, "fallback.bin", Cursor::new(data))
+            .unwrap();
+    }
+
+    fn read_cowfs_file(
+        fs: &CowFs<MemoryHeadStore, MemoryPackStore>,
+        path: &str,
+    ) -> Vec<u8> {
+        now_or_never(async {
+            let cred = Cred::root();
+            let mut cur = fs.root();
+            for comp in path.trim_start_matches('/').split('/') {
+                cur = fs.lookup(&cred, &cur, comp).await.unwrap().handle;
+            }
+            let meta = fs.metadata(&cred, &cur).await.unwrap();
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            let open = fs.open(&cred, &cur, &opts).await.unwrap();
+            let mut out = vec![0u8; meta.size as usize];
+            let mut off = 0usize;
+            while off < out.len() {
+                let n = fs.read_at(&open, &mut out[off..], off as u64).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                off += n;
+            }
+            fs.release(&open).await.unwrap();
+            out
+        })
+        .unwrap()
+    }
+
+    fn import_cowfs(
+        bytes: &[u8],
+        opts: &OciTarImportOptions,
+    ) -> Result<(
+        Rc<MemoryHeadStore>,
+        Rc<MemoryPackStore>,
+        VolumeId,
+        OciImportReport,
+    )> {
+        now_or_never(async {
+            let head = Rc::new(MemoryHeadStore::new());
+            let packs = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("tar-unit-test".into());
+            let rep = import_oci_tar_layers(
+                Rc::clone(&head),
+                Rc::clone(&packs),
+                vol.clone(),
+                &[OciTarLayerInput {
+                    bytes,
+                    expected_diff_id: None,
+                }],
+                opts,
+                None,
+                CowFsConfig::local_native(test_clock()),
+            )
+            .await?;
+            Ok((head, packs, vol, rep))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn linux_faithful_elf_so_archive_and_binary_blobs_import_verbatim() {
+        // Minimal 64-byte ELF64 header + payload, .so, static .a, script, and full 0..=255 blob.
+        let mut elf_init = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf_init.extend_from_slice(&[0u8; 8]);
+        elf_init.extend_from_slice(&[2, 0, 0x3e, 0, 1, 0, 0, 0]);
+        elf_init.extend_from_slice(b"raw-linux-x86_64-elf-init-payload\x00\xff");
+
+        let mut elf_so = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 3];
+        elf_so.extend_from_slice(b"shared-object-bytes\xde\xad\xbe\xef");
+
+        let static_a = b"!<arch>\n/               0           0     0     0       4         `\n\x00\x00\x00\x00".to_vec();
+        let script = b"#!/bin/sh\necho hello\n".to_vec();
+        let all_bytes: Vec<u8> = (0u8..=255u8).cycle().take(4096).collect();
+
+        let raw_tar = build_tar(|b| {
+            append_file(b, "usr/bin/init", 0o755, &elf_init);
+            append_file(b, "usr/lib/libfoo.so.1", 0o644, &elf_so);
+            append_file(b, "usr/lib/libbar.a", 0o644, &static_a);
+            append_file(b, "usr/bin/helper.sh", 0o755, &script);
+            append_file(b, "usr/share/blob.bin", 0o644, &all_bytes);
+        });
+        let gz_tar = gzip_bytes(&raw_tar);
+
+        for (label, archive) in [("tar", &raw_tar), ("tar.gz", &gz_tar)] {
+            let (head, packs, vol, rep) =
+                import_cowfs(archive, &OciTarImportOptions::default()).expect(label);
+            assert_eq!(rep.entries_imported, 5);
+            let fs = now_or_never(CowFs::open(
+                head,
+                packs,
+                vol,
+                CowFsOpenMode::ReadOnly,
+                CowFsConfig::local_native(test_clock()),
+            ))
+            .unwrap()
+            .unwrap();
+            assert_eq!(read_cowfs_file(&fs, "/usr/bin/init"), elf_init, "{label}");
+            assert_eq!(read_cowfs_file(&fs, "/usr/lib/libfoo.so.1"), elf_so, "{label}");
+            assert_eq!(read_cowfs_file(&fs, "/usr/lib/libbar.a"), static_a, "{label}");
+            assert_eq!(read_cowfs_file(&fs, "/usr/bin/helper.sh"), script, "{label}");
+            assert_eq!(read_cowfs_file(&fs, "/usr/share/blob.bin"), all_bytes, "{label}");
+
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "os-cowfs-elf-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            let drep =
+                import_tar_to_directory(archive, &tmp_dir, &OciTarImportOptions::default())
+                    .expect(label);
+            assert_eq!(drep.entries_imported, 5);
+            assert_eq!(drep.tree_sha384.len(), 96);
+            assert_eq!(std::fs::read(tmp_dir.join("usr/bin/init")).unwrap(), elf_init);
+            assert_eq!(
+                std::fs::read(tmp_dir.join("usr/lib/libfoo.so.1")).unwrap(),
+                elf_so
+            );
+            assert_eq!(
+                std::fs::read(tmp_dir.join("usr/share/blob.bin")).unwrap(),
+                all_bytes
+            );
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
+    }
+
+    fn import_cowfs_err(bytes: &[u8], opts: &OciTarImportOptions) -> Errno {
+        match import_cowfs(bytes, opts) {
+            Ok(_) => panic!("expected import error, got Ok"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn archive_safety_rejects_traversal_nul_non_utf8_truncation_and_quotas() {
+        // 1. `..` path traversal rejected (via raw header bytes so tar::Builder doesn't block us).
+        let mut dotdot = vec![0u8; 2048];
+        let mut h = tar::Header::new_gnu();
+        h.set_entry_type(tar::EntryType::Regular);
+        h.set_size(1);
+        h.set_mode(0o644);
+        let hbytes = h.as_mut_bytes();
+        let bad = b"a/../../etc/passwd";
+        hbytes[..bad.len()].copy_from_slice(bad);
+        h.set_cksum();
+        dotdot[..512].copy_from_slice(h.as_bytes());
+        dotdot[512] = b'x';
+        assert_eq!(
+            import_cowfs_err(&dotdot, &OciTarImportOptions::default()),
+            Errno::EACCES
+        );
+
+        // 2. Embedded NUL byte in PAX path rejected.
+        let nul_tar = build_tar(|b| append_pax_path_entry(b, b"usr/bin/bad\0name", b"x"));
+        assert_eq!(
+            import_cowfs_err(&nul_tar, &OciTarImportOptions::default()),
+            Errno::EINVAL
+        );
+
+        // 3. Invalid UTF-8 in PAX path rejected.
+        let non_utf8_tar = build_tar(|b| append_pax_path_entry(b, b"usr/bin/\xff\xfe", b"x"));
+        assert_eq!(
+            import_cowfs_err(&non_utf8_tar, &OciTarImportOptions::default()),
+            Errno::EINVAL
+        );
+
+        // 4. Truncated tar header, truncated payload, and truncated gzip rejected.
+        let good_tar = build_tar(|b| append_file(b, "usr/bin/data", 0o644, &[0x42u8; 2048]));
+        assert_eq!(
+            import_cowfs_err(&good_tar[..200], &OciTarImportOptions::default()),
+            Errno::EIO
+        );
+        // Header (512B) + only 100 bytes of a 2048-byte file.
+        assert_eq!(
+            import_cowfs_err(&good_tar[..612], &OciTarImportOptions::default()),
+            Errno::EIO
+        );
+        // Header (512B) + 512 bytes (block-aligned!) of a 2048-byte file.
+        assert_eq!(
+            import_cowfs_err(&good_tar[..1024], &OciTarImportOptions::default()),
+            Errno::EIO
+        );
+        let gz = gzip_bytes(&good_tar);
+        assert_eq!(
+            import_cowfs_err(&gz[..gz.len() / 2], &OciTarImportOptions::default()),
+            Errno::EIO
+        );
+
+        // 5. Byte quota overrun rejected.
+        assert_eq!(
+            import_cowfs_err(
+                &good_tar,
+                &OciTarImportOptions {
+                    max_layer_uncompressed_bytes: 1024,
+                    ..Default::default()
+                },
+            ),
+            Errno::EFBIG
+        );
+
+        // 6. Inode quota overrun (including implicit nested parent directories!) rejected.
+        // Single tar entry `a/b/c/d/e/f.bin` creates 5 implicit dirs + 1 file = 6 inodes.
+        let deep_tar = build_tar(|b| append_file(b, "a/b/c/d/e/f.bin", 0o644, b"ok"));
+        assert_eq!(
+            import_cowfs_err(
+                &deep_tar,
+                &OciTarImportOptions {
+                    max_entries: 100,
+                    max_inodes: 5,
+                    ..Default::default()
+                },
+            ),
+            Errno::EFBIG
+        );
+        assert!(
+            import_cowfs(
+                &deep_tar,
+                &OciTarImportOptions {
+                    max_entries: 100,
+                    max_inodes: 6,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        let tmp_dir = std::env::temp_dir().join(format!("os-cowfs-quota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(
+            import_tar_to_directory(
+                &deep_tar,
+                &tmp_dir,
+                &OciTarImportOptions {
+                    max_entries: 100,
+                    max_inodes: 5,
+                    ..Default::default()
+                },
+            )
+            .unwrap_err(),
+            Errno::EFBIG
+        );
+        // Clean rollback when created_root == true.
+        assert!(!tmp_dir.exists());
+
+        // 7. Symlink target length > max_path_bytes rejected.
+        let long_target = "a/".repeat(64) + "leaf";
+        let sym_tar = build_tar(|b| {
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "link", &long_target).unwrap();
+        });
+        assert_eq!(
+            import_cowfs_err(
+                &sym_tar,
+                &OciTarImportOptions {
+                    max_path_bytes: 32,
+                    ..Default::default()
+                },
+            ),
+            Errno::EINVAL
+        );
+    }
 }

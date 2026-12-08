@@ -10,9 +10,9 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use os_image::{
-    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Image, Release, SIGNING_DOMAIN_IMAGE_V3,
-    SIGNING_DOMAIN_KERNEL_V3, SIGNING_DOMAIN_RELEASE_V3, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust,
-    TrustKeyEntry, key_id_hex, mldsa87_public_key_from_seed, sign_mldsa87, slh_dsa_keygen,
+    ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, Image, Release, SIGNING_DOMAIN_IMAGE_V4,
+    SIGNING_DOMAIN_KERNEL_V4, SIGNING_DOMAIN_RELEASE_V4, SLH_DSA_SHA2_256S_SECRET_KEY_LEN, Trust,
+    TrustKeyEntry, key_id_hex, mldsa87_public_key_from_seed, sign_dual_v4, slh_dsa_keygen,
     slh_dsa_public_key_from_secret,
 };
 use serde_json::{Value, json};
@@ -1732,7 +1732,16 @@ pub fn build_signed_release_v2_with_options(
     sign_release_v2_bundle(out_dir, &release_id, key_seed)
 }
 
-/// Sign an already-packaged Release v3 bundle directory in-process and verify its signatures.
+/// Deterministically derive the paired v4 release `SLH-DSA-SHA2-256s` secret key from `key_seed`.
+pub fn derive_release_slh_sk(key_seed: [u8; 32]) -> [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN] {
+    let mut seed = key_seed;
+    seed[0] ^= 0x3c;
+    let mut drbg = E2eDrbg::new(seed);
+    slh_dsa_keygen(&mut drbg)
+}
+
+/// Sign an already-packaged Release v4 bundle directory in-process with mandatory dual
+/// `ML-DSA-87` + `SLH-DSA-SHA2-256s` signatures and verify its signatures.
 pub fn sign_release_v2_bundle(
     bundle_dir: &Path,
     release_id: &str,
@@ -1740,6 +1749,9 @@ pub fn sign_release_v2_bundle(
 ) -> Result<SignedReleaseV2> {
     let pub_bytes = mldsa87_public_key_from_seed(&key_seed);
     let key_id = key_id_hex(ALG_ML_DSA_87, &pub_bytes);
+    let release_slh_sk = derive_release_slh_sk(key_seed);
+    let release_slh_pk = slh_dsa_public_key_from_secret(&release_slh_sk)
+        .map_err(|e| CdpError::Message(format!("derive release slh pk: {e}")))?;
 
     let mut root_mldsa_seed = key_seed;
     root_mldsa_seed[0] ^= 0xa5;
@@ -1757,9 +1769,9 @@ pub fn sign_release_v2_bundle(
         .map_err(|e| CdpError::Message(format!("parse release manifest: {e}")))?;
 
     let make_sig = |domain: &str, data: &[u8]| -> Result<Vec<u8>> {
-        let det = sign_mldsa87(domain, data, &key_seed)
-            .map_err(|e| CdpError::Message(format!("sign_mldsa87: {e}")))?;
-        serde_json::to_vec(&det).map_err(|e| CdpError::Message(format!("serialize sig: {e}")))
+        let dual = sign_dual_v4(domain, data, &key_seed, &release_slh_sk)
+            .map_err(|e| CdpError::Message(format!("sign_dual_v4: {e}")))?;
+        serde_json::to_vec(&dual).map_err(|e| CdpError::Message(format!("serialize sig: {e}")))
     };
 
     for image in release.images() {
@@ -1768,26 +1780,26 @@ pub fn sign_release_v2_bundle(
             .map_err(|e| CdpError::Message(format!("parse image {image}: {e}")))?;
         crate::package::replace(
             &bundle_dir.join(format!("images/{image}.sig")),
-            &make_sig(SIGNING_DOMAIN_IMAGE_V3, &img_bytes)?,
+            &make_sig(SIGNING_DOMAIN_IMAGE_V4, &img_bytes)?,
         )
         .map_err(|e| CdpError::Message(format!("write image sig: {e}")))?;
     }
     crate::package::replace(
         &bundle_dir.join(format!("releases/{release_id}/signature.json")),
-        &make_sig(SIGNING_DOMAIN_RELEASE_V3, &release_bytes)?,
+        &make_sig(SIGNING_DOMAIN_RELEASE_V4, &release_bytes)?,
     )
     .map_err(|e| CdpError::Message(format!("write release sig: {e}")))?;
     let kernel_bytes = fs::read(bundle_dir.join(format!("releases/{release_id}/kernel.json")))?;
     crate::package::replace(
         &bundle_dir.join(format!("releases/{release_id}/kernel.sig")),
-        &make_sig(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes)?,
+        &make_sig(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes)?,
     )
     .map_err(|e| CdpError::Message(format!("write kernel sig: {e}")))?;
     let initramfs_desc_bytes =
         fs::read(bundle_dir.join(format!("releases/{release_id}/initramfs.json")))?;
     crate::package::replace(
         &bundle_dir.join(format!("releases/{release_id}/initramfs.sig")),
-        &make_sig(SIGNING_DOMAIN_KERNEL_V3, &initramfs_desc_bytes)?,
+        &make_sig(SIGNING_DOMAIN_KERNEL_V4, &initramfs_desc_bytes)?,
     )
     .map_err(|e| CdpError::Message(format!("write initramfs sig: {e}")))?;
 
@@ -1795,6 +1807,9 @@ pub fn sign_release_v2_bundle(
     let (rk_id, rk_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &pub_bytes)
         .map_err(|e| CdpError::Message(format!("release trust key: {e}")))?;
     trust.release_keys.insert(rk_id, rk_entry);
+    let (rsk_id, rsk_entry) = TrustKeyEntry::new(ALG_SLH_DSA_SHA2_256S, &release_slh_pk)
+        .map_err(|e| CdpError::Message(format!("release slh trust key: {e}")))?;
+    trust.release_slh_keys.insert(rsk_id, rsk_entry);
     let (rm_id, rm_entry) = TrustKeyEntry::new(ALG_ML_DSA_87, &root_mldsa_pk)
         .map_err(|e| CdpError::Message(format!("root mldsa trust key: {e}")))?;
     trust.root_mldsa_keys.insert(rm_id, rm_entry);

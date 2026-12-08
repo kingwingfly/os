@@ -29,8 +29,8 @@ use crate::cdp::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use os_image::{
-    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V3, SIGNING_DOMAIN_KERNEL_V3,
-    SIGNING_DOMAIN_RELEASE_V3, Trust, b64url_encode, digest, sign_mldsa87, sign_trust_rotation,
+    CHUNK_SIZE_DEFAULT, Image, Release, SIGNING_DOMAIN_IMAGE_V4, SIGNING_DOMAIN_KERNEL_V4,
+    SIGNING_DOMAIN_RELEASE_V4, Trust, b64url_encode, digest, sign_dual_v4, sign_trust_rotation,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
@@ -132,9 +132,10 @@ fn resolve_dist_dir(ctx: &SuiteContext<'_>) -> Result<PathBuf> {
 }
 
 fn sign_detached(domain: &str, data: &[u8], key_seed: [u8; 32]) -> Result<Vec<u8>> {
-    let det = sign_mldsa87(domain, data, &key_seed)
-        .map_err(|e| fail(format!("sign_mldsa87: {e}")))?;
-    serde_json::to_vec(&det).map_err(|e| fail(format!("serialize detached sig: {e}")))
+    let slh_sk = super::common::derive_release_slh_sk(key_seed);
+    let dual = sign_dual_v4(domain, data, &key_seed, &slh_sk)
+        .map_err(|e| fail(format!("sign_dual_v4: {e}")))?;
+    serde_json::to_vec(&dual).map_err(|e| fail(format!("serialize dual sig: {e}")))
 }
 
 fn link_release_assets(bundle_dir: &Path, base_id: &str, new_id: &str) -> Result<()> {
@@ -191,7 +192,7 @@ fn derive_sequenced_release(
         bundle_dir.join(format!("images/{new_img_id}.json")),
         &new_img_bytes,
     )?;
-    let new_img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &new_img_bytes, key_seed)?;
+    let new_img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V4, &new_img_bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("images/{new_img_id}.sig")),
         &new_img_sig,
@@ -210,7 +211,7 @@ fn derive_sequenced_release(
         kernel_val["initramfs_sha384"] = json!(new_img_id);
         let kernel_bytes = serde_json::to_vec(&kernel_val)
             .map_err(|e| fail(format!("encode derived kernel.json: {e}")))?;
-        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes, key_seed)?;
         if manifest.get("kernel_descriptor_sha384").is_some() {
             manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
         }
@@ -229,7 +230,7 @@ fn derive_sequenced_release(
         init_desc_val["sha384"] = json!(new_img_id);
         let init_desc_bytes = serde_json::to_vec(&init_desc_val)
             .map_err(|e| fail(format!("encode derived initramfs.json: {e}")))?;
-        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &init_desc_bytes, key_seed)?;
         if manifest.get("initramfs_descriptor_sha384").is_some() {
             manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
         }
@@ -266,7 +267,7 @@ fn derive_sequenced_release(
         bundle_dir.join(format!("releases/{new_id}/manifest.json")),
         &bytes,
     )?;
-    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bytes, key_seed)?;
+    let sig = sign_detached(SIGNING_DOMAIN_RELEASE_V4, &bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{new_id}/signature.json")),
         &sig,
@@ -334,7 +335,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("images/{bad_img_id}.json")),
         &bad_img_bytes,
     )?;
-    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V3, &bad_img_bytes, key_seed)?;
+    let img_sig = sign_detached(SIGNING_DOMAIN_IMAGE_V4, &bad_img_bytes, key_seed)?;
     fs::write(bundle_dir.join(format!("images/{bad_img_id}.sig")), &img_sig)?;
 
     manifest["name"] = json!("bad-stage1-init");
@@ -350,7 +351,7 @@ fn derive_bad_stage1_init_release(
         kernel_val["initramfs_sha384"] = json!(bad_img_id);
         let kernel_bytes = serde_json::to_vec(&kernel_val)
             .map_err(|e| fail(format!("encode bad kernel.json: {e}")))?;
-        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &kernel_bytes, key_seed)?;
+        let kernel_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &kernel_bytes, key_seed)?;
         if manifest.get("kernel_descriptor_sha384").is_some() {
             manifest["kernel_descriptor_sha384"] = json!(digest(&kernel_bytes));
         }
@@ -367,7 +368,7 @@ fn derive_bad_stage1_init_release(
         init_desc_val["sha384"] = json!(bad_img_id);
         let init_desc_bytes = serde_json::to_vec(&init_desc_val)
             .map_err(|e| fail(format!("encode bad initramfs.json: {e}")))?;
-        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V3, &init_desc_bytes, key_seed)?;
+        let init_desc_sig = sign_detached(SIGNING_DOMAIN_KERNEL_V4, &init_desc_bytes, key_seed)?;
         if manifest.get("initramfs_descriptor_sha384").is_some() {
             manifest["initramfs_descriptor_sha384"] = json!(digest(&init_desc_bytes));
         }
@@ -404,7 +405,7 @@ fn derive_bad_stage1_init_release(
         bundle_dir.join(format!("releases/{bad_rel_id}/manifest.json")),
         &bad_rel_bytes,
     )?;
-    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V3, &bad_rel_bytes, key_seed)?;
+    let rel_sig = sign_detached(SIGNING_DOMAIN_RELEASE_V4, &bad_rel_bytes, key_seed)?;
     fs::write(
         bundle_dir.join(format!("releases/{bad_rel_id}/signature.json")),
         &rel_sig,

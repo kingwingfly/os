@@ -13,7 +13,7 @@
 
 use crate::fs::{AsyncMutex, CowFs, CowFsConfig, CowFsOpenMode};
 use crate::inode::ExtentDataValue;
-use crate::oci_client::{OciClient, OciTransport, verify_pqc_referrers};
+use crate::oci_client::{OciClient, OciTransport, verify_pqc_referrers_dual_at};
 use abi::Errno;
 use abi::contract::{Durability, WriterModel};
 use abi::fs::Timespec;
@@ -1448,7 +1448,8 @@ async fn pull_cowfs_snapshot_to_remote_scoped<
         return Err(Errno::EPROTONOSUPPORT);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_pqc_referrers(client, repo, reference, t).await?;
+        let (digest, key_id, _slh_kid) =
+            verify_pqc_referrers_dual_at(client, repo, reference, t, Some(now.sec)).await?;
         (digest, Some(key_id))
     } else if allow_unsigned_dev {
         (reference.to_string(), None)
@@ -1553,7 +1554,8 @@ pub async fn pull_cowfs_snapshot_with_options<T: OciTransport, H: HeadStore, P: 
         return Err(Errno::EPROTONOSUPPORT);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_pqc_referrers(client, repo, reference, t).await?;
+        let (digest, key_id, _slh_kid) =
+            verify_pqc_referrers_dual_at(client, repo, reference, t, Some(now.sec)).await?;
         (digest, Some(key_id))
     } else if allow_unsigned_dev {
         (reference.to_string(), None)
@@ -2324,7 +2326,9 @@ pub async fn open_oci_snapshot_cowfs_with_options<T: OciTransport>(
         config.crypto = Some(ctx);
     }
     let (pinned_ref, verified_key) = if let Some(t) = trust {
-        let (digest, key_id) = verify_pqc_referrers(&client, repo, reference, t).await?;
+        let now_sec = (config.clock)().sec;
+        let (digest, key_id, _slh_kid) =
+            verify_pqc_referrers_dual_at(&client, repo, reference, t, Some(now_sec)).await?;
         (digest, Some(key_id))
     } else if allow_unsigned_dev {
         (reference.to_string(), None)
