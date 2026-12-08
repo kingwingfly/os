@@ -1060,7 +1060,7 @@ mod helpers {
         active_crypt_mappers: &std::collections::BTreeSet<String>,
         mut boot_loader_exists: E,
         mut lstat_is_symlink: L,
-        mut umount_fn: U,
+        _umount_fn: U,
         mut mount_fn: F,
     ) -> Vec<String>
     where
@@ -1131,38 +1131,19 @@ mod helpers {
             }
             let src = abi::boot::resolve_fstab_source(&entry.spec, &entry.vfstype);
             let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
-            let want_ro_bind = is_bind && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0;
             let fstype = if is_bind || entry.vfstype == "none" || entry.vfstype == "auto" {
                 None
             } else {
                 Some(entry.vfstype.as_str())
             };
             let data = (!opts.fs_data.is_empty()).then_some(opts.fs_data.as_str());
+            // R3-H15 / R4-H20 (#134): `Vfs::mount` atomically applies `MS_RDONLY` and all
+            // requested restrictive mount flags (`nosuid`/`nodev`/`noexec`/`nosymfollow`, across
+            // root and `MS_REC` cloned submounts) during the initial `MS_BIND` transaction,
+            // rejecting symlinks without TOCTOU. Never issue a redundant pathname follow-up
+            // `MS_BIND | MS_REMOUNT | MS_RDONLY` or pathname rollback `umount2`.
             match mount_fn(&src, &norm_target, fstype, opts.mount_flags, data) {
                 Ok(()) => {
-                    if want_ro_bind {
-                        // R2-H9 (#134): VFS copies source mount RW flags on `MS_BIND`; enforce
-                        // `MS_BIND | MS_REMOUNT | MS_RDONLY` immediately and roll back on failure.
-                        let ro_flags = opts.mount_flags
-                            | abi::mount_flags::MS_BIND
-                            | abi::mount_flags::MS_REMOUNT
-                            | abi::mount_flags::MS_RDONLY;
-                        if let Err(err) = mount_fn("", &norm_target, None, ro_flags, None) {
-                            let _ = umount_fn(&norm_target);
-                            let volatile_sensitive = policy.is_some_and(|p| p.volatile_mode)
-                                && (norm_target == "/var"
-                                    || norm_target.starts_with("/var/")
-                                    || norm_target == "/etc"
-                                    || norm_target.starts_with("/etc/"));
-                            if volatile_sensitive || !opts.nofail {
-                                errors.push(format!(
-                                    "{}: read-only bind remount failed: {err}",
-                                    entry.file
-                                ));
-                            }
-                            continue;
-                        }
-                    }
                     mounted.insert(norm_target);
                 }
                 Err(err) => {
@@ -1287,7 +1268,12 @@ mod helpers {
             &active_mappers,
             boot_loader_exists,
             host_lstat_is_symlink,
-            |tgt| os_posix::umount2(std::path::Path::new(tgt), abi::umount_flags::MNT_DETACH),
+            |tgt| {
+                os_posix::umount2(
+                    std::path::Path::new(tgt),
+                    abi::umount_flags::MNT_DETACH | abi::umount_flags::UMOUNT_NOFOLLOW,
+                )
+            },
             mount_fn,
         );
         if errors.is_empty() {
@@ -3152,33 +3138,20 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             }
         });
         // Skips `/`, `/tmp` (already mounted), `/mnt/manual` (noauto), `/mnt/cloud-extra` (_netdev).
-        // R2-H9 (#134): `bind,ro` immediately follows `MS_BIND` with `MS_BIND | MS_REMOUNT | MS_RDONLY`.
+        // R4-H20 (#134): `bind,ro` applies `MS_BIND | MS_RDONLY` atomically in a single mount call
+        // with NO redundant pathname follow-up `MS_REMOUNT`.
         assert_eq!(
             local_calls
                 .iter()
                 .map(|c| c.1.as_str())
                 .collect::<Vec<_>>(),
-            vec![
-                "/mnt/auto",
-                "/mnt/bind",
-                "/mnt/bind",
-                "/mnt/broken",
-                "/mnt/strict-fail"
-            ]
+            vec!["/mnt/auto", "/mnt/bind", "/mnt/broken", "/mnt/strict-fail"]
         );
-        // Bind mount passes fstype=None and MS_BIND | MS_RDONLY, followed by RO remount.
+        // Bind mount passes fstype=None and MS_BIND | MS_RDONLY atomically (no MS_REMOUNT).
         let bind_call = &local_calls[1];
         assert_eq!(bind_call.0, "/var/data");
         assert_eq!(bind_call.2, None);
-        let bind_remount = &local_calls[2];
-        assert_eq!(bind_remount.0, "");
-        assert_ne!(
-            bind_remount.3 & abi::mount_flags::MS_REMOUNT,
-            0,
-            "expected MS_REMOUNT on read-only bind follow-up"
-        );
-        assert_ne!(bind_remount.3 & abi::mount_flags::MS_BIND, 0);
-        assert_ne!(bind_remount.3 & abi::mount_flags::MS_RDONLY, 0);
+        assert_eq!(bind_call.3 & abi::mount_flags::MS_REMOUNT, 0);
         assert_ne!(bind_call.3 & abi::mount_flags::MS_BIND, 0);
         assert_ne!(bind_call.3 & abi::mount_flags::MS_RDONLY, 0);
         // `nofail` on `/mnt/broken` is tolerated; `/mnt/strict-fail` is reported.
@@ -3538,32 +3511,44 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         assert!(called.is_empty());
         assert_eq!(errs_rw_bind.len(), 2, "{errs_rw_bind:?}");
 
-        // R2-H9: Read-only `bind` with `none` fstype issues immediate `MS_BIND | MS_REMOUNT | MS_RDONLY`.
+        // R4-H20: Read-only `bind` with `none` fstype executes a single atomic `MS_BIND | MS_RDONLY`
+        // carrying all requested restrictive flags, with NO redundant pathname `MS_REMOUNT` or `umount2`.
         let mut ops = Vec::new();
+        let mut unmounted_ok = Vec::new();
         let errs_ro_bind = apply_fstab_mounts_with_policy_and_lstat(
-            "/mnt/persist /var/ro-data none bind,ro 0 0\n",
+            "/mnt/persist /var/ro-data none rbind,ro,nosuid,nodev,noexec,nosymfollow 0 0\n",
             "",
             false,
             Some(&policy),
             &empty,
             || false,
             |_| Ok(Some(false)),
-            |_| Ok(()),
+            |tgt| {
+                unmounted_ok.push(tgt.to_string());
+                Ok(())
+            },
             |src, tgt, _, flags, _| {
                 ops.push((src.to_string(), tgt.to_string(), flags));
                 Ok(())
             },
         );
         assert!(errs_ro_bind.is_empty(), "{errs_ro_bind:?}");
-        assert_eq!(ops.len(), 2);
-        assert_ne!(ops[1].2 & abi::mount_flags::MS_REMOUNT, 0);
-        assert_ne!(ops[1].2 & abi::mount_flags::MS_BIND, 0);
-        assert_ne!(ops[1].2 & abi::mount_flags::MS_RDONLY, 0);
+        assert!(unmounted_ok.is_empty(), "{unmounted_ok:?}");
+        assert_eq!(ops.len(), 1, "expected single atomic bind call: {ops:?}");
+        assert_eq!(ops[0].2 & abi::mount_flags::MS_REMOUNT, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_BIND, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_REC, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_RDONLY, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_NOSUID, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_NODEV, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_NOEXEC, 0);
+        assert_ne!(ops[0].2 & abi::mount_flags::MS_NOSYMFOLLOW, 0);
 
-        // R2-H9: If the RO bind remount fails under volatile `/var`, unmount rolls back and fails even with `nofail`!
+        // R4-H20: If atomic RO bind fails (e.g. concurrent `ELOOP` symlink swap), nothing was
+        // mounted and NO pathname `umount2` rollback is issued (cannot detach unrelated mount).
         let mut unmounted = Vec::new();
         let errs_ro_fail = apply_fstab_mounts_with_policy_and_lstat(
-            "/mnt/persist /var/ro-data none bind,ro,nofail 0 0\n",
+            "/mnt/persist /var/ro-data none bind,ro 0 0\n",
             "",
             false,
             Some(&policy),
@@ -3574,15 +3559,9 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
                 unmounted.push(tgt.to_string());
                 Ok(())
             },
-            |_, _, _, flags, _| {
-                if (flags & abi::mount_flags::MS_REMOUNT) != 0 {
-                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "EBUSY"))
-                } else {
-                    Ok(())
-                }
-            },
+            |_, _, _, _, _| Err(io::Error::new(io::ErrorKind::InvalidInput, "ELOOP")),
         );
-        assert_eq!(unmounted, vec!["/var/ro-data"]);
+        assert!(unmounted.is_empty(), "must not umount by pathname on failed atomic bind: {unmounted:?}");
         assert_eq!(errs_ro_fail.len(), 1, "{errs_ro_fail:?}");
     }
 }

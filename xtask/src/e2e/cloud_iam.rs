@@ -6665,6 +6665,209 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     ensure_eq(dup_st, 409, "duplicate catalog DDI version must return 409")?;
 
+    // R4-H13 (#134): Authoritative `POST /api/cloud/catalog/verify-backing` preflight accepts
+    // ordinary unlabelled CowFS sysroots (`src-dt`), rejects wrong head (`409
+    // catalog_root_digest_mismatch`), rejects true backing encryption mismatch (`409
+    // catalog_backing_encryption_mismatch`), and `importctl push-snapshot --register` succeeds
+    // end-to-end on the ordinary unlabelled mounted remote CowFS sysroot.
+    let (vb_ok_st, vb_ok, vb_ok_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/cloud/catalog/verify-backing",
+        Some(&json!({
+            "scope": "org",
+            "org": org_slug,
+            "tenant": tenant,
+            "volume_id": src_vol_id,
+            "expected_root_sha384": src_root_sha384,
+            "zk_encrypted": true,
+        })),
+        &[],
+    )?;
+    ensure_eq(vb_ok_st, 200, &format!("verify-backing happy path: {vb_ok_txt}"))?;
+    ensure_eq(vb_ok["ok"].as_bool(), Some(true), "verify-backing ok=true")?;
+    ensure_eq(
+        vb_ok["root_digest"].as_str(),
+        Some(src_root_sha384.as_str()),
+        "verify-backing root_digest",
+    )?;
+    ensure_eq(
+        vb_ok["encryption_mode"].as_str(),
+        Some("encrypted"),
+        "verify-backing encryption_mode",
+    )?;
+    ensure_eq(
+        vb_ok["zk_encrypted"].as_bool(),
+        Some(true),
+        "verify-backing zk_encrypted",
+    )?;
+    ensure_eq(
+        vb_ok["tenant"].as_str(),
+        Some(tenant.as_str()),
+        "verify-backing tenant",
+    )?;
+
+    let (vb_bad_root_st, vb_bad_root, vb_bad_root_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/cloud/catalog/verify-backing",
+        Some(&json!({
+            "scope": "org",
+            "org": org_slug,
+            "tenant": tenant,
+            "volume_id": src_vol_id,
+            "expected_root_sha384": digest_a,
+            "zk_encrypted": true,
+        })),
+        &[],
+    )?;
+    ensure_eq(
+        vb_bad_root_st,
+        409,
+        &format!("verify-backing wrong head must be 409: {vb_bad_root_txt}"),
+    )?;
+    ensure_eq(
+        vb_bad_root["error"].as_str(),
+        Some("catalog_root_digest_mismatch"),
+        &format!("unexpected verify-backing wrong-head error: {vb_bad_root}"),
+    )?;
+
+    let (vb_enc_st, vb_enc, vb_enc_txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        "/api/cloud/catalog/verify-backing",
+        Some(&json!({
+            "scope": "org",
+            "org": org_slug,
+            "tenant": tenant,
+            "volume_id": src_vol_id,
+            "expected_root_sha384": src_root_sha384,
+            "zk_encrypted": false,
+        })),
+        &[],
+    )?;
+    ensure_eq(
+        vb_enc_st,
+        409,
+        &format!("verify-backing encryption mismatch must be 409: {vb_enc_txt}"),
+    )?;
+    ensure_eq(
+        vb_enc["error"].as_str(),
+        Some("catalog_backing_encryption_mismatch"),
+        &format!("unexpected verify-backing encryption mismatch error: {vb_enc}"),
+    )?;
+
+    // End-to-end `importctl push-snapshot --register` CLI happy path on unlabelled `src-dt`.
+    let cli_att = exec_cmd_ok(
+        page,
+        &["sysrootctl", "attach", &org_slug, "default", "src-dt", "--ro", "--json"],
+        sudo.clone(),
+    )?;
+    let cli_mp = serde_json::from_str::<Value>(&cli_att.stdout)
+        .map_err(|e| fail(format!("parse ro attach src-dt: {e}")))?["mountpoint"]
+        .as_str()
+        .ok_or_else(|| fail("missing ro src-dt mountpoint"))?
+        .to_owned();
+    let org_key_b64 = URL_SAFE_NO_PAD.encode(org_pub_bundle.to_bytes());
+    let seed_key = exec_sh(
+        page,
+        &format!("umask 077 && printf '%s' '{org_key_b64}' > /tmp/p3-org-pub.key"),
+        sudo.clone(),
+    )?;
+    ensure_eq(seed_key.status, 0, &format!("seed org publisher key: {seed_key:?}"))?;
+    let cli_pub_res = exec_cmd(
+        page,
+        &[
+            "importctl",
+            "push-snapshot",
+            &cli_mp,
+            "--kind",
+            "sysext",
+            "--scope",
+            "org",
+            "--org",
+            &org_slug,
+            "--slug",
+            "devtools-cli",
+            "--version",
+            "1.0.0",
+            "--publisher-key-id",
+            &org_key_id,
+            "--key-epoch",
+            "1",
+            "--tenant",
+            &tenant,
+            "--volume-id",
+            &src_vol_id,
+            "--sign-key",
+            "/tmp/p3-org-pub.key",
+            "--register",
+            "--json",
+        ],
+        sudo.clone(),
+    )?;
+    let cli_bad_root_res = exec_cmd(
+        page,
+        &[
+            "importctl",
+            "push-snapshot",
+            &cli_mp,
+            "--kind",
+            "sysext",
+            "--scope",
+            "org",
+            "--org",
+            &org_slug,
+            "--slug",
+            "devtools-cli",
+            "--version",
+            "1.0.1",
+            "--root-sha384",
+            &digest_a,
+            "--publisher-key-id",
+            &org_key_id,
+            "--key-epoch",
+            "1",
+            "--tenant",
+            &tenant,
+            "--volume-id",
+            &src_vol_id,
+            "--sign-key",
+            "/tmp/p3-org-pub.key",
+            "--register",
+            "--json",
+        ],
+        sudo.clone(),
+    )?;
+    let _ = exec_sh(page, "rm -f /tmp/p3-org-pub.key", sudo.clone());
+    exec_cmd_ok(page, &["umount", &cli_mp], sudo.clone())?;
+    ensure_eq(
+        cli_pub_res.status,
+        0,
+        &format!("importctl push-snapshot unlabelled cowfs happy path failed: {cli_pub_res:?}"),
+    )?;
+    let cli_pub_json: Value = serde_json::from_str(&cli_pub_res.stdout)
+        .map_err(|e| fail(format!("parse importctl push-snapshot json: {e} ({})", cli_pub_res.stdout)))?;
+    ensure_eq(
+        cli_pub_json["registered"]["item"]["id"].as_str(),
+        Some(format!("ddi:{org_slug}:devtools-cli:1.0.0").as_str()),
+        "importctl registered canonical id",
+    )?;
+    ensure_eq(
+        cli_pub_json["root_digest_sha384"].as_str(),
+        Some(src_root_sha384.as_str()),
+        "importctl root_digest_sha384",
+    )?;
+    ensure_eq(
+        cli_pub_json["volume"].as_str(),
+        Some(src_vol_id.as_str()),
+        "importctl volume",
+    )?;
+    ensure(
+        cli_bad_root_res.status != 0,
+        format!("importctl push-snapshot with mismatched --root-sha384 must fail: {cli_bad_root_res:?}"),
+    )?;
+
     // Publish a second org DDI backed by `gone-dt`, then delete `gone-dt` so `/claim` still
     // exercises 409 `catalog_backing_not_materialized` when a backing volume disappears later.
     let gone_req = build_signed_catalog_ddi_req(

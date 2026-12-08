@@ -1295,31 +1295,48 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     wait_frame_contains(&sframe, "[data-boot-crypt-list]", "/dev/mapper/vault")?;
     wait_frame_contains(&sframe, "[data-boot-crypt-list]", "Unlocked")?;
-    sframe.wait_for(
-        READY,
-        POLL,
-        r#"(() => {
-            const e = document.querySelector('[data-boot-set-default="local:os-custom.conf"]');
-            if (!e) return false;
-            const r = e.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-        })()"#,
-    )?;
-
-    sframe.click_selector(r#"[data-boot-set-default="local:os-custom.conf"]"#)?;
+    let click_boot_set_default_settled = |selector: &str| -> Result<()> {
+        let deadline = Instant::now() + READY;
+        let visible_pred = format!(
+            r#"(() => {{
+                const e = document.querySelector({sel});
+                if (!e || !e.isConnected) return false;
+                const r = e.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            }})()"#,
+            sel = json!(selector)
+        );
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(CdpError::Timeout(format!(
+                    "timed out waiting to click settled selector {selector}"
+                )));
+            }
+            sframe.wait_for(remaining, POLL, &visible_pred)?;
+            // Brief settle pause across Settings boot-list re-renders before clicking (`#1179`).
+            thread::sleep(Duration::from_millis(50));
+            match sframe.click_selector(selector) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let transient = msg.contains("empty bounds")
+                        || msg.contains("not found")
+                        || msg.contains("no element")
+                        || msg.contains("missing");
+                    if transient && Instant::now() < deadline {
+                        thread::sleep(POLL);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+        }
+    };
+    click_boot_set_default_settled(r#"[data-boot-set-default="local:os-custom.conf"]"#)?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], "default os-custom.conf")?;
 
-    sframe.wait_for(
-        READY,
-        POLL,
-        r#"(() => {
-            const e = document.querySelector('[data-boot-set-default="local:os-local.conf"]');
-            if (!e) return false;
-            const r = e.getBoundingClientRect();
-            return r.width > 0 && r.height > 0;
-        })()"#,
-    )?;
-    sframe.click_selector(r#"[data-boot-set-default="local:os-local.conf"]"#)?;
+    click_boot_set_default_settled(r#"[data-boot-set-default="local:os-local.conf"]"#)?;
     sframe.wait_for(
         READY,
         POLL,

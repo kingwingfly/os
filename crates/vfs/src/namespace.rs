@@ -539,6 +539,7 @@ impl MountNamespace {
                     mountpoint: att.mountpoint.clone(),
                     mountpoint_open: att.mountpoint_open.clone(),
                     mp_parent_node: att.mp_parent_node,
+                    mp_parent_handle: att.mp_parent_handle.clone(),
                     mp_name: att.mp_name.clone(),
                 })
             };

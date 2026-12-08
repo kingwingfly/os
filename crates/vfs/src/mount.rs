@@ -1134,6 +1134,9 @@ pub struct MountAttachment {
     /// Immediate parent directory `NodeId` of `mountpoint` on `parent_pin` (absent when stacked
     /// directly onto the root of `parent_pin`).
     pub mp_parent_node: Option<NodeId>,
+    /// Immediate parent directory [`Handle`] of `mountpoint` on `parent_pin` (used by recursive
+    /// bind ancestry walks when `mountpoint` is a regular file whose `fs.parent` returns `ENOTDIR`).
+    pub mp_parent_handle: Option<Handle>,
     /// Component name of `mountpoint` inside `mp_parent_node`.
     pub mp_name: Option<String>,
 }

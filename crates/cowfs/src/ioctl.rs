@@ -976,10 +976,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         return Err(Errno::ESTALE);
                     }
                     if !fs.is_read_only() {
-                        // R3-H16 (#134): Export from an immutable ReadOnly view matching the exact
-                        // committed head so concurrent writes cannot mutate the exported tar or
-                        // post-upload receipt head.
-                        let mut ro_cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                        // R3-H16 / R4-H22 (#134): Export from an immutable ReadOnly view matching
+                        // both the exact committed head and the mounted subvolume so concurrent
+                        // writes cannot mutate the exported tar and non-`@` mounts never export `@`.
+                        let mut ro_cfg = CowFsConfig::local_browser(Rc::clone(&self.clock))
+                            .with_subvol(fs.subvol());
                         if let Some(ctx) = fs.crypto() {
                             ro_cfg = ro_cfg.with_crypto(ctx.clone());
                         }
@@ -1050,7 +1051,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     Some(snap) => CowFsOpenMode::Snapshot(snap.to_string()),
                     None => CowFsOpenMode::ReadOnly,
                 };
-                let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                let mut cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                if let Some(fs) = &self.mounted {
+                    cfg = cfg.with_subvol(fs.subvol());
+                    if let Some(ctx) = fs.crypto() {
+                        cfg = cfg.with_crypto(ctx.clone());
+                    }
+                }
                 let ro_fs = CowFs::open(
                     Rc::clone(&self.head_store),
                     Rc::clone(&self.pack_store),
@@ -1802,6 +1809,184 @@ mod tests {
             .unwrap();
             assert_eq!(resp2.root_sha384.as_deref(), Some(head_v2.to_hex().as_str()));
             let _ = fs.close_clean().await;
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r4_h22_writable_tar_push_preserves_non_default_subvolume() {
+        use crate::oci_client::{OciHttpReply, OciTransport};
+        use std::cell::RefCell;
+        use std::io::Read;
+        use vfs::{Cred, Filesystem, OpenOptions, WriteAt};
+
+        struct CapturingRegistryTransport {
+            blobs: RefCell<Vec<Vec<u8>>>,
+        }
+        impl OciTransport for CapturingRegistryTransport {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                url: &'a str,
+                _headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, OciHttpReply> {
+                Box::pin(async move {
+                    if method == "HEAD" && url.contains("/blobs/") {
+                        return Ok(OciHttpReply {
+                            status: 404,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        });
+                    }
+                    if method == "POST" && url.contains("/blobs/uploads/") {
+                        return Ok(OciHttpReply {
+                            status: 202,
+                            headers: vec![("location".into(), url.to_string())],
+                            body: Vec::new(),
+                        });
+                    }
+                    if method == "PUT" && url.contains("/blobs/uploads/") {
+                        self.blobs.borrow_mut().push(body.to_vec());
+                        let dig = crate::oci_sha256(body).to_prefixed();
+                        return Ok(OciHttpReply {
+                            status: 201,
+                            headers: vec![("docker-content-digest".into(), dig)],
+                            body: Vec::new(),
+                        });
+                    }
+                    if method == "PUT" && url.contains("/manifests/") {
+                        let dig = crate::oci_sha256(body).to_prefixed();
+                        return Ok(OciHttpReply {
+                            status: 201,
+                            headers: vec![("docker-content-digest".into(), dig)],
+                            body: Vec::new(),
+                        });
+                    }
+                    Ok(OciHttpReply {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("r4-h22-subvol-tar".into());
+            let now = (test_clock())();
+            let pub_ctx = VolumeCryptoContext::public_unencrypted();
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&pub_ctx),
+            )
+            .await
+            .unwrap();
+
+            // Seed default `@` subvolume with `default-only.txt` and create `@app`.
+            let default_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()).with_crypto(pub_ctx.clone()),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut wopts = OpenOptions::new();
+            wopts.write(true);
+            wopts.create(true);
+            let (_, fh) = default_fs
+                .create(&Cred::root(), &default_fs.root(), "default-only.txt", 0o644, &wopts)
+                .await
+                .unwrap();
+            default_fs
+                .write_at(&fh, b"from-default-subvol", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            default_fs.release(&fh).await.unwrap();
+            default_fs.create_subvol("@app", 0o755).await.unwrap();
+            default_fs.commit_tx_group().await.unwrap();
+            default_fs.close_clean().await.unwrap();
+
+            // Mount writable on non-default `@app`, write `app-only.txt`, commit, and tar-push.
+            let app_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock())
+                        .with_subvol("@app")
+                        .with_crypto(pub_ctx),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(app_fs.subvol(), "@app");
+            let (_, afh) = app_fs
+                .create(&Cred::root(), &app_fs.root(), "app-only.txt", 0o644, &wopts)
+                .await
+                .unwrap();
+            app_fs
+                .write_at(&afh, b"from-app-subvol", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            app_fs.release(&afh).await.unwrap();
+            app_fs.commit_tx_group().await.unwrap();
+            let head_hex = app_fs.current_head().root.to_hex();
+
+            let dev = CowFsVolumeDevice::from_mounted(Rc::clone(&app_fs));
+            let transport = Rc::new(CapturingRegistryTransport {
+                blobs: RefCell::new(Vec::new()),
+            });
+            let req = CowfsOciPushReq {
+                reference: "official/subvol-app:1.0.0".into(),
+                volume: Some(vol.0.clone()),
+                snapshot: None,
+                tar: true,
+                max_layers_per_shard: None,
+                allow_public_unencrypted: true,
+                expected_root_sha384: Some(head_hex.clone()),
+                attach_signature: None,
+            };
+            let resp = dev
+                .cowfs_oci_push(&req, Rc::clone(&transport) as Rc<dyn OciTransport>)
+                .await
+                .unwrap();
+            assert_eq!(resp.root_sha384.as_deref(), Some(head_hex.as_str()));
+
+            // Collect raw + gunzipped uploaded blobs and verify `@app`'s file was exported, NOT `@`'s.
+            let mut joined = Vec::new();
+            for blob in transport.blobs.borrow().iter() {
+                if blob.starts_with(&[0x1f, 0x8b]) {
+                    let mut dec = flate2::read::GzDecoder::new(blob.as_slice());
+                    let _ = dec.read_to_end(&mut joined);
+                } else {
+                    joined.extend_from_slice(blob);
+                }
+            }
+            let text = String::from_utf8_lossy(&joined);
+            assert!(
+                text.contains("app-only.txt") && text.contains("from-app-subvol"),
+                "tar export missing @app entry"
+            );
+            assert!(
+                !text.contains("default-only.txt") && !text.contains("from-default-subvol"),
+                "tar export leaked default @ subvolume entry"
+            );
+            let _ = app_fs.close_clean().await;
         })
         .unwrap();
     }

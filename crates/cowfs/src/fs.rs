@@ -1490,6 +1490,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
     pub fn volume_id(&self) -> &VolumeId {
         &self.volume_id
     }
+
+    /// Mounted subvolume name (e.g., `"@"`, `"@home"`).
+    pub fn subvol(&self) -> &str {
+        &self.subvol
+    }
     fn clone_volume_identity(&self) -> String {
         if self.capabilities.durability == abi::contract::Durability::FencedCommit {
             self.head_store.filesystem_identity(&self.volume_id)

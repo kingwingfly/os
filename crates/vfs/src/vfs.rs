@@ -489,6 +489,7 @@ struct SubmountSpec {
     parent_id: MountId,
     mountpoint: Handle,
     mp_parent_node: Option<NodeId>,
+    mp_parent_handle: Option<Handle>,
     mp_name: Option<String>,
     backing: Rc<MountBacking>,
     root: Handle,
@@ -1117,17 +1118,70 @@ impl Vfs {
         must_be_dir: bool,
         symlink_as_enotdir: bool,
     ) -> Result<(MountPin, Entry, Option<(MountPin, Handle, String)>)> {
+        self.walk_mount_target_no_symlinks_inner(
+            cred,
+            ns,
+            ctx,
+            fds,
+            start,
+            target,
+            must_be_dir,
+            symlink_as_enotdir,
+            false,
+        )
+        .await
+    }
+
+    /// Resolve a `umount2(..., UMOUNT_NOFOLLOW)` target without following any intermediate
+    /// (`ELOOP`) or terminal (`EINVAL`) symlink (`#134` R4-H20), descending onto the topmost
+    /// final mount with `WalkFlags::UMOUNT_FINAL` so root/owners can still unmount revoked mounts.
+    async fn walk_umount_target_no_symlinks(
+        &self,
+        cred: &Cred,
+        ns: &Rc<RefCell<MountNamespace>>,
+        ctx: &crate::context::FsContext,
+        fds: &impl crate::walk::FdLookup,
+        start: &StartAnchor,
+        target: &str,
+    ) -> Result<(MountPin, Entry, Option<(MountPin, Handle, String)>)> {
+        self.walk_mount_target_no_symlinks_inner(
+            cred, ns, ctx, fds, start, target, false, false, true,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_mount_target_no_symlinks_inner(
+        &self,
+        cred: &Cred,
+        ns: &Rc<RefCell<MountNamespace>>,
+        ctx: &crate::context::FsContext,
+        fds: &impl crate::walk::FdLookup,
+        start: &StartAnchor,
+        target: &str,
+        must_be_dir: bool,
+        symlink_as_enotdir: bool,
+        umount_final: bool,
+    ) -> Result<(MountPin, Entry, Option<(MountPin, Handle, String)>)> {
         if target.is_empty() {
             return Err(Errno::ENOENT);
         }
         if target.contains('\0') {
             return Err(Errno::EINVAL);
         }
+        if target.len() > abi::PATH_MAX {
+            return Err(Errno::ENAMETOOLONG);
+        }
         let bridge: &dyn ProcBridge = &*self.inner;
         let trailing_slash = target.ends_with('/');
         let comps: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
         let start_from_root = target.starts_with('/') || matches!(start, StartAnchor::Root);
         if comps.is_empty() {
+            let root_flags = if umount_final {
+                WalkFlags::UMOUNT_FINAL
+            } else {
+                WalkFlags::EMPTY
+            };
             let root_res = walk(
                 cred,
                 ns,
@@ -1136,7 +1190,7 @@ impl Vfs {
                 Some(bridge),
                 &StartAnchor::Root,
                 "/",
-                WalkFlags::EMPTY,
+                root_flags,
             )
             .await?;
             let WalkResult::Found {
@@ -1149,7 +1203,9 @@ impl Vfs {
                 return Err(Errno::ENOENT);
             };
             if magic.is_some() || entry.metadata.is_symlink() {
-                return Err(if symlink_as_enotdir {
+                return Err(if umount_final {
+                    Errno::EINVAL
+                } else if symlink_as_enotdir {
                     Errno::ENOTDIR
                 } else {
                     Errno::ELOOP
@@ -1170,6 +1226,11 @@ impl Vfs {
             } else {
                 start.clone()
             };
+            let step_flags = if is_last && umount_final {
+                WalkFlags::UMOUNT_FINAL
+            } else {
+                WalkFlags::EMPTY
+            };
             let step_res = walk(
                 cred,
                 ns,
@@ -1178,9 +1239,13 @@ impl Vfs {
                 Some(bridge),
                 &step_anchor,
                 seg,
-                WalkFlags::EMPTY,
+                step_flags,
             )
             .await;
+            // Release the cloned `FileRef` held by `step_anchor` immediately so closing
+            // `owned_anchor` below releases the directory handle synchronously instead of
+            // queuing deferred driver releases (R4-L8).
+            drop(step_anchor);
             let resolved = match step_res {
                 Ok(r) => r,
                 Err(e) => {
@@ -1206,7 +1271,9 @@ impl Vfs {
                 if let Some(prev) = owned_anchor.take() {
                     let _ = prev.open.close().await;
                 }
-                return Err(if is_last && symlink_as_enotdir {
+                return Err(if is_last && umount_final {
+                    Errno::EINVAL
+                } else if is_last && symlink_as_enotdir {
                     Errno::ENOTDIR
                 } else {
                     Errno::ELOOP
@@ -1294,31 +1361,37 @@ impl Vfs {
                 &dst_entry.handle,
             )
             .await?;
-        let (mp_parent_node, mp_name) = if dst_entry.handle.node == dst_pin.root_node() {
-            (None, None)
-        } else if let Some((step_pin, step_parent, step_name)) = last_step
-            && step_pin.id() == dst_pin.id()
-        {
-            (Some(step_parent.node), Some(step_name))
-        } else if dst_entry.metadata.is_dir()
-            && let Some((parent_entry, name)) = dst_pin
-                .guard_op(
-                    cred,
-                    false,
-                    false,
-                    dst_pin.fs().parent(cred, &dst_entry.handle),
+        let (mp_parent_node, mp_parent_handle, mp_name) =
+            if dst_entry.handle.node == dst_pin.root_node() {
+                (None, None, None)
+            } else if let Some((step_pin, step_parent, step_name)) = last_step
+                && step_pin.id() == dst_pin.id()
+            {
+                (Some(step_parent.node), Some(step_parent), Some(step_name))
+            } else if dst_entry.metadata.is_dir()
+                && let Some((parent_entry, name)) = dst_pin
+                    .guard_op(
+                        cred,
+                        false,
+                        false,
+                        dst_pin.fs().parent(cred, &dst_entry.handle),
+                    )
+                    .await?
+            {
+                (
+                    Some(parent_entry.handle.node),
+                    Some(parent_entry.handle),
+                    Some(name),
                 )
-                .await?
-        {
-            (Some(parent_entry.handle.node), Some(name))
-        } else {
-            (None, None)
-        };
+            } else {
+                (None, None, None)
+            };
         Ok(MountAttachment {
             parent_pin: dst_pin,
             mountpoint: dst_entry.handle.clone(),
             mountpoint_open,
             mp_parent_node,
+            mp_parent_handle,
             mp_name,
         })
     }
@@ -1832,6 +1905,7 @@ impl Vfs {
             id: MountId,
             mp_handle: Handle,
             mp_parent_node: Option<NodeId>,
+            mp_parent_handle: Option<Handle>,
             mp_name: Option<String>,
             slot: Rc<MountSlot>,
             root: Handle,
@@ -1854,6 +1928,7 @@ impl Vfs {
                             id: child_id,
                             mp_handle: att.mountpoint.clone(),
                             mp_parent_node: att.mp_parent_node,
+                            mp_parent_handle: att.mp_parent_handle.clone(),
                             mp_name: att.mp_name.clone(),
                             slot: Rc::clone(&ce.slot),
                             root: ce.root.clone(),
@@ -1905,6 +1980,7 @@ impl Vfs {
                 } else {
                     cur_slot.check_owner(cred)?;
                     let mut probe = child.mp_handle.clone();
+                    let mut used_parent_fallback = false;
                     loop {
                         if probe.node == boundary_node {
                             inside = true;
@@ -1915,12 +1991,27 @@ impl Vfs {
                         }
                         match cur_slot
                             .guard_op(cred, false, false, cur_slot.backing.fs.parent(cred, &probe))
-                            .await?
+                            .await
                         {
-                            Some((p_entry, _)) => {
+                            Ok(Some((p_entry, _))) => {
                                 probe = p_entry.handle;
                             }
-                            None => break,
+                            Ok(None) => break,
+                            Err(Errno::ENOTDIR) if !used_parent_fallback => {
+                                // R4-M25 (#134): Regular-file mountpoints return `ENOTDIR` from
+                                // `fs.parent(file)` (e.g. MemFS); continue ancestry resolution from
+                                // the recorded parent directory handle.
+                                used_parent_fallback = true;
+                                if let Some(ref ph) = child.mp_parent_handle {
+                                    probe = ph.clone();
+                                } else if child.mp_parent_node == Some(boundary_node) {
+                                    inside = true;
+                                    break;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Err(e) => return Err(e),
                         }
                     }
                 }
@@ -1933,6 +2024,7 @@ impl Vfs {
                     parent_id: cur_id,
                     mountpoint: child.mp_handle.clone(),
                     mp_parent_node: child.mp_parent_node,
+                    mp_parent_handle: child.mp_parent_handle.clone(),
                     mp_name: child.mp_name.clone(),
                     backing: Rc::clone(&child.slot.backing),
                     root: child.root.clone(),
@@ -2101,23 +2193,49 @@ impl Vfs {
                         .refresh_ro()
                         .await?;
                 }
-                pin.slot().set_flags(new_flags);
+                let root_flags = if (clean & mount_flags::MS_BIND != 0) && new_flags.rdonly {
+                    // R4-M24 (#134): When tightening a bind mount read-only, preserve inherited
+                    // unlocked restrictions (such as `noexec`/`nosuid`/`nodev`/`nosymfollow`).
+                    let mut rf = pin.flags();
+                    rf.rdonly = true;
+                    rf.nosuid |= new_flags.nosuid;
+                    rf.nodev |= new_flags.nodev;
+                    rf.noexec |= new_flags.noexec;
+                    rf.nosymfollow |= new_flags.nosymfollow;
+                    rf.synchronous |= new_flags.synchronous;
+                    rf.dirsync |= new_flags.dirsync;
+                    rf.nodiratime |= new_flags.nodiratime;
+                    rf.lazytime |= new_flags.lazytime;
+                    if clean & mount_flags::MS_NOATIME != 0 {
+                        rf.atime = crate::mount::AtimeMode::Noatime;
+                    } else if clean & mount_flags::MS_STRICTATIME != 0 {
+                        rf.atime = crate::mount::AtimeMode::Strictatime;
+                    }
+                    rf
+                } else {
+                    new_flags
+                };
+                pin.slot().set_flags(root_flags);
                 for child in &descendant_pins {
-                    let child_flags = if new_flags.rdonly {
-                        // R3-H15 (#134): Propagate `MS_RDONLY` (and strictly tighter flags)
-                        // recursively across every cloned child submount without weakening any
-                        // existing or locked restrictions on the child.
-                        let mut cf = child.flags();
-                        cf.rdonly = true;
-                        cf.nosuid |= new_flags.nosuid;
-                        cf.nodev |= new_flags.nodev;
-                        cf.noexec |= new_flags.noexec;
-                        cf.nosymfollow |= new_flags.nosymfollow;
-                        cf
-                    } else {
-                        new_flags
-                    };
-                    child.slot().set_flags(child_flags);
+                    // R3-H15 / R4-M24 (#134): Propagate `rdonly` state and strictly tighter flags
+                    // recursively across every cloned child submount while preserving each child's
+                    // existing per-slot restrictions.
+                    let mut cf = child.flags();
+                    cf.rdonly = new_flags.rdonly;
+                    cf.nosuid |= new_flags.nosuid;
+                    cf.nodev |= new_flags.nodev;
+                    cf.noexec |= new_flags.noexec;
+                    cf.nosymfollow |= new_flags.nosymfollow;
+                    cf.synchronous |= new_flags.synchronous;
+                    cf.dirsync |= new_flags.dirsync;
+                    cf.nodiratime |= new_flags.nodiratime;
+                    cf.lazytime |= new_flags.lazytime;
+                    if clean & mount_flags::MS_NOATIME != 0 {
+                        cf.atime = crate::mount::AtimeMode::Noatime;
+                    } else if clean & mount_flags::MS_STRICTATIME != 0 {
+                        cf.atime = crate::mount::AtimeMode::Strictatime;
+                    }
+                    child.slot().set_flags(cf);
                 }
                 ns.borrow_mut().bump_generation();
                 return Ok(());
@@ -2223,13 +2341,28 @@ impl Vfs {
 
                 let ns_id = ns.borrow().id();
                 let bind_id = self.inner.alloc_mount_id();
-                let bind_rdonly = clean & mount_flags::MS_RDONLY != 0;
+                let req_bind_flags = MountFlags::from_accepted(clean);
+                let apply_bind_flags = |flags: &mut MountFlags| {
+                    // R3-H15 / R4-H20 (#134): Apply `MS_RDONLY` and all requested restrictive
+                    // mount flags atomically to the bind root and every cloned child submount
+                    // before publishing, while preserving all inherited restrictions.
+                    flags.rdonly |= req_bind_flags.rdonly;
+                    flags.nosuid |= req_bind_flags.nosuid;
+                    flags.nodev |= req_bind_flags.nodev;
+                    flags.noexec |= req_bind_flags.noexec;
+                    flags.nosymfollow |= req_bind_flags.nosymfollow;
+                    flags.synchronous |= req_bind_flags.synchronous;
+                    flags.dirsync |= req_bind_flags.dirsync;
+                    flags.nodiratime |= req_bind_flags.nodiratime;
+                    flags.lazytime |= req_bind_flags.lazytime;
+                    if clean & mount_flags::MS_NOATIME != 0 {
+                        flags.atime = crate::mount::AtimeMode::Noatime;
+                    } else if clean & mount_flags::MS_STRICTATIME != 0 {
+                        flags.atime = crate::mount::AtimeMode::Strictatime;
+                    }
+                };
                 let mut root_bind_flags = src_pin.flags();
-                if bind_rdonly {
-                    // R3-H15 (#134): Apply `MS_RDONLY` atomically to the bind root (and every
-                    // cloned child submount below) before attaching so there is no writable gap.
-                    root_bind_flags.rdonly = true;
-                }
+                apply_bind_flags(&mut root_bind_flags);
                 let bind_slot = MountSlot::new(
                     bind_id,
                     ns_id,
@@ -2268,12 +2401,11 @@ impl Vfs {
                             mountpoint: sub.mountpoint,
                             mountpoint_open,
                             mp_parent_node: sub.mp_parent_node,
+                            mp_parent_handle: sub.mp_parent_handle,
                             mp_name: sub.mp_name,
                         };
                         let mut sub_flags = sub.flags;
-                        if bind_rdonly {
-                            sub_flags.rdonly = true;
-                        }
+                        apply_bind_flags(&mut sub_flags);
                         let slot = MountSlot::new(
                             self.inner.alloc_mount_id(),
                             ns_id,
@@ -2599,24 +2731,37 @@ impl Vfs {
 
             let ctx_snap = fs_ctx.borrow().clone();
             let bridge: &dyn ProcBridge = &*self.inner;
-            let mut walk_flags = WalkFlags::UMOUNT_FINAL;
-            if clean & umount_flags::UMOUNT_NOFOLLOW == 0 {
-                walk_flags |= WalkFlags::FOLLOW_LAST;
-            }
-
-            let resolved = walk(
-                &cred,
-                &ns,
-                &ctx_snap,
-                &fds,
-                Some(bridge),
-                &StartAnchor::AtFdCwd,
-                target,
-                walk_flags,
-            )
-            .await?;
-            let WalkResult::Found { pin, entry, .. } = resolved else {
-                return Err(Errno::ENOENT);
+            // R4-H20 (#134): When `UMOUNT_NOFOLLOW` is passed, reject BOTH intermediate (`ELOOP`)
+            // and terminal (`EINVAL`) symlinks component-by-component instead of only the final
+            // segment, so concurrent symlink swaps cannot redirect unmount/rollback onto another mount.
+            let (pin, entry) = if clean & umount_flags::UMOUNT_NOFOLLOW != 0 {
+                let (pin, entry, _) = self
+                    .walk_umount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &ctx_snap,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        target,
+                    )
+                    .await?;
+                (pin, entry)
+            } else {
+                let resolved = walk(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    Some(bridge),
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    WalkFlags::UMOUNT_FINAL | WalkFlags::FOLLOW_LAST,
+                )
+                .await?;
+                let WalkResult::Found { pin, entry, .. } = resolved else {
+                    return Err(Errno::ENOENT);
+                };
+                (pin, entry)
             };
 
             let target_id = pin.id();
@@ -5270,5 +5415,220 @@ mod r3_mount_tests {
         ))
         .unwrap();
         run(vfs.close(1, fd)).unwrap();
+    }
+
+    fn read_mountinfo(vfs: &Vfs, pid: u32) -> String {
+        let (cred, ns, fs_ctx, _) = vfs.snapshot_proc(pid).unwrap();
+        let root = fs_ctx.borrow().root.clone();
+        run(crate::namespace::format_mountinfo(&cred, &ns, &root, true))
+    }
+
+    #[test]
+    fn r4_h20_atomic_bind_flags_umount_nofollow_expected_id_and_file_submount() {
+        let vfs = new_tmpfs_vfs();
+        for d in [
+            "/src",
+            "/src/sub",
+            "/dst_flags",
+            "/dst_inherit",
+            "/dst_file_rec",
+            "/real",
+            "/real/mnt",
+            "/other",
+        ] {
+            run(vfs.mkdirat(1, StartAnchor::Root, d, 0o755)).unwrap();
+        }
+        // Create source hierarchy with unlocked `noexec` on `/src` and a child tmpfs at `/src/sub`.
+        run(vfs.mount(
+            1,
+            "tmpfs",
+            "/src",
+            Some("tmpfs"),
+            mount_flags::MS_NOEXEC,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/src/sub", 0o755)).unwrap();
+        run(vfs.mount(1, "tmpfs", "/src/sub", Some("tmpfs"), 0, None)).unwrap();
+
+        // 1. Atomic `MS_BIND | MS_REC` applies all requested restrictive flags across root + child.
+        run(vfs.mount(
+            1,
+            "/src",
+            "/dst_flags",
+            None,
+            mount_flags::MS_BIND
+                | mount_flags::MS_REC
+                | mount_flags::MS_RDONLY
+                | mount_flags::MS_NOSUID
+                | mount_flags::MS_NODEV
+                | mount_flags::MS_NOEXEC
+                | mount_flags::MS_NOSYMFOLLOW,
+            None,
+        ))
+        .unwrap();
+        let mountinfo = read_mountinfo(&vfs, 1);
+        for mp in ["/dst_flags", "/dst_flags/sub"] {
+            let line = mountinfo
+                .lines()
+                .find(|l| l.split_whitespace().nth(4) == Some(mp))
+                .unwrap_or_else(|| panic!("missing {mp} in mountinfo:\n{mountinfo}"));
+            let opts = line.split_whitespace().nth(5).unwrap_or("");
+            for flag in ["ro", "nosuid", "nodev", "noexec", "nosymfollow"] {
+                assert!(
+                    opts.split(',').any(|o| o == flag),
+                    "expected {flag} on {mp}, got {opts} (line: {line})"
+                );
+            }
+        }
+
+        // 2. R4-M24: `MS_BIND | MS_RDONLY` and `MS_BIND | MS_REMOUNT | MS_RDONLY` preserve inherited
+        //    unlocked `noexec` on root (and recursive writable remount preserves child's `nosuid`).
+        run(vfs.mount(
+            1,
+            "/src",
+            "/dst_inherit",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC | mount_flags::MS_RDONLY,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mount(
+            1,
+            "",
+            "/dst_inherit",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REMOUNT | mount_flags::MS_RDONLY,
+            None,
+        ))
+        .unwrap();
+        let mi2 = read_mountinfo(&vfs, 1);
+        let inh_line = mi2
+            .lines()
+            .find(|l| l.split_whitespace().nth(4) == Some("/dst_inherit"))
+            .unwrap();
+        let inh_opts = inh_line.split_whitespace().nth(5).unwrap();
+        assert!(
+            inh_opts.split(',').any(|o| o == "noexec") && inh_opts.split(',').any(|o| o == "ro"),
+            "expected inherited noexec + ro on /dst_inherit, got {inh_opts}"
+        );
+
+        // 3. R4-M25: Recursive bind succeeds when subtree contains a regular-file bind mount.
+        let sf = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            "/other/file.txt",
+            abi::O_WRONLY | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap();
+        run(vfs.write(1, sf, b"bound-file")).unwrap();
+        run(vfs.close(1, sf)).unwrap();
+        let tf = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            "/src/sub/file.txt",
+            abi::O_WRONLY | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap();
+        run(vfs.close(1, tf)).unwrap();
+        run(vfs.mount(
+            1,
+            "/other/file.txt",
+            "/src/sub/file.txt",
+            None,
+            mount_flags::MS_BIND,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mount(
+            1,
+            "/src",
+            "/dst_file_rec",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC | mount_flags::MS_RDONLY,
+            None,
+        ))
+        .unwrap();
+        assert_eq!(
+            run(vfs.openat(
+                1,
+                StartAnchor::Root,
+                "/dst_file_rec/sub/file.txt",
+                abi::O_WRONLY,
+                0,
+            )),
+            Err(Errno::EROFS)
+        );
+
+        // 4. R4-H20: `umount2(..., UMOUNT_NOFOLLOW)` rejects BOTH intermediate (`ELOOP`) and
+        //    terminal (`EINVAL`) symlinks without detaching `/real/mnt`, and `umount2_expected`
+        //    checks exact `MountId`.
+        run(vfs.mount(1, "tmpfs", "/real/mnt", Some("tmpfs"), 0, None)).unwrap();
+        run(vfs.symlinkat(1, "/real", StartAnchor::Root, "/sym_dir")).unwrap();
+        run(vfs.symlinkat(1, "/real/mnt", StartAnchor::Root, "/sym_mnt")).unwrap();
+        assert_eq!(
+            run(vfs.umount2(
+                1,
+                "/sym_dir/mnt",
+                umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            )),
+            Err(Errno::ELOOP)
+        );
+        assert_eq!(
+            run(vfs.umount2(
+                1,
+                "/sym_mnt",
+                umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            )),
+            Err(Errno::EINVAL)
+        );
+        let mi3 = read_mountinfo(&vfs, 1);
+        let real_mnt_id = mi3
+            .lines()
+            .find(|l| l.split_whitespace().nth(4) == Some("/real/mnt"))
+            .and_then(|l| l.split_whitespace().next())
+            .and_then(|s| s.parse::<u64>().ok())
+            .expect("/real/mnt must still be mounted");
+        // Mismatched expected MountId must NOT detach `/real/mnt`.
+        run(vfs.umount2_expected(
+            1,
+            "/real/mnt",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            Some(MountId(real_mnt_id + 9999)),
+        ))
+        .unwrap();
+        let mi4 = read_mountinfo(&vfs, 1);
+        assert!(
+            mi4.lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/real/mnt")),
+            "wrong expected MountId detached /real/mnt"
+        );
+        // Exact expected MountId detaches `/real/mnt`.
+        run(vfs.umount2_expected(
+            1,
+            "/real/mnt",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            Some(MountId(real_mnt_id)),
+        ))
+        .unwrap();
+        let mi5 = read_mountinfo(&vfs, 1);
+        assert!(
+            !mi5.lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/real/mnt")),
+            "exact expected MountId should detach /real/mnt"
+        );
+
+        // 5. R4-L7: Overlong target path (> PATH_MAX) fails with ENAMETOOLONG.
+        let overlong = format!("/{}", "a/".repeat(abi::PATH_MAX / 2 + 2));
+        assert_eq!(
+            run(vfs.mount(1, "tmpfs", &overlong, Some("tmpfs"), 0, None)),
+            Err(Errno::ENAMETOOLONG)
+        );
+        assert_eq!(
+            run(vfs.umount2(1, &overlong, umount_flags::UMOUNT_NOFOLLOW)),
+            Err(Errno::ENAMETOOLONG)
+        );
     }
 }
