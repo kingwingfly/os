@@ -4151,6 +4151,7 @@ mod tests {
             let result = crate::boot_stage::pivot_stage1_mounts(
                 &vfs,
                 "/sysroot",
+                None,
                 vec![("/proc", id, attachment)],
                 Some(&tracked_mounts),
                 async {
@@ -6884,6 +6885,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         let pivot_err = block_on(crate::boot_stage::pivot_stage1_mounts(
             &vfs,
             "/sysroot",
+            None,
             vec![("/mnt/local", carrier_id, carrier_att)],
             Some(&tracked),
             async {
@@ -6963,6 +6965,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         let dirty_err = block_on(crate::boot_stage::pivot_stage1_mounts(
             &vfs,
             "/sysroot",
+            None,
             vec![("/mnt/local", carrier_id2, carrier_att2)],
             Some(&tracked2),
             async {
@@ -7114,6 +7117,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         let err = block_on(crate::boot_stage::pivot_stage1_mounts(
             &vfs,
             "/sysroot",
+            None,
             vec![("/mnt/local", carrier_id, carrier_att)],
             Some(&tracked),
             async {

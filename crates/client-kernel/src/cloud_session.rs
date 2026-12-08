@@ -447,9 +447,13 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
 #[derive(Default)]
 struct Stage1BootAttempt {
     sysroot: Option<vfs::MountId>,
-    /// R6-H11 (#134): When bind rollback or carrier restoration encounters an un-unwound boot
-    /// mount, foreign descendant, or preserved carrier under `/sysroot`, refuse to call
-    /// `detach_subtree(self.sysroot)` in `cleanup`.
+    /// R7-H10 (#134): Exact `MountId`s allocated by this `Stage1BootAttempt` (`self.sysroot` plus
+    /// every Stage-1 submount created beneath it) so unblocked cleanup uses
+    /// `detach_subtree_if_owned` and refuses (`EBUSY`) to detach unrelated foreign child mounts.
+    owned_mount_ids: std::collections::BTreeSet<vfs::MountId>,
+    /// R6-H11 / R7-H9 / R7-H10 (#134): When bind rollback, carrier restoration, or owned-subtree
+    /// verification encounters an un-unwound boot mount, foreign descendant, or preserved carrier
+    /// under `/sysroot`, refuse to detach `/sysroot` AND retain all backing handles open.
     preserve_sysroot_on_cleanup: bool,
     crypt_mappers: Vec<String>,
     root: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
@@ -460,9 +464,50 @@ struct Stage1BootAttempt {
     policy_locked: bool,
 }
 
+/// R7-H9 (#134): Shared helper that either retains a still-mounted `CowFs` backing handle +
+/// `active_volumes`/`vd0` slot intact when `/sysroot` was preserved (`EBUSY`), or cleanly detaches
+/// `vd0` and calls `close_clean()` once `/sysroot` is detached.
+async fn finalize_root_cowfs_on_cleanup<
+    H: cowtree::HeadStore + 'static,
+    P: cowtree::PackStore + 'static,
+>(
+    preserve_backing: bool,
+    fs: Rc<CowFs<H, P>>,
+    active_volumes: &mut std::collections::HashMap<String, Rc<CowFs<H, P>>>,
+    devices: &vfs::vblk::VblkRegistry,
+) -> std::result::Result<Option<Rc<CowFs<H, P>>>, (Errno, Rc<CowFs<H, P>>)> {
+    if preserve_backing {
+        return Ok(Some(fs));
+    }
+    if active_volumes
+        .remove(&fs.current_head().volume.0)
+        .is_some()
+    {
+        let _ = devices.detach("vd0");
+    }
+    match fs.close_clean().await {
+        Ok(()) => Ok(None),
+        Err(e) => Err((e, fs)),
+    }
+}
+
 impl Stage1BootAttempt {
+    fn record_sysroot(&mut self, id: vfs::MountId) {
+        self.sysroot = Some(id);
+        self.owned_mount_ids.insert(id);
+    }
+
+    fn record_mount(&mut self, id: vfs::MountId) {
+        self.owned_mount_ids.insert(id);
+    }
+
+    fn clear_sysroot_handoff(&mut self) {
+        self.sysroot = None;
+        self.owned_mount_ids.clear();
+    }
+
     fn detach_sysroot_on_cleanup(
-        &self,
+        &mut self,
         ns: &Rc<RefCell<vfs::MountNamespace>>,
     ) -> vfs::Result<()> {
         if let Some(id) = self.sysroot {
@@ -471,66 +516,98 @@ impl Stage1BootAttempt {
                 // overmounts / descendants and un-restored carriers are NOT detached.
                 return Err(Errno::EBUSY);
             }
-            // Detach this attempt's entire subtree, including /sysroot/boot, even if a
-            // disconnected remote root can no longer resolve individual mountpoints.
-            ns.borrow_mut().detach_subtree(id).map(drop)?;
+            // R7-H10 (#134): Detach ONLY when `id` and every descendant belong to this attempt's
+            // recorded `owned_mount_ids`. If any foreign child mount sits beneath `/sysroot`,
+            // fail closed with `EBUSY` and preserve both `/sysroot` and its backing handles.
+            let mut owned = self.owned_mount_ids.clone();
+            owned.insert(id);
+            match ns.borrow_mut().detach_subtree_if_owned(id, &owned) {
+                Ok(_detached) => {}
+                Err(Errno::EBUSY) => {
+                    self.preserve_sysroot_on_cleanup = true;
+                    return Err(Errno::EBUSY);
+                }
+                Err(e) => {
+                    if ns.borrow().contains_mount(id) {
+                        self.preserve_sysroot_on_cleanup = true;
+                    }
+                    return Err(e);
+                }
+            }
         }
         Ok(())
     }
 
-    async fn cleanup(self, kernel: &Kernel) -> vfs::Result<()> {
+    async fn cleanup(mut self, kernel: &Kernel) -> vfs::Result<()> {
         let mut result = if self.sysroot.is_some() {
             let ns = kernel.vfs_rt.borrow().vfs.system_namespace();
             self.detach_sysroot_on_cleanup(&ns)
         } else {
             Ok(())
         };
-        if !self.crypt_mappers.is_empty() {
-            let dm_reg = kernel.vfs_rt.borrow().dm_reg.clone();
-            let root_cred = Cred::root();
-            for name in self.crypt_mappers.into_iter().rev() {
-                if let Err(e) = dm_reg.remove_mapping(&root_cred, &name).await
-                    && e != Errno::ENOENT
-                {
+        let preserve_backing = self.preserve_sysroot_on_cleanup;
+        if preserve_backing {
+            // R7-H9 (#134): `/sysroot` remained attached (`EBUSY`); do NOT detach `vd0`, drop
+            // `active_volumes`, remove crypt mappers, or call `close_clean()` / `close_mounts()`
+            // on still-mounted backing handles (which would leave live mounts returning `EBADF`).
+            // Transfer any owned handles & dirty guards into `VfsRuntime` recovery state instead.
+            let mut rt = kernel.vfs_rt.borrow_mut();
+            if let Some(fs) = self.root {
+                rt.root_cowfs = Some(fs);
+                rt.root_dirty_guard = self.root_dirty;
+            }
+            if let Some(esp) = self.esp {
+                rt.esp_cowfs = Some(esp.fs);
+                rt.esp_dirty_guard = self.esp_dirty;
+            }
+            // Keep `cloud_esp`'s underlying remote mount open in `cowfs_ctx` (do not call
+            // `remote_volume_bridge::close_mounts`).
+            drop(self.cloud_esp);
+            rt.last_shutdown = Some(json!({"clean":false,"errno":Errno::EBUSY}));
+        } else {
+            if !self.crypt_mappers.is_empty() {
+                let dm_reg = kernel.vfs_rt.borrow().dm_reg.clone();
+                let root_cred = Cred::root();
+                for name in self.crypt_mappers.into_iter().rev() {
+                    if let Err(e) = dm_reg.remove_mapping(&root_cred, &name).await
+                        && e != Errno::ENOENT
+                    {
+                        result = result.and(Err(e));
+                    }
+                }
+            }
+            if let Some(fs) = self.root {
+                let (ctx, devices) = {
+                    let rt = kernel.vfs_rt.borrow();
+                    (rt.cowfs_ctx.clone(), rt.vblk.clone())
+                };
+                let mut active = std::mem::take(&mut ctx.borrow_mut().active_volumes);
+                let close_res =
+                    finalize_root_cowfs_on_cleanup(false, fs, &mut active, &devices).await;
+                ctx.borrow_mut().active_volumes.extend(active);
+                if let Err((e, fs)) = close_res {
+                    let mut rt = kernel.vfs_rt.borrow_mut();
+                    rt.root_cowfs = Some(fs);
+                    rt.root_dirty_guard = self.root_dirty;
+                    rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
                     result = result.and(Err(e));
                 }
             }
-        }
-        if let Some(fs) = self.root {
-            let (ctx, devices) = {
-                let rt = kernel.vfs_rt.borrow();
-                (rt.cowfs_ctx.clone(), rt.vblk.clone())
-            };
-            if ctx
-                .borrow_mut()
-                .active_volumes
-                .remove(&fs.current_head().volume.0)
-                .is_some()
+            if let Some(esp) = self.esp
+                && let Err(e) = esp.fs.close_clean().await
             {
-                let _ = devices.detach("vd0");
-            }
-            if let Err(e) = fs.close_clean().await {
                 let mut rt = kernel.vfs_rt.borrow_mut();
-                rt.root_cowfs = Some(fs);
-                rt.root_dirty_guard = self.root_dirty;
+                rt.esp_cowfs = Some(esp.fs);
+                rt.esp_dirty_guard = self.esp_dirty;
                 rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
                 result = result.and(Err(e));
             }
-        }
-        if let Some(esp) = self.esp
-            && let Err(e) = esp.fs.close_clean().await
-        {
-            let mut rt = kernel.vfs_rt.borrow_mut();
-            rt.esp_cowfs = Some(esp.fs);
-            rt.esp_dirty_guard = self.esp_dirty;
-            rt.last_shutdown = Some(json!({"clean":false,"errno":e}));
-            result = result.and(Err(e));
-        }
-        if let Some(cloud_esp) = self.cloud_esp {
-            drop(cloud_esp);
-            let ctx = kernel.vfs_rt.borrow().cowfs_ctx.clone();
-            if let Err(e) = crate::remote_volume_bridge::close_mounts(&ctx, false).await {
-                result = result.and(Err(e));
+            if let Some(cloud_esp) = self.cloud_esp {
+                drop(cloud_esp);
+                let ctx = kernel.vfs_rt.borrow().cowfs_ctx.clone();
+                if let Err(e) = crate::remote_volume_bridge::close_mounts(&ctx, false).await {
+                    result = result.and(Err(e));
+                }
             }
         }
         if self.policy_locked {
@@ -1211,13 +1288,27 @@ fn parse_claim_generation_from_cmdline(cmdline: &str) -> std::result::Result<Opt
     Ok(found)
 }
 
-pub(crate) fn cloud_ctl_mint_kind(path: &str) -> crate::ServiceMintKind {
+pub(crate) fn cloud_ctl_mint_kind_for_request(
+    path: &str,
+    body: Option<&Value>,
+) -> crate::ServiceMintKind {
     let route = path.split_once('?').map_or(path, |(r, _)| r);
-    if route.starts_with("/api/volumes/") {
+    let has_volume_id = body
+        .and_then(|b| b.get("volume_id"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if route.starts_with("/api/volumes/")
+        || (route.trim_end_matches('/') == "/api/cloud/catalog/verify-backing" && has_volume_id)
+    {
         crate::ServiceMintKind::Volumes
     } else {
         crate::ServiceMintKind::CloudControl
     }
+}
+
+#[cfg(test)]
+pub(crate) fn cloud_ctl_mint_kind(path: &str) -> crate::ServiceMintKind {
+    cloud_ctl_mint_kind_for_request(path, None)
 }
 
 pub(crate) fn resolve_oci_registry_mount_crypto(
@@ -1301,7 +1392,7 @@ where
             Err(conflict) => return Ok(conflict),
         }
     };
-    let mint_kind = cloud_ctl_mint_kind(&req.path);
+    let mint_kind = cloud_ctl_mint_kind_for_request(&req.path, req.body.as_ref());
     let rem = match crate::mint_for_service(state, pid, mint_kind).await {
         Ok(rem) => rem,
         Err(err) => {
@@ -5279,43 +5370,42 @@ impl Kernel {
                     None,
                 )
             };
-            attempt.sysroot = Some(
-                match self
-                    .with_page_scope(
-                        false,
-                        vfs.mount_on_namespace(
-                            &sys_ns,
-                            &root_cred,
-                            root_backing,
-                            subroot,
-                            &mounted_root_source,
-                            "/sysroot",
-                            MountFlags {
-                                rdonly: mounted_root_rdonly,
-                                ..MountFlags::default()
-                            },
-                            if mounted_root_rdonly {
-                                mount_flags::MS_RDONLY
-                            } else {
-                                0
-                            },
-                            None,
-                        ),
-                    )
-                    .await
-                {
-                    Ok(id) => id,
-                    Err(e) => {
-                        return Ok(abort_before_pivot(
-                            RecoveryReason::IoError {
-                                errno: format!("{e:?}"),
-                                detail: format!("mount /sysroot failed: {e:?}"),
-                            },
-                            format!("Failed to mount root filesystem at /sysroot ({e:?})."),
-                        ));
-                    }
-                },
-            );
+            let sysroot_id = match self
+                .with_page_scope(
+                    false,
+                    vfs.mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        root_backing,
+                        subroot,
+                        &mounted_root_source,
+                        "/sysroot",
+                        MountFlags {
+                            rdonly: mounted_root_rdonly,
+                            ..MountFlags::default()
+                        },
+                        if mounted_root_rdonly {
+                            mount_flags::MS_RDONLY
+                        } else {
+                            0
+                        },
+                        None,
+                    ),
+                )
+                .await
+            {
+                Ok(id) => id,
+                Err(e) => {
+                    return Ok(abort_before_pivot(
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("mount /sysroot failed: {e:?}"),
+                        },
+                        format!("Failed to mount root filesystem at /sysroot ({e:?})."),
+                    ));
+                }
+            };
+            attempt.record_sysroot(sysroot_id);
 
             // Never mutate read-only roots OR unmodified `ForkOnBusy` forks during Stage 1 scaffolding:
             // creating a missing mountpoint directory on a `ForkOnBusy` fork marks it modified and
@@ -5347,7 +5437,7 @@ impl Kernel {
                         crate::boot_stage::cowfs_volume_device_for_subvol(snap_parent, "@home"),
                     ));
                 let home_backing = Rc::new(home_backing);
-                if let Err(e) = vfs
+                match vfs
                     .mount_on_namespace(
                         &sys_ns,
                         &root_cred,
@@ -5364,19 +5454,22 @@ impl Kernel {
                     )
                     .await
                 {
-                    return Ok(abort_before_pivot(
-                        RecoveryReason::IoError {
-                            errno: format!("{e:?}"),
-                            detail: format!("mount @home on /sysroot/home failed: {e:?}"),
-                        },
-                        format!("Failed to mount @home subvolume ({e:?})."),
-                    ));
+                    Ok(id) => attempt.record_mount(id),
+                    Err(e) => {
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("mount @home on /sysroot/home failed: {e:?}"),
+                            },
+                            format!("Failed to mount @home subvolume ({e:?})."),
+                        ));
+                    }
                 }
             } else if !mounted_root_rdonly
                 && let Some(ref cowfs) = attempt.root
                 && cowfs.has_subvol("@home")
             {
-                let mount_home_res: vfs::Result<()> = async {
+                let mount_home_res: vfs::Result<Option<vfs::MountId>> = async {
                     let can_mount_home = if preserve_unmodified {
                         vfs.statat(INIT, StartAnchor::Root, "/sysroot/home", false)
                             .await
@@ -5386,7 +5479,7 @@ impl Kernel {
                         true
                     };
                     if !can_mount_home {
-                        return Ok(());
+                        return Ok(None);
                     }
                     let home_view = cowfs.open_subvol_view("@home")?;
                     let home_backing = Rc::new(
@@ -5409,17 +5502,21 @@ impl Kernel {
                         None,
                     )
                     .await
-                    .map(|_| ())
+                    .map(Some)
                 }
                 .await;
-                if let Err(e) = mount_home_res {
-                    return Ok(abort_before_pivot(
-                        RecoveryReason::IoError {
-                            errno: format!("{e:?}"),
-                            detail: format!("mount RW @home on /sysroot/home failed: {e:?}"),
-                        },
-                        format!("Failed to mount @home subvolume ({e:?})."),
-                    ));
+                match mount_home_res {
+                    Ok(Some(id)) => attempt.record_mount(id),
+                    Ok(None) => {}
+                    Err(e) => {
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("mount RW @home on /sysroot/home failed: {e:?}"),
+                            },
+                            format!("Failed to mount @home subvolume ({e:?})."),
+                        ));
+                    }
                 }
             }
 
@@ -5644,7 +5741,7 @@ impl Kernel {
                             chosen_bls_entry.id.clone(),
                         ));
                     };
-                if let Err(e) = self
+                match self
                     .with_page_scope(false, async {
                         if !preserve_unmodified {
                             ensure_dir_vfs(&vfs, "/sysroot/boot", 0o755).await?;
@@ -5674,13 +5771,16 @@ impl Kernel {
                     })
                     .await
                 {
-                    return Ok(fail_to_stage0(
-                        abi::boot::Stage1FailureKind::MountFailed,
-                        format!("Cannot mount /sysroot/boot ({e:?})."),
-                        Some(format!("{e:?}")),
-                        None,
-                        chosen_bls_entry.id.clone(),
-                    ));
+                    Ok(id) => attempt.record_mount(id),
+                    Err(e) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::MountFailed,
+                            format!("Cannot mount /sysroot/boot ({e:?})."),
+                            Some(format!("{e:?}")),
+                            None,
+                            chosen_bls_entry.id.clone(),
+                        ));
+                    }
                 }
             }
 
@@ -5816,7 +5916,7 @@ impl Kernel {
                 let usr_backing = Rc::new(
                     MountBacking::new(Rc::new(usr_image), FsType::Image).with_ceilings(true, false),
                 );
-                if let Err(e) = vfs
+                match vfs
                     .mount_on_namespace(
                         &sys_ns,
                         &root_cred,
@@ -5834,13 +5934,16 @@ impl Kernel {
                     )
                     .await
                 {
-                    return Ok(abort_before_pivot(
-                        RecoveryReason::IoError {
-                            errno: format!("{e:?}"),
-                            detail: format!("mount /sysroot/usr failed: {e:?}"),
-                        },
-                        format!("Failed to mount Stage 2 /usr ({e:?})."),
-                    ));
+                    Ok(id) => attempt.record_mount(id),
+                    Err(e) => {
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("mount /sysroot/usr failed: {e:?}"),
+                            },
+                            format!("Failed to mount Stage 2 /usr ({e:?})."),
+                        ));
+                    }
                 }
             } else if has_native_init {
                 usr_fs_id = FsId(format!("native-usr:{}", info.volume_uuid));
@@ -5894,7 +5997,7 @@ impl Kernel {
                 )
                 .await;
             let tmp_backing = Rc::new(MountBacking::new(tmp_fs, FsType::TmpFs));
-            if let Err(e) = vfs
+            match vfs
                 .mount_on_namespace(
                     &sys_ns,
                     &root_cred,
@@ -5912,13 +6015,16 @@ impl Kernel {
                 )
                 .await
             {
-                return Ok(abort_before_pivot(
-                    RecoveryReason::IoError {
-                        errno: format!("{e:?}"),
-                        detail: format!("mount /sysroot/tmp failed: {e:?}"),
-                    },
-                    format!("Failed to mount /sysroot/tmp ({e:?})."),
-                ));
+                Ok(id) => attempt.record_mount(id),
+                Err(e) => {
+                    return Ok(abort_before_pivot(
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("mount /sysroot/tmp failed: {e:?}"),
+                        },
+                        format!("Failed to mount /sysroot/tmp ({e:?})."),
+                    ));
+                }
             }
 
             // Lazy, strictly read-only `/sysroot/mnt/public` view of server `/srv` (0 RPCs at boot).
@@ -5935,7 +6041,7 @@ impl Kernel {
             if has_mnt_public {
                 let pub_fs = Rc::new(crate::public_srv::PublicSrvFs::new());
                 let pub_backing = Rc::new(MountBacking::new(pub_fs, FsType::ShareFs));
-                let _ = vfs
+                if let Ok(id) = vfs
                     .mount_on_namespace(
                         &sys_ns,
                         &root_cred,
@@ -5952,7 +6058,10 @@ impl Kernel {
                         mount_flags::MS_RDONLY | mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
                         None,
                     )
-                    .await;
+                    .await
+                {
+                    attempt.record_mount(id);
+                }
             }
 
             // Non-destructively ensure Linux `/etc/fstab` and `/etc/crypttab` exist on RW primary
@@ -6162,11 +6271,18 @@ impl Kernel {
                     match self
                         .with_page_scope(
                             false,
-                            vfs.mount(INIT, sub, &dst, None, mount_flags::MS_MOVE, None),
+                            crate::boot_stage::move_mount_expected_source_seam(
+                                &vfs,
+                                INIT,
+                                sub,
+                                &dst,
+                                mount_flags::MS_MOVE,
+                                id,
+                            ),
                         )
                         .await
                     {
-                        Ok(()) => moved_carriers.push((sub, id, attachment)),
+                        Ok(moved_id) => moved_carriers.push((sub, moved_id, attachment)),
                         Err(e) => {
                             carrier_err = Some(Error::because(
                                 e,
@@ -6176,11 +6292,16 @@ impl Kernel {
                         }
                     }
                 }
-                if let Some(err) = carrier_err {
-                    for (_sub, id, attachment) in moved_carriers.into_iter().rev() {
-                        if sys_ns.borrow_mut().move_mount(id, attachment).is_err() {
-                            attempt.preserve_sysroot_on_cleanup = true;
-                        }
+                if let Some(mut err) = carrier_err {
+                    if crate::boot_stage::restore_moved_carriers_checked(
+                        &sys_ns,
+                        moved_carriers,
+                        &[],
+                        &mut err,
+                    )
+                    .await
+                    {
+                        attempt.preserve_sysroot_on_cleanup = true;
                     }
                     let detail = err.to_string();
                     return Ok(abort_before_pivot(
@@ -6262,7 +6383,7 @@ impl Kernel {
                         }
                     }
                 }
-                attempt.sysroot = None;
+                attempt.clear_sysroot_handoff();
                 oldroot = None;
                 stage1_entries_seeded = count;
                 let mut rt = self.vfs_rt.borrow_mut();
@@ -6360,6 +6481,7 @@ impl Kernel {
                         crate::boot_stage::pivot_stage1_mounts(
                             &vfs,
                             "/sysroot",
+                            attempt.sysroot,
                             active_moves,
                             Some(&tracked_mounts),
                             async {
@@ -6412,7 +6534,7 @@ impl Kernel {
                         detail,
                     ));
                 }
-                attempt.sysroot = None;
+                attempt.clear_sysroot_handoff();
                 oldroot = Some((oldroot_fd, oldroot_dev));
                 let set_active_res = {
                     let mut rt = self.vfs_rt.borrow_mut();
@@ -8605,8 +8727,8 @@ impl Kernel {
         if root_rdonly {
             root_backing = root_backing.with_ceilings(true, false);
         }
-        attempt.sysroot = Some(
-            vfs.mount_on_namespace(
+        let standalone_sysroot_id = vfs
+            .mount_on_namespace(
                 &sys_ns,
                 &root_cred,
                 Rc::new(root_backing),
@@ -8625,8 +8747,8 @@ impl Kernel {
                 None,
             )
             .await
-            .map_err(|e| fail(Error::from(e)))?,
-        );
+            .map_err(|e| fail(Error::from(e)))?;
+        attempt.record_sysroot(standalone_sysroot_id);
 
         let preserve_unmodified = root_rdonly || info.ephemeral_if_unmodified;
         if let Some(snap_parent) = opened_ro_home.take()
@@ -8644,22 +8766,24 @@ impl Kernel {
                     crate::boot_stage::cowfs_volume_device_for_subvol(snap_parent, "@home"),
                 ));
             let home_backing = Rc::new(home_backing);
-            vfs.mount_on_namespace(
-                &sys_ns,
-                &root_cred,
-                home_backing,
-                None,
-                &format!("{root_source}:@home"),
-                "/sysroot/home",
-                MountFlags {
-                    rdonly: true,
-                    ..MountFlags::default()
-                },
-                mount_flags::MS_RDONLY,
-                None,
-            )
-            .await
-            .map_err(|e| fail(Error::from(e)))?;
+            let home_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    home_backing,
+                    None,
+                    &format!("{root_source}:@home"),
+                    "/sysroot/home",
+                    MountFlags {
+                        rdonly: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .map_err(|e| fail(Error::from(e)))?;
+            attempt.record_mount(home_id);
         } else if !root_rdonly
             && let Some(ref cowfs) = attempt.root
             && cowfs.has_subvol("@home")
@@ -8686,19 +8810,21 @@ impl Kernel {
                         ),
                     )),
                 );
-                vfs.mount_on_namespace(
-                    &sys_ns,
-                    &root_cred,
-                    home_backing,
-                    None,
-                    &format!("{root_source}:@home"),
-                    "/sysroot/home",
-                    MountFlags::default(),
-                    0,
-                    None,
-                )
-                .await
-                .map_err(|e| fail(Error::from(e)))?;
+                let home_id = vfs
+                    .mount_on_namespace(
+                        &sys_ns,
+                        &root_cred,
+                        home_backing,
+                        None,
+                        &format!("{root_source}:@home"),
+                        "/sysroot/home",
+                        MountFlags::default(),
+                        0,
+                        None,
+                    )
+                    .await
+                    .map_err(|e| fail(Error::from(e)))?;
+                attempt.record_mount(home_id);
             }
         }
 
@@ -8777,7 +8903,7 @@ impl Kernel {
             if esp_mount_ro {
                 esp_backing = esp_backing.with_ceilings(true, false);
             }
-            if let Err(e) = vfs
+            match vfs
                 .mount_on_namespace(
                     &sys_ns,
                     &root_cred,
@@ -8794,17 +8920,20 @@ impl Kernel {
                 )
                 .await
             {
-                return Ok(enter_recovery(
-                    &profile,
-                    RecoveryReason::IoError {
-                        errno: format!("{e:?}"),
-                        detail: format!("mount /sysroot/boot failed: {e:?}"),
-                    },
-                    Some(info.volume_uuid),
-                    Vec::new(),
-                    format!("Cannot mount independent ESP at /sysroot/boot ({e:?})."),
-                    fsck_report,
-                ));
+                Ok(id) => attempt.record_mount(id),
+                Err(e) => {
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::IoError {
+                            errno: format!("{e:?}"),
+                            detail: format!("mount /sysroot/boot failed: {e:?}"),
+                        },
+                        Some(info.volume_uuid),
+                        Vec::new(),
+                        format!("Cannot mount independent ESP at /sysroot/boot ({e:?})."),
+                        fsck_report,
+                    ));
+                }
             }
         }
 
@@ -8856,23 +8985,25 @@ impl Kernel {
             let usr_backing = Rc::new(
                 MountBacking::new(Rc::new(stage2_usr_fs), FsType::Image).with_ceilings(true, false),
             );
-            vfs.mount_on_namespace(
-                &sys_ns,
-                &root_cred,
-                usr_backing,
-                Some(usr_subroot),
-                "usr",
-                "/sysroot/usr",
-                MountFlags {
-                    rdonly: true,
-                    nodev: true,
-                    ..MountFlags::default()
-                },
-                mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
-                None,
-            )
-            .await
-            .map_err(|e| fail(Error::from(e)))?;
+            let usr_id = vfs
+                .mount_on_namespace(
+                    &sys_ns,
+                    &root_cred,
+                    usr_backing,
+                    Some(usr_subroot),
+                    "usr",
+                    "/sysroot/usr",
+                    MountFlags {
+                        rdonly: true,
+                        nodev: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_RDONLY | mount_flags::MS_NODEV,
+                    None,
+                )
+                .await
+                .map_err(|e| fail(Error::from(e)))?;
+            attempt.record_mount(usr_id);
         }
 
         // Fresh `tmpfs` (`01777`, `nosuid,nodev`) at `/sysroot/tmp`.
@@ -8899,23 +9030,25 @@ impl Kernel {
             )
             .await;
         let tmp_backing = Rc::new(MountBacking::new(tmp_fs, FsType::TmpFs));
-        vfs.mount_on_namespace(
-            &sys_ns,
-            &root_cred,
-            tmp_backing,
-            None,
-            "tmpfs",
-            "/sysroot/tmp",
-            MountFlags {
-                nosuid: true,
-                nodev: true,
-                ..MountFlags::default()
-            },
-            mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
-            None,
-        )
-        .await
-        .map_err(|e| fail(Error::from(e)))?;
+        let tmp_id = vfs
+            .mount_on_namespace(
+                &sys_ns,
+                &root_cred,
+                tmp_backing,
+                None,
+                "tmpfs",
+                "/sysroot/tmp",
+                MountFlags {
+                    nosuid: true,
+                    nodev: true,
+                    ..MountFlags::default()
+                },
+                mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+                None,
+            )
+            .await
+            .map_err(|e| fail(Error::from(e)))?;
+        attempt.record_mount(tmp_id);
 
         // Validate `/sysroot/etc/passwd` + `default_user` BEFORE launching `/init` -> `switch_root`
         // (Codex Finding #24: never synthesize hardcoded UID 1000 `wheel`!).
@@ -9046,7 +9179,7 @@ impl Kernel {
         };
 
         // Commit Stage 1 attempt handles cleanly into live kernel state (disarming cleanup).
-        attempt.sysroot = None;
+        attempt.clear_sysroot_handoff();
         attempt.crypt_mappers.clear();
         attempt.policy_locked = false;
         {
@@ -12829,7 +12962,7 @@ mod stage1_validation_tests {
             ))
             .unwrap()
             .unwrap();
-            let blocked_attempt = Stage1BootAttempt {
+            let mut blocked_attempt = Stage1BootAttempt {
                 sysroot: Some(sr_id),
                 preserve_sysroot_on_cleanup: true,
                 ..Stage1BootAttempt::default()
@@ -12839,7 +12972,7 @@ mod stage1_validation_tests {
                 kns.borrow().contains_mount(sr_id),
                 "R6-H11: Stage1BootAttempt::cleanup must NOT detach preserved /sysroot"
             );
-            let clean_attempt = Stage1BootAttempt {
+            let mut clean_attempt = Stage1BootAttempt {
                 sysroot: Some(sr_id),
                 preserve_sysroot_on_cleanup: false,
                 ..Stage1BootAttempt::default()
@@ -13096,5 +13229,649 @@ mod stage1_validation_tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn r8_h9_h10_h11_stage1_cleanup_owned_detach_and_pivot_id_checks() {
+        let now = abi::fs::Timespec {
+            sec: 1_735_020_000,
+            nsec: 0,
+        };
+        let clk: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(move || now);
+        let head = Rc::new(cowtree::memory::MemoryHeadStore::new());
+        let pack = Rc::new(cowtree::memory::MemoryPackStore::new());
+        let vol = cowtree::VolumeId("vol-r8-h9".into());
+        let rcred = Cred::root();
+        let mut wo = abi::fs::OpenOptions::new();
+        wo.write(true);
+
+        vfs::now_or_never(async {
+            CowFs::format_volume(&*head, &*pack, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let sr_cowfs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&head),
+                    Rc::clone(&pack),
+                    vol.clone(),
+                    cowfs::CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                    cowfs::CowFsConfig::local_browser(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            let sroot = sr_cowfs.root();
+            sr_cowfs.mkdir(&rcred, &sroot, "boot", 0o755).await.unwrap();
+            sr_cowfs
+                .mkdir(&rcred, &sroot, "foreign", 0o755)
+                .await
+                .unwrap();
+            sr_cowfs.mkdir(&rcred, &sroot, "mnt", 0o755).await.unwrap();
+            let (_, oh) = sr_cowfs
+                .create(&rcred, &sroot, "hello", 0o644, &wo)
+                .await
+                .unwrap();
+            sr_cowfs
+                .write_at(&oh, b"still-live", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            sr_cowfs.release(&oh).await.unwrap();
+            sr_cowfs.commit_tx_group().await.unwrap();
+
+            let stage1_root = Rc::new(MemFs::new(
+                FsId("mem:r8-s1".into()),
+                10,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0))));
+            let kvfs = Vfs::boot(
+                "r8-h9-test",
+                Rc::new(MountBacking::new(stage1_root, FsType::TmpFs)),
+                "tmpfs",
+                factory,
+            )
+            .await
+            .unwrap();
+            let kns = kvfs.system_namespace();
+            kvfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755)
+                .await
+                .unwrap();
+            let sr_id = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    Rc::new(MountBacking::new(
+                        Rc::clone(&sr_cowfs) as Rc<dyn Filesystem>,
+                        FsType::Cowfs,
+                    )),
+                    None,
+                    "cowfs:vol-r8-h9",
+                    "/sysroot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let boot_fs = Rc::new(MemFs::new(
+                FsId("mem:r8-boot".into()),
+                11,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let boot_id = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    Rc::new(MountBacking::new(boot_fs, FsType::TmpFs)),
+                    None,
+                    "tmpfs",
+                    "/sysroot/boot",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let foreign_fs = Rc::new(MemFs::new(
+                FsId("mem:r8-foreign".into()),
+                12,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let foreign_id = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    Rc::new(MountBacking::new(foreign_fs, FsType::TmpFs)),
+                    None,
+                    "tmpfs",
+                    "/sysroot/foreign",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Register `vd0` + `active_volumes` matching Stage 1 attachment.
+            let vblk = vfs::vblk::VblkRegistry::new();
+            let slot = vblk.attach(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
+                &sr_cowfs,
+            ))));
+            assert_eq!(slot, "vd0");
+            let mut active_vols =
+                std::collections::HashMap::from([(vol.0.clone(), Rc::clone(&sr_cowfs))]);
+
+            // R7-H10: Unblocked attempt with foreign child under `/sysroot` MUST fail closed with
+            // `EBUSY`, flip `preserve_sysroot_on_cleanup = true`, and detach NOTHING.
+            let mut attempt = Stage1BootAttempt::default();
+            attempt.record_sysroot(sr_id);
+            attempt.record_mount(boot_id);
+            assert_eq!(attempt.detach_sysroot_on_cleanup(&kns), Err(Errno::EBUSY));
+            assert!(attempt.preserve_sysroot_on_cleanup);
+            assert!(kns.borrow().contains_mount(sr_id));
+            assert!(kns.borrow().contains_mount(boot_id));
+            assert!(kns.borrow().contains_mount(foreign_id));
+
+            // R7-H9: Preserved cleanup keeps `vd0`, `active_volumes`, and the live `CowFs` open
+            // so reading `/sysroot/hello` succeeds without `EBADF`.
+            let retained = finalize_root_cowfs_on_cleanup(
+                attempt.preserve_sysroot_on_cleanup,
+                Rc::clone(&sr_cowfs),
+                &mut active_vols,
+                &vblk,
+            )
+            .await
+            .ok()
+            .expect("preserved cleanup should retain handle");
+            assert!(retained.is_some());
+            assert!(active_vols.contains_key(&vol.0));
+            assert!(vblk.get("vd0").is_some());
+            let fd = kvfs
+                .openat(1, StartAnchor::Root, "/sysroot/hello", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut buf = [0u8; 64];
+            let n = kvfs.read(1, fd, &mut buf).await.unwrap();
+            assert_eq!(&buf[..n], b"still-live");
+            kvfs.close(1, fd).await.unwrap();
+
+            // R7-H11: Carrier `move_mount_expected_source_seam` rejects an intervening overmount
+            // with `EACCES`, and `pivot_stage1_mounts` rejects a mismatched `expected_newroot_id`.
+            kvfs.mkdirat(1, StartAnchor::Root, "/mnt", 0o755)
+                .await
+                .unwrap();
+            let carrier_orig = Rc::new(MemFs::new(
+                FsId("mem:r8-c1".into()),
+                13,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let carrier_id = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    Rc::new(MountBacking::new(carrier_orig, FsType::TmpFs)),
+                    None,
+                    "tmpfs",
+                    "/mnt",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            let (captured_id, captured_att) =
+                crate::boot_stage::original_mount_attachment(&kvfs, "/mnt")
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(captured_id, carrier_id);
+            // Overmount `/mnt` with an impostor mount before moving.
+            let impostor_carrier = Rc::new(MemFs::new(
+                FsId("mem:r8-c2".into()),
+                14,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let impostor_id = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    Rc::new(MountBacking::new(impostor_carrier, FsType::TmpFs)),
+                    None,
+                    "tmpfs",
+                    "/mnt",
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                crate::boot_stage::move_mount_expected_source_seam(
+                    &kvfs,
+                    1,
+                    "/mnt",
+                    "/sysroot/mnt",
+                    mount_flags::MS_MOVE,
+                    carrier_id,
+                )
+                .await,
+                Err(Errno::EACCES)
+            );
+            // Detach impostor carrier so `pivot_stage1_mounts` reaches the `/sysroot` ID check.
+            kns.borrow_mut().detach_subtree(impostor_id).unwrap();
+            let wrong_sr_id = vfs::MountId(sr_id.0.wrapping_add(999));
+            let pivot_err = crate::boot_stage::pivot_stage1_mounts(
+                &kvfs,
+                "/sysroot",
+                Some(wrong_sr_id),
+                vec![("/mnt", captured_id, captured_att)],
+                None,
+                async { Ok(()) },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(pivot_err.errno, Errno::EACCES);
+            assert!(!kns.borrow().is_root_switched());
+
+            // Once the foreign child is removed, `detach_subtree_if_owned` detaches `/sysroot` +
+            // owned `/sysroot/boot`, and `finalize_root_cowfs_on_cleanup` detaches `vd0` and
+            // closes `sr_cowfs`.
+            kns.borrow_mut().detach_subtree(foreign_id).unwrap();
+            attempt.preserve_sysroot_on_cleanup = false;
+            assert_eq!(attempt.detach_sysroot_on_cleanup(&kns), Ok(()));
+            assert!(!kns.borrow().contains_mount(sr_id));
+            assert!(!kns.borrow().contains_mount(boot_id));
+            let closed = finalize_root_cowfs_on_cleanup(
+                false,
+                Rc::clone(&sr_cowfs),
+                &mut active_vols,
+                &vblk,
+            )
+            .await
+            .ok()
+            .expect("unblocked cleanup should close cleanly");
+            assert!(closed.is_none());
+            assert!(!active_vols.contains_key(&vol.0));
+            assert!(vblk.get("vd0").is_none());
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r8_h14_h15_h16_h17_h18_h20_remote_cred_and_verify_backing_guards() {
+        use abi::contract::InstanceIdentity;
+        use kernel::init::Init;
+        use kernel::login::Session as LoginSession;
+        use kernel::proc_table::{LocalCred, LocalProcessTable, RemoteCredRef, SpawnSpec};
+
+        let pinned_session = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["vol-root".into(), "vol-data".into()],
+            ro_volume_ids: vec!["vol-esp".into()],
+            ..RemoteScope::default()
+        };
+        let drop_pin = RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            ro_volume_ids: vec!["vol-esp".into()],
+            ..RemoteScope::default()
+        };
+        let malformed = RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            volume_ids: vec!["vol-root".into()],
+            ro_volume_ids: vec!["vol-esp".into()],
+            ..RemoteScope::default()
+        };
+        let net_only = RemoteScope {
+            net: Some(abi::net_ctl::NetScope {
+                rules: vec![abi::net_ctl::EgressRule {
+                    host: abi::net_ctl::HostMatch::Exact("api.example.com".into()),
+                    ports: vec![abi::net_ctl::PortRange {
+                        start: 443,
+                        end: 443,
+                    }],
+                    tls: Default::default(),
+                }],
+                quota: Default::default(),
+            }),
+            ro_volume_ids: vec!["vol-esp".into()],
+            ..RemoteScope::default()
+        };
+        let mk_cred = |tok: &str, scope: RemoteScope, cloud_access: bool| RemoteCredRef {
+            token: tok.into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "inst-r8".into(),
+            lineage: "lin-r8".into(),
+            cloud_access,
+            scope,
+        };
+
+        // R7-H14: `issued_scope_fits` rejects dropped `volume_ids`, disjoint `volume_ids`, and
+        // malformed scopes.
+        assert!(!crate::issued_scope_fits(&pinned_session, None, &drop_pin));
+        assert!(!crate::issued_scope_fits(&pinned_session, Some(&drop_pin), &drop_pin));
+        assert!(!crate::issued_scope_fits(&pinned_session, None, &malformed));
+        let narrow_v1 = RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["vol-root".into()],
+            ro_volume_ids: vec!["vol-esp".into()],
+            ..RemoteScope::default()
+        };
+        assert!(crate::issued_scope_fits(&pinned_session, Some(&narrow_v1), &narrow_v1));
+
+        // R7-H14: pure `net`-only token cannot be reused as `CloudControl`, AND a volume-less
+        // `cloud_fs` token without `stripped_control_tokens` provenance cannot be reused under a
+        // volume-pinned session even when `scope_cap` is `None`.
+        let net_cred = mk_cred("tok-net", net_only.clone(), false);
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &net_cred,
+                false,
+                Some(&pinned_session),
+                None,
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::Deny
+        );
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &net_cred,
+                false,
+                Some(&pinned_session),
+                None,
+                crate::ServiceMintKind::NetEgress,
+            ),
+            crate::CachedRemoteDecision::Reuse
+        );
+        let unstripped_drop = mk_cred("tok-unproven", drop_pin.clone(), true);
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &unstripped_drop,
+                false,
+                Some(&pinned_session),
+                None,
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::Deny
+        );
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &unstripped_drop,
+                true,
+                Some(&pinned_session),
+                None,
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::Reuse
+        );
+
+        // R7-H15: `validate_explicit_remote_against_ceiling` rejects malformed `volumes: false` +
+        // non-empty `volume_ids` BEFORE containment/intersection with `EINVAL`.
+        assert_eq!(
+            crate::validate_explicit_remote_against_ceiling(None, &malformed)
+                .unwrap_err()
+                .errno,
+            Errno::EINVAL
+        );
+        assert_eq!(
+            crate::validate_explicit_remote_against_ceiling(Some(&pinned_session), &malformed)
+                .unwrap_err()
+                .errno,
+            Errno::EINVAL
+        );
+        assert_eq!(
+            crate::validate_explicit_remote_against_ceiling(Some(&pinned_session), &drop_pin)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        let mut account = LocalAccount::default();
+        account.uid = 1000;
+        let cs = crate::CloudSession {
+            cloud_user: "alice".into(),
+            cloud_uid: 1000,
+            cloud_gid: 1000,
+            cloud_groups: vec![1000],
+            local_uid: 1000,
+            login_generation: 3,
+            scope: pinned_session.clone(),
+            page_token: "page-tok-r8".into(),
+            signed_in_at: 100,
+            revoked: false,
+        };
+        let parent_id = account.identity();
+        let parent_cred = LocalCred {
+            identity: parent_id.clone(),
+            umask: 0o022,
+            remote: Some(mk_cred("tok-parent-broad", pinned_session.clone(), true)),
+            cloud_access: true,
+            allowed_remote_scope: None,
+        };
+
+        // R7-H16: parented `execs_of` applies explicit `stage["remote"]` object, drops parent's
+        // broader bearer, installs narrowed cap + ceiling, and rejects pin erasure (`EACCES`).
+        let (narrow_child, narrow_ceil) = crate::resolve_parented_exec_cred(
+            parent_cred.clone(),
+            None,
+            Some(&cs),
+            true,
+            false,
+            Some(&narrow_v1),
+        )
+        .unwrap();
+        assert!(narrow_child.remote.is_none(), "broader parent bearer must be dropped");
+        assert_eq!(
+            narrow_child.allowed_remote_scope.as_ref().unwrap().volume_ids,
+            vec!["vol-root".to_string()]
+        );
+        assert_eq!(
+            narrow_ceil.as_ref().unwrap().volume_ids,
+            vec!["vol-root".to_string()]
+        );
+        assert_eq!(
+            crate::resolve_parented_exec_cred(
+                parent_cred.clone(),
+                None,
+                Some(&cs),
+                true,
+                false,
+                Some(&drop_pin),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EACCES
+        );
+
+        // R7-H16: deferred unparented `execs_of` persists explicit `stage["remote"]` scope.
+        let (def_cred, def_ceil) = crate::resolve_deferred_exec_cred(
+            parent_id.clone(),
+            Some(&cs),
+            true,
+            false,
+            Some(&narrow_v1),
+        )
+        .unwrap();
+        assert_eq!(
+            def_cred.allowed_remote_scope.as_ref().unwrap().volume_ids,
+            vec!["vol-root".to_string()]
+        );
+        assert_eq!(def_ceil.unwrap().volume_ids, vec!["vol-root".to_string()]);
+        assert_eq!(
+            crate::resolve_deferred_exec_cred(
+                parent_id.clone(),
+                Some(&cs),
+                true,
+                false,
+                Some(&drop_pin),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EACCES
+        );
+
+        // R7-H17: `remote: false` child whose parent had `allowed_remote_scope: None` receives an
+        // explicit deny-all cap (preserving `ro_volume_ids`), blocking later `set_proc_cred`
+        // `NetEgress`/`Overlay` caching.
+        let (disabled_child, disabled_ceil) = crate::resolve_parented_exec_cred(
+            parent_cred,
+            Some(&RemoteScope {
+                ro_volume_ids: vec!["vol-esp".into()],
+                ..RemoteScope::default()
+            }),
+            Some(&cs),
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(disabled_ceil.is_none());
+        assert!(!disabled_child.cloud_access);
+        let deny_cap = disabled_child
+            .allowed_remote_scope
+            .as_ref()
+            .expect("R7-H17: remote:false child MUST have explicit deny-all cap");
+        assert!(deny_cap.is_empty());
+        assert_eq!(deny_cap.ro_volume_ids, vec!["vol-esp".to_string()]);
+        assert_eq!(
+            crate::validate_explicit_remote_against_ceiling(Some(deny_cap), &net_only)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // R7-H18 & R7-H20: `retire_revoked_remote_token_with_snapshot` revokes a PID that entered
+        // `refresh_pending_pids` mid-`RenewInstance`-await, and `exec_session_matches_snapshot`
+        // rejects session/epoch/revocation changes even when `cloud_uid` matches.
+        let now = 1_735_020_000u64;
+        let mut table = LocalProcessTable::new(
+            InstanceIdentity {
+                instance: "inst-r8".into(),
+                host: "browser".into(),
+            },
+            now,
+        );
+        table.boot_init("browser", now).unwrap();
+        let pid = table
+            .spawn(
+                SpawnSpec::new(
+                    "/usr/bin/worker",
+                    LocalCred {
+                        identity: parent_id,
+                        umask: 0o022,
+                        remote: None,
+                        cloud_access: true,
+                        allowed_remote_scope: None,
+                    },
+                    "browser",
+                ),
+                now,
+            )
+            .unwrap()
+            .pid;
+        let birth = table.proc(pid).unwrap().birth();
+        let mut st = crate::State {
+            instance_id: "inst-r8".into(),
+            host_proof: "proof-r8".into(),
+            boot: "boot-r8".into(),
+            namespace: "ns-r8".into(),
+            table,
+            account,
+            account_epoch: 3,
+            proc_account_epoch: HashMap::new(),
+            cloud_session: Some(cs.clone()),
+            cloud_session_gen: 7,
+            attachment_lock: Default::default(),
+            cloud_root_active: false,
+            sudo_timestamps: BTreeMap::new(),
+            remote_attached: true,
+            pending_detach: false,
+            host_epoch: 1,
+            pending_revocations: Vec::new(),
+            volume_tokens: Default::default(),
+            stripped_control_tokens: Default::default(),
+            explicit_proc_scope_ceilings: BTreeMap::new(),
+            next_proc_cred_gen: 1,
+            proc_cred_gen: BTreeMap::new(),
+            attached_devices: BTreeMap::new(),
+            init_state: Init::new("boot-r8".into(), now),
+            login_session: LoginSession::new("ls-r8".into(), 1000, now + 3600, now),
+            login_profiles: BTreeMap::new(),
+            seat_policies: BTreeMap::new(),
+            boot_seq: 1,
+            session_seq: 1,
+        };
+        let g = st.bump_proc_cred_gen(pid);
+        st.bind_minted_remote_checked(
+            "browser",
+            pid,
+            g,
+            mk_cred("tok-mid-renew", narrow_v1.clone(), true),
+            false,
+        )
+        .unwrap();
+        let snap = vec![(pid, birth, "tok-mid-renew".to_string())];
+        st.clear_remote_for_refresh_preserving_ceiling(pid, "tok-mid-renew");
+        let gen_before_revoke = st.proc_cred_gen(pid);
+        let affected = st.retire_revoked_remote_token_with_snapshot("tok-mid-renew", &snap);
+        assert_eq!(affected.len(), 1);
+        assert_eq!(affected[0].0, pid);
+        assert!(!st.table.proc(pid).unwrap().cred.cloud_access);
+        assert_ne!(st.proc_cred_gen(pid), gen_before_revoke);
+
+        // R7-H20: same `cloud_uid` after session reset or revocation MUST fail snapshot check.
+        assert!(crate::exec_session_matches_snapshot(&st, 7, 3, 1000, 1000, 3));
+        st.cloud_session_gen = 8;
+        assert!(!crate::exec_session_matches_snapshot(&st, 7, 3, 1000, 1000, 3));
+        st.cloud_session_gen = 7;
+        st.cloud_session.as_mut().unwrap().login_generation = 4;
+        assert!(!crate::exec_session_matches_snapshot(&st, 7, 3, 1000, 1000, 3));
+        st.cloud_session.as_mut().unwrap().login_generation = 3;
+        st.cloud_session.as_mut().unwrap().revoked = true;
+        assert!(!crate::exec_session_matches_snapshot(&st, 7, 3, 1000, 1000, 3));
+
+        // #1250 (`phase3-catalog-and-boot`): `verify-backing` selects `Volumes` strictly when
+        // request body specifies a non-empty `volume_id`, preserving `CloudControl` for `oci_ref`.
+        assert!(matches!(
+            cloud_ctl_mint_kind_for_request(
+                "/api/cloud/catalog/verify-backing",
+                Some(&json!({ "volume_id": "sr_org_default_src" })),
+            ),
+            crate::ServiceMintKind::Volumes
+        ));
+        assert!(matches!(
+            cloud_ctl_mint_kind_for_request(
+                "/api/cloud/catalog/verify-backing",
+                Some(&json!({ "oci_ref": "org/app@sha256:abcd" })),
+            ),
+            crate::ServiceMintKind::CloudControl
+        ));
+        assert!(matches!(
+            cloud_ctl_mint_kind_for_request(
+                "/api/cloud/catalog/verify-backing",
+                Some(&json!({ "volume_id": "   " })),
+            ),
+            crate::ServiceMintKind::CloudControl
+        ));
     }
 }

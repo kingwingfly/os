@@ -769,6 +769,30 @@ async fn umount2_expected_owned_seam(
         .await
 }
 
+/// R7-H11 (#134): Seam wrapper for `Vfs::move_mount_expected_source` (owned by `p3-r8-vfs-cli`).
+/// `@p3-integrator` 1-line swap after merging `p3-r8-vfs-cli`:
+/// `vfs.move_mount_expected_source(pid, source, target, flags, expected_source).await`
+pub(crate) async fn move_mount_expected_source_seam(
+    vfs: &Vfs,
+    pid: u32,
+    source: &str,
+    target: &str,
+    flags: u64,
+    expected_source: vfs::MountId,
+) -> vfs::Result<vfs::MountId> {
+    let resolved = vfs
+        .resolve_open(pid, StartAnchor::AtFdCwd, source, abi::O_PATH)
+        .await?;
+    let vfs::WalkResult::Found { pin, .. } = resolved else {
+        return Err(Errno::ENOENT);
+    };
+    if pin.id() != expected_source {
+        return Err(Errno::EACCES);
+    }
+    vfs.mount(pid, source, target, None, flags, None).await?;
+    Ok(expected_source)
+}
+
 /// Unwind ONLY exact boot-created mounts in reverse order using `MNT_DETACH | UMOUNT_NOFOLLOW`
 /// with full owned-subtree verification (`#134` R5-H13 / R6-H10).
 /// Returns `(cleanup_errors, still_attached_mount_ids)` — returns `EBUSY` without detaching
@@ -863,6 +887,7 @@ pub(crate) async fn restore_moved_carriers_checked(
 pub(crate) async fn pivot_stage1_mounts(
     vfs: &Vfs,
     newroot: &str,
+    expected_newroot_id: Option<vfs::MountId>,
     mounts: Vec<(&str, vfs::MountId, vfs::MountAttachment)>,
     created_mounts: Option<&RefCell<TrackedBootMounts>>,
     before_promotion: impl std::future::Future<Output = Result<(), abi::Error>>,
@@ -874,7 +899,7 @@ pub(crate) async fn pivot_stage1_mounts(
     let result: Result<(), abi::Error> = async {
         for (path, id, attachment) in mounts {
             let dst = format!("{newroot}{path}");
-            vfs.mount(1, path, &dst, None, mount_flags::MS_MOVE, None)
+            move_mount_expected_source_seam(vfs, 1, path, &dst, mount_flags::MS_MOVE, id)
                 .await
                 .map_err(|e| abi::Error::because(e, format!("moving {path} to {dst}: {e:?}")))?;
             moved.push((path, id, attachment));
@@ -882,10 +907,37 @@ pub(crate) async fn pivot_stage1_mounts(
         vfs.chdir(1, newroot).await?;
         vfs.chroot(1, ".").await?;
         vfs.chdir(1, "/").await?;
+        if let Some(expected_id) = expected_newroot_id {
+            let current_id = context.borrow().root.pin.id();
+            if current_id != expected_id {
+                return Err(abi::Error::because(
+                    Errno::EACCES,
+                    format!(
+                        "switch_root target mount changed before promotion (expected {}, got {})",
+                        expected_id.0, current_id.0
+                    ),
+                ));
+            }
+        }
         before_promotion.await?;
-        // This is the namespace commit used by mount(".", "/", MS_MOVE).
-        ns.borrow_mut()
-            .switch_root_move(context.borrow().root.pin.id())?;
+        // R7-H11 (#134): Atomically verify the exact captured candidate `/sysroot` `MountId`
+        // inside the namespace borrow immediately before `switch_root_move`.
+        {
+            let mut ns_mut = ns.borrow_mut();
+            let promoted_id = context.borrow().root.pin.id();
+            if let Some(expected_id) = expected_newroot_id
+                && promoted_id != expected_id
+            {
+                return Err(abi::Error::because(
+                    Errno::EACCES,
+                    format!(
+                        "switch_root target mount changed at promotion (expected {}, got {})",
+                        expected_id.0, promoted_id.0
+                    ),
+                ));
+            }
+            ns_mut.switch_root_move(promoted_id)?;
+        }
         Ok(())
     }
     .await;
@@ -3524,6 +3576,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         //     resolvable executable interpreter inside `<newroot>`) BEFORE any mounts move!
         validate_init_executable_in_root(&self.vfs, clean_newroot, init_path).await?;
 
+        let expected_newroot_id = original_mount_attachment(&self.vfs, clean_newroot)
+            .await?
+            .map(|(id, _)| id);
         let mut moves = Vec::new();
         for sub in submounts {
             let (id, att) = original_mount_attachment(&self.vfs, sub)
@@ -3551,8 +3606,15 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         };
 
-        if let Err(e) =
-            pivot_stage1_mounts(&self.vfs, clean_newroot, moves, None, async { Ok(()) }).await
+        if let Err(e) = pivot_stage1_mounts(
+            &self.vfs,
+            clean_newroot,
+            expected_newroot_id,
+            moves,
+            None,
+            async { Ok(()) },
+        )
+        .await
         {
             let _ = self.vfs.close(1, oldroot_fd).await;
             return Err(e.errno);

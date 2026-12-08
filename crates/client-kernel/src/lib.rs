@@ -436,25 +436,69 @@ pub(crate) async fn mint_for_registry(
     mint_for_service(state, pid, ServiceMintKind::Registry { write }).await
 }
 
-fn issued_scope_fits(
+/// Reject malformed `RemoteScope` carrying inactive `volume_ids` while `volumes == false`
+/// (`#134` R7-H15) so raw containment/pin checks can never disagree with normalized intersection.
+pub(crate) fn validate_remote_scope_well_formed(
+    scope: &RemoteScope,
+) -> std::result::Result<(), Error> {
+    if !scope.volumes && !scope.volume_ids.is_empty() {
+        return Err(Error::because(
+            Errno::EINVAL,
+            "remote scope cannot specify volume_ids when volumes is false",
+        ));
+    }
+    Ok(())
+}
+
+/// Returns `true` when `scope` carries at least one control-plane, storage, registry, or cluster
+/// capability eligible for `ServiceMintKind::CloudControl` (disallowing pure `net`/`overlay`
+/// transport tokens from being reused as `CloudControl`, `#134` R7-H14).
+pub(crate) fn is_cloud_control_eligible(scope: &RemoteScope) -> bool {
+    scope.cloud_fs
+        || scope.volumes
+        || scope.registry_pull
+        || scope.registry_push
+        || scope.containers
+        || scope.relay
+        || !scope.devices.is_empty()
+        || scope.has_cluster()
+}
+
+pub(crate) fn issued_scope_fits(
     session: &RemoteScope,
     cap: Option<&RemoteScope>,
     issued: &RemoteScope,
 ) -> bool {
-    let allowed = cap.map(|cap| kernel::proc_table::intersect_remote_scope(session, cap));
-    allowed.as_ref().unwrap_or(session).attenuate(issued) == *issued
+    if validate_remote_scope_well_formed(issued).is_err() {
+        return false;
+    }
+    let allowed = match cap {
+        Some(cap) => {
+            if validate_remote_scope_well_formed(cap).is_err() {
+                return false;
+            }
+            let eff = kernel::proc_table::intersect_remote_scope(session, cap);
+            if !session.preserves_volume_pin_for_control(cap, &eff) {
+                return false;
+            }
+            eff
+        }
+        None => session.clone(),
+    };
+    let narrowed = allowed.attenuate(issued);
+    narrowed == *issued && allowed.preserves_volume_pin_for_control(issued, &narrowed)
 }
 
 /// Returns `true` when attenuating `parent` into `child` erases a non-empty positive `volume_ids`
 /// pin while retaining control-plane capabilities (`cloud_fs`, `registry_pull`, `registry_push`,
 /// `containers`, `relay`, `devices`, or cluster scope), which would otherwise bypass Worker
-/// `has_narrow_resource_pin()` (`#134` R6-H12).
+/// `has_narrow_resource_pin()` (`#134` R6-H12 / R7-H14 / R7-H15).
 pub(crate) fn drops_positive_volume_pin_with_control_caps(
     parent: &RemoteScope,
     child: &RemoteScope,
 ) -> bool {
     !parent.volume_ids.is_empty()
-        && child.volume_ids.is_empty()
+        && !(child.volumes && !child.volume_ids.is_empty())
         && (child.cloud_fs
             || child.registry_pull
             || child.registry_push
@@ -487,20 +531,222 @@ pub(crate) fn explicit_no_cloud_service_grant(
 }
 
 /// Validate an explicit remote bearer scope against the process's effective scope ceiling
-/// BEFORE installing it into `LocalProcessTable` or publishing to VFS (`#134` R6-H14 / R6-H12).
+/// BEFORE installing it into `LocalProcessTable` or publishing to VFS (`#134` R6-H14 / R6-H12 /
+/// R7-H14 / R7-H15). Rejects malformed inactive `volume_ids` first, then validates the normalized
+/// intersection so `narrow_explicit_proc_scope_ceiling` can never drop a positive `volume_ids` pin.
 pub(crate) fn validate_explicit_remote_against_ceiling(
     cap: Option<&RemoteScope>,
     rem_scope: &RemoteScope,
 ) -> std::result::Result<(), Error> {
-    if let Some(cap) = cap
-        && (!cap.contains(rem_scope) || drops_positive_volume_pin_with_control_caps(cap, rem_scope))
-    {
-        return Err(Error::because(
-            Errno::EACCES,
-            "remote credential scope exceeds process scope ceiling",
-        ));
+    validate_remote_scope_well_formed(rem_scope)?;
+    if let Some(cap) = cap {
+        let normalized = kernel::proc_table::intersect_remote_scope(cap, rem_scope);
+        if !cap.contains(rem_scope)
+            || !cap.contains(&normalized)
+            || !cap.preserves_volume_pin_for_control(rem_scope, &normalized)
+            || drops_positive_volume_pin_with_control_caps(cap, &normalized)
+        {
+            return Err(Error::because(
+                Errno::EACCES,
+                "remote credential scope exceeds process scope ceiling",
+            ));
+        }
     }
     Ok(())
+}
+
+/// Apply an explicit `stage["remote"]` scope object (or `remote: false` denial) to a parented
+/// `execs_of` child credential (`#134` R7-H14 / R7-H16 / R7-H17).
+pub(crate) fn resolve_parented_exec_cred(
+    parent_cred: LocalCred,
+    parent_eff_cap: Option<&RemoteScope>,
+    cloud_session: Option<&CloudSession>,
+    cloud_allowed: bool,
+    disable_remote: bool,
+    explicit_scope_obj: Option<&RemoteScope>,
+) -> std::result::Result<(LocalCred, Option<RemoteScope>), Error> {
+    let parent_had_cloud = parent_cred.cloud_access;
+    let parent_had_table_cap = parent_cred.allowed_remote_scope.is_some();
+    let mut c = parent_cred;
+    c.cloud_access &= cloud_allowed;
+    if disable_remote {
+        // R7-H17 (#134): Always install an explicit deny-all `allowed_remote_scope` (preserving
+        // any inherited `ro_volume_ids` write denials) even when parent had `None`, so a later
+        // `set_proc_cred` (`cloud_access: false`) cannot cache a `NetEgress`/`Overlay` bearer.
+        c.cloud_access = false;
+        c.remote = None;
+        let deny_all = match parent_eff_cap {
+            Some(cap) => kernel::proc_table::intersect_remote_scope(cap, &RemoteScope::default()),
+            None => RemoteScope::default(),
+        };
+        c.allowed_remote_scope = Some(deny_all);
+        return Ok((c, None));
+    }
+    if let Some(req_scope) = explicit_scope_obj {
+        validate_remote_scope_well_formed(req_scope)?;
+        let active_cs = cloud_session.filter(|cs| !cs.revoked);
+        if let Some(cap) = parent_eff_cap {
+            let narrowed = kernel::proc_table::intersect_remote_scope(cap, req_scope);
+            if !cap.preserves_volume_pin_for_control(req_scope, &narrowed)
+                || drops_positive_volume_pin_with_control_caps(cap, &narrowed)
+            {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                ));
+            }
+        }
+        if let Some(cs) = active_cs {
+            let session_base = match parent_eff_cap {
+                Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
+                None => cs.scope.clone(),
+            };
+            let narrowed_s = kernel::proc_table::intersect_remote_scope(&session_base, req_scope);
+            if !session_base.preserves_volume_pin_for_control(req_scope, &narrowed_s)
+                || drops_positive_volume_pin_with_control_caps(&session_base, &narrowed_s)
+            {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                ));
+            }
+        }
+        if let Some(ref rem) = c.remote {
+            let narrowed_r = kernel::proc_table::intersect_remote_scope(&rem.scope, req_scope);
+            if !rem.scope.preserves_volume_pin_for_control(req_scope, &narrowed_r)
+                || drops_positive_volume_pin_with_control_caps(&rem.scope, &narrowed_r)
+            {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                ));
+            }
+        }
+        let mut applied = match parent_eff_cap {
+            Some(cap) => kernel::proc_table::intersect_remote_scope(cap, req_scope),
+            None => req_scope.clone(),
+        };
+        if let Some(cs) = active_cs {
+            applied = kernel::proc_table::intersect_remote_scope(&cs.scope, &applied);
+        }
+        if !parent_had_cloud && !parent_had_table_cap {
+            applied = kernel::proc_table::intersect_remote_scope(&applied, &RemoteScope::default());
+        }
+        c.cloud_access &= applied.cloud_fs;
+        c.allowed_remote_scope = Some(applied.clone());
+        let keep_remote = c.remote.as_ref().is_some_and(|rem| {
+            let narrowed = kernel::proc_table::intersect_remote_scope(&applied, &rem.scope);
+            !applied.is_empty()
+                && applied.contains(&rem.scope)
+                && applied.preserves_volume_pin_for_control(&rem.scope, &narrowed)
+                && !drops_positive_volume_pin_with_control_caps(&applied, &rem.scope)
+                && (!rem.cloud_access || c.cloud_access)
+                && (c.cloud_access || rem.scope.has_net() || rem.scope.has_overlay())
+        });
+        if keep_remote {
+            if let Some(rem) = &mut c.remote {
+                rem.cloud_access &= c.cloud_access;
+            }
+        } else {
+            c.remote = None;
+        }
+        let ceil = ceiling_scope_preserving_requested_epoch(&applied, req_scope.policy_epoch);
+        return Ok((c, Some(ceil)));
+    }
+    if !c.cloud_access {
+        c.remote = None;
+    } else if let Some(rem) = &mut c.remote {
+        rem.cloud_access &= cloud_allowed;
+    }
+    Ok((c, None))
+}
+
+/// Apply an explicit `stage["remote"]` scope object (or `remote: false` denial) to an unparented
+/// deferred or `sudo` `execs_of` spawn (`#134` R7-H14 / R7-H16 / R7-H17).
+pub(crate) fn resolve_deferred_exec_cred(
+    identity: Identity,
+    cloud_session: Option<&CloudSession>,
+    cloud_allowed: bool,
+    disable_remote: bool,
+    explicit_scope_obj: Option<&RemoteScope>,
+) -> std::result::Result<(LocalCred, Option<RemoteScope>), Error> {
+    if disable_remote {
+        return Ok((
+            LocalCred {
+                identity,
+                umask: 0o022,
+                remote: None,
+                cloud_access: false,
+                allowed_remote_scope: Some(RemoteScope::default()),
+            },
+            None,
+        ));
+    }
+    if let Some(req_scope) = explicit_scope_obj {
+        validate_remote_scope_well_formed(req_scope)?;
+        let active_cs = cloud_session.filter(|cs| !cs.revoked);
+        let mut applied = if let Some(cs) = active_cs {
+            let eff = cs.scope.attenuate(req_scope);
+            if !cs.scope.preserves_volume_pin_for_control(req_scope, &eff)
+                || drops_positive_volume_pin_with_control_caps(&cs.scope, &eff)
+            {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                ));
+            }
+            eff
+        } else {
+            req_scope.clone()
+        };
+        if !cloud_allowed {
+            applied = kernel::proc_table::intersect_remote_scope(&applied, &RemoteScope::default());
+        }
+        let next_cloud = cloud_allowed && applied.cloud_fs;
+        let ceil = ceiling_scope_preserving_requested_epoch(&applied, req_scope.policy_epoch);
+        return Ok((
+            LocalCred {
+                identity,
+                umask: 0o022,
+                remote: None,
+                cloud_access: next_cloud,
+                allowed_remote_scope: Some(applied),
+            },
+            Some(ceil),
+        ));
+    }
+    Ok((
+        LocalCred {
+            identity,
+            umask: 0o022,
+            remote: None,
+            cloud_access: cloud_allowed,
+            allowed_remote_scope: None,
+        },
+        None,
+    ))
+}
+
+/// Verify that the live `State` still holds the exact unrevoked cloud session captured before an
+/// async `execs_of` `MintServiceCred` RPC (`#134` R7-H20).
+pub(crate) fn exec_session_matches_snapshot(
+    state: &State,
+    expected_session_gen: u64,
+    expected_account_epoch: u64,
+    expected_cloud_uid: u32,
+    expected_local_uid: u32,
+    expected_login_generation: u64,
+) -> bool {
+    state.cloud_session_gen == expected_session_gen
+        && state.account_epoch == expected_account_epoch
+        && state.cloud_session.as_ref().is_some_and(|cur| {
+            !cur.revoked
+                && cur.cloud_uid == expected_cloud_uid
+                && cur.local_uid == expected_local_uid
+                && cur.local_uid == state.account.uid
+                && cur.login_generation == expected_login_generation
+                && cur.login_generation == state.account_epoch
+        })
 }
 
 fn has_desktop_cap(scope: &RemoteScope) -> bool {
@@ -567,8 +813,13 @@ pub(crate) fn decide_cached_remote_for_service(
     scope_cap: Option<&RemoteScope>,
     kind: ServiceMintKind,
 ) -> CachedRemoteDecision {
+    if validate_remote_scope_well_formed(&cached.scope).is_err() {
+        return CachedRemoteDecision::Deny;
+    }
     let cap_ok = scope_cap.is_none_or(|cap| {
-        cap.attenuate(&cached.scope) == cached.scope
+        let narrowed = cap.attenuate(&cached.scope);
+        narrowed == cached.scope
+            && cap.preserves_volume_pin_for_control(&cached.scope, &narrowed)
             && !drops_positive_volume_pin_with_control_caps(cap, &cached.scope)
     });
     if !cap_ok {
@@ -587,7 +838,16 @@ pub(crate) fn decide_cached_remote_for_service(
     let ok = match kind {
         ServiceMintKind::CloudFs => cached.cloud_access,
         ServiceMintKind::CloudControl => {
-            !cached.scope.is_empty()
+            // R7-H14 (#134): Disallow reusing pure `net`/`overlay` transport tokens as
+            // `CloudControl`, AND require recorded `stripped_control_tokens` provenance whenever
+            // reusing a volume-less token under a volume-pinned session.
+            let unpinned_without_strip_provenance = session_effective_scope.is_some_and(|eff| {
+                !eff.volume_ids.is_empty()
+                    && !(cached.scope.volumes && !cached.scope.volume_ids.is_empty())
+                    && !(cached_stripped_for_cloud_control && strip_for_control)
+            });
+            is_cloud_control_eligible(&cached.scope)
+                && !unpinned_without_strip_provenance
                 && (!can_strip_existing
                     || (!cached.scope.volumes && cached.scope.volume_ids.is_empty()))
         }
@@ -778,12 +1038,22 @@ pub(crate) async fn mint_for_service(
         return Err(Errno::EACCES.into());
     }
     let effective_scope = match &scope_cap {
-        Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
+        Some(cap) => {
+            validate_remote_scope_well_formed(cap)?;
+            let eff = kernel::proc_table::intersect_remote_scope(&cs.scope, cap);
+            if !cs.scope.preserves_volume_pin_for_control(cap, &eff) {
+                return Err(Error::because(
+                    Errno::EACCES,
+                    "service scope cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                ));
+            }
+            eff
+        }
         None => cs.scope.clone(),
     };
     let scope_ok = match kind {
         ServiceMintKind::CloudFs => effective_scope.cloud_fs,
-        ServiceMintKind::CloudControl => !effective_scope.is_empty(),
+        ServiceMintKind::CloudControl => is_cloud_control_eligible(&effective_scope),
         ServiceMintKind::Volumes => effective_scope.volumes,
         ServiceMintKind::Registry { write } => {
             if write {
@@ -958,13 +1228,38 @@ pub(crate) async fn mint_for_service(
                         p.cred.allowed_remote_scope.as_ref(),
                         eff_cap_now.as_ref(),
                     );
-                    (
-                        p.owner_host.clone(),
-                        (p.cred.cloud_access || scope_allows_now)
-                            && issued_scope_fits(&cs.scope, eff_cap_now.as_ref(), &issued.scope)
+                    let issued_fits = if record_stripped_for_control {
+                        let eff_now = match eff_cap_now.as_ref() {
+                            Some(cap) => validate_remote_scope_well_formed(cap)
+                                .ok()
+                                .and_then(|()| {
+                                    let eff =
+                                        kernel::proc_table::intersect_remote_scope(&cs.scope, cap);
+                                    cs.scope
+                                        .preserves_volume_pin_for_control(cap, &eff)
+                                        .then_some(eff)
+                                }),
+                            None => Some(cs.scope.clone()),
+                        };
+                        eff_now.is_some_and(|eff| {
+                            should_strip_volume_pin_for_cloud_control(&eff, eff_cap_now.as_ref())
+                                && issued_scope_fits(&mint_scope, None, &issued.scope)
+                                && issued_scope_fits(
+                                    &strip_volume_pin_for_cloud_control(&eff),
+                                    None,
+                                    &issued.scope,
+                                )
+                        })
+                    } else {
+                        issued_scope_fits(&cs.scope, eff_cap_now.as_ref(), &issued.scope)
+                            && issued_scope_fits(&mint_scope, None, &issued.scope)
                             && strip_base_override
                                 .as_ref()
-                                .is_none_or(|prev| issued_scope_fits(prev, None, &issued.scope)),
+                                .is_none_or(|prev| issued_scope_fits(prev, None, &issued.scope))
+                    };
+                    (
+                        p.owner_host.clone(),
+                        (p.cred.cloud_access || scope_allows_now) && issued_fits,
                         p.cred.identity.clone(),
                         p.cgroup.clone(),
                         s.proc_account_epoch.get(&pid).copied(),
@@ -1273,9 +1568,10 @@ impl State {
     }
 
     /// Centralized retirement of a revoked remote bearer token: drops strip-provenance marker,
-    /// clears `cloud_access` and removes `token` from `table`, zeros any retained
+    /// clears `cloud_access` and removes `token` from `table` (including any PID currently
+    /// refresh-pending after clearing `token`, `#134` R7-H18), zeros any retained
     /// `explicit_proc_scope_ceilings` entry (preserving `ro_volume_ids` write denials, `R6-H13`),
-    /// and bumps `proc_cred_gen` for any live PID holding `token` (`R5-H15` / `R5-L4`).
+    /// and bumps `proc_cred_gen` for every affected PID (`R5-H15` / `R5-L4`).
     pub(crate) fn retire_revoked_remote_token(&mut self, token: &str) {
         self.stripped_control_tokens.remove(token);
         let holders: Vec<u32> = self
@@ -1283,10 +1579,12 @@ impl State {
             .all_pids()
             .into_iter()
             .filter(|&pid| {
-                self.table
-                    .proc(pid)
-                    .and_then(|p| p.cred.remote.as_ref())
-                    .is_some_and(|r| r.token == token)
+                self.table.refresh_pending_token(pid) == Some(token)
+                    || self
+                        .table
+                        .proc(pid)
+                        .and_then(|p| p.cred.remote.as_ref())
+                        .is_some_and(|r| r.token == token)
             })
             .collect();
         self.table.drop_revoked_remote_token(token);
@@ -1296,6 +1594,55 @@ impl State {
             }
             self.bump_proc_cred_gen(pid);
         }
+    }
+
+    /// Retire `token` after an async `RenewInstance` reply, also revoking any pre-`await`
+    /// `(pid, birth, token)` snapshot whose PID entered `refresh_pending_pids` mid-`await`
+    /// (`#134` R7-H18). Returns deduplicated `(pid, identity)` pairs for VFS credential sync.
+    pub(crate) fn retire_revoked_remote_token_with_snapshot(
+        &mut self,
+        token: &str,
+        snapshotted_holders: &[(u32, u64, String)],
+    ) -> Vec<(u32, Identity)> {
+        let mut affected_pids = BTreeSet::new();
+        for pid in self.table.all_pids() {
+            if self.table.refresh_pending_token(pid) == Some(token)
+                || self
+                    .table
+                    .proc(pid)
+                    .and_then(|p| p.cred.remote.as_ref())
+                    .is_some_and(|r| r.token == token)
+            {
+                affected_pids.insert(pid);
+            }
+        }
+        let mut extra_pending = Vec::new();
+        for &(pid, birth, ref snap_tok) in snapshotted_holders {
+            if snap_tok == token
+                && self.table.is_refresh_pending(pid)
+                && self.table.proc(pid).is_some_and(|p| p.birth() == birth)
+                && affected_pids.insert(pid)
+            {
+                extra_pending.push(pid);
+            }
+        }
+        let out: Vec<(u32, Identity)> = affected_pids
+            .iter()
+            .filter_map(|&pid| {
+                self.table
+                    .proc(pid)
+                    .map(|p| (pid, p.cred.identity.clone()))
+            })
+            .collect();
+        self.retire_revoked_remote_token(token);
+        for pid in extra_pending {
+            self.table.revoke_cloud_access_for_pid(pid);
+            if let Some(ceil) = self.explicit_proc_scope_ceilings.get_mut(&pid) {
+                *ceil = kernel::proc_table::intersect_remote_scope(ceil, &RemoteScope::default());
+            }
+            self.bump_proc_cred_gen(pid);
+        }
+        out
     }
 
     /// Clear a cached remote bearer for portal `force_refresh` WITHOUT losing explicit attenuation
@@ -3323,16 +3670,22 @@ impl Kernel {
                     "set_proc_cred cannot supply remote cloud_access or root credentials",
                 )));
             }
-            // R6-H14 / R6-H12 (#134): Validate `explicit_remote.scope` against the full effective
-            // process scope ceiling BEFORE calling `state.table.set_cred(...)` or publishing to VFS.
+            // R6-H14 / R6-H12 / R7-H15 (#134): Reject malformed `rem.scope` (inactive `volume_ids`
+            // with `volumes == false`) and validate the normalized intersection against the full
+            // effective process scope ceiling BEFORE calling `table.set_cred`, narrowing ceilings,
+            // or publishing to VFS.
+            let eff_cap = state.effective_proc_scope_cap(pid);
             if let Some(ref rem) = explicit_remote {
-                let eff_cap = state.effective_proc_scope_cap(pid);
                 validate_explicit_remote_against_ceiling(eff_cap.as_ref(), &rem.scope)
                     .map_err(fail)?;
             }
-            let explicit_ceiling = explicit_remote
-                .as_ref()
-                .map(|r| ceiling_scope_preserving_requested_epoch(&r.scope, None));
+            let explicit_ceiling = explicit_remote.as_ref().map(|r| {
+                let normalized = match eff_cap.as_ref() {
+                    Some(cap) => kernel::proc_table::intersect_remote_scope(cap, &r.scope),
+                    None => r.scope.clone(),
+                };
+                ceiling_scope_preserving_requested_epoch(&normalized, None)
+            });
             let rev = state
                 .table
                 .set_cred(host, pid, identity.clone(), explicit_remote)
@@ -3563,6 +3916,7 @@ impl Kernel {
                 state.cloud_session_gen,
             )
         };
+        validate_remote_scope_well_formed(&requested_scope).map_err(fail)?;
         let unattenuated_session_eff = match &scope_cap {
             Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
             None => cs.scope.clone(),
@@ -3579,9 +3933,14 @@ impl Kernel {
                 "service cloud_scope forbids requested remote access",
             )));
         }
-        // R6-H12 (#134): Reject attenuations that erase a non-empty positive `volume_ids` pin
-        // (via `volumes = false` or disjoint `volume_ids`) while retaining control-plane caps.
-        if drops_positive_volume_pin_with_control_caps(&unattenuated_session_eff, &effective_scope)
+        // R6-H12 / R7-H14 (#134): Reject attenuations that erase a non-empty positive `volume_ids`
+        // pin (via `volumes = false` or disjoint `volume_ids`) while retaining control-plane caps.
+        if !unattenuated_session_eff
+            .preserves_volume_pin_for_control(&requested_scope, &effective_scope)
+            || drops_positive_volume_pin_with_control_caps(
+                &unattenuated_session_eff,
+                &effective_scope,
+            )
         {
             return Err(fail(Error::because(
                 Errno::EACCES,
@@ -3942,12 +4301,25 @@ impl Kernel {
     /// Renew this instance's remote lease and active tokens via `ServiceAuth v2` (chunked at
     /// `TOKENS_MAX`; no-op with 0 network requests when `!remote_attached`).
     pub async fn renew_instance(&self) -> Result<String, JsValue> {
-        let (attached, instance_id, host_proof, active_tokens, pending) = {
+        let (attached, instance_id, host_proof, active_tokens, snapshotted_holders, pending) = {
             let mut s = self.state.borrow_mut();
             if !s.remote_attached {
                 return Ok(json!({ "attached": false }).to_string());
             }
             let pending = std::mem::take(&mut s.pending_revocations);
+            // R7-H18 (#134): Snapshot `(pid, birth, token)` pre-`await` so any PID whose bearer
+            // gets cleared by `clear_remote_for_refresh` while `RenewInstance` is in flight is
+            // still revoked if the server reports that token revoked.
+            let snapshotted_holders: Vec<(u32, u64, String)> = s
+                .table
+                .all_pids()
+                .into_iter()
+                .filter_map(|pid| {
+                    let p = s.table.proc(pid)?;
+                    let tok = p.cred.remote.as_ref().map(|r| r.token.clone())?;
+                    Some((pid, p.birth(), tok))
+                })
+                .collect();
             (
                 true,
                 s.instance_id.clone(),
@@ -3957,6 +4329,7 @@ impl Kernel {
                     .into_iter()
                     .chain(s.volume_tokens.iter().cloned())
                     .collect::<Vec<_>>(),
+                snapshotted_holders,
                 pending,
             )
         };
@@ -3994,15 +4367,9 @@ impl Kernel {
                 let mut state = self.state.borrow_mut();
                 let mut out = Vec::new();
                 for tok in &all_revoked {
-                    for pid in state.table.all_pids() {
-                        if let Some(p) = state.table.proc(pid)
-                            && p.cred.remote.as_ref().map(|r| r.token.as_str())
-                                == Some(tok.as_str())
-                        {
-                            out.push((pid, p.cred.identity.clone()));
-                        }
-                    }
-                    state.retire_revoked_remote_token(tok);
+                    out.extend(
+                        state.retire_revoked_remote_token_with_snapshot(tok, &snapshotted_holders),
+                    );
                 }
                 out
             };
@@ -4537,13 +4904,20 @@ impl Kernel {
 
             let explicit_remote_val = stage.get("remote");
             let remote_explicit_false = explicit_remote_val == Some(&Value::Bool(false));
+            let explicit_scope_is_object = matches!(explicit_remote_val, Some(Value::Object(_)));
             let explicit_scope: Option<RemoteScope> = match explicit_remote_val {
                 Some(Value::Bool(true)) => Some(RemoteScope::full()),
                 Some(Value::Object(_)) => {
                     match serde_json::from_value::<RemoteScope>(
                         explicit_remote_val.unwrap().clone(),
                     ) {
-                        Ok(sc) => Some(sc),
+                        Ok(sc) => {
+                            if let Err(err) = validate_remote_scope_well_formed(&sc) {
+                                admitted.push((Err(err), stage));
+                                continue;
+                            }
+                            Some(sc)
+                        }
                         Err(e) => {
                             admitted.push((
                                 Err(Error::because(Errno::EINVAL, format!("remote scope: {e}"))),
@@ -4555,10 +4929,22 @@ impl Kernel {
                 }
                 _ => None,
             };
+            let explicit_scope_obj = explicit_scope_is_object
+                .then(|| explicit_scope.clone())
+                .flatten();
 
             let mut cloud_allowed =
                 local_exec.as_ref().is_none_or(|l| l.cloud) && !remote_explicit_false;
-            let (parent_cred, default_identity, active_login_scope, account_epoch) = {
+            let (
+                parent_cred,
+                parent_eff_cap,
+                parent_explicit_ceiling,
+                default_identity,
+                active_login_scope,
+                account_epoch,
+                cloud_session,
+                cloud_session_gen_before,
+            ) = {
                 let s = self.state.borrow();
                 let pcred = parent_pid.and_then(|pp| {
                     s.table
@@ -4566,6 +4952,8 @@ impl Kernel {
                         .filter(|p| p.state != ProcState::Zombie && p.owner_host == host)
                         .map(|p| p.cred.clone())
                 });
+                let peff = parent_pid.and_then(|pp| s.effective_proc_scope_cap(pp));
+                let pceil = parent_pid.and_then(|pp| s.explicit_proc_scope_ceilings.get(&pp).cloned());
                 let parent_login_session = parent_pid.and_then(|pp| {
                     self.vfs_rt
                         .borrow()
@@ -4579,7 +4967,16 @@ impl Kernel {
                     .map(str::to_string)
                     .or(parent_login_session)
                     .or_else(|| Some(s.login_session.id.clone()));
-                (pcred, s.account.identity(), sid, s.account_epoch)
+                (
+                    pcred,
+                    peff,
+                    pceil,
+                    s.account.identity(),
+                    sid,
+                    s.account_epoch,
+                    s.cloud_session.clone(),
+                    s.cloud_session_gen,
+                )
             };
             if let Some(pp) = parent_pid
                 && parent_cred.is_none()
@@ -4601,39 +4998,31 @@ impl Kernel {
             let inherited_parent_ceiling = if disable_remote {
                 None
             } else {
-                parent_pid.and_then(|pp| {
-                    self.state
-                        .borrow()
-                        .explicit_proc_scope_ceilings
-                        .get(&pp)
-                        .cloned()
-                })
+                parent_explicit_ceiling
             };
             let mut explicit_mint_ceiling: Option<RemoteScope> = None;
-            let cloud_session = self.state.borrow().cloud_session.clone();
+            let mut freshly_minted_token: Option<String> = None;
+            let mut eager_mint_session: Option<(u32, u32, u64)> = None;
             let should_mint_remote = cloud_allowed
                 && explicit_scope.is_some()
                 && cloud_session.is_some()
                 && cloudfs::installed("serviceAuthPost").is_ok();
 
             let cred_result: std::result::Result<LocalCred, Error> = if let Some(pc) = parent_cred {
-                let mut c = pc;
-                c.cloud_access &= cloud_allowed;
-                if disable_remote {
-                    c.cloud_access = false;
-                    c.remote = None;
-                    if let Some(cap) = &mut c.allowed_remote_scope {
-                        *cap = kernel::proc_table::intersect_remote_scope(
-                            cap,
-                            &RemoteScope::default(),
-                        );
-                    }
-                } else if !c.cloud_access {
-                    c.remote = None;
-                } else if let Some(rem) = &mut c.remote {
-                    rem.cloud_access &= cloud_allowed;
-                }
-                Ok(c)
+                // R7-H16 / R7-H17 (#134): Apply explicit `stage["remote"]` scope object and
+                // install explicit deny-all cap when `disable_remote` is true.
+                resolve_parented_exec_cred(
+                    pc,
+                    parent_eff_cap.as_ref(),
+                    cloud_session.as_ref(),
+                    cloud_allowed,
+                    disable_remote,
+                    explicit_scope_obj.as_ref(),
+                )
+                .map(|(cred, ceil)| {
+                    explicit_mint_ceiling = ceil;
+                    cred
+                })
             } else if sudo {
                 // Local sudo authorization against `/etc/sudoers` (ZERO network RPCs!).
                 // Elevates ONLY local identity to uid 0; NEVER synthesizes a remote root token!
@@ -4642,12 +5031,16 @@ impl Kernel {
                     .check_local_sudo_authorized(&vfs, default_identity.id)
                     .await
                 {
-                    Ok(true) => Ok(LocalCred {
-                        identity: Identity::root(),
-                        umask: 0o022,
-                        remote: None,
-                        cloud_access: cloud_allowed,
-                        allowed_remote_scope: None,
+                    Ok(true) => resolve_deferred_exec_cred(
+                        Identity::root(),
+                        cloud_session.as_ref(),
+                        cloud_allowed,
+                        disable_remote,
+                        explicit_scope_obj.as_ref(),
+                    )
+                    .map(|(cred, ceil)| {
+                        explicit_mint_ceiling = ceil;
+                        cred
                     }),
                     Ok(false) => Err(Error::because(
                         Errno::EPERM,
@@ -4660,71 +5053,114 @@ impl Kernel {
                 let req_scope = explicit_scope.unwrap();
                 let req_policy_epoch = req_scope.policy_epoch;
                 let effective_scope = cs.scope.attenuate(&req_scope);
-                let io_at_mint = {
-                    let s = self.state.borrow();
-                    let target_cg = cgroup.as_deref().unwrap_or("/user");
-                    s.table.cgroups().effective_io_limit(target_cg)
-                };
-                match ensure_remote_attached_state(&self.state).await {
-                    Ok((instance_id, host_proof)) => {
-                        let req_cloud = cloud_allowed && effective_scope.cloud_fs;
-                        match service_auth_request(&auth_v2::Request::MintServiceCred(
-                            MintServiceCred {
-                                instance_id,
-                                host_proof,
-                                scope: effective_scope,
-                                cloud_access: req_cloud,
-                                umask: 0o022,
-                                cgroup: cgroup.clone(),
-                                generation: None,
-                                sudo: false,
-                                rbps: io_at_mint.read,
-                                wbps: io_at_mint.write,
-                            },
-                        ))
-                        .await
-                        {
-                            Ok(auth_v2::Response::Cred(issued)) => {
-                                if issued.uid != cs.cloud_uid {
-                                    revoke_remote_tokens_state(&self.state, vec![issued.token])
-                                        .await;
-                                    Err(Error::because(
-                                        Errno::EACCES,
-                                        "cloud session identity changed during exec",
-                                    ))
-                                } else {
-                                    explicit_mint_ceiling = Some(
-                                        ceiling_scope_preserving_requested_epoch(
-                                            &issued.scope,
-                                            req_policy_epoch,
-                                        ),
+                // R7-H14 (#134): Reject eager `execs_of` scope requests that erase a non-empty
+                // positive `volume_ids` pin while retaining control-plane capabilities.
+                if !cs
+                    .scope
+                    .preserves_volume_pin_for_control(&req_scope, &effective_scope)
+                    || drops_positive_volume_pin_with_control_caps(&cs.scope, &effective_scope)
+                {
+                    Err(Error::because(
+                        Errno::EACCES,
+                        "cannot drop positive volume_ids pin while retaining control-plane capabilities",
+                    ))
+                } else {
+                    let io_at_mint = {
+                        let s = self.state.borrow();
+                        let target_cg = cgroup.as_deref().unwrap_or("/user");
+                        s.table.cgroups().effective_io_limit(target_cg)
+                    };
+                    match ensure_remote_attached_state(&self.state).await {
+                        Ok((instance_id, host_proof)) => {
+                            let req_cloud = cloud_allowed && effective_scope.cloud_fs;
+                            match service_auth_request(&auth_v2::Request::MintServiceCred(
+                                MintServiceCred {
+                                    instance_id,
+                                    host_proof,
+                                    scope: effective_scope.clone(),
+                                    cloud_access: req_cloud,
+                                    umask: 0o022,
+                                    cgroup: cgroup.clone(),
+                                    generation: None,
+                                    sudo: false,
+                                    rbps: io_at_mint.read,
+                                    wbps: io_at_mint.write,
+                                },
+                            ))
+                            .await
+                            {
+                                Ok(auth_v2::Response::Cred(issued)) => {
+                                    // R7-H14 / R7-H20 (#134): Verify session generation,
+                                    // `account_epoch`, `login_generation`, `uid`, and issued scope
+                                    // pin preservation after awaiting `MintServiceCred`.
+                                    let session_still_current = exec_session_matches_snapshot(
+                                        &self.state.borrow(),
+                                        cloud_session_gen_before,
+                                        account_epoch,
+                                        cs.cloud_uid,
+                                        cs.local_uid,
+                                        cs.login_generation,
                                     );
-                                    let rem = RemoteCredRef {
-                                        token: issued.token,
-                                        uid: issued.uid,
-                                        gid: issued.gid,
-                                        groups: issued.groups,
-                                        instance_id: issued.instance_id,
-                                        lineage: issued.lineage,
-                                        cloud_access: issued.cloud_access && req_cloud,
-                                        scope: issued.scope,
-                                    };
-                                    Ok(LocalCred::with_remote(default_identity, 0o022, rem))
+                                    if !session_still_current
+                                        || issued.uid != cs.cloud_uid
+                                        || !issued_scope_fits(&effective_scope, None, &issued.scope)
+                                        || drops_positive_volume_pin_with_control_caps(
+                                            &effective_scope,
+                                            &issued.scope,
+                                        )
+                                    {
+                                        revoke_remote_tokens_state(&self.state, vec![issued.token])
+                                            .await;
+                                        Err(Error::because(
+                                            Errno::EACCES,
+                                            "cloud session changed or issued scope invalid during exec",
+                                        ))
+                                    } else {
+                                        explicit_mint_ceiling = Some(
+                                            ceiling_scope_preserving_requested_epoch(
+                                                &issued.scope,
+                                                req_policy_epoch,
+                                            ),
+                                        );
+                                        freshly_minted_token = Some(issued.token.clone());
+                                        eager_mint_session = Some((
+                                            cs.cloud_uid,
+                                            cs.local_uid,
+                                            cs.login_generation,
+                                        ));
+                                        let rem = RemoteCredRef {
+                                            token: issued.token,
+                                            uid: issued.uid,
+                                            gid: issued.gid,
+                                            groups: issued.groups,
+                                            instance_id: issued.instance_id,
+                                            lineage: issued.lineage,
+                                            cloud_access: issued.cloud_access && req_cloud,
+                                            scope: issued.scope,
+                                        };
+                                        Ok(LocalCred::with_remote(default_identity, 0o022, rem))
+                                    }
                                 }
+                                Ok(_) => Err(Error::because(Errno::EIO, "unexpected cred reply")),
+                                Err(e) => Err(e),
                             }
-                            Ok(_) => Err(Error::because(Errno::EIO, "unexpected cred reply")),
-                            Err(e) => Err(e),
                         }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
                 }
             } else {
-                Ok(LocalCred {
-                    identity: default_identity,
-                    umask: 0o022,
-                    remote: None,
-                    cloud_access: cloud_allowed,
-                    allowed_remote_scope: None,
+                // R7-H16 / R7-H17 (#134): Persist explicit `stage["remote"]` scope object and
+                // deny-all cap for `remote: false` on deferred unparented spawns too.
+                resolve_deferred_exec_cred(
+                    default_identity,
+                    cloud_session.as_ref(),
+                    cloud_allowed,
+                    disable_remote,
+                    explicit_scope_obj.as_ref(),
+                )
+                .map(|(cred, ceil)| {
+                    explicit_mint_ceiling = ceil;
+                    cred
                 })
             };
 
@@ -4735,41 +5171,58 @@ impl Kernel {
                     continue;
                 }
             };
-            let minted_token = local_cred.remote.as_ref().map(|r| r.token.clone());
 
             let spawn_res = {
                 let mut state = self.state.borrow_mut();
-                let spec = SpawnSpec {
-                    path: path.clone(),
-                    argv,
-                    env,
-                    cwd: cwd.clone(),
-                    cred: local_cred,
-                    cgroup: cgroup.clone(),
-                    owner_host: host.to_string(),
-                    login_scope: active_login_scope,
-                    runtime,
-                    ppid: parent_pid,
-                    pgid: None,
-                    sid: None,
-                    initial_state: ProcState::Running,
-                };
-                let res = state.table.spawn(spec, now_secs());
-                if let Ok(ref p) = res {
-                    if p.login_scope.as_deref() == Some(&state.login_session.id) {
-                        login_generations.insert(p.pid, state.login_session.generation());
+                // R7-H20 (#134): Re-verify session generation & account_epoch atomically inside
+                // the admission borrow for eagerly minted credentials.
+                if let Some((cs_uid, cs_local_uid, cs_login_gen)) = eager_mint_session
+                    && !exec_session_matches_snapshot(
+                        &state,
+                        cloud_session_gen_before,
+                        account_epoch,
+                        cs_uid,
+                        cs_local_uid,
+                        cs_login_gen,
+                    )
+                {
+                    Err(Error::because(
+                        Errno::ESTALE,
+                        "cloud session changed before exec admission",
+                    ))
+                } else {
+                    let spec = SpawnSpec {
+                        path: path.clone(),
+                        argv,
+                        env,
+                        cwd: cwd.clone(),
+                        cred: local_cred,
+                        cgroup: cgroup.clone(),
+                        owner_host: host.to_string(),
+                        login_scope: active_login_scope,
+                        runtime,
+                        ppid: parent_pid,
+                        pgid: None,
+                        sid: None,
+                        initial_state: ProcState::Running,
+                    };
+                    let res = state.table.spawn(spec, now_secs());
+                    if let Ok(ref p) = res {
+                        if p.login_scope.as_deref() == Some(&state.login_session.id) {
+                            login_generations.insert(p.pid, state.login_session.generation());
+                        }
+                        state.proc_account_epoch.insert(p.pid, account_epoch);
+                        // R6-M18 (#134): Always initialize new PIDs to a fresh non-zero generation.
+                        state.bump_proc_cred_gen(p.pid);
+                        if let Some(ceil) = inherited_parent_ceiling {
+                            state.narrow_explicit_proc_scope_ceiling(p.pid, ceil);
+                        }
+                        if let Some(ceil) = explicit_mint_ceiling {
+                            state.narrow_explicit_proc_scope_ceiling(p.pid, ceil);
+                        }
                     }
-                    state.proc_account_epoch.insert(p.pid, account_epoch);
-                    // R6-M18 (#134): Always initialize new PIDs to a fresh non-zero generation.
-                    state.bump_proc_cred_gen(p.pid);
-                    if let Some(ceil) = inherited_parent_ceiling {
-                        state.narrow_explicit_proc_scope_ceiling(p.pid, ceil);
-                    }
-                    if let Some(ceil) = explicit_mint_ceiling {
-                        state.narrow_explicit_proc_scope_ceiling(p.pid, ceil);
-                    }
+                    res
                 }
-                res
             };
 
             match spawn_res {
@@ -4787,20 +5240,32 @@ impl Kernel {
                                 .await;
                         }
                     }
+                    let (live_token, live_cloud) = {
+                        let s = self.state.borrow();
+                        s.table
+                            .proc(proc.pid)
+                            .filter(|p| p.state != ProcState::Zombie)
+                            .map(|p| {
+                                (
+                                    p.cred
+                                        .remote
+                                        .as_ref()
+                                        .map(|r| r.token.clone())
+                                        .unwrap_or_default(),
+                                    p.cred.cloud_access,
+                                )
+                            })
+                            .unwrap_or_else(|| (String::new(), false))
+                    };
                     let exec = Exec {
                         pid: proc.pid,
                         boot: Some(boot_id),
                         login_scope: proc.login_scope.clone(),
-                        token: proc
-                            .cred
-                            .remote
-                            .as_ref()
-                            .map(|r| r.token.clone())
-                            .unwrap_or_default(),
+                        token: live_token,
                         local: local_exec.as_ref().map(|l| LocalExecutable {
                             digest: l.digest.clone(),
                             size: l.size,
-                            cloud: proc.cred.cloud_access,
+                            cloud: live_cloud,
                         }),
                         fd: None,
                         asset: if local_exec.is_some() {
@@ -4822,8 +5287,8 @@ impl Kernel {
                     admitted.push((Ok(exec), stage));
                 }
                 Err(err) => {
-                    // Failed local admission must never leak a minted remote token.
-                    if let Some(tok) = minted_token {
+                    // Failed local admission must never leak a freshly minted remote token.
+                    if let Some(tok) = freshly_minted_token {
                         revoke_remote_tokens_state(&self.state, vec![tok]).await;
                     }
                     admitted.push((Err(err), stage));
@@ -4837,21 +5302,24 @@ impl Kernel {
                 if let Ok(exec) = res {
                     let cwd = stage["cwd"].as_str().unwrap_or("/");
                     let sid = stage["sessionId"].as_str();
-                    let (identity, token, cloud_allowed) = {
-                        let state = self.state.borrow();
-                        let p = state
-                            .table
-                            .proc(exec.pid)
-                            .ok_or_else(|| fail(Errno::ESRCH.into()))?;
-                        (
-                            p.cred.identity.clone(),
-                            p.cred.remote.as_ref().map(|r| r.token.clone()),
-                            p.cred.cloud_access,
-                        )
-                    };
                     if let Some(parent_pid) = stage["parentPid"].as_u64().map(|p| p as u32) {
                         self.proc_fork(parent_pid, exec.pid, 0)?;
                         self.proc_exec_preserve(exec.pid).await?;
+                        // R7-H20 (#134): Re-read live process credentials AFTER awaiting
+                        // `proc_exec_preserve` instead of publishing a stale pre-`await` snapshot.
+                        let (identity, token, cloud_allowed) = {
+                            let state = self.state.borrow();
+                            let p = state
+                                .table
+                                .proc(exec.pid)
+                                .filter(|p| p.state != ProcState::Zombie)
+                                .ok_or_else(|| fail(Errno::ESRCH.into()))?;
+                            (
+                                p.cred.identity.clone(),
+                                p.cred.remote.as_ref().map(|r| r.token.clone()),
+                                p.cred.cloud_access,
+                            )
+                        };
                         self.proc_set_creds(
                             exec.pid,
                             identity.id,
@@ -4864,6 +5332,19 @@ impl Kernel {
                             self.sys_chdir(exec.pid, cwd.to_string()).await?;
                         }
                     } else {
+                        let (identity, token, cloud_allowed) = {
+                            let state = self.state.borrow();
+                            let p = state
+                                .table
+                                .proc(exec.pid)
+                                .filter(|p| p.state != ProcState::Zombie)
+                                .ok_or_else(|| fail(Errno::ESRCH.into()))?;
+                            (
+                                p.cred.identity.clone(),
+                                p.cred.remote.as_ref().map(|r| r.token.clone()),
+                                p.cred.cloud_access,
+                            )
+                        };
                         let grant_json = stage
                             .get("serviceGrant")
                             .filter(|v| !v.is_null())

@@ -6897,8 +6897,27 @@ impl Kernel {
             .apply_device_grant(pid, parent_pid, &grant.devices);
         // Enforce declared `cloud_scope` monotonically (attenuates cloud_access & revokes excess).
         if let Some(scope) = grant.cloud_scope {
+            // R7-H14 / R7-H15 (#134): Reject malformed inactive `volume_ids` and enforce
+            // `RemoteScope::preserves_volume_pin_for_control` against both per-process ceilings
+            // and the active cloud session scope before narrowing `allowed_remote_scope`.
+            crate::validate_remote_scope_well_formed(&scope).map_err(|e| map_errno(e.errno))?;
             let revoked = {
                 let mut st = self.state.borrow_mut();
+                if let Some(eff_cap) = st.effective_proc_scope_cap(pid) {
+                    let narrowed = kernel::proc_table::intersect_remote_scope(&eff_cap, &scope);
+                    if !eff_cap.contains(&scope)
+                        || !eff_cap.contains(&narrowed)
+                        || !eff_cap.preserves_volume_pin_for_control(&scope, &narrowed)
+                    {
+                        return Err(map_errno(Errno::EPERM));
+                    }
+                }
+                if let Some(cs) = st.cloud_session.as_ref().filter(|cs| !cs.revoked) {
+                    let narrowed = kernel::proc_table::intersect_remote_scope(&cs.scope, &scope);
+                    if !cs.scope.preserves_volume_pin_for_control(&scope, &narrowed) {
+                        return Err(map_errno(Errno::EPERM));
+                    }
+                }
                 let host = st
                     .table
                     .proc(pid)

@@ -156,6 +156,8 @@ pub fn now_secs() -> u64 {
 pub type NativeCowFs = Rc<CowFs<NativeSqliteHeadStore, NativePackStore>>;
 type CowFsMountList = Rc<RefCell<Vec<NativeCowFs>>>;
 type RootCowFsCell = Rc<RefCell<Option<NativeCowFs>>>;
+type WeakNativeCowFsCell =
+    Rc<RefCell<Option<std::rc::Weak<CowFs<NativeSqliteHeadStore, NativePackStore>>>>>;
 
 /// Identity, mounted subvolume, pre-reap Merkle root digest, and exact attached [`vfs::MountId`]
 /// of the verified Stage 1 `/sysroot` CowFS mount (`#134` R4-H17 / R5-H12).
@@ -184,6 +186,84 @@ fn cowfs_volume_device_for_subvol<
     subvol: &str,
 ) -> CowFsVolumeDevice<H, P> {
     CowFsVolumeDevice::from_mounted_subvol(fs, subvol)
+}
+
+/// R7-H12 (#134): Build a read-only `MountedFs` subvolume view directly from an already-verified
+/// Stage 1 snapshot `CowFs` handle without reopening by mutable snapshot name.
+fn mount_verified_snapshot_subvol(verified_snap: &NativeCowFs, subvol: &str) -> vfs::Result<MountedFs> {
+    if !verified_snap.has_subvol(subvol) {
+        return Err(Errno::ENOENT);
+    }
+    let view = verified_snap.open_subvol_view(subvol)?;
+    let root = view.root();
+    let dev = Rc::new(cowfs_volume_device_for_subvol(
+        Rc::clone(verified_snap),
+        subvol,
+    ));
+    let backing = Rc::new(
+        MountBacking::new(view, FsType::Cowfs)
+            .with_ceilings(true, false)
+            .with_volume_device(dev),
+    );
+    Ok(MountedFs {
+        backing,
+        root,
+        root_in_fs: "/".to_string(),
+    })
+}
+
+/// R7-H13 (#134): Open an independent read-only `CowFs` anchored to its own `RoPinGuard` for
+/// signed read-only Stage 1 `/sysroot` reuse (Cases 3 & 3b) so subsequent uncommitted or
+/// committed writes through an existing writable handle cannot mutate `/sysroot` before
+/// `switch_root`.
+#[allow(clippy::too_many_arguments)]
+async fn open_pinned_ro_subvol_isolated(
+    hs: &Rc<NativeSqliteHeadStore>,
+    ps: &Rc<NativePackStore>,
+    clk: &os_cowfs::CowFsClock,
+    existing: &NativeCowFs,
+    volume_id: &str,
+    subvol: &str,
+    root_pin_ctx: &NativeSysrootPinContext,
+    mounts: &CowFsMountList,
+) -> vfs::Result<MountedFs> {
+    let expected_root = existing.current_head().root;
+    let mut cfg = CowFsConfig::local_native(Rc::clone(clk)).with_subvol(subvol);
+    if let Some(ctx) = existing.crypto() {
+        cfg = cfg.with_crypto(ctx.clone());
+    }
+    let ro_fs = Rc::new(
+        CowFs::open(
+            Rc::clone(hs),
+            Rc::clone(ps),
+            VolumeId(volume_id.to_string()),
+            CowFsOpenMode::ReadOnly,
+            cfg,
+        )
+        .await?,
+    );
+    let actual_root = ro_fs.current_head().root;
+    if actual_root != expected_root {
+        let _ = ro_fs.close_clean().await;
+        return Err(Errno::EACCES);
+    }
+    if let Err(e) = root_pin_ctx.verify_if_acquiring(volume_id, None, subvol, &actual_root) {
+        let _ = ro_fs.close_clean().await;
+        return Err(e);
+    }
+    mounts.borrow_mut().push(Rc::clone(&ro_fs));
+    let root = ro_fs.root();
+    let dev = Rc::new(cowfs_volume_device_for_subvol(Rc::clone(&ro_fs), subvol));
+    let backing = Rc::new(
+        MountBacking::new(ro_fs as Rc<dyn Filesystem>, FsType::Cowfs)
+            .with_ceilings(true, false)
+            .with_volume_device(dev),
+    );
+    Ok(MountedFs {
+        backing,
+        root,
+        root_in_fs: "/".to_string(),
+    })
 }
 
 async fn mount_returning_id_seam(
@@ -226,17 +306,25 @@ pub(crate) struct NativeSysrootPinContext {
     verified_root: Rc<RefCell<Option<NativeVerifiedRoot>>>,
     acquiring_sysroot: Rc<Cell<bool>>,
     pending_verified: Rc<RefCell<Option<PendingVerifiedRoot>>>,
+    /// R7-H12 (#134): Weak reference to the already-verified Stage 1 snapshot root handle so
+    /// subsequent Stage 1 subvolume mounts (notably `early_init` mounting `/sysroot/home` via
+    /// `snapshot:<vol>@<snap>`) derive views directly from the verified handle instead of
+    /// reopening by mutable snapshot name.
+    pending_snapshot_fs: WeakNativeCowFsCell,
+    verified_snapshot_fs: WeakNativeCowFsCell,
 }
 
 pub(crate) struct SysrootAcquireGuard {
     acquiring_sysroot: Rc<Cell<bool>>,
     pending_verified: Rc<RefCell<Option<PendingVerifiedRoot>>>,
+    pending_snapshot_fs: WeakNativeCowFsCell,
 }
 
 impl Drop for SysrootAcquireGuard {
     fn drop(&mut self) {
         self.acquiring_sysroot.set(false);
         *self.pending_verified.borrow_mut() = None;
+        *self.pending_snapshot_fs.borrow_mut() = None;
     }
 }
 
@@ -252,9 +340,11 @@ impl NativeSysrootPinContext {
     pub(crate) fn begin_acquire(&self, acquiring: bool) -> SysrootAcquireGuard {
         self.acquiring_sysroot.set(acquiring);
         *self.pending_verified.borrow_mut() = None;
+        *self.pending_snapshot_fs.borrow_mut() = None;
         SysrootAcquireGuard {
             acquiring_sysroot: Rc::clone(&self.acquiring_sysroot),
             pending_verified: Rc::clone(&self.pending_verified),
+            pending_snapshot_fs: Rc::clone(&self.pending_snapshot_fs),
         }
     }
 
@@ -273,6 +363,7 @@ impl NativeSysrootPinContext {
             return Ok(());
         }
         verify_native_cowfs_root_pin(actual_root, *self.expected_pin.borrow())?;
+        *self.pending_snapshot_fs.borrow_mut() = None;
         *self.pending_verified.borrow_mut() = Some(PendingVerifiedRoot {
             volume_id: volume_id.to_string(),
             snapshot: snapshot.map(str::to_string),
@@ -282,11 +373,49 @@ impl NativeSysrootPinContext {
         Ok(())
     }
 
+    pub(crate) fn set_pending_snapshot_fs(&self, fs: &NativeCowFs) {
+        if self.acquiring_sysroot.get() {
+            *self.pending_snapshot_fs.borrow_mut() = Some(Rc::downgrade(fs));
+        }
+    }
+
+    pub(crate) fn clear_verified_snapshot_fs(&self) {
+        *self.verified_snapshot_fs.borrow_mut() = None;
+    }
+
+    /// Return the already-verified Stage 1 snapshot root handle for `(volume_id, snapshot)` so
+    /// subvolume mounts such as `/sysroot/home` never reopen a mutable snapshot name (`#134`
+    /// R7-H12). Fails closed with `ESTALE` if the Stage 1 snapshot root was dropped before
+    /// `switch_root`, and `EACCES` if an active signed pin no longer matches `verified_root`.
+    pub(crate) fn verified_snapshot_for(
+        &self,
+        volume_id: &str,
+        snapshot: &str,
+    ) -> vfs::Result<Option<NativeCowFs>> {
+        let verified = self.verified_root.borrow();
+        let Some(vr) = verified.as_ref() else {
+            return Ok(None);
+        };
+        if vr.volume_id != volume_id || vr.snapshot.as_deref() != Some(snapshot) {
+            return Ok(None);
+        }
+        if let Some(expected) = *self.expected_pin.borrow()
+            && vr.root_digest != expected
+        {
+            return Err(Errno::EACCES);
+        }
+        match self.verified_snapshot_fs.borrow().as_ref() {
+            Some(weak) => weak.upgrade().map(Some).ok_or(Errno::ESTALE),
+            None => Ok(None),
+        }
+    }
+
     /// Commit a verified Stage 1 `/sysroot` acquisition bound to the exact attached [`vfs::MountId`].
     /// Fails closed with `EACCES` when a signed pin is active and `pending_verified` is `None` or
     /// no longer matches the expected pin (`#134` R5-H12).
     pub(crate) fn commit_acquire(&self, mount_id: vfs::MountId) -> vfs::Result<()> {
         let expected = *self.expected_pin.borrow();
+        let pending_snap = self.pending_snapshot_fs.borrow_mut().take();
         match self.pending_verified.borrow_mut().take() {
             Some(pending) => {
                 verify_native_cowfs_root_pin(&pending.root_digest, expected)?;
@@ -297,6 +426,7 @@ impl NativeSysrootPinContext {
                     root_digest: pending.root_digest,
                     mount_id,
                 });
+                *self.verified_snapshot_fs.borrow_mut() = pending_snap;
                 Ok(())
             }
             None if expected.is_some() => Err(Errno::EACCES),
@@ -2536,6 +2666,16 @@ impl KernelActor {
                             if vol.is_empty() || snap.is_empty() {
                                 return Err(Errno::EINVAL);
                             }
+                            // R7-H12 (#134): When packaged native `early_init` mounts a subvolume
+                            // (e.g. `/sysroot/home`, `subvol=@home`) of the already-verified Stage
+                            // 1 snapshot root, serve it directly from that verified handle instead
+                            // of reopening by mutable snapshot name.
+                            if !acquiring_sysroot
+                                && let Some(verified_snap) =
+                                    root_pin_ctx_m.verified_snapshot_for(vol, snap)?
+                            {
+                                return mount_verified_snapshot_subvol(&verified_snap, &opts.subvol);
+                            }
                             let cfg = CowFsConfig::local_native(Rc::clone(&clk))
                                 .with_subvol(&opts.subvol);
                             let fs = Rc::new(
@@ -2557,6 +2697,9 @@ impl KernelActor {
                                 let _ = fs.close_clean().await;
                                 return Err(e);
                             }
+                            if acquiring_sysroot {
+                                root_pin_ctx_m.set_pending_snapshot_fs(&fs);
+                            }
                             let root = fs.root();
                             let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
                             let backing = Rc::new(
@@ -2575,9 +2718,12 @@ impl KernelActor {
                         // R5-H12 (#134): Always enforce the signed UKI `os.cowfs.root.sha384` pin
                         // when this reused subvolume view is mounted as Stage 1 `/sysroot`.
                         // R5-H17 (#134): Bind `CowFsVolumeDevice` to `&opts.subvol` (not primary `@`).
-                        if opts.subvol != "@"
-                            && let Some(existing) = root_cf_m.borrow().clone()
-                        {
+                        let existing_root = if opts.subvol != "@" {
+                            root_cf_m.borrow().clone()
+                        } else {
+                            None
+                        };
+                        if let Some(existing) = existing_root {
                             let matches_existing = if let Some(vol) = source.strip_prefix("volume:") {
                                 vol == existing.volume_id().0
                             } else if source == "/dev/vd0" {
@@ -2598,14 +2744,28 @@ impl KernelActor {
                                 if !existing.has_subvol(&opts.subvol) {
                                     return Err(Errno::ENOENT);
                                 }
-                                // R6-H8 (#134): Require a clean, quiescent handle before reusing a
-                                // live `CowFs` subvolume view during pinned `/sysroot` acquisition
-                                // so `current_head().root` covers every visible byte.
-                                if root_pin_ctx_m.is_acquiring_sysroot()
-                                    && root_pin_ctx_m.has_expected_pin()
-                                    && cowfs_has_dirty_overlay_seam(&existing)
-                                {
+                                // R6-H8 / R7-H13 (#134): Require a clean, quiescent handle before
+                                // reusing a live `CowFs` subvolume view during pinned `/sysroot`
+                                // acquisition, and for signed read-only acquisition open an
+                                // independent `CowFsOpenMode::ReadOnly` pinned handle rather than
+                                // sharing the live writable parent's mutable overlay.
+                                let pinned_sysroot = root_pin_ctx_m.is_acquiring_sysroot()
+                                    && root_pin_ctx_m.has_expected_pin();
+                                if pinned_sysroot && cowfs_has_dirty_overlay_seam(&existing) {
                                     return Err(Errno::EBUSY);
+                                }
+                                if pinned_sysroot && (ro || existing.is_read_only()) {
+                                    return open_pinned_ro_subvol_isolated(
+                                        &hs,
+                                        &ps,
+                                        &clk,
+                                        &existing,
+                                        &existing.volume_id().0,
+                                        &opts.subvol,
+                                        &root_pin_ctx_m,
+                                        &mounts_m,
+                                    )
+                                    .await;
                                 }
                                 root_pin_ctx_m.verify_if_acquiring(
                                     &existing.volume_id().0,
@@ -2636,9 +2796,14 @@ impl KernelActor {
                         // when Stage 1 `early_init` mounts `/sysroot/boot` or Stage 2 mounts `/boot`
                         // (`BOOT-R3-P1-03`). When explicitly selected as `/sysroot` itself, enforce
                         // the signed UKI `os.cowfs.root.sha384` head pin (`R4-H17`).
-                        if source.strip_prefix("volume:") == Some(abi::boot::ESP_VOLUME_ID)
-                            && let Some(esp_fs) = esp_cf_m.borrow().clone()
+                        let existing_esp = if source.strip_prefix("volume:")
+                            == Some(abi::boot::ESP_VOLUME_ID)
                         {
+                            esp_cf_m.borrow().clone()
+                        } else {
+                            None
+                        };
+                        if let Some(esp_fs) = existing_esp {
                             // R6-H8 (#134): Require the requested subvolume to exist, reject a
                             // dirty overlay during pinned `/sysroot` acquisition, and mount/wrap
                             // the exact requested `opts.subvol` instead of unconditionally serving
@@ -2646,11 +2811,24 @@ impl KernelActor {
                             if !esp_fs.has_subvol(&opts.subvol) {
                                 return Err(Errno::ENOENT);
                             }
-                            if root_pin_ctx_m.is_acquiring_sysroot()
-                                && root_pin_ctx_m.has_expected_pin()
-                                && cowfs_has_dirty_overlay_seam(&esp_fs)
-                            {
+                            let pinned_sysroot = root_pin_ctx_m.is_acquiring_sysroot()
+                                && root_pin_ctx_m.has_expected_pin();
+                            if pinned_sysroot && cowfs_has_dirty_overlay_seam(&esp_fs) {
                                 return Err(Errno::EBUSY);
+                            }
+                            let esp_ro = ro || esp_fs.is_read_only();
+                            if pinned_sysroot && esp_ro {
+                                return open_pinned_ro_subvol_isolated(
+                                    &hs,
+                                    &ps,
+                                    &clk,
+                                    &esp_fs,
+                                    abi::boot::ESP_VOLUME_ID,
+                                    &opts.subvol,
+                                    &root_pin_ctx_m,
+                                    &mounts_m,
+                                )
+                                .await;
                             }
                             root_pin_ctx_m.verify_if_acquiring(
                                 abi::boot::ESP_VOLUME_ID,
@@ -2658,7 +2836,6 @@ impl KernelActor {
                                 &opts.subvol,
                                 &esp_fs.current_head().root,
                             )?;
-                            let esp_ro = ro || esp_fs.is_read_only();
                             let view = esp_fs.open_subvol_view(&opts.subvol)?;
                             let root = view.root();
                             let dev = Rc::new(cowfs_volume_device_for_subvol(
@@ -4015,6 +4192,7 @@ impl KernelActor {
                 self.sysroot_pin_ctx.verify_switch_root_mount_id(moved_id)?;
                 self.sysroot_pin_ctx
                     .verify_switch_root_mount_id(proc_ns.borrow().root_mount_id())?;
+                self.sysroot_pin_ctx.clear_verified_snapshot_fs();
             }
             return Ok(());
         }
@@ -4078,6 +4256,7 @@ impl KernelActor {
             if is_stage1_move && proc_ns.borrow().is_root_switched() {
                 self.sysroot_pin_ctx
                     .verify_switch_root_mount_id(proc_ns.borrow().root_mount_id())?;
+                self.sysroot_pin_ctx.clear_verified_snapshot_fs();
             }
             Ok(())
         }
@@ -9385,6 +9564,251 @@ async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygie
             assert_eq!(sys_ns.borrow().root_mount_id(), verified.mount_id);
 
             esp_fs.close_clean().await.unwrap();
+        })
+        .await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn r8_h12_snapshot_home_reuses_verified_handle_and_r8_h13_pinned_ro_isolated() {
+    let dir = std::env::temp_dir().join(format!("r8-h12-h13-{}", crate::dev_backend::new_uuid_v4()));
+    fs::create_dir(&dir).unwrap();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let hs = Rc::new(NativeSqliteHeadStore::open(&dir).unwrap());
+            let ps = Rc::new(NativePackStore::open(&dir).unwrap());
+            let now = Timespec {
+                sec: 1_735_021_000,
+                nsec: 0,
+            };
+            let clk: Rc<dyn Fn() -> Timespec> = Rc::new(move || now);
+            let rcred = Cred::root();
+            let mut wo = abi::fs::OpenOptions::new();
+            wo.write(true);
+            let mut trunc = abi::fs::OpenOptions::new();
+            trunc.write(true);
+            trunc.truncate(true);
+
+            // Prepare volume with `@` and `@home` (`verified-home-v1`) and snapshot `boot-snap`.
+            let vol = VolumeId("vol-r8-snap".into());
+            CowFs::format_volume(&*hs, &*ps, vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let rw = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            rw.create_subvol("@home", 0o755).await.unwrap();
+            let home_rw = rw.open_subvol_view("@home").unwrap();
+            let hroot = home_rw.root();
+            let (_, hoh) = home_rw
+                .create(&rcred, &hroot, "marker", 0o644, &wo)
+                .await
+                .unwrap();
+            home_rw
+                .write_at(&hoh, b"verified-home-v1", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            home_rw.release(&hoh).await.unwrap();
+            let signed_head = rw.commit_tx_group().await.unwrap();
+            rw.create_snapshot("boot-snap").await.unwrap();
+
+            // R7-H12: Acquire verified Stage 1 snapshot root and commit its `Weak` handle.
+            let pin_ctx = NativeSysrootPinContext::default();
+            pin_ctx.set_expected_pin(Some(signed_head.root));
+            let snap_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::Snapshot("boot-snap".into()),
+                    CowFsConfig::local_native(Rc::clone(&clk)).with_subvol("@"),
+                )
+                .await
+                .unwrap(),
+            );
+            {
+                let _g = pin_ctx.begin_acquire(true);
+                pin_ctx
+                    .verify_if_acquiring(&vol.0, Some("boot-snap"), "@", &snap_fs.current_head().root)
+                    .unwrap();
+                pin_ctx.set_pending_snapshot_fs(&snap_fs);
+                pin_ctx.commit_acquire(vfs::MountId(42)).unwrap();
+            }
+
+            // Mutate `@home`, delete `boot-snap`, and recreate `boot-snap` with tampered bytes.
+            let entry = home_rw.lookup(&rcred, &hroot, "marker").await.unwrap();
+            let toh = home_rw.open(&rcred, &entry.handle, &trunc).await.unwrap();
+            home_rw
+                .write_at(&toh, b"tampered-home-v2", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            home_rw.release(&toh).await.unwrap();
+            rw.commit_tx_group().await.unwrap();
+            rw.delete_snapshot("boot-snap").await.unwrap();
+            rw.create_snapshot("boot-snap").await.unwrap();
+
+            // Mounting `/sysroot/home` via `verified_snapshot_for` MUST serve `verified-home-v1`.
+            let reused = pin_ctx
+                .verified_snapshot_for(&vol.0, "boot-snap")
+                .unwrap()
+                .expect("verified snapshot handle cached during Stage 1");
+            assert_eq!(
+                mount_verified_snapshot_subvol(&reused, "@missing").err(),
+                Some(Errno::ENOENT)
+            );
+            let mounted_home = mount_verified_snapshot_subvol(&reused, "@home").unwrap();
+            let stage1_root = Rc::new(MemFs::new(
+                FsId("tmpfs:r8-s1".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let kvfs = Vfs::boot(
+                "r8-native-test",
+                Rc::new(MountBacking::new(stage1_root, FsType::TmpFs)),
+                "tmpfs",
+                Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0)))),
+            )
+            .await
+            .unwrap();
+            let kns = kvfs.system_namespace();
+            kvfs.mkdirat(1, StartAnchor::Root, "/sysroot", 0o755)
+                .await
+                .unwrap();
+            kvfs.mkdirat(1, StartAnchor::Root, "/sysroot/home", 0o755)
+                .await
+                .unwrap();
+            let _home_mid = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    mounted_home.backing,
+                    Some((mounted_home.root, mounted_home.root_in_fs)),
+                    "snapshot:vol-r8-snap@boot-snap",
+                    "/sysroot/home",
+                    MountFlags {
+                        rdonly: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .unwrap();
+            let fd = kvfs
+                .openat(1, StartAnchor::Root, "/sysroot/home/marker", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut got = [0u8; 64];
+            let got_n = kvfs.read(1, fd, &mut got).await.unwrap();
+            assert_eq!(&got[..got_n], b"verified-home-v1");
+            kvfs.close(1, fd).await.unwrap();
+
+            // Unmounting & dropping the Stage 1 snapshot root before `switch_root` fails closed
+            // with `ESTALE` rather than reopening the mutable snapshot name.
+            kvfs.umount2(1, "/sysroot/home", 0).await.unwrap();
+            drop(reused);
+            let _ = snap_fs.close_clean().await;
+            assert_eq!(Rc::strong_count(&snap_fs), 1);
+            drop(snap_fs);
+            assert_eq!(
+                pin_ctx.verified_snapshot_for(&vol.0, "boot-snap").err(),
+                Some(Errno::ESTALE)
+            );
+            // Clearing after `switch_root` restores normal Stage 2 snapshot open (`Ok(None)`).
+            pin_ctx.clear_verified_snapshot_fs();
+            assert!(pin_ctx.verified_snapshot_for(&vol.0, "boot-snap").unwrap().is_none());
+
+            // R7-H13: Signed read-only acquisition from a live writable handle opens an
+            // independent `CowFsOpenMode::ReadOnly` pinned view unaffected by post-check
+            // uncommitted OR committed writes to the writable parent.
+            let pinned_rw_head = rw.current_head();
+            let ro_ctx = NativeSysrootPinContext::default();
+            ro_ctx.set_expected_pin(Some(pinned_rw_head.root));
+            let mounts: CowFsMountList = Rc::new(RefCell::new(Vec::new()));
+            let isolated = {
+                let _g = ro_ctx.begin_acquire(true);
+                open_pinned_ro_subvol_isolated(
+                    &hs,
+                    &ps,
+                    &clk,
+                    &rw,
+                    &vol.0,
+                    "@home",
+                    &ro_ctx,
+                    &mounts,
+                )
+                .await
+                .unwrap()
+            };
+            kvfs.mkdirat(1, StartAnchor::Root, "/ro-sysroot", 0o755)
+                .await
+                .unwrap();
+            let ro_mid = kvfs
+                .mount_on_namespace(
+                    &kns,
+                    &rcred,
+                    isolated.backing,
+                    Some((isolated.root, isolated.root_in_fs)),
+                    "volume:vol-r8-snap",
+                    "/ro-sysroot",
+                    MountFlags {
+                        rdonly: true,
+                        ..MountFlags::default()
+                    },
+                    mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .unwrap();
+
+            // Uncommitted dirty overlay write through live writable parent handle.
+            let entry2 = home_rw.lookup(&rcred, &hroot, "marker").await.unwrap();
+            let doh = home_rw.open(&rcred, &entry2.handle, &trunc).await.unwrap();
+            home_rw
+                .write_at(&doh, b"dirty-uncommitted", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            home_rw.release(&doh).await.unwrap();
+            assert!(cowfs_has_dirty_overlay_seam(&rw));
+            let rfd1 = kvfs
+                .openat(1, StartAnchor::Root, "/ro-sysroot/marker", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut rbuf1 = [0u8; 64];
+            let rn1 = kvfs.read(1, rfd1, &mut rbuf1).await.unwrap();
+            assert_eq!(&rbuf1[..rn1], b"tampered-home-v2");
+            kvfs.close(1, rfd1).await.unwrap();
+
+            // Committed write advancing the volume head in SQLite.
+            rw.commit_tx_group().await.unwrap();
+            let rfd2 = kvfs
+                .openat(1, StartAnchor::Root, "/ro-sysroot/marker", abi::O_RDONLY, 0)
+                .await
+                .unwrap();
+            let mut rbuf2 = [0u8; 64];
+            let rn2 = kvfs.read(1, rfd2, &mut rbuf2).await.unwrap();
+            assert_eq!(&rbuf2[..rn2], b"tampered-home-v2");
+            kvfs.close(1, rfd2).await.unwrap();
+
+            kns.borrow_mut().detach_subtree(ro_mid).unwrap();
+            let open_mounts = std::mem::take(&mut *mounts.borrow_mut());
+            for m in open_mounts {
+                let _ = m.close_clean().await;
+            }
+            drop(home_rw);
+            rw.close_clean().await.unwrap();
         })
         .await;
     let _ = fs::remove_dir_all(&dir);
