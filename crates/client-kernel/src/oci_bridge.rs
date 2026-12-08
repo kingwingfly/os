@@ -81,12 +81,53 @@ pub(crate) fn build_oci_token_auth_headers(
     headers
 }
 
+pub(crate) fn extract_oci_ioctl_requested_tenant(
+    arg: &serde_json::Value,
+    is_push: bool,
+) -> vfs::Result<Option<&str>> {
+    if !is_push {
+        return Ok(None);
+    }
+    match arg.get("tenant") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+        Some(_) => Err(Errno::EINVAL),
+    }
+}
+
+pub(crate) fn validate_oci_ioctl_tenant(raw: &str) -> vfs::Result<String> {
+    if raw.is_empty() || raw != raw.trim() {
+        return Err(Errno::EINVAL);
+    }
+    let Some(slug) = raw.strip_prefix("org-") else {
+        return Err(Errno::EINVAL);
+    };
+    if let Some(uid_str) = slug.strip_prefix("personal-") {
+        if !uid_str
+            .parse::<u32>()
+            .is_ok_and(|uid| uid.to_string() == uid_str)
+        {
+            return Err(Errno::EINVAL);
+        }
+    } else if !abi::sysroot::valid_slug(slug) {
+        return Err(Errno::EINVAL);
+    }
+    if !abi::boot::valid_bls_source_segment(raw) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(raw.to_string())
+}
+
 pub(crate) fn resolve_oci_ioctl_tenant(
+    requested_tenant: Option<&str>,
     proc_remote_scope: Option<&abi::auth_v2::RemoteScope>,
     proc_scope_cap: Option<&abi::auth_v2::RemoteScope>,
     session_scope: Option<&abi::auth_v2::RemoteScope>,
     cloud_uid: Option<u32>,
 ) -> vfs::Result<Option<String>> {
+    let explicit_tenant = requested_tenant
+        .map(validate_oci_ioctl_tenant)
+        .transpose()?;
     let mut pinned_org: Option<&str> = None;
     for org in [proc_remote_scope, proc_scope_cap, session_scope]
         .into_iter()
@@ -107,8 +148,16 @@ pub(crate) fn resolve_oci_ioctl_tenant(
             .strip_prefix("org:")
             .filter(|s| !s.is_empty())
             .ok_or(Errno::EINVAL)?;
-        let tenant = format!("org-{slug}");
-        return normalize_oci_tenant(Some(&tenant));
+        let pinned = validate_oci_ioctl_tenant(&format!("org-{slug}"))?;
+        if let Some(asked) = explicit_tenant.as_deref()
+            && asked != pinned
+        {
+            return Err(Errno::EACCES);
+        }
+        return Ok(Some(pinned));
+    }
+    if let Some(asked) = explicit_tenant {
+        return Ok(Some(asked));
     }
     Ok(cloud_uid.map(|uid| format!("org-personal-{uid}")))
 }
@@ -192,11 +241,13 @@ impl BrowserOciTransport {
                     crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
                     return Err(Errno::EACCES);
                 };
-                let pinned = format!("org-{slug}");
-                if !abi::boot::valid_bls_source_segment(&pinned)
-                    || requested_tenant
-                        .as_deref()
-                        .is_some_and(|asked| asked != pinned)
+                let Ok(pinned) = validate_oci_ioctl_tenant(&format!("org-{slug}")) else {
+                    crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
+                    return Err(Errno::EACCES);
+                };
+                if requested_tenant
+                    .as_deref()
+                    .is_some_and(|asked| asked != pinned)
                 {
                     crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
                     return Err(Errno::EACCES);
@@ -511,41 +562,173 @@ mod tests {
         assert_eq!(normalize_oci_tenant(Some("org-bad/tenant")), Err(Errno::EINVAL));
         assert_eq!(normalize_oci_tenant(Some("org-bad\r\nX-Evil: 1")), Err(Errno::EINVAL));
 
-        // Unpinned session defaults browser OCI ioctl uploads to `org-personal-<uid>`.
+        // Unpinned session defaults browser OCI ioctl uploads to `org-personal-<uid>` when
+        // `requested_tenant` is `None`.
         let unpinned = RemoteScope::default();
         assert_eq!(
-            resolve_oci_ioctl_tenant(None, None, Some(&unpinned), Some(0)),
+            resolve_oci_ioctl_tenant(None, None, None, Some(&unpinned), Some(0)),
             Ok(Some("org-personal-0".into()))
         );
         assert_eq!(
-            resolve_oci_ioctl_tenant(None, None, Some(&unpinned), Some(1001)),
+            resolve_oci_ioctl_tenant(None, None, None, Some(&unpinned), Some(1001)),
             Ok(Some("org-personal-1001".into()))
         );
-        // Org-pinned credential resolves to `org-<slug>`.
+        // R5-H19: Explicit target tenant (`org-<slug>` / `org-personal-<uid>`) overrides default
+        // when session/process is unpinned, enabling `--scope org` and delegated `official_public`
+        // pushes on the verified destination shard.
+        assert_eq!(
+            resolve_oci_ioctl_tenant(Some("org-acme"), None, None, Some(&unpinned), Some(1001)),
+            Ok(Some("org-acme".into()))
+        );
+        assert_eq!(
+            resolve_oci_ioctl_tenant(
+                Some("org-personal-0"),
+                None,
+                None,
+                Some(&unpinned),
+                Some(1001)
+            ),
+            Ok(Some("org-personal-0".into()))
+        );
+        // Org-pinned credential resolves to `org-<slug>` when `requested_tenant` is `None` or matches.
         let org_pinned = RemoteScope {
             org_id: Some("org:acme".into()),
             ..Default::default()
         };
         assert_eq!(
-            resolve_oci_ioctl_tenant(Some(&org_pinned), None, Some(&unpinned), Some(1001)),
+            resolve_oci_ioctl_tenant(None, Some(&org_pinned), None, Some(&unpinned), Some(1001)),
             Ok(Some("org-acme".into()))
         );
+        assert_eq!(
+            resolve_oci_ioctl_tenant(
+                Some("org-acme"),
+                Some(&org_pinned),
+                None,
+                Some(&unpinned),
+                Some(1001)
+            ),
+            Ok(Some("org-acme".into()))
+        );
+        // R5-H19: Mismatched explicit tenant against a pinned org fails closed with EACCES.
+        assert_eq!(
+            resolve_oci_ioctl_tenant(
+                Some("org-other"),
+                Some(&org_pinned),
+                None,
+                Some(&unpinned),
+                Some(1001)
+            ),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            resolve_oci_ioctl_tenant(
+                Some("org-personal-0"),
+                None,
+                Some(&org_pinned),
+                Some(&unpinned),
+                Some(1001)
+            ),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            resolve_oci_ioctl_tenant(
+                Some("org-personal-1001"),
+                None,
+                None,
+                Some(&org_pinned),
+                Some(1001)
+            ),
+            Err(Errno::EACCES)
+        );
+        // R5-H19: Malformed or blank explicit tenant syntax fails closed with EINVAL.
+        for bad in [
+            "",
+            "   ",
+            " org-acme",
+            "org-acme ",
+            "u1001",
+            "acme",
+            "org-",
+            "org-Acme",
+            "org--bad",
+            "org-bad-",
+            "org-bad/tenant",
+            "org-bad_tenant",
+            "org-personal-",
+            "org-personal-abc",
+            "org-personal-01",
+            "org-personal-+1",
+            "org-personal-999999999999",
+        ] {
+            assert_eq!(
+                resolve_oci_ioctl_tenant(Some(bad), None, None, Some(&unpinned), Some(1001)),
+                Err(Errno::EINVAL),
+                "expected EINVAL for malformed tenant {bad:?}"
+            );
+        }
         // Conflicting org pins fail closed with EACCES.
         let other_org = RemoteScope {
             org_id: Some("org:other".into()),
             ..Default::default()
         };
         assert_eq!(
-            resolve_oci_ioctl_tenant(Some(&org_pinned), Some(&other_org), Some(&unpinned), Some(1001)),
+            resolve_oci_ioctl_tenant(
+                None,
+                Some(&org_pinned),
+                Some(&other_org),
+                Some(&unpinned),
+                Some(1001)
+            ),
             Err(Errno::EACCES)
         );
+        // R5-H19: Explicit JSON `tenant` field extraction on `COWFS_IOC_OCI_PUSH` ioctl payload.
+        assert_eq!(
+            extract_oci_ioctl_requested_tenant(&serde_json::json!({"reference": "a/b:v1"}), true),
+            Ok(None)
+        );
+        assert_eq!(
+            extract_oci_ioctl_requested_tenant(
+                &serde_json::json!({"reference": "a/b:v1", "tenant": null}),
+                true
+            ),
+            Ok(None)
+        );
+        assert_eq!(
+            extract_oci_ioctl_requested_tenant(
+                &serde_json::json!({"reference": "a/b:v1", "tenant": "org-acme"}),
+                true
+            ),
+            Ok(Some("org-acme"))
+        );
+        assert_eq!(
+            extract_oci_ioctl_requested_tenant(
+                &serde_json::json!({"reference": "a/b:v1", "tenant": ""}),
+                true
+            ),
+            Ok(Some(""))
+        );
+        assert_eq!(
+            extract_oci_ioctl_requested_tenant(
+                &serde_json::json!({"reference": "a/b:v1", "tenant": 42}),
+                true
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            extract_oci_ioctl_requested_tenant(
+                &serde_json::json!({"reference": "a/b:v1", "tenant": "org-acme"}),
+                false
+            ),
+            Ok(None)
+        );
+
         // Malformed org_id fails closed with EINVAL.
         let bad_org = RemoteScope {
             org_id: Some("not-an-org".into()),
             ..Default::default()
         };
         assert_eq!(
-            resolve_oci_ioctl_tenant(None, None, Some(&bad_org), Some(1001)),
+            resolve_oci_ioctl_tenant(None, None, None, Some(&bad_org), Some(1001)),
             Err(Errno::EINVAL)
         );
     }

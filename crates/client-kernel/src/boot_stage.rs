@@ -21,7 +21,8 @@
 
 use crate::cowfs_bridge::{
     BootOpenError, CloseCleanPruneOutcome, DirtyFlushGuard, JsCowfsStore, bind_dirty_flush_timer,
-    close_clean_with_prune_fs, cowfsck_volume_stores, now_timespec, open_for_boot_stores_detailed,
+    close_clean_with_prune_fs, cowfsck_volume_stores, now_timespec,
+    open_for_boot_stores_detailed_pinned,
 };
 use crate::mounts::{js_errno, map_vfs_err};
 use crate::release_v2::{
@@ -727,20 +728,99 @@ pub(crate) async fn original_mount_attachment(
 }
 
 /// Keep the Stage 1 anchors and covered mountpoints pinned until every fallible operation
+/// INTEGRATION SEAM (`R5-H17`, `#1211`): once `p3-r6-vfs-cli` lands
+/// `CowFsVolumeDevice::from_mounted_subvol(fs, subvol)`, replace this body with:
+/// `CowFsVolumeDevice::from_mounted_subvol(fs, subvol)`
+pub(crate) fn cowfs_volume_device_for_subvol<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: Rc<CowFs<H, P>>,
+    _subvol: &str,
+) -> CowFsVolumeDevice<H, P> {
+    CowFsVolumeDevice::from_mounted(fs)
+}
+
+/// Unwind ONLY exact boot-created `(dst, mount_id)` mounts in reverse order using
+/// `MNT_DETACH | UMOUNT_NOFOLLOW` with `expected = Some(mount_id)` (`#134` R5-H13).
+/// Returns `(cleanup_errors, still_attached_mount_ids)` — never discards unmount errors and
+/// never passes `None` (which disables `MountId` verification in `umount2_expected`).
+pub(crate) async fn rollback_boot_mounts(
+    vfs: &Vfs,
+    ns: &Rc<RefCell<vfs::MountNamespace>>,
+    created_mounts: Vec<(String, vfs::MountId)>,
+) -> (Vec<String>, Vec<vfs::MountId>) {
+    let mut errors = Vec::new();
+    let mut remaining = Vec::new();
+    for (bound_dst, mount_id) in created_mounts.into_iter().rev() {
+        let res = vfs
+            .umount2_expected(
+                1,
+                &bound_dst,
+                umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+                Some(mount_id),
+            )
+            .await;
+        let still_attached = ns.borrow().contains_mount(mount_id);
+        if still_attached {
+            remaining.push(mount_id);
+        }
+        match res {
+            Err(ue) => errors.push(format!(
+                "unmounting {bound_dst} (mount_id={}): {ue:?}",
+                mount_id.0
+            )),
+            Ok(()) if still_attached => errors.push(format!(
+                "unmounting {bound_dst} (mount_id={}): mount remained attached (EBUSY)",
+                mount_id.0
+            )),
+            Ok(()) => {}
+        }
+    }
+    (errors, remaining)
+}
+
+/// Restore moved Stage 1 carrier mounts in reverse order, refusing to move back any carrier that
+/// still holds an un-unwound boot-created mount in `remaining_boot_mounts` (`#134` R5-H13).
+pub(crate) async fn restore_moved_carriers_checked(
+    ns: &Rc<RefCell<vfs::MountNamespace>>,
+    moved: Vec<(&str, vfs::MountId, vfs::MountAttachment)>,
+    remaining_boot_mounts: &[vfs::MountId],
+    error: &mut abi::Error,
+) {
+    for (path, id, attachment) in moved.into_iter().rev() {
+        let contaminated = {
+            let ns_ref = ns.borrow();
+            remaining_boot_mounts
+                .iter()
+                .any(|&rem| rem == id || ns_ref.is_mount_ancestor(id, rem))
+        };
+        if contaminated {
+            let _ = attachment.mountpoint_open.close().await;
+            *error = abi::Error::because(
+                Errno::EBUSY,
+                format!(
+                    "{error}; refusing to restore {path}: un-unwound boot mount remains attached"
+                ),
+            );
+            continue;
+        }
+        if let Err(undo) = ns.borrow_mut().move_mount(id, attachment) {
+            *error = abi::Error::because(undo, format!("{error}, restoring {path}: {undo:?}"));
+        }
+    }
+}
+
 /// on the candidate root succeeds. Reversal by mount ID also works after remote I/O fails.
 pub(crate) async fn pivot_stage1_mounts(
     vfs: &Vfs,
     newroot: &str,
     mounts: Vec<(&str, vfs::MountId, vfs::MountAttachment)>,
+    created_mounts: Option<&RefCell<Vec<(String, vfs::MountId)>>>,
     before_promotion: impl std::future::Future<Output = Result<(), abi::Error>>,
 ) -> Result<(), abi::Error> {
     let ns = vfs.system_namespace();
     let context = vfs.process_fs_context(1)?;
     let original = context.borrow().clone();
-    let pre_mounts: std::collections::BTreeSet<vfs::MountId> =
-        ns.borrow().mounts().keys().copied().collect();
     let mut moved = Vec::new();
-    let result = async {
+    let result: Result<(), abi::Error> = async {
         for (path, id, attachment) in mounts {
             let dst = format!("{newroot}{path}");
             vfs.mount(1, path, &dst, None, mount_flags::MS_MOVE, None)
@@ -759,52 +839,30 @@ pub(crate) async fn pivot_stage1_mounts(
     }
     .await;
     if let Err(mut error) = result {
-        *context.borrow_mut() = original;
-        // R4-H21 (#134): Defense-in-depth rollback — detach any new child mounts attached under
-        // moved carriers during `before_promotion` BEFORE restoring carriers back to Stage 1 so
-        // earlier child binds can never leak into Stage 1 on a later failure.
-        let new_child_ids: Vec<vfs::MountId> = {
-            let ns_ref = ns.borrow();
-            let moved_ids: Vec<vfs::MountId> = moved.iter().map(|(_, id, _)| *id).collect();
-            let mut ids: Vec<vfs::MountId> = ns_ref
-                .mounts()
-                .keys()
-                .copied()
-                .filter(|mid| {
-                    !pre_mounts.contains(mid)
-                        && moved_ids
-                            .iter()
-                            .any(|&carrier| carrier != *mid && ns_ref.is_mount_ancestor(carrier, *mid))
-                })
-                .collect();
-            ids.reverse();
-            ids
+        // R5-H13 (#134): Unwind ONLY exact boot-created `MountId`s recorded during this boot
+        // attempt in reverse order (never detaching unrelated newly observed carrier descendants)
+        // while PID 1 is still rooted in `newroot` (matching recorded paths), surface every
+        // unmount failure, and refuse to move back any carrier that still holds a boot mount.
+        let tracked = created_mounts
+            .map(|cell| std::mem::take(&mut *cell.borrow_mut()))
+            .unwrap_or_default();
+        let (cleanup_errors, remaining_ids) = if tracked.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            rollback_boot_mounts(vfs, &ns, tracked).await
         };
-        let mut detached_entries = Vec::new();
-        for mid in new_child_ids {
-            let res = {
-                let mut ns_mut = ns.borrow_mut();
-                if ns_mut.contains_mount(mid) {
-                    Some(ns_mut.detach_subtree(mid))
-                } else {
-                    None
-                }
-            };
-            if let Some(Ok(entries)) = res {
-                detached_entries.extend(entries);
-            }
+        *context.borrow_mut() = original;
+        if !cleanup_errors.is_empty() {
+            let primary_errno = error.errno;
+            error = abi::Error::because(
+                primary_errno,
+                format!(
+                    "{error}; rollback cleanup failed: {}",
+                    cleanup_errors.join("; ")
+                ),
+            );
         }
-        for entry in detached_entries {
-            let _ = entry.root_open.close().await;
-            if let Some(att) = entry.parent {
-                let _ = att.mountpoint_open.close().await;
-            }
-        }
-        for (path, id, attachment) in moved.into_iter().rev() {
-            if let Err(undo) = ns.borrow_mut().move_mount(id, attachment) {
-                error = abi::Error::because(undo, format!("{error}, restoring {path}: {undo:?}"));
-            }
-        }
+        restore_moved_carriers_checked(&ns, moved, &remaining_ids, &mut error).await;
         return Err(error);
     }
     Ok(())
@@ -1942,6 +2000,31 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
+        let uki_cowtree_pin = match crate::cloud_session::parse_uki_cowtree_root_pin_digest(
+            kernel_desc.expected_root_sha384.as_deref(),
+            kernel_desc.expected_root_kind.as_deref(),
+            self.release
+                .release_binding
+                .as_ref()
+                .and_then(|b| b.root_template_sha384.as_deref()),
+        ) {
+            Ok(pin) => pin,
+            Err(msg) => {
+                drop(esp_dirty_guard);
+                let _ = esp.fs.close_clean().await;
+                return Ok(self
+                    .enter_recovery(
+                        RecoveryReason::IoError {
+                            errno: "EACCES".to_string(),
+                            detail: msg.clone(),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        &msg,
+                    )
+                    .await);
+            }
+        };
         let mut effective_cmdline = match crate::linux_boot::resolve_boot_cmdline_strict(
             &esp_state.selected,
             Some(&kernel_desc),
@@ -2212,6 +2295,26 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
 
         match resolved_root {
             RootSpec::Ephemeral => {
+                // R5-H11 (#134): Reject `RootSpec::Ephemeral` when the signed UKI pins
+                // `os.cowfs.root.sha384` (matching kernel-backed standalone & desktop boot).
+                if let Err(err) =
+                    crate::cloud_session::check_ephemeral_root_against_uki_pin(uki_cowtree_pin)
+                {
+                    drop(esp_plan.esp_dirty_guard);
+                    let _ = esp_plan.esp.fs.close_clean().await;
+                    let msg = err.to_string();
+                    return Ok(self
+                        .enter_recovery(
+                            RecoveryReason::IoError {
+                                errno: "EACCES".to_string(),
+                                detail: msg.clone(),
+                            },
+                            None,
+                            Vec::new(),
+                            &msg,
+                        )
+                        .await);
+                }
                 return self.prepare_ephemeral_root(esp_plan).await;
             }
             RootSpec::Snapshot {
@@ -2219,7 +2322,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 snapshot,
             } => {
                 return self
-                    .prepare_snapshot_root(&volume_uuid, &snapshot, esp_plan)
+                    .prepare_snapshot_root(&volume_uuid, &snapshot, uki_cowtree_pin, esp_plan)
                     .await;
             }
             RootSpec::CloudOptIn { .. } => unreachable!(),
@@ -2230,13 +2333,15 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 // 3. Provision or open `os-cowfs` root volume:
                 //    - Codex #13: acquires the writer lease / `ForkOnBusy` fork FIRST and verifies THAT
                 //      EXACT live-leased head via `cowfs::fsck::verify_head` (no TOCTOU window!).
+                //    - R5-H11 (#134): enforce signed UKI `os.cowfs.root.sha384` pin BEFORE
+                //      `verify_head` / `reap_orphans()` so mismatching volumes fail closed untouched.
                 //    - Codex #14: binds the 5-second dirty commit deadline timer via `on_dirty` callback.
                 let (config, dirty_binder) = bind_dirty_flush_timer::<H, P>(
                     CowFsConfig::local_browser(Rc::clone(&self.clock_fn))
                         .with_arena(ArenaConfig::fixed_32mib())
                         .with_subvol(&esp_plan.target_subvol),
                 );
-                let opened = match open_for_boot_stores_detailed(
+                let opened = match open_for_boot_stores_detailed_pinned(
                     Rc::clone(&self.head_store),
                     Rc::clone(&self.pack_store),
                     volume_uuid.clone(),
@@ -2246,6 +2351,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     Some(&self.release.root_template),
                     Some(&self.blobs),
                     config,
+                    uki_cowtree_pin,
                     || Ok(new_volume_uuid()),
                 )
                 .await
@@ -2809,6 +2915,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         &mut self,
         volume_uuid: &str,
         snapshot_name: &str,
+        uki_cowtree_pin: Option<cowtree::CasDigest>,
         plan: PreparedEspPlan<H, P>,
     ) -> vfs::Result<BootStage> {
         let now = (self.clock_fn)();
@@ -2868,6 +2975,26 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
+        if let Err(err) = crate::cloud_session::verify_opened_cowfs_head_pin(
+            &snap_fs.current_head().root,
+            uki_cowtree_pin,
+        ) {
+            let _ = snap_fs.close_clean().await;
+            drop(plan.esp_dirty_guard);
+            let _ = plan.esp.fs.close_clean().await;
+            let msg = err.to_string();
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: "EACCES".to_string(),
+                        detail: msg.clone(),
+                    },
+                    Some(volume_uuid.to_string()),
+                    vec![snapshot_name.to_string()],
+                    &msg,
+                )
+                .await);
+        }
 
         let sys_ns = self.vfs.system_namespace();
         let mut root_cred = Cred::root();
@@ -2919,12 +3046,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             )
             .await
             {
-                let home_rc: Rc<dyn Filesystem> = Rc::new(home_fs);
+                let home_fs = Rc::new(home_fs);
+                let home_rc: Rc<dyn Filesystem> = Rc::clone(&home_fs) as Rc<dyn Filesystem>;
                 let home_backing = Rc::new(
                     MountBacking::new(Rc::clone(&home_rc), FsType::Cowfs)
                         .with_ceilings(true, false)
                         .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
-                            &snap_fs,
+                            &home_fs,
                         )))),
                 );
                 self.vfs
@@ -3163,7 +3291,10 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 let home_view = opened.fs.open_subvol_view("@home")?;
                 let mut home_backing =
                     MountBacking::new(Rc::clone(&home_view), FsType::Cowfs).with_volume_device(
-                        Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&opened.fs))),
+                        Rc::new(cowfs_volume_device_for_subvol(
+                            Rc::clone(&opened.fs),
+                            "@home",
+                        )),
                     );
                 if root_rdonly {
                     home_backing = home_backing.with_ceilings(true, false);
@@ -3377,7 +3508,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         };
 
-        if let Err(e) = pivot_stage1_mounts(&self.vfs, clean_newroot, moves, async { Ok(()) }).await
+        if let Err(e) =
+            pivot_stage1_mounts(&self.vfs, clean_newroot, moves, None, async { Ok(()) }).await
         {
             let _ = self.vfs.close(1, oldroot_fd).await;
             return Err(e.errno);

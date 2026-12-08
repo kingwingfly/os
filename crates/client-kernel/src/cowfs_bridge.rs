@@ -1977,8 +1977,7 @@ pub async fn open_for_boot_stores_detailed_pinned<
             seeded = true;
         }
         let head = fs.current_head();
-        if seeded
-            && let Some(expected) = expected_root_digest
+        if let Some(expected) = expected_root_digest
             && head.root != expected
         {
             let _ = fs.close_clean().await;

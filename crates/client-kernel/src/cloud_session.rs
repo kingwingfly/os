@@ -1825,8 +1825,9 @@ impl Kernel {
             {
                 tokens.push(old.page_token);
             }
+            st.clear_all_remote_cred_tracking();
             for token in tokens {
-                st.table.drop_revoked_remote_token(&token);
+                st.retire_revoked_remote_token(&token);
                 if !st.pending_revocations.contains(&token) {
                     st.pending_revocations.push(token);
                 }
@@ -3300,7 +3301,7 @@ impl Kernel {
             None
         };
 
-        let mut opened_ro_home_cowfs: Option<Rc<dyn Filesystem>> = None;
+        let mut opened_ro_home_cowfs: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>> = None;
         let mut mounted_remote = None;
         let mut mounted_root_fs: Option<Rc<dyn Filesystem>> = None;
         let mut mounted_root_fstype = FsType::Cowfs;
@@ -4651,7 +4652,7 @@ impl Kernel {
                         )
                         .await
                         {
-                            opened_ro_home_cowfs = Some(Rc::new(home_fs) as Rc<dyn Filesystem>);
+                            opened_ro_home_cowfs = Some(Rc::new(home_fs));
                         }
                     }
                     {
@@ -5321,13 +5322,14 @@ impl Kernel {
                     .await
                     .is_ok_and(|st| st.kind() == S_IFDIR)
             {
-                let mut home_backing =
-                    MountBacking::new(home_fs, FsType::Cowfs).with_ceilings(true, false);
-                if let Some(ref cowfs) = attempt.root {
-                    home_backing = home_backing.with_volume_device(Rc::new(
-                        CowFsVolumeDevice::from_mounted(Rc::clone(cowfs)),
-                    ));
-                }
+                let home_backing = MountBacking::new(
+                    Rc::clone(&home_fs) as Rc<dyn Filesystem>,
+                    FsType::Cowfs,
+                )
+                .with_ceilings(true, false)
+                .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
+                    &home_fs,
+                ))));
                 let home_backing = Rc::new(home_backing);
                 if let Err(e) = vfs
                     .mount_on_namespace(
@@ -5373,7 +5375,10 @@ impl Kernel {
                     let home_view = cowfs.open_subvol_view("@home")?;
                     let home_backing = Rc::new(
                         MountBacking::new(home_view, FsType::Cowfs).with_volume_device(Rc::new(
-                            CowFsVolumeDevice::from_mounted(Rc::clone(cowfs)),
+                            crate::boot_stage::cowfs_volume_device_for_subvol(
+                                Rc::clone(cowfs),
+                                "@home",
+                            ),
                         )),
                     );
                     vfs.mount_on_namespace(
@@ -6169,12 +6174,13 @@ impl Kernel {
                     ));
                 }
                 if let Some(o) = opts.as_ref() {
-                    let mut applied_binds: Vec<(String, Option<vfs::MountId>)> = Vec::new();
+                    let mut applied_binds: Vec<(String, vfs::MountId)> = Vec::new();
                     for (bm, _norm) in o.bind_mounts.iter().zip(validated_bind_targets.iter()) {
-                        // R2-H8 / R2-H9 / R3-H14 / R4-H21 (#134): Validate desktop `bind_mounts`
-                        // against the locked boot policy, apply `MS_BIND | MS_RDONLY` atomically,
-                        // and fail closed on ANY error — unwinding every applied bind by exact
-                        // `MountId` (`UMOUNT_NOFOLLOW`) before restoring moved carriers in reverse.
+                        // R2-H8 / R2-H9 / R3-H14 / R4-H21 / R5-H13 (#134): Validate desktop
+                        // `bind_mounts` against the locked boot policy, apply `MS_BIND | MS_RDONLY`
+                        // atomically, and fail closed on ANY error — unwinding ONLY exact
+                        // boot-created `MountId`s (`UMOUNT_NOFOLLOW`) in reverse, surfacing every
+                        // cleanup error, and refusing to restore contaminated carriers.
                         match self
                             .with_page_scope(
                                 false,
@@ -6190,24 +6196,34 @@ impl Kernel {
                             .await
                         {
                             Ok(applied) => applied_binds.push(applied),
-                            Err(e) => {
-                                for (bound_dst, mount_id) in applied_binds.into_iter().rev() {
-                                    let _ = self
-                                        .with_page_scope(
-                                            false,
-                                            vfs.umount2_expected(
-                                                INIT,
-                                                &bound_dst,
-                                                umount_flags::MNT_DETACH
-                                                    | umount_flags::UMOUNT_NOFOLLOW,
-                                                mount_id,
-                                            ),
-                                        )
-                                        .await;
+                            Err(mut e) => {
+                                let (cleanup_errors, remaining_ids) = self
+                                    .with_page_scope(
+                                        false,
+                                        crate::boot_stage::rollback_boot_mounts(
+                                            &vfs,
+                                            &sys_ns,
+                                            applied_binds,
+                                        ),
+                                    )
+                                    .await;
+                                if !cleanup_errors.is_empty() {
+                                    let primary_errno = e.errno;
+                                    e = Error::because(
+                                        primary_errno,
+                                        format!(
+                                            "{e}; rollback cleanup failed: {}",
+                                            cleanup_errors.join("; ")
+                                        ),
+                                    );
                                 }
-                                for (_sub, id, attachment) in moved_carriers.into_iter().rev() {
-                                    let _ = sys_ns.borrow_mut().move_mount(id, attachment);
-                                }
+                                crate::boot_stage::restore_moved_carriers_checked(
+                                    &sys_ns,
+                                    moved_carriers,
+                                    &remaining_ids,
+                                    &mut e,
+                                )
+                                .await;
                                 let detail = e.to_string();
                                 return Ok(abort_before_pivot(
                                     RecoveryReason::IoError {
@@ -6310,6 +6326,7 @@ impl Kernel {
                     }
                 }
 
+                let tracked_mounts = std::cell::RefCell::new(Vec::new());
                 let pivot = self
                     .with_page_scope(
                         false,
@@ -6317,13 +6334,12 @@ impl Kernel {
                             &vfs,
                             "/sysroot",
                             active_moves,
+                            Some(&tracked_mounts),
                             async {
-                                let mut applied_binds: Vec<(String, Option<vfs::MountId>)> =
-                                    Vec::new();
-                                let prep_res: Result<(), Error> = async {
-                                    if let Some(o) = opts.as_ref() {
-                                        for bm in &o.bind_mounts {
-                                            let applied = crate::linux_boot::validate_and_apply_boot_bind_mount_tracked(
+                                if let Some(o) = opts.as_ref() {
+                                    for bm in &o.bind_mounts {
+                                        let applied =
+                                            crate::linux_boot::validate_and_apply_boot_bind_mount_tracked(
                                                 &vfs,
                                                 "",
                                                 &bm.source,
@@ -6332,40 +6348,25 @@ impl Kernel {
                                                 &locked_policy,
                                             )
                                             .await?;
-                                            applied_binds.push(applied);
-                                        }
-                                    }
-                                    banners.extend(
-                                        crate::linux_boot::mount_local_fstab_entries_with_policy(
-                                            &vfs,
-                                            !mounted_root_rdonly && !info.ephemeral_if_unmodified,
-                                            Some(&locked_policy),
-                                            &active_crypt_set,
-                                        )
-                                        .await?,
-                                    );
-                                    if mounted_root_is_cloud
-                                        && !self.boot_cloud_session_is_current(boot_cloud_gen)
-                                    {
-                                        return Err(Errno::ESTALE.into());
-                                    }
-                                    Ok(())
-                                }
-                                .await;
-                                if prep_res.is_err() {
-                                    for (bound_dst, mount_id) in applied_binds.into_iter().rev() {
-                                        let _ = vfs
-                                            .umount2_expected(
-                                                INIT,
-                                                &bound_dst,
-                                                umount_flags::MNT_DETACH
-                                                    | umount_flags::UMOUNT_NOFOLLOW,
-                                                mount_id,
-                                            )
-                                            .await;
+                                        tracked_mounts.borrow_mut().push(applied);
                                     }
                                 }
-                                prep_res
+                                banners.extend(
+                                    crate::linux_boot::mount_local_fstab_entries_with_policy_tracked(
+                                        &vfs,
+                                        !mounted_root_rdonly && !info.ephemeral_if_unmodified,
+                                        Some(&locked_policy),
+                                        &active_crypt_set,
+                                        Some(&tracked_mounts),
+                                    )
+                                    .await?,
+                                );
+                                if mounted_root_is_cloud
+                                    && !self.boot_cloud_session_is_current(boot_cloud_gen)
+                                {
+                                    return Err(Errno::ESTALE.into());
+                                }
+                                Ok(())
                             },
                         ),
                     )
@@ -6966,6 +6967,9 @@ impl Kernel {
             .is_ok();
             if ok {
                 let mut st = self.state.borrow_mut();
+                for tok in chunk {
+                    st.stripped_control_tokens.remove(tok);
+                }
                 st.pending_revocations.retain(|t| !chunk.contains(t));
             }
         }
@@ -7061,10 +7065,7 @@ impl Kernel {
                         .proc(pid)
                         .and_then(|p| p.cred.remote.as_ref().map(|r| r.token.clone()));
                     if let Some(tok) = prev_tok {
-                        let _ = st.table.clear_remote_for_refresh(pid, &tok);
-                        if !st.pending_revocations.contains(&tok) {
-                            st.pending_revocations.push(tok);
-                        }
+                        st.clear_remote_for_refresh_preserving_ceiling(pid, &tok);
                     }
                 }
                 self.sync_vfs_proc_creds(pid);
@@ -8019,7 +8020,7 @@ impl Kernel {
             }
         };
 
-        let mut opened_ro_home: Option<Rc<dyn Filesystem>> = None;
+        let mut opened_ro_home: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>> = None;
         let root_fs: Rc<dyn Filesystem>;
         let mut root_fstype = FsType::Cowfs;
         let mut root_rdonly = target_ro;
@@ -8224,7 +8225,7 @@ impl Kernel {
                     )
                     .await
                     {
-                        opened_ro_home = Some(Rc::new(hfs) as Rc<dyn Filesystem>);
+                        opened_ro_home = Some(Rc::new(hfs));
                     }
                 }
                 {
@@ -8618,12 +8619,14 @@ impl Kernel {
                 .await
                 .is_ok_and(|st| st.kind() == S_IFDIR)
         {
-            let mut home_backing =
-                MountBacking::new(home_fs, FsType::Cowfs).with_ceilings(true, false);
-            if let Some(ref cowfs) = attempt.root {
-                home_backing = home_backing
-                    .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(cowfs))));
-            }
+            let home_backing = MountBacking::new(
+                Rc::clone(&home_fs) as Rc<dyn Filesystem>,
+                FsType::Cowfs,
+            )
+            .with_ceilings(true, false)
+            .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
+                &home_fs,
+            ))));
             let home_backing = Rc::new(home_backing);
             vfs.mount_on_namespace(
                 &sys_ns,
@@ -8661,7 +8664,10 @@ impl Kernel {
                     .map_err(|e| fail(Error::from(e)))?;
                 let home_backing = Rc::new(
                     MountBacking::new(home_view, FsType::Cowfs).with_volume_device(Rc::new(
-                        CowFsVolumeDevice::from_mounted(Rc::clone(cowfs)),
+                        crate::boot_stage::cowfs_volume_device_for_subvol(
+                            Rc::clone(cowfs),
+                            "@home",
+                        ),
                     )),
                 );
                 vfs.mount_on_namespace(
@@ -11088,6 +11094,9 @@ mod stage1_validation_tests {
             pending_revocations: Vec::new(),
             volume_tokens: Default::default(),
             stripped_control_tokens: Default::default(),
+            explicit_proc_scope_ceilings: BTreeMap::new(),
+            next_proc_cred_gen: 0,
+            proc_cred_gen: BTreeMap::new(),
             pending_detach: false,
             attached_devices: BTreeMap::new(),
             init_state: Init::new("boot-1".into(), now),
@@ -12279,6 +12288,274 @@ mod stage1_validation_tests {
             None,
             crate::ServiceMintKind::CloudControl,
         ));
+
+        // R5-H14: Explicitly narrowed per-process `volume_ids: [vol_root]` credential (even with
+        // NO separate `scope_cap`!) MUST NOT transition/strip `volume_ids` on `CloudControl`, and
+        // `decide_cached_remote_for_service` MUST return `Reuse` keeping `volume_ids: [vol_root]`.
+        let narrowed_vol = RemoteScope {
+            volume_ids: vec!["vol_root".into()],
+            ..base_no_cfs.clone()
+        };
+        assert!(!crate::can_transition_control_strip_cache(
+            &narrowed_vol,
+            false,
+            &base_no_cfs,
+            None,
+            crate::ServiceMintKind::CloudControl,
+        ));
+        use abi::contract::InstanceIdentity;
+        use kernel::init::Init;
+        use kernel::login::Session as LoginSession;
+        use os_net_policy::RemoteScopeExt;
+        use kernel::proc_table::{LocalCred, LocalProcessTable, RemoteCredRef, SpawnSpec};
+        let mk_cred = |tok: &str, scope: RemoteScope, cloud_access: bool| RemoteCredRef {
+            token: tok.into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "test-inst".into(),
+            lineage: "lin-1".into(),
+            cloud_access,
+            scope,
+        };
+        let narrowed_cred = mk_cred("tok-narrow-v1", narrowed_vol.clone(), false);
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &narrowed_cred,
+                false,
+                Some(&base_no_cfs),
+                None,
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::Reuse,
+            "narrowed volume_ids=[vol_root] cred must be reused intact for CloudControl"
+        );
+        assert_eq!(narrowed_cred.scope.volume_ids, vec!["vol_root".to_string()]);
+        // Conversely, full eligible session scope (even with server-stamped policy_epoch) DOES
+        // transition to strip `volume_ids` while retaining `ro_volume_ids`.
+        let full_cred = mk_cred(
+            "tok-full",
+            RemoteScope {
+                policy_epoch: Some(9),
+                ..base_no_cfs.clone()
+            },
+            false,
+        );
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &full_cred,
+                false,
+                Some(&base_no_cfs),
+                None,
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::TransitionStrip,
+        );
+        // Full scope with `cloud_access` dropped below `eff.cloud_fs` must NOT strip/re-mint.
+        let mut full_cfs = base_no_cfs.clone();
+        full_cfs.cloud_fs = true;
+        let dropped_cfs_cred = mk_cred("tok-no-cfs", full_cfs.clone(), false);
+        assert_eq!(
+            crate::decide_cached_remote_for_service(
+                &dropped_cfs_cred,
+                false,
+                Some(&full_cfs),
+                None,
+                crate::ServiceMintKind::CloudControl,
+            ),
+            crate::CachedRemoteDecision::Reuse,
+        );
+
+        // R5-H15 / R5-M14 / R5-L4: Explicit ceiling persists across `force_refresh`
+        // (`clear_remote_for_refresh_preserving_ceiling`), stale generation rejects in-flight
+        // automatic `bind_minted_remote_checked`, re-exec transfers strip provenance, and
+        // server-reported token retirement prunes `stripped_control_tokens`.
+        let (state_rc, pid) = {
+            let now = 1_700_000_000u64;
+            let account = LocalAccount::default();
+            let mut table = LocalProcessTable::new(
+                InstanceIdentity {
+                    instance: "test-inst".into(),
+                    host: "browser".into(),
+                },
+                now,
+            );
+            let _ = table.boot_init("boot-1", now);
+            let mut cred = LocalCred::local_only(account.identity(), 0o022);
+            cred.cloud_access = true;
+            let pid = table
+                .spawn(SpawnSpec::new("/usr/bin/settings", cred, "browser"), now)
+                .expect("spawn settings proc")
+                .pid;
+            let state = Rc::new(RefCell::new(crate::State {
+                instance_id: "test-inst".into(),
+                host_proof: "proof".into(),
+                boot: "boot-1".into(),
+                namespace: "test-inst".into(),
+                table,
+                account: account.clone(),
+                account_epoch: 1,
+                proc_account_epoch: HashMap::new(),
+                cloud_session: Some(crate::CloudSession {
+                    cloud_user: "alice".into(),
+                    cloud_uid: 1000,
+                    cloud_gid: 1000,
+                    cloud_groups: vec![1000],
+                    local_uid: account.uid,
+                    login_generation: 1,
+                    scope: base_no_cfs.clone(),
+                    page_token: "page-tok".into(),
+                    signed_in_at: now,
+                    revoked: false,
+                }),
+                cloud_session_gen: 1,
+                attachment_lock: Default::default(),
+                cloud_root_active: false,
+                sudo_timestamps: BTreeMap::new(),
+                remote_attached: true,
+                host_epoch: 0,
+                pending_revocations: Vec::new(),
+                volume_tokens: Default::default(),
+                stripped_control_tokens: Default::default(),
+                explicit_proc_scope_ceilings: BTreeMap::new(),
+                next_proc_cred_gen: 0,
+                proc_cred_gen: BTreeMap::new(),
+                pending_detach: false,
+                attached_devices: BTreeMap::new(),
+                init_state: Init::new("boot-1".into(), now),
+                login_session: LoginSession::new(
+                    "test-inst:s1".into(),
+                    account.uid,
+                    now + 86_400,
+                    now,
+                ),
+                login_profiles: BTreeMap::new(),
+                seat_policies: BTreeMap::new(),
+                boot_seq: 1,
+                session_seq: 1,
+            }));
+            (state, pid)
+        };
+        {
+            let mut st = state_rc.borrow_mut();
+            let id = st.table.proc(pid).unwrap().cred.identity.clone();
+            // Simulate a process holding an explicitly narrowed `volume_ids: [vol_root]` bearer
+            // with NO separate `allowed_remote_scope` and NO pre-populated ceiling yet.
+            st.table
+                .set_cred(
+                    "browser",
+                    pid,
+                    id,
+                    Some(mk_cred(
+                        "tok-narrow-pre-refresh",
+                        RemoteScope {
+                            policy_epoch: Some(42),
+                            ..narrowed_vol.clone()
+                        },
+                        false,
+                    )),
+                )
+                .unwrap();
+            let gen_before_refresh = st.proc_cred_gen(pid);
+            // Portal `force_refresh` clears bearer, preserves narrowed ceiling WITHOUT freezing
+            // the stale `policy_epoch: Some(42)`!
+            st.clear_remote_for_refresh_preserving_ceiling(pid, "tok-narrow-pre-refresh");
+            assert!(st.table.proc(pid).unwrap().cred.remote.is_none());
+            assert_ne!(st.proc_cred_gen(pid), gen_before_refresh);
+            let eff_cap = st
+                .effective_proc_scope_cap(pid)
+                .expect("explicit ceiling must persist across clear_remote_for_refresh");
+            assert_eq!(eff_cap.volume_ids, vec!["vol_root".to_string()]);
+            assert_eq!(eff_cap.policy_epoch, None);
+            assert!(
+                !crate::should_strip_volume_pin_for_cloud_control(&base_no_cfs, Some(&eff_cap)),
+                "refresh of narrowed volume_ids=[vol_root] must NOT strip volume pin"
+            );
+            // Intersecting refreshed session scope + epoch 43 keeps `volume_ids: [vol_root]`.
+            let reminted_scope =
+                kernel::proc_table::intersect_remote_scope(&base_no_cfs, &eff_cap);
+            assert_eq!(reminted_scope.volume_ids, vec!["vol_root".to_string()]);
+            let epoch_43_issued = RemoteScope {
+                policy_epoch: Some(43),
+                ..reminted_scope.clone()
+            };
+            assert_eq!(eff_cap.attenuate(&epoch_43_issued), epoch_43_issued);
+
+            // R5-H15: Stale in-flight automatic mint (snapshotted BEFORE narrowing) MUST fail
+            // with `ESTALE` and MUST NOT overwrite the newer explicitly narrowed credential!
+            let narrow_gen = st.proc_cred_gen(pid);
+            let newer_narrow = mk_cred("tok-narrow-new", epoch_43_issued, false);
+            assert!(
+                st.bind_minted_remote_checked("browser", pid, narrow_gen, newer_narrow, false)
+                    .is_ok()
+            );
+            let stale_broad = mk_cred("tok-stale-broad", base_no_cfs.clone(), false);
+            assert_eq!(
+                st.bind_minted_remote_checked(
+                    "browser",
+                    pid,
+                    gen_before_refresh,
+                    stale_broad,
+                    false
+                ),
+                Err(Errno::ESTALE)
+            );
+            assert_eq!(
+                st.table
+                    .proc(pid)
+                    .unwrap()
+                    .cred
+                    .remote
+                    .as_ref()
+                    .map(|r| r.token.as_str()),
+                Some("tok-narrow-new"),
+                "stale automatic mint must not overwrite newer narrowed credential"
+            );
+
+            // Un-attenuated process stripped for `CloudControl`:
+            // 1) `reexec` transfers `stripped_control_tokens` provenance (`R5-M14`).
+            // 2) `clear_remote_for_refresh_preserving_ceiling` does NOT freeze `volumes: false`.
+            // 3) `retire_revoked_remote_token` prunes `stripped_control_tokens` (`R5-L4`).
+            st.clear_proc_cred_tracking(pid);
+            let g0 = st.proc_cred_gen(pid);
+            let stripped_old = mk_cred("tok-strip-1", stripped.clone(), false);
+            let stripped_new = mk_cred(
+                "tok-strip-2",
+                RemoteScope {
+                    policy_epoch: Some(50),
+                    ..stripped.clone()
+                },
+                false,
+            );
+            st.bind_minted_remote_checked("browser", pid, g0, stripped_old.clone(), true)
+                .unwrap();
+            assert!(st.stripped_control_tokens.contains("tok-strip-1"));
+            st.transfer_stripped_provenance_on_reexec(
+                Some(&stripped_old),
+                Some(&stripped_new),
+                true,
+                &["tok-strip-1".to_string()],
+            );
+            assert!(!st.stripped_control_tokens.contains("tok-strip-1"));
+            assert!(st.stripped_control_tokens.contains("tok-strip-2"));
+            let g1 = st.proc_cred_gen(pid);
+            st.bind_minted_remote_checked("browser", pid, g1, stripped_new, true)
+                .unwrap();
+            st.clear_remote_for_refresh_preserving_ceiling(pid, "tok-strip-2");
+            assert!(
+                st.effective_proc_scope_cap(pid).is_none(),
+                "refreshing a genuinely stripped CloudControl token must NOT freeze volumes=false"
+            );
+            assert!(!st.stripped_control_tokens.contains("tok-strip-2"));
+
+            let g2 = st.proc_cred_gen(pid);
+            let stripped_rev = mk_cred("tok-strip-rev", stripped.clone(), false);
+            st.bind_minted_remote_checked("browser", pid, g2, stripped_rev, true)
+                .unwrap();
+            assert!(st.stripped_control_tokens.contains("tok-strip-rev"));
+            st.retire_revoked_remote_token("tok-strip-rev");
+            assert!(!st.stripped_control_tokens.contains("tok-strip-rev"));
+        }
 
         // R3-H19: `/api/volumes/...` endpoints on `/dev/cloud-ctl` mint `ServiceMintKind::Volumes`.
         assert!(matches!(

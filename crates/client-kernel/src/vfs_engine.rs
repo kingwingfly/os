@@ -2650,7 +2650,10 @@ fn register_cowfs_mounter(
                 let view = existing_fs.open_subvol_view(&opts.subvol)?;
                 let root = view.root();
                 let dev: Rc<dyn vfs::vblk::VolumeDevice> = Rc::new(
-                    cowfs::CowFsVolumeDevice::from_mounted(Rc::clone(&existing_fs)),
+                    crate::boot_stage::cowfs_volume_device_for_subvol(
+                        Rc::clone(&existing_fs),
+                        &opts.subvol,
+                    ),
                 );
                 let mut backing =
                     MountBacking::new(view, vfs::FsType::Cowfs).with_volume_device(dev);
@@ -6833,9 +6836,15 @@ impl Kernel {
                     .proc(pid)
                     .map(|p| p.owner_host.clone())
                     .unwrap_or_else(|| "browser".into());
-                st.table
+                let rev = st
+                    .table
                     .set_cred(&host, pid, target_id.clone(), None)
-                    .map_err(|e| map_errno(e.errno))?
+                    .map_err(|e| map_errno(e.errno))?;
+                for tok in &rev {
+                    st.stripped_control_tokens.remove(tok);
+                }
+                st.bump_proc_cred_gen(pid);
+                rev
             };
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
             let enable_cloud_root_access = {
@@ -6895,9 +6904,15 @@ impl Kernel {
                     .proc(pid)
                     .map(|p| p.owner_host.clone())
                     .unwrap_or_else(|| "browser".into());
-                st.table
+                let rev = st
+                    .table
                     .set_remote_scope_cap(&host, pid, scope)
-                    .map_err(|e| map_errno(e.errno))?
+                    .map_err(|e| map_errno(e.errno))?;
+                for tok in &rev {
+                    st.stripped_control_tokens.remove(tok);
+                }
+                st.bump_proc_cred_gen(pid);
+                rev
             };
             crate::revoke_remote_tokens_state(&self.state, revoked).await;
             self.sync_vfs_proc_creds(pid);
@@ -13888,12 +13903,16 @@ impl Kernel {
                 let oci_ref = os_oci::OciReference::parse(ref_str)
                     .ok_or_else(|| abi::Error::from(Errno::EINVAL))?;
                 let cred = vfs.process_cred(pid)?;
+                let requested_tenant =
+                    crate::oci_bridge::extract_oci_ioctl_requested_tenant(&arg, is_push)?;
                 let tenant = {
                     let st = self.state.borrow();
                     let proc = st.table.proc(pid);
+                    let eff_cap = st.effective_proc_scope_cap(pid);
                     crate::oci_bridge::resolve_oci_ioctl_tenant(
+                        requested_tenant,
                         proc.and_then(|p| p.cred.remote.as_ref().map(|r| &r.scope)),
-                        proc.and_then(|p| p.cred.allowed_remote_scope.as_ref()),
+                        eff_cap.as_ref(),
                         st.cloud_session.as_ref().map(|cs| &cs.scope),
                         st.cloud_session.as_ref().map(|cs| cs.cloud_uid),
                     )?

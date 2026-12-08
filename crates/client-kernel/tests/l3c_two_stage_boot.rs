@@ -2580,3 +2580,283 @@ fn f3_release_upgrade_with_new_kernel_and_initramfs_updates_esp_and_preserves_cu
         .unwrap()
         .unwrap();
 }
+
+#[test]
+fn r5_h11_offline_boot_enforces_signed_uki_cowfs_root_pin() {
+    use cowfs::{CowFs, CowFsConfig, CowFsOpenMode};
+    use cowtree::{HeadStore, VolumeId, WriterMode};
+    use vfs::Filesystem;
+
+    let (base_release, blobs) = synthetic_release();
+    let release_seed = [0x99u8; 32];
+    let (trust, slh_sk) = l3c_dual_trust(&release_seed, 1);
+
+    let build_pinned_release = |ver: &str, seq: u64, pin_hex: &str, cmdline: Option<&str>| {
+        let mut rel = base_release.clone();
+        let init_raw = serde_json::to_vec(&rel.initramfs).unwrap();
+        let init_sha = image::digest(&init_raw);
+        let k_sha = image::digest(b"r5-h11-kernel-wasm");
+        let mut k_desc = abi::boot::default_kernel_descriptor_with_digests(ver, &k_sha, &init_sha);
+        k_desc.expected_root_sha384 = Some(pin_hex.to_string());
+        k_desc.expected_root_kind = Some(abi::boot::EXPECTED_ROOT_KIND_COWFS_ROOT.to_string());
+        let _ = cmdline;
+        let k_raw = serde_json::to_vec(&k_desc).unwrap();
+        let k_sig = serde_json::to_vec(
+            &image::sign_dual_v4(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &k_raw,
+                &release_seed,
+                &slh_sk,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let i_desc = abi::boot::default_initramfs_descriptor_with_digest(ver, &init_sha);
+        let i_raw = serde_json::to_vec(&i_desc).unwrap();
+        let i_sig = serde_json::to_vec(
+            &image::sign_dual_v4(
+                image::SIGNING_DOMAIN_KERNEL_V4,
+                &i_raw,
+                &release_seed,
+                &slh_sk,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let rel_bytes = serde_json::to_vec(&serde_json::json!({
+            "format": "os.release",
+            "version": image::RELEASE_VERSION,
+            "release_seq": seq,
+            "initramfs": init_sha,
+            "kernel_descriptor_sha384": image::digest(&k_raw),
+            "initramfs_descriptor_sha384": image::digest(&i_raw),
+            "loader": { "client_kernel_sha384": k_sha },
+        }))
+        .unwrap();
+        let rel_sig = serde_json::to_vec(
+            &image::sign_dual_v4(
+                image::SIGNING_DOMAIN_RELEASE_V4,
+                &rel_bytes,
+                &release_seed,
+                &slh_sk,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let binding =
+            os_client_kernel::linux_boot::ReleaseKernelBinding::verify_authenticated_release(
+                &rel_bytes,
+                &rel_sig,
+                &trust,
+            )
+            .unwrap();
+        rel.initramfs_raw = Some(init_raw);
+        rel.trust = Some(trust.clone());
+        rel.kernel_descriptor_raw = Some(k_raw);
+        rel.kernel_signature_raw = Some(k_sig);
+        rel.initramfs_descriptor_raw = Some(i_raw);
+        rel.initramfs_signature_raw = Some(i_sig);
+        rel.release_binding = Some(binding);
+        rel.allow_unsigned_kernel = false;
+        rel
+    };
+
+    let (_now_cell, clk) = fixed_clock(1_700_000_000);
+    let wrong_pin_hex = "5a".repeat(48);
+
+    let wrong_rel = build_pinned_release("3.0.1-wrong", 2, &wrong_pin_hex, None);
+
+    // 1. Pinned `RootSpec::Ephemeral` MUST fail closed with EACCES into Stage1Recovery.
+    {
+        let head = Rc::new(TestHeadStore::new());
+        let pack = Rc::new(TestPackStore::new());
+        let profile = BootProfile {
+            root: RootSpec::Ephemeral,
+            ..BootProfile::default()
+        };
+        let boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+            "inst-r5-h11-eph",
+            profile,
+            wrong_rel.clone(),
+            Rc::clone(&head),
+            Rc::clone(&pack),
+            blobs.clone(),
+            Rc::clone(&clk),
+            || panic!("must not provision ephemeral root"),
+        ))
+        .unwrap()
+        .unwrap();
+        assert_eq!(boot.stage(), BootStage::Stage1Recovery);
+        match &boot.recovery().expect("recovery reason").reason {
+            RecoveryReason::IoError { errno, detail } => {
+                assert_eq!(errno, "EACCES");
+                assert!(
+                    detail.contains("os.cowfs.root.sha384"),
+                    "unexpected detail: {detail}"
+                );
+            }
+            other => panic!("expected EACCES IoError, got {other:?}"),
+        }
+    }
+
+    // Seed a valid CowFS root volume, snapshot it, and persist a crash orphan without reaping.
+    let head = Rc::new(TestHeadStore::new());
+    let pack = Rc::new(TestPackStore::new());
+    let vol_uuid = "vol-r5-h11-0001".to_string();
+    let seed_profile = BootProfile {
+        root: RootSpec::CowFs {
+            volume_uuid: None,
+            writer_mode: BootWriterMode::Exclusive,
+        },
+        ..BootProfile::default()
+    };
+    let mut seed_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r5-h11-seed",
+        seed_profile,
+        base_release.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || vol_uuid.clone(),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(seed_boot.stage(), BootStage::Stage2);
+    vfs::now_or_never(seed_boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+
+    let vol_id = VolumeId(vol_uuid.clone());
+    let snap_head = vfs::now_or_never(head.read_head(&vol_id)).unwrap().unwrap();
+    vfs::now_or_never(head.create_snapshot(&vol_id, "snap-pre-orphan", &snap_head, (clk)()))
+        .unwrap()
+        .unwrap();
+
+    // Persist an unlinked-while-open file (simulated crash) so `reap_orphans()` changes head.
+    let fs = vfs::now_or_never(CowFs::open(
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        vol_id.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        CowFsConfig::local_browser(Rc::clone(&clk)),
+    ))
+    .unwrap()
+    .unwrap();
+    let admin = vfs::Cred::root();
+    let mut open_opts = abi::fs::OpenOptions::new();
+    open_opts.read(true).write(true).create(true);
+    let (_, open_fd) = vfs::now_or_never(fs.create(&admin, &fs.root(), "orphan.tmp", 0o644, &open_opts))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(fs.write_at(&open_fd, b"unreaped-orphan", abi::fs::WriteAt::Offset(0)))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(fs.unlink(&admin, &fs.root(), "orphan.tmp"))
+        .unwrap()
+        .unwrap();
+    vfs::now_or_never(fs.commit_tx_group()).unwrap().unwrap();
+    let pre_reap_head = fs.current_head();
+    let _ = vfs::now_or_never(fs.abort_close()).unwrap();
+    drop(open_fd);
+
+    // 2. Pinned `RootSpec::CowFs` with mismatching head MUST fail closed with EACCES
+    //    (`HeadPinMismatch`) BEFORE `reap_orphans()` mutates the head!
+    let cowfs_profile = BootProfile {
+        root: RootSpec::CowFs {
+            volume_uuid: Some(vol_uuid.clone()),
+            writer_mode: BootWriterMode::Exclusive,
+        },
+        ..BootProfile::default()
+    };
+    let bad_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r5-h11-bad-cowfs",
+        cowfs_profile.clone(),
+        wrong_rel.clone(),
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not provision"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(bad_boot.stage(), BootStage::Stage1Recovery);
+    match &bad_boot.recovery().expect("recovery reason").reason {
+        RecoveryReason::IoError { errno, detail } => {
+            assert_eq!(errno, "EACCES");
+            assert!(
+                detail.contains("head pin mismatch"),
+                "expected HeadPinMismatch recovery detail, got: {detail}"
+            );
+        }
+        other => panic!("expected EACCES IoError, got {other:?}"),
+    }
+    let after_bad_head = vfs::now_or_never(head.read_head(&vol_id)).unwrap().unwrap();
+    assert_eq!(
+        after_bad_head.epoch, pre_reap_head.epoch,
+        "mismatching pin must NOT advance head epoch via reap_orphans()"
+    );
+    assert_eq!(
+        after_bad_head.root, pre_reap_head.root,
+        "mismatching pin must leave volume head root untouched"
+    );
+
+    // 3. Pinned `RootSpec::Snapshot` with mismatching head MUST also fail closed with EACCES.
+    let snap_profile = BootProfile {
+        root: RootSpec::Snapshot {
+            volume_uuid: vol_uuid.clone(),
+            snapshot: "snap-pre-orphan".to_string(),
+        },
+        ..BootProfile::default()
+    };
+    let bad_snap = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r5-h11-bad-snap",
+        snap_profile,
+        wrong_rel,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs.clone(),
+        Rc::clone(&clk),
+        || panic!("must not provision"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(bad_snap.stage(), BootStage::Stage1Recovery);
+    match &bad_snap.recovery().expect("recovery reason").reason {
+        RecoveryReason::IoError { errno, detail } => {
+            assert_eq!(errno, "EACCES");
+            assert!(
+                detail.contains("os.cowfs.root.sha384"),
+                "unexpected snapshot pin mismatch detail: {detail}"
+            );
+        }
+        other => panic!("expected EACCES IoError, got {other:?}"),
+    }
+
+    // 4. Pinned `RootSpec::CowFs` with the exact pre-reap head digest succeeds and reaches Stage 2,
+    //    and `reap_orphans()` advances the head strictly AFTER the pin check passes.
+    let good_pin_hex = pre_reap_head.root.to_hex();
+    let good_rel = build_pinned_release("3.0.3-good", 3, &good_pin_hex, None);
+    let mut good_boot = vfs::now_or_never(TwoStageBoot::new_cowfs_root(
+        "inst-r5-h11-good-cowfs",
+        cowfs_profile,
+        good_rel,
+        Rc::clone(&head),
+        Rc::clone(&pack),
+        blobs,
+        clk,
+        || panic!("must not provision"),
+    ))
+    .unwrap()
+    .unwrap();
+    assert_eq!(good_boot.stage(), BootStage::Stage2);
+    vfs::now_or_never(good_boot.close_clean_with_prune())
+        .unwrap()
+        .unwrap();
+    let after_good_head = vfs::now_or_never(head.read_head(&vol_id)).unwrap().unwrap();
+    assert!(
+        after_good_head.epoch > pre_reap_head.epoch,
+        "matching pin must proceed to reap_orphans() and advance epoch"
+    );
+}

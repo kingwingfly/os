@@ -6211,4 +6211,88 @@ mod tests {
         })
         .unwrap();
     }
+
+    #[test]
+    fn r5_h10_stage1_cloud_esp_ro_companion_scope_derivation_and_attenuation() {
+        use os_net_policy::RemoteScopeExt;
+        let esp_vol = "vol-esp-acme";
+        let req = remote_volume_request_scope(esp_vol, true).expect("valid RO ESP request scope");
+        assert!(req.volumes);
+        assert!(req.volumes_ro);
+        assert_eq!(req.volume_ids, vec![esp_vol.to_string()]);
+        assert!(!req.registry_pull);
+        assert!(!req.registry_push);
+        assert!(req.registry_repos.is_empty());
+        assert!(req.org_id.is_none());
+        assert!(req.namespace_id.is_none());
+        assert!(req.sysroot_id.is_none());
+
+        // Claim-pinned digest-only OCI boot parent scopes (org-scoped and namespace-pinned,
+        // authorized via `ro_volume_ids` or `volumes_ro`).
+        for (ns_id, volumes_ro, ro_volume_ids) in [
+            (None, false, vec![esp_vol.to_string()]),
+            (Some("ns_prod".to_string()), false, vec![esp_vol.to_string()]),
+            (Some("ns_prod".to_string()), true, Vec::new()),
+        ] {
+            let parent = abi::auth_v2::RemoteScope {
+                org_id: Some("org:acme".into()),
+                namespace_id: ns_id.clone(),
+                sysroot_id: Some("sr_oci_digest_1".into()),
+                registry_pull: true,
+                registry_push: false,
+                registry_repos: vec!["acme/app".into()],
+                volumes: true,
+                volumes_ro,
+                volume_ids: vec![esp_vol.to_string()],
+                ro_volume_ids: ro_volume_ids.clone(),
+                policy_epoch: Some(7),
+                ..Default::default()
+            };
+            crate::cloud_session::check_cloud_esp_ro_scope(&parent, esp_vol)
+                .expect("parent digest-only OCI boot scope authorizes RO companion ESP");
+
+            let derived = parent.attenuate(&req);
+            assert!(derived.volumes);
+            assert!(derived.volumes_ro);
+            assert_eq!(derived.volume_ids, vec![esp_vol.to_string()]);
+            assert_eq!(derived.ro_volume_ids, ro_volume_ids);
+            assert_eq!(derived.org_id.as_deref(), Some("org:acme"));
+            assert_eq!(derived.namespace_id, ns_id);
+            assert_eq!(derived.sysroot_id.as_deref(), Some("sr_oci_digest_1"));
+            assert!(!derived.registry_pull);
+            assert!(!derived.registry_push);
+            assert!(derived.registry_repos.is_empty());
+            assert_eq!(derived.policy_epoch, Some(7));
+            assert!(derived.allows_volume(esp_vol, false));
+            assert!(!derived.allows_volume(esp_vol, true));
+            assert!(derived.is_volume_read_only(esp_vol));
+            assert!(remote_volume_grant_matches(&derived, esp_vol, true));
+            assert!(!remote_volume_grant_matches(&derived, esp_vol, false));
+            assert!(!remote_volume_grant_matches(&derived, "vol-other", true));
+            crate::cloud_session::check_cloud_esp_ro_scope(&derived, esp_vol)
+                .expect("derived companion credential passes strict RO Cloud ESP check");
+        }
+
+        // Negative: parent lacking RO enforcement on the ESP fails Stage 1 precheck.
+        let rw_parent = abi::auth_v2::RemoteScope {
+            org_id: Some("org:acme".into()),
+            sysroot_id: Some("sr_oci_digest_1".into()),
+            registry_pull: true,
+            registry_repos: vec!["acme/app".into()],
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec![esp_vol.to_string()],
+            ro_volume_ids: Vec::new(),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::cloud_session::check_cloud_esp_ro_scope(&rw_parent, esp_vol)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // Negative: invalid ESP volume ID fails closed with EINVAL.
+        assert_eq!(remote_volume_request_scope("../bad", true), Err(Errno::EINVAL));
+    }
 }

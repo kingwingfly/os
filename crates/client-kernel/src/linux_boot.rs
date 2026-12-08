@@ -3186,9 +3186,36 @@ pub async fn validate_and_apply_boot_bind_mount(
     Ok(())
 }
 
+/// INTEGRATION SEAM (`R5-H13`, `#1211`): once `p3-r6-vfs-cli` lands `Vfs::mount_returning_id`,
+/// replace this body with:
+/// `vfs.mount_returning_id(pid, source, target, fstype, flags, data).await`
+async fn mount_returning_id_seam(
+    vfs: &Vfs,
+    pid: u32,
+    source: &str,
+    target: &str,
+    fstype: Option<&str>,
+    flags: u64,
+    data: Option<&str>,
+) -> vfs::Result<vfs::MountId> {
+    vfs.mount(pid, source, target, fstype, flags, data).await?;
+    match vfs
+        .resolve_open(
+            pid,
+            StartAnchor::Root,
+            target,
+            abi::O_PATH | abi::O_NOFOLLOW,
+        )
+        .await?
+    {
+        vfs::WalkResult::Found { pin, .. } => Ok(pin.id()),
+        _ => Err(Errno::ENOENT),
+    }
+}
+
 /// Same as [`validate_and_apply_boot_bind_mount`], additionally returning the resolved destination
-/// path and exact mounted [`vfs::MountId`] so rollback can unmount strictly with
-/// `MNT_DETACH | UMOUNT_NOFOLLOW` and `expected = Some(mount_id)` (`#134` R4-H20 / R4-H21).
+/// path and exact mounted [`vfs::MountId`] (never `None`) so rollback strictly verifies identity
+/// with `MNT_DETACH | UMOUNT_NOFOLLOW` and `expected = Some(mount_id)` (`#134` R4-H20 / R5-H13).
 pub async fn validate_and_apply_boot_bind_mount_tracked(
     vfs: &Vfs,
     prefix: &str,
@@ -3196,7 +3223,7 @@ pub async fn validate_and_apply_boot_bind_mount_tracked(
     target: &str,
     read_only: bool,
     policy: &LockedBootPolicy,
-) -> Result<(String, Option<vfs::MountId>), Error> {
+) -> Result<(String, vfs::MountId), Error> {
     let norm_target = validate_boot_bind_mount(vfs, prefix, target, read_only, policy).await?;
     let dst = if prefix.trim_end_matches('/').is_empty() {
         norm_target
@@ -3209,21 +3236,9 @@ pub async fn validate_and_apply_boot_bind_mount_tracked(
         } else {
             0
         };
-    vfs.mount(INIT_PID, source, &dst, None, flags, None)
+    let mount_id = mount_returning_id_seam(vfs, INIT_PID, source, &dst, None, flags, None)
         .await
         .map_err(|e| boot_error(target, e))?;
-    let mount_id = match vfs
-        .resolve_open(
-            INIT_PID,
-            StartAnchor::Root,
-            &dst,
-            abi::O_PATH | abi::O_NOFOLLOW,
-        )
-        .await
-    {
-        Ok(vfs::WalkResult::Found { pin, .. }) => Some(pin.id()),
-        _ => None,
-    };
     Ok((dst, mount_id))
 }
 
@@ -3234,6 +3249,26 @@ pub async fn mount_local_fstab_entries_with_policy(
     allow_mkdir: bool,
     policy: Option<&LockedBootPolicy>,
     active_crypt_mappers: &BTreeSet<String>,
+) -> Result<Vec<String>, Error> {
+    mount_local_fstab_entries_with_policy_tracked(
+        vfs,
+        allow_mkdir,
+        policy,
+        active_crypt_mappers,
+        None,
+    )
+    .await
+}
+
+/// Same as [`mount_local_fstab_entries_with_policy`], additionally recording each exact
+/// boot-created `(target, MountId)` into `created_mounts` so pre-pivot rollback unwinds only
+/// mounts created by this boot attempt (`#134` R5-H13).
+pub async fn mount_local_fstab_entries_with_policy_tracked(
+    vfs: &Vfs,
+    allow_mkdir: bool,
+    policy: Option<&LockedBootPolicy>,
+    active_crypt_mappers: &BTreeSet<String>,
+    created_mounts: Option<&std::cell::RefCell<Vec<(String, vfs::MountId)>>>,
 ) -> Result<Vec<String>, Error> {
     let fstab_text = read_optional_text(vfs, FSTAB_PATH)
         .await?
@@ -3301,16 +3336,20 @@ pub async fn mount_local_fstab_entries_with_policy(
                 ensure_dir(vfs, &norm_target, 0o755).await?;
             }
             reject_symlink_ancestors_at_prefix(vfs, "", &norm_target).await?;
-            // R4-H20 (#134): `Vfs::mount` applies `MS_RDONLY` and requested bind flags atomically
-            // on initial `MS_BIND` (and recursive `MS_REC` clones), so no redundant pathname
-            // follow-up `MS_BIND | MS_REMOUNT | MS_RDONLY` or pathname rollback unmount is issued.
-            vfs.mount(INIT_PID, &src, &norm_target, fstype, opts.mount_flags, data)
-                .await?;
-            Ok(())
+            // R4-H20 / R5-H13 (#134): `Vfs::mount` applies `MS_RDONLY` and requested bind flags
+            // atomically on initial `MS_BIND` (and recursive `MS_REC` clones), returning the exact
+            // created `MountId` when tracked for pre-pivot rollback.
+            let mount_id =
+                mount_returning_id_seam(vfs, INIT_PID, &src, &norm_target, fstype, opts.mount_flags, data)
+                    .await?;
+            Ok(mount_id)
         }
         .await;
         match result {
-            Ok(()) => {
+            Ok(mount_id) => {
+                if let Some(cell) = created_mounts {
+                    cell.borrow_mut().push((norm_target.clone(), mount_id));
+                }
                 mounted.insert(norm_target);
             }
             Err(e) if opts.nofail => warnings.push(boot_error(&entry.file, e).to_string()),
@@ -4108,11 +4147,23 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let tracked_mounts = std::cell::RefCell::new(Vec::new());
             let result = crate::boot_stage::pivot_stage1_mounts(
                 &vfs,
                 "/sysroot",
                 vec![("/proc", id, attachment)],
-                async { mount_local_fstab_entries(&vfs, false).await.map(drop) },
+                Some(&tracked_mounts),
+                async {
+                    mount_local_fstab_entries_with_policy_tracked(
+                        &vfs,
+                        false,
+                        None,
+                        &BTreeSet::new(),
+                        Some(&tracked_mounts),
+                    )
+                    .await
+                    .map(drop)
+                },
             )
             .await;
             assert!(result.unwrap_err().to_string().contains("/missing"));
@@ -6800,7 +6851,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         ))
         .unwrap();
         assert_eq!(bound_dst, "/sysroot/var/robind");
-        assert!(mount_id.is_some());
+        assert!(sys_ns.borrow().contains_mount(mount_id));
         let wr_err = block_on(vfs.openat(
             INIT_PID,
             StartAnchor::Root,
@@ -6814,23 +6865,28 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             INIT_PID,
             &bound_dst,
             abi::umount_flags::MNT_DETACH | abi::umount_flags::UMOUNT_NOFOLLOW,
-            mount_id,
+            Some(mount_id),
         ))
         .unwrap();
 
-        // R4-H21: In `pivot_stage1_mounts`, a child bind mounted under a moved carrier BEFORE a
-        // later failure (e.g. ENOENT) MUST be detached before the carrier returns to Stage 1!
+        // R4-H21 / R5-H13: In `pivot_stage1_mounts`, exact boot-created child binds mounted under
+        // a moved carrier MUST be unwound in reverse order BEFORE the carrier returns to Stage 1,
+        // while an unrelated concurrent mount under that same carrier is NEVER detached!
+        block_on(vfs.mkdirat(INIT_PID, StartAnchor::Root, "/mnt/local/concurrent", 0o755)).unwrap();
         let (carrier_id, carrier_att) =
             block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
                 .unwrap()
                 .expect("carrier mount attachment");
         let mounts_before = sys_ns.borrow().len();
+        let tracked = std::cell::RefCell::new(Vec::new());
+        let unrelated_id_cell = std::cell::Cell::new(None);
         let pivot_err = block_on(crate::boot_stage::pivot_stage1_mounts(
             &vfs,
             "/sysroot",
             vec![("/mnt/local", carrier_id, carrier_att)],
+            Some(&tracked),
             async {
-                let _ = validate_and_apply_boot_bind_mount_tracked(
+                let applied = validate_and_apply_boot_bind_mount_tracked(
                     &vfs,
                     "",
                     "/src",
@@ -6839,8 +6895,23 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
                     &policy,
                 )
                 .await?;
-                // Second bind fails with ENOENT (non-policy error, previously ignored!).
-                validate_and_apply_boot_bind_mount_tracked(
+                tracked.borrow_mut().push(applied);
+                // Simulate an unrelated concurrent mount attached under `/mnt/local/concurrent`
+                // (NOT registered in `tracked`).
+                let unrelated_id = mount_returning_id_seam(
+                    &vfs,
+                    INIT_PID,
+                    "/src",
+                    "/mnt/local/concurrent",
+                    None,
+                    abi::mount_flags::MS_BIND | abi::mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .map_err(|e| boot_error("/mnt/local/concurrent", e))?;
+                unrelated_id_cell.set(Some(unrelated_id));
+                // Second bind fails with ENOENT (non-policy error).
+                let second = validate_and_apply_boot_bind_mount_tracked(
                     &vfs,
                     "",
                     "/does-not-exist",
@@ -6849,19 +6920,98 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
                     &policy,
                 )
                 .await?;
+                tracked.borrow_mut().push(second);
                 Ok(())
             },
         ))
         .unwrap_err();
         assert_eq!(pivot_err.errno, Errno::ENOENT);
+        let unrelated_id = unrelated_id_cell.get().expect("unrelated mount id");
+        assert!(
+            sys_ns.borrow().contains_mount(unrelated_id),
+            "unrelated concurrent mount under carrier must NOT be detached by rollback"
+        );
         assert_eq!(
             sys_ns.borrow().len(),
-            mounts_before,
-            "child bind created under moved carrier must be unwound before restoring carrier"
+            mounts_before + 1,
+            "boot-created child bind must be unwound while unrelated concurrent mount remains"
         );
+        block_on(vfs.umount2_expected(
+            INIT_PID,
+            "/mnt/local/concurrent",
+            abi::umount_flags::MNT_DETACH | abi::umount_flags::UMOUNT_NOFOLLOW,
+            Some(unrelated_id),
+        ))
+        .unwrap();
         assert!(
             !sys_ns.borrow().has_children_on(carrier_id),
-            "restored Stage 1 carrier must not carry leaked child binds"
+            "restored Stage 1 carrier must have zero boot-created child binds remaining"
+        );
+
+        // R5-H13: If a boot-created bind under a moved carrier is overmounted by an unrelated
+        // mount before rollback, `umount2_expected(..., Some(boot_id))` leaves the unrelated
+        // overmount intact, surfaces the cleanup failure, and refuses to restore the contaminated
+        // carrier back into Stage 1!
+        let (carrier_id2, carrier_att2) =
+            block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
+                .unwrap()
+                .expect("carrier mount attachment 2");
+        let tracked2 = std::cell::RefCell::new(Vec::new());
+        let overmount_id_cell = std::cell::Cell::new(None);
+        let boot_child_id_cell = std::cell::Cell::new(None);
+        let dirty_err = block_on(crate::boot_stage::pivot_stage1_mounts(
+            &vfs,
+            "/sysroot",
+            vec![("/mnt/local", carrier_id2, carrier_att2)],
+            Some(&tracked2),
+            async {
+                let applied = validate_and_apply_boot_bind_mount_tracked(
+                    &vfs,
+                    "",
+                    "/src",
+                    "/mnt/local/child",
+                    true,
+                    &policy,
+                )
+                .await?;
+                boot_child_id_cell.set(Some(applied.1));
+                tracked2.borrow_mut().push(applied);
+                let over_id = mount_returning_id_seam(
+                    &vfs,
+                    INIT_PID,
+                    "/src",
+                    "/mnt/local/child",
+                    None,
+                    abi::mount_flags::MS_BIND | abi::mount_flags::MS_RDONLY,
+                    None,
+                )
+                .await
+                .map_err(|e| boot_error("/mnt/local/child", e))?;
+                overmount_id_cell.set(Some(over_id));
+                Err(boot_error("/var/robind", Errno::ENOENT))
+            },
+        ))
+        .unwrap_err();
+        let dirty_msg = dirty_err.to_string();
+        assert!(
+            dirty_msg.contains("rollback cleanup failed")
+                && dirty_msg.contains("refusing to restore /mnt/local"),
+            "cleanup failure and refused carrier restore must be surfaced: {dirty_msg}"
+        );
+        assert!(
+            sys_ns.borrow().contains_mount(overmount_id_cell.get().unwrap()),
+            "unrelated overmount must NOT be detached when expected MountId does not match"
+        );
+        assert!(
+            sys_ns.borrow().contains_mount(boot_child_id_cell.get().unwrap()),
+            "underneath boot bind remains tracked under un-restored carrier"
+        );
+        assert_ne!(
+            block_on(crate::boot_stage::original_mount_attachment(&vfs, "/mnt/local"))
+                .unwrap()
+                .map(|(id, _)| id),
+            Some(carrier_id2),
+            "contaminated carrier must NOT be carried back into Stage 1 at /mnt/local"
         );
     }
 
