@@ -65,6 +65,134 @@ function emitProtocolMismatch(detail) {
   }
 }
 
+function validBootEntryId(raw) {
+  if (!raw || raw.length > 384 || /[\x00-\x1f\x7f\\]/.test(raw) || raw.includes('..')) return null;
+  if (raw.startsWith('local:')) {
+    const bare = raw.slice(6);
+    return /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.') ? raw : null;
+  }
+  if (raw.startsWith('cloud:')) {
+    const parts = raw.slice(6).split('/');
+    if (parts.length !== 3) return null;
+    const [tenant, vol, bare] = parts;
+    return /^[A-Za-z0-9._-]{1,128}$/.test(tenant) && tenant !== '.' && tenant !== '..'
+      && /^[A-Za-z0-9._-]{1,128}$/.test(vol) && vol !== '.' && vol !== '..'
+      && /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.')
+      ? raw : null;
+  }
+  if (raw.includes(':')) return null;
+  return raw;
+}
+
+// Phase 3 R4-H24: Merge URL query parameters and one-shot `sessionStorage['os-boot-override']`
+// while preserving provenance (`cmdlineFromUrl`, `bootEntryFromUrl`, `storedCmdlineOverride`) so
+// Stage 0 never treats a stored `cmdlineOverride` saved alongside `cloudImageRef` as replacing
+// its own explicit pin.
+export function readBootOverride({
+  search = '',
+  pathname = '/',
+  sessionStorage = null,
+  hotkey = false,
+} = {}) {
+  const qs = new URLSearchParams(search);
+  const qEntry = qs.get('boot_entry')?.trim() || null;
+  const qCmdline = qs.get('cmdline')?.trim() || null;
+  const qBootMenu = qs.get('boot_menu') === '1' || qs.get('boot_menu') === 'true';
+  let stored = null;
+  let sessionOpenMenu = false;
+  try {
+    const raw = sessionStorage?.getItem('os-boot-override');
+    if (raw) {
+      sessionStorage.removeItem('os-boot-override');
+      stored = JSON.parse(raw);
+    }
+    if (sessionStorage?.getItem('os-open-boot-menu') === '1') {
+      sessionStorage.removeItem('os-open-boot-menu');
+      sessionOpenMenu = true;
+    }
+  } catch { /* ignore storage errors */ }
+  const storedBootEntry = typeof stored?.bootEntry === 'string' && stored.bootEntry.trim()
+    ? stored.bootEntry.trim()
+    : null;
+  const validStoredEntry = validBootEntryId(storedBootEntry);
+  const rawBootEntry = qEntry || storedBootEntry;
+  const bootEntry = validBootEntryId(rawBootEntry);
+  const bootEntryFromUrl = Boolean(qEntry && bootEntry);
+  const storedHasEntryMeta = Boolean(
+    (stored?.bootEntryOverride && typeof stored.bootEntryOverride === 'object')
+    || stored?.cloudVolumeId
+    || stored?.cloudTenant
+    || stored?.cloudEspTenant
+    || stored?.cloudEspVolumeId
+    || stored?.cloudEspExpectedPublicRoot
+    || stored?.cloudImageRef
+    || stored?.cloudCatalogId,
+  );
+  // If a URL `boot_entry` query param supersedes the stored target (or is malformed), drop
+  // the stored target's entry-bound override, cmdline, and Cloud pin metadata.
+  const urlReplacedEntry = Boolean(
+    qEntry && (
+      !bootEntry
+      || (validStoredEntry && bootEntry !== validStoredEntry)
+      || (!validStoredEntry && storedHasEntryMeta)
+    ),
+  );
+  const effectiveStored = urlReplacedEntry ? null : stored;
+  const storedCmdline = typeof effectiveStored?.cmdlineOverride === 'string' && effectiveStored.cmdlineOverride.trim()
+    ? effectiveStored.cmdlineOverride.trim()
+    : null;
+  const cmdlineFromUrl = Boolean(qCmdline);
+  const cmdlineOverride = qCmdline || storedCmdline;
+  const bootEntryOverride = effectiveStored?.bootEntryOverride && typeof effectiveStored.bootEntryOverride === 'object'
+    ? effectiveStored.bootEntryOverride
+    : null;
+  const cloudVolumeId = typeof effectiveStored?.cloudVolumeId === 'string' && effectiveStored.cloudVolumeId
+    ? effectiveStored.cloudVolumeId
+    : null;
+  const cloudTenant = typeof effectiveStored?.cloudTenant === 'string' && effectiveStored.cloudTenant
+    ? effectiveStored.cloudTenant
+    : null;
+  const cloudEspTenant = typeof effectiveStored?.cloudEspTenant === 'string' && effectiveStored.cloudEspTenant
+    ? effectiveStored.cloudEspTenant
+    : null;
+  const cloudEspVolumeId = typeof effectiveStored?.cloudEspVolumeId === 'string' && effectiveStored.cloudEspVolumeId
+    ? effectiveStored.cloudEspVolumeId
+    : null;
+  const cloudEspExpectedPublicRoot = typeof effectiveStored?.cloudEspExpectedPublicRoot === 'string'
+    && /^[a-f0-9]{96}$/.test(effectiveStored.cloudEspExpectedPublicRoot)
+    ? effectiveStored.cloudEspExpectedPublicRoot
+    : null;
+  const cloudImageRef = typeof effectiveStored?.cloudImageRef === 'string' && effectiveStored.cloudImageRef
+    ? effectiveStored.cloudImageRef
+    : null;
+  const cloudCatalogId = typeof effectiveStored?.cloudCatalogId === 'string' && effectiveStored.cloudCatalogId
+    ? effectiveStored.cloudCatalogId
+    : null;
+  const path = entryPath(pathname || '/');
+  const supportsStage0Menu = path === '' || path === '/' || path === '/index.html';
+  const forceBootMenu = Boolean(qBootMenu || sessionOpenMenu || (supportsStage0Menu && hotkey));
+  if (!(bootEntry || bootEntryOverride || cmdlineOverride || forceBootMenu || supportsStage0Menu)) {
+    return null;
+  }
+  return {
+    ...(bootEntry ? { bootEntry } : {}),
+    ...(bootEntryFromUrl ? { bootEntryFromUrl: true } : {}),
+    ...(bootEntryOverride ? { bootEntryOverride } : {}),
+    ...(cmdlineOverride ? { cmdlineOverride } : {}),
+    ...(cmdlineFromUrl ? { cmdlineFromUrl: true } : {}),
+    ...(cmdlineFromUrl && storedCmdline ? { storedCmdlineOverride: storedCmdline } : {}),
+    ...(cloudVolumeId ? { cloudVolumeId } : {}),
+    ...(cloudTenant ? { cloudTenant } : {}),
+    ...(cloudEspTenant ? { cloudEspTenant } : {}),
+    ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
+    ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
+    ...(cloudImageRef ? { cloudImageRef } : {}),
+    ...(cloudCatalogId ? { cloudCatalogId } : {}),
+    ...(forceBootMenu ? { forceBootMenu: true } : {}),
+    ...(supportsStage0Menu ? { supportsStage0Menu: true } : {}),
+  };
+}
+
 // The page's port to its dedicated client-kernel Worker.
 const CLIENT_KERNEL_WORKER_V = typeof __OS_CLIENT_KERNEL_WORKER_V__ === 'string' && __OS_CLIENT_KERNEL_WORKER_V__
   ? `?v=${__OS_CLIENT_KERNEL_WORKER_V__}` : '';
@@ -118,72 +246,12 @@ export function kernelPort() {
   let pendingBootOverride = null;
   if (typeof globalThis.location !== 'undefined') {
     try {
-      const qs = new URLSearchParams(globalThis.location.search);
-      const qEntry = qs.get('boot_entry')?.trim() || null;
-      const qCmdline = qs.get('cmdline')?.trim() || null;
-      const qBootMenu = qs.get('boot_menu') === '1' || qs.get('boot_menu') === 'true';
-      let stored = null;
-      let sessionOpenMenu = false;
-      try {
-        const raw = globalThis.sessionStorage?.getItem('os-boot-override');
-        if (raw) {
-          globalThis.sessionStorage.removeItem('os-boot-override');
-          stored = JSON.parse(raw);
-        }
-        if (globalThis.sessionStorage?.getItem('os-open-boot-menu') === '1') {
-          globalThis.sessionStorage.removeItem('os-open-boot-menu');
-          sessionOpenMenu = true;
-        }
-      } catch { /* ignore storage errors */ }
-      const rawBootEntry = qEntry || (typeof stored?.bootEntry === 'string' && stored.bootEntry.trim() ? stored.bootEntry.trim() : null);
-      const validBootEntryId = raw => {
-        if (!raw || raw.length > 384 || /[\x00-\x1f\x7f\\]/.test(raw) || raw.includes('..')) return null;
-        if (raw.startsWith('local:')) {
-          const bare = raw.slice(6);
-          return /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.') ? raw : null;
-        }
-        if (raw.startsWith('cloud:')) {
-          const parts = raw.slice(6).split('/');
-          if (parts.length !== 3) return null;
-          const [tenant, vol, bare] = parts;
-          return /^[A-Za-z0-9._-]{1,128}$/.test(tenant) && tenant !== '.' && tenant !== '..'
-            && /^[A-Za-z0-9._-]{1,128}$/.test(vol) && vol !== '.' && vol !== '..'
-            && /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.')
-            ? raw : null;
-        }
-        if (raw.includes(':')) return null;
-        return raw;
-      };
-      const bootEntry = validBootEntryId(rawBootEntry);
-      const cmdlineOverride = qCmdline || (typeof stored?.cmdlineOverride === 'string' && stored.cmdlineOverride.trim() ? stored.cmdlineOverride.trim() : null);
-      const bootEntryOverride = stored?.bootEntryOverride && typeof stored.bootEntryOverride === 'object' ? stored.bootEntryOverride : null;
-      const cloudVolumeId = typeof stored?.cloudVolumeId === 'string' && stored.cloudVolumeId ? stored.cloudVolumeId : null;
-      const cloudTenant = typeof stored?.cloudTenant === 'string' && stored.cloudTenant ? stored.cloudTenant : null;
-      const cloudEspTenant = typeof stored?.cloudEspTenant === 'string' && stored.cloudEspTenant ? stored.cloudEspTenant : null;
-      const cloudEspVolumeId = typeof stored?.cloudEspVolumeId === 'string' && stored.cloudEspVolumeId ? stored.cloudEspVolumeId : null;
-      const cloudEspExpectedPublicRoot = typeof stored?.cloudEspExpectedPublicRoot === 'string' && /^[a-f0-9]{96}$/.test(stored.cloudEspExpectedPublicRoot)
-        ? stored.cloudEspExpectedPublicRoot : null;
-      const cloudImageRef = typeof stored?.cloudImageRef === 'string' && stored.cloudImageRef ? stored.cloudImageRef : null;
-      const cloudCatalogId = typeof stored?.cloudCatalogId === 'string' && stored.cloudCatalogId ? stored.cloudCatalogId : null;
-      const path = entryPath(globalThis.location.pathname || '/');
-      const supportsStage0Menu = path === '' || path === '/' || path === '/index.html';
-      const forceBootMenu = Boolean(qBootMenu || sessionOpenMenu || (supportsStage0Menu && earlyBootMenuHotkey));
-      if (bootEntry || bootEntryOverride || cmdlineOverride || forceBootMenu || supportsStage0Menu) {
-        pendingBootOverride = {
-          ...(bootEntry ? { bootEntry } : {}),
-          ...(bootEntryOverride ? { bootEntryOverride } : {}),
-          ...(cmdlineOverride ? { cmdlineOverride } : {}),
-          ...(cloudVolumeId ? { cloudVolumeId } : {}),
-          ...(cloudTenant ? { cloudTenant } : {}),
-          ...(cloudEspTenant ? { cloudEspTenant } : {}),
-          ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
-          ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
-          ...(cloudImageRef ? { cloudImageRef } : {}),
-          ...(cloudCatalogId ? { cloudCatalogId } : {}),
-          ...(forceBootMenu ? { forceBootMenu: true } : {}),
-          ...(supportsStage0Menu ? { supportsStage0Menu: true } : {}),
-        };
-      }
+      pendingBootOverride = readBootOverride({
+        search: globalThis.location.search,
+        pathname: globalThis.location.pathname || '/',
+        sessionStorage: globalThis.sessionStorage,
+        hotkey: earlyBootMenuHotkey,
+      });
     } catch { /* ignore */ }
   }
   // Each request says which tab asks, once the tab holds its lock.

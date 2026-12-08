@@ -2,6 +2,8 @@ import {
   bootCloudScope,
   bootVolumeOptions,
   findBootSysroot,
+  isBootOverrideRootReplaced,
+  isValidCloudTenant,
   matchesBootScope,
   mergeCloudEspBootScope,
   parseBootCmdline,
@@ -21,7 +23,7 @@ import {
   verifyTrustRotationV3,
 } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
-import { createBootProfileStore } from './boot-profile.js';
+import { createBootProfileStore, provisionedCowfsTransition } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
 import {
   buildCatalogDdiV4Transcript,
@@ -341,13 +343,51 @@ self.remoteVolumeFetch = async (method, path, headers, bytes) => {
   return { status: response.status, length: length === null ? null : Number(length), body };
 };
 
+// Phase 3 R4-B1: Normalize OCI registry request headers while strictly preserving and validating
+// `X-OS-Tenant` on both `/v2/...` and `/v2/token` token-exchange requests.
+function buildOciRegistryRequestHeaders(headers) {
+  const out = {};
+  let tenant = null;
+  const entries = (typeof Headers !== 'undefined' && headers instanceof Headers)
+    ? Array.from(headers.entries())
+    : Array.isArray(headers)
+      ? headers
+      : (headers && typeof headers === 'object' ? Object.entries(headers) : []);
+  for (const entry of entries) {
+    if (!Array.isArray(entry) || entry.length < 2) continue;
+    const key = String(entry[0] ?? '').trim();
+    const rawVal = entry[1];
+    if (!key || rawVal === undefined || rawVal === null) continue;
+    const val = String(rawVal);
+    if (key.toLowerCase() === 'x-os-tenant') {
+      const trimmed = val.trim();
+      if (trimmed) {
+        if (!isValidCloudTenant(trimmed)) {
+          throw new Error('Invalid X-OS-Tenant header on OCI registry request');
+        }
+        if (tenant !== null && tenant !== trimmed) {
+          throw new Error('Conflicting X-OS-Tenant headers on OCI registry request');
+        }
+        tenant = trimmed;
+      }
+      continue;
+    }
+    out[key] = val;
+  }
+  if (tenant !== null) {
+    out['X-OS-Tenant'] = tenant;
+  }
+  return out;
+}
+
 self.ociRegistryFetch = async (method, url, headers, bytes) => {
   const resolved = new URL(url, self.location.origin);
   if (resolved.origin !== self.location.origin || (resolved.pathname !== '/v2' && !resolved.pathname.startsWith('/v2/'))) {
     throw new Error('OCI registry fetch blocked off-origin or non-/v2 URL');
   }
+  const reqHeaders = buildOciRegistryRequestHeaders(headers);
   const response = await fetch(resolved.href, {
-    method, headers, credentials: 'same-origin', redirect: 'error',
+    method, headers: reqHeaders, credentials: 'same-origin', redirect: 'error',
     body: method === 'POST' || method === 'PUT' || method === 'PATCH' ? bytes : undefined,
   });
   const limit = 16 * 1024 * 1024;
@@ -846,11 +886,41 @@ async function launchLocalInit({ stage1 = false } = {}) {
             const prof = bootProfileStore ? await bootProfileStore.load() : null;
             let rbBootRes = { stage: 'stage2' };
             if (cowfsStore) {
-              rbBootRes = JSON.parse(await kernel.boot_cowfs_root(
-                cowfsStore,
-                prof ? JSON.stringify(prof) : undefined,
-                bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
-              ));
+              const rbOptsJson = bootOptsCached ? JSON.stringify(bootOptsCached) : undefined;
+              if (bootProfileStore && !prof?.root?.cow_fs?.volume_uuid) {
+                rbBootRes = await bootProfileStore.withProvisionLock(async () => {
+                  const freshProfile = await bootProfileStore.load();
+                  const res = JSON.parse(await kernel.boot_cowfs_root(
+                    cowfsStore,
+                    freshProfile ? JSON.stringify(freshProfile) : undefined,
+                    rbOptsJson,
+                  ));
+                  const transition = provisionedCowfsTransition(freshProfile, res);
+                  if (transition) {
+                    const claim = await bootProfileStore.claimVolumeUuid(transition.volumeUuid, {
+                      locked: true,
+                      writerMode: transition.writerMode,
+                    });
+                    if (claim.profile) stage0CachedProfile = claim.profile;
+                    if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
+                      await kernel.close_clean_root().catch(() => {});
+                      await kernel.boot_vfs(rbOptsJson);
+                      return JSON.parse(await kernel.boot_cowfs_root(
+                        cowfsStore,
+                        claim.profile ? JSON.stringify(claim.profile) : undefined,
+                        rbOptsJson,
+                      ));
+                    }
+                  }
+                  return res;
+                });
+              } else {
+                rbBootRes = JSON.parse(await kernel.boot_cowfs_root(
+                  cowfsStore,
+                  prof ? JSON.stringify(prof) : undefined,
+                  rbOptsJson,
+                ));
+              }
             }
             lastBootRes = rbBootRes;
             currentBootStage = rbBootRes?.stage ?? 'stage1_recovery';
@@ -1382,7 +1452,7 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
     }
     try {
       scope = mergeCloudEspBootScope(
-        bootCloudScope(target, volume.cloudVolumeId, resolvedImageRef),
+        bootCloudScope(target, volume.cloudVolumeId, resolvedImageRef, sr),
         cloudEspVolumeId,
       );
     } catch (err) {
@@ -1721,9 +1791,13 @@ async function refreshAuthenticatedBootTrustForReboot() {
 function boot(bootOverride = null) {
   if (starting) return starting;
   if (bootOverride && queuedBootOverride && typeof bootOverride === 'object' && typeof queuedBootOverride === 'object') {
+    const overwroteCmdline = Object.prototype.hasOwnProperty.call(bootOverride, 'cmdlineOverride');
     bootOverride = {
       ...queuedBootOverride,
       ...bootOverride,
+      ...(overwroteCmdline && bootOverride.cmdlineFromUrl !== true
+        ? { cmdlineFromUrl: false, storedCmdlineOverride: undefined }
+        : {}),
       forceBootMenu: Boolean(queuedBootOverride.forceBootMenu || bootOverride.forceBootMenu),
     };
   } else {
@@ -2097,11 +2171,18 @@ function boot(bootOverride = null) {
             } catch { /* retain prior espInfo */ }
           }
           const entryCmdline = extractEntryCmdline(espInfo, effectiveOverride);
+          const defaultEntryCmdline = Array.isArray(espInfo?.selected?.options)
+            ? espInfo.selected.options.join(' ')
+            : String(espInfo?.selected?.options ?? '');
           const cmdline = typeof effectiveOverride.cmdlineOverride === 'string' ? effectiveOverride.cmdlineOverride : entryCmdline;
           const target = parseBootCmdline(cmdline);
-          // A URL cmdline can replace the sysroot of a stored one-shot entry and its Cloud metadata.
-          const replacedRoot = !pendingChoice && (effectiveOverride.bootEntryOverride || effectiveOverride.bootEntry)
-            && cmdline !== entryCmdline && target.root !== parseBootCmdline(entryCmdline).root;
+          // Phase 3 R4-H24: Only treat `cmdlineOverride` as superseding stored Cloud metadata/pins
+          // when it came from a higher-precedence URL `cmdline` query param (`cmdlineFromUrl === true`),
+          // NOT when `stored.cmdlineOverride` was saved alongside `stored.cloudImageRef`.
+          const replacedRoot = isBootOverrideRootReplaced(effectiveOverride, entryCmdline, {
+            interactive: Boolean(pendingChoice),
+            defaultEntryCmdline,
+          });
           // Phase 3 R2 H11: Resolve Cloud ESP coordinates BEFORE preparing Stage 0 Cloud scope
           // so a distinct Cloud root volume unions both volume IDs and preserves ESP reopen access.
           const cloudEspParsed = parseCloudQualifiedEntryId(effectiveOverride.bootEntry);
@@ -2152,7 +2233,10 @@ function boot(bootOverride = null) {
             ...(effectiveCatalogId ? { cloudCatalogId: effectiveCatalogId } : {}),
           };
 
-          const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
+          // Phase 3 R4-H19: Gate provisioning lock on the absence of a persisted `cow_fs.volume_uuid`
+          // (not on `profile.root.cow_fs` already existing) so locked writable `UUID=auto` UKI boots
+          // that convert `ephemeral`, `snapshot`, or `cloud_opt_in` profiles persist `{ cow_fs: { volume_uuid, writer_mode } }`.
+          const needsFirstUuid = !profile?.root?.cow_fs?.volume_uuid;
           if (cloudMeta.failure) {
             bootRes = {
               stage: 'stage0_menu',
@@ -2166,10 +2250,17 @@ function boot(bootOverride = null) {
             bootRes = await bootProfileStore.withProvisionLock(async () => {
               const freshProfile = await bootProfileStore.load();
               const res = await runBoot(freshProfile, attemptOpts);
-              const mintedUuid = res?.boot_profile?.root?.cow_fs?.volume_uuid ?? null;
-              if (mintedUuid && !freshProfile?.root?.cow_fs?.volume_uuid && res?.stage !== 'stage1_recovery' && res?.stage !== 'stage0_menu') {
-                const claim = await bootProfileStore.claimVolumeUuid(mintedUuid, { locked: true });
-                if (!claim.won && claim.volumeUuid && claim.volumeUuid !== mintedUuid) {
+              const transition = provisionedCowfsTransition(freshProfile, res);
+              if (transition) {
+                const claim = await bootProfileStore.claimVolumeUuid(transition.volumeUuid, {
+                  locked: true,
+                  writerMode: transition.writerMode,
+                });
+                if (claim.profile) {
+                  profile = claim.profile;
+                  stage0CachedProfile = claim.profile;
+                }
+                if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
                   // Another tab won first-boot provisioning: close our unexposed volume & reopen winner.
                   await kernel.close_clean_root().catch(() => {});
                   const optsJson = Object.keys(attemptOpts).length > 0 ? JSON.stringify(attemptOpts) : undefined;
@@ -5170,8 +5261,8 @@ async function dispatch(message, host, tab, internal = false) {
           || pathname.startsWith('/api/cloud/')
           || isVolumePortalPath
         );
-      // Phase 3 R3-H19: `/api/volumes/*` portal routes require unstripped `ServiceMintKind::Volumes`.
-      const mintKind = isVolumePortalPath ? 'volumes' : 'cloud_control';
+      const isSysrootMutationPath = (method === 'DELETE' || method === 'PATCH' || method === 'PUT')
+        && /^\/api\/cloud\/orgs\/[^/]+\/namespaces\/[^/]+\/sysroots\/[^/]+(?:\/posix)?$/.test(pathname);
       if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || !pathOk) {
         return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid Cloud API method or path.' }) };
       }
@@ -5232,6 +5323,16 @@ async function dispatch(message, host, tab, internal = false) {
           if (!portalCloudStillValid()) {
             return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
           }
+          let liveCloudScope = null;
+          try { liveCloudScope = JSON.parse(kernel.cloud_status())?.scope ?? null; } catch {}
+          // Phase 3 R3-H19 + R4-H11: `/api/volumes/*` always requires unstripped `ServiceMintKind::Volumes`.
+          // Sysroot mutations (`DELETE`/`PATCH` sysroot, `PUT .../posix`) also mint `volumes` when
+          // the live session holds `volumes: true` (preserving both `volume_ids` and `ro_volume_ids`),
+          // falling back to `cloud_control` when `volumes` is false (where standalone `ro_volume_ids`
+          // stays intact per #1180).
+          const mintKind = (isVolumePortalPath || (isSysrootMutationPath && liveCloudScope?.volumes === true))
+            ? 'volumes'
+            : 'cloud_control';
           const minted = await coalescePortalCloudMint(
             portal.pid >>> 0,
             expectedUid,

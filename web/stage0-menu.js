@@ -1178,7 +1178,7 @@ export function installStage0BootMenu() {
         if (!ctx) throw new Error('Could not load Cloud context for the selected sysroot.');
         const sr = findBootSysroot(target, ctx.sysroots);
         const volume = bootVolumeOptions(target, sr?.volume_id, sr?.tenant);
-        const scope = bootCloudScope(target, volume.cloudVolumeId, sr?.image_ref);
+        const scope = bootCloudScope(target, volume.cloudVolumeId, sr?.image_ref, sr);
         if (scope.registry_pull && !scope.registry_repos.length) throw new Error('The selected OCI sysroot has no valid image repository.');
         await kernelPort().request('stage0_cloud_sign_in', {
           cloudUser: payload.username ?? payload.user ?? username,

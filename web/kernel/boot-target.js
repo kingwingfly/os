@@ -27,8 +27,11 @@ export function findBootSysroot(target, sysroots) {
     : undefined;
 }
 
+const SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 const VOLUME_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const TENANT_RE = /^[a-z0-9-]{1,64}$/;
+const ORG_ID_RE = /^org:[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
+const SYSROOT_ID_RE = /^sr:[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?:[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?:[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/;
 
 export function isValidCloudVolumeId(value) {
   return typeof value === 'string' && VOLUME_ID_RE.test(value) && value !== '.' && value !== '..';
@@ -36,6 +39,14 @@ export function isValidCloudVolumeId(value) {
 
 export function isValidCloudTenant(value) {
   return typeof value === 'string' && TENANT_RE.test(value);
+}
+
+export function isValidCloudOrgId(value) {
+  return typeof value === 'string' && ORG_ID_RE.test(value);
+}
+
+export function isValidCloudSysrootId(value) {
+  return typeof value === 'string' && SYSROOT_ID_RE.test(value);
 }
 
 // CowFS volume identity is fixed by the selected BLS root coordinates; OCI catalog claims
@@ -82,7 +93,45 @@ function imageRepository(imageRef) {
     ? repo : null;
 }
 
-export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
+function resolveRegistryOnlyClaimPin({ orgSlug, nsSlug, slug }, claim) {
+  const derivedOrgId = typeof orgSlug === 'string' && SLUG_RE.test(orgSlug) ? `org:${orgSlug}` : null;
+  const derivedSysrootId = derivedOrgId
+    && typeof nsSlug === 'string' && SLUG_RE.test(nsSlug)
+    && typeof slug === 'string' && SLUG_RE.test(slug)
+    ? `sr:${orgSlug}:${nsSlug}:${slug}`
+    : null;
+  const rawOrgId = claim?.org_id ?? claim?.orgId ?? null;
+  const rawSysrootId = claim?.sysroot_id ?? claim?.sysrootId ?? claim?.id ?? null;
+  let explicitOrgId = null;
+  if (rawOrgId !== null && rawOrgId !== undefined) {
+    if (typeof rawOrgId !== 'string' || !isValidCloudOrgId(rawOrgId.trim())) {
+      throw new Error('The selected OCI sysroot has an invalid org_id.');
+    }
+    explicitOrgId = rawOrgId.trim();
+    if (derivedOrgId && explicitOrgId !== derivedOrgId) {
+      throw new Error('The selected OCI sysroot org_id conflicts with the boot target.');
+    }
+  }
+  let explicitSysrootId = null;
+  if (rawSysrootId !== null && rawSysrootId !== undefined) {
+    if (typeof rawSysrootId !== 'string' || !isValidCloudSysrootId(rawSysrootId.trim())) {
+      throw new Error('The selected OCI sysroot has an invalid sysroot_id.');
+    }
+    explicitSysrootId = rawSysrootId.trim();
+    if (derivedSysrootId && explicitSysrootId !== derivedSysrootId) {
+      throw new Error('The selected OCI sysroot ID conflicts with the boot target.');
+    }
+  }
+  const orgId = explicitOrgId ?? derivedOrgId;
+  const sysrootId = explicitSysrootId ?? derivedSysrootId;
+  if (!isValidCloudOrgId(orgId) || !isValidCloudSysrootId(sysrootId) || orgId !== `org:${sysrootId.split(':')[1]}`) {
+    throw new Error('The selected registry-only OCI sysroot has no valid org_id or sysroot_id.');
+  }
+  return { org_id: orgId, sysroot_id: sysrootId };
+}
+
+export function bootCloudScope(target, volumeId, imageRef, claim = null) {
+  const { backing, readOnly } = target ?? {};
   if (backing === 'cowfs') {
     const trimmedVol = typeof volumeId === 'string' ? volumeId.trim() : '';
     if (!isValidCloudVolumeId(trimmedVol)) {
@@ -102,9 +151,10 @@ export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
     };
   }
   if (backing === 'oci') {
-    // Phase 3 R2 B1: OCI catalog claims mount their verified os-cowfs volume (requiring
-    // `volumes: true` + explicit `volume_ids`), while digest-pinned OCI registry claims
-    // require `registry_pull: true` + explicit `registry_repos` (or both when present).
+    // Phase 3 R2 B1 + R4 B1: OCI catalog claims mount their verified os-cowfs volume (requiring
+    // `volumes: true` + explicit `volume_ids`), while digest-pinned registry-only OCI claims
+    // require `org_id`, `sysroot_id`, `registry_pull: true`, and explicit `registry_repos` so
+    // token exchange targets the verified workspace shard (`org-<slug>`) and exact claim.
     const rawVol = volumeId == null ? '' : (typeof volumeId === 'string' ? volumeId.trim() : null);
     if (rawVol === null || (rawVol && !isValidCloudVolumeId(rawVol))) {
       throw new Error('The selected OCI sysroot has an invalid volume ID.');
@@ -115,6 +165,9 @@ export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
     if (!volumes && !registryPull) {
       throw new Error('The selected OCI sysroot has no valid volume ID or image repository.');
     }
+    const registryOnlyPin = !volumes && registryPull
+      ? resolveRegistryOnlyClaimPin(target ?? {}, claim)
+      : null;
     return {
       cloud_fs: false,
       volumes,
@@ -125,6 +178,7 @@ export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
       relay: false,
       registry_pull: registryPull,
       ...(registryPull ? { registry_repos: [repo] } : {}),
+      ...(registryOnlyPin ?? {}),
       sysroot_ro: true,
     };
   }
@@ -170,11 +224,17 @@ export function mergeCloudEspBootScope(baseScope, cloudEspVolumeId) {
   const existingRo = Array.isArray(baseScope.ro_volume_ids) ? baseScope.ro_volume_ids : [];
   const nextScope = {
     ...baseScope,
+    ...(Array.isArray(baseScope.devices) ? { devices: [...baseScope.devices] } : {}),
+    ...(Array.isArray(baseScope.registry_repos) ? { registry_repos: [...baseScope.registry_repos] } : {}),
+    ...(typeof baseScope.org_id === 'string' ? { org_id: baseScope.org_id } : {}),
+    ...(typeof baseScope.sysroot_id === 'string' ? { sysroot_id: baseScope.sysroot_id } : {}),
     volumes: true,
     volume_ids: mergedIds,
     // Keep global read-only unless the selected root volume itself legitimately requested RW.
     // When `volumes_ro` is false, pin `espVol` inside `ro_volume_ids` so the minted credential
     // never grants write authority to the Cloud ESP volume (R2-H13).
+    // For digest-only OCI roots (`cloud_fs: false`), `org_id`, `sysroot_id`, `registry_pull`,
+    // and `registry_repos` stay intact so Worker admits the `volume_id = null` OCI claim (R4-H12).
     volumes_ro: volumesRo,
   };
   if (!volumesRo) {
@@ -215,17 +275,44 @@ export function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
       case 'policy_epoch':
         if (!allowIssuedMeta || (value !== null && (!Number.isInteger(value) || value < 0))) return false;
         break;
-      case 'cluster_node_id': case 'net': case 'overlay': case 'org_id': case 'namespace_id': case 'sysroot_id':
+      case 'org_id':
+        if (value === null) {
+          if (!allowIssuedMeta) return false;
+        } else if (!isValidCloudOrgId(value)) {
+          return false;
+        }
+        break;
+      case 'sysroot_id':
+        if (value === null) {
+          if (!allowIssuedMeta) return false;
+        } else if (!isValidCloudSysrootId(value)) {
+          return false;
+        }
+        break;
+      case 'cluster_node_id': case 'net': case 'overlay': case 'namespace_id':
         if (!allowIssuedMeta || value !== null) return false;
         break;
       default: return false;
     }
   }
-  const volumeIdSet = new Set(Array.isArray(scope.volume_ids) ? scope.volume_ids : []);
+  const hasOrgId = typeof scope.org_id === 'string';
+  const hasSysrootId = typeof scope.sysroot_id === 'string';
+  if (hasSysrootId && (!hasOrgId || scope.org_id !== `org:${scope.sysroot_id.split(':')[1]}`)) {
+    return false;
+  }
+  const volumeIds = Array.isArray(scope.volume_ids) ? scope.volume_ids : [];
+  const volumeIdSet = new Set(volumeIds);
   const roVols = Array.isArray(scope.ro_volume_ids) ? scope.ro_volume_ids : [];
+  const roUnique = new Set(roVols).size === roVols.length;
+  // Phase 3 R4-H11: Permit standalone `ro_volume_ids` write-denial lists when
+  // `volumes === false && volume_ids.length === 0`, while keeping strict subset enforcement
+  // whenever `volume_ids` is non-empty.
   const roVolsValid = roVols.length === 0
-    || (Boolean(scope.volumes) && new Set(roVols).size === roVols.length && roVols.every(id => volumeIdSet.has(id)));
-  return (!scope.volumes || scope.volume_ids?.length > 0)
+    || (roUnique && (
+      (!scope.volumes && volumeIds.length === 0)
+      || (Boolean(scope.volumes) && volumeIds.length > 0 && roVols.every(id => volumeIdSet.has(id)))
+    ));
+  return (!scope.volumes || volumeIds.length > 0)
     && roVolsValid
     && (!scope.registry_pull || scope.registry_repos?.length > 0);
 }
@@ -242,6 +329,8 @@ const CANONICAL_STAGE0_SCOPE_DEFAULTS = Object.freeze({
   registry_pull: false,
   registry_repos: [],
   registry_push: false,
+  org_id: null,
+  sysroot_id: null,
   sysroot_ro: false,
   cluster_read: false,
   cluster_write: false,
@@ -258,11 +347,45 @@ export function matchesBootScope(current, wanted) {
   if (!validStage0Scope(wanted)) return false;
   const canonicalWanted = { ...CANONICAL_STAGE0_SCOPE_DEFAULTS, ...wanted };
   return Object.entries(canonicalWanted).every(([key, value]) => {
-    if (!Array.isArray(value)) return (current[key] ?? false) === value;
-    const actual = Array.isArray(current[key]) ? current[key] : [];
-    if (actual.length !== value.length) return false;
-    const sortedActual = [...actual].sort();
-    const sortedWanted = [...value].sort();
-    return sortedWanted.every((id, i) => id === sortedActual[i]);
+    if (Array.isArray(value)) {
+      const actual = Array.isArray(current[key]) ? current[key] : [];
+      if (actual.length !== value.length) return false;
+      const sortedActual = [...actual].sort();
+      const sortedWanted = [...value].sort();
+      return sortedWanted.every((id, i) => id === sortedActual[i]);
+    }
+    if (value === null || typeof value === 'string') {
+      return (current[key] ?? null) === value;
+    }
+    return (current[key] ?? false) === value;
   });
+}
+
+// Phase 3 R4-H24: On unattended boot, discard stored Cloud metadata/pins ONLY when a
+// higher-precedence URL `cmdline` query parameter (`cmdlineFromUrl === true`) selects a
+// different `root=` than the stored target (preferring `storedCmdlineOverride` when saved
+// alongside `cloudImageRef`, else the selected entry cmdline). A `stored.cmdlineOverride`
+// saved together with `stored.cloudImageRef` MUST NOT discard its own pin.
+export function isBootOverrideRootReplaced(
+  effectiveOverride,
+  entryCmdline,
+  { interactive = false, defaultEntryCmdline = '' } = {},
+) {
+  if (interactive || effectiveOverride?.cmdlineFromUrl !== true) return false;
+  if (typeof effectiveOverride.cmdlineOverride !== 'string') return false;
+  const hasStoredCmdline = typeof effectiveOverride.storedCmdlineOverride === 'string';
+  const hasExplicitEntry = Boolean(effectiveOverride.bootEntryOverride || effectiveOverride.bootEntry);
+  const hasStoredCloudMeta = Boolean(
+    effectiveOverride.cloudImageRef
+    || effectiveOverride.cloudCatalogId
+    || effectiveOverride.cloudVolumeId
+    || effectiveOverride.cloudTenant,
+  );
+  if (!hasStoredCmdline && !hasExplicitEntry && !hasStoredCloudMeta) return false;
+  const baseCmdline = hasStoredCmdline
+    ? effectiveOverride.storedCmdlineOverride
+    : (hasExplicitEntry ? entryCmdline : defaultEntryCmdline);
+  const cmdline = effectiveOverride.cmdlineOverride;
+  if (cmdline === baseCmdline) return false;
+  return parseBootCmdline(cmdline).root !== parseBootCmdline(baseCmdline).root;
 }

@@ -4849,12 +4849,19 @@ test('Phase 3 R2 B1/H1/H11/H13-H17: OCI scope, H1 delegation domain restriction,
   assert.equal(ociBothScope.registry_pull, true);
   assert.deepEqual(ociBothScope.registry_repos, ['registry.internal/acme/app']);
 
-  // B1c: OCI registry-only claim (no volume_id) grants registry_pull + explicit registry_repos.
+  // B1c + R4-B1: OCI registry-only claim (no volume_id) pins org_id + sysroot_id + registry_pull + registry_repos.
   const ociRegOnly = bootCloudScope(ociTarget, null, `acme/app@sha256:${'b'.repeat(64)}`);
+  assert.equal(validStage0Scope(ociRegOnly), true);
   assert.equal(ociRegOnly.volumes, false);
   assert.deepEqual(ociRegOnly.volume_ids, []);
   assert.equal(ociRegOnly.registry_pull, true);
   assert.deepEqual(ociRegOnly.registry_repos, ['acme/app']);
+  assert.equal(ociRegOnly.org_id, 'org:acme');
+  assert.equal(ociRegOnly.sysroot_id, 'sr:acme:default:app');
+  assert.equal(ociCatScope.org_id, undefined);
+  assert.equal(ociCatScope.sysroot_id, undefined);
+  assert.equal(ociBothScope.org_id, undefined);
+  assert.equal(ociBothScope.sysroot_id, undefined);
 
   // B1d: Unmaterialized OCI claim lacking both volume_id and valid OCI repo throws (fail closed).
   assert.throws(() => bootCloudScope(ociTarget, null, 'ddi:acme:app:1.0.0'), /no valid volume ID or image repository/i);
@@ -4926,8 +4933,26 @@ test('Phase 3 R2 B1/H1/H11/H13-H17: OCI scope, H1 delegation domain restriction,
   );
   assert.equal(
     validStage0Scope({ volumes: false, volume_ids: [], ro_volume_ids: ['vol-esp'], volumes_ro: false, sysroot_ro: false }),
+    true,
+    'R4-H11: standalone ro_volume_ids write-denial list with volumes:false and empty volume_ids must be permitted',
+  );
+  assert.equal(
+    validStage0Scope({ volumes: false, volume_ids: ['vol-esp'], ro_volume_ids: ['vol-esp'], volumes_ro: false, sysroot_ro: false }),
     false,
-    'R2-H13: ro_volume_ids with volumes:false must be rejected',
+    'R4-H11: ro_volume_ids with volumes:false and non-empty volume_ids must be rejected',
+  );
+  assert.equal(
+    validStage0Scope({ volumes: false, volume_ids: [], ro_volume_ids: ['vol-esp', 'vol-esp'], volumes_ro: false, sysroot_ro: false }),
+    false,
+    'R4-H11: duplicate standalone ro_volume_ids must be rejected',
+  );
+  assert.equal(
+    matchesBootScope(
+      { volumes: false, volume_ids: [], ro_volume_ids: ['vol-esp'], volumes_ro: false, sysroot_ro: false },
+      { volumes: false, volume_ids: [], volumes_ro: false, sysroot_ro: false },
+    ),
+    false,
+    'R4-H11: matchesBootScope must distinguish standalone ro_volume_ids from empty denial list',
   );
   const mergedSame = mergeCloudEspBootScope(cowfsRw, 'sr_acme_default_root');
   assert.deepEqual(mergedSame.volume_ids, ['sr_acme_default_root']);
@@ -5944,4 +5969,501 @@ test('Phase 3 R3: WasmKernelDescriptor expected_root_kind accepts root_template/
   const releaseMod = await import(`../web/release.js?test=${sequence++}`);
   assert.equal(releaseMod.EXPECTED_ROOT_KIND_ROOT_TEMPLATE, 'os.image.root_template.json.sha384');
   assert.equal(releaseMod.EXPECTED_ROOT_KIND_COWFS_ROOT, 'os.cowfs.root.sha384');
+});
+
+test('Phase 3 R4-B1, R4-H12, R4-H19: registry-only OCI tenant/claim pin, X-OS-Tenant forwarding, Cloud ESP union, and non-cow_fs -> cow_fs persistence across reboot', async () => {
+  const {
+    bootCloudScope,
+    matchesBootScope,
+    mergeCloudEspBootScope,
+    parseBootCmdline,
+    validStage0Scope,
+  } = await import('../web/kernel/boot-target.js');
+  const {
+    provisionedCowfsTransition,
+  } = await import('../web/kernel/boot-profile.js');
+
+  // --- R4-B1 & R4-H12: pure boot-target scope helpers ---
+  const target = parseBootCmdline('root=oci:sr:personal-1000:default:base ro');
+  const digestRef = `official/base@sha256:${'c'.repeat(64)}`;
+  const regScope = bootCloudScope(target, null, digestRef, {
+    id: 'sr:personal-1000:default:base',
+    org_id: 'org:personal-1000',
+  });
+  assert.equal(validStage0Scope(regScope), true);
+  assert.deepEqual(regScope, {
+    cloud_fs: false,
+    volumes: false,
+    volume_ids: [],
+    volumes_ro: true,
+    devices: [],
+    containers: false,
+    relay: false,
+    registry_pull: true,
+    registry_repos: ['official/base'],
+    org_id: 'org:personal-1000',
+    sysroot_id: 'sr:personal-1000:default:base',
+    sysroot_ro: true,
+  });
+
+  // Conflicting or invalid claim metadata throws fail-closed.
+  assert.throws(
+    () => bootCloudScope(target, null, digestRef, { org_id: 'org:other', id: 'sr:personal-1000:default:base' }),
+    /org_id conflicts/i,
+  );
+  assert.throws(
+    () => bootCloudScope(target, null, digestRef, { org_id: 'org:personal-1000', id: 'sr:personal-1000:default:wrong' }),
+    /sysroot ID conflicts/i,
+  );
+  assert.throws(
+    () => bootCloudScope({ backing: 'oci', readOnly: true }, null, digestRef),
+    /no valid org_id or sysroot_id/i,
+  );
+  assert.equal(
+    validStage0Scope({ ...regScope, org_id: 'org:other' }),
+    false,
+    'R4-B1: mismatched org_id vs sysroot_id must fail validStage0Scope',
+  );
+  assert.equal(
+    validStage0Scope({ registry_pull: true, registry_repos: ['official/base'], sysroot_id: 'sr:acme:default:app' }),
+    false,
+    'R4-B1: sysroot_id without org_id must fail validStage0Scope',
+  );
+  assert.equal(
+    matchesBootScope(
+      { ...regScope, org_id: undefined, sysroot_id: undefined },
+      regScope,
+    ),
+    false,
+    'R4-B1: unpinned prior registry scope must NOT satisfy claim-pinned scope',
+  );
+  assert.equal(
+    matchesBootScope(
+      { ...regScope, org_id: 'org:other', sysroot_id: 'sr:other:default:base' },
+      regScope,
+    ),
+    false,
+    'R4-B1: wrong-workspace prior scope must NOT satisfy claim-pinned scope',
+  );
+  assert.equal(matchesBootScope({ ...regScope }, regScope), true);
+
+  // R4-H12: mergeCloudEspBootScope unions read-only Cloud ESP while preserving org_id, sysroot_id,
+  // registry_pull, and registry_repos (without mutating/aliasing input arrays).
+  const mergedRegEsp = mergeCloudEspBootScope(regScope, 'vol-cloud-esp');
+  assert.equal(validStage0Scope(mergedRegEsp), true);
+  assert.equal(mergedRegEsp.cloud_fs, false);
+  assert.equal(mergedRegEsp.volumes, true);
+  assert.deepEqual(mergedRegEsp.volume_ids, ['vol-cloud-esp']);
+  assert.equal(mergedRegEsp.volumes_ro, true);
+  assert.equal(mergedRegEsp.registry_pull, true);
+  assert.deepEqual(mergedRegEsp.registry_repos, ['official/base']);
+  assert.equal(mergedRegEsp.org_id, 'org:personal-1000');
+  assert.equal(mergedRegEsp.sysroot_id, 'sr:personal-1000:default:base');
+  assert.equal(mergedRegEsp.sysroot_ro, true);
+  mergedRegEsp.registry_repos.push('mutated/repo');
+  assert.deepEqual(regScope.registry_repos, ['official/base'], 'R4-H12: mergeCloudEspBootScope must clone registry_repos');
+
+  // stage0-menu.js parity: passes `sr` into `bootCloudScope`.
+  const stage0MenuSrc = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
+  assert.ok(
+    stage0MenuSrc.includes('bootCloudScope(target, volume.cloudVolumeId, sr?.image_ref, sr)'),
+    'R4-B1: stage0-menu.js must pass sr claim record into bootCloudScope',
+  );
+
+  // --- R4-B1 + R4-H12 live web/kernel/client.js ociRegistryFetch & prepareCloudForCmdline ---
+  const esbuild = await import('esbuild');
+  const built = await esbuild.build({
+    entryPoints: [join(ROOT, 'web/kernel/client.js')],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    platform: 'browser',
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('legacy'),
+      __OS_RELEASE_PUBLIC__: 'false',
+      __OS_RELEASE_PATH_PREFIX__: JSON.stringify(''),
+      __OS_RELEASE_MANIFEST_URL__: JSON.stringify('/release.json'),
+      __OS_RELEASE_SIG_URL__: JSON.stringify('/release.json.sig'),
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const rawIife = built.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  const closeIdx = rawIife.lastIndexOf('})();');
+  assert.ok(closeIdx > 0);
+  const instrumented = `${rawIife.slice(0, closeIdx)}
+self.__r5Test = {
+  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
+  boot: override => { starting = null; return boot(override); },
+};
+})();`;
+
+  const ociFetchCalls = [];
+  const signInScopes = [];
+  let cloudState = { signed_in: false };
+  const makeSandbox = ({ fetchFn, wasmBindgenFn }) => {
+    const sb = {
+      location: new URL('http://localhost/assets/client-kernel.js'),
+      crypto: webcrypto,
+      WebAssembly,
+      TextEncoder,
+      TextDecoder,
+      Headers,
+      Request,
+      Response,
+      URL,
+      URLSearchParams,
+      AbortController,
+      Blob,
+      Uint8Array,
+      Int8Array,
+      ArrayBuffer,
+      DataView,
+      FinalizationRegistry,
+      BroadcastChannel: undefined,
+      structuredClone: v => JSON.parse(JSON.stringify(v)),
+      console,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 0,
+      clearInterval() {},
+      addEventListener() {},
+      removeEventListener() {},
+      navigator: { onLine: true },
+      importScripts() {},
+      wasm_bindgen: wasmBindgenFn,
+      fetch: async (url, init) => fetchFn(String(url), init),
+      postMessage() {},
+      __vmDynamicImport: async spec => {
+        const s = String(spec);
+        if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+        if (s.includes('login-session.js')) {
+          return {
+            LoginCoordinator: class MockLoginCoordinator {
+              async reset() {}
+              async tick() {}
+              async call() { return {}; }
+              current() { return null; }
+            },
+          };
+        }
+        throw new Error(`unexpected dynamic import: ${spec}`);
+      },
+    };
+    sb.self = sb;
+    sb.globalThis = sb;
+    vm.runInNewContext(instrumented, sb, { filename: 'client-r5-test.js' });
+    return sb;
+  };
+
+  const r5Sb = makeSandbox({
+    fetchFn: async (url, init) => {
+      if (url === '/api/cloud/context') {
+        return new Response(JSON.stringify({
+          signed_in: true,
+          username: 'alice',
+          uid: 1000,
+          gid: 1000,
+          groups: [],
+          sysroots: [{
+            id: 'sr:acme:default:pub',
+            org_id: 'org:acme',
+            backing: 'oci',
+            org_slug: 'acme',
+            namespace_slug: 'default',
+            slug: 'pub',
+            tenant: null,
+            volume_id: null,
+            image_ref: digestRef,
+            catalog_id: 'ddi:official_public:base:4.0.0',
+          }],
+        }), { status: 200 });
+      }
+      ociFetchCalls.push({ url, method: init?.method, headers: init?.headers });
+      return new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { 'X-Test': 'ok' } });
+    },
+  });
+  r5Sb.__r5Test.setKernel({
+    cloud_status: () => JSON.stringify(cloudState),
+    cloud_sign_in: async (user, uid, _gid, _groups, scopeJson) => {
+      const parsed = JSON.parse(scopeJson);
+      signInScopes.push(parsed);
+      cloudState = { signed_in: true, cloud_user: user, cloud_uid: uid, scope: parsed };
+      return JSON.stringify(cloudState);
+    },
+    clear_volume_key_material: () => {},
+  });
+
+  // Live prepareCloudForCmdline for registry-only OCI claim + Cloud ESP union.
+  const meta = await r5Sb.__r5Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:pub ro',
+    { cloudImageRef: digestRef },
+    { cloudEspVolumeId: 'vol-esp-acme' },
+  );
+  assert.equal(meta.failure, undefined, `unexpected failure: ${JSON.stringify(meta.failure)}`);
+  assert.equal(signInScopes.length, 1);
+  assert.equal(signInScopes[0].org_id, 'org:acme');
+  assert.equal(signInScopes[0].sysroot_id, 'sr:acme:default:pub');
+  assert.equal(signInScopes[0].registry_pull, true);
+  assert.deepEqual(signInScopes[0].registry_repos, ['official/base']);
+  assert.equal(signInScopes[0].cloud_fs, false);
+  assert.equal(signInScopes[0].volumes, true);
+  assert.deepEqual(signInScopes[0].volume_ids, ['vol-esp-acme']);
+  assert.equal(signInScopes[0].volumes_ro, true);
+
+  // Live self.ociRegistryFetch preserves & canonicalizes X-OS-Tenant on both /v2/token and /v2/... calls.
+  await r5Sb.ociRegistryFetch(
+    'GET',
+    '/v2/token?service=localhost&scope=repository%3Aofficial%2Fbase%3Apull',
+    { 'X-OS-Instance': 'inst-1', 'X-Process-Token': 'pt-1', 'X-OS-Tenant': 'org-acme' },
+    new Uint8Array(),
+  );
+  await r5Sb.ociRegistryFetch(
+    'GET',
+    `/v2/official/base/manifests/sha256:${'c'.repeat(64)}`,
+    new Headers({ Authorization: 'Bearer tok-1', 'x-os-tenant': 'org-acme' }),
+    new Uint8Array(),
+  );
+  await r5Sb.ociRegistryFetch(
+    'PUT',
+    '/v2/official/base/blobs/uploads/u1',
+    [['X-OS-Tenant', 'org-personal-1000'], ['Authorization', 'Bearer tok-2']],
+    new Uint8Array([9]),
+  );
+  await r5Sb.ociRegistryFetch('GET', '/v2/', { Accept: 'application/json' }, new Uint8Array());
+  assert.equal(ociFetchCalls.length, 4);
+  assert.equal(ociFetchCalls[0].headers['X-OS-Tenant'], 'org-acme');
+  assert.equal(ociFetchCalls[0].headers['X-Process-Token'], 'pt-1');
+  assert.equal(ociFetchCalls[0].headers['X-OS-Instance'], 'inst-1');
+  assert.equal(ociFetchCalls[1].headers['X-OS-Tenant'], 'org-acme');
+  assert.equal(ociFetchCalls[2].headers['X-OS-Tenant'], 'org-personal-1000');
+  assert.equal(ociFetchCalls[3].headers['X-OS-Tenant'], undefined);
+  await assert.rejects(
+    r5Sb.ociRegistryFetch('GET', '/v2/token', { 'X-OS-Tenant': 'BAD/TENANT' }, new Uint8Array()),
+    /Invalid X-OS-Tenant/i,
+  );
+  await assert.rejects(
+    r5Sb.ociRegistryFetch('GET', '/v2/token', [['X-OS-Tenant', 'org-a'], ['x-os-tenant', 'org-b']], new Uint8Array()),
+    /Conflicting X-OS-Tenant/i,
+  );
+  await assert.rejects(
+    r5Sb.ociRegistryFetch('GET', 'https://evil.example/v2/token', { 'X-OS-Tenant': 'org-acme' }, new Uint8Array()),
+    /blocked off-origin/i,
+  );
+
+  // --- R4-H19: bootProfileStore.claimVolumeUuid + provisionedCowfsTransition across all non-cow_fs roots ---
+  const makeMemProfileIdb = initial => {
+    let stored = structuredClone(initial);
+    return {
+      open() {
+        const req = { result: null, error: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+        queueMicrotask(() => {
+          req.result = {
+            objectStoreNames: { contains: () => true },
+            createObjectStore() {},
+            transaction(_name, mode, opts) {
+              const tx = { oncomplete: null, onerror: null, onabort: null, error: null, _wrote: false, abort() { tx.onabort?.(); } };
+              return {
+                durability: opts?.durability ?? 'default',
+                get error() { return tx.error; },
+                set oncomplete(fn) { tx.oncomplete = fn; },
+                set onerror(fn) { tx.onerror = fn; },
+                set onabort(fn) { tx.onabort = fn; },
+                abort() { tx.abort(); },
+                objectStore() {
+                  return {
+                    get() {
+                      const g = { result: undefined, error: null, onsuccess: null, onerror: null };
+                      queueMicrotask(() => {
+                        g.result = structuredClone(stored);
+                        g.onsuccess?.();
+                        if (mode === 'readonly') tx.oncomplete?.();
+                        else if (!tx._wrote) tx.oncomplete?.();
+                      });
+                      return g;
+                    },
+                    put(val) {
+                      tx._wrote = true;
+                      stored = structuredClone(val);
+                      queueMicrotask(() => tx.oncomplete?.());
+                    },
+                  };
+                },
+              };
+            },
+            close() {},
+          };
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+  };
+
+  for (const [label, rootSpec, mode] of [
+    ['ephemeral', 'ephemeral', 'exclusive'],
+    ['snapshot', { snapshot: { volume_uuid: 'vol-snap-src', snapshot: 'snap-1' } }, 'fork_on_busy'],
+    ['cloud_opt_in', { cloud_opt_in: { subpath: '/home' } }, 'exclusive'],
+  ]) {
+    const initial = { version: 1, root: rootSpec, default_user: 'user', generation: null, recovery: false };
+    const idb = makeMemProfileIdb(initial);
+    const locks = createMockWebLocks();
+    const store = createBootProfileStore({ idb, locks });
+
+    // Unchanged non-cow_fs or failure stages produce null transition.
+    assert.equal(provisionedCowfsTransition(initial, { stage: 'stage2', boot_profile: initial }), null, label);
+    assert.equal(
+      provisionedCowfsTransition(initial, {
+        stage: 'stage1_recovery',
+        boot_profile: { ...initial, root: { cow_fs: { volume_uuid: `vol-${label}`, writer_mode: mode } } },
+      }),
+      null,
+      `${label} recovery must not persist`,
+    );
+    assert.equal(
+      provisionedCowfsTransition(initial, {
+        stage: 'stage0_menu',
+        boot_profile: { ...initial, root: { cow_fs: { volume_uuid: `vol-${label}`, writer_mode: mode } } },
+      }),
+      null,
+      `${label} stage0_menu must not persist`,
+    );
+
+    // Live web/kernel/client.js cold boot converts non-cow_fs -> cow_fs under withProvisionLock and persists across reload!
+    let lockCalls = 0;
+    const origWithLock = store.withProvisionLock;
+    const instrumentedStore = {
+      ...store,
+      async withProvisionLock(fn) {
+        lockCalls += 1;
+        return origWithLock(fn);
+      },
+    };
+    const seenProfiles = [];
+    class ConvertMockKernel {
+      async boot_vfs() { return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root(_store, profJson) {
+        const p = profJson ? JSON.parse(profJson) : null;
+        seenProfiles.push(p);
+        return JSON.stringify({
+          stage: 'stage2',
+          mounted_root: { volume_uuid: `vol-${label}-1`, writer_mode: mode },
+          boot_profile: { ...p, root: { cow_fs: { volume_uuid: `vol-${label}-1`, writer_mode: mode } } },
+        });
+      }
+      async close_clean_root() { return JSON.stringify({ ok: true }); }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+      async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: 0 }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+    }
+    const wb = async () => {};
+    wb.Kernel = ConvertMockKernel;
+    const bootSb = makeSandbox({
+      wasmBindgenFn: wb,
+      fetchFn: async () => new Response('{}', { status: 404 }),
+    });
+    await bootSb.__r5Test.boot({
+      testStores: {
+        bootProfileStore: instrumentedStore,
+        cowfsStore: { async listVolumes() { return []; } },
+      },
+    });
+    assert.equal(lockCalls, 1, `R4-H19 (${label}): must enter withProvisionLock without requiring incoming root.cow_fs`);
+    const reloaded = await store.load();
+    assert.deepEqual(
+      reloaded.root,
+      { cow_fs: { volume_uuid: `vol-${label}-1`, writer_mode: mode } },
+      `R4-H19 (${label}): reload must reopen persisted cow_fs UUID and writer_mode`,
+    );
+
+    // Concurrent CAS loss against already-claimed UUID returns winner profile without overwriting.
+    const loser = await store.claimVolumeUuid(`vol-${label}-2`, { writerMode: 'fork_on_busy' });
+    assert.equal(loser.won, false);
+    assert.equal(loser.volumeUuid, `vol-${label}-1`);
+    assert.equal(loser.profile.root.cow_fs.writer_mode, mode);
+    await assert.rejects(store.claimVolumeUuid('vol-bad', { writerMode: 'bogus' }), /Invalid cow_fs writer_mode/);
+  }
+
+  // Live client.js CAS loss on ephemeral -> cow_fs closes unexposed volume and reopens winner profile!
+  {
+    const reopenedProfiles = [];
+    let closeCleanCount = 0;
+    const winnerProfile = {
+      version: 1,
+      root: { cow_fs: { volume_uuid: 'vol-winner-tab', writer_mode: 'exclusive' } },
+      default_user: 'user',
+      generation: null,
+      recovery: false,
+    };
+    class CasLossKernel {
+      async boot_vfs() { return JSON.stringify({ ok: true }); }
+      async stage0_inspect() { return JSON.stringify({ should_show_menu: false, entries: [], loader: {} }); }
+      async boot_cowfs_root(_store, profJson) {
+        const p = profJson ? JSON.parse(profJson) : null;
+        reopenedProfiles.push(p);
+        const minted = p?.root?.cow_fs?.volume_uuid ?? 'vol-loser-tab';
+        return JSON.stringify({
+          stage: 'stage2',
+          mounted_root: { volume_uuid: minted, writer_mode: 'exclusive' },
+          boot_profile: { ...p, root: { cow_fs: { volume_uuid: minted, writer_mode: 'exclusive' } } },
+        });
+      }
+      async close_clean_root() { closeCleanCount += 1; return JSON.stringify({ ok: true }); }
+      async init() { return JSON.stringify({ ok: true }); }
+      boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+      async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+      async login_session_action() { return JSON.stringify({ sessions: [] }); }
+      workspace_credentials() { return JSON.stringify({ uid: 0 }); }
+      cloud_status() { return JSON.stringify({ signed_in: false }); }
+    }
+    const wbLoss = async () => {};
+    wbLoss.Kernel = CasLossKernel;
+    const lossSb = makeSandbox({ wasmBindgenFn: wbLoss, fetchFn: async () => new Response('{}', { status: 404 }) });
+    await lossSb.__r5Test.boot({
+      testStores: {
+        bootProfileStore: {
+          async load() { return { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false }; },
+          async withProvisionLock(fn) { return fn(); },
+          async claimVolumeUuid(uuid, opts) {
+            assert.equal(uuid, 'vol-loser-tab');
+            assert.equal(opts?.locked, true);
+            assert.equal(opts?.writerMode, 'exclusive');
+            return { won: false, volumeUuid: 'vol-winner-tab', profile: winnerProfile };
+          },
+        },
+        cowfsStore: { async listVolumes() { return []; } },
+      },
+    });
+    assert.equal(closeCleanCount, 1, 'R4-H19: losing tab must close unexposed volume before reopening winner');
+    assert.equal(reopenedProfiles.length, 2);
+    assert.equal(reopenedProfiles[0].root, 'ephemeral');
+    assert.deepEqual(reopenedProfiles[1].root, { cow_fs: { volume_uuid: 'vol-winner-tab', writer_mode: 'exclusive' } });
+  }
+
+  // console-window.js contract parity: removes stale `bootProfile.root?.cow_fs &&` gate & uses provisionedCowfsTransition.
+  const consoleWinSrc = await readFile(join(ROOT, 'web/console-window.js'), 'utf8');
+  assert.ok(
+    !consoleWinSrc.includes('bootProfile.root?.cow_fs && !bootProfile.root.cow_fs.volume_uuid'),
+    'R4-H19: console-window.js must not require incoming bootProfile.root.cow_fs before provisioning lock',
+  );
+  assert.ok(
+    consoleWinSrc.includes('const needsInitialUuid = !bootProfile?.root?.cow_fs?.volume_uuid;')
+      && consoleWinSrc.includes('provisionedCowfsTransition(freshProfile, firstRes?.status)')
+      && consoleWinSrc.includes('writerMode: transition.writerMode'),
+    'R4-H19: console-window.js must persist converted { volume_uuid, writer_mode } via provisionedCowfsTransition',
+  );
 });

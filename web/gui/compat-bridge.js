@@ -774,6 +774,9 @@ export function installDesktopCompatBridge({
         relay: Boolean(rawScope.relay),
         volumes: Boolean(rawScope.volumes),
         volume_ids: Array.isArray(rawScope.volume_ids) ? rawScope.volume_ids.map(String) : [],
+        ...(Array.isArray(rawScope.ro_volume_ids) && rawScope.ro_volume_ids.length
+          ? { ro_volume_ids: rawScope.ro_volume_ids.map(String) }
+          : {}),
         volumes_ro: Boolean(rawScope.volumes_ro),
         registry_pull: Boolean(rawScope.registry_pull),
         registry_push: Boolean(rawScope.registry_push),

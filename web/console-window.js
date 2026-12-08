@@ -1,6 +1,6 @@
 import { asset, verifyRelease, resolveOfflineInstalledRelease } from './release.js';
 import { attachConsole, dimensions } from './kernel/page.js';
-import { createBootProfileStore } from './kernel/boot-profile.js';
+import { createBootProfileStore, provisionedCowfsTransition } from './kernel/boot-profile.js';
 import { createCowfsStore } from './kernel/cowfs-store.js';
 import { createImagePager } from './kernel/image-pager.js';
 import { createOfflineInstaller, registerOfflineServiceWorker } from './kernel/offline-installer.js';
@@ -1813,24 +1813,24 @@ async function runStandaloneOfflineBoot(params) {
       );
     };
 
-    // Codex Finding #11: serialize initial first-boot volume provisioning across concurrent tabs
-    // and compare-and-set the minted UUID before exposing the root; losing tabs reopen winner!
+    // Codex Finding #11 + Phase 3 R4-H19: serialize initial first-boot volume provisioning across
+    // concurrent tabs whenever the profile has no persisted `cow_fs.volume_uuid` (including
+    // `ephemeral`, `snapshot`, and `cloud_opt_in` profiles converted to `cow_fs` by a locked
+    // writable `UUID=auto` UKI) and atomically compare-and-set `{ volume_uuid, writer_mode }`.
     let bootRes;
-    const needsInitialUuid = Boolean(bootProfile.root?.cow_fs && !bootProfile.root.cow_fs.volume_uuid);
+    const needsInitialUuid = !bootProfile?.root?.cow_fs?.volume_uuid;
     if (needsInitialUuid) {
       bootRes = await profileStore.withProvisionLock(async () => {
         const freshProfile = await profileStore.load();
         if (overrideRecovery) freshProfile.recovery = true;
         const firstRes = await runBootWorker(freshProfile);
-        const mintedUuid = firstRes.status?.mounted_root?.volume_uuid ?? null;
-        if (
-          firstRes.status?.mounted_root?.first_boot_seeded
-          && freshProfile.root?.cow_fs
-          && !freshProfile.root.cow_fs.volume_uuid
-          && mintedUuid
-        ) {
-          const claim = await profileStore.claimVolumeUuid(mintedUuid, { locked: true });
-          if (!claim.won && claim.volumeUuid && claim.volumeUuid !== mintedUuid) {
+        const transition = provisionedCowfsTransition(freshProfile, firstRes?.status);
+        if (transition) {
+          const claim = await profileStore.claimVolumeUuid(transition.volumeUuid, {
+            locked: true,
+            writerMode: transition.writerMode,
+          });
+          if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
             await rpc.call('close_clean_with_prune').catch(() => {});
             const winnerProfile = structuredClone(claim.profile);
             if (overrideRecovery) winnerProfile.recovery = true;
@@ -1903,7 +1903,28 @@ async function runStandaloneOfflineBoot(params) {
     status: () => rpc.call('status'),
     bootMenuInspect: () => rpc.call('boot_menu_inspect'),
     rebootWithBootEntry: async (bootEntry, cmdlineOverride = null) => {
-      const rb = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
+      const priorProfile = await profileStore.load().catch(() => null);
+      let rb;
+      if (priorProfile && !priorProfile.root?.cow_fs?.volume_uuid) {
+        rb = await profileStore.withProvisionLock(async () => {
+          const freshProfile = await profileStore.load();
+          const attempt = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
+          const transition = provisionedCowfsTransition(freshProfile, attempt?.status);
+          if (transition) {
+            const claim = await profileStore.claimVolumeUuid(transition.volumeUuid, {
+              locked: true,
+              writerMode: transition.writerMode,
+            });
+            if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
+              await rpc.call('close_clean_with_prune').catch(() => {});
+              return rpc.call('reboot_with_profile', { bootProfile: structuredClone(claim.profile) });
+            }
+          }
+          return attempt;
+        });
+      } else {
+        rb = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
+      }
       currentStatus = rb.status;
       if (currentStatus?.stage === 'stage0_menu') {
         bootMenuVisible = true;

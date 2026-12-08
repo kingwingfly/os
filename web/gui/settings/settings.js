@@ -478,6 +478,15 @@
     return typeof id === 'string' && id.length > 8 ? id.slice(0, 8) : (id || '—');
   }
 
+  function isSysrootForcedRo(sr, scope) {
+    if (!sr || !scope || typeof scope !== 'object') return false;
+    if (scope.sysroot_ro) return true;
+    const vol = typeof sr.volume_id === 'string' ? sr.volume_id.trim() : '';
+    if (!vol) return false;
+    if (scope.volumes_ro) return true;
+    return Array.isArray(scope.ro_volume_ids) && scope.ro_volume_ids.includes(vol);
+  }
+
   function buildScopeFromForm(form) {
     const fd = new FormData(form);
     const devices = [];
@@ -4062,6 +4071,7 @@
     const resetLocalBootBtn = root.querySelector('[data-sr-reset-local-boot]');
     const toggleCreateBtn = root.querySelector('[data-sr-toggle-create]');
     const selectedIsOci = sel?.sr?.backing === 'oci';
+    const selectedForcedRo = isSysrootForcedRo(sel?.sr, state?.cloud?.scope);
     const selectedCloudfsMissingGen = sel?.sr?.backing === 'cloudfs' && !(Number(sel.sr.claim_generation) >= 1);
     if (attachBtn) {
       attachBtn.disabled = busy || !sel?.sr || selectedCloudfsMissingGen;
@@ -4072,7 +4082,8 @@
     }
     if (deleteBtn) {
       deleteBtn.hidden = !sel?.sr || !canWrite;
-      deleteBtn.disabled = busy || !sel?.sr;
+      deleteBtn.disabled = busy || !sel?.sr || selectedForcedRo;
+      deleteBtn.title = selectedForcedRo ? 'Volume is pinned read-only in this Cloud session.' : '';
       deleteBtn.textContent = sel?.sr && pendingDeleteClaimId === sel.sr.id ? 'Confirm Delete' : 'Delete Claim';
     }
     if (bootstrapBtn) {
@@ -4790,6 +4801,12 @@
     if (e.target.closest('[data-sr-delete]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
+      if (isSysrootForcedRo(sel.sr, state.cloud?.scope)) {
+        pendingDeleteClaimId = null;
+        showToast('error', `Cannot delete "${sel.sr.slug}": volume is pinned read-only in this Cloud session.`);
+        render();
+        return;
+      }
       if (pendingDeleteClaimId !== sel.sr.id) {
         pendingDeleteClaimId = sel.sr.id;
         render();

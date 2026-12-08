@@ -2362,7 +2362,21 @@ self.__r4Test = {
     importScripts() {},
     fetch: async (url, init) => await fetchImpl(String(url), init),
     postMessage() {},
-    __vmDynamicImport: async spec => { throw new Error(`unexpected dynamic import: ${spec}`); },
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      throw new Error(`unexpected dynamic import: ${spec}`);
+    },
   };
   sandbox.self = sandbox;
   vm.createContext(sandbox);
@@ -2469,4 +2483,420 @@ self.__r4Test = {
   );
   assert.equal(filledRes.failure, undefined);
   assert.equal(filledRes.cloudImageRef, refB);
+});
+
+test('Phase 3 R4-H11 & R4-H24: sysroot mutations preserve volume_ids/ro_volume_ids scope and unattended stored one-shot preserves explicit cloudImageRef pin', async () => {
+  const vm = await import('node:vm');
+  const { webcrypto } = await import('node:crypto');
+  const esbuild = await import('esbuild');
+  const { readBootOverride } = await import('../web/kernel/protocol.js');
+  const { isBootOverrideRootReplaced } = await import('../web/kernel/boot-target.js');
+  const { defaultBootProfile } = await import('../web/kernel/boot-profile.js');
+
+  const refA = `acme/app@sha256:${'a'.repeat(64)}`;
+  const refB = `acme/app@sha256:${'b'.repeat(64)}`;
+  const refOther = `acme/other@sha256:${'d'.repeat(64)}`;
+
+  const makeStorage = initial => {
+    const map = new Map(Object.entries(initial ?? {}));
+    return {
+      getItem: k => (map.has(k) ? map.get(k) : null),
+      removeItem: k => { map.delete(k); },
+    };
+  };
+
+  // --- R4-H24: readBootOverride provenance & isBootOverrideRootReplaced ---
+  // 1. Saved one-shot combining bootEntry + cmdlineOverride + cloudImageRef (no URL cmdline):
+  //    MUST NOT mark cmdlineFromUrl (even if spoofed inside sessionStorage!) and MUST NOT replace root.
+  const savedOnly = readBootOverride({
+    search: '',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cmdlineFromUrl: true, // spoofed in storage — MUST be ignored!
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  assert.equal(savedOnly.cmdlineFromUrl, undefined, 'R4-H24: spoofed stored cmdlineFromUrl must be ignored');
+  assert.equal(savedOnly.cmdlineOverride, 'root=oci:sr:acme:default:app ro');
+  assert.equal(savedOnly.cloudImageRef, refA);
+  assert.equal(
+    isBootOverrideRootReplaced(savedOnly, 'root=UUID=auto rw'),
+    false,
+    'R4-H24: stored cmdlineOverride saved alongside cloudImageRef must NOT discard its own pin',
+  );
+
+  // 2. Same saved one-shot superseded by URL ?cmdline= selecting a DIFFERENT root:
+  const urlReplaced = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:other ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  assert.equal(urlReplaced.cmdlineFromUrl, true);
+  assert.equal(urlReplaced.storedCmdlineOverride, 'root=oci:sr:acme:default:app ro');
+  assert.equal(isBootOverrideRootReplaced(urlReplaced, 'root=UUID=auto rw'), true);
+
+  // 3. URL ?cmdline= targeting the SAME root as stored.cmdlineOverride (e.g. adding `quiet`) keeps pin!
+  const urlSameRoot = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:app ro quiet')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(urlSameRoot.cmdlineFromUrl, true);
+  assert.equal(
+    isBootOverrideRootReplaced(urlSameRoot, 'root=UUID=auto rw'),
+    false,
+    'R4-H24: URL cmdline keeping stored root must retain stored cloudImageRef pin',
+  );
+
+  // 4. URL ?cmdline= switching back to entryCmdline's root (`UUID=auto`) differs from storedCmdlineOverride -> replaced!
+  const urlBackToEntry = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=UUID=auto rw')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-default.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(isBootOverrideRootReplaced(urlBackToEntry, 'root=UUID=auto rw'), true);
+
+  // 5. Saved one-shot WITHOUT stored.cmdlineOverride + URL ?cmdline= switching root -> replaced vs entryCmdline.
+  const urlVsEntry = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:other ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-cloud-app.conf',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(isBootOverrideRootReplaced(urlVsEntry, 'root=oci:sr:acme:default:app ro'), true);
+  assert.equal(isBootOverrideRootReplaced(urlVsEntry, 'root=oci:sr:acme:default:app ro', { interactive: true }), false);
+
+  // 6. URL ?boot_entry= superseding (or malformed) drops stale stored cloud pins & ESP metadata.
+  const urlNewEntry = readBootOverride({
+    search: '?boot_entry=local:os-other.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-cloud-app.conf',
+        cmdlineOverride: 'root=oci:sr:acme:default:app ro',
+        cloudImageRef: refA,
+        cloudEspVolumeId: 'vol-esp',
+      }),
+    }),
+  });
+  assert.equal(urlNewEntry.bootEntry, 'local:os-other.conf');
+  assert.equal(urlNewEntry.bootEntryFromUrl, true);
+  assert.equal(urlNewEntry.cloudImageRef, undefined);
+  assert.equal(urlNewEntry.cmdlineOverride, undefined);
+  assert.equal(urlNewEntry.cloudEspVolumeId, undefined);
+
+  const urlBadEntry = readBootOverride({
+    search: '?boot_entry=../evil.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntry: 'local:os-cloud-app.conf',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(urlBadEntry.bootEntry, undefined);
+  assert.equal(urlBadEntry.cloudImageRef, undefined);
+
+  // --- Compile real web/kernel/client.js to test live R4-H11 portal routing AND live R4-H24 unattended boot() ---
+  const built = await esbuild.build({
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    write: false,
+    format: 'iife',
+    platform: 'browser',
+    define: {
+      __OS_RELEASE_ID__: JSON.stringify('legacy'),
+      __OS_RELEASE_PUBLIC__: 'false',
+      __OS_RELEASE_PATH_PREFIX__: JSON.stringify(''),
+      __OS_RELEASE_MANIFEST_URL__: JSON.stringify('/release.json'),
+      __OS_RELEASE_SIG_URL__: JSON.stringify('/release.json.sig'),
+      __OS_RELEASE_TRUST_URL__: JSON.stringify('/os.trust'),
+      __OS_RELEASE_ASSET_SIZES__: 'null',
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WORKER_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const rawIife = built.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  const closeIdx = rawIife.lastIndexOf('})();');
+  const instrumented = `${rawIife.slice(0, closeIdx)}
+self.__r5GuiTest = {
+  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  addPort: p => { ports.add(p); },
+  boot: override => { starting = null; return boot(override); },
+  resolveStage0Choice: ch => { stage0SelectionWait?.resolve(ch); },
+  invokePortalCloudApi: async (reqId, method, path, bodyJson = null, expectedUid = 1000) => {
+    login = {
+      epoch: 1,
+      current: () => ({ connected: true, session: { id: 'sess-r5', uid: 1000, generation: 1 } }),
+    };
+    const sess = guiSession();
+    guiPortals.set(reqId, {
+      request: reqId,
+      surface: 1,
+      pid: 77,
+      endpoint: 1,
+      kind: 'account',
+      action: { action: 'cloud_api', method, path, body_json: bodyJson, expected_uid: expectedUid },
+      session: sess,
+      isSettings: true,
+      isMounts: false,
+      cloudAccess: true,
+      cloudSessionGen: portalCloudMint.getSessionGen(),
+      selfSignOutGen: null,
+    });
+    kernel.gui_surface_binding = () => JSON.stringify({
+      pid: 77, endpoint: 1, uid: 1000, session: 'sess-r5', loginGeneration: 1,
+      isSettings: true, isMounts: false, cloudAccess: true,
+    });
+    try {
+      return await dispatch({
+        type: 'portal_cloud_api',
+        args: { portalRequest: reqId, method, path, bodyJson, expectedUid },
+      }, 1, 1);
+    } finally {
+      guiPortals.delete(reqId);
+    }
+  },
+};
+})();`;
+
+  // R4-H11: Mixed desktop session (volumes: true + ro_volume_ids: ['vol-esp']) routes sysroot DELETE/PATCH/PUT-posix to `volumes`.
+  const mintedKinds = [];
+  let cloudState = {
+    signed_in: true,
+    cloud_user: 'alice',
+    cloud_uid: 1000,
+    scope: {
+      cloud_fs: true,
+      volumes: true,
+      volume_ids: ['vol-rw', 'vol-esp'],
+      ro_volume_ids: ['vol-esp'],
+      volumes_ro: false,
+    },
+  };
+  const h11Sb = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, DataView, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    navigator: { onLine: true }, importScripts() {},
+    fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    postMessage() {},
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      throw new Error(`unexpected dynamic import: ${spec}`);
+    },
+  };
+  h11Sb.self = h11Sb;
+  vm.runInNewContext(instrumented, h11Sb, { filename: 'client-r5-h11.js' });
+  h11Sb.__r5GuiTest.setKernel({
+    cloud_status: () => JSON.stringify(cloudState),
+    cloud_mint_portal_auth: async (kind, pid, expectedUid) => {
+      mintedKinds.push({ kind, pid, expectedUid });
+      return JSON.stringify({ ok: true, token: `tok-${kind}`, instance_id: 'inst-r5', uid: 1000 });
+    },
+    gui_session_id: () => 1,
+    gui_endpoint_live: () => true,
+    clear_volume_key_material: () => {},
+  });
+  const mixedCases = [
+    ['DELETE', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp', null, 'volumes'],
+    ['PATCH', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp', '{"display_name":"x"}', 'volumes'],
+    ['PUT', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/posix', '{"root_squash":false}', 'volumes'],
+    ['GET', '/api/cloud/orgs/acme/namespaces/default/sysroots', null, 'cloud_control'],
+    ['POST', '/api/cloud/orgs/acme/namespaces/default/sysroots', '{}', 'cloud_control'],
+    ['POST', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/fork', '{"target_slug":"clone"}', 'cloud_control'],
+  ];
+  for (let i = 0; i < mixedCases.length; i++) {
+    const [method, path, body, wantKind] = mixedCases[i];
+    const r = await h11Sb.__r5GuiTest.invokePortalCloudApi(9500 + i, method, path, body, 1000);
+    assert.equal(r.http_status, 200, `R4-H11 ${method} ${path} failed: ${JSON.stringify(r)}`);
+    assert.equal(mintedKinds[i].kind, wantKind, `R4-H11 mixed session ${method} ${path} must mint ${wantKind}`);
+  }
+  // CloudFS-only session (`volumes: false` with standalone `ro_volume_ids`) stays on `cloud_control` so kernel/Worker preserve standalone denial list without false EACCES.
+  mintedKinds.length = 0;
+  cloudState = {
+    signed_in: true,
+    cloud_user: 'alice',
+    cloud_uid: 1000,
+    scope: { cloud_fs: true, volumes: false, volume_ids: [], ro_volume_ids: ['vol-esp'], volumes_ro: false },
+  };
+  const cfsDel = await h11Sb.__r5GuiTest.invokePortalCloudApi(
+    9600,
+    'DELETE',
+    '/api/cloud/orgs/acme/namespaces/default/sysroots/cfs',
+    null,
+    1000,
+  );
+  assert.equal(cfsDel.http_status, 200);
+  assert.equal(mintedKinds[0].kind, 'cloud_control');
+
+  // R4-H11 UI & scope-plumbing parity: compat-bridge, greeter, and settings preserve ro_volume_ids without innerHTML/window.confirm.
+  const bridgeSrc = await readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8');
+  const greeterSrc = await readFile(new URL('../web/greeter.js', import.meta.url), 'utf8');
+  const settingsSrc = await readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8');
+  assert.ok(bridgeSrc.includes('rawScope.ro_volume_ids'), 'R4-H11: compat-bridge must preserve ro_volume_ids');
+  assert.ok(greeterSrc.includes("'ro_volume_ids'"), 'R4-H11: greeter parseScope must permit ro_volume_ids');
+  assert.ok(settingsSrc.includes('function isSysrootForcedRo(sr, scope)') && settingsSrc.includes('isSysrootForcedRo(sel.sr, state.cloud?.scope)'));
+  assert.ok(!settingsSrc.includes('window.confirm('), 'Settings iframe must never call window.confirm');
+
+  // R4-H24 live unattended boot() in client.js:
+  // (a) Saved one-shot `{ bootEntry, cmdlineOverride, cloudImageRef: refA }` vs recreated `sr.image_ref = refB`
+  //     MUST fail closed into `stage0_menu` (`not_bootable`) with ZERO `cloud_sign_in` calls!
+  const bootAttempts = [];
+  const signInCalls = [];
+  const stage0Events = [];
+  let stage0BootCloud = { signed_in: false };
+  class UnattendedBootKernel {
+    async boot_vfs() { return JSON.stringify({ ok: true }); }
+    async stage0_inspect() {
+      return JSON.stringify({
+        should_show_menu: false,
+        entries: [{ id: 'os-default.conf', qualified_id: 'local:os-default.conf', options: ['root=UUID=auto', 'rw'] }],
+        selected: { id: 'os-default.conf', qualified_id: 'local:os-default.conf', options: ['root=UUID=auto', 'rw'] },
+        loader: { timeout: { seconds: 0 } },
+      });
+    }
+    async boot_cowfs_root(_store, _prof, optsJson) {
+      const parsed = optsJson ? JSON.parse(optsJson) : {};
+      bootAttempts.push(parsed);
+      return JSON.stringify({ stage: 'stage2', mounted_root: { volume_uuid: 'v-ok' } });
+    }
+    cloud_status() { return JSON.stringify(stage0BootCloud); }
+    async cloud_sign_in(user, uid, _gid, _groups, scopeJson) {
+      const sc = JSON.parse(scopeJson);
+      signInCalls.push(sc);
+      stage0BootCloud = { signed_in: true, cloud_user: user, cloud_uid: uid, scope: sc };
+      return JSON.stringify(stage0BootCloud);
+    }
+    clear_volume_key_material() {}
+    async init() { return JSON.stringify({ ok: true }); }
+    boot_status() { return JSON.stringify({ stage: 'stage2' }); }
+    async machine_init_action() { return JSON.stringify({ boot: 'b-1', services: [] }); }
+    async login_session_action() { return JSON.stringify({ sessions: [] }); }
+    workspace_credentials() { return JSON.stringify({ uid: 0 }); }
+  }
+  const wb = async () => {};
+  wb.Kernel = UnattendedBootKernel;
+  const h24Sb = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly, TextEncoder, TextDecoder, Headers, Request, Response, URL, URLSearchParams,
+    AbortController, Blob, Uint8Array, Int8Array, ArrayBuffer, DataView, FinalizationRegistry,
+    BroadcastChannel: undefined,
+    structuredClone: v => JSON.parse(JSON.stringify(v)),
+    console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval() {},
+    addEventListener() {}, removeEventListener() {},
+    navigator: { onLine: true }, importScripts() {},
+    wasm_bindgen: wb,
+    fetch: async url => {
+      if (String(url) === '/api/cloud/context') {
+        return new Response(JSON.stringify({
+          signed_in: true, username: 'alice', uid: 1000, gid: 1000, groups: [],
+          sysroots: [
+            { id: 'sr:acme:default:app', org_id: 'org:acme', backing: 'oci', org_slug: 'acme', namespace_slug: 'default', slug: 'app', tenant: null, volume_id: null, image_ref: refB, catalog_id: 'cat-a' },
+            { id: 'sr:acme:default:other', org_id: 'org:acme', backing: 'oci', org_slug: 'acme', namespace_slug: 'default', slug: 'other', tenant: null, volume_id: null, image_ref: refOther, catalog_id: 'cat-other' },
+          ],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    },
+    postMessage: msg => {
+      if (msg?.type === 'event' && msg.event === 'stage0-menu') {
+        stage0Events.push(msg.value);
+        // Unblock boot loop cleanly by selecting local default root after observing the failure.
+        queueMicrotask(() => h24Sb.__r5GuiTest.resolveStage0Choice({ bootEntry: 'local:os-default.conf', onAttemptResult: () => {} }));
+      }
+    },
+    __vmDynamicImport: async spec => {
+      const s = String(spec);
+      if (s.includes('executor-host.js')) return { async resetMountHost() {}, async reconcile() {} };
+      if (s.includes('login-session.js')) {
+        return {
+          LoginCoordinator: class MockLoginCoordinator {
+            async reset() {}
+            async tick() {}
+            async call() { return {}; }
+            current() { return null; }
+          },
+        };
+      }
+      throw new Error(`unexpected dynamic import: ${spec}`);
+    },
+  };
+  h24Sb.self = h24Sb;
+  vm.runInNewContext(instrumented, h24Sb, { filename: 'client-r5-h24.js' });
+  h24Sb.__r5GuiTest.addPort({ postMessage: h24Sb.postMessage });
+  const testStores = {
+    bootProfileStore: {
+      async load() { return { ...defaultBootProfile(), root: { cow_fs: { volume_uuid: 'v-existing', writer_mode: 'fork_on_busy' } } }; },
+      async withProvisionLock(fn) { return fn(); },
+      async claimVolumeUuid(id) { return { won: true, volumeUuid: id, profile: defaultBootProfile() }; },
+    },
+    cowfsStore: { async listVolumes() { return []; } },
+  };
+  await h24Sb.__r5GuiTest.boot({ ...savedOnly, testStores });
+  assert.equal(stage0Events.length, 1, 'R4-H24: conflicting saved one-shot pin must drop to stage0_menu');
+  assert.equal(stage0Events[0]?.failure?.kind, 'not_bootable');
+  assert.match(stage0Events[0]?.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInCalls.length, 0, 'R4-H24: conflicting saved one-shot pin must NOT sign in');
+
+  // (b) Higher-precedence URL ?cmdline= targeting `other` discards stale `refA` and boots `other` with `refOther`!
+  stage0Events.length = 0;
+  bootAttempts.length = 0;
+  await h24Sb.__r5GuiTest.boot({ ...urlReplaced, testStores });
+  assert.equal(stage0Events.length, 0, 'R4-H24: URL cmdline overriding root should not trip stale refA conflict');
+  assert.equal(signInCalls.length, 1);
+  assert.equal(signInCalls[0].sysroot_id, 'sr:acme:default:other');
+  assert.equal(bootAttempts[0].cloudImageRef, refOther);
 });
