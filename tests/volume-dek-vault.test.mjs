@@ -2121,9 +2121,19 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
       err => err?.errno === 'EINVAL',
     );
     let committedApproveBody = null;
+    const approveAuthTokens = [];
+    // R3-H19: Wrap with Bob's granter key so Alice's approval also fetches `/api/volumes/members-keys`
+    // and proves ALL three `/api/volumes/*` requests carry the unstripped `volumes` token!
+    const bobWrapForAlice = await bHost.wrapVolumeDek({
+      dekBytes: dek1,
+      originLineageIdHex: reqLin,
+      keyEpoch: 1,
+      recipientEkB64: aId.ml_kem_1024_pk_b64,
+    });
     pkHandler = async (url, init) => {
       if (url === '/api/volumes/vol-e2ee/dek-requests?tenant=org-acme' && init.method === 'GET') {
         assert.equal(init.redirect, 'error');
+        approveAuthTokens.push(['GET dek-requests', init.headers['X-Process-Token']]);
         return {
           ok: true,
           status: 200,
@@ -2134,7 +2144,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
             key_epoch: 1,
             rekey_required: false,
             caller_can_approve: true,
-            caller_active_wrap: JSON.parse(aliceSelfWrap.wrap_json),
+            caller_active_wrap: JSON.parse(bobWrapForAlice.wrap_json),
             requests: [{
               id: 'dr-1',
               status: 'pending',
@@ -2146,7 +2156,22 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
           }),
         };
       }
+      if (url === '/api/volumes/members-keys?volume=vol-e2ee&tenant=org-acme' && init.method === 'GET') {
+        assert.equal(init.redirect, 'error');
+        approveAuthTokens.push(['GET members-keys', init.headers['X-Process-Token']]);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tenant: 'org-acme',
+            volume_id: 'vol-e2ee',
+            granters: [{ uid: 1001, dsa_kid_hex: bId.granter_kid_hex, ml_dsa_87_pk_b64: bId.ml_dsa_87_pk_b64 }],
+            members: [],
+          }),
+        };
+      }
       if (url === '/api/volumes/vol-e2ee/dek-requests/dr-1/approve' && init.method === 'POST') {
+        approveAuthTokens.push(['POST approve', init.headers['X-Process-Token']]);
         committedApproveBody = JSON.parse(init.body);
         return { ok: true, status: 200, json: async () => ({ request: { id: 'dr-1', status: 'approved', username: 'bob' } }) };
       }
@@ -2157,7 +2182,16 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
       volumeId: 'vol-e2ee',
       requestId: 'dr-1',
       expectedRequesterKemKidHex: bId.recipient_kid_hex,
-    });
+    }, { pid: 42 });
+    assert.deepEqual(
+      approveAuthTokens,
+      [
+        ['GET dek-requests', 'tok-alice-volumes-42'],
+        ['GET members-keys', 'tok-alice-volumes-42'],
+        ['POST approve', 'tok-alice-volumes-42'],
+      ],
+      'R3-H19: vault_approve_dek_request must mint volumes scope (not stripped cloud_control) for all /api/volumes/* calls',
+    );
     assert.equal(approved.committed, true);
     assert.equal(approved.request.status, 'approved');
     assert.equal('wrap' in approved, false, 'vault_approve_dek_request must never return raw wrap to page JS');

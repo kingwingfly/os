@@ -2194,3 +2194,279 @@ test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separat
   assert.ok(vaultWorkerSrc.includes('PORTAL_BOUND_VAULT_RPCS'));
   assert.ok(vaultWorkerSrc.includes('requirePortalGrant: true'));
 });
+
+test('Phase 3 R3-H19 & R3-H20: portal_cloud_api routes /api/volumes/* to volumes mint kind without cross-coalescing and prepareCloudForCmdline rejects conflicting cloudImageRef', async () => {
+  const vm = await import('node:vm');
+  const { webcrypto } = await import('node:crypto');
+  const { fileURLToPath } = await import('node:url');
+  const esbuild = await import('esbuild');
+  const { createPortalCloudMintCoalescer } = await import('../web/kernel/vault-host.js');
+
+  // 1. Coalescer separates concurrent `cloud_control` and `volumes` mints for the same PID.
+  const calls = [];
+  const gates = new Map();
+  const coalescer = createPortalCloudMintCoalescer({
+    mintFn: async ({ kind, pid, expectedUid, forceRefresh }) => {
+      calls.push({ kind, pid, expectedUid, forceRefresh });
+      return await new Promise(resolve => { gates.set(kind, resolve); });
+    },
+  });
+  const g0 = coalescer.getSessionGen();
+  const pCc1 = coalescer.coalesce(42, 1000, false, null, g0, 'cloud_control');
+  const pCc2 = coalescer.coalesce(42, 1000, false, null, g0); // defaults to cloud_control
+  const pVol1 = coalescer.coalesce(42, 1000, false, null, g0, 'volumes');
+  const pVol2 = coalescer.coalesce(42, 1000, false, null, g0, 'volumes');
+  assert.equal(calls.length, 2, 'R3-H19: distinct mint kinds must not coalesce onto one another');
+  assert.deepEqual(calls.map(c => c.kind).sort(), ['cloud_control', 'volumes']);
+  gates.get('cloud_control')({ ok: true, token: 'tok-cc', uid: 1000 });
+  gates.get('volumes')({ ok: true, token: 'tok-vol', uid: 1000 });
+  const [rCc1, rCc2, rVol1, rVol2] = await Promise.all([pCc1, pCc2, pVol1, pVol2]);
+  assert.equal(rCc1.token, 'tok-cc');
+  assert.equal(rCc2.token, 'tok-cc');
+  assert.equal(rVol1.token, 'tok-vol');
+  assert.equal(rVol2.token, 'tok-vol');
+
+  // 2. Live compiled `web/kernel/client.js` VM verification of `portal_cloud_api` (R3-H19)
+  //    and `prepareCloudForCmdline` (R3-H20).
+  const rootDir = fileURLToPath(new URL('..', import.meta.url));
+  const built = await esbuild.build({
+    absWorkingDir: rootDir,
+    entryPoints: ['web/kernel/client.js'],
+    bundle: true,
+    format: 'iife',
+    minify: false,
+    write: false,
+    define: {
+      __OS_BUILD_ASSET_SIZES__: JSON.stringify({}),
+      __OS_CLIENT_KERNEL_JS_V__: JSON.stringify(''),
+      __OS_CLIENT_KERNEL_WASM_V__: JSON.stringify(''),
+      __OS_EXECUTOR_HOST_V__: JSON.stringify(''),
+      __OS_WS_HOST_V__: JSON.stringify(''),
+      __OS_LOGIN_SESSION_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_WASM_V__: JSON.stringify(''),
+      __OS_PQC_VERIFY_JS_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_PQC_VERIFY_WASM_SHA384__: JSON.stringify('0'.repeat(96)),
+      __OS_SW_HAS_BUNDLED_PQC_GLUE__: 'false',
+      'import.meta.url': 'self.location.href',
+    },
+  });
+  const rawIife = built.outputFiles[0].text.replaceAll('import(', '__vmDynamicImport(');
+  const closeIdx = rawIife.lastIndexOf('})();');
+  assert.ok(closeIdx > 0);
+  const instrumented = `${rawIife.slice(0, closeIdx)}
+self.__r4Test = {
+  setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
+  invokePortalCloudApi: async (reqId, method, path, bodyJson = null, expectedUid = 1000) => {
+    login = {
+      epoch: 1,
+      current: () => ({ connected: true, session: { id: 'sess-r4', uid: 1000, generation: 1 } }),
+    };
+    const sess = guiSession();
+    const binding = {
+      pid: 77,
+      endpoint: 1,
+      uid: 1000,
+      session: 'sess-r4',
+      loginGeneration: 1,
+      isSettings: true,
+      isMounts: false,
+      cloudAccess: true,
+    };
+    guiPortals.set(reqId, {
+      request: reqId,
+      surface: 1,
+      pid: 77,
+      endpoint: 1,
+      kind: 'account',
+      action: { action: 'cloud_api', method, path, body_json: bodyJson, expected_uid: expectedUid },
+      session: sess,
+      isSettings: true,
+      isMounts: false,
+      cloudAccess: true,
+      cloudSessionGen: portalCloudMint.getSessionGen(),
+      selfSignOutGen: null,
+    });
+    kernel.gui_surface_binding = () => JSON.stringify(binding);
+    try {
+      return await dispatch({
+        type: 'portal_cloud_api',
+        args: { portalRequest: reqId, method, path, bodyJson, expectedUid },
+      }, 1, 1);
+    } finally {
+      guiPortals.delete(reqId);
+    }
+  },
+};
+})();`;
+
+  const mintedKinds = [];
+  const fetchTokens = [];
+  const signInScopes = [];
+  let cloudState = { signed_in: true, cloud_user: 'alice', cloud_uid: 1000, scope: {} };
+  let fetchImpl = async (url, init) => {
+    fetchTokens.push({ url, method: init?.method, token: init?.headers?.['X-Process-Token'] });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  let mintGate = null;
+  const mockKernel = {
+    cloud_status: () => JSON.stringify(cloudState),
+    cloud_sign_in: async (user, uid, _gid, _groups, scopeJson) => {
+      const parsedScope = JSON.parse(scopeJson);
+      signInScopes.push(parsedScope);
+      cloudState = { signed_in: true, cloud_user: user, cloud_uid: uid, scope: parsedScope };
+      return JSON.stringify(cloudState);
+    },
+    cloud_mint_portal_auth: async (kind, pid, expectedUid) => {
+      mintedKinds.push({ kind, pid, expectedUid });
+      if (mintGate) await mintGate(kind);
+      return JSON.stringify({
+        ok: true,
+        token: `tok-${kind}-${pid}`,
+        instance_id: 'inst-r4',
+        uid: 1000,
+      });
+    },
+    gui_session_id: () => 1,
+    gui_endpoint_live: () => true,
+    clear_volume_key_material: () => {},
+  };
+  const sandbox = {
+    location: new URL('http://localhost/assets/client-kernel.js'),
+    crypto: webcrypto,
+    WebAssembly,
+    TextEncoder,
+    TextDecoder,
+    Headers,
+    Request,
+    Response,
+    URL,
+    URLSearchParams,
+    AbortController,
+    Blob,
+    Uint8Array,
+    Int8Array,
+    ArrayBuffer,
+    DataView,
+    FinalizationRegistry,
+    BroadcastChannel: undefined,
+    console,
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    navigator: { onLine: true },
+    importScripts() {},
+    fetch: async (url, init) => await fetchImpl(String(url), init),
+    postMessage() {},
+    __vmDynamicImport: async spec => { throw new Error(`unexpected dynamic import: ${spec}`); },
+  };
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(instrumented, sandbox);
+  sandbox.__r4Test.setKernel(mockKernel);
+
+  // R3-H19: portal_cloud_api routes /api/volumes/* through `volumes` and /api/cloud/* through `cloud_control`.
+  const routes = [
+    ['GET', '/api/cloud/orgs', null, 'cloud_control'],
+    ['GET', '/api/volumes/vol-1/dek-requests?tenant=org-acme', null, 'volumes'],
+    ['POST', '/api/volumes/vol-1/dek-requests/dr-1/deny', '{}', 'volumes'],
+    ['POST', '/api/volumes/vol-1/dek-requests/dr-1/approve', '{}', 'volumes'],
+    ['GET', '/api/volumes/members-keys?volume=vol-1', null, 'volumes'],
+  ];
+  for (let i = 0; i < routes.length; i++) {
+    const [method, path, body, wantKind] = routes[i];
+    const res = await sandbox.__r4Test.invokePortalCloudApi(9100 + i, method, path, body, 1000);
+    assert.equal(res.http_status, 200, `R3-H19: expected 200 for ${method} ${path}, got ${JSON.stringify(res)}`);
+    assert.equal(mintedKinds[i].kind, wantKind, `R3-H19: ${method} ${path} must mint ${wantKind}`);
+    assert.equal(fetchTokens[i].token, `tok-${wantKind}-77`, `R3-H19: ${method} ${path} must send ${wantKind} token`);
+  }
+
+  // R3-H19: Concurrent /api/cloud/* + /api/volumes/* calls on same PID do not share stripped token!
+  mintedKinds.length = 0;
+  fetchTokens.length = 0;
+  const kindResolvers = new Map();
+  mintGate = kind => new Promise(resolve => { kindResolvers.set(kind, resolve); });
+  const concCloud = sandbox.__r4Test.invokePortalCloudApi(9201, 'GET', '/api/cloud/orgs', null, 1000);
+  const concVol = sandbox.__r4Test.invokePortalCloudApi(9202, 'GET', '/api/volumes/vol-1/dek-requests', null, 1000);
+  await Promise.resolve();
+  assert.deepEqual(mintedKinds.map(m => m.kind).sort(), ['cloud_control', 'volumes']);
+  kindResolvers.get('cloud_control')();
+  kindResolvers.get('volumes')();
+  await Promise.all([concCloud, concVol]);
+  mintGate = null;
+  const byUrl = new Map(fetchTokens.map(e => [e.url, e.token]));
+  assert.equal(byUrl.get('/api/cloud/orgs'), 'tok-cloud_control-77');
+  assert.equal(byUrl.get('/api/volumes/vol-1/dek-requests'), 'tok-volumes-77');
+
+  // R3-H20: Explicit conflicting or absent cloudImageRef fails closed (`not_bootable`) without cloud_sign_in!
+  const digA = 'a'.repeat(64);
+  const digB = 'b'.repeat(64);
+  const refA = `acme/app@sha256:${digA}`;
+  const refB = `acme/app@sha256:${digB}`;
+  let ctxImageRef = refB;
+  cloudState = { signed_in: false };
+  signInScopes.length = 0;
+  fetchImpl = async url => {
+    if (url === '/api/cloud/context') {
+      return new Response(JSON.stringify({
+        signed_in: true,
+        username: 'alice',
+        uid: 1000,
+        gid: 1000,
+        groups: [],
+        sysroots: [{
+          backing: 'oci',
+          org_slug: 'acme',
+          namespace_slug: 'default',
+          slug: 'app',
+          tenant: null,
+          volume_id: null,
+          image_ref: ctxImageRef,
+          catalog_id: null,
+        }],
+      }), { status: 200 });
+    }
+    return new Response('{}', { status: 404 });
+  };
+  const conflictRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    { cloudImageRef: refA },
+    null,
+  );
+  assert.equal(conflictRes.failure?.kind, 'not_bootable', 'R3-H20: conflicting explicit cloudImageRef must reject as not_bootable');
+  assert.match(conflictRes.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInScopes.length, 0, 'R3-H20: conflicting cloudImageRef must not call cloud_sign_in');
+
+  ctxImageRef = null;
+  const missingRefRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    { cloudImageRef: refA },
+    null,
+  );
+  assert.equal(missingRefRes.failure?.kind, 'not_bootable', 'R3-H20: explicit cloudImageRef with null sr.image_ref must reject as not_bootable');
+  assert.equal(signInScopes.length, 0);
+
+  // Matching explicit cloudImageRef succeeds and preserves refB.
+  ctxImageRef = refB;
+  const matchRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    { cloudImageRef: refB },
+    null,
+  );
+  assert.equal(matchRes.failure, undefined);
+  assert.equal(matchRes.cloudImageRef, refB);
+  assert.equal(signInScopes.length, 1);
+
+  // Absent cloudImageRef fills from /api/cloud/context.
+  const filledRes = await sandbox.__r4Test.prepareCloudForCmdline(
+    'root=oci:sr:acme:default:app ro',
+    {},
+    null,
+  );
+  assert.equal(filledRes.failure, undefined);
+  assert.equal(filledRes.cloudImageRef, refB);
+});

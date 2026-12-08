@@ -974,7 +974,7 @@ export function makePortalPublisherKeyId(cryptoApi = undefined) {
 
 /**
  * H17: Session-generation-scoped coalescer for `cloud_mint_portal_auth` bursts.
- * Keys in-flight promises and last-minted tokens by `${sessionGen}:${pid}:${expectedUid}`,
+ * Keys in-flight promises and last-minted tokens by `${sessionGen}:${kind}:${pid}:${expectedUid}`,
  * clears both maps on sign-out / revocation / account switch, and fences late completions
  * from prior generations so post-logout responses never poison fresh sessions.
  */
@@ -990,11 +990,19 @@ export function createPortalCloudMintCoalescer({ mintFn }) {
     return sessionGen;
   }
 
-  async function coalesce(pid, expectedUid, forceRefresh, failedToken, expectedGen = sessionGen) {
+  async function coalesce(
+    pid,
+    expectedUid,
+    forceRefresh,
+    failedToken,
+    expectedGen = sessionGen,
+    kind = 'cloud_control',
+  ) {
     if (expectedGen !== sessionGen) {
       return { ok: false, status: 409, error: 'cloud_session_changed' };
     }
-    const key = `${expectedGen}:${pid}:${expectedUid ?? ''}`;
+    const mintKind = typeof kind === 'string' && kind ? kind : 'cloud_control';
+    const key = `${expectedGen}:${mintKind}:${pid}:${expectedUid ?? ''}`;
     while (inFlight.has(key)) {
       const res = await inFlight.get(key);
       if (expectedGen !== sessionGen) {
@@ -1018,6 +1026,7 @@ export function createPortalCloudMintCoalescer({ mintFn }) {
         pid,
         expectedUid,
         forceRefresh: effectiveForce,
+        kind: mintKind,
       });
       if (expectedGen !== sessionGen) {
         lastMintedToken.delete(key);
@@ -4944,8 +4953,10 @@ export function createVaultHost(options = {}) {
       const api = getCryptoApi();
       const startEpoch = custodyEpoch;
       const startLockEpoch = lockEpoch;
+      // Phase 3 R3-H19: DEK-request listing, granter members-keys, and approval commit all hit
+      // `/api/volumes/*`, which require an unstripped `volumes` scope credential (`ServiceMintKind::Volumes`).
       const authCtx = await resolveScopedAuthHeaders({
-        kind: 'cloud_control',
+        kind: 'volumes',
         internalCtx,
         volumeId,
         tenant,

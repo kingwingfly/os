@@ -1360,9 +1360,17 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
           if (resolvedCatalogId !== null && srCat !== null && resolvedCatalogId !== srCat) {
             throw new Error('OCI catalog ID conflicts with the selected sysroot.');
           }
+          // Phase 3 R3-H20: Never overwrite an explicitly requested `cloudImageRef` with a
+          // different (or missing) `/api/cloud/context` sysroot `image_ref`.
+          if (resolvedImageRef !== null && srImg !== null && resolvedImageRef !== srImg) {
+            return { failure: { kind: 'not_bootable', message: 'OCI image reference conflicts with the selected sysroot.' } };
+          }
+          if (resolvedImageRef !== null && srImg === null) {
+            return { failure: { kind: 'not_bootable', message: 'OCI image reference is not present on the selected sysroot.' } };
+          }
           volume = bootVolumeOptions(target, srVol, srTenant);
-          resolvedImageRef = srImg ?? resolvedImageRef;
-          resolvedCatalogId = srCat ?? resolvedCatalogId;
+          resolvedImageRef = resolvedImageRef ?? srImg;
+          resolvedCatalogId = resolvedCatalogId ?? srCat;
         } else {
           bootVolumeOptions(target, sr.volume_id, sr.tenant);
         }
@@ -2118,6 +2126,18 @@ function boot(bootOverride = null) {
             ? effectiveOverride.cloudEspExpectedPublicRoot.trim().toLowerCase()
             : (cachedCloudEsp?.expectedPublicRoot ?? null);
           const cloudEspExpectedPublicRoot = rawEspRoot && /^[a-f0-9]{96}$/.test(rawEspRoot) ? rawEspRoot : null;
+          const explicitImageRef = !replacedRoot
+            && typeof effectiveOverride.cloudImageRef === 'string'
+            && effectiveOverride.cloudImageRef.trim()
+            ? effectiveOverride.cloudImageRef.trim()
+            : null;
+          const explicitCatalogId = !replacedRoot
+            && typeof effectiveOverride.cloudCatalogId === 'string'
+            && effectiveOverride.cloudCatalogId.trim()
+            ? effectiveOverride.cloudCatalogId.trim()
+            : null;
+          const effectiveImageRef = explicitImageRef ?? cloudMeta.cloudImageRef ?? null;
+          const effectiveCatalogId = explicitCatalogId ?? cloudMeta.cloudCatalogId ?? null;
           const attemptOpts = {
             ...(bootOptsCached ?? {}),
             ...(effectiveOverride.bootEntry ? { bootEntry: effectiveOverride.bootEntry } : {}),
@@ -2128,12 +2148,8 @@ function boot(bootOverride = null) {
             ...(cloudEspTenant ? { cloudEspTenant } : {}),
             ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
             ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
-            ...(cloudMeta.cloudImageRef
-              ? { cloudImageRef: cloudMeta.cloudImageRef }
-              : (typeof effectiveOverride.cloudImageRef === 'string' && effectiveOverride.cloudImageRef ? { cloudImageRef: effectiveOverride.cloudImageRef } : {})),
-            ...(cloudMeta.cloudCatalogId
-              ? { cloudCatalogId: cloudMeta.cloudCatalogId }
-              : (typeof effectiveOverride.cloudCatalogId === 'string' && effectiveOverride.cloudCatalogId ? { cloudCatalogId: effectiveOverride.cloudCatalogId } : {})),
+            ...(effectiveImageRef ? { cloudImageRef: effectiveImageRef } : {}),
+            ...(effectiveCatalogId ? { cloudCatalogId: effectiveCatalogId } : {}),
           };
 
           const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
@@ -2822,9 +2838,9 @@ const ACCOUNT_LOCAL_ONLY_ACTIONS = new Set(['status', 'switch_local_user', 'open
 // freshly minted credentials mid-flight, while clearing and fencing caches across sign-out,
 // account changes, and token revocation.
 const portalCloudMint = createPortalCloudMintCoalescer({
-  mintFn: async ({ pid, expectedUid, forceRefresh }) => {
+  mintFn: async ({ pid, expectedUid, forceRefresh, kind = 'cloud_control' }) => {
     const raw = await kernel.cloud_mint_portal_auth(
-      'cloud_control',
+      kind,
       pid >>> 0,
       expectedUid !== null ? expectedUid >>> 0 : undefined,
       undefined,
@@ -2850,8 +2866,9 @@ async function coalescePortalCloudMint(
   forceRefresh,
   failedToken,
   expectedGen = portalCloudMint.getSessionGen(),
+  kind = 'cloud_control',
 ) {
-  return await portalCloudMint.coalesce(pid, expectedUid, forceRefresh, failedToken, expectedGen);
+  return await portalCloudMint.coalesce(pid, expectedUid, forceRefresh, failedToken, expectedGen, kind);
 }
 function accountActionRequiresCloudAccess(action) {
   const name = action?.action;
@@ -5139,6 +5156,8 @@ async function dispatch(message, host, tab, internal = false) {
       const enc = new TextEncoder();
       const qIdx = path.indexOf('?');
       const pathname = qIdx >= 0 ? path.slice(0, qIdx) : path;
+      const isVolumePortalPath = pathname === '/api/volumes/members-keys'
+        || /^\/api\/volumes\/[A-Za-z0-9._-]{1,128}\/dek-requests(?:\/[A-Za-z0-9._-]{1,128}(?:\/(?:approve|deny))?)?$/.test(pathname);
       const pathOk = typeof path === 'string'
         && path.startsWith('/')
         && enc.encode(path).length <= MAX_PATH_BYTES
@@ -5149,9 +5168,10 @@ async function dispatch(message, host, tab, internal = false) {
         && (
           pathname === '/api/cloud'
           || pathname.startsWith('/api/cloud/')
-          || pathname === '/api/volumes/members-keys'
-          || /^\/api\/volumes\/[A-Za-z0-9._-]{1,128}\/dek-requests(?:\/[A-Za-z0-9._-]{1,128}(?:\/(?:approve|deny))?)?$/.test(pathname)
+          || isVolumePortalPath
         );
+      // Phase 3 R3-H19: `/api/volumes/*` portal routes require unstripped `ServiceMintKind::Volumes`.
+      const mintKind = isVolumePortalPath ? 'volumes' : 'cloud_control';
       if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || !pathOk) {
         return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid Cloud API method or path.' }) };
       }
@@ -5218,6 +5238,7 @@ async function dispatch(message, host, tab, internal = false) {
             attempt > 0,
             failedToken,
             startCloudGen,
+            mintKind,
           );
           // H17: Re-verify live portal, cloudAccess, and session generation AFTER awaiting mint
           // and immediately BEFORE dispatching `fetch`.

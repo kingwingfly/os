@@ -4847,21 +4847,42 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
         baseResult = invalid('Trust bundle SHA-384 does not match pinned OS_IMAGE_TRUST_SHA384.');
       } else {
         const trust = parseStrictUniqueJson(options.trustJson);
+        const isValidRotationEntry = r => Boolean(
+          r && typeof r === 'object' && !Array.isArray(r)
+          && typeof r.payload_b64 === 'string' && r.payload_b64.length > 0
+          && r.signature && typeof r.signature === 'object' && !Array.isArray(r.signature),
+        );
         const badRevokedKeys = options.revokedKeys !== undefined && (
           !Array.isArray(options.revokedKeys)
           || !options.revokedKeys.every(k => typeof k === 'string' && PQC_HEX96_RE.test(k))
         );
+        const badRevokedDelegations = options.revokedDelegations !== undefined && (
+          !Array.isArray(options.revokedDelegations)
+          || !options.revokedDelegations.every(id => typeof id === 'string' && id.length > 0 && id.length <= 128)
+        );
+        const badRotations = options.rotations !== undefined && (
+          !Array.isArray(options.rotations)
+          || !options.rotations.every(isValidRotationEntry)
+        );
         const hasActiveTrustSha = options.trustSha384 !== undefined && options.trustSha384 !== null;
-        const badActiveTrustSha = hasActiveTrustSha && !PQC_HEX96_RE.test(String(options.trustSha384));
+        const badActiveTrustSha = hasActiveTrustSha && (typeof options.trustSha384 !== 'string' || !PQC_HEX96_RE.test(options.trustSha384));
         const hasActiveTrustEpoch = options.trustEpoch !== undefined && options.trustEpoch !== null;
         const badActiveTrustEpoch = hasActiveTrustEpoch && (!Number.isSafeInteger(options.trustEpoch) || options.trustEpoch < 1);
         const hasAnchorSha = options.anchorTrustSha384 !== undefined && options.anchorTrustSha384 !== null;
-        const badAnchorSha = hasAnchorSha && !PQC_HEX96_RE.test(String(options.anchorTrustSha384));
+        const badAnchorSha = hasAnchorSha && (typeof options.anchorTrustSha384 !== 'string' || !PQC_HEX96_RE.test(options.anchorTrustSha384));
         const hasServerPinSha = options.serverPinnedTrustSha384 !== undefined && options.serverPinnedTrustSha384 !== null;
-        const badServerPinSha = hasServerPinSha && !PQC_HEX96_RE.test(String(options.serverPinnedTrustSha384));
+        const badServerPinSha = hasServerPinSha && (typeof options.serverPinnedTrustSha384 !== 'string' || !PQC_HEX96_RE.test(options.serverPinnedTrustSha384));
         if (!trust || trust.format !== 'os.trust' || trust.version !== CATALOG_DDI_V4_VERSION || !Number.isSafeInteger(trust.epoch) || trust.epoch < 1) {
           baseResult = invalid('Pinned trust bundle is not a valid os.trust v4 document.');
-        } else if (badRevokedKeys || badActiveTrustSha || badActiveTrustEpoch || badAnchorSha || badServerPinSha) {
+        } else if (
+          badRevokedKeys
+          || badRevokedDelegations
+          || badRotations
+          || badActiveTrustSha
+          || badActiveTrustEpoch
+          || badAnchorSha
+          || badServerPinSha
+        ) {
           baseResult = invalid('Malformed remote cold-root active trust snapshot fields.');
         } else if (
           options.requireRemoteRevocations === true
@@ -4869,9 +4890,14 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
             || !Array.isArray(options.revokedDelegations)
             || !Number.isSafeInteger(options.minDelegationRevocationSeq)
             || options.minDelegationRevocationSeq < 0
-            || (options.revokedKeys !== undefined && !Array.isArray(options.revokedKeys)))
+            || !Array.isArray(options.revokedKeys)
+            || !hasActiveTrustSha
+            || !hasActiveTrustEpoch
+            || !Array.isArray(options.rotations)
+            || !hasAnchorSha
+            || !hasServerPinSha)
         ) {
-          baseResult = unpinned('Missing fresh remote cold-root delegation revocation snapshot.');
+          baseResult = unpinned('Missing complete remote cold-root active trust and delegation revocation snapshot.');
         } else {
           // Phase 3 R3 H17: Verify active `trustSha384` / `trustEpoch` continuity against local
           // anchored trust bundle (stepping strictly via dual-signed `os.trust.rotation.v3` chain
@@ -4886,6 +4912,35 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
             if (pqcCtEqualAscii(actualTrustSha, options.trustSha384)) {
               if (hasActiveTrustEpoch && trust.epoch !== options.trustEpoch) {
                 trustContinuityErr = 'Server trust_epoch disagrees with local authenticated trust bundle.';
+              } else if (
+                hasServerPinSha
+                && (!Array.isArray(options.rotations) || options.rotations.length === 0)
+                && !pqcCtEqualAscii(options.trustSha384, options.serverPinnedTrustSha384)
+              ) {
+                trustContinuityErr = 'Server pinned_trust_sha384 disagrees with unrotated active trust_sha384.';
+              } else if (Array.isArray(options.rotations) && options.rotations.length > 0) {
+                try {
+                  const dec = new TextDecoder('utf-8', { fatal: true });
+                  const last = options.rotations[options.rotations.length - 1];
+                  const lastPayload = parseStrictUniqueJson(dec.decode(decodeBase64Url(last.payload_b64)));
+                  if (
+                    !lastPayload || typeof lastPayload !== 'object' || Array.isArray(lastPayload)
+                    || lastPayload.format !== 'os.trust.rotation' || lastPayload.version !== 3
+                    || !Number.isSafeInteger(lastPayload.epoch) || lastPayload.epoch < 2
+                    || lastPayload.epoch !== trust.epoch
+                    || typeof lastPayload.previous_trust_sha384 !== 'string' || !PQC_HEX96_RE.test(lastPayload.previous_trust_sha384)
+                    || typeof lastPayload.trust_b64 !== 'string' || !lastPayload.trust_b64
+                  ) {
+                    throw new Error('Server trust rotation chain tip disagrees with active trust_sha384.');
+                  }
+                  const tipSha = await sha384Hex(decodeBase64Url(lastPayload.trust_b64), api);
+                  if (!pqcCtEqualAscii(tipSha, options.trustSha384)) {
+                    throw new Error('Server trust rotation chain tip disagrees with active trust_sha384.');
+                  }
+                  acceptedTrustShas.add(options.trustSha384);
+                } catch (err) {
+                  trustContinuityErr = `Active trust rotation verification failed: ${String(err?.message ?? err)}`;
+                }
               } else {
                 acceptedTrustShas.add(options.trustSha384);
               }

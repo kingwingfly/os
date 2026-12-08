@@ -7147,6 +7147,104 @@ test('Phase 3 R2 H13/H14/H15/H16: strict outer-vs-manifest parity, scope_org_id 
       'invalid',
       'R2-H17: rotated bundle revoking delegate key must reject even if revokedKeys option omitted',
     );
+
+    // R3-H21: Under requireRemoteRevocations=true, fail closed on ANY incomplete remote snapshot!
+    const completeEpoch1Snapshot = {
+      requireRemoteRevocations: true,
+      trustJson: trustWithEmbedded,
+      pinnedTrustSha384: shaEmbedded,
+      delegations: [],
+      revokedDelegations: [],
+      minDelegationRevocationSeq: 0,
+      revokedKeys: [],
+      trustSha384: shaEmbedded,
+      trustEpoch: 1,
+      rotations: [],
+      anchorTrustSha384: shaEmbedded,
+      serverPinnedTrustSha384: shaEmbedded,
+      nowSec: 1760000000,
+      pqcVerify: verifyMod,
+      crypto: webcrypto,
+    };
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, completeEpoch1Snapshot)).status,
+      'verified',
+      'R3-H21: complete epoch-1 snapshot with requireRemoteRevocations=true must verify',
+    );
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        ...completeEpoch1Snapshot,
+        trustSha384: rotatedShaOk,
+        trustEpoch: 2,
+        rotations: [rotEntryOk],
+      })).status,
+      'verified',
+      'R3-H21: complete rotated epoch-2 snapshot with requireRemoteRevocations=true must verify',
+    );
+    // Legacy snapshot omitting active-trust fields must fail closed even with embedded epoch-1 delegate!
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        requireRemoteRevocations: true,
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        delegations: [],
+        revokedDelegations: [],
+        minDelegationRevocationSeq: 0,
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'unpinned',
+      'R3-H21: legacy partial snapshot omitting trustSha384/trustEpoch/revokedKeys must fail closed',
+    );
+    for (const field of [
+      'delegations',
+      'revokedDelegations',
+      'minDelegationRevocationSeq',
+      'revokedKeys',
+      'trustSha384',
+      'trustEpoch',
+      'rotations',
+      'anchorTrustSha384',
+      'serverPinnedTrustSha384',
+    ]) {
+      const partial = { ...completeEpoch1Snapshot };
+      delete partial[field];
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(offItem, partial)).status,
+        'unpinned',
+        `R3-H21: omitting '${field}' under requireRemoteRevocations=true must fail closed`,
+      );
+    }
+    for (const [label, override] of [
+      ['null revokedKeys', { revokedKeys: null }],
+      ['empty revokedDelegations entry', { revokedDelegations: [''] }],
+      ['malformed rotation entry', { rotations: [{}] }],
+      ['mismatched unrotated serverPinnedTrustSha384', { serverPinnedTrustSha384: 'f'.repeat(96) }],
+      ['unrotated mismatched rotation tip', {
+        serverPinnedTrustSha384: 'f'.repeat(96),
+        rotations: [rotEntryOk],
+      }],
+      ['unrotated forged epoch-1 rotation tip', {
+        serverPinnedTrustSha384: 'f'.repeat(96),
+        rotations: [{
+          payload_b64: Buffer.from(JSON.stringify({
+            format: 'os.trust.rotation',
+            version: 3,
+            epoch: 1,
+            previous_trust_sha384: '0'.repeat(96),
+            trust_b64: Buffer.from(trustWithEmbedded, 'utf8').toString('base64url'),
+          }), 'utf8').toString('base64url'),
+          signature: rotEntryOk.signature,
+        }],
+      }],
+    ]) {
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(offItem, { ...completeEpoch1Snapshot, ...override })).status,
+        'invalid',
+        `R3-H21: ${label} must fail closed as invalid`,
+      );
+    }
   } finally {
     orgBundle.fill(0);
     coldBundle.fill(0);
