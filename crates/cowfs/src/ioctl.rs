@@ -1293,10 +1293,17 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 bytes: &raw,
                 expected_diff_id: req.expected_diff_id.as_deref(),
             }];
+            let is_remote = self.durability == Durability::FencedCommit
+                || self.writer_model == WriterModel::Fenced;
+            let cfg = if is_remote {
+                CowFsConfig::remote(Rc::clone(&self.clock))
+                    .with_arena(cowtree::ArenaConfig::fixed_32mib())
+            } else {
+                CowFsConfig::local_browser(Rc::clone(&self.clock))
+            };
             let report = if target_vol == self.volume
                 && let Some(fs) = &self.mounted
             {
-                let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
                 crate::oci_tar::import_oci_tar_layers_into_mounted(
                     fs,
                     &layers,
@@ -1305,31 +1312,30 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     cfg,
                 )
                 .await?
+            } else if let Some((head, packs)) = self.head_store.scoped_stores(&target_vol) {
+                import_oci_tar_layers(
+                    head,
+                    Rc::new(packs),
+                    target_vol,
+                    &layers,
+                    &opts,
+                    req.snapshot_name.as_deref(),
+                    cfg,
+                )
+                .await?
+            } else if is_remote {
+                return Err(Errno::EOPNOTSUPP);
             } else {
-                let cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
-                if let Some((head, packs)) = self.head_store.scoped_stores(&target_vol) {
-                    import_oci_tar_layers(
-                        head,
-                        Rc::new(packs),
-                        target_vol,
-                        &layers,
-                        &opts,
-                        req.snapshot_name.as_deref(),
-                        cfg,
-                    )
-                    .await?
-                } else {
-                    import_oci_tar_layers(
-                        Rc::clone(&self.head_store),
-                        Rc::clone(&self.pack_store),
-                        target_vol,
-                        &layers,
-                        &opts,
-                        req.snapshot_name.as_deref(),
-                        cfg,
-                    )
-                    .await?
-                }
+                import_oci_tar_layers(
+                    Rc::clone(&self.head_store),
+                    Rc::clone(&self.pack_store),
+                    target_vol,
+                    &layers,
+                    &opts,
+                    req.snapshot_name.as_deref(),
+                    cfg,
+                )
+                .await?
             };
             Ok(CowfsOciImportResp {
                 volume: report.volume,

@@ -29,6 +29,7 @@ use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Cursor, Read, Write};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use vfs::{Cred, Filesystem, Result};
 
 /// Symlink confinement policy for OCI tar layer import.
@@ -567,6 +568,17 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
     opts: &OciTarImportOptions,
     snapshot_name: Option<&str>,
 ) -> Result<OciImportReport> {
+    import_oci_tar_layers_into_cowfs_head(fs, layers, opts, snapshot_name)
+        .await
+        .map(|(_, report)| report)
+}
+
+async fn import_oci_tar_layers_into_cowfs_head<H: HeadStore + 'static, P: PackStore + 'static>(
+    fs: &CowFs<H, P>,
+    layers: &[OciTarLayerInput<'_>],
+    opts: &OciTarImportOptions,
+    snapshot_name: Option<&str>,
+) -> Result<(cowtree::VolumeHead, OciImportReport)> {
     if fs.is_read_only() {
         return Err(Errno::EROFS);
     }
@@ -882,13 +894,16 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
 
     let hs = fs.head_store_rc();
     let ps = fs.pack_store_rc();
-    let report = crate::fsck::verify_volume_strict(&*hs, &*ps, fs.volume_id()).await?;
-    if !report.ok {
+    // R7-H22 (#134): Pin and verify the exact committed `head` rather than re-reading the volume
+    // head by mutable name.
+    let (verified_head, report) =
+        crate::fsck::verify_view(&*hs, &*ps, fs.volume_id(), None, Some(&head)).await?;
+    if verified_head.root != head.root || !report.ok {
         return Err(Errno::EIO);
     }
 
-    Ok(OciImportReport {
-        volume: head.volume.0,
+    let report = OciImportReport {
+        volume: head.volume.0.clone(),
         // Canonical `os-cowfs` cowtree Merkle root head SHA-384 (`#134` B2).
         // Distinct from an `os.release` `Kind::RootTemplate` `Image` JSON manifest SHA-384.
         root: digest_to_hex(&head.root),
@@ -897,24 +912,95 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
         diff_ids,
         entries_imported: total_entries as u64,
         uncompressed_bytes: total_uncompressed,
-    })
+    };
+    Ok((head, report))
 }
 
-fn make_staging_volume_id(volume: &VolumeId, now: Timespec, salt: usize) -> VolumeId {
-    let mut seed = Vec::with_capacity(volume.0.len() + 32);
+static NEXT_STAGE_VOLUME_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn make_staging_volume_id_with_nonce(
+    volume: &VolumeId,
+    now: Timespec,
+    salt: usize,
+    seq: u64,
+    nonce: &[u8; 32],
+) -> VolumeId {
+    let mut seed = Vec::with_capacity(volume.0.len() + 72);
     seed.extend_from_slice(b"oci-tar-stage:");
     seed.extend_from_slice(volume.0.as_bytes());
     seed.extend_from_slice(&now.sec.to_be_bytes());
     seed.extend_from_slice(&now.nsec.to_be_bytes());
     seed.extend_from_slice(&(salt as u64).to_be_bytes());
+    seed.extend_from_slice(&seq.to_be_bytes());
+    seed.extend_from_slice(nonce);
     let h = cowtree::sha384(&seed);
-    VolumeId(format!("oci-stage-{}", &digest_to_hex(&h)[..16]))
+    VolumeId(format!("oci-stage-{}", &digest_to_hex(&h)[..32]))
+}
+
+async fn open_and_import_stage<H: HeadStore + 'static, P: PackStore + 'static>(
+    stage_hs: Rc<H>,
+    stage_ps: Rc<P>,
+    stage_vol: &VolumeId,
+    layers: &[OciTarLayerInput<'_>],
+    opts: &OciTarImportOptions,
+    stage_config: CowFsConfig,
+) -> Result<(cowtree::VolumeHead, OciImportReport)> {
+    let stage_fs = match CowFs::open(
+        Rc::clone(&stage_hs),
+        stage_ps,
+        stage_vol.clone(),
+        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+        stage_config,
+    )
+    .await
+    {
+        Ok(fs) => fs,
+        Err(e) => {
+            let _ = stage_hs.delete_volume(stage_vol).await;
+            return Err(e);
+        }
+    };
+
+    let res = import_oci_tar_layers_into_cowfs_head(&stage_fs, layers, opts, None).await;
+    match res {
+        Ok((stage_head, report)) => {
+            // R6-H16 / R7-H22 (#134): Verify expected Merkle root strictly against the live open
+            // exclusive staging writer's committed head BEFORE closing/releasing the lease — never
+            // re-read `stage_vol` by mutable name after `close_clean()`.
+            if stage_fs.current_head().root != stage_head.root {
+                let _ = stage_fs.abort_close().await;
+                let _ = stage_hs.delete_volume(stage_vol).await;
+                return Err(Errno::ESTALE);
+            }
+            if let Some(expected_root) = opts.expected_root_digest
+                && stage_head.root != expected_root
+            {
+                let _ = stage_fs.abort_close().await;
+                let _ = stage_hs.delete_volume(stage_vol).await;
+                return Err(Errno::ESTALE);
+            }
+            if let Err(e) = stage_fs.close_clean().await {
+                let _ = stage_hs.delete_volume(stage_vol).await;
+                return Err(e);
+            }
+            if stage_fs.current_head().root != stage_head.root {
+                let _ = stage_hs.delete_volume(stage_vol).await;
+                return Err(Errno::ESTALE);
+            }
+            Ok((stage_head, report))
+        }
+        Err(e) => {
+            let _ = stage_fs.abort_close().await;
+            let _ = stage_hs.delete_volume(stage_vol).await;
+            Err(e)
+        }
+    }
 }
 
 /// Stage OCI tar layers into an isolated temporary volume (forked from `base_volume` if present),
-/// verifying all DiffIDs, symlink confinement, and `fsck` strictly before returning the verified
-/// root digest. On ANY failure, the staging volume is aborted and deleted so the target volume
-/// stays completely untouched.
+/// verifying all DiffIDs, symlink confinement, exact `fsck`, and optional `expected_root_digest`
+/// while still holding the exclusive staging writer lease strictly before closing it. On ANY
+/// failure, the staging volume is aborted and deleted so the target volume stays untouched.
 #[allow(clippy::too_many_arguments)]
 async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
     head_store: &Rc<H>,
@@ -924,7 +1010,8 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
     layers: &[OciTarLayerInput<'_>],
     opts: &OciTarImportOptions,
     config: CowFsConfig,
-) -> Result<(VolumeId, cowtree::Digest, OciImportReport)> {
+    require_scoped: bool,
+) -> Result<(VolumeId, Rc<H>, cowtree::VolumeHead, OciImportReport)> {
     let real_now = (config.clock)();
     let stage_now = opts
         .stage_timestamp_secs
@@ -934,16 +1021,37 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
     if opts.stage_timestamp_secs.is_some() {
         stage_config.clock = Rc::new(move || stage_now);
     }
-    let mut stage_vol = make_staging_volume_id(base_volume, real_now, 0);
+    // R7-H22 (#134): Mix a monotonic counter and platform CSPRNG bytes so staging volume names
+    // stay unpredictable even under fixed `stage_timestamp_secs` or a deterministic clock.
+    let seq = NEXT_STAGE_VOLUME_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nonce = cowtree::generate_pack_salt()?;
+    let mut chosen: Option<(VolumeId, Option<cowtree::store::ScopedStores<H>>)> = None;
     for attempt in 0..8usize {
-        let candidate = make_staging_volume_id(base_volume, real_now, attempt);
-        if head_store.read_head(&candidate).await.is_err() {
-            stage_vol = candidate;
-            break;
+        let candidate =
+            make_staging_volume_id_with_nonce(base_volume, real_now, attempt, seq, &nonce);
+        // R7-H23 (#134): Open remote staging volumes through fresh isolated `scoped_stores` bound
+        // to `candidate` so staging/dry-run never overwrites the live mount's `volume` or `writer`
+        // lease; fail closed if a fenced/remote mount cannot supply `scoped_stores`.
+        let scoped = head_store.scoped_stores(&candidate);
+        if require_scoped && scoped.is_none() {
+            return Err(Errno::EOPNOTSUPP);
+        }
+        let probe_hs: &H = scoped.as_ref().map_or(&**head_store, |(h, _)| &**h);
+        match probe_hs.read_head(&candidate).await {
+            Err(Errno::ENOENT) => {
+                chosen = Some((candidate, scoped));
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) => return Err(e),
         }
     }
+    let (stage_vol, scoped_stage) = chosen.ok_or(Errno::EEXIST)?;
+    let cleanup_hs: Rc<H> = scoped_stage
+        .as_ref()
+        .map_or_else(|| Rc::clone(head_store), |(h, _)| Rc::clone(h));
     if let Some(root) = base_root {
-        head_store
+        cleanup_hs
             .fork_volume(&cowtree::ForkRequest {
                 source_volume: base_volume.clone(),
                 source_snapshot: None,
@@ -954,15 +1062,15 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
             })
             .await?;
     } else {
-        if let Some(v) = head_store.format_version().await?
+        if let Some(v) = cleanup_hs.format_version().await?
             && v != cowtree::COWFS_FORMAT_VERSION
         {
             return Err(Errno::EPROTONOSUPPORT);
         }
         // R6-H16 (#134): Hash the logical target `base_volume` (not the ephemeral `stage_vol`
-        // name derived from wall clock + collision `attempt`) into `RootObject.volume_uuid` and
-        // apply `stage_now` so repeated fresh imports with the same archive + target volume +
-        // fixed timestamp produce the exact identical `root_sha384`.
+        // name derived from wall clock + collision `attempt` + CSPRNG nonce) into
+        // `RootObject.volume_uuid` and apply `stage_now` so repeated fresh imports with the same
+        // archive + target volume + fixed timestamp produce the exact identical `root_sha384`.
         let (mut init_head, init_nodes) = CowFs::<H, P>::build_initial_volume_nodes(
             base_volume.clone(),
             0,
@@ -972,56 +1080,34 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
         )?;
         init_head.volume = stage_vol.clone();
         init_head.updated_at = real_now;
-        head_store.create_volume(&init_head, &init_nodes).await?;
+        cleanup_hs.create_volume(&init_head, &init_nodes).await?;
     }
 
-    let stage_fs = match CowFs::open(
-        Rc::clone(head_store),
-        Rc::clone(pack_store),
-        stage_vol.clone(),
-        CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-        stage_config,
-    )
-    .await
-    {
-        Ok(fs) => fs,
-        Err(e) => {
-            let _ = head_store.delete_volume(&stage_vol).await;
-            return Err(e);
+    let (stage_head, report) = match scoped_stage {
+        Some((scoped_hs, scoped_ps)) => {
+            open_and_import_stage(
+                scoped_hs,
+                Rc::new(scoped_ps),
+                &stage_vol,
+                layers,
+                opts,
+                stage_config,
+            )
+            .await?
+        }
+        None => {
+            open_and_import_stage(
+                Rc::clone(head_store),
+                Rc::clone(pack_store),
+                &stage_vol,
+                layers,
+                opts,
+                stage_config,
+            )
+            .await?
         }
     };
-
-    let res = import_oci_tar_layers_into_cowfs(&stage_fs, layers, opts, None).await;
-    match res {
-        Ok(report) => {
-            if let Err(e) = stage_fs.close_clean().await {
-                let _ = head_store.delete_volume(&stage_vol).await;
-                return Err(e);
-            }
-            let stage_head = match head_store.read_head(&stage_vol).await {
-                Ok(h) => h,
-                Err(e) => {
-                    let _ = head_store.delete_volume(&stage_vol).await;
-                    return Err(e);
-                }
-            };
-            // R6-H16 (#134): Verify expected Merkle root strictly BEFORE returning the staging
-            // root to `adopt_verified_root` or `commit_received_root`, deleting the staging volume
-            // and leaving the target volume completely untouched on mismatch.
-            if let Some(expected_root) = opts.expected_root_digest
-                && stage_head.root != expected_root
-            {
-                let _ = head_store.delete_volume(&stage_vol).await;
-                return Err(Errno::ESTALE);
-            }
-            Ok((stage_vol, stage_head.root, report))
-        }
-        Err(e) => {
-            let _ = stage_fs.abort_close().await;
-            let _ = head_store.delete_volume(&stage_vol).await;
-            Err(e)
-        }
-    }
+    Ok((stage_vol, cleanup_hs, stage_head, report))
 }
 
 /// Atomically import OCI tar layers into an already-mounted RW [`CowFs`] by staging in an
@@ -1037,13 +1123,22 @@ pub async fn import_oci_tar_layers_into_mounted<H: HeadStore + 'static, P: PackS
     if fs.is_read_only() {
         return Err(Errno::EROFS);
     }
-    if !opts.dry_run {
+    // R7-H21 (#134): Guarded imports (`expected_root_digest.is_some()`) MUST NOT call
+    // `commit_tx_group()` on a dirty target mount before staging and verifying the digest;
+    // require a clean base so preview and promotion match and rejected (`ESTALE`) imports never
+    // advance the target root or epoch.
+    if opts.expected_root_digest.is_some() {
+        if fs.has_dirty_overlay() {
+            return Err(Errno::ESTALE);
+        }
+    } else if !opts.dry_run && fs.has_dirty_overlay() {
         fs.commit_tx_group().await?;
     }
     let head_store = fs.head_store_rc();
     let pack_store = fs.pack_store_rc();
     let base_head = fs.current_head();
-    let (stage_vol, stage_root, mut report) = stage_oci_tar_layers(
+    let require_scoped = fs.is_fenced_remote();
+    let (stage_vol, stage_cleanup_hs, stage_head, mut report) = stage_oci_tar_layers(
         &head_store,
         &pack_store,
         fs.volume_id(),
@@ -1051,20 +1146,21 @@ pub async fn import_oci_tar_layers_into_mounted<H: HeadStore + 'static, P: PackS
         layers,
         opts,
         config,
+        require_scoped,
     )
     .await?;
     if opts.dry_run {
-        let _ = head_store.delete_volume(&stage_vol).await;
+        let _ = stage_cleanup_hs.delete_volume(&stage_vol).await;
         report.volume = base_head.volume.0;
-        report.root = digest_to_hex(&stage_root);
+        report.root = digest_to_hex(&stage_head.root);
         report.epoch = base_head.epoch;
         report.snapshot = None;
         return Ok(report);
     }
     let adopt_res = fs
-        .adopt_verified_root(&base_head, stage_root, snapshot_name)
+        .adopt_verified_root(&base_head, stage_head.root, snapshot_name)
         .await;
-    let _ = head_store.delete_volume(&stage_vol).await;
+    let _ = stage_cleanup_hs.delete_volume(&stage_vol).await;
     let head = adopt_res?;
     report.volume = head.volume.0;
     report.root = digest_to_hex(&head.root);
@@ -1091,7 +1187,9 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
         Err(e) => return Err(e),
     };
     let now = (config.clock)();
-    let (stage_vol, stage_root, mut report) = stage_oci_tar_layers(
+    let require_scoped = config.capabilities.writer_model == abi::contract::WriterModel::Fenced
+        || config.capabilities.durability == abi::contract::Durability::FencedCommit;
+    let (stage_vol, stage_cleanup_hs, stage_head, mut report) = stage_oci_tar_layers(
         &head_store,
         &pack_store,
         &volume,
@@ -1099,10 +1197,12 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
         layers,
         opts,
         config,
+        require_scoped,
     )
     .await?;
+    let stage_root = stage_head.root;
     if opts.dry_run {
-        let _ = head_store.delete_volume(&stage_vol).await;
+        let _ = stage_cleanup_hs.delete_volume(&stage_vol).await;
         report.volume = volume.0;
         report.root = digest_to_hex(&stage_root);
         report.epoch = existing_head.as_ref().map_or(0, |h| h.epoch);
@@ -1161,7 +1261,7 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
     }
     .await;
 
-    let _ = head_store.delete_volume(&stage_vol).await;
+    let _ = stage_cleanup_hs.delete_volume(&stage_vol).await;
     let head = publish_res?;
     report.volume = head.volume.0;
     report.root = digest_to_hex(&head.root);
@@ -2906,8 +3006,15 @@ mod tests {
 
             let hs_2 = Rc::new(MemoryHeadStore::new());
             let ps_2 = Rc::new(MemoryPackStore::new());
-            // Force staging collision on attempt = 0 to prove attempt salt does not perturb root.
-            let colliding = make_staging_volume_id(&target_vol, (clock_b)(), 0);
+            // Force staging name with an independent nonce to verify unpredictable staging names
+            // never perturb the deterministic root digest (which hashes logical `target_vol`).
+            let colliding = make_staging_volume_id_with_nonce(
+                &target_vol,
+                (clock_b)(),
+                0,
+                0,
+                &[0x11; 32],
+            );
             CowFs::format_volume(&*hs_2, &*ps_2, colliding, 0, 0, 0o755, (clock_b)())
                 .await
                 .unwrap();
@@ -3034,6 +3141,551 @@ mod tests {
             assert_eq!(ok_mounted.root, dry_v2.root);
             assert_eq!(mounted.current_head().root, v2_dig);
             assert!(hs_1.get_snapshot(&target_vol, "v2-ok").await.is_ok());
+            mounted.close_clean().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn r7_h21_mounted_import_never_commits_dirty_target_on_estale() {
+        let mut b = tar::Builder::new(Vec::new());
+        append_file(&mut b, "etc/release", 0o644, b"v2-guarded\n");
+        let archive = b.into_inner().unwrap();
+
+        let fixed_ts = 1_700_000_222u64;
+        let wrong_root = cowtree::Digest::from_hex(&"ab".repeat(48)).unwrap();
+        let target_vol = VolumeId("vol-r7-h21".into());
+        let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+            sec: 1_720_000_000,
+            nsec: 0,
+        });
+
+        now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            CowFs::format_volume(&*hs, &*ps, target_vol.clone(), 0, 0, 0o755, (clock)())
+                .await
+                .unwrap();
+            let mounted = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    target_vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clock)),
+                )
+                .await
+                .unwrap(),
+            );
+            let dry = import_oci_tar_layers_into_mounted(
+                &mounted,
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    stage_timestamp_secs: Some(fixed_ts),
+                    dry_run: true,
+                    ..Default::default()
+                },
+                None,
+                CowFsConfig::local_native(Rc::clone(&clock)),
+            )
+            .await
+            .unwrap();
+            let dry_dig = cowtree::Digest::from_hex(&dry.root).unwrap();
+
+            // 1. Pre-existing uncommitted dirty write on target mount: guarded import MUST return
+            //    ESTALE without calling `commit_tx_group()` or advancing root/epoch.
+            let cred = root_cred_zero_umask();
+            let mut open_opts = OpenOptions::new();
+            open_opts.write(true).create(true);
+            let (_, fd) = mounted
+                .create(&cred, &mounted.root(), "pending.txt", 0o644, &open_opts)
+                .await
+                .unwrap();
+            mounted
+                .write_at(&fd, b"uncommitted", WriteAt::Offset(0))
+                .await
+                .unwrap();
+            mounted.release(&fd).await.unwrap();
+            assert!(mounted.has_dirty_overlay());
+            let head_before = mounted.current_head();
+
+            for candidate_root in [wrong_root, dry_dig] {
+                let err = import_oci_tar_layers_into_mounted(
+                    &mounted,
+                    &[OciTarLayerInput {
+                        bytes: &archive,
+                        expected_diff_id: None,
+                    }],
+                    &OciTarImportOptions {
+                        expected_root_digest: Some(candidate_root),
+                        stage_timestamp_secs: Some(fixed_ts),
+                        ..Default::default()
+                    },
+                    Some("should-not-exist"),
+                    CowFsConfig::local_native(Rc::clone(&clock)),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err, Errno::ESTALE);
+                assert!(mounted.has_dirty_overlay());
+                assert_eq!(mounted.current_head().root, head_before.root);
+                assert_eq!(mounted.current_head().epoch, head_before.epoch);
+                let stored = hs.read_head(&target_vol).await.unwrap();
+                assert_eq!(stored.root, head_before.root);
+                assert_eq!(stored.epoch, head_before.epoch);
+                assert!(hs.get_snapshot(&target_vol, "should-not-exist").await.is_err());
+            }
+            assert_eq!(hs.list_volumes().await.unwrap().len(), 1);
+
+            // 2. Clean mount at entry, with a concurrent UNCOMMITTED dirty write arriving during
+            //    staging: `adopt_verified_root` MUST return ESTALE without flushing/advancing head.
+            mounted.commit_tx_group().await.unwrap();
+            assert!(!mounted.has_dirty_overlay());
+            let clean_head = mounted.current_head();
+            let dry_clean = import_oci_tar_layers_into_mounted(
+                &mounted,
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                None,
+                CowFsConfig::local_native(Rc::clone(&clock)),
+            )
+            .await
+            .unwrap();
+            let dry_clean_dig = cowtree::Digest::from_hex(&dry_clean.root).unwrap();
+
+            let dirtied = Rc::new(Cell::new(false));
+            let race_clock: Rc<dyn Fn() -> Timespec> = {
+                let mounted = Rc::clone(&mounted);
+                let hs = Rc::clone(&hs);
+                let dirtied = Rc::clone(&dirtied);
+                let now = (clock)();
+                Rc::new(move || {
+                    if !dirtied.get()
+                        && now_or_never(hs.list_volumes()).unwrap().unwrap().len() > 1
+                    {
+                        let cred = root_cred_zero_umask();
+                        let mut oo = OpenOptions::new();
+                        oo.write(true).create(true);
+                        let (_, fd) = now_or_never(mounted.create(
+                            &cred,
+                            &mounted.root(),
+                            "mid-stage.txt",
+                            0o644,
+                            &oo,
+                        ))
+                        .unwrap()
+                        .unwrap();
+                        now_or_never(mounted.write_at(&fd, b"race", WriteAt::Offset(0)))
+                            .unwrap()
+                            .unwrap();
+                        now_or_never(mounted.release(&fd)).unwrap().unwrap();
+                        dirtied.set(true);
+                    }
+                    now
+                })
+            };
+            let race_err = import_oci_tar_layers_into_mounted(
+                &mounted,
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(dry_clean_dig),
+                    ..Default::default()
+                },
+                Some("race-snap"),
+                CowFsConfig::local_native(race_clock),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(race_err, Errno::ESTALE);
+            assert!(dirtied.get());
+            assert!(mounted.has_dirty_overlay());
+            assert_eq!(mounted.current_head().root, clean_head.root);
+            assert_eq!(mounted.current_head().epoch, clean_head.epoch);
+            let stored_after_race = hs.read_head(&target_vol).await.unwrap();
+            assert_eq!(stored_after_race.root, clean_head.root);
+            assert_eq!(stored_after_race.epoch, clean_head.epoch);
+            assert!(hs.get_snapshot(&target_vol, "race-snap").await.is_err());
+            assert_eq!(hs.list_volumes().await.unwrap().len(), 1);
+            mounted.close_clean().await.unwrap();
+        });
+    }
+
+    #[test]
+    fn r7_h22_stage_verifies_live_writer_head_with_unpredictable_name_without_reread() {
+        use cowtree::{
+            BlockLoc, CommitRequest, Digest, ForkRequest, GcLockGuard, GcRoot, PackId, PackMeta,
+            ReceiveCommitRequest, RoPinGuard, SnapshotRecord, VolumeHead, WriterLease,
+        };
+        use std::cell::RefCell;
+        use vfs::BoxFuture;
+
+        struct TamperOnReleaseHeadStore {
+            inner: MemoryHeadStore,
+            rogue_root: Digest,
+            released_stages: RefCell<HashSet<VolumeId>>,
+            reread_after_release: Cell<usize>,
+            tamper_commits: Cell<usize>,
+        }
+
+        impl HeadStore for TamperOnReleaseHeadStore {
+            fn format_version(&self) -> BoxFuture<'_, Option<u32>> {
+                self.inner.format_version()
+            }
+            fn create_volume<'a>(
+                &'a self,
+                head: &'a VolumeHead,
+                initial_nodes: &'a [(Digest, Vec<u8>)],
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner.create_volume(head, initial_nodes)
+            }
+            fn grace_window_secs(&self) -> u64 {
+                self.inner.grace_window_secs()
+            }
+            fn read_head<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, VolumeHead> {
+                if self.released_stages.borrow().contains(volume) {
+                    self.reread_after_release
+                        .set(self.reread_after_release.get() + 1);
+                }
+                self.inner.read_head(volume)
+            }
+            fn commit_received_root<'a>(
+                &'a self,
+                req: &'a ReceiveCommitRequest,
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner.commit_received_root(req)
+            }
+            fn stage_objects<'a>(
+                &'a self,
+                nodes: &'a [(Digest, Vec<u8>)],
+                packs: &'a [PackMeta],
+                blocks: &'a [(Digest, BlockLoc)],
+                now: Timespec,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.stage_objects(nodes, packs, blocks, now)
+            }
+            fn pin_ro_root<'a>(
+                &'a self,
+                volume: &'a VolumeId,
+                snapshot: Option<&'a str>,
+            ) -> BoxFuture<'a, (VolumeHead, Box<dyn RoPinGuard>)> {
+                self.inner.pin_ro_root(volume, snapshot)
+            }
+            fn unpin_ro_root<'a>(&'a self, pin: Box<dyn RoPinGuard>) -> BoxFuture<'a, ()> {
+                self.inner.unpin_ro_root(pin)
+            }
+            fn acquire_writer<'a>(
+                &'a self,
+                volume: &'a VolumeId,
+                mode: WriterMode,
+            ) -> BoxFuture<'a, WriterLease> {
+                self.inner.acquire_writer(volume, mode)
+            }
+            fn renew_writer<'a>(&'a self, lease: &'a mut WriterLease) -> BoxFuture<'a, ()> {
+                self.inner.renew_writer(lease)
+            }
+            fn release_writer<'a>(&'a self, lease: WriterLease) -> BoxFuture<'a, ()> {
+                let vol = lease.volume.clone();
+                let (inc, fence, epoch) = (lease.incarnation, lease.fence, lease.epoch);
+                Box::pin(async move {
+                    if vol.0.starts_with("oci-stage-") {
+                        let mut op_id = [0u8; 16];
+                        op_id[..8].copy_from_slice(
+                            &(self.tamper_commits.get() as u64 + 1).to_be_bytes(),
+                        );
+                        let req = CommitRequest {
+                            op_id,
+                            volume: vol.clone(),
+                            expected_incarnation: inc,
+                            expected_fence: fence,
+                            expected_epoch: epoch,
+                            new_root: self.rogue_root,
+                            put_nodes: Vec::new(),
+                            put_packs: Vec::new(),
+                            put_blocks: Vec::new(),
+                            committed_at: Timespec {
+                                sec: 1_720_000_009,
+                                nsec: 0,
+                            },
+                        };
+                        self.inner.commit_head(&req).await?;
+                        self.tamper_commits.set(self.tamper_commits.get() + 1);
+                        self.released_stages.borrow_mut().insert(vol);
+                    }
+                    self.inner.release_writer(lease).await
+                })
+            }
+            fn get_node<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Vec<u8>> {
+                self.inner.get_node(digest)
+            }
+            fn lookup_block<'a>(&'a self, digest: &'a Digest) -> BoxFuture<'a, Option<BlockLoc>> {
+                self.inner.lookup_block(digest)
+            }
+            fn commit_head<'a>(&'a self, req: &'a CommitRequest) -> BoxFuture<'a, VolumeHead> {
+                self.inner.commit_head(req)
+            }
+            fn create_snapshot<'a>(
+                &'a self,
+                volume: &'a VolumeId,
+                name: &'a str,
+                head: &'a VolumeHead,
+                now: Timespec,
+            ) -> BoxFuture<'a, SnapshotRecord> {
+                self.inner.create_snapshot(volume, name, head, now)
+            }
+            fn get_snapshot<'a>(
+                &'a self,
+                volume: &'a VolumeId,
+                name: &'a str,
+            ) -> BoxFuture<'a, SnapshotRecord> {
+                self.inner.get_snapshot(volume, name)
+            }
+            fn list_snapshots<'a>(
+                &'a self,
+                volume: &'a VolumeId,
+            ) -> BoxFuture<'a, Vec<SnapshotRecord>> {
+                self.inner.list_snapshots(volume)
+            }
+            fn delete_snapshot<'a>(
+                &'a self,
+                volume: &'a VolumeId,
+                name: &'a str,
+            ) -> BoxFuture<'a, ()> {
+                self.inner.delete_snapshot(volume, name)
+            }
+            fn fork_volume<'a>(&'a self, req: &'a ForkRequest) -> BoxFuture<'a, VolumeHead> {
+                self.inner.fork_volume(req)
+            }
+            fn delete_volume<'a>(&'a self, volume: &'a VolumeId) -> BoxFuture<'a, ()> {
+                self.inner.delete_volume(volume)
+            }
+            fn delete_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                only_if_unmodified_ephemeral: bool,
+            ) -> BoxFuture<'a, bool> {
+                self.inner
+                    .delete_volume_with_lease(lease, only_if_unmodified_ephemeral)
+            }
+            fn reformat_volume_with_lease<'a>(
+                &'a self,
+                lease: WriterLease,
+                new_head: &'a VolumeHead,
+                initial_nodes: &'a [(Digest, Vec<u8>)],
+            ) -> BoxFuture<'a, VolumeHead> {
+                self.inner
+                    .reformat_volume_with_lease(lease, new_head, initial_nodes)
+            }
+            fn acquire_gc_lock(&self, exclusive: bool) -> BoxFuture<'_, Box<dyn GcLockGuard>> {
+                self.inner.acquire_gc_lock(exclusive)
+            }
+            fn list_all_roots(&self) -> BoxFuture<'_, Vec<GcRoot>> {
+                self.inner.list_all_roots()
+            }
+            fn list_indexed_packs(&self) -> BoxFuture<'_, HashSet<PackId>> {
+                self.inner.list_indexed_packs()
+            }
+            fn prune_abandoned_ephemeral_forks(
+                &self,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> BoxFuture<'_, usize> {
+                self.inner
+                    .prune_abandoned_ephemeral_forks(now, grace_window_secs)
+            }
+            fn sweep_metadata<'a>(
+                &'a self,
+                keep_nodes: &'a HashSet<Digest>,
+                keep_packs: &'a HashSet<PackId>,
+                now: Timespec,
+                grace_window_secs: u64,
+            ) -> BoxFuture<'a, Vec<PackId>> {
+                self.inner
+                    .sweep_metadata(keep_nodes, keep_packs, now, grace_window_secs)
+            }
+        }
+
+        let mut b = tar::Builder::new(Vec::new());
+        append_file(&mut b, "etc/release", 0o644, b"authentic-a\n");
+        let archive = b.into_inner().unwrap();
+
+        let fixed_ts = 1_700_000_333u64;
+        let clock: Rc<dyn Fn() -> Timespec> = Rc::new(move || Timespec {
+            sec: fixed_ts,
+            nsec: 0,
+        });
+        let target_vol = VolumeId("vol-r7-h22".into());
+
+        // Distinct nonces produce unpredictable 32-hex `oci-stage-*` names even at fixed wall clock.
+        let s1 = make_staging_volume_id_with_nonce(
+            &target_vol,
+            (clock)(),
+            0,
+            NEXT_STAGE_VOLUME_SEQ.fetch_add(1, Ordering::Relaxed),
+            &cowtree::generate_pack_salt().unwrap(),
+        );
+        let s2 = make_staging_volume_id_with_nonce(
+            &target_vol,
+            (clock)(),
+            0,
+            NEXT_STAGE_VOLUME_SEQ.fetch_add(1, Ordering::Relaxed),
+            &cowtree::generate_pack_salt().unwrap(),
+        );
+        assert_ne!(s1, s2);
+        assert_eq!(s1.0.len(), "oci-stage-".len() + 32);
+
+        now_or_never(async {
+            let inner = MemoryHeadStore::new();
+            let ps = Rc::new(MemoryPackStore::new());
+            // Seed a valid rogue root node `B` in the same store so tampering on close produces a
+            // real decodable root distinct from the imported root `A`.
+            let rogue_vol = VolumeId("rogue-seed".into());
+            let rogue_head =
+                CowFs::format_volume(&inner, &*ps, rogue_vol.clone(), 0, 0, 0o755, (clock)())
+                    .await
+                    .unwrap();
+            let rogue_root = rogue_head.root;
+            inner.delete_volume(&rogue_vol).await.unwrap();
+
+            let hs = Rc::new(TamperOnReleaseHeadStore {
+                inner,
+                rogue_root,
+                released_stages: RefCell::new(HashSet::new()),
+                reread_after_release: Cell::new(0),
+                tamper_commits: Cell::new(0),
+            });
+
+            // 1. Dry-run returns authentic root `A` despite post-close overwrite of `stage_vol` to `B`.
+            let dry = import_oci_tar_layers(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    stage_timestamp_secs: Some(fixed_ts),
+                    dry_run: true,
+                    ..Default::default()
+                },
+                None,
+                CowFsConfig::local_native(Rc::clone(&clock)),
+            )
+            .await
+            .unwrap();
+            let root_a = cowtree::Digest::from_hex(&dry.root).unwrap();
+            assert_ne!(root_a, rogue_root);
+            assert_eq!(hs.tamper_commits.get(), 1);
+            assert_eq!(hs.reread_after_release.get(), 0);
+
+            // 2. Expecting rogue post-close root `B` fails with ESTALE before promoting.
+            let err_rogue = import_oci_tar_layers(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(rogue_root),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                None,
+                CowFsConfig::local_native(Rc::clone(&clock)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_rogue, Errno::ESTALE);
+            assert_eq!(hs.read_head(&target_vol).await.unwrap_err(), Errno::ENOENT);
+            assert_eq!(hs.reread_after_release.get(), 0);
+
+            // 3. Expecting authentic root `A` promotes EXACT `A` (never tampered `B`) with zero
+            //    post-close `read_head(&stage_vol)` calls, and distinct random stage names across runs.
+            let rep = import_oci_tar_layers(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(root_a),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                None,
+                CowFsConfig::local_native(Rc::clone(&clock)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rep.root, dry.root);
+            assert_eq!(hs.read_head(&target_vol).await.unwrap().root, root_a);
+            assert_eq!(hs.reread_after_release.get(), 0);
+            assert_eq!(hs.released_stages.borrow().len(), 3);
+        });
+    }
+
+    #[test]
+    fn r7_h23_mounted_fenced_import_rejects_missing_scoped_stores() {
+        let mut b = tar::Builder::new(Vec::new());
+        append_file(&mut b, "etc/release", 0o644, b"remote-fail-closed\n");
+        let archive = b.into_inner().unwrap();
+        let clock: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+            sec: 1_720_000_100,
+            nsec: 0,
+        });
+        let vol = VolumeId("vol-fenced-no-scope".into());
+
+        now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            CowFs::format_volume(&*hs, &*ps, vol.clone(), 0, 0, 0o755, (clock)())
+                .await
+                .unwrap();
+            let mounted = CowFs::open(
+                Rc::clone(&hs),
+                Rc::clone(&ps),
+                vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::remote(Rc::clone(&clock)),
+            )
+            .await
+            .unwrap();
+            let head_before = mounted.current_head();
+            for dry_run in [true, false] {
+                let err = import_oci_tar_layers_into_mounted(
+                    &mounted,
+                    &[OciTarLayerInput {
+                        bytes: &archive,
+                        expected_diff_id: None,
+                    }],
+                    &OciTarImportOptions {
+                        dry_run,
+                        ..Default::default()
+                    },
+                    None,
+                    CowFsConfig::remote(Rc::clone(&clock)),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(err, Errno::EOPNOTSUPP);
+                assert_eq!(mounted.current_head(), head_before);
+                assert_eq!(hs.list_volumes().await.unwrap().len(), 1);
+            }
             mounted.close_clean().await.unwrap();
         });
     }

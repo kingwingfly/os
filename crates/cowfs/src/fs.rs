@@ -2035,6 +2035,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         self.read_only
     }
 
+    pub(crate) fn is_fenced_remote(&self) -> bool {
+        self.capabilities.writer_model == abi::contract::WriterModel::Fenced
+            || self.capabilities.durability == abi::contract::Durability::FencedCommit
+    }
+
     pub fn is_closed(&self) -> bool {
         self.state.borrow().closed
     }
@@ -2645,10 +2650,16 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         snapshot_name: Option<&str>,
     ) -> Result<VolumeHead> {
         self.check_rw()?;
-        if !self.is_read_only() {
-            self.commit_tx_group().await?;
-        }
-        let head_snap = self.current_head();
+        // R7-H21 (#134): Never eagerly flush pending/concurrent writes before verifying that this
+        // mount is still clean at `base`; flushing would advance the target root/epoch and then
+        // immediately reject with `ESTALE`.
+        let head_snap = {
+            let st = self.state.borrow();
+            if !base.same_revision(&st.head) || st.is_dirty() {
+                return Err(Errno::ESTALE);
+            }
+            st.head.clone()
+        };
         let start_lock_epoch = self.crypto_lock_epoch.get();
         let raw_root = self.head_store.get_node(&new_root).await?;
         self.check_crypto_epoch(start_lock_epoch)?;

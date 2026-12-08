@@ -502,6 +502,13 @@ struct SubmountSpec {
     allow_other: bool,
 }
 
+#[derive(Clone, Copy)]
+enum MoveSourceExpectation {
+    Any,
+    RootOnly(Option<MountId>),
+    Exact(MountId),
+}
+
 impl Vfs {
     /// Boot a new [`Vfs`] instance with `root_backing` mounted at `"/"` in `system_ns` (`NamespaceId(1)`),
     /// and register PID 1 (`Cred::root()`).
@@ -2098,8 +2105,16 @@ impl Vfs {
         flags: u64,
         data: Option<&str>,
     ) -> Result<Vec<MountId>> {
-        self.mount_returning_ids_inner(pid, source, target, fstype, flags, data, None)
-            .await
+        self.mount_returning_ids_inner(
+            pid,
+            source,
+            target,
+            fstype,
+            flags,
+            data,
+            MoveSourceExpectation::Any,
+        )
+        .await
     }
 
     /// Execute an `MS_MOVE` transaction while atomically enforcing `expected_root_source` when the
@@ -2132,7 +2147,41 @@ impl Vfs {
             None,
             flags,
             None,
-            Some(expected_root_source),
+            MoveSourceExpectation::RootOnly(expected_root_source),
+        )
+        .await
+        .map(|ids| ids[0])
+    }
+
+    /// Execute an `MS_MOVE` transaction while atomically verifying `src_pin.id() == expected_source`
+    /// under the mount namespace borrow strictly before moving (`#134` R7-H11).
+    ///
+    /// Returns `Err(Errno::EINVAL)` if `flags` is not an `MS_MOVE` transaction, and
+    /// `Err(Errno::EACCES)` if the resolved source mount's [`MountId`] disagrees with
+    /// `expected_source` (for both non-root carrier moves and root `/` promotion).
+    pub async fn move_mount_expected_source(
+        &self,
+        pid: u32,
+        source: &str,
+        target: &str,
+        flags: u64,
+        expected_source: MountId,
+    ) -> Result<MountId> {
+        let clean_with_priv = mount_flags::accepted(flags)?;
+        let clean = clean_with_priv & !mount_flags::MS_PRIVATE;
+        if clean & mount_flags::MS_MOVE == 0
+            || clean & (mount_flags::MS_REMOUNT | mount_flags::MS_BIND) != 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.mount_returning_ids_inner(
+            pid,
+            source,
+            target,
+            None,
+            flags,
+            None,
+            MoveSourceExpectation::Exact(expected_source),
         )
         .await
         .map(|ids| ids[0])
@@ -2147,7 +2196,7 @@ impl Vfs {
         fstype: Option<&str>,
         flags: u64,
         data: Option<&str>,
-        expected_root_move_source: Option<Option<MountId>>,
+        expected_move_source: MoveSourceExpectation,
     ) -> Result<Vec<MountId>> {
         self.with_caller(pid, async move {
             let clean_with_priv = mount_flags::accepted(flags)?;
@@ -2575,14 +2624,23 @@ impl Vfs {
                     return Err(Errno::ENOENT);
                 };
 
-                let ns_root_id = ns.borrow().root_mount_id();
-                if src_entry.handle.node != src_pin.root_node()
-                    || src_pin.id() == ns_root_id
-                    || ctx_snap.root.same_location(&src_pin, src_entry.handle.node)
-                    || !ns.borrow().contains_mount(src_pin.id())
-                {
-                    return Err(Errno::EINVAL);
-                }
+                let ns_root_id = {
+                    let ns_ref = ns.borrow();
+                    let root_id = ns_ref.root_mount_id();
+                    if src_entry.handle.node != src_pin.root_node()
+                        || src_pin.id() == root_id
+                        || ctx_snap.root.same_location(&src_pin, src_entry.handle.node)
+                        || !ns_ref.contains_mount(src_pin.id())
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    if let MoveSourceExpectation::Exact(expected) = expected_move_source
+                        && src_pin.id() != expected
+                    {
+                        return Err(Errno::EACCES);
+                    }
+                    root_id
+                };
 
                 let (dst_pin, dst_entry, dst_last_step) = self
                     .walk_mount_target_no_symlinks(
@@ -2625,10 +2683,20 @@ impl Vfs {
                     }
                     let detached = {
                         let mut ns_mut = ns.borrow_mut();
-                        if let Some(expected_opt) = expected_root_move_source
-                            && expected_opt != Some(src_pin.id())
-                        {
-                            return Err(Errno::EACCES);
+                        match expected_move_source {
+                            MoveSourceExpectation::Any => {}
+                            MoveSourceExpectation::RootOnly(expected_opt)
+                                if expected_opt != Some(src_pin.id()) =>
+                            {
+                                return Err(Errno::EACCES);
+                            }
+                            MoveSourceExpectation::Exact(expected)
+                                if src_pin.id() != expected =>
+                            {
+                                return Err(Errno::EACCES);
+                            }
+                            MoveSourceExpectation::RootOnly(_)
+                            | MoveSourceExpectation::Exact(_) => {}
                         }
                         ns_mut.switch_root_move(src_pin.id())?
                     };
@@ -2650,7 +2718,16 @@ impl Vfs {
                     let new_att = self
                         .build_attachment(&cred, dst_pin, &dst_entry, dst_last_step)
                         .await?;
-                    let move_res = ns.borrow_mut().try_move_mount(src_pin.id(), new_att);
+                    let move_res = {
+                        let mut ns_mut = ns.borrow_mut();
+                        if let MoveSourceExpectation::Exact(expected) = expected_move_source
+                            && src_pin.id() != expected
+                        {
+                            Err(Box::new((Errno::EACCES, new_att)))
+                        } else {
+                            ns_mut.try_move_mount(src_pin.id(), new_att)
+                        }
+                    };
                     if let Err(boxed) = move_res {
                         let (err, failed_att) = *boxed;
                         let _ = failed_att.mountpoint_open.close().await;
@@ -6105,5 +6182,124 @@ mod r3_mount_tests {
         assert_eq!(ns.borrow().root_mount_id(), sysroot_id);
         assert!(ns.borrow().is_root_switched());
         assert_ne!(sysroot_id, other_id);
+    }
+
+    #[test]
+    fn r7_h11_move_mount_expected_source_verifies_source_id_before_moving() {
+        let vfs = new_tmpfs_vfs();
+        for dir in ["/sysroot", "/other", "/carrier"] {
+            run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+        }
+        let sysroot_id = run(vfs.mount_returning_id(
+            1,
+            "tmpfs",
+            "/sysroot",
+            Some("tmpfs"),
+            0,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/sysroot/carrier", 0o755)).unwrap();
+        let other_id =
+            run(vfs.mount_returning_id(1, "tmpfs", "/other", Some("tmpfs"), 0, None)).unwrap();
+        let carrier_id =
+            run(vfs.mount_returning_id(1, "tmpfs", "/carrier", Some("tmpfs"), 0, None)).unwrap();
+
+        // Non-MS_MOVE flags rejected with EINVAL.
+        assert_eq!(
+            run(vfs.move_mount_expected_source(
+                1,
+                "/carrier",
+                "/sysroot/carrier",
+                mount_flags::MS_BIND,
+                carrier_id,
+            )),
+            Err(Errno::EINVAL)
+        );
+
+        // Mismatched source MountId rejected with EACCES without moving anything.
+        assert_eq!(
+            run(vfs.move_mount_expected_source(
+                1,
+                "/other",
+                "/sysroot/carrier",
+                mount_flags::MS_MOVE,
+                carrier_id,
+            )),
+            Err(Errno::EACCES)
+        );
+        let ns = vfs.snapshot_proc(1).unwrap().1;
+        assert!(ns.borrow().contains_mount(other_id));
+        assert!(ns.borrow().contains_mount(carrier_id));
+        assert!(
+            !read_mountinfo(&vfs, 1)
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/sysroot/carrier"))
+        );
+
+        // Intervening overmount on `/carrier` returns EACCES and leaves both mounts intact.
+        let foreign_id =
+            run(vfs.mount_returning_id(1, "tmpfs", "/carrier", Some("tmpfs"), 0, None)).unwrap();
+        assert_eq!(
+            run(vfs.move_mount_expected_source(
+                1,
+                "/carrier",
+                "/sysroot/carrier",
+                mount_flags::MS_MOVE,
+                carrier_id,
+            )),
+            Err(Errno::EACCES)
+        );
+        assert!(
+            !read_mountinfo(&vfs, 1)
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/sysroot/carrier"))
+        );
+
+        // After removing the foreign overmount, moving the exact expected carrier succeeds.
+        run(vfs.umount2_expected(1, "/carrier", 0, Some(foreign_id))).unwrap();
+        assert_eq!(
+            run(vfs.move_mount_expected_source(
+                1,
+                "/carrier",
+                "/sysroot/carrier",
+                mount_flags::MS_MOVE,
+                carrier_id,
+            )),
+            Ok(carrier_id)
+        );
+        assert!(
+            read_mountinfo(&vfs, 1)
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/sysroot/carrier"))
+        );
+
+        // Root promotion also verifies expected_source strictly before switch_root_move.
+        let orig_root = ns.borrow().root_mount_id();
+        assert_eq!(
+            run(vfs.move_mount_expected_source(
+                1,
+                "/other",
+                "/",
+                mount_flags::MS_MOVE,
+                sysroot_id,
+            )),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(ns.borrow().root_mount_id(), orig_root);
+        assert!(!ns.borrow().is_root_switched());
+
+        assert_eq!(
+            run(vfs.move_mount_expected_source(
+                1,
+                "/sysroot",
+                "/",
+                mount_flags::MS_MOVE,
+                sysroot_id,
+            )),
+            Ok(sysroot_id)
+        );
+        assert_eq!(ns.borrow().root_mount_id(), sysroot_id);
+        assert!(ns.borrow().is_root_switched());
     }
 }
