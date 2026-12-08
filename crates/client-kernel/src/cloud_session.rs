@@ -2480,6 +2480,7 @@ impl Kernel {
             mountpoint: a.mountpoint.clone(),
             mountpoint_open: a.mountpoint_open.clone(),
             mp_parent_node: a.mp_parent_node,
+            mp_parent_handle: a.mp_parent_handle.clone(),
             mp_name: a.mp_name.clone(),
         };
         let mut undos: Vec<NsUndo> = Vec::new();
