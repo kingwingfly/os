@@ -7,6 +7,8 @@ import {
   matchesBootScope,
   mergeCloudEspBootScope,
   parseBootCmdline,
+  parseCloudQualifiedBootEntryId,
+  validateExplicitBootOverride,
   validStage0Scope,
 } from './boot-target.js';
 import { enqueueSeat } from '../gui/seat-queue.js';
@@ -361,15 +363,15 @@ function buildOciRegistryRequestHeaders(headers) {
     const val = String(rawVal);
     if (key.toLowerCase() === 'x-os-tenant') {
       const trimmed = val.trim();
-      if (trimmed) {
-        if (!isValidCloudTenant(trimmed)) {
-          throw new Error('Invalid X-OS-Tenant header on OCI registry request');
-        }
-        if (tenant !== null && tenant !== trimmed) {
-          throw new Error('Conflicting X-OS-Tenant headers on OCI registry request');
-        }
-        tenant = trimmed;
+      // Phase 3 R5-L10: Reject explicitly present blank `X-OS-Tenant` headers (matching Worker
+      // registry.rs:309, 834) instead of silently stripping them to an omitted header.
+      if (!trimmed || !isValidCloudTenant(trimmed)) {
+        throw new Error('Invalid X-OS-Tenant header on OCI registry request');
       }
+      if (tenant !== null && tenant !== trimmed) {
+        throw new Error('Conflicting X-OS-Tenant headers on OCI registry request');
+      }
+      tenant = trimmed;
       continue;
     }
     out[key] = val;
@@ -1299,12 +1301,7 @@ function waitForStage0Choice(state) {
 }
 
 function parseCloudQualifiedEntryId(raw) {
-  if (typeof raw !== 'string' || !raw.startsWith('cloud:')) return null;
-  const parts = raw.slice(6).split('/');
-  if (parts.length !== 3) return null;
-  const [tenant, volumeId, id] = parts;
-  if (!tenant || !volumeId || !id) return null;
-  return { tenant, volumeId, id };
+  return parseCloudQualifiedBootEntryId(raw);
 }
 
 function findEntryForQualifiedOrBareId(espInfo, rawId) {
@@ -1312,26 +1309,29 @@ function findEntryForQualifiedOrBareId(espInfo, rawId) {
   const cloudEntries = getCachedCloudEspEntries();
   if (!rawId) return espInfo?.selected ?? null;
   if (rawId.startsWith('cloud:')) {
-    const exact = cloudEntries.find(e => e?.qualified_id === rawId);
-    if (exact) return exact;
     const parsed = parseCloudQualifiedEntryId(rawId);
     if (!parsed) return null;
     return cloudEntries.find(
       e => e?.source?.kind === 'cloud'
         && e.source.tenant === parsed.tenant
         && e.source.volume_id === parsed.volumeId
-        && e.id === parsed.id,
+        && e.id === parsed.id
+        && (!e.qualified_id || e.qualified_id === parsed.qualifiedId),
     ) ?? null;
   }
   if (rawId.startsWith('local:')) {
     const bare = rawId.slice(6);
     return localEntries.find(
-      e => e?.qualified_id === rawId || (e?.source?.kind !== 'cloud' && e?.id === bare),
+      e => e?.source?.kind !== 'cloud'
+        && e?.id === bare
+        && (!e.qualified_id || e.qualified_id === rawId),
     ) ?? null;
   }
   if (rawId.includes(':')) return null;
   // Legacy bare `<name>.conf` resolves STRICTLY to Local (never matching Cloud ESP entries!).
-  return localEntries.find(e => e?.source?.kind !== 'cloud' && e?.id === rawId) ?? null;
+  return localEntries.find(
+    e => e?.source?.kind !== 'cloud' && e?.id === rawId && (!e.qualified_id || e.qualified_id === `local:${rawId}`),
+  ) ?? null;
 }
 
 function extractEntryCmdline(espInfo, choice) {
@@ -2115,9 +2115,13 @@ function boot(bootOverride = null) {
           return JSON.parse(raw);
         };
 
+        const initialOverrideFailure = validateExplicitBootOverride(bootOverride);
         const forceMenu = Boolean(bootOverride?.forceBootMenu);
         const hasExplicitOverride = Boolean(
-          bootOverride?.bootEntry || bootOverride?.bootEntryOverride || bootOverride?.cmdlineOverride,
+          bootOverride?.bootEntry
+          || bootOverride?.bootEntryOverride
+          || bootOverride?.cmdlineOverride
+          || initialOverrideFailure,
         );
         const shouldPauseFirst = forceMenu
           || (Boolean(bootOverride?.supportsStage0Menu) && !hasExplicitOverride && Boolean(espInfo?.should_show_menu));
@@ -2141,11 +2145,12 @@ function boot(bootOverride = null) {
           pendingChoice = await waitForStage0Choice({
             paused: true,
             esp: espInfo,
-            failure: espInfo ? null : {
+            failure: initialOverrideFailure ?? (espInfo ? null : {
               kind: 'stage0_inspect_failed',
               message: 'Failed to inspect /boot ESP entries.',
               detail: stage0InspectErr ? (failure(stage0InspectErr).detail || String(stage0InspectErr?.message ?? stage0InspectErr)) : '',
-            },
+            }),
+            ...(typeof bootOverride?.cmdlineOverride === 'string' ? { cmdlineOverride: bootOverride.cmdlineOverride } : {}),
             timeout: espInfo?.loader?.timeout ?? { seconds: 0 },
             forced: forceMenu,
           });
@@ -2170,6 +2175,9 @@ function boot(bootOverride = null) {
               ));
             } catch { /* retain prior espInfo */ }
           }
+          // Phase 3 R5-H21: Surface malformed explicit URL/stored/interactive boot selections as
+          // typed Stage 0 boot-menu errors before touching Cloud sign-in or falling back to defaults.
+          const overrideFailure = validateExplicitBootOverride(effectiveOverride);
           const entryCmdline = extractEntryCmdline(espInfo, effectiveOverride);
           const defaultEntryCmdline = Array.isArray(espInfo?.selected?.options)
             ? espInfo.selected.options.join(' ')
@@ -2189,20 +2197,22 @@ function boot(bootOverride = null) {
           const overrideEspSrc = effectiveOverride.bootEntryOverride?.source?.kind === 'cloud'
             ? effectiveOverride.bootEntryOverride.source
             : null;
-          const cloudEspTenant = typeof effectiveOverride.cloudEspTenant === 'string' && effectiveOverride.cloudEspTenant
-            ? effectiveOverride.cloudEspTenant
+          const cloudEspTenant = typeof effectiveOverride.cloudEspTenant === 'string' && effectiveOverride.cloudEspTenant.trim()
+            ? effectiveOverride.cloudEspTenant.trim()
             : (cloudEspParsed?.tenant ?? overrideEspSrc?.tenant ?? null);
-          const cloudEspVolumeId = typeof effectiveOverride.cloudEspVolumeId === 'string' && effectiveOverride.cloudEspVolumeId
-            ? effectiveOverride.cloudEspVolumeId
+          const cloudEspVolumeId = typeof effectiveOverride.cloudEspVolumeId === 'string' && effectiveOverride.cloudEspVolumeId.trim()
+            ? effectiveOverride.cloudEspVolumeId.trim()
             : (cloudEspParsed?.volumeId ?? overrideEspSrc?.volume_id ?? null);
           const cachedCloudEsp = cloudEspTenant && cloudEspVolumeId
             ? stage0CloudEsps.get(`${cloudEspTenant}/${cloudEspVolumeId}`) ?? null
             : null;
-          const cloudMeta = await prepareCloudForCmdline(
-            cmdline,
-            replacedRoot ? null : effectiveOverride,
-            { cloudEspVolumeId },
-          );
+          const cloudMeta = overrideFailure
+            ? { failure: overrideFailure }
+            : await prepareCloudForCmdline(
+                cmdline,
+                replacedRoot ? null : effectiveOverride,
+                { cloudEspVolumeId },
+              );
           const rawEspRoot = typeof effectiveOverride.cloudEspExpectedPublicRoot === 'string'
             ? effectiveOverride.cloudEspExpectedPublicRoot.trim().toLowerCase()
             : (cachedCloudEsp?.expectedPublicRoot ?? null);
@@ -2242,8 +2252,13 @@ function boot(bootOverride = null) {
               stage: 'stage0_menu',
               stage1_failure: {
                 ...cloudMeta.failure,
-                root_spec: target.root,
-                entry_id: effectiveOverride.bootEntryOverride?.qualified_id ?? effectiveOverride.bootEntryOverride?.id ?? effectiveOverride.bootEntry ?? espInfo?.selected?.qualified_id ?? espInfo?.selected?.id,
+                root_spec: cloudMeta.failure.root_spec ?? target.root,
+                entry_id: cloudMeta.failure.entry_id
+                  ?? effectiveOverride.bootEntryOverride?.qualified_id
+                  ?? effectiveOverride.bootEntryOverride?.id
+                  ?? effectiveOverride.bootEntry
+                  ?? espInfo?.selected?.qualified_id
+                  ?? espInfo?.selected?.id,
               },
             };
           } else if (needsFirstUuid && !target.backing) {
@@ -3461,6 +3476,7 @@ self.onGuiDisplayCmd = raw => {
   if (cmd.op === 'portal') {
     const kind = cmd.request?.portal;
     const action = cmd.request?.action;
+    // Match PortalRequest::is_mutating in crates/gui-proto/src/portal.rs:410-429.
     const isCloudApiGet = kind === 'account'
       && action?.action === 'cloud_api'
       && action?.method === 'GET';
@@ -3469,6 +3485,7 @@ self.onGuiDisplayCmd = raw => {
       (kind === 'account' && (
         action?.action === 'status' ||
         action?.action === 'finalize_sa_key' ||
+        action?.action === 'verify_catalog' ||
         isCloudApiGet
       )) ||
       (kind === 'desktop' && action?.action === 'get_preferences')

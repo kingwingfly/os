@@ -564,6 +564,20 @@ if (IS_WORKER) {
     return wasmBindgen;
   }
 
+  function mergeProvisionedBootProfile(baseProfile, status) {
+    if (!baseProfile || typeof baseProfile !== 'object') return baseProfile;
+    const transition = provisionedCowfsTransition(baseProfile, status);
+    if (!transition) return baseProfile;
+    const next = structuredClone(baseProfile);
+    next.root = {
+      cow_fs: {
+        volume_uuid: transition.volumeUuid,
+        writer_mode: transition.writerMode ?? next.root?.cow_fs?.writer_mode ?? 'fork_on_busy',
+      },
+    };
+    return next;
+  }
+
   function buildStandaloneBootOptsJson(baseArgs, overrides = {}) {
     const opts = {};
     if (typeof baseArgs.trustText === 'string' && baseArgs.trustText) opts.trustJson = baseArgs.trustText;
@@ -693,20 +707,33 @@ if (IS_WORKER) {
               pagerStats: pager.stats(),
             };
           }
+          // Phase 3 R5-H20: Keep cached worker bootProfile aligned with first-boot CowFS conversion
+          // in both isolated and non-isolated modes until authoritative claim sync arrives.
+          lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
+          break;
+        }
+        case 'sync_boot_profile': {
+          if (lastBootArgs && args.bootProfile && typeof args.bootProfile === 'object') {
+            lastBootArgs.bootProfile = structuredClone(args.bootProfile);
+          }
+          result = true;
           break;
         }
         case 'reboot_with_profile': {
           await refreshStandaloneTrustForReboot();
           lastBootArgs.bootProfile = structuredClone(args.bootProfile);
           if (globalThis.crossOriginIsolated) {
-            result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs);
+            result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, lastBootArgs);
           } else {
             if (runtime) {
-              try { await runtime.close_clean_with_prune(); } catch {}
+              try {
+                await runtime.close_clean_with_prune();
+                runtime = null;
+              } catch {}
             }
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
-              JSON.stringify(args.bootProfile),
+              JSON.stringify(lastBootArgs.bootProfile),
               lastBootArgs.initramfsJson,
               lastBootArgs.rootTemplateJson,
               lastBootArgs.baseJson,
@@ -726,6 +753,7 @@ if (IS_WORKER) {
               pagerStats: pager.stats(),
             };
           }
+          lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
           break;
         }
         case 'status':
@@ -736,6 +764,13 @@ if (IS_WORKER) {
           break;
         case 'reboot_with_boot_entry': {
           await refreshStandaloneTrustForReboot();
+          // Phase 3 R5-H20: Always adopt freshly loaded IndexedDB bootProfile passed by the window
+          // so standalone menu reboots reopen converted durable CowFS roots instead of provisioning
+          // a second volume in either isolated or non-isolated mode.
+          if (args.bootProfile && typeof args.bootProfile === 'object') {
+            lastBootArgs.bootProfile = structuredClone(args.bootProfile);
+          }
+          const activeProfile = structuredClone(lastBootArgs.bootProfile);
           const bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs, {
             bootEntry: args.bootEntry,
             cmdlineOverride: args.cmdlineOverride,
@@ -743,10 +778,11 @@ if (IS_WORKER) {
           if (globalThis.crossOriginIsolated) {
             const nextArgs = {
               ...lastBootArgs,
+              bootProfile: activeProfile,
               bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
               bootOptsJson,
             };
-            result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, nextArgs);
+            result = await bootStandaloneOnKernel(activeProfile, nextArgs);
           } else {
             if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) {
               throw Object.assign(
@@ -771,10 +807,11 @@ if (IS_WORKER) {
             }
             if (runtime) {
               await runtime.close_clean_with_prune();
+              runtime = null;
             }
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
-              JSON.stringify(lastBootArgs.bootProfile),
+              JSON.stringify(activeProfile),
               lastBootArgs.initramfsJson,
               lastBootArgs.rootTemplateJson,
               lastBootArgs.baseJson,
@@ -794,6 +831,7 @@ if (IS_WORKER) {
               pagerStats: pager.stats(),
             };
           }
+          lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
           break;
         }
         case 'exec': {
@@ -909,7 +947,12 @@ if (IS_WORKER) {
             await stopStandalonePid1();
             result = JSON.parse(await kernel.close_clean_root());
           } else {
-            result = runtime ? await runtime.close_clean_with_prune() : null;
+          if (runtime) {
+            result = await runtime.close_clean_with_prune();
+            runtime = null;
+          } else {
+            result = null;
+          }
           }
           break;
         default:
@@ -1826,15 +1869,40 @@ async function runStandaloneOfflineBoot(params) {
         const firstRes = await runBootWorker(freshProfile);
         const transition = provisionedCowfsTransition(freshProfile, firstRes?.status);
         if (transition) {
-          const claim = await profileStore.claimVolumeUuid(transition.volumeUuid, {
-            locked: true,
-            writerMode: transition.writerMode,
-          });
+          let claim;
+          try {
+            claim = await profileStore.claimVolumeUuid(transition.volumeUuid, {
+              locked: true,
+              writerMode: transition.writerMode,
+            });
+          } catch (err) {
+            await rpc.call('sync_boot_profile', { bootProfile: freshProfile }).catch(() => {});
+            throw err;
+          }
           if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
-            await rpc.call('close_clean_with_prune').catch(() => {});
             const winnerProfile = structuredClone(claim.profile);
             if (overrideRecovery) winnerProfile.recovery = true;
+            const retryCmdline = globalThis.crossOriginIsolated ? qCmdline : null;
+            if (qBootEntry || retryCmdline) {
+              try {
+                return await rpc.call('reboot_with_boot_entry', {
+                  bootEntry: qBootEntry,
+                  cmdlineOverride: retryCmdline,
+                  bootProfile: winnerProfile,
+                });
+              } catch (err) {
+                await rpc.call('sync_boot_profile', { bootProfile: winnerProfile }).catch(() => {});
+                await rpc.call('close_clean_with_prune').catch(() => {});
+                throw err;
+              }
+            }
+            await rpc.call('close_clean_with_prune').catch(() => {});
             return rpc.call('reboot_with_profile', { bootProfile: winnerProfile });
+          }
+          if (claim.profile) {
+            const syncedProfile = structuredClone(claim.profile);
+            if (overrideRecovery) syncedProfile.recovery = true;
+            await rpc.call('sync_boot_profile', { bootProfile: syncedProfile });
           }
         }
         return firstRes;
@@ -1903,29 +1971,63 @@ async function runStandaloneOfflineBoot(params) {
     status: () => rpc.call('status'),
     bootMenuInspect: () => rpc.call('boot_menu_inspect'),
     rebootWithBootEntry: async (bootEntry, cmdlineOverride = null) => {
-      const priorProfile = await profileStore.load().catch(() => null);
+      const priorProfile = await profileStore.load();
       let rb;
-      if (priorProfile && !priorProfile.root?.cow_fs?.volume_uuid) {
+      if (!priorProfile?.root?.cow_fs?.volume_uuid) {
         rb = await profileStore.withProvisionLock(async () => {
           const freshProfile = await profileStore.load();
-          const attempt = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
+          const attempt = await rpc.call('reboot_with_boot_entry', {
+            bootEntry,
+            cmdlineOverride,
+            bootProfile: freshProfile,
+          });
           const transition = provisionedCowfsTransition(freshProfile, attempt?.status);
           if (transition) {
-            const claim = await profileStore.claimVolumeUuid(transition.volumeUuid, {
-              locked: true,
-              writerMode: transition.writerMode,
-            });
+            let claim;
+            try {
+              claim = await profileStore.claimVolumeUuid(transition.volumeUuid, {
+                locked: true,
+                writerMode: transition.writerMode,
+              });
+            } catch (err) {
+              await rpc.call('sync_boot_profile', { bootProfile: freshProfile }).catch(() => {});
+              throw err;
+            }
             if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
-              await rpc.call('close_clean_with_prune').catch(() => {});
-              return rpc.call('reboot_with_profile', { bootProfile: structuredClone(claim.profile) });
+              const winnerProfile = structuredClone(claim.profile);
+              // Phase 3 R5-H20: Retain selected `bootEntry` and `cmdlineOverride` across winning-tab
+              // CAS-loss retry; `reboot_with_boot_entry` writes local `/boot/loader/oneshot` (when
+              // non-COI) and cleanly closes/prunes the unexposed losing root before reopening winner.
+              try {
+                return await rpc.call('reboot_with_boot_entry', {
+                  bootEntry,
+                  cmdlineOverride,
+                  bootProfile: winnerProfile,
+                });
+              } catch (err) {
+                await rpc.call('sync_boot_profile', { bootProfile: winnerProfile }).catch(() => {});
+                await rpc.call('close_clean_with_prune').catch(() => {});
+                throw err;
+              }
+            }
+            if (claim.profile) {
+              await rpc.call('sync_boot_profile', { bootProfile: structuredClone(claim.profile) });
             }
           }
           return attempt;
         });
       } else {
-        rb = await rpc.call('reboot_with_boot_entry', { bootEntry, cmdlineOverride });
+        rb = await rpc.call('reboot_with_boot_entry', {
+          bootEntry,
+          cmdlineOverride,
+          bootProfile: priorProfile,
+        });
       }
       currentStatus = rb.status;
+      if (window.__osStandaloneBoot) {
+        window.__osStandaloneBoot.status = currentStatus;
+        window.__osStandaloneBoot.bootProfile = await profileStore.load().catch(() => window.__osStandaloneBoot.bootProfile);
+      }
       if (currentStatus?.stage === 'stage0_menu') {
         bootMenuVisible = true;
         await refreshBootMenu({
@@ -1958,7 +2060,10 @@ async function runStandaloneOfflineBoot(params) {
     rollbackSnapshot: async snapshotName => {
       currentStatus = await rpc.call('rollback_snapshot', { snapshotName });
       if (currentStatus.mounted_root?.volume_uuid) {
-        await profileStore.setVolumeUuid(currentStatus.mounted_root.volume_uuid);
+        const updatedProfile = await profileStore.setVolumeUuid(currentStatus.mounted_root.volume_uuid);
+        if (updatedProfile) {
+          await rpc.call('sync_boot_profile', { bootProfile: structuredClone(updatedProfile) }).catch(() => {});
+        }
       }
       render();
       return currentStatus;

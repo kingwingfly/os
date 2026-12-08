@@ -1,4 +1,10 @@
 import { asset, entryPath, releaseId } from '../release.js';
+import {
+  isValidBareBlsEntryId,
+  isValidBlsSourceSegment,
+  parseCanonicalBootRoot,
+  validateExplicitBootOverride,
+} from './boot-target.js';
 // The page's side of the client kernel's HostAdapter v2 protocol: one envelope, versioned, with
 // an id for each request and one reply. Version mismatches return `EPROTONOSUPPORT` and surface
 // an `os:protocol-mismatch` event without auto-reloading (docs/architecture/contract.md §2.10).
@@ -65,29 +71,32 @@ function emitProtocolMismatch(detail) {
   }
 }
 
-function validBootEntryId(raw) {
-  if (!raw || raw.length > 384 || /[\x00-\x1f\x7f\\]/.test(raw) || raw.includes('..')) return null;
+// Match parse_local_or_qualified_bls_id in crates/abi/src/boot.rs (R5-H21):
+// bare `<name>.conf` canonicalizes strictly to `local:<name>.conf`, while
+// `cloud:<tenant>/<volume_id>/<name>.conf` preserves distinct Cloud ESP origin.
+export function canonicalizeBootEntryId(raw) {
+  if (typeof raw !== 'string' || !raw || raw.length > 392 || /[\x00-\x1f\x7f\\]/.test(raw) || raw.includes('..')) return null;
   if (raw.startsWith('local:')) {
     const bare = raw.slice(6);
-    return /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.') ? raw : null;
+    return isValidBareBlsEntryId(bare) ? `local:${bare}` : null;
   }
   if (raw.startsWith('cloud:')) {
     const parts = raw.slice(6).split('/');
     if (parts.length !== 3) return null;
     const [tenant, vol, bare] = parts;
-    return /^[A-Za-z0-9._-]{1,128}$/.test(tenant) && tenant !== '.' && tenant !== '..'
-      && /^[A-Za-z0-9._-]{1,128}$/.test(vol) && vol !== '.' && vol !== '..'
-      && /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.')
-      ? raw : null;
+    return isValidBlsSourceSegment(tenant) && isValidBlsSourceSegment(vol) && isValidBareBlsEntryId(bare)
+      ? `cloud:${tenant}/${vol}/${bare}` : null;
   }
   if (raw.includes(':')) return null;
-  return raw;
+  return isValidBareBlsEntryId(raw) ? `local:${raw}` : null;
 }
 
-// Phase 3 R4-H24: Merge URL query parameters and one-shot `sessionStorage['os-boot-override']`
-// while preserving provenance (`cmdlineFromUrl`, `bootEntryFromUrl`, `storedCmdlineOverride`) so
-// Stage 0 never treats a stored `cmdlineOverride` saved alongside `cloudImageRef` as replacing
-// its own explicit pin.
+// Phase 3 R4-H24 + R5-H21: Merge URL query parameters and one-shot `sessionStorage['os-boot-override']`
+// while preserving provenance (`cmdlineFromUrl`, `bootEntryFromUrl`, `storedCmdlineOverride`),
+// comparing canonical qualified BLS entry identities (`os-app.conf` === `local:os-app.conf`,
+// distinct from `cloud:...`), preserving Cloud ESP source identity, and surfacing malformed
+// explicit selections as typed `bootOverrideError` objects instead of silently dropping pins
+// or falling back to unattended defaults.
 export function readBootOverride({
   search = '',
   pathname = '/',
@@ -95,29 +104,82 @@ export function readBootOverride({
   hotkey = false,
 } = {}) {
   const qs = new URLSearchParams(search);
-  const qEntry = qs.get('boot_entry')?.trim() || null;
-  const qCmdline = qs.get('cmdline')?.trim() || null;
+  const qEntryValues = qs.getAll('boot_entry');
+  const hasQEntryParam = qEntryValues.length > 0;
+  const qEntry = hasQEntryParam ? qEntryValues[0].trim() : null;
+  const qCmdlineValues = qs.getAll('cmdline');
+  const hasQCmdlineParam = qCmdlineValues.length > 0;
+  const qCmdline = hasQCmdlineParam ? qCmdlineValues[0].trim() : null;
   const qBootMenu = qs.get('boot_menu') === '1' || qs.get('boot_menu') === 'true';
   let stored = null;
+  let storedParseError = null;
   let sessionOpenMenu = false;
+  let rawStored = null;
   try {
-    const raw = sessionStorage?.getItem('os-boot-override');
-    if (raw) {
+    rawStored = sessionStorage?.getItem('os-boot-override') ?? null;
+    if (rawStored) {
       sessionStorage.removeItem('os-boot-override');
-      stored = JSON.parse(raw);
     }
     if (sessionStorage?.getItem('os-open-boot-menu') === '1') {
       sessionStorage.removeItem('os-open-boot-menu');
       sessionOpenMenu = true;
     }
   } catch { /* ignore storage errors */ }
+  if (rawStored) {
+    try {
+      const parsed = JSON.parse(rawStored);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        stored = parsed;
+      } else {
+        storedParseError = {
+          kind: 'not_bootable',
+          errno: 'EINVAL',
+          message: 'Invalid stored boot override payload.',
+          detail: 'os-boot-override must be a JSON object.',
+        };
+      }
+    } catch {
+      storedParseError = {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Malformed stored boot override payload.',
+        detail: 'os-boot-override contains invalid JSON.',
+      };
+    }
+  }
+  let bootOverrideError = null;
+  let canonicalQEntry = null;
+  if (hasQEntryParam) {
+    const canonicalized = qEntryValues.map(v => canonicalizeBootEntryId(v.trim()));
+    if (!canonicalized[0] || canonicalized.some(c => !c)) {
+      const bad = qEntryValues.find((_v, idx) => !canonicalized[idx])?.trim() ?? '';
+      bootOverrideError = {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Invalid Stage 0 boot entry identifier.',
+        detail: bad ? `Invalid boot_entry query parameter '${bad}'.` : 'Empty boot_entry query parameter.',
+        ...(bad ? { entry_id: bad } : {}),
+      };
+    } else if (new Set(canonicalized).size > 1) {
+      bootOverrideError = {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Conflicting boot_entry query parameters.',
+        detail: qEntryValues.map(v => v.trim()).join(', '),
+        entry_id: canonicalized[0],
+      };
+    } else {
+      canonicalQEntry = canonicalized[0];
+    }
+  }
+  const hasStoredBootEntry = stored !== null
+    && stored.bootEntry !== undefined
+    && stored.bootEntry !== null
+    && stored.bootEntry !== '';
   const storedBootEntry = typeof stored?.bootEntry === 'string' && stored.bootEntry.trim()
     ? stored.bootEntry.trim()
     : null;
-  const validStoredEntry = validBootEntryId(storedBootEntry);
-  const rawBootEntry = qEntry || storedBootEntry;
-  const bootEntry = validBootEntryId(rawBootEntry);
-  const bootEntryFromUrl = Boolean(qEntry && bootEntry);
+  const canonicalStoredEntry = storedBootEntry ? canonicalizeBootEntryId(storedBootEntry) : null;
   const storedHasEntryMeta = Boolean(
     (stored?.bootEntryOverride && typeof stored.bootEntryOverride === 'object')
     || stored?.cloudVolumeId
@@ -128,22 +190,77 @@ export function readBootOverride({
     || stored?.cloudImageRef
     || stored?.cloudCatalogId,
   );
-  // If a URL `boot_entry` query param supersedes the stored target (or is malformed), drop
-  // the stored target's entry-bound override, cmdline, and Cloud pin metadata.
+  // If a URL `boot_entry` query param supersedes the stored target (comparing canonical
+  // source-qualified identities so `os-app.conf` === `local:os-app.conf` while keeping
+  // `cloud:...` strictly distinct) or is malformed, drop the stored target's entry-bound
+  // override, cmdline, and Cloud pin metadata.
   const urlReplacedEntry = Boolean(
-    qEntry && (
-      !bootEntry
-      || (validStoredEntry && bootEntry !== validStoredEntry)
-      || (!validStoredEntry && storedHasEntryMeta)
+    hasQEntryParam && (
+      !canonicalQEntry
+      || (canonicalStoredEntry && canonicalQEntry !== canonicalStoredEntry)
+      || (!canonicalStoredEntry && (hasStoredBootEntry || storedHasEntryMeta))
     ),
   );
-  const effectiveStored = urlReplacedEntry ? null : stored;
+  let effectiveStored = urlReplacedEntry ? null : stored;
+  if (!hasQEntryParam && !bootOverrideError) {
+    if (storedParseError) {
+      bootOverrideError = storedParseError;
+      effectiveStored = null;
+    } else if (hasStoredBootEntry && !canonicalStoredEntry) {
+      bootOverrideError = {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Invalid stored boot entry identifier.',
+        detail: storedBootEntry
+          ? `Invalid stored Stage 0 boot entry identifier '${storedBootEntry}'.`
+          : 'Malformed stored bootEntry field.',
+        ...(storedBootEntry ? { entry_id: storedBootEntry } : {}),
+      };
+      effectiveStored = null;
+    }
+  }
+  const bootEntry = hasQEntryParam ? canonicalQEntry : canonicalStoredEntry;
+  const bootEntryFromUrl = Boolean(hasQEntryParam && canonicalQEntry);
   const storedCmdline = typeof effectiveStored?.cmdlineOverride === 'string' && effectiveStored.cmdlineOverride.trim()
     ? effectiveStored.cmdlineOverride.trim()
     : null;
-  const cmdlineFromUrl = Boolean(qCmdline);
-  const cmdlineOverride = qCmdline || storedCmdline;
-  const bootEntryOverride = effectiveStored?.bootEntryOverride && typeof effectiveStored.bootEntryOverride === 'object'
+  let validQCmdline = null;
+  if (hasQCmdlineParam) {
+    const trimmedList = qCmdlineValues.map(v => v.trim());
+    if (trimmedList.some(v => !v)) {
+      bootOverrideError ??= {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Empty cmdline query parameter.',
+        detail: 'cmdline query parameter must contain a valid root= parameter.',
+        ...(bootEntry ? { entry_id: bootEntry } : {}),
+      };
+    } else if (new Set(trimmedList).size > 1) {
+      bootOverrideError ??= {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Conflicting cmdline query parameters.',
+        detail: trimmedList.join(' | '),
+        ...(bootEntry ? { entry_id: bootEntry } : {}),
+      };
+    } else {
+      validQCmdline = qCmdline;
+      const parsedQRoot = parseCanonicalBootRoot(validQCmdline);
+      if (!parsedQRoot.valid) {
+        bootOverrideError ??= {
+          kind: 'not_bootable',
+          errno: 'EINVAL',
+          message: parsedQRoot.error,
+          detail: validQCmdline,
+          root_spec: parsedQRoot.root,
+          ...(bootEntry ? { entry_id: bootEntry } : {}),
+        };
+      }
+    }
+  }
+  const cmdlineFromUrl = Boolean(validQCmdline);
+  const cmdlineOverride = validQCmdline || storedCmdline;
+  const bootEntryOverride = effectiveStored?.bootEntryOverride !== undefined && effectiveStored?.bootEntryOverride !== null
     ? effectiveStored.bootEntryOverride
     : null;
   const cloudVolumeId = typeof effectiveStored?.cloudVolumeId === 'string' && effectiveStored.cloudVolumeId
@@ -152,15 +269,17 @@ export function readBootOverride({
   const cloudTenant = typeof effectiveStored?.cloudTenant === 'string' && effectiveStored.cloudTenant
     ? effectiveStored.cloudTenant
     : null;
-  const cloudEspTenant = typeof effectiveStored?.cloudEspTenant === 'string' && effectiveStored.cloudEspTenant
-    ? effectiveStored.cloudEspTenant
+  const cloudEspTenant = typeof effectiveStored?.cloudEspTenant === 'string' && effectiveStored.cloudEspTenant.trim()
+    ? effectiveStored.cloudEspTenant.trim()
     : null;
-  const cloudEspVolumeId = typeof effectiveStored?.cloudEspVolumeId === 'string' && effectiveStored.cloudEspVolumeId
-    ? effectiveStored.cloudEspVolumeId
+  const cloudEspVolumeId = typeof effectiveStored?.cloudEspVolumeId === 'string' && effectiveStored.cloudEspVolumeId.trim()
+    ? effectiveStored.cloudEspVolumeId.trim()
     : null;
-  const cloudEspExpectedPublicRoot = typeof effectiveStored?.cloudEspExpectedPublicRoot === 'string'
-    && /^[a-f0-9]{96}$/.test(effectiveStored.cloudEspExpectedPublicRoot)
-    ? effectiveStored.cloudEspExpectedPublicRoot
+  const rawEspPin = effectiveStored?.cloudEspExpectedPublicRoot;
+  const trimmedEspPin = typeof rawEspPin === 'string' ? rawEspPin.trim().toLowerCase() : '';
+  const hasRawEspPin = rawEspPin !== undefined && rawEspPin !== null && rawEspPin !== '';
+  const cloudEspExpectedPublicRoot = trimmedEspPin && /^[a-f0-9]{96}$/.test(trimmedEspPin)
+    ? trimmedEspPin
     : null;
   const cloudImageRef = typeof effectiveStored?.cloudImageRef === 'string' && effectiveStored.cloudImageRef
     ? effectiveStored.cloudImageRef
@@ -168,16 +287,33 @@ export function readBootOverride({
   const cloudCatalogId = typeof effectiveStored?.cloudCatalogId === 'string' && effectiveStored.cloudCatalogId
     ? effectiveStored.cloudCatalogId
     : null;
+  if (!bootOverrideError) {
+    bootOverrideError = validateExplicitBootOverride({
+      ...(bootEntry ? { bootEntry } : {}),
+      ...(bootEntryOverride !== null ? { bootEntryOverride } : {}),
+      ...(cmdlineOverride ? { cmdlineOverride } : {}),
+      ...(effectiveStored?.cloudEspTenant !== undefined && effectiveStored?.cloudEspTenant !== null && effectiveStored?.cloudEspTenant !== ''
+        ? { cloudEspTenant: effectiveStored.cloudEspTenant }
+        : {}),
+      ...(effectiveStored?.cloudEspVolumeId !== undefined && effectiveStored?.cloudEspVolumeId !== null && effectiveStored?.cloudEspVolumeId !== ''
+        ? { cloudEspVolumeId: effectiveStored.cloudEspVolumeId }
+        : {}),
+      ...(hasRawEspPin ? { cloudEspExpectedPublicRoot: rawEspPin } : {}),
+    });
+  }
+  const safeBootEntryOverride = bootEntryOverride && typeof bootEntryOverride === 'object' && !Array.isArray(bootEntryOverride)
+    ? bootEntryOverride
+    : null;
   const path = entryPath(pathname || '/');
   const supportsStage0Menu = path === '' || path === '/' || path === '/index.html';
   const forceBootMenu = Boolean(qBootMenu || sessionOpenMenu || (supportsStage0Menu && hotkey));
-  if (!(bootEntry || bootEntryOverride || cmdlineOverride || forceBootMenu || supportsStage0Menu)) {
+  if (!(bootEntry || safeBootEntryOverride || cmdlineOverride || bootOverrideError || forceBootMenu || supportsStage0Menu)) {
     return null;
   }
   return {
     ...(bootEntry ? { bootEntry } : {}),
     ...(bootEntryFromUrl ? { bootEntryFromUrl: true } : {}),
-    ...(bootEntryOverride ? { bootEntryOverride } : {}),
+    ...(safeBootEntryOverride ? { bootEntryOverride: safeBootEntryOverride } : {}),
     ...(cmdlineOverride ? { cmdlineOverride } : {}),
     ...(cmdlineFromUrl ? { cmdlineFromUrl: true } : {}),
     ...(cmdlineFromUrl && storedCmdline ? { storedCmdlineOverride: storedCmdline } : {}),
@@ -188,6 +324,7 @@ export function readBootOverride({
     ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
     ...(cloudImageRef ? { cloudImageRef } : {}),
     ...(cloudCatalogId ? { cloudCatalogId } : {}),
+    ...(bootOverrideError ? { bootOverrideError } : {}),
     ...(forceBootMenu ? { forceBootMenu: true } : {}),
     ...(supportsStage0Menu ? { supportsStage0Menu: true } : {}),
   };
@@ -245,11 +382,20 @@ export function kernelPort() {
   };
   let pendingBootOverride = null;
   if (typeof globalThis.location !== 'undefined') {
+    // Phase 3 R5-M25: Isolate throwing `globalThis.sessionStorage` getters so URL-only boot
+    // controls (`?boot_menu=1`, `boot_entry`, `cmdline`, early hotkey) still work when storage
+    // is blocked (e.g. strict iframe/privacy settings).
+    let storage = null;
+    try {
+      storage = globalThis.sessionStorage ?? null;
+    } catch {
+      storage = null;
+    }
     try {
       pendingBootOverride = readBootOverride({
         search: globalThis.location.search,
         pathname: globalThis.location.pathname || '/',
-        sessionStorage: globalThis.sessionStorage,
+        sessionStorage: storage,
         hotkey: earlyBootMenuHotkey,
       });
     } catch { /* ignore */ }
