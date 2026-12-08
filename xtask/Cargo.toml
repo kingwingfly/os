@@ -7,7 +7,7 @@ edition = "2024"
 os-oci = { path = "../crates/oci" }
 abi = { package = "os-abi", path = "../crates/abi" }
 base64 = "0.23"
-cowfs = { package = "os-cowfs", path = "../crates/cowfs" }
+cowfs = { package = "os-cowfs", path = "../crates/cowfs", features = ["signing"] }
 cowtree = { package = "os-cowtree", path = "../crates/cowtree" }
 os-image = { path = "../crates/image" }
 os-core = { path = "../crates/core" }

@@ -5,6 +5,10 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+[features]
+default = []
+signing = ["os-image/signing"]
+
 [dependencies]
 os-oci = { path = "../oci" }
 abi = { package = "os-abi", path = "../abi" }
@@ -12,7 +16,7 @@ base64 = "0.23"
 cowtree = { package = "os-cowtree", path = "../cowtree" }
 flate2 = "1.1"
 os-core = { path = "../core" }
-os-image = { path = "../image" }
+os-image = { path = "../image", default-features = false }
 vfs = { package = "os-vfs", path = "../vfs" }
 serde.workspace = true
 serde_json.workspace = true
@@ -25,5 +29,6 @@ libc = "0.2"
 [dev-dependencies]
 cowtree = { package = "os-cowtree", path = "../cowtree", features = ["test-store"] }
 ml-dsa = { version = "0.1.2", default-features = false, features = ["alloc", "zeroize"] }
+os-image = { path = "../image", features = ["signing"] }
 pqc-common = { path = "../pqc-common" }
 slh-dsa = { version = "0.2.0", features = ["zeroize"] }

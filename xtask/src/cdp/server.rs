@@ -614,7 +614,7 @@ fn serve(
             let trust_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&raw_trust_bytes);
             let mut body_val = json!({
                 "format": "os.boot",
-                "version": 3,
+                "version": os_image::RELEASE_VERSION,
                 "default": rv2.release_id,
                 "protocol": 2,
                 "schema": 10,

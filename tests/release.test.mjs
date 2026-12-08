@@ -16,8 +16,11 @@ import {
   MANIFEST_MAX,
   PQC_VERIFY_CACHE_NAME,
   SIGNING_DOMAIN_IMAGE_V3,
+  SIGNING_DOMAIN_IMAGE_V4,
   SIGNING_DOMAIN_KERNEL_V3,
+  SIGNING_DOMAIN_KERNEL_V4,
   SIGNING_DOMAIN_RELEASE_V3,
+  SIGNING_DOMAIN_RELEASE_V4,
   SIGNING_DOMAIN_TRUST_ROTATION_V3,
   createBrowserOpfsStore,
   createOfflineInstaller,
@@ -29,10 +32,14 @@ import {
   parseStrictJsonBytes,
   parseStrictJsonText,
   validateImageV3Manifest,
+  validateImageV4Manifest,
   validateInitramfsDescriptorV3,
   validateKernelDescriptorV3,
   validateReleaseV3Manifest,
+  validateReleaseV4Manifest,
   validateTrustV3,
+  validateTrustV4,
+  verifyDualSignatureV4,
   verifyPqcDetached,
   verifyTrustRotationV3,
 } from '../web/kernel/offline-installer.js';
@@ -103,17 +110,41 @@ function genSlhDsa() {
   };
 }
 
-function signDetachedV3(keyObj, domain, payloadBytes) {
-  const sigBytes = sign(null, Buffer.from(payloadBytes), {
+const SIG_CACHE = new Map();
+function signDetached(keyObj, domain, payloadBytes, version = 4) {
+  const buf = Buffer.from(payloadBytes);
+  const cacheKey = `${version}:${keyObj.id}:${domain}:${sha384(buf)}`;
+  const cached = SIG_CACHE.get(cacheKey);
+  if (cached) return { ...cached };
+  const sigBytes = sign(null, buf, {
     key: keyObj.privateKey,
     context: Buffer.from(domain, 'utf8'),
   });
-  return {
+  const out = {
     format: 'os.signature',
-    version: 3,
+    version,
     alg: keyObj.alg,
     key: keyObj.id,
     signature: encodeBase64Url(sigBytes),
+  };
+  SIG_CACHE.set(cacheKey, out);
+  return { ...out };
+}
+
+function signDetachedV3(keyObj, domain, payloadBytes) {
+  return signDetached(keyObj, domain, payloadBytes, 3);
+}
+
+function signDetachedV4(keyObj, domain, payloadBytes) {
+  return signDetached(keyObj, domain, payloadBytes, 4);
+}
+
+function signDualV4(mlKey, slhKey, domain, payloadBytes) {
+  return {
+    version: 4,
+    domain,
+    mldsa: signDetachedV4(mlKey, domain, payloadBytes),
+    slh: signDetachedV4(slhKey, domain, payloadBytes),
   };
 }
 
@@ -123,19 +154,29 @@ function makeTrustV3({
   rootMldsa = [],
   rootSlh = [],
   releaseKeys = [],
+  releaseSlhKeys = null,
   revoked = [],
+  minDelegationRevocationSeq = undefined,
+  revokedDelegations = undefined,
+  delegations = undefined,
+  version = 4,
   pretty = false,
 } = {}) {
   const toMap = list => Object.fromEntries(list.map(k => [k.id, { ...k.entry }]));
+  const effSlh = releaseSlhKeys ?? [...new Set(releaseKeys.map(k => REL_SLH_FOR.get(k)).filter(Boolean))];
   const trust = {
     format: 'os.trust',
-    version: 3,
+    version,
     epoch,
     min_release_seq: minReleaseSeq,
     root_mldsa_keys: toMap(rootMldsa),
     root_slh_keys: toMap(rootSlh),
     release_keys: toMap(releaseKeys),
+    release_slh_keys: toMap(effSlh),
     revoked: [...revoked],
+    ...(minDelegationRevocationSeq !== undefined ? { min_delegation_revocation_seq: minDelegationRevocationSeq } : {}),
+    ...(revokedDelegations !== undefined ? { revoked_delegations: [...revokedDelegations] } : {}),
+    ...(delegations !== undefined ? { delegations } : {}),
   };
   const rawBytes = Buffer.from(pretty ? JSON.stringify(trust, null, 2) + '\n' : JSON.stringify(trust), 'utf8');
   return { trust, rawBytes, rawB64: encodeBase64Url(rawBytes) };
@@ -163,8 +204,8 @@ function makeDualSignedRotation({
   const signature = {
     format: 'os.rotation-signatures',
     version: 3,
-    mldsa: signDetachedV3(rootMldsaKey, domain, payloadBytes),
-    slh: signDetachedV3(rootSlhKey, domain, payloadBytes),
+    mldsa: signDetachedV4(rootMldsaKey, domain, payloadBytes),
+    slh: signDetachedV4(rootSlhKey, domain, payloadBytes),
   };
   if (mutateSig) mutateSig(signature, payloadBytes);
   return {
@@ -184,8 +225,20 @@ const REL_KEY_A = genMlDsa87();
 const REL_KEY_B = genMlDsa87();
 const REL_KEY_C = genMlDsa87();
 const REL_KEY_REVOKED = genMlDsa87();
+const REL_SLH_A = genSlhDsa();
+const REL_SLH_B = genSlhDsa();
+const REL_SLH_C = genSlhDsa();
+const REL_SLH_REVOKED = genSlhDsa();
 const ATTACKER_ML = genMlDsa87();
 const ATTACKER_SLH = genSlhDsa();
+const REL_SLH_FOR = new Map([
+  [REL_KEY_A, REL_SLH_A],
+  [REL_KEY_B, REL_SLH_B],
+  [REL_KEY_C, REL_SLH_C],
+  [REL_KEY_REVOKED, REL_SLH_REVOKED],
+  [ATTACKER_ML, ATTACKER_SLH],
+]);
+const slhFor = mlKey => REL_SLH_FOR.get(mlKey) ?? REL_SLH_A;
 
 // ============================================================================
 // 1. Direct pqc-verify.wasm primitives, IncrementalSha384 & strict encodings
@@ -259,15 +312,39 @@ test('pqc-verify.wasm: strict base64url, key_id domain separation, unknown field
   badIdTrust.release_keys['a'.repeat(96)] = { ...REL_KEY_A.entry };
   assert.throws(() => validateTrustV3(badIdTrust, pqc), /identifier mismatch/);
 
-  // Real ML-DSA-87 detached verify pass / wrong domain / tampered msg / revoked / unknown field
-  const msg = Buffer.from('{"format":"os.release","version":3}');
-  const sig = signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, msg);
-  assert.equal(await verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, msg, sig, trust, { pqc }), REL_KEY_A.id);
-  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_IMAGE_V3, msg, sig, trust, { pqc }), /Invalid ml-dsa-87 signature/);
-  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, Buffer.from(msg.toString() + ' '), sig, trust, { pqc }), /Invalid ml-dsa-87 signature/);
-  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, msg, { ...sig, extra: 1 }, trust, { pqc }), /Unknown field/);
-  const revokedSig = signDetachedV3(REL_KEY_REVOKED, SIGNING_DOMAIN_RELEASE_V3, msg);
-  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, msg, revokedSig, trust, { pqc }), /revoked/);
+  // Legacy v3 os.trust rejected (zero downgrade!)
+  assert.throws(() => validateTrustV4({ ...trust, version: 3 }, pqc), /Legacy v3 trust bundle rejected/);
+
+  // Real dual ML-DSA-87 + SLH-DSA-SHA2-256s v4 verify pass / wrong domain / tampered msg / revoked / unknown field / legacy v3 single-sig rejection
+  const msg = Buffer.from('{"format":"os.release","version":4}');
+  const sig = signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_RELEASE_V4, msg);
+  assert.equal(await verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, sig, trust, { pqc }), REL_KEY_A.id);
+  const dualRes = await verifyDualSignatureV4(SIGNING_DOMAIN_RELEASE_V4, msg, sig, trust, { pqc });
+  assert.equal(dualRes.mldsaKey, REL_KEY_A.id);
+  assert.equal(dualRes.slhKey, REL_SLH_A.id);
+  // Single-sig v3 payload and v3 signing domain MUST be rejected!
+  const legacySingleV3 = signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, msg);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, legacySingleV3, trust, { pqc }), /single-signature payload rejected/i);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V3, msg, legacySingleV3, trust, { pqc }), /single-signature|Legacy v3/i);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, signDetachedV4(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V4, msg), trust, { pqc }), /single-signature payload rejected/i);
+  // Missing or corrupted SLH-DSA half MUST be rejected!
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, { version: 4, domain: SIGNING_DOMAIN_RELEASE_V4, mldsa: sig.mldsa }, trust, { pqc }), /Missing required field 'slh'/);
+  const badSlhHalf = structuredClone(sig);
+  const slhBytes = decodeBase64UrlStrict(badSlhHalf.slh.signature, 29792);
+  slhBytes[0] ^= 0x01;
+  badSlhHalf.slh.signature = encodeBase64Url(slhBytes);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, badSlhHalf, trust, { pqc }), /Invalid slh-dsa-sha2-256s signature/i);
+  // Wrong domain, tampered msg, unknown field, revoked ML-DSA key, revoked SLH-DSA key
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_IMAGE_V4, msg, sig, trust, { pqc }), /Signature domain mismatch|Invalid ml-dsa-87 signature/);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, Buffer.from(msg.toString() + ' '), sig, trust, { pqc }), /Invalid ml-dsa-87 signature/);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, { ...sig, extra: 1 }, trust, { pqc }), /Unknown field/);
+  const revokedSig = signDualV4(REL_KEY_REVOKED, REL_SLH_A, SIGNING_DOMAIN_RELEASE_V4, msg);
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, revokedSig, trust, { pqc }), /revoked/);
+  const trustSlhRevoked = makeTrustV3({
+    epoch: 1, minReleaseSeq: 0, rootMldsa: [ROOT_ML_1], rootSlh: [ROOT_SLH_1],
+    releaseKeys: [REL_KEY_A], releaseSlhKeys: [REL_SLH_A], revoked: [REL_SLH_A.id],
+  }).trust;
+  await assert.rejects(verifyPqcDetached(SIGNING_DOMAIN_RELEASE_V4, msg, sig, trustSlhRevoked, { pqc }), /revoked/);
 });
 
 // ============================================================================
@@ -343,7 +420,7 @@ test('Dual-signed os.trust.rotation.v3 chains epoch 1 -> 2 -> 3 over exact raw b
     /Missing required field 'slh'/,
   );
   const badSlhSig = structuredClone(rot12.signature);
-  badSlhSig.slh = signDetachedV3(ATTACKER_SLH, SIGNING_DOMAIN_TRUST_ROTATION_V3, rot12.payloadBytes);
+  badSlhSig.slh = signDetachedV4(ATTACKER_SLH, SIGNING_DOMAIN_TRUST_ROTATION_V3, rot12.payloadBytes);
   await assert.rejects(
     verifyTrustRotationV3(t1.rawBytes, t1.trust, rot12.payloadBytes, badSlhSig, { pqc }),
     /not trusted/,
@@ -377,7 +454,7 @@ test('Dual-signed os.trust.rotation.v3 chains epoch 1 -> 2 -> 3 over exact raw b
 
   // Release key attempting to sign root rotation -> REJECTED!
   const relAsRoot = structuredClone(rot12.signature);
-  relAsRoot.mldsa = signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_TRUST_ROTATION_V3, rot12.payloadBytes);
+  relAsRoot.mldsa = signDetachedV4(REL_KEY_A, SIGNING_DOMAIN_TRUST_ROTATION_V3, rot12.payloadBytes);
   await assert.rejects(
     verifyTrustRotationV3(t1.rawBytes, t1.trust, rot12.payloadBytes, relAsRoot, { pqc }),
     /not trusted/,
@@ -507,8 +584,8 @@ async function releaseJsFixture(change = () => {}) {
   });
   const manifestObj = {
     format: 'os.release',
-    version: 3,
-    name: 'unit-v3',
+    version: 4,
+    name: 'unit-v4',
     loader: {
       entry: '/index.html',
       client_kernel_js: '/client-kernel.js',
@@ -533,10 +610,10 @@ async function releaseJsFixture(change = () => {}) {
   };
   const state = {
     manifestObj,
-    domain: SIGNING_DOMAIN_RELEASE_V3,
+    domain: SIGNING_DOMAIN_RELEASE_V4,
     entries: {
       format: 'os.boot',
-      version: 3,
+      version: 4,
       protocol: 2,
       schema: 10,
       default: '',
@@ -544,6 +621,7 @@ async function releaseJsFixture(change = () => {}) {
       trust_b64: trustPack.rawB64,
     },
     signingKey: REL_KEY_A,
+    signingSlhKey: REL_SLH_A,
     tamperBytes: null,
     tamperSig: null,
     idOverride: null,
@@ -556,7 +634,7 @@ async function releaseJsFixture(change = () => {}) {
     state.entries.trust_b64 = encodeBase64Url(Buffer.from(JSON.stringify(state.entries.trust), 'utf8'));
   }
   const prefix = `/boot/releases/${id}/assets`;
-  const signature = state.tamperSig ?? signDetachedV3(state.signingKey, state.domain, bytes);
+  const signature = state.tamperSig ?? signDualV4(state.signingKey, state.signingSlhKey ?? slhFor(state.signingKey), state.domain, bytes);
   const saved = { location: globalThis.location, fetch: globalThis.fetch, flag: globalThis.__osReleaseFetch };
   const requests = [];
   globalThis.location = { pathname: prefix + '/index.html', href: 'https://os.test' + prefix + '/index.html', origin: 'https://os.test' };
@@ -607,15 +685,29 @@ for (const [name, change, message] of [
   ['byte tampering', s => { s.tamperBytes = Buffer.concat([Buffer.from(JSON.stringify(s.manifestObj)), Buffer.from(' ')]); }, /digest mismatch/],
   ['revoked release key', s => { s.entries.trust.revoked.push(REL_KEY_A.id); s.syncTrustB64 = true; }, /revoked/],
   ['unknown publisher', s => { s.entries.trust.release_keys = {}; s.syncTrustB64 = true; }, /not trusted/],
-  ['signature tampering', s => { s.tamperSig = { format: 'os.signature', version: 3, alg: ALG_ML_DSA_87, key: REL_KEY_A.id, signature: encodeBase64Url(new Uint8Array(4627)) }; }, /Invalid release signature/],
-  ['wrong signing domain (os.image.v3)', s => { s.domain = SIGNING_DOMAIN_IMAGE_V3; }, /Invalid release signature/],
-  ['legacy v2 signing domain', s => { s.domain = 'os.release.v2'; }, /Invalid release signature/],
+  ['signature tampering (zeroed dual sig)', s => {
+    s.tamperSig = {
+      version: 4,
+      domain: SIGNING_DOMAIN_RELEASE_V4,
+      mldsa: { format: 'os.signature', version: 4, alg: ALG_ML_DSA_87, key: REL_KEY_A.id, signature: encodeBase64Url(new Uint8Array(4627)) },
+      slh: { format: 'os.signature', version: 4, alg: ALG_SLH_DSA_SHA2_256S, key: REL_SLH_A.id, signature: encodeBase64Url(new Uint8Array(29792)) },
+    };
+  }, /Invalid (release|ml-dsa-87) signature/],
+  ['legacy single-sig v3 payload rejected', s => {
+    const bytes = Buffer.from(JSON.stringify(s.manifestObj));
+    s.tamperSig = signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, bytes);
+  }, /single-signature payload rejected/i],
+  ['wrong signing domain (os.image.v4)', s => { s.domain = SIGNING_DOMAIN_IMAGE_V4; }, /domain mismatch|Invalid release signature/i],
+  ['legacy v3 signing domain', s => { s.domain = SIGNING_DOMAIN_RELEASE_V3; }, /Legacy v3|domain mismatch|Invalid release signature/i],
+  ['legacy v2 signing domain', s => { s.domain = 'os.release.v2'; }, /domain mismatch|Invalid release signature/i],
   ['unknown field in signature', s => {
     const bytes = Buffer.from(JSON.stringify(s.manifestObj));
-    s.tamperSig = { ...signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, bytes), bogus: 1 };
+    s.tamperSig = { ...signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_RELEASE_V4, bytes), bogus: 1 };
   }, /Unknown field/],
+  ['legacy v3 release version', s => { s.manifestObj.version = 3; }, /Legacy v3|Incompatible release metadata/i],
   ['v2 release version', s => { s.manifestObj.version = 2; }, /Incompatible release metadata/],
   ['missing pqc_verify_sha384', s => { delete s.manifestObj.loader.pqc_verify_sha384; }, /Incompatible release metadata/],
+  ['legacy v3 authority boot entries version', s => { s.entries.version = 3; }, /incompatible/i],
   ['v2 authority boot entries version', s => { s.entries.version = 2; }, /incompatible/],
   ['v1 authority protocol', s => { s.entries.protocol = 1; }, /incompatible/],
   ['incompatible authority schema', s => { s.entries.schema = 9; }, /incompatible/],
@@ -882,7 +974,8 @@ function makeSignedReleaseV3Bundle(name, {
     return { type: 'file', sha384: sha, size: buf.length, chunk_size: chunkSize, chunks: chunkDigests(buf, chunkSize) };
   };
   const dirEntry = (path, mode = 0o755) => ({ path, uid: 0, gid: 0, mode, node: { type: 'directory' } });
-  const signDoc = (domain, buf, key = releaseKey) => Buffer.from(JSON.stringify(signDetachedV3(key, domain, buf)));
+  const signDoc = (domain, buf, key = releaseKey, slhKey = null) =>
+    Buffer.from(JSON.stringify(signDualV4(key, slhKey ?? slhFor(key), domain, buf)));
 
   const wasmBytes = Buffer.concat([Buffer.from('\0asm\x01\0\0\0'), Buffer.alloc(CHUNK_SIZE_MIN + 32, name.charCodeAt(0))]);
   const kernelWasm = Buffer.from('\0asm\x01\0\0\0' + name);
@@ -891,7 +984,7 @@ function makeSignedReleaseV3Bundle(name, {
 
   const bootImg = {
     format: 'os.image',
-    version: 3,
+    version: 4,
     kind: 'boot',
     name,
     revision: '1',
@@ -910,7 +1003,7 @@ function makeSignedReleaseV3Bundle(name, {
   };
   const initramfsImg = {
     format: 'os.image',
-    version: 3,
+    version: 4,
     kind: 'initramfs',
     name,
     revision: '1',
@@ -932,7 +1025,7 @@ function makeSignedReleaseV3Bundle(name, {
   };
   const rootTemplateImg = {
     format: 'os.image',
-    version: 3,
+    version: 4,
     kind: 'roottemplate',
     name,
     revision: '1',
@@ -951,7 +1044,7 @@ function makeSignedReleaseV3Bundle(name, {
   };
   const baseImg = {
     format: 'os.image',
-    version: 3,
+    version: 4,
     kind: 'base',
     name,
     revision: '1',
@@ -978,7 +1071,7 @@ function makeSignedReleaseV3Bundle(name, {
     trustPack: defaultTrust,
     blobs,
     routes,
-    releaseVersion: 3,
+    releaseVersion: 4,
   };
   mutate(ctx);
 
@@ -987,7 +1080,7 @@ function makeSignedReleaseV3Bundle(name, {
     const buf = Buffer.from(JSON.stringify(img));
     const id = sha384(buf);
     routes.set(`/boot/images/${id}.json`, buf);
-    routes.set(`/boot/images/${id}.sig`, signDoc(SIGNING_DOMAIN_IMAGE_V3, buf));
+    routes.set(`/boot/images/${id}.sig`, signDoc(SIGNING_DOMAIN_IMAGE_V4, buf));
     return id;
   };
   const bootId = registerImage(ctx.bootImg);
@@ -1012,7 +1105,7 @@ function makeSignedReleaseV3Bundle(name, {
   ctx.mutateKernelDesc?.(kernelDesc, { initramfsId, kernelWasm });
   const kernelBuf = ctx.customKernelBytes ?? Buffer.from(JSON.stringify(kernelDesc));
   const kernelDescSha = ctx.kernelDescShaOverride ?? sha384(kernelBuf);
-  const kernelSigBuf = ctx.customKernelSig ?? signDoc(SIGNING_DOMAIN_KERNEL_V3, kernelBuf, ctx.kernelKey ?? releaseKey);
+  const kernelSigBuf = ctx.customKernelSig ?? signDoc(SIGNING_DOMAIN_KERNEL_V4, kernelBuf, ctx.kernelKey ?? releaseKey, ctx.kernelSlhKey ?? null);
 
   const initramfsDesc = {
     abi_version: 1,
@@ -1027,7 +1120,7 @@ function makeSignedReleaseV3Bundle(name, {
   ctx.mutateInitramfsDesc?.(initramfsDesc, { initramfsId });
   const initramfsDescBuf = ctx.customInitramfsDescBytes ?? Buffer.from(JSON.stringify(initramfsDesc));
   const initramfsDescSha = ctx.initramfsDescShaOverride ?? sha384(initramfsDescBuf);
-  const initramfsSigBuf = ctx.customInitramfsSig ?? signDoc(SIGNING_DOMAIN_KERNEL_V3, initramfsDescBuf, ctx.initramfsKey ?? releaseKey);
+  const initramfsSigBuf = ctx.customInitramfsSig ?? signDoc(SIGNING_DOMAIN_KERNEL_V4, initramfsDescBuf, ctx.initramfsKey ?? releaseKey, ctx.initramfsSlhKey ?? null);
 
   const releaseObj = {
     format: 'os.release',
@@ -1060,7 +1153,7 @@ function makeSignedReleaseV3Bundle(name, {
   const releaseBuf = Buffer.from(JSON.stringify(releaseObj));
   const releaseId = sha384(releaseBuf);
   routes.set(`/boot/releases/${releaseId}/manifest.json`, releaseBuf);
-  routes.set(`/boot/releases/${releaseId}/signature.json`, ctx.customReleaseSig ?? signDoc(SIGNING_DOMAIN_RELEASE_V3, releaseBuf));
+  routes.set(`/boot/releases/${releaseId}/signature.json`, ctx.customReleaseSig ?? signDoc(SIGNING_DOMAIN_RELEASE_V4, releaseBuf));
   routes.set(`/boot/releases/${releaseId}/kernel.json`, kernelBuf);
   routes.set(`/boot/releases/${releaseId}/kernel.sig`, kernelSigBuf);
   routes.set(`/boot/releases/${releaseId}/initramfs.json`, initramfsDescBuf);
@@ -1075,7 +1168,7 @@ function makeSignedReleaseV3Bundle(name, {
   }
   const bootEntries = {
     format: 'os.boot',
-    version: 3,
+    version: 4,
     default: releaseId,
     protocol: 2,
     schema: 10,
@@ -1192,17 +1285,40 @@ test('OfflineInstaller pins Release v3 (ML-DSA-87 + SHA-384 + pqc-verify) atomic
       releaseKey: ATTACKER_ML,
       trustPack,
     })],
-    ['invalid signature', makeSignedReleaseV3Bundle('bad-sig', {
+    ['invalid signature (legacy single-sig v3)', makeSignedReleaseV3Bundle('bad-single-v3', {
+      releaseKey: REL_KEY_A,
+      trustPack,
+      mutate: ctx => {
+        ctx.postMutate = ({ routes, releaseId }) => {
+          const relBytes = routes.get(`/boot/releases/${releaseId}/manifest.json`);
+          routes.set(`/boot/releases/${releaseId}/signature.json`, Buffer.from(JSON.stringify(
+            signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, relBytes),
+          )));
+        };
+      },
+    })],
+    ['invalid signature (zeroed dual v4)', makeSignedReleaseV3Bundle('bad-sig', {
       releaseKey: REL_KEY_A,
       trustPack,
       mutate: ctx => {
         ctx.postMutate = ({ routes, releaseId, keyId }) => {
           routes.set(`/boot/releases/${releaseId}/signature.json`, Buffer.from(JSON.stringify({
-            format: 'os.signature',
-            version: 3,
-            alg: ALG_ML_DSA_87,
-            key: keyId,
-            signature: encodeBase64Url(new Uint8Array(4627)),
+            version: 4,
+            domain: SIGNING_DOMAIN_RELEASE_V4,
+            mldsa: {
+              format: 'os.signature',
+              version: 4,
+              alg: ALG_ML_DSA_87,
+              key: keyId,
+              signature: encodeBase64Url(new Uint8Array(4627)),
+            },
+            slh: {
+              format: 'os.signature',
+              version: 4,
+              alg: ALG_SLH_DSA_SHA2_256S,
+              key: REL_SLH_A.id,
+              signature: encodeBase64Url(new Uint8Array(29792)),
+            },
           })));
         };
       },
@@ -1229,7 +1345,7 @@ test('OfflineInstaller pins Release v3 (ML-DSA-87 + SHA-384 + pqc-verify) atomic
       trustPack,
       extraConfext: (fileNode, dirEntry) => ({
         format: 'os.image',
-        version: 3,
+        version: 4,
         kind: 'confext',
         name: 'evil-confext',
         revision: '1',
@@ -1464,7 +1580,7 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
   activeRoutes = new Map([
     ['/boot/entries', Buffer.from(JSON.stringify({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: rel1.releaseId,
       protocol: 2,
       schema: 10,
@@ -1483,7 +1599,7 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
   activeRoutes = new Map([
     ['/boot/entries', Buffer.from(JSON.stringify({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: rel1.releaseId,
       protocol: 2,
       schema: 10,
@@ -1511,7 +1627,7 @@ test('F2-01 + H9/B6: unsigned /boot/entries revocation & min_release_seq injecti
   activeRoutes = new Map([
     ['/boot/entries', Buffer.from(JSON.stringify({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: rel2.releaseId,
       protocol: 2,
       schema: 10,
@@ -1602,7 +1718,7 @@ test('F2-02: OfflineInstaller rejects symlink escapes, composition violations, a
       mutate: ctx => {
         ctx.extraSysext = [{
           format: 'os.image',
-          version: 3,
+          version: 4,
           kind: 'sysext',
           name: 'bad-link',
           revision: '1',
@@ -1620,7 +1736,7 @@ test('F2-02: OfflineInstaller rejects symlink escapes, composition violations, a
       mutate: ctx => {
         ctx.extraSysext = [{
           format: 'os.image',
-          version: 3,
+          version: 4,
           kind: 'sysext',
           name: 'shadow',
           revision: '1',
@@ -2102,7 +2218,7 @@ test('WEB-R3-P1-01 + H9: zero-network verifyRelease() allows authorized healthy 
     });
     globalThis.fetch = async () => Response.json({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: rel1.releaseId,
       protocol: 2,
       schema: 10,
@@ -2371,7 +2487,7 @@ test('B1 Classic ServiceWorker lexical const glue (__OS_BUNDLED_PQC_VERIFY_GLUE)
       if (path === '/boot/entries') {
         return Response.json({
           format: 'os.boot',
-          version: 3,
+          version: 4,
           default: null,
           protocol: 2,
           schema: 10,
@@ -3160,7 +3276,7 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
     // Server publishes rotation 1 -> 2 (and continues publishing it across refreshes).
     serverEntriesBody = Buffer.from(JSON.stringify({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: rel1.releaseId,
       protocol: 2,
       schema: 10,
@@ -3183,7 +3299,7 @@ test('H5: idempotent rotation reconciliation survives two consecutive refreshes 
     // SW skips already-committed rot12 prefix and applies ONLY suffix rot23 -> advances to epoch 3!
     serverEntriesBody = Buffer.from(JSON.stringify({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: null,
       protocol: 2,
       schema: 10,
@@ -3281,7 +3397,7 @@ test('C2/C3: offline-installer fetches, verifies, binds, persists, and serves ke
       trustPack,
       mutate: ctx => {
         ctx.postMutate = ({ routes, releaseId, kernelBuf }) => {
-          routes.set(`/boot/releases/${releaseId}/kernel.sig`, Buffer.from(JSON.stringify(signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, kernelBuf))));
+          routes.set(`/boot/releases/${releaseId}/kernel.sig`, Buffer.from(JSON.stringify(signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_RELEASE_V4, kernelBuf))));
         };
       },
     })],
@@ -3332,8 +3448,8 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
   const dupRotSig = {
     format: 'os.rotation-signatures',
     version: 3,
-    mldsa: signDetachedV3(ROOT_ML_1, SIGNING_DOMAIN_TRUST_ROTATION_V3, dupRotRaw),
-    slh: signDetachedV3(ROOT_SLH_1, SIGNING_DOMAIN_TRUST_ROTATION_V3, dupRotRaw),
+    mldsa: signDetachedV4(ROOT_ML_1, SIGNING_DOMAIN_TRUST_ROTATION_V3, dupRotRaw),
+    slh: signDetachedV4(ROOT_SLH_1, SIGNING_DOMAIN_TRUST_ROTATION_V3, dupRotRaw),
   };
   await assert.rejects(verifyTrustRotationV3(t1.rawBytes, null, dupRotRaw, dupRotSig, { pqc }), /Duplicate JSON key/);
   await assert.rejects(releaseMod.verifyTrustRotationV3(t1.rawBytes, null, dupRotRaw, dupRotSig, pqc), /Duplicate JSON key/);
@@ -3357,7 +3473,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
   // 3. Strict typed range checks reject empty/missing/string/float/inverted bounds!
   const baseRelease = {
     format: 'os.release',
-    version: 3,
+    version: 4,
     name: 'range-test',
     loader: {
       entry: '/index.html',
@@ -3391,9 +3507,9 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
   // 3b. Strict JSON integer grammar rejects decimal/exponent/-0/precision-loss tokens across ALL integer fields!
   {
     const baseTrustJson = JSON.stringify(t1.trust);
-    for (const badTok of ['3.0', '3e0', '3E0']) {
-      assert.throws(() => validateTrustV3(parseStrictJsonText(baseTrustJson.replace('"version":3', `"version":${badTok}`)), pqc));
-      assert.throws(() => releaseMod.validateTrustV3(releaseMod.parseStrictJsonText(baseTrustJson.replace('"version":3', `"version":${badTok}`)), pqc));
+    for (const badTok of ['4.0', '4e0', '4E0']) {
+      assert.throws(() => validateTrustV4(parseStrictJsonText(baseTrustJson.replace('"version":4', `"version":${badTok}`)), pqc));
+      assert.throws(() => releaseMod.validateTrustV4(releaseMod.parseStrictJsonText(baseTrustJson.replace('"version":4', `"version":${badTok}`)), pqc));
     }
     for (const badTok of ['1.0', '1e0', '1E0', '9007199254740993']) {
       assert.throws(() => validateTrustV3(parseStrictJsonText(baseTrustJson.replace('"epoch":1', `"epoch":${badTok}`)), pqc));
@@ -3405,8 +3521,8 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     }
     const baseRelJson = JSON.stringify({ ...baseRelease, release_seq: 5 });
     for (const [orig, bad] of [
-      ['"version":3', '"version":3.0'],
-      ['"version":3', '"version":3e0'],
+      ['"version":4', '"version":4.0'],
+      ['"version":4', '"version":4e0'],
       ['"release_seq":5', '"release_seq":5.0'],
       ['"release_seq":5', '"release_seq":5e0'],
       ['"release_seq":5', '"release_seq":1E2'],
@@ -3424,16 +3540,17 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
       assert.throws(() => validateKernelDescriptorV3(parseStrictJsonText(baseKernelJson.replace('"abi_version":1', `"abi_version":${badTok}`))));
     }
     const baseImgJson = JSON.stringify({
-      format: 'os.image', version: 3, kind: 'boot', name: 'boot', revision: '1', abi: 1,
+      format: 'os.image', version: 4, kind: 'boot', name: 'boot', revision: '1', abi: 1,
       features: ['wasi-preview1'], level: 1, provenance: {},
       entries: [{
         path: '/index.html', uid: 0, gid: 0, mode: 420,
         node: { type: 'file', sha384: EMPTY_SHA384, size: 0, chunk_size: CHUNK_SIZE_MIN, chunks: [] },
       }],
     });
-    validateImageV3Manifest(parseStrictJsonText(baseImgJson), 'boot');
+    validateImageV4Manifest(parseStrictJsonText(baseImgJson), 'boot');
+    assert.throws(() => validateImageV4Manifest(parseStrictJsonText(baseImgJson.replace('"version":4', '"version":3')), 'boot'), /Legacy v3|Unsupported/i);
     for (const [orig, bad] of [
-      ['"version":3', '"version":3.0'],
+      ['"version":4', '"version":4.0'],
       ['"abi":1', '"abi":1e0'],
       ['"level":1', '"level":1E0'],
       ['"uid":0', '"uid":0.0'],
@@ -3453,7 +3570,7 @@ test('Mediums/Lows: duplicate-key JSON rejection, strict typed range checks, pre
     const rel = makeSignedReleaseV3Bundle('no-raw-trust', { releaseKey: REL_KEY_A, trustPack: t1 });
     rel.routes.set('/boot/entries', Buffer.from(JSON.stringify({
       format: 'os.boot',
-      version: 3,
+      version: 4,
       default: rel.releaseId,
       protocol: 2,
       schema: 10,
@@ -3720,7 +3837,7 @@ test('H2 / F1: offline-installer fetches, verifies, binds, persists, serves init
       releaseKey: REL_KEY_A, trustPack: trust1,
       mutate: ctx => {
         ctx.postMutate = ({ routes, releaseId, initramfsDescBuf }) => {
-          routes.set(`/boot/releases/${releaseId}/initramfs.sig`, Buffer.from(JSON.stringify(signDetachedV3(REL_KEY_A, SIGNING_DOMAIN_RELEASE_V3, initramfsDescBuf))));
+          routes.set(`/boot/releases/${releaseId}/initramfs.sig`, Buffer.from(JSON.stringify(signDualV4(REL_KEY_A, REL_SLH_A, SIGNING_DOMAIN_RELEASE_V4, initramfsDescBuf))));
         };
       },
     })],
@@ -3993,7 +4110,7 @@ test('B2 + H1 + H3/F4: client.js authenticates Release v3 + client_kernel_bg.was
     // Duplicate JSON key in /boot/entries MUST be rejected (Medium client.js:1171 fix)!
     const dupRoutes = new Map(rel.routes);
     dupRoutes.set('/boot/entries', Buffer.from(
-      `{"format":"os.boot","version":99,"version":3,"protocol":2,"schema":10,"default":"${rel.releaseId}","trust":${trust1.rawBytes.toString('utf8')},"trust_b64":"${trust1.rawB64}"}`,
+      `{"format":"os.boot","version":99,"version":4,"protocol":2,"schema":10,"default":"${rel.releaseId}","trust":${trust1.rawBytes.toString('utf8')},"trust_b64":"${trust1.rawB64}"}`,
     ));
     await assert.rejects(
       mod.authenticateOnlineReleaseV3(rel.releaseId, {
@@ -4306,7 +4423,10 @@ test('B2 + H1 + H3/F4: client.js authenticates Release v3 + client_kernel_bg.was
   {
     const badRoutes = new Map(rel.routes);
     badRoutes.set(`/boot/releases/${rel.releaseId}/kernel.sig`, Buffer.from(JSON.stringify({
-      format: 'os.signature', version: 3, alg: ALG_ML_DSA_87, key: REL_KEY_A.id, signature: encodeBase64Url(new Uint8Array(4627)),
+      version: 4,
+      domain: SIGNING_DOMAIN_KERNEL_V4,
+      mldsa: { format: 'os.signature', version: 4, alg: ALG_ML_DSA_87, key: REL_KEY_A.id, signature: encodeBase64Url(new Uint8Array(4627)) },
+      slh: { format: 'os.signature', version: 4, alg: ALG_SLH_DSA_SHA2_256S, key: REL_SLH_A.id, signature: encodeBase64Url(new Uint8Array(29792)) },
     })));
     const h = await runClientWorkerHarness({
       href: `https://os.test/boot/releases/${rel.releaseId}/assets/client-kernel.js`,

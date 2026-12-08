@@ -5071,4 +5071,452 @@ mod tests {
         assert_eq!(item.status, 200);
         assert_eq!(item.body["item"]["revoked"], json!(true));
     }
+
+    #[test]
+    fn cross_crate_byte_parity_os_image_and_pqc_auth_wrapped_dual_sigs() {
+        use pqc_auth::publisher_key::{
+            PublisherWrapRecipient, generate_publisher_key_wrapped,
+            sign_wrapped_publisher_dual_ctx,
+        };
+
+        // Helper: reconstruct FIPS 205 128-byte SLH-DSA-SHA2-256s secret key
+        // (SK.seed || SK.prf || PK.seed || PK.root) from a PublisherKeyBundle.
+        let bundle_to_slh_sk = |bundle: &PublisherKeyBundle| -> [u8; 128] {
+            let pk = bundle.public_keys();
+            assert_eq!(pk.slh_dsa_sha2_256s_pk.len(), 64);
+            assert_eq!(&pk.slh_dsa_sha2_256s_pk[..32], &bundle.slh_dsa_pk_seed);
+            let mut sk = [0u8; 128];
+            sk[0..32].copy_from_slice(&bundle.slh_dsa_sk_seed);
+            sk[32..64].copy_from_slice(&bundle.slh_dsa_sk_prf);
+            sk[64..128].copy_from_slice(&pk.slh_dsa_sha2_256s_pk);
+            assert_eq!(
+                os_image::slh_dsa_public_key_from_secret(&sk).unwrap(),
+                pk.slh_dsa_sha2_256s_pk
+            );
+            assert_eq!(
+                os_image::mldsa87_public_key_from_seed(&bundle.ml_dsa_87_seed),
+                pk.ml_dsa_87_pk
+            );
+            assert_eq!(
+                os_image::key_id_hex(ALG_ML_DSA_87, &pk.ml_dsa_87_pk),
+                pk.dsa_kid_hex
+            );
+            assert_eq!(
+                os_image::key_id_hex(ALG_SLH_DSA_SHA2_256S, &pk.slh_dsa_sha2_256s_pk),
+                pk.slh_kid_hex
+            );
+            sk
+        };
+
+        let (mut db, root, alice, _bob) = setup_db();
+        let fx = fixtures();
+
+        // 1. Official cold-root delegation signed via `os_image::sign_cold_root_delegation_v4`
+        //    + official_public DDI signed via `os_image::sign_catalog_ddi_v4`.
+        let root_fx = &fx.cold_root;
+        let root_slh_sk = bundle_to_slh_sk(&root_fx.bundle);
+        let del_fx = &fx.official_delegate;
+        let del_slh_sk = bundle_to_slh_sk(&del_fx.bundle);
+
+        let mut img_trust = os_image::Trust {
+            format: TRUST_FORMAT.into(),
+            version: os_image::TRUST_VERSION,
+            epoch: 1,
+            min_release_seq: 1,
+            root_mldsa_keys: BTreeMap::new(),
+            root_slh_keys: BTreeMap::new(),
+            release_keys: BTreeMap::new(),
+            release_slh_keys: BTreeMap::new(),
+            revoked: BTreeSet::new(),
+            min_delegation_revocation_seq: 7,
+            revoked_delegations: BTreeSet::new(),
+            delegations: Vec::new(),
+        };
+        img_trust
+            .root_mldsa_keys
+            .insert(
+                root_fx.dsa_kid.clone(),
+                os_image::TrustKeyEntry {
+                    alg: ALG_ML_DSA_87.into(),
+                    public_key: root_fx.dsa_pk_b64.clone(),
+                },
+            );
+        img_trust
+            .root_slh_keys
+            .insert(
+                root_fx.slh_kid.clone(),
+                os_image::TrustKeyEntry {
+                    alg: ALG_SLH_DSA_SHA2_256S.into(),
+                    public_key: root_fx.slh_pk_b64.clone(),
+                },
+            );
+        let trust_json = serde_json::to_string(&img_trust).unwrap();
+        let trust_sha384 = sha384_hex(trust_json.as_bytes());
+
+        let img_delegation = os_image::ColdRootDelegationV4 {
+            version: os_image::DELEGATION_VERSION,
+            delegation_id: "del-parity-2026".into(),
+            scope: os_image::CatalogScope::OfficialPublic.as_str().into(),
+            publisher: os_image::OFFICIAL_PUBLISHER.into(),
+            publisher_key_id: "pk:official:parity".into(),
+            key_epoch: 2,
+            ml_dsa_87_pk_b64: del_fx.dsa_pk_b64.clone(),
+            dsa_kid_hex: del_fx.dsa_kid.clone(),
+            slh_dsa_sha2_256s_pk_b64: del_fx.slh_pk_b64.clone(),
+            slh_kid_hex: del_fx.slh_kid.clone(),
+            not_before: NOW - 60,
+            expires_at: NOW + 3600,
+            revocation_seq: 7,
+        };
+        let signed_del = os_image::sign_cold_root_delegation_v4(
+            img_delegation,
+            &root_fx.bundle.ml_dsa_87_seed,
+            &root_slh_sk,
+        )
+        .expect("os_image sign_cold_root_delegation_v4");
+        let signed_del_json = serde_json::to_string(&signed_del).unwrap();
+
+        let reg_res = register_delegation_db(
+            &mut db,
+            &root,
+            RegisterDelegationReq {
+                trust_json: Some(trust_json),
+                delegation_json: Some(signed_del_json),
+                delegation: None,
+            },
+            Some(&trust_sha384),
+            NOW,
+        );
+        assert_eq!(reg_res.status, 201, "delegation parity failed: {:?}", reg_res.body);
+
+        let official_manifest = os_image::CatalogDdiManifestV4 {
+            schema_version: os_image::CATALOG_DDI_VERSION,
+            publisher: "root".into(),
+            scope: os_image::CatalogScope::OfficialPublic,
+            kind: os_image::DdiKind::Rootfs,
+            slug: "parity-base".into(),
+            version: "1.0.0".into(),
+            publisher_key_id: "pk:official:parity".into(),
+            key_epoch: 2,
+            root_digest_sha384: ROOT_DIGEST_A.into(),
+            encryption_mode: Some(ENCRYPTION_PUBLIC_UNENCRYPTED.into()),
+            oci_ref: Some("registry.internal/official/parity-base:1.0.0".into()),
+            volume_id: Some("vol_official_parity_base".into()),
+            tenant: Some("org-personal-0".into()),
+            description: Some("Cross-crate parity DDI".into()),
+            architecture: Some("wasm32-wasix".into()),
+            size_bytes: Some(8192),
+            created_at: Some(NOW),
+        };
+        let official_manifest_json = serde_json::to_string(&official_manifest).unwrap();
+        let official_sig = os_image::sign_catalog_ddi_v4(
+            official_manifest_json.as_bytes(),
+            &del_fx.bundle.ml_dsa_87_seed,
+            &del_slh_sk,
+        )
+        .expect("os_image sign_catalog_ddi_v4");
+
+        // Verify worker transcript matches `os_image::catalog_ddi_v4_transcript` byte-for-byte.
+        let worker_official_manifest: CatalogDdiManifestV4 =
+            os_image::parse(official_manifest_json.as_bytes()).unwrap();
+        assert_eq!(
+            catalog_ddi_v4_transcript(&worker_official_manifest, official_manifest_json.as_bytes()),
+            os_image::catalog_ddi_v4_transcript(
+                &official_manifest,
+                official_manifest_json.as_bytes()
+            )
+            .unwrap()
+        );
+
+        let official_req = PublishCatalogDdiReq {
+            publisher: "root".into(),
+            scope: "official_public".into(),
+            kind: "rootfs".into(),
+            slug: "parity-base".into(),
+            version: "1.0.0".into(),
+            publisher_key_id: "pk:official:parity".into(),
+            key_epoch: 2,
+            root_digest_sha384: ROOT_DIGEST_A.into(),
+            manifest_json: official_manifest_json,
+            mldsa_sig_b64: official_sig.mldsa.signature.clone(),
+            slh_sig_b64: official_sig.slh.signature.clone(),
+            org: None,
+            tenant: Some("org-personal-0".into()),
+            volume_id: Some("vol_official_parity_base".into()),
+            oci_ref: Some("registry.internal/official/parity-base:1.0.0".into()),
+            delegation_id: Some("del-parity-2026".into()),
+            encryption_mode: Some(ENCRYPTION_PUBLIC_UNENCRYPTED.into()),
+        };
+
+        // Tampering any of (publisher, scope, root_digest_sha384, key_epoch, publisher_key_id)
+        // on the official DDI must be rejected.
+        for (label, mutate) in [
+            (
+                "publisher",
+                Box::new(|m: &mut serde_json::Value, r: &mut PublishCatalogDdiReq| {
+                    m["publisher"] = json!("org:acme");
+                    r.publisher = "org:acme".into();
+                }) as Box<dyn Fn(&mut serde_json::Value, &mut PublishCatalogDdiReq)>,
+            ),
+            (
+                "scope",
+                Box::new(|m, r| {
+                    m["scope"] = json!("org");
+                    r.scope = "org".into();
+                }),
+            ),
+            (
+                "root_digest_sha384",
+                Box::new(|m, r| {
+                    m["root_digest_sha384"] = json!(ROOT_DIGEST_B);
+                    r.root_digest_sha384 = ROOT_DIGEST_B.into();
+                }),
+            ),
+            (
+                "key_epoch",
+                Box::new(|m, r| {
+                    m["key_epoch"] = json!(3);
+                    r.key_epoch = 3;
+                }),
+            ),
+            (
+                "publisher_key_id",
+                Box::new(|m, r| {
+                    m["publisher_key_id"] = json!("pk:official:other");
+                    r.publisher_key_id = "pk:official:other".into();
+                }),
+            ),
+        ] {
+            let mut tampered = official_req.clone();
+            let mut m: serde_json::Value = serde_json::from_str(&tampered.manifest_json).unwrap();
+            mutate(&mut m, &mut tampered);
+            tampered.manifest_json = serde_json::to_string(&m).unwrap();
+            let res = publish_catalog_ddi_db(
+                &mut db,
+                &root,
+                None,
+                tampered,
+                Some(&trust_sha384),
+                NOW,
+            );
+            assert!(
+                matches!(res.status, 400 | 403 | 409),
+                "expected tampered official {label} rejection, got {}: {:?}",
+                res.status,
+                res.body
+            );
+        }
+
+        let ok_off = publish_catalog_ddi_db(
+            &mut db,
+            &root,
+            None,
+            official_req,
+            Some(&trust_sha384),
+            NOW,
+        );
+        assert_eq!(ok_off.status, 201, "official parity publish failed: {:?}", ok_off.body);
+
+        // 2. Org DDI signed via `pqc_auth::publisher_key::sign_wrapped_publisher_dual_ctx`
+        //    (the exact browser vault-host unwrap + dual-sign path).
+        let mut user_bundle_bytes = [0u8; 96];
+        for (i, b) in user_bundle_bytes.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(17).wrapping_add(0x23);
+        }
+        let mut alice_kem_seed = [0u8; 64];
+        alice_kem_seed.copy_from_slice(&user_bundle_bytes[0..64]);
+        let mut alice_dsa_seed = [0u8; 32];
+        alice_dsa_seed.copy_from_slice(&user_bundle_bytes[64..96]);
+        let (alice_ek_b64, alice_vk_b64) =
+            pqc_auth::derive_public_keys_from_bundle_bytes(&user_bundle_bytes).unwrap();
+        let alice_ek = URL_SAFE_NO_PAD.decode(&alice_ek_b64).unwrap();
+        let alice_vk = URL_SAFE_NO_PAD.decode(&alice_vk_b64).unwrap();
+        let alice_kem_kid = pqc_auth::dek_wrap::volume_key_id_hex(&alice_ek);
+
+        let wrapped_gen = generate_publisher_key_wrapped(
+            "pk:acme:vault",
+            "org:acme",
+            1,
+            &[PublisherWrapRecipient {
+                uid: Some(501),
+                kem_kid_hex: Some(alice_kem_kid),
+                kem_pk_b64: alice_ek_b64,
+            }],
+            &alice_dsa_seed,
+        )
+        .expect("generate wrapped publisher key");
+
+        let pk_vault = create_publisher_key_db(
+            &mut db,
+            &alice,
+            "acme",
+            CreatePublisherKeyReq {
+                publisher_key_id: Some("pk:acme:vault".into()),
+                slug: "vault".into(),
+                custody_mode: "offline_ci".into(),
+                ml_dsa_87_pk_b64: wrapped_gen.ml_dsa_87_pk_b64.clone(),
+                slh_dsa_sha2_256s_pk_b64: wrapped_gen.slh_dsa_sha2_256s_pk_b64.clone(),
+                dsa_kid_hex: Some(wrapped_gen.dsa_kid_hex.clone()),
+                slh_kid_hex: Some(wrapped_gen.slh_kid_hex.clone()),
+                key_version: Some(1),
+                wraps: Vec::new(),
+            },
+        );
+        assert_eq!(pk_vault.status, 201, "vault key create: {:?}", pk_vault.body);
+
+        let org_manifest = os_image::CatalogDdiManifestV4 {
+            schema_version: os_image::CATALOG_DDI_VERSION,
+            publisher: "org:acme".into(),
+            scope: os_image::CatalogScope::Org,
+            kind: os_image::DdiKind::Sysext,
+            slug: "vault-ext".into(),
+            version: "1.2.3".into(),
+            publisher_key_id: "pk:acme:vault".into(),
+            key_epoch: 1,
+            root_digest_sha384: ROOT_DIGEST_B.into(),
+            encryption_mode: Some(ENCRYPTION_ENCRYPTED.into()),
+            oci_ref: Some("registry.internal/acme/vault-ext:1.2.3".into()),
+            volume_id: Some("vol_acme_vault_ext".into()),
+            tenant: Some("org-acme".into()),
+            description: Some("Vault-signed sysext".into()),
+            architecture: Some("wasm32-wasix".into()),
+            size_bytes: Some(16384),
+            created_at: Some(NOW),
+        };
+        let org_manifest_json = serde_json::to_string(&org_manifest).unwrap();
+        let org_transcript =
+            os_image::catalog_ddi_v4_transcript(&org_manifest, org_manifest_json.as_bytes())
+                .unwrap();
+
+        let (pubkeys, ml_sig, slh_sig) = sign_wrapped_publisher_dual_ctx(
+            &wrapped_gen.wraps[0],
+            "pk:acme:vault",
+            "org:acme",
+            1,
+            &alice_kem_seed,
+            &alice_ek,
+            &alice_vk,
+            &org_transcript,
+            os_image::SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        )
+        .expect("pqc_auth sign_wrapped_publisher_dual_ctx");
+        let ml_sig_b64 = URL_SAFE_NO_PAD.encode(&ml_sig);
+        let slh_sig_b64 = URL_SAFE_NO_PAD.encode(&slh_sig);
+
+        // Confirm `os_image::verify_catalog_ddi_v4` accepts the `pqc_auth` wrapped dual sig too!
+        let dual_sig = os_image::DualSignatureV4 {
+            version: os_image::SIGNATURE_VERSION,
+            domain: os_image::SIGNING_DOMAIN_CATALOG_DDI_V4.into(),
+            mldsa: os_image::Detached {
+                format: DETACHED_FORMAT.into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: ALG_ML_DSA_87.into(),
+                key: pubkeys.dsa_kid_hex.clone(),
+                signature: ml_sig_b64.clone(),
+            },
+            slh: os_image::Detached {
+                format: DETACHED_FORMAT.into(),
+                version: os_image::SIGNATURE_VERSION,
+                alg: ALG_SLH_DSA_SHA2_256S.into(),
+                key: pubkeys.slh_kid_hex.clone(),
+                signature: slh_sig_b64.clone(),
+            },
+        };
+        os_image::verify_catalog_ddi_v4(
+            org_manifest_json.as_bytes(),
+            &dual_sig,
+            &pubkeys.ml_dsa_87_pk,
+            &pubkeys.slh_dsa_sha2_256s_pk,
+        )
+        .expect("os_image accepts pqc_auth dual signature");
+
+        let org_req = PublishCatalogDdiReq {
+            publisher: "org:acme".into(),
+            scope: "org".into(),
+            kind: "sysext".into(),
+            slug: "vault-ext".into(),
+            version: "1.2.3".into(),
+            publisher_key_id: "pk:acme:vault".into(),
+            key_epoch: 1,
+            root_digest_sha384: ROOT_DIGEST_B.into(),
+            manifest_json: org_manifest_json,
+            mldsa_sig_b64: ml_sig_b64,
+            slh_sig_b64: slh_sig_b64,
+            org: Some("acme".into()),
+            tenant: Some("org-acme".into()),
+            volume_id: Some("vol_acme_vault_ext".into()),
+            oci_ref: Some("registry.internal/acme/vault-ext:1.2.3".into()),
+            delegation_id: None,
+            encryption_mode: Some(ENCRYPTION_ENCRYPTED.into()),
+        };
+
+        // Tampering any of (publisher, scope, root_digest_sha384, key_epoch, publisher_key_id)
+        // on the wrapped-key org DDI must be rejected!
+        for (label, mutate) in [
+            (
+                "publisher",
+                Box::new(|m: &mut serde_json::Value, r: &mut PublishCatalogDdiReq| {
+                    m["publisher"] = json!("org:personal-501");
+                    r.publisher = "org:personal-501".into();
+                }) as Box<dyn Fn(&mut serde_json::Value, &mut PublishCatalogDdiReq)>,
+            ),
+            (
+                "scope",
+                Box::new(|m, r| {
+                    m["scope"] = json!("private");
+                    r.scope = "private".into();
+                }),
+            ),
+            (
+                "root_digest_sha384",
+                Box::new(|m, r| {
+                    m["root_digest_sha384"] = json!(ROOT_DIGEST_A);
+                    r.root_digest_sha384 = ROOT_DIGEST_A.into();
+                }),
+            ),
+            (
+                "key_epoch",
+                Box::new(|m, r| {
+                    m["key_epoch"] = json!(2);
+                    r.key_epoch = 2;
+                }),
+            ),
+            (
+                "publisher_key_id",
+                Box::new(|m, r| {
+                    m["publisher_key_id"] = json!("pk:acme:ci");
+                    r.publisher_key_id = "pk:acme:ci".into();
+                }),
+            ),
+        ] {
+            let mut tampered = org_req.clone();
+            let mut m: serde_json::Value = serde_json::from_str(&tampered.manifest_json).unwrap();
+            mutate(&mut m, &mut tampered);
+            tampered.manifest_json = serde_json::to_string(&m).unwrap();
+            // Even with the SAME keypair, os_image::verify_catalog_ddi_v4 MUST reject every tampered field!
+            assert!(
+                os_image::verify_catalog_ddi_v4(
+                    tampered.manifest_json.as_bytes(),
+                    &dual_sig,
+                    &pubkeys.ml_dsa_87_pk,
+                    &pubkeys.slh_dsa_sha2_256s_pk,
+                )
+                .is_err(),
+                "expected os_image dual-sig rejection for tampered {label}"
+            );
+            let res = publish_catalog_ddi_db(&mut db, &alice, Some("acme"), tampered, None, NOW);
+            assert!(
+                matches!(res.status, 400 | 403 | 409),
+                "expected tampered org {label} rejection, got {}: {:?}",
+                res.status,
+                res.body
+            );
+            if matches!(label, "root_digest_sha384" | "publisher_key_id") {
+                assert_eq!(res.status, 403, "expected 403 sig failure for {label}: {:?}", res.body);
+            }
+        }
+
+        let ok_org = publish_catalog_ddi_db(&mut db, &alice, Some("acme"), org_req, None, NOW);
+        assert_eq!(ok_org.status, 201, "org vault parity publish failed: {:?}", ok_org.body);
+    }
 }

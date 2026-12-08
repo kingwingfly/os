@@ -1303,7 +1303,7 @@ mod tests {
         let root = vfs.system_namespace().borrow().root_anchor();
         let hash = image::digest(b"hello");
         let directory = |path: &str| json!({"path":path,"uid":0,"gid":0,"mode":0o755,"node":{"type":"directory"}});
-        let manifest = json!({"format":"os.image","version":3,"kind":"sysext","name":"tools","revision":"local","abi":1,"level":1,"features":[],"provenance":{},
+        let manifest = json!({"format":"os.image","version":4,"kind":"sysext","name":"tools","revision":"local","abi":1,"level":1,"features":[],"provenance":{},
             "entries":[directory("/"),directory("/usr"),{"path":"/usr/tool","uid":0,"gid":0,"mode":0o755,
                 "node":{"type":"file","sha384":hash,"size":5,"chunk_size":262144,"chunks":[hash]}}]});
         let write = |path: &str, data: &[u8]| {
