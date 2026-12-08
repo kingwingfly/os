@@ -292,10 +292,10 @@ impl RemoteScope {
             && (!has_any_cap
                 || *volumes_ro
                 || (!*volumes && *sysroot_ro)
-                || self.ro_volume_ids.iter().all(|ro_id| {
-                    (*volumes && !volume_ids.is_empty() && !volume_ids.iter().any(|c| c == ro_id))
-                        || ro_volume_ids.iter().any(|c| c == ro_id)
-                }));
+                || self
+                    .ro_volume_ids
+                    .iter()
+                    .all(|ro_id| ro_volume_ids.iter().any(|c| c == ro_id)));
         (!cloud_fs || self.cloud_fs)
             && devices.iter().all(|d| self.allows_device(d))
             && (!containers || self.containers)
@@ -683,15 +683,13 @@ impl RemoteScope {
                 || requested.volume_ids.is_empty()
                 || !volume_ids.is_empty());
         let volume_ids = if volumes { volume_ids } else { Vec::new() };
-        // Phase 3 R5 (R4-H11): Always preserve `ro_volume_ids` as a monotonic write-denial list,
-        // including standalone denial lists when `volumes == false && volume_ids.is_empty()`, so
-        // control-plane stripping (`CloudControl`) can never erase read-only ESP protection.
+        // Phase 3 R5/R6 (R4-H11 + R5-H5): Always preserve ALL inherited `ro_volume_ids` as a
+        // monotonic write-denial list regardless of intermediate positive `volume_ids` narrowing
+        // or `volumes == false` control-plane stripping, so chained attenuation
+        // (`[esp, work]` -> `[work]` -> `volumes: false`) can NEVER erase read-only ESP protection.
         let mut ro_volume_ids = Vec::new();
         for id in self.ro_volume_ids.iter().chain(requested.ro_volume_ids.iter()) {
-            if valid_id(id)
-                && (!volumes || volume_ids.is_empty() || volume_ids.iter().any(|v| v == id))
-                && !ro_volume_ids.contains(id)
-            {
+            if valid_id(id) && !ro_volume_ids.contains(id) {
                 ro_volume_ids.push(id.clone());
             }
         }
@@ -1704,7 +1702,41 @@ mod tests {
         };
         let root_derived = unioned.attenuate_without_net(&root_req);
         assert!(root_derived.allows_volume("sr_acme_default_root", true));
-        assert!(root_derived.ro_volume_ids.is_empty());
+        assert!(!root_derived.allows_volume("sr_acme_default_esp", false));
+        assert!(root_derived.is_volume_read_only("sr_acme_default_esp"));
+        assert_eq!(
+            root_derived.ro_volume_ids,
+            vec!["sr_acme_default_esp"],
+            "R5-H5: narrowing volume_ids to a writable sibling must retain inherited ro_volume_ids"
+        );
+        // Dropping an inherited ro_volume_id when narrowing volume_ids must fail contains().
+        let dropped_ro_root = RemoteScope {
+            ro_volume_ids: Vec::new(),
+            ..root_derived.clone()
+        };
+        assert!(!unioned.contains(&dropped_ro_root));
+        // Chained attenuation: `[esp, root]` -> `[root]` -> `volumes: false` control-plane scope
+        // must STILL carry `sr_acme_default_esp` in `ro_volume_ids`.
+        let root_with_cfs = RemoteScope {
+            cloud_fs: true,
+            ..unioned.clone()
+        }
+        .attenuate_without_net(&RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["sr_acme_default_root".into()],
+            ..Default::default()
+        });
+        assert_eq!(root_with_cfs.volume_ids, vec!["sr_acme_default_root"]);
+        assert_eq!(root_with_cfs.ro_volume_ids, vec!["sr_acme_default_esp"]);
+        let chained_ctrl = root_with_cfs.attenuate_without_net(&RemoteScope {
+            cloud_fs: true,
+            ..Default::default()
+        });
+        assert!(!chained_ctrl.volumes);
+        assert!(chained_ctrl.volume_ids.is_empty());
+        assert_eq!(chained_ctrl.ro_volume_ids, vec!["sr_acme_default_esp"]);
+        assert!(root_with_cfs.contains(&chained_ctrl));
 
         // `contains` rejects widening an ro_volume_id back to writable!
         let widened = RemoteScope {

@@ -937,7 +937,11 @@ pub async fn internal(
                 #[serde(default)]
                 mark_pinned: Vec<(String, String)>,
                 #[serde(default)]
+                mark_pinned_with_signers: Vec<(String, String, Option<String>, Option<String>)>,
+                #[serde(default)]
                 mark_unresolved: Vec<(String, String, String)>,
+                #[serde(default)]
+                orphan_candidates: Vec<(String, String)>,
             }
             let Ok(asked) = req.json::<BearerAsked>().await else {
                 return Ok(Some(Reply::error("Invalid bearer verify request", 400)));
@@ -975,13 +979,24 @@ pub async fn internal(
                     )
                 })?,
                 Some("mark_pinned") => transact(state, move |db| {
-                    if !asked.mark_pinned.is_empty() {
-                        crate::tenancy::catalog::mark_digest_claims_pinned_for_tenant(
+                    let mut combined: Vec<(String, String, Option<String>, Option<String>)> =
+                        asked.mark_pinned_with_signers;
+                    for (sr_id, gen_id) in asked.mark_pinned {
+                        if !combined.iter().any(|(s, g, _, _)| s == &sr_id && g == &gen_id) {
+                            combined.push((sr_id, gen_id, None, None));
+                        }
+                    }
+                    let rejected_signers = if !combined.is_empty() {
+                        crate::tenancy::catalog::mark_digest_claims_pinned_with_signers_for_tenant(
                             db,
                             &asked.tenant,
-                            &asked.mark_pinned,
-                        );
-                    }
+                            &combined,
+                            pinned_trust_sha384.as_deref(),
+                            true,
+                        )
+                    } else {
+                        Vec::new()
+                    };
                     if !asked.mark_unresolved.is_empty() {
                         crate::tenancy::catalog::mark_digest_claims_unresolved_for_tenant(
                             db,
@@ -989,7 +1004,19 @@ pub async fn internal(
                             &asked.mark_unresolved,
                         );
                     }
-                    (Reply::ok(json!({ "ok": true })), true)
+                    (
+                        Reply::ok(json!({ "ok": true, "rejected_signers": rejected_signers })),
+                        true,
+                    )
+                })?,
+                Some("confirm_orphans") => transact(state, move |db| {
+                    let orphans =
+                        crate::tenancy::catalog::confirm_orphan_digest_claim_generations_for_tenant(
+                            db,
+                            &asked.tenant,
+                            &asked.orphan_candidates,
+                        );
+                    (Reply::ok(json!({ "ok": true, "orphans": orphans })), false)
                 })?,
                 Some("check_digest") => transact(state, move |db| {
                     (
@@ -2774,19 +2801,47 @@ fn derive_service_cred_in_db_with_sync(
 /// Maximum volume IDs permitted in `RemoteScope.ro_volume_ids`.
 const MAX_SCOPE_RO_VOLUME_IDS: usize = 64;
 
-/// Phase 3 R5 (R4-H11): Allow standalone `ro_volume_ids` write-denial lists even when
-/// `volumes == false && volume_ids.is_empty()` while preserving the strict subset rule whenever
-/// `volume_ids` is non-empty (and bounding length + syntax).
+/// Phase 3 R5/R6 (R4-H11 + R5-H5 + R5-M26): Validate `RemoteScope.ro_volume_ids` as a monotonic
+/// write-denial list bounded to `MAX_SCOPE_RO_VOLUME_IDS` (64) valid IDs. Inherited write denials
+/// MAY name volumes outside a narrowed positive `volume_ids` allowlist (or standalone when
+/// `volumes == false && volume_ids.is_empty()`), while non-empty `volume_ids` with `volumes == false`
+/// remains invalid.
 pub(crate) fn valid_scope_ro_volume_ids(scope: &RemoteScope) -> bool {
     scope.ro_volume_ids.len() <= MAX_SCOPE_RO_VOLUME_IDS
         && scope.ro_volume_ids.iter().all(|r| abi::auth_v2::valid_id(r))
-        && (scope.ro_volume_ids.is_empty()
-            || scope.volume_ids.is_empty()
-            || (scope.volumes
-                && scope
-                    .ro_volume_ids
-                    .iter()
-                    .all(|r| scope.volume_ids.iter().any(|v| v == r))))
+        && (scope.ro_volume_ids.is_empty() || scope.volumes || scope.volume_ids.is_empty())
+}
+
+/// Reject silent collapse to `RemoteScope::default()` when `attenuate()` encounters conflicting
+/// or syntactically invalid tenant pins (`org_id`, `namespace_id`, `sysroot_id`, `policy_epoch`),
+/// which would otherwise erase parent `org_id` and `ro_volume_ids` on control-plane routes.
+pub(crate) fn attenuated_preserves_pins(
+    parent: &RemoteScope,
+    requested: &RemoteScope,
+    effective: &RemoteScope,
+) -> bool {
+    let pin_ok = |p: &Option<String>, r: &Option<String>, e: &Option<String>| {
+        p.as_ref().is_none_or(|pv| e.as_ref() == Some(pv))
+            && r.as_ref().is_none_or(|rv| e.as_ref() == Some(rv))
+    };
+    let epoch_ok = parent
+        .policy_epoch
+        .is_none_or(|pe| effective.policy_epoch == Some(pe))
+        && requested
+            .policy_epoch
+            .is_none_or(|re| effective.policy_epoch == Some(re));
+    pin_ok(&parent.org_id, &requested.org_id, &effective.org_id)
+        && pin_ok(
+            &parent.namespace_id,
+            &requested.namespace_id,
+            &effective.namespace_id,
+        )
+        && pin_ok(
+            &parent.sysroot_id,
+            &requested.sysroot_id,
+            &effective.sysroot_id,
+        )
+        && epoch_ok
 }
 
 fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Reply, bool) {
@@ -2884,6 +2939,24 @@ fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Repl
         );
     }
     let mut new_scope = parent_scope.attenuate(&asked.scope);
+    if !attenuated_preserves_pins(&parent_scope, &asked.scope, &new_scope) {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "derived scope conflicts with parent tenant pin",
+            )),
+            false,
+        );
+    }
+    if !valid_scope_ro_volume_ids(&new_scope) {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EINVAL,
+                "effective ro_volume_ids exceeds maximum allowed entries",
+            )),
+            false,
+        );
+    }
     if let Err(e) = crate::iam::stamp_epoch(db, &mut new_scope) {
         return (crate::api::errno_reply(&e.into()), false);
     }
@@ -3532,10 +3605,22 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
             } else {
                 None
             };
+            let claim_generation = if allowed {
+                scope.sysroot_id.as_deref().and_then(|sr_id| {
+                    crate::tenancy::catalog::active_digest_oci_claim_generation_for_tenant(
+                        db,
+                        &tg.tenant,
+                        sr_id,
+                    )
+                })
+            } else {
+                None
+            };
             Reply::ok(json!({
                 "allowed": allowed,
                 "backfill": backfill,
                 "release_trust_json": release_trust_json,
+                "claim_generation": claim_generation,
             }))
         }
         (Some(ns), Some(cred_hash)) => {
@@ -3601,10 +3686,22 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
             } else {
                 None
             };
+            let claim_generation = if allowed {
+                scope.sysroot_id.as_deref().and_then(|sr_id| {
+                    crate::tenancy::catalog::active_digest_oci_claim_generation_for_tenant(
+                        db,
+                        &tg.tenant,
+                        sr_id,
+                    )
+                })
+            } else {
+                None
+            };
             Reply::ok(json!({
                 "allowed": allowed,
                 "backfill": backfill,
                 "release_trust_json": release_trust_json,
+                "claim_generation": claim_generation,
             }))
         }
         _ => Reply::error("unauthorized", 401),
@@ -4563,13 +4660,44 @@ mod persisted_tests {
             ro_volume_ids: vec!["sr_acme_default_esp".into()],
             ..Default::default()
         }));
-        // Out-of-subset rejected (preserves R3-H17).
-        assert!(!valid_scope_ro_volume_ids(&RemoteScope {
+        // Phase 3 R6 (R5-H5): Inherited write denials outside a narrowed `volume_ids` allowlist
+        // MUST be accepted so chained attenuation never strips or rejects inherited ESP denials.
+        assert!(valid_scope_ro_volume_ids(&RemoteScope {
             volumes: true,
             volume_ids: vec!["sr_acme_default_root".into()],
             ro_volume_ids: vec!["sr_acme_default_esp".into()],
             ..Default::default()
         }));
+        // Phase 3 R6 (R5-M26): Post-attenuation union > 64 entries rejected without dropping denials.
+        let parent_half = RemoteScope {
+            volumes: true,
+            ro_volume_ids: (0..40).map(|i| format!("vol_a_{i}")).collect(),
+            ..Default::default()
+        };
+        let child_half = RemoteScope {
+            volumes: true,
+            ro_volume_ids: (0..30).map(|i| format!("vol_b_{i}")).collect(),
+            ..Default::default()
+        };
+        assert!(valid_scope_ro_volume_ids(&parent_half));
+        assert!(valid_scope_ro_volume_ids(&child_half));
+        let unioned = parent_half.attenuate(&child_half);
+        assert_eq!(unioned.ro_volume_ids.len(), 70);
+        assert!(!valid_scope_ro_volume_ids(&unioned));
+        // Conflicting tenant pins detected (never silently collapse to unpinned default scope).
+        let pinned_parent = RemoteScope {
+            org_id: Some("org:acme".into()),
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            cloud_fs: true,
+            ..Default::default()
+        };
+        let bad_org = RemoteScope {
+            org_id: Some("org:other".into()),
+            cloud_fs: true,
+            ..Default::default()
+        };
+        let collapsed = pinned_parent.attenuate(&bad_org);
+        assert!(!attenuated_preserves_pins(&pinned_parent, &bad_org, &collapsed));
         // Non-empty `volume_ids` with `volumes == false` rejected.
         assert!(!valid_scope_ro_volume_ids(&RemoteScope {
             volumes: false,

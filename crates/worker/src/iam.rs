@@ -1090,6 +1090,7 @@ fn scoped_resource(
     org_slug: &str,
     resource_id: &str,
     caller: &ApiCaller,
+    write: bool,
 ) -> Option<IamResource> {
     let resource = resolve_resource(db, org_id, org_slug, resource_id)?;
     let sr = resource.sysroot.as_ref();
@@ -1097,7 +1098,8 @@ fn scoped_resource(
         .scope
         .as_ref()
         .is_none_or(|scope| match sr {
-            Some(s) => crate::tenancy::scope_matches_sysroot(scope, s),
+            Some(s) if write => crate::tenancy::scope_matches_sysroot_write(scope, s),
+            Some(s) => crate::tenancy::scope_matches_sysroot_read(scope, s),
             None => crate::tenancy::scope_matches_resource(
                 scope,
                 org_id,
@@ -1124,7 +1126,7 @@ pub(crate) fn require_iam(
             403,
         ));
     }
-    let Some(resource) = scoped_resource(db, org_id, org_slug, resource_id, caller) else {
+    let Some(resource) = scoped_resource(db, org_id, org_slug, resource_id, caller, write) else {
         return Err(Reply::error(
             "Credential scope cannot access this organization",
             403,
@@ -2643,7 +2645,8 @@ pub async fn handle_org_route(
                 if !valid_resource_id_for_org(&org.slug, &body.resource_id) {
                     return Reply::error("Invalid resource_id for organization", 400);
                 }
-                if scoped_resource(db, &org.id, &org.slug, &body.resource_id, &caller).is_none()
+                if scoped_resource(db, &org.id, &org.slug, &body.resource_id, &caller, false)
+                    .is_none()
                     || !actor_has_org_access(db, &org.id, &org.slug, &caller)
                 {
                     return Reply::error("Not a member of this organization", 403);

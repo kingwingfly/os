@@ -31,6 +31,8 @@ use worker::*;
 pub(crate) const SIGNING_DOMAIN_CATALOG_DDI_V4: &str = "os.catalog.ddi.v4";
 /// Signing context (`ctx`) for offline cold-root delegation v4 payloads (`#1101` §2).
 pub(crate) const SIGNING_DOMAIN_DELEGATION_V4: &str = "os.delegation.v4";
+/// Signing context (`ctx`) for `POST /api/cloud/catalog/stage-official-volume` (`#134` R5-H8).
+pub(crate) const SIGNING_DOMAIN_OFFICIAL_STAGE_V4: &str = "os.catalog.official.stage.v4";
 pub(crate) const SCHEMA_VERSION_V4: u32 = 4;
 pub(crate) const ALG_ML_DSA_87: &str = "ml-dsa-87";
 pub(crate) const ALG_SLH_DSA_SHA2_256S: &str = "slh-dsa-sha2-256s";
@@ -152,8 +154,11 @@ pub(crate) const SCHEMA: &[&str] = &[
         publisher_uid INTEGER NOT NULL, \
         delegation_id TEXT NOT NULL, \
         expected_root_sha384 TEXT, \
+        revision INTEGER NOT NULL DEFAULT 1, \
         created_at_ms INTEGER NOT NULL, \
         expires_at_ms INTEGER NOT NULL, \
+        consumed_at_ms INTEGER, \
+        consumed_ddi_id TEXT, \
         PRIMARY KEY(tenant, volume_id)\
     )",
     "CREATE INDEX IF NOT EXISTS catalog_official_staging_expires ON catalog_official_staging(expires_at_ms)",
@@ -186,6 +191,24 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         "cold_root_trust_state",
         "trusted_anchors_json",
         "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    crate::db::ensure_column(
+        sql,
+        "catalog_official_staging",
+        "revision",
+        "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    crate::db::ensure_column(
+        sql,
+        "catalog_official_staging",
+        "consumed_at_ms",
+        "INTEGER",
+    )?;
+    crate::db::ensure_column(
+        sql,
+        "catalog_official_staging",
+        "consumed_ddi_id",
+        "TEXT",
     )?;
     Ok(())
 }
@@ -808,6 +831,27 @@ pub(crate) fn delegation_v4_transcript(
         &d.revocation_seq.to_be_bytes(),
         ml_dsa_87_pk,
         slh_dsa_pk,
+    ])
+}
+
+/// Canonical `POST /api/cloud/catalog/stage-official-volume` v4 signing transcript (`#134` R5-H8 / `#1213`).
+pub(crate) fn official_stage_v4_transcript(
+    tenant: &str,
+    volume_id: &str,
+    expected_root_sha384: &str,
+    delegation_id: &str,
+    revision: u64,
+    expires_at_ms: u64,
+) -> Vec<u8> {
+    pqc_common::encode_fields(&[
+        SIGNING_DOMAIN_OFFICIAL_STAGE_V4.as_bytes(),
+        b"4",
+        tenant.as_bytes(),
+        volume_id.as_bytes(),
+        expected_root_sha384.as_bytes(),
+        delegation_id.as_bytes(),
+        &revision.to_be_bytes(),
+        &expires_at_ms.to_be_bytes(),
     ])
 }
 
@@ -3672,28 +3716,49 @@ fn publish_catalog_ddi_impl(
             if has_sqlite_table(db, "catalog_official_staging") {
                 #[derive(Deserialize)]
                 struct StagedRootRow {
+                    delegation_id: String,
                     expected_root_sha384: Option<String>,
                 }
-                let now_ms = now.saturating_mul(1000);
+                // Phase 3 R6 (R5-H8): Enforce staged `expected_root_sha384` and `delegation_id`
+                // on ANY unconsumed staging row (whether still active OR already expired!) so
+                // letting a staging row expire can never drop root/delegation binding on publish.
                 if let Some(staged) = db
                     .rows::<StagedRootRow>(
-                        "SELECT expected_root_sha384 FROM catalog_official_staging \
-                         WHERE tenant = ? AND volume_id = ? AND expires_at_ms > ? LIMIT 1",
-                        vec![text(t), text(v), int(now_ms)],
+                        "SELECT delegation_id, expected_root_sha384 FROM catalog_official_staging \
+                         WHERE tenant = ? AND volume_id = ? AND consumed_at_ms IS NULL LIMIT 1",
+                        vec![text(t), text(v)],
                     )
                     .pop()
-                    && let Some(exp_root) = staged.expected_root_sha384.as_deref()
-                    && !ct_eq_bytes(exp_root.as_bytes(), body.root_digest_sha384.as_bytes())
                 {
-                    return Reply {
-                        status: 409,
-                        body: json!({
-                            "error": "catalog_root_digest_mismatch",
-                            "message": "Catalog root_digest_sha384 does not match staged official_public expected_root_sha384",
-                        }),
-                        cookie: None,
-                        commit: false,
-                    };
+                    let root_matches = staged
+                        .expected_root_sha384
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .is_some_and(|exp_root| {
+                            ct_eq_bytes(exp_root.as_bytes(), body.root_digest_sha384.as_bytes())
+                        });
+                    if !root_matches {
+                        return Reply {
+                            status: 409,
+                            body: json!({
+                                "error": "catalog_root_digest_mismatch",
+                                "message": "Catalog root_digest_sha384 does not match staged official_public expected_root_sha384",
+                            }),
+                            cookie: None,
+                            commit: false,
+                        };
+                    }
+                    if delegation_id.as_deref() != Some(staged.delegation_id.as_str()) {
+                        return Reply {
+                            status: 409,
+                            body: json!({
+                                "error": "catalog_staging_delegation_mismatch",
+                                "message": "Catalog publish delegation_id does not match staged official_public delegation_id",
+                            }),
+                            cookie: None,
+                            commit: false,
+                        };
+                    }
                 }
             }
         } else {
@@ -3801,15 +3866,23 @@ fn publish_catalog_ddi_impl(
         ],
     );
 
-    // Phase 3 R5 (R4-H10): Consume any temporary official_public staging authorization once the
-    // immutable `catalog_ddis` row is durably inserted.
+    // Phase 3 R5/R6 (R4-H10 + R5-H8): Mark any temporary official_public staging authorization
+    // consumed once the immutable `catalog_ddis` row is durably inserted, retaining `revision`
+    // for anti-replay against older signed staging requests.
     if scope == CatalogScope::OfficialPublic
         && let (Some(t), Some(v)) = (tenant.as_deref(), volume_id.as_deref())
         && has_sqlite_table(db, "catalog_official_staging")
     {
         db.run(
-            "DELETE FROM catalog_official_staging WHERE tenant = ? AND volume_id = ?",
-            vec![text(t), text(v)],
+            "UPDATE catalog_official_staging \
+             SET consumed_at_ms = ?, consumed_ddi_id = ? \
+             WHERE tenant = ? AND volume_id = ? AND consumed_at_ms IS NULL",
+            vec![
+                int(now.saturating_mul(1000)),
+                text(&id),
+                text(t),
+                text(v),
+            ],
         );
     }
 
@@ -4943,8 +5016,89 @@ pub(crate) fn list_unpinned_digest_claims_for_tenant(
     out
 }
 
+/// Phase 3 R4 H3 + R5/R6 (R4-H3 + R5-H2 + R5-M8): Record that `ready` digest-only OCI claims have
+/// been verified and pinned inside `tenant`'s `STORAGE` DO, clearing any prior `oci_pin_error`.
+/// For `official_public` claims (`allow_public_unencrypted`), rechecks supplied release signer IDs
+/// against live pinned trust so a signer revoked mid-backfill cannot stamp `oci_pin_verified = 1`.
+/// Returns any `(sysroot_id, generation)` pairs whose release signer pair was rejected/revoked.
+pub(crate) fn mark_digest_claims_pinned_with_signers_for_tenant(
+    db: &mut Db,
+    tenant: &str,
+    items: &[(String, String, Option<String>, Option<String>)],
+    pinned_trust_sha384: Option<&str>,
+    require_env_pin: bool,
+) -> Vec<(String, String)> {
+    let mut rejected = Vec::new();
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return rejected;
+    };
+    if !has_sqlite_table(db, "sysroots") {
+        return rejected;
+    }
+    let org_id = os_cloud_iam::tenancy::org_id_for(slug);
+    for (sr_id, generation, mldsa_kid, slh_kid) in items {
+        if sr_id.is_empty() || generation.is_empty() {
+            continue;
+        }
+        let Some(row) = db
+            .rows::<DigestClaimBackfillRow>(
+                "SELECT id, generation, image_ref, catalog_id, expected_root_sha384, oci_pin_verified \
+                 FROM sysroots \
+                 WHERE id = ? AND org_id = ? AND generation = ? \
+                   AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL AND state = 'ready' \
+                 LIMIT 1",
+                vec![text(sr_id), text(&org_id), text(generation)],
+            )
+            .pop()
+        else {
+            continue;
+        };
+        let is_public = row
+            .catalog_id
+            .as_deref()
+            .and_then(|cid| load_catalog_row_by_id(db, cid))
+            .is_some_and(|cat| {
+                cat.scope == CatalogScope::OfficialPublic.as_str()
+                    && cat.encryption_mode == ENCRYPTION_PUBLIC_UNENCRYPTED
+                    && cat.publisher_org_id == OFFICIAL_PUBLISHER_ORG_ID
+                    && cat.created_by == 0
+            });
+        if is_public {
+            let active = match (mldsa_kid.as_deref(), slh_kid.as_deref()) {
+                (Some(d), Some(s)) if !d.is_empty() && !s.is_empty() => {
+                    release_signer_pair_active_in_trust(db, pinned_trust_sha384, require_env_pin, d, s)
+                }
+                _ => false,
+            };
+            if !active {
+                let err = if mldsa_kid.is_some() && slh_kid.is_some() {
+                    "signature_revoked"
+                } else {
+                    "signature_required"
+                };
+                db.run(
+                    "UPDATE sysroots SET oci_pin_verified = 0, oci_pin_error = ? \
+                     WHERE id = ? AND org_id = ? AND generation = ? \
+                       AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL AND state = 'ready'",
+                    vec![text(err), text(sr_id), text(&org_id), text(generation)],
+                );
+                rejected.push((sr_id.clone(), generation.clone()));
+                continue;
+            }
+        }
+        db.run(
+            "UPDATE sysroots SET oci_pin_verified = 1, oci_pin_error = NULL \
+             WHERE id = ? AND org_id = ? AND generation = ? \
+               AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL AND state = 'ready'",
+            vec![text(sr_id), text(&org_id), text(generation)],
+        );
+    }
+    rejected
+}
+
 /// Phase 3 R4 H3 + R5 (R4-H3): Record that `ready` digest-only OCI claims have been verified and
 /// pinned inside `tenant`'s `STORAGE` DO, clearing any prior `oci_pin_error`.
+#[cfg(test)]
 pub(crate) fn mark_digest_claims_pinned_for_tenant(
     db: &mut Db,
     tenant: &str,
@@ -4968,6 +5122,71 @@ pub(crate) fn mark_digest_claims_pinned_for_tenant(
             vec![text(sr_id), text(&org_id), text(generation)],
         );
     }
+}
+
+/// Phase 3 R6 (R5-M1): Given local `(sysroot_id, generation)` pin holders unseen during a full
+/// restore/upgrade scan in `tenant`, return only those confirmed absent from AUTHORITY's live
+/// `sysroots` table (`ready`, `creating`, or `deleting`) so concurrent creations/deletes are never
+/// pruned while resurrected pins from pre-delete restored checkpoints are cleanly released.
+pub(crate) fn confirm_orphan_digest_claim_generations_for_tenant(
+    db: &Db,
+    tenant: &str,
+    candidates: &[(String, String)],
+) -> Vec<(String, String)> {
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return Vec::new();
+    };
+    if !has_sqlite_table(db, "sysroots") {
+        return Vec::new();
+    }
+    let org_id = os_cloud_iam::tenancy::org_id_for(slug);
+    let mut orphans = Vec::new();
+    for (sr_id, generation) in candidates.iter().take(256) {
+        if sr_id.is_empty() || generation.is_empty() {
+            continue;
+        }
+        let still_live = !db
+            .rows::<Value>(
+                "SELECT 1 FROM sysroots \
+                 WHERE id = ? AND org_id = ? AND generation = ? \
+                   AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
+                   AND state IN ('ready', 'creating', 'deleting') \
+                 LIMIT 1",
+                vec![text(sr_id), text(&org_id), text(generation)],
+            )
+            .is_empty();
+        if !still_live {
+            orphans.push((sr_id.clone(), generation.clone()));
+        }
+    }
+    orphans
+}
+
+/// Phase 3 R6 (R5-H4): Return the current `ready` generation for a claim-scoped digest-only OCI
+/// sysroot in `tenant`, used to scope `ListReferrers` to verified active-generation pins only.
+pub(crate) fn active_digest_oci_claim_generation_for_tenant(
+    db: &Db,
+    tenant: &str,
+    sysroot_id: &str,
+) -> Option<String> {
+    let slug = tenant.strip_prefix("org-")?;
+    if !has_sqlite_table(db, "sysroots") {
+        return None;
+    }
+    let org_id = os_cloud_iam::tenancy::org_id_for(slug);
+    #[derive(Deserialize)]
+    struct GenRow {
+        generation: String,
+    }
+    db.rows::<GenRow>(
+        "SELECT generation FROM sysroots \
+         WHERE id = ? AND org_id = ? AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
+           AND state = 'ready' AND image_ref IS NOT NULL \
+         LIMIT 1",
+        vec![text(sysroot_id), text(&org_id)],
+    )
+    .pop()
+    .map(|r| r.generation)
 }
 
 /// Phase 3 R5 (R4-H3 + R4-H9): Record explicit per-claim unresolved/quarantined state keyed by
@@ -5130,7 +5349,42 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
         .map(str::trim)
         .map(|d| d.strip_prefix("sha256:").unwrap_or(d))
         .filter(|d| !d.is_empty());
+    let repo_has_ready_claims = |collect_unpinned: &mut Vec<UnpinnedDigestClaim>| -> bool {
+        let rows = db.rows::<DigestClaimBackfillRow>(
+            "SELECT id, generation, image_ref, catalog_id, expected_root_sha384, oci_pin_verified \
+             FROM sysroots \
+             WHERE org_id = ? AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
+               AND state = 'ready' AND image_ref IS NOT NULL",
+            vec![text(org_id)],
+        );
+        let mut found = false;
+        for claim in rows {
+            let Some((_, claim_repo, _)) = split_digest_pinned_oci_ref(&claim.image_ref) else {
+                continue;
+            };
+            let repo_matches = match target_repo {
+                Some(r) => claim_repo == r,
+                None => scope.allows_registry(&claim_repo, false),
+            };
+            if repo_matches {
+                found = true;
+                if collect_unpinned.len() < 32
+                    && let Some(u) = to_unpinned_claim(db, &claim)
+                {
+                    collect_unpinned.push(u);
+                }
+            }
+        }
+        found
+    };
     if norm_digest.is_none() && claim_holders.is_empty() {
+        // Phase 3 R6 (R5-H3): When `STORAGE` did NOT skip the empty-holder blob check (because a
+        // versioned backfill/restore scan is still incomplete or an unresolved quarantined claim
+        // exists in `target_repo`), fail closed whenever `target_repo` has any `ready` digest-only
+        // OCI claim and `!used_by_unpinned`!
+        if require_pinned_membership && !used_by_unpinned && repo_has_ready_claims(&mut backfill) {
+            return (false, backfill);
+        }
         return (true, Vec::new());
     }
 
@@ -5167,7 +5421,15 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
             if any_active {
                 return (true, backfill);
             }
-            return (used_by_unpinned, Vec::new());
+            if used_by_unpinned {
+                return (true, Vec::new());
+            }
+            // Phase 3 R6 (R5-M2): Only deny immediately when there are no parent index claim
+            // holders left to evaluate; otherwise fall through so a healthy parent claimed index
+            // can authorize its shared child manifest.
+            if claim_holders.is_empty() {
+                return (false, Vec::new());
+            }
         }
     }
 
@@ -5175,7 +5437,6 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
         if used_by_unpinned {
             return (true, Vec::new());
         }
-        let mut saw_ready_holder = false;
         let mut any_holder_active = false;
         for h in claim_holders {
             if target_repo.is_some_and(|r| h.repo != r) {
@@ -5200,7 +5461,6 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
             if claim_repo != h.repo {
                 continue;
             }
-            saw_ready_holder = true;
             if check_one(&claim.id) {
                 any_holder_active = true;
                 if let Some(u) = to_unpinned_claim(db, &claim) {
@@ -5208,9 +5468,21 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
                 }
             }
         }
-        if saw_ready_holder && !any_holder_active {
-            return (false, Vec::new());
+        // Phase 3 R6 (R5-H3): When holder tuples exist and ZERO are currently active (even if all
+        // are stale generations, deleted, non-ready, or wrong repo), fail closed unless
+        // independently reachable from an ordinary unpinned repository manifest (`used_by_unpinned`).
+        if !any_holder_active {
+            return (false, backfill);
         }
+        return (true, backfill);
+    }
+
+    // Phase 3 R6 (R5-H3): For `GetManifest` / `ListReferrers` during an incomplete versioned
+    // migration scan (`require_pinned_membership == true`) where `norm_digest` did not match an
+    // exact claim root and local `claim_holders` is empty (could be a child manifest of an
+    // unscanned index claim), fail closed if `target_repo` has any `ready` digest-only OCI claim.
+    if require_pinned_membership && !used_by_unpinned && repo_has_ready_claims(&mut backfill) {
+        return (false, backfill);
     }
 
     (true, backfill)
@@ -5570,7 +5842,10 @@ pub(crate) fn volume_allows_public_unencrypted(
         let Some(staged) = db
             .rows::<StagingRow>(
                 "SELECT delegation_id FROM catalog_official_staging \
-                 WHERE tenant = ? AND volume_id = ? AND publisher_uid = 0 AND expires_at_ms > ? \
+                 WHERE tenant = ? AND volume_id = ? AND publisher_uid = 0 \
+                   AND consumed_at_ms IS NULL \
+                   AND expected_root_sha384 IS NOT NULL AND expected_root_sha384 != '' \
+                   AND expires_at_ms > ? \
                  LIMIT 1",
                 vec![text(tenant), text(vol_id), int(now_ms)],
             )
@@ -5612,11 +5887,12 @@ pub(crate) fn volume_allows_public_unencrypted(
     .is_ok()
 }
 
-/// Phase 3 R5 (R4-H10): Wire request for `POST /api/cloud/catalog/stage-official-volume`.
+/// Phase 3 R5/R6 (R4-H10 + R5-H8): Wire request for `POST /api/cloud/catalog/stage-official-volume`.
 const MAX_CATALOG_PREFLIGHT_REQ_BYTES: usize = 16 * 1024;
+/// SLH-DSA-SHA2-256s (~39.7 KiB b64url) + ML-DSA-87 (~6.2 KiB b64url) + coordinates fit well in 128 KiB.
+const MAX_CATALOG_STAGING_REQ_BYTES: usize = 128 * 1024;
 const OFFICIAL_STAGING_MIN_TTL_SECS: u64 = 60;
 const OFFICIAL_STAGING_MAX_TTL_SECS: u64 = 3600;
-const OFFICIAL_STAGING_DEFAULT_TTL_SECS: u64 = 900;
 const OFFICIAL_STAGING_MAX_ACTIVE_ROWS: usize = 256;
 
 #[derive(Clone, Debug, Deserialize)]
@@ -5625,22 +5901,22 @@ pub(crate) struct StageOfficialVolumeReq {
     pub volume_id: String,
     #[serde(default)]
     pub tenant: Option<String>,
-    #[serde(default)]
-    pub delegation_id: Option<String>,
+    pub delegation_id: String,
     #[serde(default)]
     pub publisher_key_id: Option<String>,
     #[serde(default)]
     pub key_epoch: Option<u32>,
-    #[serde(default)]
-    pub expected_root_sha384: Option<String>,
-    #[serde(default)]
-    pub ttl_secs: Option<u64>,
+    pub expected_root_sha384: String,
+    pub revision: u64,
+    pub expires_at_ms: u64,
+    pub mldsa_sig_b64: String,
+    pub slh_sig_b64: String,
 }
 
-/// Phase 3 R5 (R4-H10 + R4-H13): Authorize a bounded-TTL staging row allowing unlocked human
-/// `uid == 0` with an active verified `ColdRootDelegationV4` to write the initial
-/// `PublicUnencrypted` head of a fresh non-sysroot `official_public` catalog volume prior to
-/// immutable `POST /api/cloud/catalog` publication.
+/// Phase 3 R5/R6 (R4-H10 + R4-H13 + R5-H8): Authorize a bounded-TTL, dual-signed staging row
+/// allowing unlocked human `uid == 0` with an active verified `ColdRootDelegationV4` keypair to
+/// write and seal (`epoch >= 1`) the initial `PublicUnencrypted` head of a fresh non-sysroot
+/// `official_public` catalog volume prior to immutable `POST /api/cloud/catalog` publication.
 pub(crate) fn stage_official_volume_db(
     db: &mut Db,
     caller: &ApiCaller,
@@ -5669,8 +5945,15 @@ pub(crate) fn stage_official_volume_db(
     if caller.pinned_org().is_some() {
         return Reply::error("Permission denied", 403);
     }
-    if !abi::auth_v2::valid_id(&body.volume_id) || body.volume_id.is_empty() {
+    // Phase 3 R6 (R5-L1): Use the same catalog `valid_volume_id` rules as final publication.
+    if !valid_volume_id(&body.volume_id) {
         return Reply::error("Invalid volume_id", 400);
+    }
+    if body.delegation_id.trim().is_empty() || body.delegation_id != body.delegation_id.trim() {
+        return Reply::error("Invalid delegation_id", 400);
+    }
+    if body.revision == 0 {
+        return Reply::error("revision must be >= 1", 400);
     }
     if let Some(sc) = caller.scope.as_ref()
         && ((!sc.registry_push && !sc.volumes)
@@ -5691,17 +5974,22 @@ pub(crate) fn stage_official_volume_db(
             403,
         );
     }
-    if let Some(ref exp_root) = body.expected_root_sha384
-        && (!is_lower_hex_96(exp_root) || exp_root.bytes().all(|b| b == b'0'))
+    if !is_lower_hex_96(&body.expected_root_sha384)
+        || body.expected_root_sha384.bytes().all(|b| b == b'0')
     {
         return Reply::error(
             "expected_root_sha384 must be a non-zero lowercase 96-hex SHA-384 digest",
             400,
         );
     }
-    let ttl_secs = body.ttl_secs.unwrap_or(OFFICIAL_STAGING_DEFAULT_TTL_SECS);
-    if !(OFFICIAL_STAGING_MIN_TTL_SECS..=OFFICIAL_STAGING_MAX_TTL_SECS).contains(&ttl_secs) {
-        return Reply::error("ttl_secs must be between 60 and 3600", 400);
+    let now_ms = now.saturating_mul(1000);
+    let min_exp_ms = now_ms.saturating_add(OFFICIAL_STAGING_MIN_TTL_SECS * 1000);
+    let max_exp_ms = now_ms.saturating_add(OFFICIAL_STAGING_MAX_TTL_SECS * 1000);
+    if body.expires_at_ms < min_exp_ms || body.expires_at_ms > max_exp_ms {
+        return Reply::error(
+            "expires_at_ms must be between 60 and 3600 seconds in the future",
+            400,
+        );
     }
     let conflict_aliased = |msg: &str| Reply {
         status: 409,
@@ -5740,68 +6028,122 @@ pub(crate) fn stage_official_volume_db(
             "official_public volume_id conflicts with a private/org catalog entry",
         );
     }
-    let del_row = match (
-        body.delegation_id.as_deref(),
+    let (del_row, ml_dsa_pk, slh_dsa_pk) = match resolve_verified_official_delegation_by_id(
+        db,
+        pinned_trust_sha384,
+        true,
+        &body.delegation_id,
         body.publisher_key_id.as_deref(),
         body.key_epoch,
+        now,
     ) {
-        (Some(did), pk_opt, ep_opt) => {
-            match resolve_verified_official_delegation_by_id(
-                db,
-                pinned_trust_sha384,
-                true,
-                did,
-                pk_opt,
-                ep_opt,
-                now,
-            ) {
-                Ok((row, _, _)) => row,
-                Err(r) => return r,
-            }
-        }
-        (None, Some(pk_id), Some(epoch)) => {
-            match resolve_verified_official_delegation(
-                db,
-                pinned_trust_sha384,
-                None,
-                pk_id,
-                epoch,
-                now,
-            ) {
-                Ok((row, _, _)) => row,
-                Err(r) => return r,
-            }
-        }
-        _ => {
-            return Reply::error(
-                "Specify delegation_id or both publisher_key_id and key_epoch",
-                400,
-            );
-        }
+        Ok(v) => v,
+        Err(r) => return r,
     };
-    let expires_at_secs = now.saturating_add(ttl_secs).min(del_row.expires_at);
-    if expires_at_secs <= now {
+    let effective_expires_at_ms = body
+        .expires_at_ms
+        .min(del_row.expires_at.saturating_mul(1000));
+    if effective_expires_at_ms <= now_ms {
         return Reply::error("Cold-root delegation is expired", 403);
     }
-    let now_ms = now.saturating_mul(1000);
-    let expires_at_ms = expires_at_secs.saturating_mul(1000);
-    db.run(
-        "DELETE FROM catalog_official_staging WHERE expires_at_ms <= ?",
-        vec![int(now_ms)],
+    // Phase 3 R6 (R5-H8): Verify BOTH ML-DSA-87 AND SLH-DSA-SHA2-256s signatures over the exact
+    // canonical `os.catalog.official.stage.v4` transcript using the active verified delegation's
+    // publisher keypair (over exact signed `body.expires_at_ms` before delegation clamping).
+    if body.mldsa_sig_b64.is_empty() || body.slh_sig_b64.is_empty() {
+        return Reply::error(
+            "Both ML-DSA-87 and SLH-DSA-SHA2-256s signatures are required",
+            403,
+        );
+    }
+    let mldsa_sig = match decode_b64url_exact_vec(
+        &body.mldsa_sig_b64,
+        pqc_verify::ML_DSA_87_SIGNATURE_LEN,
+        "mldsa_sig_b64",
+    ) {
+        Ok(s) => s,
+        Err(e) => return Reply::error(&e, 403),
+    };
+    let slh_sig = match decode_b64url_exact_vec(
+        &body.slh_sig_b64,
+        pqc_verify::SLH_DSA_SHA2_256S_SIGNATURE_LEN,
+        "slh_sig_b64",
+    ) {
+        Ok(s) => s,
+        Err(e) => return Reply::error(&e, 403),
+    };
+    let transcript = official_stage_v4_transcript(
+        &expected_tenant,
+        &body.volume_id,
+        &body.expected_root_sha384,
+        &del_row.delegation_id,
+        body.revision,
+        body.expires_at_ms,
     );
-    let already_exists = !db
-        .rows::<Value>(
-            "SELECT 1 FROM catalog_official_staging WHERE tenant = ? AND volume_id = ? LIMIT 1",
+    if !pqc_verify::verify_ml_dsa_87(
+        SIGNING_DOMAIN_OFFICIAL_STAGE_V4,
+        &transcript,
+        &ml_dsa_pk,
+        &mldsa_sig,
+    ) {
+        return Reply::error(
+            "Invalid ML-DSA-87 signature over official volume staging transcript",
+            403,
+        );
+    }
+    if !pqc_verify::verify_slh_dsa_sha2_256s(
+        SIGNING_DOMAIN_OFFICIAL_STAGE_V4,
+        &transcript,
+        &slh_dsa_pk,
+        &slh_sig,
+    ) {
+        return Reply::error(
+            "Invalid SLH-DSA-SHA2-256s signature over official volume staging transcript",
+            403,
+        );
+    }
+    #[derive(Deserialize)]
+    struct ExistingStageRow {
+        revision: u64,
+        expires_at_ms: u64,
+        consumed_at_ms: Option<u64>,
+    }
+    let existing = db
+        .rows::<ExistingStageRow>(
+            "SELECT revision, expires_at_ms, consumed_at_ms FROM catalog_official_staging \
+             WHERE tenant = ? AND volume_id = ? LIMIT 1",
             vec![text(&expected_tenant), text(&body.volume_id)],
         )
-        .is_empty();
-    if !already_exists {
+        .pop();
+    if let Some(ref prev) = existing
+        && body.revision <= prev.revision
+    {
+        return Reply {
+            status: 409,
+            body: json!({
+                "error": "catalog_staging_revision_replay",
+                "message": format!(
+                    "Staging revision {} must be strictly greater than existing revision {}",
+                    body.revision, prev.revision
+                ),
+            }),
+            cookie: None,
+            commit: false,
+        };
+    }
+    let already_active = existing
+        .as_ref()
+        .is_some_and(|r| r.consumed_at_ms.is_none() && r.expires_at_ms > now_ms);
+    if !already_active {
         #[derive(Deserialize)]
         struct CountRow {
             n: i64,
         }
         let active_count = db
-            .rows::<CountRow>("SELECT COUNT(*) n FROM catalog_official_staging", vec![])
+            .rows::<CountRow>(
+                "SELECT COUNT(*) n FROM catalog_official_staging \
+                 WHERE consumed_at_ms IS NULL AND expires_at_ms > ?",
+                vec![int(now_ms)],
+            )
             .pop()
             .map_or(0, |r| r.n as usize);
         if active_count >= OFFICIAL_STAGING_MAX_ACTIVE_ROWS {
@@ -5811,21 +6153,25 @@ pub(crate) fn stage_official_volume_db(
     db.run(
         "INSERT INTO catalog_official_staging(\
             tenant, volume_id, publisher_uid, delegation_id, expected_root_sha384, \
-            created_at_ms, expires_at_ms\
-         ) VALUES(?, ?, 0, ?, ?, ?, ?) \
+            revision, created_at_ms, expires_at_ms, consumed_at_ms, consumed_ddi_id\
+         ) VALUES(?, ?, 0, ?, ?, ?, ?, ?, NULL, NULL) \
          ON CONFLICT(tenant, volume_id) DO UPDATE SET \
             publisher_uid = 0, \
             delegation_id = excluded.delegation_id, \
             expected_root_sha384 = excluded.expected_root_sha384, \
+            revision = excluded.revision, \
             created_at_ms = excluded.created_at_ms, \
-            expires_at_ms = excluded.expires_at_ms",
+            expires_at_ms = excluded.expires_at_ms, \
+            consumed_at_ms = NULL, \
+            consumed_ddi_id = NULL",
         vec![
             text(&expected_tenant),
             text(&body.volume_id),
             text(&del_row.delegation_id),
-            body.expected_root_sha384.as_deref().into(),
+            text(&body.expected_root_sha384),
+            int(body.revision),
             int(now_ms),
-            int(expires_at_ms),
+            int(effective_expires_at_ms),
         ],
     );
     audit_event(
@@ -5836,8 +6182,8 @@ pub(crate) fn stage_official_volume_db(
         &body.volume_id,
         "allow",
         &format!(
-            "delegation={} expires_at_ms={expires_at_ms}",
-            del_row.delegation_id
+            "delegation={} revision={} expires_at_ms={effective_expires_at_ms}",
+            del_row.delegation_id, body.revision
         ),
     );
     Reply::ok(json!({
@@ -5846,7 +6192,8 @@ pub(crate) fn stage_official_volume_db(
         "volume_id": body.volume_id,
         "delegation_id": del_row.delegation_id,
         "expected_root_sha384": body.expected_root_sha384,
-        "expires_at_ms": expires_at_ms,
+        "revision": body.revision,
+        "expires_at_ms": effective_expires_at_ms,
     }))
 }
 
@@ -5927,7 +6274,8 @@ pub(crate) fn prepare_verify_backing_preflight_db(
     }
     let volume_id = match body.volume_id {
         Some(v) => {
-            if v.is_empty() || !abi::auth_v2::valid_id(&v) {
+            // Phase 3 R6 (R5-L1): Match final publication's `valid_volume_id` rules.
+            if !valid_volume_id(&v) {
                 return Err(Reply::error("Invalid volume_id", 400));
             }
             Some(v)
@@ -6088,9 +6436,69 @@ pub(crate) fn prepare_verify_backing_preflight_db(
                 return Err(Reply::error("Organization is being deleted", 409));
             }
             require_org_publish_iam(db, caller, &org_view.org.id, &org_view.org.slug)?;
+            // Phase 3 R6 (R5-M6): Require volume/sysroot read auth when checking a `volume_id`
+            // so a registry-publish-only grant cannot probe missing/encryption/root volume state.
+            if let Some(ref v) = volume_id {
+                let sr = crate::tenancy::get_sysroot_by_volume(db, &org_view.org.id, v)
+                    .map_err(|_| Reply::error("Permission denied", 403))?;
+                let can_read_vol = if let Some(ref sr) = sr {
+                    caller.includes_sysroot_read(sr)
+                        && crate::iam::check_permission_actor(
+                            db,
+                            &org_view.org.id,
+                            &org_view.org.slug,
+                            &sr.id,
+                            Some("sysroot"),
+                            Some(sr.backing.as_str()),
+                            caller,
+                            "sysroot.roots.mount_ro",
+                        )
+                        .allowed
+                        && crate::iam::check_permission_actor(
+                            db,
+                            &org_view.org.id,
+                            &org_view.org.slug,
+                            &sr.id,
+                            Some("sysroot"),
+                            Some(sr.backing.as_str()),
+                            caller,
+                            "volume.read",
+                        )
+                        .effect
+                            != os_cloud_iam::iam::IamEffect::Deny
+                } else {
+                    crate::iam::check_permission_actor(
+                        db,
+                        &org_view.org.id,
+                        &org_view.org.slug,
+                        &org_view.org.id,
+                        Some("volume"),
+                        None,
+                        caller,
+                        "volume.read",
+                    )
+                    .allowed
+                };
+                if !can_read_vol {
+                    return Err(Reply::error(
+                        "Caller lacks read authorization for target volume_id",
+                        403,
+                    ));
+                }
+            }
             org_tenant_name(&org_view.org.slug)
         }
     };
+    if let Some(ref v) = volume_id
+        && let Some(sc) = caller.scope.as_ref()
+        && !sc.volume_ids.is_empty()
+        && !sc.volume_ids.iter().any(|p| p == v)
+    {
+        return Err(Reply::error(
+            "Credential volume_ids scope does not permit inspecting this volume_id",
+            403,
+        ));
+    }
     if let Some(ref repo) = oci_repo
         && let Some(sc) = caller.scope.as_ref()
         && !sc.allows_registry(repo, true)
@@ -6562,7 +6970,7 @@ pub(crate) async fn handle_top_route(
             if let Err(reply) = auth_check {
                 return Ok(Some(reply));
             }
-            let raw = match read_bounded_body_bytes(req, MAX_CATALOG_PREFLIGHT_REQ_BYTES).await? {
+            let raw = match read_bounded_body_bytes(req, MAX_CATALOG_STAGING_REQ_BYTES).await? {
                 Ok(b) => b,
                 Err(r) => return Ok(Some(r)),
             };
@@ -11599,8 +12007,55 @@ mod tests {
         assert_eq!(unres_row["oci_pin_verified"], json!(0));
         assert_eq!(unres_row["oci_pin_error"], json!("graph_limit_exceeded"));
 
-        // 4. R4-H10: Official public volume staging breaks bootstrap deadlock + strict auth + consume.
+        let dummy_stage_req = |vol: &str,
+                               tenant: Option<&str>,
+                               del_id: &str,
+                               root_hex: &str,
+                               revision: u64,
+                               expires_at_ms: u64|
+         -> StageOfficialVolumeReq {
+            StageOfficialVolumeReq {
+                volume_id: vol.into(),
+                tenant: tenant.map(str::to_owned),
+                delegation_id: del_id.into(),
+                publisher_key_id: None,
+                key_epoch: None,
+                expected_root_sha384: root_hex.into(),
+                revision,
+                expires_at_ms,
+                mldsa_sig_b64: String::new(),
+                slh_sig_b64: String::new(),
+            }
+        };
+        let stage_exp_ms = (NOW + 300) * 1000;
+        // 4. R4-H10 + R5-H8: Official public volume staging requires signed coordinates, mandatory
+        // root, monotonic revision, bounded expires_at_ms, and persists binding past expiry/consume.
         let fresh_vol = "official-fresh-vol-1";
+        let valid_stage = {
+            let tx_bytes = official_stage_v4_transcript(
+                "org-personal-0",
+                fresh_vol,
+                ROOT_DIGEST_A,
+                "del-official-2026-01",
+                1,
+                stage_exp_ms,
+            );
+            let (ml_sig, slh_sig) = fx
+                .official_delegate
+                .sign_dual(SIGNING_DOMAIN_OFFICIAL_STAGE_V4, &tx_bytes);
+            StageOfficialVolumeReq {
+                volume_id: fresh_vol.into(),
+                tenant: Some("org-personal-0".into()),
+                delegation_id: "del-official-2026-01".into(),
+                publisher_key_id: None,
+                key_epoch: None,
+                expected_root_sha384: ROOT_DIGEST_A.into(),
+                revision: 1,
+                expires_at_ms: stage_exp_ms,
+                mldsa_sig_b64: ml_sig,
+                slh_sig_b64: slh_sig,
+            }
+        };
         assert!(!volume_allows_public_unencrypted(
             &db, "org-personal-0", Some(fresh_vol), None, 0, None, false, Some(&fx.trust_sha384), NOW
         ));
@@ -11609,39 +12064,161 @@ mod tests {
             stage_official_volume_db(
                 &mut db,
                 &alice,
-                StageOfficialVolumeReq {
-                    volume_id: fresh_vol.into(),
-                    tenant: None,
-                    delegation_id: Some("del-official-2026-01".into()),
-                    publisher_key_id: None,
-                    key_epoch: None,
-                    expected_root_sha384: Some(ROOT_DIGEST_A.into()),
-                    ttl_secs: Some(300),
-                },
+                valid_stage.clone(),
                 Some(&fx.trust_sha384),
                 NOW,
             )
             .status,
             403
         );
+        // R5-L1: `:`, `.`, `..` rejected on both staging and verify-backing preflight.
+        for bad_vid in ["bad:colon", ".", ".."] {
+            assert_eq!(
+                stage_official_volume_db(
+                    &mut db,
+                    &root,
+                    dummy_stage_req(
+                        bad_vid,
+                        None,
+                        "del-official-2026-01",
+                        ROOT_DIGEST_A,
+                        1,
+                        stage_exp_ms,
+                    ),
+                    Some(&fx.trust_sha384),
+                    NOW,
+                )
+                .status,
+                400,
+                "R5-L1: staging must reject invalid volume_id {bad_vid:?}"
+            );
+            assert_eq!(
+                prepare_verify_backing_preflight_db(
+                    &db,
+                    &alice,
+                    VerifyCatalogBackingReq {
+                        visibility: Some("org".into()),
+                        scope: None,
+                        org_id: Some("org:acme".into()),
+                        org: None,
+                        tenant: None,
+                        volume_id: Some(bad_vid.into()),
+                        oci_ref: None,
+                        expected_root_sha384: ROOT_DIGEST_A.into(),
+                        zk_encrypted: Some(true),
+                    },
+                )
+                .unwrap_err()
+                .status,
+                400,
+                "R5-L1: verify-backing must reject invalid volume_id {bad_vid:?}"
+            );
+        }
         // Reserved `sr_*` prefix rejected with 409 `catalog_backing_volume_aliased`.
         let sr_alias = stage_official_volume_db(
             &mut db,
             &root,
-            StageOfficialVolumeReq {
-                volume_id: "sr_personal_0_default_x".into(),
-                tenant: None,
-                delegation_id: Some("del-official-2026-01".into()),
-                publisher_key_id: None,
-                key_epoch: None,
-                expected_root_sha384: None,
-                ttl_secs: Some(300),
-            },
+            dummy_stage_req(
+                "sr_personal_0_default_x",
+                None,
+                "del-official-2026-01",
+                ROOT_DIGEST_A,
+                1,
+                stage_exp_ms,
+            ),
             Some(&fx.trust_sha384),
             NOW,
         );
         assert_eq!(sr_alias.status, 409);
         assert_eq!(sr_alias.body["error"], json!("catalog_backing_volume_aliased"));
+        // Unsigned / blank root / wrong TTL / tampered coordinate / revision 0 all rejected!
+        let mut unsigned = valid_stage.clone();
+        unsigned.mldsa_sig_b64.clear();
+        assert_eq!(
+            stage_official_volume_db(&mut db, &root, unsigned, Some(&fx.trust_sha384), NOW).status,
+            403
+        );
+        let mut tampered_root = valid_stage.clone();
+        tampered_root.expected_root_sha384 = "99".repeat(48);
+        assert_eq!(
+            stage_official_volume_db(&mut db, &root, tampered_root, Some(&fx.trust_sha384), NOW)
+                .status,
+            403,
+            "R5-H8: tampered expected_root_sha384 must fail dual-sig verification"
+        );
+        let mut tampered_rev = valid_stage.clone();
+        tampered_rev.revision = 2;
+        assert_eq!(
+            stage_official_volume_db(&mut db, &root, tampered_rev, Some(&fx.trust_sha384), NOW)
+                .status,
+            403,
+            "R5-H8: tampered revision must fail dual-sig verification"
+        );
+        let mut tampered_exp = valid_stage.clone();
+        tampered_exp.expires_at_ms = (NOW + 301) * 1000;
+        assert_eq!(
+            stage_official_volume_db(&mut db, &root, tampered_exp, Some(&fx.trust_sha384), NOW)
+                .status,
+            403,
+            "R5-H8: tampered expires_at_ms must fail dual-sig verification"
+        );
+        assert_eq!(
+            stage_official_volume_db(
+                &mut db,
+                &root,
+                dummy_stage_req(
+                    fresh_vol,
+                    Some("org-personal-0"),
+                    "del-official-2026-01",
+                    "",
+                    1,
+                    stage_exp_ms,
+                ),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            400,
+            "R5-H8: blank expected_root_sha384 must be rejected"
+        );
+        assert_eq!(
+            stage_official_volume_db(
+                &mut db,
+                &root,
+                dummy_stage_req(
+                    fresh_vol,
+                    Some("org-personal-0"),
+                    "del-official-2026-01",
+                    ROOT_DIGEST_A,
+                    0,
+                    stage_exp_ms,
+                ),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            400,
+            "R5-H8: revision 0 must be rejected"
+        );
+        assert_eq!(
+            stage_official_volume_db(
+                &mut db,
+                &root,
+                dummy_stage_req(
+                    fresh_vol,
+                    Some("org-personal-0"),
+                    "del-official-2026-01",
+                    ROOT_DIGEST_A,
+                    1,
+                    (NOW + 30) * 1000,
+                ),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            400,
+            "R5-H8: expires_at_ms < 60s must be rejected"
+        );
         // Duplicate JSON keys / unknown fields rejected by `os_image::parse`.
         assert!(os_image::parse::<StageOfficialVolumeReq>(
             br#"{"volume_id":"a","volume_id":"b"}"#
@@ -11652,31 +12229,35 @@ mod tests {
         assert!(os_image::parse::<VerifyCatalogBackingReq>(
             br#"{"scope":"org","expected_root_sha384":"aa","extra":1}"#
         ).is_err());
-        // Valid root staging succeeds and unlocks `volume_allows_public_unencrypted` until expiry.
+        // Valid dual-signed root staging succeeds and unlocks `volume_allows_public_unencrypted` until expiry.
         let staged_ok = stage_official_volume_db(
             &mut db,
             &root,
-            StageOfficialVolumeReq {
-                volume_id: fresh_vol.into(),
-                tenant: Some("org-personal-0".into()),
-                delegation_id: Some("del-official-2026-01".into()),
-                publisher_key_id: None,
-                key_epoch: None,
-                expected_root_sha384: Some(ROOT_DIGEST_A.into()),
-                ttl_secs: Some(300),
-            },
+            valid_stage.clone(),
             Some(&fx.trust_sha384),
             NOW,
         );
         assert_eq!(staged_ok.status, 200, "{:?}", staged_ok.body);
-        assert_eq!(staged_ok.body["expires_at_ms"], json!((NOW + 300) * 1000));
+        assert_eq!(staged_ok.body["revision"], json!(1));
+        assert_eq!(staged_ok.body["expires_at_ms"], json!(stage_exp_ms));
+        // Replaying the exact same revision returns 409 `catalog_staging_revision_replay`.
+        let replay = stage_official_volume_db(
+            &mut db,
+            &root,
+            valid_stage.clone(),
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(replay.status, 409);
+        assert_eq!(replay.body["error"], json!("catalog_staging_revision_replay"));
         assert!(volume_allows_public_unencrypted(
             &db, "org-personal-0", Some(fresh_vol), None, 0, None, false, Some(&fx.trust_sha384), NOW
         ));
         assert!(!volume_allows_public_unencrypted(
             &db, "org-personal-0", Some(fresh_vol), None, 0, None, false, Some(&fx.trust_sha384), NOW + 301
         ));
-        // Publishing with mismatched root against staged row returns 409 `catalog_root_digest_mismatch`.
+        // Publishing with mismatched root returns 409 `catalog_root_digest_mismatch` BOTH while
+        // active AND after the staging row expires (`R5-H8`)!
         let wrong_root = "99".repeat(48);
         let bad_pub = sign_catalog_req(
             &fx.official_delegate,
@@ -11694,10 +12275,25 @@ mod tests {
             None,
             Some("del-official-2026-01"),
         );
-        let bad_res = publish_catalog_ddi_db(&mut db, &root, None, bad_pub, Some(&fx.trust_sha384), NOW);
+        let bad_res = publish_catalog_ddi_db(&mut db, &root, None, bad_pub.clone(), Some(&fx.trust_sha384), NOW);
         assert_eq!(bad_res.status, 409);
         assert_eq!(bad_res.body["error"], json!("catalog_root_digest_mismatch"));
-        // Publishing with matching root succeeds (201) and consumes the staging row!
+        let bad_res_expired = publish_catalog_ddi_db(
+            &mut db,
+            &root,
+            None,
+            bad_pub,
+            Some(&fx.trust_sha384),
+            NOW + 600,
+        );
+        assert_eq!(bad_res_expired.status, 409);
+        assert_eq!(
+            bad_res_expired.body["error"],
+            json!("catalog_root_digest_mismatch"),
+            "R5-H8: expired unconsumed staging row must still reject mismatched root on publish"
+        );
+        // Publishing with matching root succeeds (201) and marks the staging row consumed while
+        // retaining `revision` against replay (`R5-H8`)!
         let good_pub = sign_catalog_req(
             &fx.official_delegate,
             "root",
@@ -11720,11 +12316,26 @@ mod tests {
         );
         assert!(
             db.rows::<Value>(
-                "SELECT 1 FROM catalog_official_staging WHERE volume_id = ?",
+                "SELECT 1 FROM catalog_official_staging WHERE volume_id = ? AND consumed_at_ms IS NULL",
                 vec![text(fresh_vol)],
             )
             .is_empty(),
-            "successful publish must consume staging row"
+            "successful publish must mark staging row consumed"
+        );
+        let post_consume_replay = stage_official_volume_db(
+            &mut db,
+            &root,
+            valid_stage,
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(
+            post_consume_replay.status, 409,
+            "R5-H8: consumed staging revision must remain blocked against replay"
+        );
+        assert_eq!(
+            post_consume_replay.body["error"],
+            json!("catalog_staging_revision_replay")
         );
 
         // 5. R4-H10 (`verify-backing`) + R4-M4 (`scope.allows_registry(repo, true)`).
@@ -11815,15 +12426,14 @@ mod tests {
             stage_official_volume_db(
                 &mut db,
                 &pinned_org_root,
-                StageOfficialVolumeReq {
-                    volume_id: "official-org-pinned-denied".into(),
-                    tenant: None,
-                    delegation_id: Some("del-official-2026-01".into()),
-                    publisher_key_id: None,
-                    key_epoch: None,
-                    expected_root_sha384: None,
-                    ttl_secs: Some(300),
-                },
+                dummy_stage_req(
+                    "official-org-pinned-denied",
+                    None,
+                    "del-official-2026-01",
+                    ROOT_DIGEST_A,
+                    1,
+                    stage_exp_ms,
+                ),
                 Some(&fx.trust_sha384),
                 NOW,
             )
@@ -11871,6 +12481,166 @@ mod tests {
             publish_catalog_ddi_db(&mut db, &narrow_repo_root, None, denied_repo_pub, Some(&fx.trust_sha384), NOW).status,
             403,
             "R4-M4: publish must enforce scope.allows_registry(repo, true)"
+        );
+
+        // 6. Phase 3 R6 (R5-H3 + R5-M1 + R5-M2 + R5-M6 + R5-M8):
+        // Stale-only / deleted / non-ready / wrong-repo holder tuples MUST fail closed
+        // (`(false, _)`) when `!used_by_unpinned` even though `saw_ready_holder` would be false!
+        let unpinned_pull = RemoteScope {
+            org_id: Some("org:acme".into()),
+            registry_pull: true,
+            ..Default::default()
+        };
+        let stale_holders = vec![
+            crate::storage_do::ClaimPinHolder {
+                repo: "acme/app".into(),
+                sysroot_id: "sr:acme:default:sa".into(),
+                generation: "stale-retired-gen".into(),
+            },
+            crate::storage_do::ClaimPinHolder {
+                repo: "acme/app".into(),
+                sysroot_id: "sr:acme:default:deleted".into(),
+                generation: "gen-gone".into(),
+            },
+        ];
+        let (stale_allowed, _) = check_registry_pull_digest_claims_with_backfill(
+            &db,
+            "org:acme",
+            &unpinned_pull,
+            Some("acme/app"),
+            None,
+            &stale_holders,
+            true,
+            false,
+            alice.uid,
+            false,
+            None,
+            None,
+            Some(&fx.trust_sha384),
+            true,
+            NOW,
+        );
+        assert!(
+            !stale_allowed,
+            "R5-H3: stale-only holder tuples must return allowed=false when !used_by_unpinned"
+        );
+        let (stale_shared_ok, _) = check_registry_pull_digest_claims_with_backfill(
+            &db,
+            "org:acme",
+            &unpinned_pull,
+            Some("acme/app"),
+            None,
+            &stale_holders,
+            true,
+            true,
+            alice.uid,
+            false,
+            None,
+            None,
+            Some(&fx.trust_sha384),
+            true,
+            NOW,
+        );
+        assert!(
+            stale_shared_ok,
+            "R5-H3: independently unpinned reachable object remains allowed"
+        );
+        // Empty holders with `require_pinned_membership == true` (mid-migration / unresolved repo):
+        // fails closed in a repo with ready claims, succeeds in an unrelated repo with zero claims!
+        let (empty_in_claimed_repo, _) = check_registry_pull_digest_claims_with_backfill(
+            &db,
+            "org:acme",
+            &unpinned_pull,
+            Some("official/shared"),
+            None,
+            &[],
+            true,
+            false,
+            alice.uid,
+            false,
+            None,
+            None,
+            Some(&fx.trust_sha384),
+            true,
+            NOW,
+        );
+        assert!(
+            !empty_in_claimed_repo,
+            "R5-H3: empty holders mid-migration must fail closed when repo has ready claims"
+        );
+        let (empty_in_other_repo, _) = check_registry_pull_digest_claims_with_backfill(
+            &db,
+            "org:acme",
+            &unpinned_pull,
+            Some("acme/totally-unrelated"),
+            None,
+            &[],
+            true,
+            false,
+            alice.uid,
+            false,
+            None,
+            None,
+            Some(&fx.trust_sha384),
+            true,
+            NOW,
+        );
+        assert!(
+            empty_in_other_repo,
+            "R5-H3: empty holders mid-migration must still allow unrelated repo with zero claims"
+        );
+        // R5-M1: `confirm_orphan_digest_claim_generations_for_tenant` separates live vs retired/gone.
+        let orphans = confirm_orphan_digest_claim_generations_for_tenant(
+            &db,
+            "org-acme",
+            &[
+                ("sr:acme:default:sc".into(), "gen-c".into()),
+                ("sr:acme:default:sc".into(), "gen-retired".into()),
+                ("sr:acme:default:nonexistent".into(), "g0".into()),
+            ],
+        );
+        assert_eq!(
+            orphans,
+            vec![
+                ("sr:acme:default:sc".to_owned(), "gen-retired".to_owned()),
+                ("sr:acme:default:nonexistent".to_owned(), "g0".to_owned()),
+            ]
+        );
+        // R5-M6: Narrow volume_ids scope denied on verify-backing when volume is outside allowlist.
+        let narrow_vol_alice = ApiCaller {
+            uid: alice.uid,
+            username: alice.username.clone(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(RemoteScope {
+                org_id: Some("org:acme".into()),
+                registry_push: true,
+                volumes: true,
+                volume_ids: vec!["vol-allowed".into()],
+                ..Default::default()
+            }),
+            cred: None,
+        };
+        assert_eq!(
+            prepare_verify_backing_preflight_db(
+                &db,
+                &narrow_vol_alice,
+                VerifyCatalogBackingReq {
+                    visibility: Some("org".into()),
+                    scope: None,
+                    org_id: Some("org:acme".into()),
+                    org: None,
+                    tenant: None,
+                    volume_id: Some("vol-secret".into()),
+                    oci_ref: None,
+                    expected_root_sha384: ROOT_DIGEST_A.into(),
+                    zk_encrypted: Some(true),
+                },
+            )
+            .unwrap_err()
+            .status,
+            403,
+            "R5-M6: verify-backing must reject volume_id outside caller volume_ids scope"
         );
     }
 }

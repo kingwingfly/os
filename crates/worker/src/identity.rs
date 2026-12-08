@@ -3185,7 +3185,22 @@ pub async fn handle_org_route(
                 let Some(sa) = get_service_account(db, &org.id, &sa_slug) else {
                     return Reply::error("Service account not found", 404);
                 };
-                let scope = act_as_scope(caller.scope.as_ref(), body.scope);
+                let req_scope = body.scope.unwrap_or_else(default_sa_scope);
+                if !crate::creds::valid_scope_ro_volume_ids(&req_scope) {
+                    return Reply::error("Invalid ro_volume_ids in scope", 400);
+                }
+                let scope = act_as_scope(caller.scope.as_ref(), Some(req_scope.clone()));
+                if let Some(parent_scope) = caller.scope.as_ref()
+                    && !crate::creds::attenuated_preserves_pins(parent_scope, &req_scope, &scope)
+                {
+                    return Reply::error("Derived scope conflicts with parent tenant pin", 403);
+                }
+                if !crate::creds::valid_scope_ro_volume_ids(&scope) {
+                    return Reply::error(
+                        "Effective ro_volume_ids exceeds maximum allowed entries",
+                        400,
+                    );
+                }
                 let mut ttl = body.ttl_secs.unwrap_or(SA_TOKEN_DEFAULT_TTL_SECS);
                 if let Some(cred) = caller.cred.as_ref() {
                     #[derive(Deserialize)]

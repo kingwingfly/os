@@ -2283,6 +2283,13 @@ async fn handle_manifest_put(
                     "legacy single-signature v3 referrer index rejected; dual-sig v4 required",
                 ));
             }
+            if index.artifact_type.as_deref() == Some(OS_SIGNATURE_ARTIFACT_TYPE_V4) {
+                return Err(oci_err(
+                    400,
+                    "MANIFEST_INVALID",
+                    "v4 signature referrer must be an OCI image manifest, not an image index",
+                ));
+            }
             let mt = index
                 .media_type
                 .clone()

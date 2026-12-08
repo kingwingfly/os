@@ -414,11 +414,22 @@ fn verify_manifest_refs(db: &Db, repo: &str, refs: &[(String, String)]) -> VResu
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn dispatch(
     db: &mut Db,
     cmd: RegistryCommand,
     quota: u64,
     retain: u64,
+) -> VResult<RegistryReply> {
+    dispatch_scoped(db, cmd, quota, retain, None)
+}
+
+pub(crate) fn dispatch_scoped(
+    db: &mut Db,
+    cmd: RegistryCommand,
+    quota: u64,
+    retain: u64,
+    active_claim_generation: Option<&str>,
 ) -> VResult<RegistryReply> {
     let RegistryCommand { grant: g, action } = cmd;
     let (repo_opt, push, from_repo_opt) = action.auth_context();
@@ -1202,6 +1213,49 @@ pub(crate) fn dispatch(
         } => {
             oci_sha256_from_hex(&subject_digest)?;
             let limit = n.clamp(1, REGISTRY_TAGS_MAX_N) + 1;
+            // Phase 3 R6 (R5-H4): Claim-scoped bearers (`scope.sysroot_id`) see ONLY verified
+            // release-signature referrers explicitly marked `readable_by_claim = 1` for their
+            // pinned claim (and active generation when known), with unverified manifest
+            // annotations stripped so late unverified referrers can never leak content.
+            if let Some(pinned_sr) = g.scope.sysroot_id.as_deref() {
+                if let Some(ref want_at) = artifact_type
+                    && want_at != os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4
+                {
+                    return Ok(RegistryReply::Referrers(Vec::new()));
+                }
+                let rows = db.rows::<ManifestRow>(
+                    "SELECT rm.digest, rm.media_type, rm.artifact_type, rm.subject_digest, CAST(rm.size AS TEXT) size, rm.annotations_json
+                     FROM registry_manifests rm
+                     WHERE rm.repo=?1 AND rm.subject_digest=?2 AND rm.artifact_type=?3 AND rm.digest>?4
+                       AND EXISTS(
+                         SELECT 1 FROM oci_claim_pins cp
+                         WHERE cp.repo=rm.repo AND cp.digest=rm.digest
+                           AND cp.sysroot_id=?5 AND cp.readable_by_claim=1
+                           AND (?6 IS NULL OR cp.generation=?6)
+                       )
+                     ORDER BY rm.digest LIMIT ?7",
+                    vec![
+                        text(&repo),
+                        text(&subject_digest),
+                        text(os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4),
+                        text(&last),
+                        text(pinned_sr),
+                        active_claim_generation.into(),
+                        int(limit as u64),
+                    ],
+                );
+                return Ok(RegistryReply::Referrers(
+                    rows.into_iter()
+                        .map(|r| ReferrerMeta {
+                            digest: r.digest,
+                            media_type: r.media_type,
+                            artifact_type: r.artifact_type,
+                            size: r.size,
+                            annotations_json: "{}".into(),
+                        })
+                        .collect(),
+                ));
+            }
             let rows = db.rows::<ManifestRow>(
                 "SELECT digest, media_type, artifact_type, subject_digest, CAST(size AS TEXT) size, annotations_json FROM registry_manifests
                  WHERE repo=?1 AND subject_digest=?2 AND (?3 IS NULL OR artifact_type=?3) AND digest>?4 ORDER BY digest LIMIT ?5",

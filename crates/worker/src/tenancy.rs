@@ -501,11 +501,25 @@ pub(crate) fn is_digest_oci_claim(sr: &SysrootRecord) -> bool {
             .is_some()
 }
 
-/// Phase 3 R5 (R4-H12): Admit a `volume_id = None` digest-only OCI sysroot claim when
-/// `scope.registry_pull` matches explicit `scope.sysroot_id` or an allowed repository even when
-/// `scope.volume_ids` is non-empty (e.g. merged Cloud ESP boot scope) and `scope.cloud_fs == false`.
-pub(crate) fn scope_matches_sysroot(scope: &RemoteScope, sr: &SysrootRecord) -> bool {
-    let oci_pull_ok = sr.volume_id.is_none()
+/// Phase 3 R5/R6 (R4-H12 + R5-H7): Evaluate whether `scope` admits `sr` for **read / discovery**
+/// (`write == false`) or **write / mutation** (`write == true`).
+///
+/// The `scope.registry_pull` digest-only OCI claim repository exception applies **strictly** to
+/// read / discovery paths (`write == false`, e.g. `/api/cloud/context`, `GET` listing, `authorize_tenant`
+/// read-only registry grant, and read-only `require_iam(..., false)`). Mutations (`DELETE`, `PATCH`,
+/// and `require_iam(..., true)`) NEVER admit a `volume_id = None` digest claim solely via
+/// `registry_pull` when `scope.volume_ids` is non-empty!
+pub(crate) fn scope_matches_sysroot_read(scope: &RemoteScope, sr: &SysrootRecord) -> bool {
+    scope_matches_sysroot_inner(scope, sr, false)
+}
+
+pub(crate) fn scope_matches_sysroot_write(scope: &RemoteScope, sr: &SysrootRecord) -> bool {
+    scope_matches_sysroot_inner(scope, sr, true)
+}
+
+fn scope_matches_sysroot_inner(scope: &RemoteScope, sr: &SysrootRecord, write: bool) -> bool {
+    let oci_pull_ok = !write
+        && sr.volume_id.is_none()
         && scope.registry_pull
         && is_digest_oci_claim(sr)
         && (scope.sysroot_id.as_deref() == Some(sr.id.as_str())
@@ -527,26 +541,48 @@ pub(crate) fn scope_matches_sysroot(scope: &RemoteScope, sr: &SysrootRecord) -> 
         && volume_ok
 }
 
-/// Phase 3 R5 (R4-B1 + R4-H12): When a boot scope pins `scope.sysroot_id` to a same-org
-/// digest-only OCI sysroot (`volume_id = None`) alongside an explicit read-only companion volume
-/// (Cloud ESP in `scope.volume_ids`), allow read-only `TenantService::Volume` and `/api/cloud/context`
-/// resolution for that explicit companion volume without weakening `hierarchy_pinned` for other targets.
+/// Phase 3 R5/R6 (R4-B1 + R4-H12 + R5-H10 + R5-M7): When a boot scope (or a derived read-only
+/// single-volume Stage 1 child credential whose `registry_pull` was cleared during attenuation)
+/// pins `scope.org_id` + `scope.sysroot_id` to a same-org active `ready` digest-only OCI sysroot
+/// (`volume_id = None`) alongside an explicit strictly read-only companion volume (Cloud ESP in
+/// `scope.volume_ids`), allow read-only `TenantService::Volume` and `/api/cloud/context`
+/// resolution for that explicit companion volume without requiring `scope.registry_pull == true`.
+///
+/// When `scope.namespace_id` is pinned (`R5-M7`), BOTH the digest-only OCI claim and the mapped
+/// companion sysroot (`target_ns_id = Some(ns)`) must reside in that exact namespace.
 fn is_companion_ro_volume_for_digest_oci_claim(
     db: &Db,
     scope: &RemoteScope,
     org_id: &str,
     volume_id: &str,
+    target_ns_id: Option<&str>,
 ) -> bool {
-    scope.volumes
-        && scope.registry_pull
-        && scope.namespace_id.is_none()
-        && scope.volume_ids.iter().any(|v| v == volume_id)
-        && scope.is_volume_read_only(volume_id)
-        && scope
-            .sysroot_id
-            .as_deref()
-            .and_then(|id| get_sysroot_by_id(db, id))
-            .is_some_and(|claim_sr| claim_sr.org_id == org_id && is_digest_oci_claim(&claim_sr))
+    if !scope.volumes
+        || scope.org_id.as_deref() != Some(org_id)
+        || !scope.volume_ids.iter().any(|v| v == volume_id)
+        || !scope.is_volume_read_only(volume_id)
+    {
+        return false;
+    }
+    let Some(claim_sr) = scope
+        .sysroot_id
+        .as_deref()
+        .and_then(|id| get_sysroot_by_id(db, id))
+    else {
+        return false;
+    };
+    if claim_sr.org_id != org_id || !is_digest_oci_claim(&claim_sr) {
+        return false;
+    }
+    if let Some(pinned_ns) = scope.namespace_id.as_deref() {
+        if claim_sr.namespace_id != pinned_ns {
+            return false;
+        }
+        if target_ns_id != Some(pinned_ns) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Authorize a `StorageVolume`, `ClusterState`, or `Registry` tenant shard (`u<uid>` or `org-<slug>`),
@@ -705,16 +741,58 @@ pub(crate) fn authorize_tenant_at(
                 }),
             None => None,
         };
-        let companion_ro_esp = volume
-            .is_some_and(|v| is_companion_ro_volume_for_digest_oci_claim(db, scope, &org.id, v));
-        if let Some(sr) = sr.as_ref() {
-            if !scope_matches_sysroot(scope, sr) && !companion_ro_esp {
+        let companion_ro_esp = matches!(service, TenantService::Volume { .. })
+            && volume.is_some_and(|v| {
+                is_companion_ro_volume_for_digest_oci_claim(
+                    db,
+                    scope,
+                    &org.id,
+                    v,
+                    sr.as_ref().map(|s| s.namespace_id.as_str()),
+                )
+            });
+        let used_companion_exception = if let Some(sr) = sr.as_ref() {
+            if scope_matches_sysroot_read(scope, sr) {
+                false
+            } else if companion_ro_esp {
+                true
+            } else {
                 return None;
             }
-        } else if volume.is_some_and(|v| v.starts_with("sr_"))
-            || (hierarchy_pinned && !companion_ro_esp)
-        {
+        } else if volume.is_some_and(|v| v.starts_with("sr_")) {
             return None;
+        } else if hierarchy_pinned {
+            if companion_ro_esp {
+                true
+            } else {
+                return None;
+            }
+        } else {
+            false
+        };
+        if used_companion_exception {
+            // If the pinned digest-only OCI claim is catalog-backed, require it to remain active
+            // (non-revoked DDI, active delegation/pin, and cross-workspace visibility).
+            if let Some(claim_id) = scope.sysroot_id.as_deref()
+                && lookup_sysroot_catalog_meta(db, claim_id).0.is_some()
+                && !catalog::verify_oci_sysroot_claim_active_for_grant(
+                    db,
+                    claim_id,
+                    &org.id,
+                    cred_uid,
+                    is_node,
+                    sa_principal,
+                    session_key,
+                    scope.org_id.as_deref(),
+                    None,
+                    false,
+                    now,
+                )
+            {
+                return None;
+            }
+            volume_write = false;
+            force_ro = true;
         }
         let res = sr.as_ref().map_or(org.id.as_str(), |s| s.id.as_str());
         let kind = match service {
@@ -3061,10 +3139,16 @@ fn list_user_sysroots(db: &Db, caller: &ApiCaller) -> Vec<SysrootRecord> {
             for sr in list_namespace_sysroots(db, &ns.id) {
                 let companion_esp = caller.scope.as_ref().is_some_and(|sc| {
                     sr.volume_id.as_deref().is_some_and(|v| {
-                        is_companion_ro_volume_for_digest_oci_claim(db, sc, &sr.org_id, v)
+                        is_companion_ro_volume_for_digest_oci_claim(
+                            db,
+                            sc,
+                            &sr.org_id,
+                            v,
+                            Some(sr.namespace_id.as_str()),
+                        )
                     })
                 });
-                if !caller.includes_sysroot(&sr) && !companion_esp {
+                if !caller.includes_sysroot_read(&sr) && !companion_esp {
                     continue;
                 }
                 if crate::iam::check_permission_actor(
@@ -3165,10 +3249,15 @@ impl ApiCaller {
     pub(crate) fn pinned_sr(&self) -> Option<&str> {
         self.scope.as_ref().and_then(|s| s.sysroot_id.as_deref())
     }
-    fn includes_sysroot(&self, sr: &SysrootRecord) -> bool {
+    pub(crate) fn includes_sysroot_read(&self, sr: &SysrootRecord) -> bool {
         self.scope
             .as_ref()
-            .is_none_or(|scope| scope_matches_sysroot(scope, sr))
+            .is_none_or(|scope| scope_matches_sysroot_read(scope, sr))
+    }
+    pub(crate) fn includes_sysroot_write(&self, sr: &SysrootRecord) -> bool {
+        self.scope
+            .as_ref()
+            .is_none_or(|scope| scope_matches_sysroot_write(scope, sr))
     }
     pub(crate) fn forced_ro(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.sysroot_ro)
@@ -3468,7 +3557,7 @@ pub(crate) fn authorize_sysroot(
         .ok()
         .flatten()
         .ok_or(Errno::EACCES)?;
-    if !caller.includes_sysroot(&sr)
+    if !caller.includes_sysroot_read(&sr)
         || !caller.allows_org(db, &sr.org_id)
         || caller.cred.as_ref().is_some_and(|c| c.cloud().is_err())
     {
@@ -4042,15 +4131,55 @@ pub(crate) fn prepare_org_delete_db(
     }
     let expected_created_at = org_view.org.created_at;
     let actor = format!("user:{}", caller.uid);
-    let sr_ids: Vec<ConfigVal> = db.rows::<ConfigVal>(
-        "SELECT id AS v FROM sysroots WHERE org_id = ?",
+    #[derive(Deserialize)]
+    struct OrgSysrootPreflightRow {
+        id: String,
+        #[serde(default)]
+        volume_id: Option<String>,
+    }
+    let sr_rows: Vec<OrgSysrootPreflightRow> = db.rows::<OrgSysrootPreflightRow>(
+        "SELECT id, volume_id FROM sysroots WHERE org_id = ?",
         vec![text(&org_view.org.id)],
     );
-    let mut plans = Vec::new();
-    for row in sr_ids {
-        if let Some(sr) = lookup_sysroot(db, &row.v, true) {
-            plans.push(begin_sysroot_delete(db, &sr, &actor)?);
+    // Phase 3 R6 (R5-H6): Preflight EVERY sysroot in the org BEFORE initiating deletion on any
+    // sysroot so standalone `ro_volume_ids` (which `has_narrow_resource_pin()` intentionally
+    // allows through for control-plane reads/unrelated orgs) can NEVER be bypassed via org
+    // deletion cascade!
+    let mut sysroots = Vec::with_capacity(sr_rows.len());
+    for row in sr_rows {
+        if row
+            .volume_id
+            .as_deref()
+            .is_some_and(|v| caller.volume_forced_ro(v))
+        {
+            return Err(Reply {
+                status: 403,
+                body: json!({
+                    "error": "EROFS",
+                    "message": "Read-only volume restriction prevents deleting this organization",
+                }),
+                cookie: None,
+                commit: false,
+            });
         }
+        if let Some(sr) = lookup_sysroot(db, &row.id, true) {
+            if caller.sysroot_forced_ro(&sr) {
+                return Err(Reply {
+                    status: 403,
+                    body: json!({
+                        "error": "EROFS",
+                        "message": "Read-only volume restriction prevents deleting this organization",
+                    }),
+                    cookie: None,
+                    commit: false,
+                });
+            }
+            sysroots.push(sr);
+        }
+    }
+    let mut plans = Vec::new();
+    for sr in &sysroots {
+        plans.push(begin_sysroot_delete(db, sr, &actor)?);
     }
     if plans.is_empty() {
         delete_org_records_db(db, &org_view.org.id, &org_view.org.slug);
@@ -5006,7 +5135,7 @@ pub(crate) fn prepare_sysroot_delete_db(
     let Some(sr) = lookup_sysroot(db, &id, true) else {
         return Reply::error("Sysroot not found", 404);
     };
-    if !caller.includes_sysroot(&sr) || caller.sysroot_forced_ro(&sr) {
+    if !caller.includes_sysroot_write(&sr) || caller.sysroot_forced_ro(&sr) {
         return Reply::error("Permission denied", 403);
     }
     if sr.id == DEFAULT_SYSROOT_ID {
@@ -7734,7 +7863,7 @@ pub async fn handle(
                 }
                 let sysroots: Vec<WorkerSysrootClaimView> = list_namespace_sysroots(db, &ns.id)
                     .into_iter()
-                    .filter(|s| caller.includes_sysroot(s))
+                    .filter(|s| caller.includes_sysroot_read(s))
                     .filter(|s| {
                         crate::iam::require_iam(
                             db,
@@ -7887,7 +8016,7 @@ pub async fn handle(
                 let Some(mut sr) = get_sysroot_by_slug(db, &ns.id, &sr_slug) else {
                     return Reply::error("Sysroot not found", 404);
                 };
-                if !caller.includes_sysroot(&sr) || caller.sysroot_forced_ro(&sr) {
+                if !caller.includes_sysroot_write(&sr) || caller.sysroot_forced_ro(&sr) {
                     return Reply::error("Permission denied", 403);
                 }
                 if let Err(r) = crate::identity::check_org_sso_policy(
@@ -12217,5 +12346,276 @@ mod security_tests {
             .collect();
         assert!(repo_ids.contains(&"sr:r5org:default:oci-root".to_owned()), "{repo_ids:?}");
         assert!(!repo_ids.contains(&"sr:r5org:default:cfs".to_owned()), "{repo_ids:?}");
+
+        // Phase 3 R6 (R5-H10): Real Stage 1 derived RO single-volume child scope via
+        // `RemoteScope::attenuate` (drops `registry_pull` to `false` while keeping `org_id` and
+        // digest-only OCI `sysroot_id`) MUST authorize Cloud ESP reopen strictly read-only!
+        use os_net_policy::RemoteScopeExt;
+        let stage1_parent = RemoteScope {
+            org_id: Some("org:r5org".into()),
+            policy_epoch: r5_epoch,
+            sysroot_id: Some("sr:r5org:default:oci-root".into()),
+            cloud_fs: false,
+            volumes: true,
+            volume_ids: vec!["sr_r5org_default_esp".into()],
+            volumes_ro: true,
+            registry_pull: true,
+            registry_repos: vec!["official/base".into()],
+            sysroot_ro: true,
+            ..Default::default()
+        };
+        let child_req = RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["sr_r5org_default_esp".into()],
+            ..Default::default()
+        };
+        let mut derived_esp = stage1_parent.attenuate(&child_req);
+        assert!(!derived_esp.registry_pull);
+        assert_eq!(
+            derived_esp.sysroot_id.as_deref(),
+            Some("sr:r5org:default:oci-root")
+        );
+        let g_derived = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut derived_esp,
+            None,
+            Some("org-r5org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("sr_r5org_default_esp"),
+            },
+            now,
+        )
+        .expect("R5-H10: Stage 1 attenuated RO single-volume ESP child scope must succeed");
+        assert!(g_derived.volume_read && !g_derived.volume_write && g_derived.force_ro);
+
+        // Same for `ro_volume_ids`-only (without `volumes_ro`) on derived child scope.
+        let mut derived_ro_list = RemoteScope {
+            org_id: Some("org:r5org".into()),
+            policy_epoch: r5_epoch,
+            sysroot_id: Some("sr:r5org:default:oci-root".into()),
+            volumes: true,
+            volumes_ro: false,
+            volume_ids: vec!["sr_r5org_default_esp".into()],
+            ro_volume_ids: vec!["sr_r5org_default_esp".into()],
+            registry_pull: false,
+            ..Default::default()
+        };
+        let g_ro_list = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut derived_ro_list,
+            None,
+            Some("org-r5org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("sr_r5org_default_esp"),
+            },
+            now,
+        )
+        .expect("R5-H10: ro_volume_ids-protected child scope without registry_pull must succeed RO");
+        assert!(g_ro_list.volume_read && !g_ro_list.volume_write && g_ro_list.force_ro);
+
+        // Derived raw non-sysroot org ESP child without `registry_pull` also succeeds RO.
+        let raw_parent = RemoteScope {
+            volume_ids: vec!["os-esp-boot-v1".into()],
+            ..stage1_parent.clone()
+        };
+        let mut derived_raw = raw_parent.attenuate(&RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["os-esp-boot-v1".into()],
+            ..Default::default()
+        });
+        assert!(!derived_raw.registry_pull);
+        let g_derived_raw = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut derived_raw,
+            None,
+            Some("org-r5org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("os-esp-boot-v1"),
+            },
+            now,
+        )
+        .expect("R5-H10: attenuated raw same-org RO ESP child must succeed");
+        assert!(g_derived_raw.volume_read && !g_derived_raw.volume_write && g_derived_raw.force_ro);
+
+        // R5-M7: Namespace-pinned companion ESP succeeds when BOTH claim and ESP are in the pinned
+        // namespace, and fails for raw org-level volumes or wrong namespace!
+        let mut ns_esp = RemoteScope {
+            namespace_id: Some("ns:r5org:default".into()),
+            ..stage1_parent.attenuate(&child_req)
+        };
+        let g_ns = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut ns_esp,
+            None,
+            Some("org-r5org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("sr_r5org_default_esp"),
+            },
+            now,
+        )
+        .expect("R5-M7: namespace-pinned companion ESP in same namespace must pass");
+        assert!(g_ns.volume_read && !g_ns.volume_write && g_ns.force_ro);
+        let mut ns_raw = RemoteScope {
+            namespace_id: Some("ns:r5org:default".into()),
+            ..raw_parent.attenuate(&RemoteScope {
+                volumes: true,
+                volumes_ro: true,
+                volume_ids: vec!["os-esp-boot-v1".into()],
+                ..Default::default()
+            })
+        };
+        assert!(
+            authorize_tenant_at(
+                &db,
+                701,
+                false,
+                None,
+                &mut ns_raw,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("os-esp-boot-v1"),
+                },
+                now,
+            )
+            .is_none(),
+            "R5-M7: namespace-pinned scope must not admit raw org-level volume outside namespace"
+        );
+        let ns_caller = mk_alice(Some(RemoteScope {
+            namespace_id: Some("ns:r5org:default".into()),
+            ..stage1_parent.clone()
+        }));
+        let ns_visible: Vec<String> = list_user_sysroots(&db, &ns_caller)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(ns_visible.contains(&"sr:r5org:default:esp".to_owned()), "{ns_visible:?}");
+        assert!(ns_visible.contains(&"sr:r5org:default:oci-root".to_owned()), "{ns_visible:?}");
+
+        // Phase 3 R6 (R5-H7): `registry_pull` digest-root exception is READ-ONLY — must NOT widen
+        // `scope_matches_sysroot_write`, DELETE, or `require_iam(..., write = true)` when
+        // `scope.volume_ids` is non-empty and `cloud_fs == false`!
+        let rw_pull_scope = RemoteScope {
+            org_id: Some("org:r5org".into()),
+            policy_epoch: r5_epoch,
+            cloud_fs: false,
+            volumes: true,
+            volume_ids: vec!["sr_r5org_default_esp".into()],
+            volumes_ro: false,
+            registry_pull: true,
+            registry_repos: vec!["official/base".into()],
+            sysroot_ro: false,
+            ..Default::default()
+        };
+        let oci_sr = get_sysroot_by_id(&db, "sr:r5org:default:oci-root").unwrap();
+        assert!(scope_matches_sysroot_read(&rw_pull_scope, &oci_sr));
+        assert!(
+            !scope_matches_sysroot_write(&rw_pull_scope, &oci_sr),
+            "R5-H7: registry_pull exception must NEVER apply to write/mutation checks"
+        );
+        let rw_pull_caller = mk_alice(Some(rw_pull_scope));
+        assert!(
+            crate::iam::require_iam(
+                &db,
+                "org:r5org",
+                "r5org",
+                "sr:r5org:default:oci-root",
+                &rw_pull_caller,
+                "sysroot.roots.list",
+                false,
+            )
+            .is_ok(),
+            "R5-H7: read-only IAM check must still admit digest-only claim"
+        );
+        assert_eq!(
+            crate::iam::require_iam(
+                &db,
+                "org:r5org",
+                "r5org",
+                "sr:r5org:default:oci-root",
+                &rw_pull_caller,
+                "sysroot.roots.mount_rw",
+                true,
+            )
+            .unwrap_err()
+            .status,
+            403,
+            "R5-H7: write IAM check must deny digest-only claim admitted only via registry_pull"
+        );
+        assert_eq!(
+            prepare_sysroot_delete_db(&mut db, &rw_pull_caller, "r5org", "default", "oci-root")
+                .status,
+            403,
+            "R5-H7: DELETE of digest-only claim must deny when volume_ids is non-empty"
+        );
+
+        // Phase 3 R6 (R5-H5 + R5-H6): Chained attenuation (`[esp, other]` -> `[other]` ->
+        // `volumes: false` control-only) preserves `ro_volume_ids: ["sr_r5org_default_esp"]`,
+        // AND `prepare_org_delete_db` rejects deleting `r5org` with 403 `EROFS` WITHOUT touching
+        // any sysroot in the org!
+        let mixed_owner = RemoteScope {
+            org_id: Some("org:r5org".into()),
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec![
+                "sr_r5org_default_esp".into(),
+                "sr_r5org_default_other".into(),
+            ],
+            ro_volume_ids: vec!["sr_r5org_default_esp".into()],
+            policy_epoch: r5_epoch,
+            ..Default::default()
+        };
+        let narrowed_sibling = mixed_owner.attenuate(&RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["sr_r5org_default_other".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            narrowed_sibling.ro_volume_ids,
+            vec!["sr_r5org_default_esp"]
+        );
+        let control_only = narrowed_sibling.attenuate(&RemoteScope {
+            cloud_fs: true,
+            ..Default::default()
+        });
+        assert!(!control_only.volumes);
+        assert!(control_only.volume_ids.is_empty());
+        assert_eq!(control_only.ro_volume_ids, vec!["sr_r5org_default_esp"]);
+        let ctrl_caller = mk_alice(Some(control_only));
+        assert!(!ctrl_caller.has_narrow_resource_pin());
+        let org_del_err = prepare_org_delete_db(&mut db, &ctrl_caller, "r5org")
+            .err()
+            .expect("R5-H6: org deletion cascade must reject standalone ro_volume_ids");
+        assert_eq!(org_del_err.status, 403);
+        assert_eq!(org_del_err.body["error"], json!("EROFS"));
+        // Verify ZERO sysroots transitioned to `deleting` during rejected org-delete preflight!
+        let deleting_cnt: i64 = db
+            .rows::<serde_json::Value>(
+                "SELECT COUNT(*) n FROM sysroots WHERE org_id='org:r5org' AND state='deleting'",
+                vec![],
+            )[0]["n"]
+            .as_i64()
+            .unwrap();
+        assert_eq!(deleting_cnt, 0, "R5-H6: rejected preflight must not mutate any sysroot");
     }
 }
