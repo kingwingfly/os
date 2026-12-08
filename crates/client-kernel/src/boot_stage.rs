@@ -757,9 +757,6 @@ impl TrackedBootMounts {
     }
 }
 
-/// R6-H10 (#134) seam wrapper for `Vfs::umount2_expected_owned` (`@p3-r7-vfs-cli`, `#1231`).
-/// Integrator 1-line swap:
-/// `vfs.umount2_expected_owned(pid, target, flags, expected, owned).await`
 async fn umount2_expected_owned_seam(
     vfs: &Vfs,
     pid: u32,
@@ -768,21 +765,7 @@ async fn umount2_expected_owned_seam(
     expected: vfs::MountId,
     owned: &std::collections::BTreeSet<vfs::MountId>,
 ) -> vfs::Result<()> {
-    let ns = vfs
-        .process_namespace(pid)
-        .unwrap_or_else(|_| vfs.system_namespace());
-    {
-        let ns_ref = ns.borrow();
-        if ns_ref.contains_mount(expected)
-            && !ns_ref
-                .collect_subtree_postorder(expected)
-                .into_iter()
-                .all(|id| owned.contains(&id))
-        {
-            return Err(Errno::EBUSY);
-        }
-    }
-    vfs.umount2_expected(pid, target, flags, Some(expected))
+    vfs.umount2_expected_owned(pid, target, flags, expected, owned)
         .await
 }
 

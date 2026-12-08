@@ -199,16 +199,12 @@ async fn mount_returning_id_seam(
         .await
 }
 
-/// R6-H8 (#134) seam wrapper for `CowFs::has_dirty_overlay` (`@p3-r7-vfs-cli`, `#1233`).
-/// Integrator 1-line swap: `fs.has_dirty_overlay()`.
 fn cowfs_has_dirty_overlay_seam<H: cowtree::HeadStore, P: cowtree::PackStore>(
     fs: &CowFs<H, P>,
 ) -> bool {
-    fs.ms_until_dirty_deadline().is_some() || fs.pending_commit_op_id().is_some()
+    fs.has_dirty_overlay()
 }
 
-/// R6-B1 (#134) seam wrapper for `Vfs::move_mount_root_expected` (`@p3-r7-vfs-cli`, `#1233`).
-/// Integrator 1-line swap: `vfs.move_mount_root_expected(pid, source, target, flags, expected_root_source).await`.
 async fn move_mount_root_expected_seam(
     vfs: &Vfs,
     pid: u32,
@@ -217,44 +213,7 @@ async fn move_mount_root_expected_seam(
     flags: u64,
     expected_root_source: Option<vfs::MountId>,
 ) -> vfs::Result<vfs::MountId> {
-    if (flags & mount_flags::MS_MOVE) == 0
-        || (flags & (mount_flags::MS_BIND | mount_flags::MS_REMOUNT)) != 0
-    {
-        return Err(Errno::EINVAL);
-    }
-    let proc_ns = vfs
-        .process_namespace(pid)
-        .unwrap_or_else(|_| vfs.system_namespace());
-    let ns_root_id = proc_ns.borrow().root_mount_id();
-    let targets_ns_root = matches!(
-        vfs.resolve_open(
-            pid,
-            StartAnchor::AtFdCwd,
-            target,
-            abi::O_PATH | abi::O_NOFOLLOW,
-        )
-        .await,
-        Ok(vfs::WalkResult::Found { ref pin, ref entry, .. })
-            if pin.id() == ns_root_id && entry.handle.node == pin.root_node()
-    );
-    if targets_ns_root {
-        match vfs
-            .resolve_open(pid, StartAnchor::AtFdCwd, source, abi::O_PATH)
-            .await
-        {
-            Ok(vfs::WalkResult::Found { pin, entry, .. })
-                if entry.handle.node == pin.root_node()
-                    && proc_ns.borrow().contains_mount(pin.id()) =>
-            {
-                if expected_root_source != Some(pin.id()) {
-                    return Err(Errno::EACCES);
-                }
-            }
-            Ok(_) => return Err(Errno::EINVAL),
-            Err(e) => return Err(e),
-        }
-    }
-    vfs.mount_returning_id(pid, source, target, None, flags, None)
+    vfs.move_mount_root_expected(pid, source, target, flags, expected_root_source)
         .await
 }
 

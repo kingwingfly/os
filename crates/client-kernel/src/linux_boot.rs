@@ -3186,9 +3186,6 @@ pub async fn validate_and_apply_boot_bind_mount(
     Ok(())
 }
 
-/// R6-H10 (#134) seam wrapper for `Vfs::mount_returning_ids` (`@p3-r7-vfs-cli`, `#1231`).
-/// Integrator 1-line swap:
-/// `vfs.mount_returning_ids(pid, source, target, fstype, flags, data).await`
 async fn mount_returning_ids_seam(
     vfs: &Vfs,
     pid: u32,
@@ -3198,23 +3195,8 @@ async fn mount_returning_ids_seam(
     flags: u64,
     data: Option<&str>,
 ) -> vfs::Result<Vec<vfs::MountId>> {
-    let root_id = vfs
-        .mount_returning_id(pid, source, target, fstype, flags, data)
-        .await?;
-    if (flags & abi::mount_flags::MS_BIND) != 0 && (flags & abi::mount_flags::MS_REC) != 0 {
-        let ns = vfs
-            .process_namespace(pid)
-            .unwrap_or_else(|_| vfs.system_namespace());
-        let mut ids = vec![root_id];
-        for id in ns.borrow().collect_subtree_postorder(root_id) {
-            if id != root_id {
-                ids.push(id);
-            }
-        }
-        Ok(ids)
-    } else {
-        Ok(vec![root_id])
-    }
+    vfs.mount_returning_ids(pid, source, target, fstype, flags, data)
+        .await
 }
 
 /// Same as [`validate_and_apply_boot_bind_mount`], additionally returning the resolved destination
