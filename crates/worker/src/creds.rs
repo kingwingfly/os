@@ -949,6 +949,9 @@ pub async fn internal(
             let asked_tenant_recheck = asked_tenant.clone();
             let asked_volume_recheck = asked_volume.clone();
             let cookie_ns_recheck = cookie_ns.clone();
+            let pinned_trust_sha384 =
+                crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
+            let pinned_trust_recheck = pinned_trust_sha384.clone();
             enum VerifyVolumeErr {
                 Forbidden,
                 SessionChanged,
@@ -1025,9 +1028,24 @@ pub async fn internal(
                         } else {
                             None
                         };
-                        // Strictly allow `PublicUnencrypted` ONLY for registered immutable catalog
-                        // sysroots (`cowfs`/`oci` catalog entries) — never arbitrary name prefixes.
-                        let allow_public_unencrypted = tg.is_sysroot;
+                        // Phase 3 (#134): grant `PublicUnencrypted` ONLY when unlocked human `root`
+                        // targets a verified, non-revoked `official_public` `catalog_ddis` volume
+                        // whose cold-root delegation is active and anchored to `OS_IMAGE_TRUST_SHA384`.
+                        // All `private`/`org` `cowfs` and `oci` sysroots unconditionally get `false`.
+                        let allow_public_unencrypted = tg.allow_public_unencrypted
+                            && pinned_trust_sha384.as_deref().is_some_and(|pin| {
+                                crate::tenancy::catalog::volume_allows_public_unencrypted(
+                                    db,
+                                    &tg.tenant,
+                                    asked_volume.as_deref(),
+                                    tg.sysroot_id.as_deref(),
+                                    cred.uid,
+                                    sa_p.as_deref(),
+                                    cred.is_node(),
+                                    Some(pin),
+                                    auth::now(),
+                                )
+                            });
                         let has_pending = !crate::tenancy::list_pending_volume_revocations(
                             db,
                             &tg.tenant,
@@ -1095,6 +1113,7 @@ pub async fn internal(
                         // Re-verify credential liveness, expected UID, and live tenant/IAM state
                         // after the async revocation drain await.
                         let expected_tenant = grant.grant.tenant.clone();
+                        let grant_allow_public = grant.grant.allow_public_unencrypted;
                         let still_valid = transact(state, move |db| {
                             let Some(cred) = resolve_service_cred(
                                 db,
@@ -1131,7 +1150,22 @@ pub async fn internal(
                                         volume_id: asked_volume_recheck.as_deref(),
                                     },
                                 )?;
-                                Some(tg.tenant == expected_tenant)
+                                let still_allow_public = !grant_allow_public
+                                    || (tg.allow_public_unencrypted
+                                        && pinned_trust_recheck.as_deref().is_some_and(|pin| {
+                                            crate::tenancy::catalog::volume_allows_public_unencrypted(
+                                                db,
+                                                &tg.tenant,
+                                                asked_volume_recheck.as_deref(),
+                                                tg.sysroot_id.as_deref(),
+                                                cred.uid,
+                                                sa_p.as_deref(),
+                                                cred.is_node(),
+                                                Some(pin),
+                                                auth::now(),
+                                            )
+                                        }));
+                                Some(tg.tenant == expected_tenant && still_allow_public)
                             })()
                             .unwrap_or(false);
                             (if ok { Ok(()) } else { Err(VerifyVolumeErr::Forbidden) }, false)

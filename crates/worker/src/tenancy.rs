@@ -3,6 +3,8 @@
 //! Stored in the primary `OsAuthority` (`"filesystem"`) Durable Object SQLite alongside
 //! `users`, `sessions`, and `credentials`, using idempotent
 //! `CREATE TABLE IF NOT EXISTS` statements.
+#[path = "catalog.rs"]
+pub(crate) mod catalog;
 #[path = "org_invites.rs"]
 pub(crate) mod org_invites;
 #[path = "publisher_keys.rs"]
@@ -97,7 +99,13 @@ pub struct TenantGrant {
     pub volume_read: bool,
     pub volume_write: bool,
     pub volume_generation: Option<String>,
+    #[allow(dead_code)]
     pub is_sysroot: bool,
+    pub sysroot_id: Option<String>,
+    /// True strictly when `root` (`uid == 0`, human, non-SA, non-node) targets a verified,
+    /// non-revoked `official_public` `catalog_ddis` volume backed by an active cold-root
+    /// delegation (Phase 3 `#134`). All `private`/`org` sysroots unconditionally get `false`.
+    pub allow_public_unencrypted: bool,
 }
 
 const VOLUME_GRANTER_KEY_HISTORY_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_granter_key_history(tenant TEXT NOT NULL, dsa_kid_hex TEXT NOT NULL, uid INTEGER, user_id TEXT NOT NULL, principal_kind TEXT NOT NULL, ml_dsa_87_pk_b64 TEXT NOT NULL, revoked_at INTEGER NOT NULL, PRIMARY KEY(tenant, dsa_kid_hex))";
@@ -109,7 +117,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     RETIRED_ORG_SLUGS_TABLE,
     "CREATE TABLE IF NOT EXISTS namespaces(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE INDEX IF NOT EXISTS namespaces_org ON namespaces(org_id)",
-    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
+    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, catalog_id TEXT, expected_root_sha384 TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
     "CREATE INDEX IF NOT EXISTS sysroots_org ON sysroots(org_id, namespace_id)",
     "CREATE TABLE IF NOT EXISTS org_members(org_id TEXT NOT NULL, uid INTEGER NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(org_id, uid))",
     "CREATE INDEX IF NOT EXISTS org_members_uid ON org_members(uid)",
@@ -148,6 +156,14 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         (
             "source_generation",
             "ALTER TABLE sysroots ADD COLUMN source_generation TEXT",
+        ),
+        (
+            "catalog_id",
+            "ALTER TABLE sysroots ADD COLUMN catalog_id TEXT",
+        ),
+        (
+            "expected_root_sha384",
+            "ALTER TABLE sysroots ADD COLUMN expected_root_sha384 TEXT",
         ),
     ] {
         if !cols.iter().any(|c| c.name == column) {
@@ -547,6 +563,8 @@ pub fn authorize_tenant(
     let mut volume_write = volume_read && !scope.volumes_ro && !scope.sysroot_ro;
     let mut volume_generation = None;
     let mut is_sysroot = false;
+    let mut sysroot_id: Option<String> = None;
+    let mut allow_public_unencrypted = false;
     if let Some(slug) = tenant.strip_prefix("org-") {
         let org = get_org_by_slug(db, slug)?;
         if !crate::identity::org_login_allowed(
@@ -615,10 +633,22 @@ pub fn authorize_tenant(
                 if let Some(sr) = &sr {
                     volume_generation = Some(sysroot_generation(db, &sr.id)?);
                     is_sysroot = matches!(sr.backing, SysrootBacking::Cowfs | SysrootBacking::Oci);
+                    sysroot_id = Some(sr.id.clone());
                 }
                 if !volume_read && !volume_write {
                     return None;
                 }
+                allow_public_unencrypted = catalog::volume_allows_public_unencrypted(
+                    db,
+                    &tenant,
+                    volume,
+                    sysroot_id.as_deref(),
+                    cred_uid,
+                    sa_principal,
+                    is_node,
+                    None,
+                    auth::now(),
+                );
                 force_ro |= !volume_write;
                 admin = !is_node && check("volume.admin").allowed;
             }
@@ -671,6 +701,8 @@ pub fn authorize_tenant(
         volume_write,
         volume_generation,
         is_sysroot,
+        sysroot_id,
+        allow_public_unencrypted,
     })
 }
 
@@ -2511,9 +2543,60 @@ pub(crate) fn sysroot_claim_generation(db: &Db, sr: &SysrootRecord) -> u64 {
         .unwrap_or(1)
 }
 
-pub(crate) fn sysroot_claim_view(db: &Db, sr: SysrootRecord) -> SysrootClaimView {
+/// Enriched Worker sysroot claim JSON view preserving flat `SysrootClaimView` / `SysrootRecord`
+/// wire fields while exposing Phase 3 catalog binding (`catalog_id`, `expected_root_sha384`) and
+/// catalog-specific `storage_class` (`os-cowfs-ddi-public` vs `os-cowfs-ddi-zk`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct WorkerSysrootClaimView {
+    #[serde(flatten)]
+    pub base: SysrootClaimView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_root_sha384: Option<String>,
+}
+
+pub(crate) fn lookup_sysroot_catalog_meta(db: &Db, sr_id: &str) -> (Option<String>, Option<String>) {
+    if !has_column(db, "sysroots", "catalog_id")
+        || !has_column(db, "sysroots", "expected_root_sha384")
+    {
+        return (None, None);
+    }
+    #[derive(Deserialize)]
+    struct MetaRow {
+        catalog_id: Option<String>,
+        expected_root_sha384: Option<String>,
+    }
+    db.rows::<MetaRow>(
+        "SELECT catalog_id, expected_root_sha384 FROM sysroots WHERE id = ? LIMIT 1",
+        vec![text(sr_id)],
+    )
+    .pop()
+    .map_or((None, None), |r| (r.catalog_id, r.expected_root_sha384))
+}
+
+pub(crate) fn sysroot_claim_view(db: &Db, sr: SysrootRecord) -> WorkerSysrootClaimView {
     let claim_generation = sysroot_claim_generation(db, &sr);
-    SysrootClaimView::from_record(sr, claim_generation)
+    let (catalog_id, expected_root_sha384) = lookup_sysroot_catalog_meta(db, &sr.id);
+    let mut base = SysrootClaimView::from_record(sr, claim_generation);
+    if base.sysroot.backing == SysrootBacking::Oci {
+        let is_official_public = catalog_id
+            .as_deref()
+            .and_then(|cid| catalog::catalog_scope_for_id(db, cid))
+            .is_some_and(|s| s == catalog::CatalogScope::OfficialPublic.as_str());
+        if is_official_public {
+            base.storage_class = "os-cowfs-ddi-public".to_owned();
+            base.zk_encrypted = false;
+        } else {
+            base.storage_class = "os-cowfs-ddi-zk".to_owned();
+            base.zk_encrypted = true;
+        }
+    }
+    WorkerSysrootClaimView {
+        base,
+        catalog_id,
+        expected_root_sha384,
+    }
 }
 
 pub(crate) fn get_namespace(db: &Db, org_id: &str, ns_slug: &str) -> Option<NamespaceRecord> {
@@ -2838,7 +2921,7 @@ impl ApiCaller {
     /// toggle (no `org:default` dependency, never accessible to service accounts, machine
     /// credentials, org-scoped credentials, read-only credentials, or other users).
     /// Toggling via `POST /api/cloud/admin/break-glass` additionally requires active `pqcSudo`.
-    fn can_manage_break_glass(&self, db: &Db) -> bool {
+    pub(crate) fn can_manage_break_glass(&self, db: &Db) -> bool {
         self.uid == 0
             && self.sa_principal.is_none()
             && !self.machine_credential()
@@ -2847,7 +2930,7 @@ impl ApiCaller {
             && db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
     }
 
-    fn has_active_sudo(&self, db: &Db) -> bool {
+    pub(crate) fn has_active_sudo(&self, db: &Db) -> bool {
         self.sa_principal.is_none()
             && !self.machine_credential()
             && self
@@ -3622,6 +3705,7 @@ pub(crate) fn delete_org_records_db(db: &mut Db, org_id: &str, org_slug: &str) {
         "DELETE FROM pending_volume_revocations WHERE tenant = ?",
         vec![text(&tenant)],
     );
+    catalog::soft_revoke_org_catalog_ddis(db, org_id, now);
     // Permanently tombstone the retired slug so a future org cannot inherit prior `org-<slug>`
     // Durable Objects (`ClusterState`, `Registry`, or uncataloged `StorageVolume` shards).
     ensure_retired_org_slugs_table(db);
@@ -3790,7 +3874,7 @@ pub(crate) fn cloud_context_db(db: &mut Db, caller: Option<&ApiCaller>) -> Reply
     let orgs = list_user_org_views(db, c);
     let memberships = list_user_memberships(db, c);
     let namespaces = list_user_namespaces(db, c);
-    let sysroots: Vec<SysrootClaimView> = list_user_sysroots(db, c)
+    let sysroots: Vec<WorkerSysrootClaimView> = list_user_sysroots(db, c)
         .into_iter()
         .map(|sr| sysroot_claim_view(db, sr))
         .collect();
@@ -4491,12 +4575,109 @@ pub(crate) fn remove_member_db(
     )
 }
 
+/// Validate that an image-backed (`SysrootBacking::Oci`) source sysroot still points to an
+/// active, visible, non-revoked, dual-signed v4 catalog entry matching `expected_root_sha384`.
+pub(crate) fn validate_oci_fork_source_db(
+    db: &Db,
+    caller: &ApiCaller,
+    source: &SysrootRecord,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> std::result::Result<(String, String), Reply> {
+    let (Some(catalog_id), expected_root) = lookup_sysroot_catalog_meta(db, &source.id) else {
+        return Err(Reply::error(
+            "Unverified image-backed sysroot cannot be forked without a catalog_id",
+            403,
+        ));
+    };
+    let verified = catalog::verify_catalog_entry_for_claim(
+        db,
+        caller,
+        &catalog_id,
+        pinned_trust_sha384,
+        now,
+    )?;
+    if let Some(exp) = expected_root.as_deref()
+        && exp != verified.root_digest_sha384
+    {
+        return Err(Reply::error(
+            "Source sysroot expected_root_sha384 does not match catalog entry",
+            403,
+        ));
+    }
+    Ok((verified.catalog_id, verified.root_digest_sha384))
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateSysrootWireReq {
+    pub slug: String,
+    #[serde(default)]
+    pub display_name: String,
+    pub backing: SysrootBacking,
+    #[serde(default)]
+    pub image_ref: Option<String>,
+    #[serde(default)]
+    pub catalog_id: Option<String>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bootable: bool,
+}
+
+#[cfg(all(test, unix))]
 pub(crate) fn create_sysroot_db(
     db: &mut Db,
     caller: &ApiCaller,
     org_slug: &str,
     ns_slug: &str,
+    body: CreateSysrootReq,
+) -> Reply {
+    create_sysroot_with_catalog_db(db, caller, org_slug, ns_slug, body, None, None, auth::now())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_sysroot_with_catalog_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    ns_slug: &str,
+    body: CreateSysrootReq,
+    catalog_id: Option<String>,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> Reply {
+    let verified_catalog = if body.backing == SysrootBacking::Oci {
+        match catalog::resolve_and_verify_catalog_for_oci_create(
+            db,
+            caller,
+            catalog_id.as_deref(),
+            body.image_ref.as_deref(),
+            pinned_trust_sha384,
+            now,
+        ) {
+            Ok(v) => Some(v),
+            Err(r) => return r,
+        }
+    } else {
+        if body.image_ref.is_some() || catalog_id.is_some() {
+            return Reply::error(
+                "image_ref and catalog_id are only valid for image-backed sysroots",
+                400,
+            );
+        }
+        None
+    };
+    create_sysroot_with_verified_catalog_db(db, caller, org_slug, ns_slug, body, verified_catalog)
+}
+
+pub(crate) fn create_sysroot_with_verified_catalog_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    ns_slug: &str,
     mut body: CreateSysrootReq,
+    verified_catalog: Option<catalog::VerifiedCatalogClaim>,
 ) -> Reply {
     if body.bootable {
         body.labels
@@ -4518,18 +4699,24 @@ pub(crate) fn create_sysroot_db(
     if let Err(msg) = validate_labels(&body.labels) {
         return Reply::error(msg, 400);
     }
-    if body.backing == SysrootBacking::Oci {
-        return Reply::error(
-            "image-backed claims require Phase 3 dual-signature verification",
-            501,
-        );
-    }
-    if body.image_ref.is_some() {
-        return Reply::error(
-            "image_ref is only valid for image-backed sysroots",
-            400,
-        );
-    }
+    let (catalog_id_col, expected_root_col) = if body.backing == SysrootBacking::Oci {
+        let Some(vc) = verified_catalog else {
+            return Reply::error(
+                "image-backed sysroot requires a verified dual-signed v4 catalog entry",
+                403,
+            );
+        };
+        body.image_ref = Some(vc.effective_image_ref);
+        (Some(vc.catalog_id), Some(vc.root_digest_sha384))
+    } else {
+        if body.image_ref.is_some() || verified_catalog.is_some() {
+            return Reply::error(
+                "image_ref and catalog_id are only valid for image-backed sysroots",
+                400,
+            );
+        }
+        (None, None)
+    };
     let Some(org) = get_org_by_slug(db, org_slug) else {
         return Reply::error("Organization not found", 404);
     };
@@ -4556,18 +4743,12 @@ pub(crate) fn create_sysroot_db(
     }
     let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
     let (tenant, volume_id, do_name) = match body.backing {
-        SysrootBacking::Cowfs => (
+        SysrootBacking::Cowfs | SysrootBacking::Oci => (
             Some(org_tenant_name(&org.slug)),
             Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
             None,
         ),
         SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
-        SysrootBacking::Oci => {
-            return Reply::error(
-                "image-backed claims require Phase 3 dual-signature verification",
-                501,
-            );
-        }
     };
     if caller.scope.as_ref().is_some_and(|scope| {
         !scope_matches_resource(
@@ -4627,8 +4808,8 @@ pub(crate) fn create_sysroot_db(
         }
     }
     db.run(
-        "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation) \
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))))",
+        "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation, catalog_id, expected_root_sha384) \
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?)",
         vec![
             text(&sr_id),
             text(&org.id),
@@ -4643,6 +4824,8 @@ pub(crate) fn create_sysroot_db(
             text(&labels_json),
             int(caller.uid),
             int(now),
+            catalog_id_col.as_deref().into(),
+            expected_root_col.as_deref().into(),
         ],
     );
     let record = SysrootRecord {
@@ -4859,6 +5042,24 @@ pub async fn handle(
     if let Some(reply) = publisher_keys::handle_top_route(
         req,
         &url,
+        state,
+        &segs,
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
+    // Phase 3 v4 dual-signed DDI catalog & cold-root delegation routes
+    // (`/api/cloud/catalog*`, `/api/cloud/trust/delegations*`).
+    if let Some(reply) = catalog::handle_top_route(
+        req,
+        &url,
+        env,
         state,
         &segs,
         proc_token.clone(),
@@ -5137,6 +5338,24 @@ pub async fn handle(
     // Phase 2 dual-algorithm publisher keys (`wrapped` ZK owner custody & `offline_ci`).
     if let Some(reply) = publisher_keys::handle_org_route(
         req,
+        state,
+        &org_slug,
+        &segs[2..],
+        proc_token.clone(),
+        instance_id.clone(),
+        key.clone(),
+        guest.clone(),
+    )
+    .await?
+    {
+        return Ok(reply);
+    }
+
+    // Phase 3 org-scoped DDI catalog routes (`/api/cloud/orgs/:org/catalog`).
+    if let Some(reply) = catalog::handle_org_route(
+        req,
+        &url,
+        env,
         state,
         &org_slug,
         &segs[2..],
@@ -5772,7 +5991,7 @@ pub async fn handle(
                 if caller.pinned_ns().is_some_and(|p| p != ns.id) {
                     return Reply::error("Permission denied", 403);
                 }
-                let sysroots: Vec<SysrootClaimView> = list_namespace_sysroots(db, &ns.id)
+                let sysroots: Vec<WorkerSysrootClaimView> = list_namespace_sysroots(db, &ns.id)
                     .into_iter()
                     .filter(|s| caller.includes_sysroot(s))
                     .filter(|s| {
@@ -5796,9 +6015,56 @@ pub async fn handle(
         // POST /api/cloud/orgs/:org/namespaces/:ns/sysroots
         (Method::Post, ["namespaces", ns_slug, "sysroots"]) => {
             let ns_slug = (*ns_slug).to_string();
-            let Ok(body) = req.json::<CreateSysrootReq>().await else {
+            let pin = catalog::pinned_trust_sha384_from_env(env);
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let pre_auth = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => {
+                        if is_guest_id(c.uid) || c.forced_ro() || c.pinned_sr().is_some() {
+                            Err(Reply::error("Permission denied", 403))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = pre_auth {
+                return Ok(reply);
+            }
+            let raw = match publisher_keys::read_bounded_body_bytes(
+                req,
+                catalog::MAX_CREATE_SYSROOT_REQ_BYTES,
+            )
+            .await?
+            {
+                Ok(b) => b,
+                Err(r) => return Ok(r),
+            };
+            let Ok(wire) = os_image::parse::<CreateSysrootWireReq>(&raw) else {
                 return Ok(Reply::error("Invalid create sysroot request", 400));
             };
+            let body = CreateSysrootReq {
+                slug: wire.slug,
+                display_name: wire.display_name,
+                backing: wire.backing,
+                image_ref: wire.image_ref,
+                labels: wire.labels,
+                bootable: wire.bootable,
+            };
+            let catalog_id = wire.catalog_id;
             api::run(state, move |db| {
                 let caller = match resolve_api_caller_checked(
                     db,
@@ -5812,7 +6078,16 @@ pub async fn handle(
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                create_sysroot_db(db, &caller, &org_slug, &ns_slug, body)
+                create_sysroot_with_catalog_db(
+                    db,
+                    &caller,
+                    &org_slug,
+                    &ns_slug,
+                    body,
+                    catalog_id,
+                    pin.as_deref(),
+                    auth::now(),
+                )
             })
         }
 
@@ -6041,6 +6316,7 @@ pub async fn handle(
             }
             let display = display_name.clone();
             let requested_labels = body.labels.clone();
+            let fork_pin = catalog::pinned_trust_sha384_from_env(env);
             let plan = crate::db::transact(state, {
                 let org_slug = org_slug.clone();
                 let ns_slug = ns_slug.clone();
@@ -6051,6 +6327,7 @@ pub async fn handle(
                 let instance_id = instance_id.clone();
                 let key = key.clone();
                 let guest = guest.clone();
+                let fork_pin = fork_pin.clone();
                 move |db| {
                     let caller = match resolve_api_caller_checked(
                         db,
@@ -6095,24 +6372,30 @@ pub async fn handle(
                             false,
                         );
                     }
-                    if source.backing == SysrootBacking::Oci {
-                        return (
-                            Err(Reply::error(
-                                "image-backed claims require Phase 3 dual-signature verification",
-                                501,
-                            )),
-                            false,
-                        );
-                    }
                     if source.backing == SysrootBacking::Cloudfs {
                         return (
                             Err(Reply::error(
-                                "O(1) fork is only supported for cowfs sysroots",
+                                "O(1) fork is only supported for cowfs and image-backed oci sysroots",
                                 400,
                             )),
                             false,
                         );
                     }
+                    let (fork_catalog_id, fork_expected_root) =
+                        if source.backing == SysrootBacking::Oci {
+                            match validate_oci_fork_source_db(
+                                db,
+                                &caller,
+                                &source,
+                                fork_pin.as_deref(),
+                                auth::now(),
+                            ) {
+                                Ok((cid, root_sha)) => (Some(cid), Some(root_sha)),
+                                Err(r) => return (Err(r), false),
+                            }
+                        } else {
+                            (None, None)
+                        };
                     let Some(target_ns) = get_namespace(db, &org.id, &target_ns_slug) else {
                         return (Err(Reply::error("Target namespace not found", 404)), false);
                     };
@@ -6181,10 +6464,11 @@ pub async fn handle(
                     let Some(source_generation) = sysroot_generation(db, &source.id) else {
                         return (Err(Reply::error("Missing source generation", 409)), false);
                     };
-                    db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,image_ref,labels_json,created_by,created_at,state,source_id,fork_op,source_generation,generation)
-                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,lower(hex(randomblob(16)))) ON CONFLICT(id) DO NOTHING",
+                    db.run("INSERT INTO sysroots(id,org_id,namespace_id,slug,display_name,backing,tenant,volume_id,image_ref,labels_json,created_by,created_at,state,source_id,fork_op,source_generation,generation,catalog_id,expected_root_sha384)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,'creating',?,?,?,lower(hex(randomblob(16))),?,?) ON CONFLICT(id) DO NOTHING",
                         vec![text(&target_sr_id),text(&org.id),text(&target_ns.id),text(&target_slug),text(&display),text(source.backing.as_str()),text(&tenant),text(&target),
-                        source.image_ref.as_deref().into(),text(&json!(labels).to_string()),int(caller.uid),int(auth::now()),text(&source.id),text(&auth::random_token()),text(&source_generation)]);
+                        source.image_ref.as_deref().into(),text(&json!(labels).to_string()),int(caller.uid),int(auth::now()),text(&source.id),text(&auth::random_token()),text(&source_generation),
+                        fork_catalog_id.as_deref().into(),fork_expected_root.as_deref().into()]);
                     let Some(reservation) = db.rows::<Reservation>("SELECT fork_op,source_revision FROM sysroots WHERE id=? AND source_id=? AND created_by=? AND source_generation=? AND state='creating'",
                         vec![text(&target_sr_id),text(&source.id),int(caller.uid),text(&source_generation)]).pop() else { return (Err(Reply::error("Conflicting fork reservation",409)),false); };
                     let Some(target_generation) = sysroot_generation(db, &target_sr_id) else {
@@ -6308,6 +6592,17 @@ pub async fn handle(
                 let Some(sr) = get_sysroot_by_id(db, &source) else {
                     return abort(db, Reply::error("Source sysroot disappeared", 409));
                 };
+                if sr.backing == SysrootBacking::Oci
+                    && let Err(r) = validate_oci_fork_source_db(
+                        db,
+                        &caller,
+                        &sr,
+                        fork_pin.as_deref(),
+                        auth::now(),
+                    )
+                {
+                    return abort(db, r);
+                }
                 if !check_fork_target(
                     db,
                     &caller,
@@ -7315,6 +7610,10 @@ mod security_tests {
         )
         .unwrap();
         assert!(tg_sr.is_sysroot);
+        assert!(
+            !tg_sr.allow_public_unencrypted,
+            "private/org cowfs sysroots MUST NOT receive allow_public_unencrypted"
+        );
         let mut s_pub = RemoteScope::full();
         let tg_pub = authorize_tenant(
             &db,
@@ -8235,7 +8534,23 @@ mod security_tests {
         assert_eq!(leave_org_db(&mut db, &alice, "team-a").0.status, 200);
         assert_eq!(leave_org_db(&mut db, &bob, "team-a").0.status, 409);
 
-        // Storage claims: OCI rejected with 501; cowfs & cloudfs emit storage_class/zk_encrypted/claim_generation.
+        // Storage claims: unverified OCI rejected (400/403), verified dual-signed catalog OCI
+        // succeeds (201), and cowfs & cloudfs emit storage_class/zk_encrypted/claim_generation.
+        let oci_missing = create_sysroot_db(
+            &mut db,
+            &bob,
+            "team-a",
+            "default",
+            CreateSysrootReq {
+                slug: "img-empty".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Oci,
+                image_ref: None,
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(oci_missing.status, 400);
         let oci_res = create_sysroot_db(
             &mut db,
             &bob,
@@ -8250,7 +8565,111 @@ mod security_tests {
                 bootable: false,
             },
         );
-        assert_eq!(oci_res.status, 501);
+        assert_eq!(oci_res.status, 403);
+        {
+            use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+            let bundle = pqc_auth::publisher_key::PublisherKeyBundle {
+                ml_dsa_87_seed: [0x61; 32],
+                slh_dsa_sk_seed: [0x62; 32],
+                slh_dsa_sk_prf: [0x63; 32],
+                slh_dsa_pk_seed: [0x64; 32],
+            };
+            let pk = bundle.public_keys();
+            assert_eq!(
+                publisher_keys::create_publisher_key_db(
+                    &mut db,
+                    &bob,
+                    "team-a",
+                    publisher_keys::CreatePublisherKeyReq {
+                        publisher_key_id: Some("pk:team-a:rel".into()),
+                        slug: "rel".into(),
+                        custody_mode: "offline_ci".into(),
+                        ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                        slh_dsa_sha2_256s_pk_b64: URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                        dsa_kid_hex: Some(pk.dsa_kid_hex),
+                        slh_kid_hex: Some(pk.slh_kid_hex),
+                        key_version: Some(1),
+                        wraps: Vec::new(),
+                    },
+                )
+                .status,
+                201
+            );
+            let root_sha = "c".repeat(96);
+            let manifest = catalog::CatalogDdiManifestV4 {
+                schema_version: catalog::SCHEMA_VERSION_V4,
+                publisher: "org:team-a".into(),
+                scope: "org".into(),
+                kind: catalog::DdiKind::Rootfs,
+                slug: "os".into(),
+                version: "1.0.0".into(),
+                publisher_key_id: "pk:team-a:rel".into(),
+                key_epoch: 1,
+                root_digest_sha384: root_sha.clone(),
+                encryption_mode: Some("encrypted".into()),
+                oci_ref: Some("registry/os:latest".into()),
+                volume_id: None,
+                tenant: None,
+                description: None,
+                architecture: None,
+                size_bytes: None,
+                created_at: None,
+            };
+            let manifest_json = serde_json::to_string(&manifest).unwrap();
+            let transcript = catalog::catalog_ddi_v4_transcript(&manifest, manifest_json.as_bytes());
+            let (ml_sig, slh_sig) = pqc_auth::publisher_key::sign_dual_with_publisher_bundle_ctx(
+                &bundle,
+                &transcript,
+                catalog::SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+            )
+            .unwrap();
+            let pub_res = catalog::publish_catalog_ddi_db(
+                &mut db,
+                &bob,
+                Some("team-a"),
+                catalog::PublishCatalogDdiReq {
+                    publisher: "org:team-a".into(),
+                    scope: "org".into(),
+                    kind: "rootfs".into(),
+                    slug: "os".into(),
+                    version: "1.0.0".into(),
+                    publisher_key_id: "pk:team-a:rel".into(),
+                    key_epoch: 1,
+                    root_digest_sha384: root_sha.clone(),
+                    manifest_json,
+                    mldsa_sig_b64: URL_SAFE_NO_PAD.encode(&ml_sig),
+                    slh_sig_b64: URL_SAFE_NO_PAD.encode(&slh_sig),
+                    org: None,
+                    tenant: None,
+                    volume_id: None,
+                    oci_ref: Some("registry/os:latest".into()),
+                    delegation_id: None,
+                    encryption_mode: Some("encrypted".into()),
+                },
+                None,
+                auth::now(),
+            );
+            assert_eq!(pub_res.status, 201, "{:?}", pub_res.body);
+            let oci_ok = create_sysroot_db(
+                &mut db,
+                &bob,
+                "team-a",
+                "default",
+                CreateSysrootReq {
+                    slug: "img".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Oci,
+                    image_ref: Some("registry/os:latest".into()),
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+            );
+            assert_eq!(oci_ok.status, 201, "{:?}", oci_ok.body);
+            assert_eq!(oci_ok.body["sysroot"]["storage_class"], json!("os-cowfs-ddi-zk"));
+            assert_eq!(oci_ok.body["sysroot"]["zk_encrypted"], json!(true));
+            assert_eq!(oci_ok.body["sysroot"]["catalog_id"], json!("ddi:team-a:os:1.0.0"));
+            assert_eq!(oci_ok.body["sysroot"]["expected_root_sha384"], json!(root_sha));
+        }
         let cow_res = create_sysroot_db(
             &mut db,
             &bob,

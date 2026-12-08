@@ -1,0 +1,5074 @@
+//! Phase 3 (`#134`) Worker DDI Catalog & Offline Cold-Root Delegation control plane.
+//!
+//! Enforces mandatory v4 dual post-quantum signatures (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) over
+//! exact canonical transcripts matching `os-image` (`#1101` §1, §2, §5; `#1105` byte-for-byte),
+//! strictly scoped to `official_public` (`root` + pinned `OS_IMAGE_TRUST_SHA384` cold-root
+//! delegation, `public_unencrypted`), `private` (`org:personal-<uid>`, Wave E ZK `encrypted`),
+//! and `org` (non-personal org with active non-stale `publisher_keys`, Wave E ZK `encrypted`).
+//! Third-party public images are strictly rejected with HTTP `403`.
+use crate::{
+    api::{self, Reply},
+    auth,
+    db::{Db, int, text},
+    tenancy::{
+        ApiCaller, CreateSysrootReq, get_org_view_by_id,
+        get_org_view_by_slug, is_org_deleting, list_user_org_views, member_role,
+        publisher_keys::{lookup_publisher_key, read_bounded_body_bytes},
+        resolve_api_caller_checked,
+    },
+};
+use abi::sysroot::{OrgRole, SysrootBacking, valid_slug};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use os_cloud_iam::tenancy::{org_tenant_name, personal_org_id, personal_org_slug};
+use os_core::permissions::{Store, is_guest_id};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha384};
+use std::collections::{BTreeMap, BTreeSet};
+use worker::*;
+
+/// Signing context (`ctx`) for canonical v4 Catalog DDI manifests (`#1101` §1).
+pub(crate) const SIGNING_DOMAIN_CATALOG_DDI_V4: &str = "os.catalog.ddi.v4";
+/// Signing context (`ctx`) for offline cold-root delegation v4 payloads (`#1101` §2).
+pub(crate) const SIGNING_DOMAIN_DELEGATION_V4: &str = "os.delegation.v4";
+pub(crate) const SCHEMA_VERSION_V4: u32 = 4;
+pub(crate) const ALG_ML_DSA_87: &str = "ml-dsa-87";
+pub(crate) const ALG_SLH_DSA_SHA2_256S: &str = "slh-dsa-sha2-256s";
+pub(crate) const DETACHED_FORMAT: &str = "os.signature";
+pub(crate) const TRUST_FORMAT: &str = "os.trust";
+
+/// Reserved internal `publisher_org_id` for `official_public` DDIs (cannot collide with any
+/// `org:<slug>` including `org:personal-0`, `org:official`, or `org:root`).
+pub(crate) const OFFICIAL_PUBLISHER_ORG_ID: &str = "official:root";
+/// Reserved canonical ID prefix segment for `official_public` DDIs (`_` is forbidden by
+/// `valid_slug`, making tenant ID squatting mathematically impossible).
+pub(crate) const OFFICIAL_ID_SEGMENT: &str = "official_public";
+
+pub(crate) const ENCRYPTION_PUBLIC_UNENCRYPTED: &str = "public_unencrypted";
+pub(crate) const ENCRYPTION_ENCRYPTED: &str = "encrypted";
+
+/// Bounded streaming request body limits (enforced BEFORE JSON deserialization; `413` on overflow).
+/// Note: an `SLH-DSA-SHA2-256s` signature is 29,792 raw bytes (~39,723 base64url chars).
+pub(crate) const MAX_CATALOG_PUBLISH_REQ_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_MANIFEST_JSON_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_DELEGATION_REQ_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_TRUST_JSON_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_DELEGATION_JSON_BYTES: usize = 128 * 1024;
+pub(crate) const MAX_CLAIM_REQ_BYTES: usize = 16 * 1024;
+pub(crate) const MAX_CREATE_SYSROOT_REQ_BYTES: usize = 32 * 1024;
+
+const MAX_LIST_CATALOG_ROWS: usize = 500;
+const MAX_DELEGATION_ID_LEN: usize = 128;
+const MAX_DDI_SLUG_LEN: usize = 64;
+const MAX_DDI_VERSION_LEN: usize = 128;
+const MAX_PUBLISHER_KEY_ID_LEN: usize = 128;
+const MAX_DESCRIPTION_LEN: usize = 512;
+const MAX_OCI_REF_LEN: usize = 256;
+const MAX_ARCH_LEN: usize = 64;
+const MAX_TENANT_LEN: usize = 64;
+const MAX_VOLUME_ID_LEN: usize = 128;
+const MAX_REVOKED_DELEGATIONS: usize = 4096;
+const SHA384_HEX_LEN: usize = 96;
+
+/// Idempotent SQLite tables for v4 dual-signed catalog DDIs, cold-root delegations, and monotonic
+/// pinned trust state (preserves `SCHEMA_VERSION = "11"`).
+pub(crate) const SCHEMA: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS catalog_ddis(\
+        id TEXT PRIMARY KEY, \
+        slug TEXT NOT NULL, \
+        version TEXT NOT NULL, \
+        kind TEXT NOT NULL, \
+        scope TEXT NOT NULL, \
+        publisher_org_id TEXT NOT NULL, \
+        publisher_key_id TEXT NOT NULL, \
+        key_epoch INTEGER NOT NULL, \
+        tenant TEXT, \
+        volume_id TEXT, \
+        oci_ref TEXT, \
+        root_digest_sha384 TEXT NOT NULL, \
+        manifest_json TEXT NOT NULL, \
+        manifest_sha384 TEXT NOT NULL, \
+        mldsa_sig_b64 TEXT NOT NULL, \
+        slh_sig_b64 TEXT NOT NULL, \
+        delegation_id TEXT, \
+        delegation_json TEXT, \
+        encryption_mode TEXT NOT NULL, \
+        created_by INTEGER NOT NULL, \
+        created_at INTEGER NOT NULL, \
+        revoked_at INTEGER, \
+        UNIQUE(publisher_org_id, slug, version)\
+    )",
+    "CREATE INDEX IF NOT EXISTS catalog_ddis_scope_kind ON catalog_ddis(scope, kind)",
+    "CREATE INDEX IF NOT EXISTS catalog_ddis_org_scope ON catalog_ddis(publisher_org_id, scope)",
+    "CREATE INDEX IF NOT EXISTS catalog_ddis_volume ON catalog_ddis(tenant, volume_id)",
+    "CREATE INDEX IF NOT EXISTS catalog_ddis_oci_ref ON catalog_ddis(oci_ref)",
+    "CREATE TABLE IF NOT EXISTS cold_root_delegations(\
+        id TEXT PRIMARY KEY, \
+        delegation_id TEXT NOT NULL UNIQUE, \
+        scope TEXT NOT NULL, \
+        publisher TEXT NOT NULL, \
+        publisher_key_id TEXT NOT NULL, \
+        key_epoch INTEGER NOT NULL, \
+        ml_dsa_87_pk_b64 TEXT NOT NULL, \
+        dsa_kid_hex TEXT NOT NULL, \
+        slh_dsa_sha2_256s_pk_b64 TEXT NOT NULL, \
+        slh_kid_hex TEXT NOT NULL, \
+        not_before INTEGER NOT NULL, \
+        expires_at INTEGER NOT NULL, \
+        revocation_seq INTEGER NOT NULL, \
+        delegation_json TEXT NOT NULL, \
+        trust_sha384 TEXT NOT NULL, \
+        created_by INTEGER NOT NULL, \
+        created_at INTEGER NOT NULL, \
+        revoked_at INTEGER\
+    )",
+    "CREATE INDEX IF NOT EXISTS cold_root_delegations_pubkey ON cold_root_delegations(publisher_key_id, key_epoch)",
+    "CREATE TABLE IF NOT EXISTS cold_root_trust_state(\
+        id INTEGER PRIMARY KEY CHECK(id = 1), \
+        trust_sha384 TEXT NOT NULL, \
+        trust_json TEXT NOT NULL, \
+        min_delegation_revocation_seq INTEGER NOT NULL DEFAULT 0, \
+        revoked_delegations_json TEXT NOT NULL DEFAULT '[]', \
+        updated_at INTEGER NOT NULL\
+    )",
+];
+
+pub fn schema(sql: &SqlStorage) -> Result<()> {
+    for &stmt in SCHEMA {
+        sql.exec(stmt, None)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Wire Types (byte-for-byte compatible with `os-image` `#1101` / `#1105`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatalogScope {
+    OfficialPublic,
+    Private,
+    Org,
+}
+
+impl CatalogScope {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::OfficialPublic => "official_public",
+            Self::Private => "private",
+            Self::Org => "org",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "official_public" => Some(Self::OfficialPublic),
+            "private" => Some(Self::Private),
+            "org" => Some(Self::Org),
+            _ => None,
+        }
+    }
+
+    pub(crate) const fn expected_encryption_mode(self) -> &'static str {
+        match self {
+            Self::OfficialPublic => ENCRYPTION_PUBLIC_UNENCRYPTED,
+            Self::Private | Self::Org => ENCRYPTION_ENCRYPTED,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DdiKind {
+    Rootfs,
+    Boot,
+    Sysext,
+    Confext,
+    Home,
+}
+
+impl DdiKind {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rootfs => "rootfs",
+            Self::Boot => "boot",
+            Self::Sysext => "sysext",
+            Self::Confext => "confext",
+            Self::Home => "home",
+        }
+    }
+
+    pub(crate) fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "rootfs" => Some(Self::Rootfs),
+            "boot" => Some(Self::Boot),
+            "sysext" => Some(Self::Sysext),
+            "confext" => Some(Self::Confext),
+            "home" => Some(Self::Home),
+            _ => None,
+        }
+    }
+}
+
+/// Canonical v4 catalog DDI manifest (`#1101` §1, locked with `os-image` in `#1105`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CatalogDdiManifestV4 {
+    pub schema_version: u32,
+    pub publisher: String,
+    pub scope: String,
+    pub kind: DdiKind,
+    pub slug: String,
+    pub version: String,
+    pub publisher_key_id: String,
+    pub key_epoch: u32,
+    pub root_digest_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DetachedSigV4 {
+    pub format: String,
+    pub version: u32,
+    pub alg: String,
+    pub key: String,
+    pub signature: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DualSignatureV4 {
+    pub version: u32,
+    pub domain: String,
+    pub mldsa: DetachedSigV4,
+    pub slh: DetachedSigV4,
+}
+
+/// Offline cold-root delegation payload (`#1101` §2, exact 13 fields locked in `#1105`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ColdRootDelegationV4 {
+    pub version: u32,
+    pub delegation_id: String,
+    pub scope: String,
+    pub publisher: String,
+    pub publisher_key_id: String,
+    pub key_epoch: u32,
+    pub ml_dsa_87_pk_b64: String,
+    pub dsa_kid_hex: String,
+    pub slh_dsa_sha2_256s_pk_b64: String,
+    pub slh_kid_hex: String,
+    pub not_before: u64,
+    pub expires_at: u64,
+    pub revocation_seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SignedColdRootDelegationV4 {
+    pub delegation: ColdRootDelegationV4,
+    pub signature: DualSignatureV4,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustKeyEntryWire {
+    alg: String,
+    public_key: String,
+}
+
+/// Pinned `os.trust` v4 bundle (compatible with `os-image` v4 `#1105` §5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TrustBundleWire {
+    format: String,
+    version: u32,
+    epoch: u64,
+    min_release_seq: u64,
+    root_mldsa_keys: BTreeMap<String, TrustKeyEntryWire>,
+    root_slh_keys: BTreeMap<String, TrustKeyEntryWire>,
+    release_keys: BTreeMap<String, TrustKeyEntryWire>,
+    #[serde(default)]
+    release_slh_keys: BTreeMap<String, TrustKeyEntryWire>,
+    revoked: BTreeSet<String>,
+    #[serde(default)]
+    min_delegation_revocation_seq: u64,
+    #[serde(default)]
+    revoked_delegations: BTreeSet<String>,
+    #[serde(default)]
+    delegations: Vec<SignedColdRootDelegationV4>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RegisterDelegationReq {
+    #[serde(default)]
+    pub trust_json: Option<String>,
+    #[serde(default)]
+    pub delegation_json: Option<String>,
+    #[serde(default)]
+    pub delegation: Option<SignedColdRootDelegationV4>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PublishCatalogDdiReq {
+    pub publisher: String,
+    pub scope: String,
+    pub kind: String,
+    pub slug: String,
+    pub version: String,
+    pub publisher_key_id: String,
+    pub key_epoch: u32,
+    pub root_digest_sha384: String,
+    pub manifest_json: String,
+    pub mldsa_sig_b64: String,
+    pub slh_sig_b64: String,
+    #[serde(default)]
+    pub org: Option<String>,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub volume_id: Option<String>,
+    #[serde(default)]
+    pub oci_ref: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
+    pub encryption_mode: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClaimCatalogDdiReq {
+    pub org: String,
+    pub namespace: String,
+    pub slug: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bootable: bool,
+}
+
+/// Verified catalog binding returned to `tenancy.rs` when creating or forking an `oci` sysroot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct VerifiedCatalogClaim {
+    pub catalog_id: String,
+    pub scope: CatalogScope,
+    pub root_digest_sha384: String,
+    pub effective_image_ref: String,
+}
+
+// ---------------------------------------------------------------------------
+// SQLite Row Types
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Deserialize)]
+struct CatalogRow {
+    id: String,
+    slug: String,
+    version: String,
+    kind: String,
+    scope: String,
+    publisher_org_id: String,
+    publisher_key_id: String,
+    key_epoch: u32,
+    tenant: Option<String>,
+    volume_id: Option<String>,
+    oci_ref: Option<String>,
+    root_digest_sha384: String,
+    manifest_json: String,
+    manifest_sha384: String,
+    mldsa_sig_b64: String,
+    slh_sig_b64: String,
+    delegation_id: Option<String>,
+    delegation_json: Option<String>,
+    encryption_mode: String,
+    created_by: u32,
+    created_at: u64,
+    revoked_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct DelegationRow {
+    id: String,
+    delegation_id: String,
+    scope: String,
+    publisher: String,
+    publisher_key_id: String,
+    key_epoch: u32,
+    ml_dsa_87_pk_b64: String,
+    dsa_kid_hex: String,
+    slh_dsa_sha2_256s_pk_b64: String,
+    slh_kid_hex: String,
+    not_before: u64,
+    expires_at: u64,
+    revocation_seq: u64,
+    delegation_json: String,
+    trust_sha384: String,
+    created_by: u32,
+    created_at: u64,
+    revoked_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+struct TrustStateRow {
+    trust_sha384: String,
+    trust_json: String,
+    min_delegation_revocation_seq: u64,
+    revoked_delegations_json: String,
+}
+
+// ---------------------------------------------------------------------------
+// Cryptographic, Encoding & Validation Helpers
+// ---------------------------------------------------------------------------
+
+fn encode_hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+pub(crate) fn sha384_raw(bytes: &[u8]) -> [u8; 48] {
+    let digest = Sha384::digest(bytes);
+    let mut out = [0u8; 48];
+    out.copy_from_slice(&digest);
+    out
+}
+
+pub(crate) fn sha384_hex(bytes: &[u8]) -> String {
+    encode_hex_lower(&sha384_raw(bytes))
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub(crate) fn is_lower_hex_96(s: &str) -> bool {
+    s.len() == SHA384_HEX_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Strictly decode canonical unpadded base64url (`URL_SAFE_NO_PAD`) onto the heap with exact
+/// length enforcement (keeping wasm32 stack frames small for 29,792 B `SLH-DSA-SHA2-256s` sigs).
+fn decode_b64url_exact_vec(
+    b64: &str,
+    expected_len: usize,
+    label: &str,
+) -> std::result::Result<Vec<u8>, String> {
+    if b64.is_empty() {
+        return Err(format!("missing {label}"));
+    }
+    let raw = URL_SAFE_NO_PAD
+        .decode(b64)
+        .map_err(|_| format!("invalid canonical unpadded base64url for {label}"))?;
+    if raw.len() != expected_len {
+        return Err(format!(
+            "invalid {label} length: expected {expected_len} bytes, got {}",
+            raw.len()
+        ));
+    }
+    Ok(raw)
+}
+
+/// Read the pinned 96-hex `OS_IMAGE_TRUST_SHA384` anchor from Worker env (fails closed `None`).
+pub(crate) fn pinned_trust_sha384_from_env(env: &Env) -> Option<String> {
+    let raw = env.var("OS_IMAGE_TRUST_SHA384").ok()?.to_string();
+    let trimmed = raw.trim();
+    if is_lower_hex_96(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn valid_ddi_slug(s: &str) -> bool {
+    let b = s.as_bytes();
+    let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty()
+        && b.len() <= MAX_DDI_SLUG_LEN
+        && is_alnum(b[0])
+        && is_alnum(b[b.len() - 1])
+        && b.iter().all(|&c| is_alnum(c) || c == b'-')
+}
+
+fn valid_ddi_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_DDI_VERSION_LEN
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+        })
+}
+
+fn valid_publisher_key_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_PUBLISHER_KEY_ID_LEN
+        && s != "."
+        && s != ".."
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':')
+        })
+}
+
+fn valid_delegation_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_DELEGATION_ID_LEN
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn valid_catalog_id(s: &str) -> bool {
+    let mut parts = s.split(':');
+    let Some("ddi") = parts.next() else {
+        return false;
+    };
+    let Some(org_seg) = parts.next() else {
+        return false;
+    };
+    let Some(slug) = parts.next() else {
+        return false;
+    };
+    let Some(version) = parts.next() else {
+        return false;
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    (org_seg == OFFICIAL_ID_SEGMENT || valid_slug(org_seg))
+        && valid_ddi_slug(slug)
+        && valid_ddi_version(version)
+}
+
+fn canonical_catalog_id(org_seg: &str, slug: &str, version: &str) -> String {
+    format!("ddi:{org_seg}:{slug}:{version}")
+}
+
+fn valid_oci_ref(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_OCI_REF_LEN
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'\\')
+}
+
+fn valid_tenant_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_TENANT_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+fn valid_volume_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_VOLUME_ID_LEN
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn valid_description(s: &str) -> bool {
+    s.len() <= MAX_DESCRIPTION_LEN && !s.chars().any(char::is_control)
+}
+
+fn valid_architecture(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= MAX_ARCH_LEN
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Canonical `CatalogDdiManifestV4` signing transcript (`#1101` §1 / `#1105` §2).
+pub(crate) fn catalog_ddi_v4_transcript(
+    manifest: &CatalogDdiManifestV4,
+    manifest_json: &[u8],
+) -> Vec<u8> {
+    let manifest_digest = sha384_raw(manifest_json);
+    pqc_common::encode_fields(&[
+        SIGNING_DOMAIN_CATALOG_DDI_V4.as_bytes(),
+        b"4",
+        manifest.publisher.as_bytes(),
+        manifest.scope.as_bytes(),
+        manifest.kind.as_str().as_bytes(),
+        manifest.slug.as_bytes(),
+        manifest.version.as_bytes(),
+        manifest.publisher_key_id.as_bytes(),
+        &manifest.key_epoch.to_be_bytes(),
+        manifest.root_digest_sha384.as_bytes(),
+        &manifest_digest,
+    ])
+}
+
+/// Canonical `ColdRootDelegationV4` signing transcript (`#1101` §2 / `#1105` §3).
+pub(crate) fn delegation_v4_transcript(
+    d: &ColdRootDelegationV4,
+    ml_dsa_87_pk: &[u8],
+    slh_dsa_pk: &[u8],
+) -> Vec<u8> {
+    pqc_common::encode_fields(&[
+        SIGNING_DOMAIN_DELEGATION_V4.as_bytes(),
+        b"4",
+        d.delegation_id.as_bytes(),
+        d.scope.as_bytes(),
+        d.publisher.as_bytes(),
+        d.publisher_key_id.as_bytes(),
+        &d.key_epoch.to_be_bytes(),
+        d.dsa_kid_hex.as_bytes(),
+        d.slh_kid_hex.as_bytes(),
+        &d.not_before.to_be_bytes(),
+        &d.expires_at.to_be_bytes(),
+        &d.revocation_seq.to_be_bytes(),
+        ml_dsa_87_pk,
+        slh_dsa_pk,
+    ])
+}
+
+fn has_sqlite_table(db: &Db, table: &str) -> bool {
+    !db.rows::<Value>(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=? LIMIT 1",
+        vec![text(table)],
+    )
+    .is_empty()
+}
+
+fn audit_event(
+    db: &mut Db,
+    org_id: &str,
+    caller: &ApiCaller,
+    action: &str,
+    resource_id: &str,
+    decision: &str,
+    detail: &str,
+) {
+    if !has_sqlite_table(db, "iam_audit_events") {
+        return;
+    }
+    let actor = caller
+        .sa_principal
+        .clone()
+        .unwrap_or_else(|| format!("user:{}", caller.username));
+    crate::identity::record_audit(
+        db,
+        org_id,
+        caller.uid,
+        &actor,
+        action,
+        resource_id,
+        decision,
+        detail,
+    );
+}
+
+fn load_trust_state(db: &Db) -> Option<TrustStateRow> {
+    if !has_sqlite_table(db, "cold_root_trust_state") {
+        return None;
+    }
+    db.rows::<TrustStateRow>(
+        "SELECT trust_sha384, trust_json, min_delegation_revocation_seq, revoked_delegations_json \
+         FROM cold_root_trust_state WHERE id = 1 LIMIT 1",
+        vec![],
+    )
+    .pop()
+}
+
+fn parse_revoked_delegations_set(raw: &str) -> std::result::Result<BTreeSet<String>, Reply> {
+    let list: Vec<String> = serde_json::from_str(raw)
+        .map_err(|_| Reply::error("Stored cold-root revocation state is corrupt", 500))?;
+    Ok(list.into_iter().collect())
+}
+
+/// Allow unlocked human `root` (`uid == 0`) via interactive session cookie OR an unpinned
+/// process token holding `registry_push` (e.g. `importctl` / `vault-host.js`) to publish or
+/// revoke `official_public` catalog DDIs (still gated by dual sigs + active cold-root delegation).
+fn can_publish_official_public(db: &Db, caller: &ApiCaller) -> bool {
+    caller.uid == 0
+        && caller.sa_principal.is_none()
+        && !caller.machine_credential()
+        && !caller.forced_ro()
+        && !caller.has_narrow_resource_pin()
+        && caller.pinned_org().is_none()
+        && caller.scope.as_ref().is_none_or(|s| s.registry_push)
+        && db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
+}
+
+/// Strictly require human unlocked `root` (`uid == 0`, unscoped, non-SA, non-machine, non-RO)
+/// with active self step-up `pqcSudo` reauthentication.
+fn require_root_with_sudo(db: &Db, caller: &ApiCaller) -> std::result::Result<(), Reply> {
+    if !caller.can_manage_break_glass(db) {
+        return Err(Reply::error(
+            "Only the root account may manage cold-root delegations",
+            403,
+        ));
+    }
+    if !caller.has_active_sudo(db) {
+        return Err(Reply::error(
+            "Active step-up reauthentication (pqcSudo) is required for cold-root delegation changes",
+            403,
+        ));
+    }
+    Ok(())
+}
+
+/// Verify raw `trust_json` bytes against `pinned_trust_sha384` BEFORE parsing JSON.
+fn verify_trust_bundle_against_pin(
+    raw_trust_json: &str,
+    pinned_trust_sha384: &str,
+) -> std::result::Result<TrustBundleWire, Reply> {
+    if !is_lower_hex_96(pinned_trust_sha384) {
+        return Err(Reply::error(
+            "OS_IMAGE_TRUST_SHA384 pin is missing or malformed",
+            503,
+        ));
+    }
+    if raw_trust_json.is_empty() {
+        return Err(Reply::error("trust_json must not be empty", 400));
+    }
+    if raw_trust_json.len() > MAX_TRUST_JSON_BYTES {
+        return Err(Reply::error("trust_json exceeds size limit", 413));
+    }
+    let actual = sha384_hex(raw_trust_json.as_bytes());
+    if !ct_eq_bytes(actual.as_bytes(), pinned_trust_sha384.as_bytes()) {
+        return Err(Reply::error(
+            "trust_json SHA-384 digest does not match pinned OS_IMAGE_TRUST_SHA384",
+            403,
+        ));
+    }
+    let trust: TrustBundleWire = os_image::parse(raw_trust_json.as_bytes())
+        .map_err(|_| Reply::error("Invalid or duplicate-key trust_json bundle", 400))?;
+    if trust.format != TRUST_FORMAT || trust.version != SCHEMA_VERSION_V4 {
+        return Err(Reply::error(
+            "Unsupported trust bundle format or version (requires os.trust v4)",
+            403,
+        ));
+    }
+    if trust.epoch == 0 {
+        return Err(Reply::error("Trust bundle epoch must be >= 1", 400));
+    }
+    if trust.root_mldsa_keys.is_empty() || trust.root_slh_keys.is_empty() {
+        return Err(Reply::error(
+            "Trust bundle must contain both root_mldsa_keys and root_slh_keys",
+            400,
+        ));
+    }
+    Ok(trust)
+}
+
+/// Verify a `SignedColdRootDelegationV4` against a verified `TrustBundleWire`, monotonic
+/// revocation floor/set, and wall-clock `now`. Returns `(delegate_ml_dsa_87_pk, delegate_slh_pk)`.
+fn verify_signed_delegation_v4(
+    signed: &SignedColdRootDelegationV4,
+    trust: &TrustBundleWire,
+    effective_min_seq: u64,
+    effective_revoked: &BTreeSet<String>,
+    now: u64,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), Reply> {
+    let d = &signed.delegation;
+    if d.version != SCHEMA_VERSION_V4 {
+        return Err(Reply::error(
+            "Unsupported cold-root delegation version (expected 4)",
+            403,
+        ));
+    }
+    if !valid_delegation_id(&d.delegation_id) {
+        return Err(Reply::error("Invalid delegation_id", 400));
+    }
+    if d.scope != CatalogScope::OfficialPublic.as_str() {
+        return Err(Reply::error(
+            "Cold-root delegation scope MUST be 'official_public'",
+            403,
+        ));
+    }
+    if d.publisher != "root" {
+        return Err(Reply::error(
+            "Cold-root delegation publisher MUST be 'root'",
+            403,
+        ));
+    }
+    if !valid_publisher_key_id(&d.publisher_key_id) {
+        return Err(Reply::error("Invalid delegation publisher_key_id", 400));
+    }
+    if d.key_epoch == 0 {
+        return Err(Reply::error("Delegation key_epoch must be >= 1", 400));
+    }
+    if !is_lower_hex_96(&d.dsa_kid_hex) || !is_lower_hex_96(&d.slh_kid_hex) {
+        return Err(Reply::error(
+            "Delegation KIDs must be 96 lowercase hex characters",
+            400,
+        ));
+    }
+    if d.not_before >= d.expires_at {
+        return Err(Reply::error(
+            "Delegation not_before must be strictly less than expires_at",
+            400,
+        ));
+    }
+    if now < d.not_before {
+        return Err(Reply::error("Cold-root delegation is not yet valid", 403));
+    }
+    if now >= d.expires_at {
+        return Err(Reply::error("Cold-root delegation has expired", 403));
+    }
+    if d.revocation_seq < effective_min_seq || d.revocation_seq < trust.min_delegation_revocation_seq
+    {
+        return Err(Reply::error(
+            "Cold-root delegation revocation_seq is below minimum revocation floor",
+            403,
+        ));
+    }
+    if effective_revoked.contains(&d.delegation_id)
+        || trust.revoked_delegations.contains(&d.delegation_id)
+    {
+        return Err(Reply::error("Cold-root delegation has been revoked", 403));
+    }
+    if trust.revoked.contains(&d.dsa_kid_hex) || trust.revoked.contains(&d.slh_kid_hex) {
+        return Err(Reply::error(
+            "Cold-root delegate public key KID is revoked in trust bundle",
+            403,
+        ));
+    }
+
+    let delegate_dsa_pk = decode_b64url_exact_vec(
+        &d.ml_dsa_87_pk_b64,
+        pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN,
+        "ml_dsa_87_pk_b64",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    let delegate_slh_pk = decode_b64url_exact_vec(
+        &d.slh_dsa_sha2_256s_pk_b64,
+        pqc_verify::SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+        "slh_dsa_sha2_256s_pk_b64",
+    )
+    .map_err(|e| Reply::error(&e, 400))?;
+    if pqc_verify::key_id_hex(ALG_ML_DSA_87, &delegate_dsa_pk) != d.dsa_kid_hex {
+        return Err(Reply::error(
+            "Delegation dsa_kid_hex does not match ml_dsa_87_pk_b64",
+            403,
+        ));
+    }
+    if pqc_verify::key_id_hex(ALG_SLH_DSA_SHA2_256S, &delegate_slh_pk) != d.slh_kid_hex {
+        return Err(Reply::error(
+            "Delegation slh_kid_hex does not match slh_dsa_sha2_256s_pk_b64",
+            403,
+        ));
+    }
+
+    let sig = &signed.signature;
+    if sig.version != SCHEMA_VERSION_V4 || sig.domain != SIGNING_DOMAIN_DELEGATION_V4 {
+        return Err(Reply::error(
+            "Invalid dual signature version or domain for cold-root delegation",
+            403,
+        ));
+    }
+    if sig.mldsa.format != DETACHED_FORMAT
+        || sig.mldsa.version != SCHEMA_VERSION_V4
+        || sig.mldsa.alg != ALG_ML_DSA_87
+        || !is_lower_hex_96(&sig.mldsa.key)
+    {
+        return Err(Reply::error(
+            "Invalid ML-DSA-87 detached signature header on cold-root delegation",
+            403,
+        ));
+    }
+    if sig.slh.format != DETACHED_FORMAT
+        || sig.slh.version != SCHEMA_VERSION_V4
+        || sig.slh.alg != ALG_SLH_DSA_SHA2_256S
+        || !is_lower_hex_96(&sig.slh.key)
+    {
+        return Err(Reply::error(
+            "Invalid SLH-DSA-SHA2-256s detached signature header on cold-root delegation",
+            403,
+        ));
+    }
+    if trust.revoked.contains(&sig.mldsa.key) || trust.revoked.contains(&sig.slh.key) {
+        return Err(Reply::error(
+            "Cold-root signing key is revoked in trust bundle",
+            403,
+        ));
+    }
+    let Some(root_dsa_entry) = trust.root_mldsa_keys.get(&sig.mldsa.key) else {
+        return Err(Reply::error(
+            "Cold-root ML-DSA-87 signing key is not anchored in pinned trust bundle",
+            403,
+        ));
+    };
+    let Some(root_slh_entry) = trust.root_slh_keys.get(&sig.slh.key) else {
+        return Err(Reply::error(
+            "Cold-root SLH-DSA-SHA2-256s signing key is not anchored in pinned trust bundle",
+            403,
+        ));
+    };
+    if root_dsa_entry.alg != ALG_ML_DSA_87 || root_slh_entry.alg != ALG_SLH_DSA_SHA2_256S {
+        return Err(Reply::error(
+            "Mismatched algorithm in trust bundle root key entry",
+            403,
+        ));
+    }
+    let root_dsa_pk = decode_b64url_exact_vec(
+        &root_dsa_entry.public_key,
+        pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN,
+        "root_mldsa_keys.public_key",
+    )
+    .map_err(|e| Reply::error(&e, 403))?;
+    let root_slh_pk = decode_b64url_exact_vec(
+        &root_slh_entry.public_key,
+        pqc_verify::SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+        "root_slh_keys.public_key",
+    )
+    .map_err(|e| Reply::error(&e, 403))?;
+    if pqc_verify::key_id_hex(ALG_ML_DSA_87, &root_dsa_pk) != sig.mldsa.key
+        || pqc_verify::key_id_hex(ALG_SLH_DSA_SHA2_256S, &root_slh_pk) != sig.slh.key
+    {
+        return Err(Reply::error(
+            "Trust bundle root key KID parity check failed",
+            403,
+        ));
+    }
+
+    let mldsa_sig = decode_b64url_exact_vec(
+        &sig.mldsa.signature,
+        pqc_verify::ML_DSA_87_SIGNATURE_LEN,
+        "signature.mldsa.signature",
+    )
+    .map_err(|e| Reply::error(&e, 403))?;
+    let slh_sig = decode_b64url_exact_vec(
+        &sig.slh.signature,
+        pqc_verify::SLH_DSA_SHA2_256S_SIGNATURE_LEN,
+        "signature.slh.signature",
+    )
+    .map_err(|e| Reply::error(&e, 403))?;
+
+    let transcript = delegation_v4_transcript(d, &delegate_dsa_pk, &delegate_slh_pk);
+    if !pqc_verify::verify_ml_dsa_87(
+        SIGNING_DOMAIN_DELEGATION_V4,
+        &transcript,
+        &root_dsa_pk,
+        &mldsa_sig,
+    ) {
+        return Err(Reply::error(
+            "Invalid cold-root ML-DSA-87 delegation signature",
+            403,
+        ));
+    }
+    if !pqc_verify::verify_slh_dsa_sha2_256s(
+        SIGNING_DOMAIN_DELEGATION_V4,
+        &transcript,
+        &root_slh_pk,
+        &slh_sig,
+    ) {
+        return Err(Reply::error(
+            "Invalid cold-root SLH-DSA-SHA2-256s delegation signature",
+            403,
+        ));
+    }
+
+    Ok((delegate_dsa_pk, delegate_slh_pk))
+}
+
+/// Resolve and re-verify an active, non-expired, non-revoked stored `ColdRootDelegationV4`
+/// against `pinned_trust_sha384` and `cold_root_trust_state`.
+fn resolve_verified_official_delegation(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    delegation_id: Option<&str>,
+    publisher_key_id: &str,
+    key_epoch: u32,
+    now: u64,
+) -> std::result::Result<(DelegationRow, Vec<u8>, Vec<u8>), Reply> {
+    let Some(pin) = pinned_trust_sha384.filter(|p| is_lower_hex_96(p)) else {
+        return Err(Reply::error(
+            "OS_IMAGE_TRUST_SHA384 is not configured; official_public trust operations are disabled",
+            503,
+        ));
+    };
+    let Some(state) = load_trust_state(db) else {
+        return Err(Reply::error(
+            "No pinned cold-root trust state registered; register a ColdRootDelegationV4 first",
+            403,
+        ));
+    };
+    if !ct_eq_bytes(state.trust_sha384.as_bytes(), pin.as_bytes()) {
+        return Err(Reply::error(
+            "Stored cold-root trust state does not match pinned OS_IMAGE_TRUST_SHA384",
+            403,
+        ));
+    }
+    let trust = verify_trust_bundle_against_pin(&state.trust_json, pin)?;
+    let mut effective_revoked = parse_revoked_delegations_set(&state.revoked_delegations_json)?;
+    effective_revoked.extend(trust.revoked_delegations.iter().cloned());
+    let effective_min_seq = state
+        .min_delegation_revocation_seq
+        .max(trust.min_delegation_revocation_seq);
+
+    let row = if let Some(did) = delegation_id {
+        if !valid_delegation_id(did) {
+            return Err(Reply::error("Invalid delegation_id", 400));
+        }
+        let Some(row) = db
+            .rows::<DelegationRow>(
+                "SELECT id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+                        ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+                        not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+                        created_by, created_at, revoked_at \
+                 FROM cold_root_delegations WHERE delegation_id = ? LIMIT 1",
+                vec![text(did)],
+            )
+            .pop()
+        else {
+            return Err(Reply::error("Cold-root delegation not found", 403));
+        };
+        row
+    } else {
+        let mut rows = db.rows::<DelegationRow>(
+            "SELECT id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+                    ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+                    not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+                    created_by, created_at, revoked_at \
+             FROM cold_root_delegations \
+             WHERE publisher_key_id = ? AND key_epoch = ? AND trust_sha384 = ? \
+               AND revoked_at IS NULL AND not_before <= ? AND expires_at > ? \
+             ORDER BY revocation_seq DESC, created_at DESC LIMIT 2",
+            vec![
+                text(publisher_key_id),
+                int(key_epoch),
+                text(pin),
+                int(now),
+                int(now),
+            ],
+        );
+        if rows.len() > 1 {
+            return Err(Reply::error(
+                "Multiple active cold-root delegations match publisher_key_id/key_epoch; specify delegation_id",
+                400,
+            ));
+        }
+        let Some(row) = rows.pop() else {
+            return Err(Reply::error(
+                "No active cold-root delegation found for publisher_key_id and key_epoch",
+                403,
+            ));
+        };
+        row
+    };
+
+    if row.revoked_at.is_some() {
+        return Err(Reply::error("Cold-root delegation has been revoked", 403));
+    }
+    if !ct_eq_bytes(row.trust_sha384.as_bytes(), pin.as_bytes()) {
+        return Err(Reply::error(
+            "Cold-root delegation is bound to a different OS_IMAGE_TRUST_SHA384 pin",
+            403,
+        ));
+    }
+    if row.scope != CatalogScope::OfficialPublic.as_str() || row.publisher != "root" {
+        return Err(Reply::error(
+            "Cold-root delegation is not scoped to official_public root publishing",
+            403,
+        ));
+    }
+    if row.publisher_key_id != publisher_key_id || row.key_epoch != key_epoch {
+        return Err(Reply::error(
+            "Cold-root delegation does not match publisher_key_id or key_epoch",
+            403,
+        ));
+    }
+    let signed: SignedColdRootDelegationV4 = os_image::parse(row.delegation_json.as_bytes())
+        .map_err(|_| Reply::error("Stored cold-root delegation JSON is corrupt", 500))?;
+    if signed.delegation.delegation_id != row.delegation_id
+        || signed.delegation.publisher_key_id != row.publisher_key_id
+        || signed.delegation.key_epoch != row.key_epoch
+        || signed.delegation.ml_dsa_87_pk_b64 != row.ml_dsa_87_pk_b64
+        || signed.delegation.dsa_kid_hex != row.dsa_kid_hex
+        || signed.delegation.slh_dsa_sha2_256s_pk_b64 != row.slh_dsa_sha2_256s_pk_b64
+        || signed.delegation.slh_kid_hex != row.slh_kid_hex
+        || signed.delegation.not_before != row.not_before
+        || signed.delegation.expires_at != row.expires_at
+        || signed.delegation.revocation_seq != row.revocation_seq
+    {
+        return Err(Reply::error(
+            "Stored cold-root delegation metadata mismatch",
+            403,
+        ));
+    }
+    let (dsa_pk, slh_pk) =
+        verify_signed_delegation_v4(&signed, &trust, effective_min_seq, &effective_revoked, now)?;
+    Ok((row, dsa_pk, slh_pk))
+}
+
+fn hydrate_delegation(row: &DelegationRow, active: bool) -> Value {
+    json!({
+        "id": row.id,
+        "delegation_id": row.delegation_id,
+        "scope": row.scope,
+        "publisher": row.publisher,
+        "publisher_key_id": row.publisher_key_id,
+        "key_epoch": row.key_epoch,
+        "ml_dsa_87_pk_b64": row.ml_dsa_87_pk_b64,
+        "dsa_kid_hex": row.dsa_kid_hex,
+        "slh_dsa_sha2_256s_pk_b64": row.slh_dsa_sha2_256s_pk_b64,
+        "slh_kid_hex": row.slh_kid_hex,
+        "not_before": row.not_before,
+        "expires_at": row.expires_at,
+        "revocation_seq": row.revocation_seq,
+        "delegation_json": row.delegation_json,
+        "trust_sha384": row.trust_sha384,
+        "created_by": row.created_by,
+        "created_at": row.created_at,
+        "revoked_at": row.revoked_at,
+        "active": active,
+    })
+}
+
+fn hydrate_catalog_item(row: &CatalogRow) -> Value {
+    let publisher = if row.scope == CatalogScope::OfficialPublic.as_str() {
+        "root"
+    } else {
+        row.publisher_org_id.as_str()
+    };
+    json!({
+        "id": row.id,
+        "slug": row.slug,
+        "version": row.version,
+        "kind": row.kind,
+        "scope": row.scope,
+        "publisher": publisher,
+        "publisher_org_id": row.publisher_org_id,
+        "publisher_key_id": row.publisher_key_id,
+        "key_epoch": row.key_epoch,
+        "tenant": row.tenant,
+        "volume_id": row.volume_id,
+        "oci_ref": row.oci_ref,
+        "root_digest_sha384": row.root_digest_sha384,
+        "manifest_json": row.manifest_json,
+        "manifest_sha384": row.manifest_sha384,
+        "mldsa_sig_b64": row.mldsa_sig_b64,
+        "slh_sig_b64": row.slh_sig_b64,
+        "delegation_id": row.delegation_id,
+        "delegation_json": row.delegation_json,
+        "encryption_mode": row.encryption_mode,
+        "created_by": row.created_by,
+        "created_at": row.created_at,
+        "revoked_at": row.revoked_at,
+        "revoked": row.revoked_at.is_some(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Direct DB Handlers: Cold-Root Delegations
+// ---------------------------------------------------------------------------
+
+pub(crate) fn list_delegations_db(
+    db: &Db,
+    caller: &ApiCaller,
+    pinned_trust_sha384: Option<&str>,
+    include_revoked: bool,
+    now: u64,
+) -> Reply {
+    if is_guest_id(caller.uid) {
+        return Reply::error("Sign in to Cloud to view trust delegations", 403);
+    }
+    let state = load_trust_state(db);
+    let min_seq = state
+        .as_ref()
+        .map_or(0, |s| s.min_delegation_revocation_seq);
+    let revoked_set = match state.as_ref() {
+        Some(s) => match parse_revoked_delegations_set(&s.revoked_delegations_json) {
+            Ok(set) => set,
+            Err(r) => return r,
+        },
+        None => BTreeSet::new(),
+    };
+    let rows = if has_sqlite_table(db, "cold_root_delegations") {
+        db.rows::<DelegationRow>(
+            "SELECT id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+                    ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+                    not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+                    created_by, created_at, revoked_at \
+             FROM cold_root_delegations ORDER BY revocation_seq DESC, created_at DESC LIMIT 256",
+            vec![],
+        )
+    } else {
+        Vec::new()
+    };
+    let mut items = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let pin_ok = pinned_trust_sha384.is_none_or(|pin| {
+            is_lower_hex_96(pin) && ct_eq_bytes(row.trust_sha384.as_bytes(), pin.as_bytes())
+        });
+        let active = pin_ok
+            && row.revoked_at.is_none()
+            && !revoked_set.contains(&row.delegation_id)
+            && row.revocation_seq >= min_seq
+            && row.not_before < row.expires_at
+            && now >= row.not_before
+            && now < row.expires_at;
+        if include_revoked || active {
+            items.push(hydrate_delegation(row, active));
+        }
+    }
+    let revoked_list: Vec<String> = revoked_set.into_iter().collect();
+    Reply::ok(json!({
+        "trust_sha384": state.map(|s| s.trust_sha384),
+        "pinned_trust_sha384": pinned_trust_sha384,
+        "min_delegation_revocation_seq": min_seq,
+        "revoked_delegations": revoked_list,
+        "delegations": items,
+    }))
+}
+
+pub(crate) fn register_delegation_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    body: RegisterDelegationReq,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> Reply {
+    if let Err(r) = require_root_with_sudo(db, caller) {
+        return r;
+    }
+    let Some(pin) = pinned_trust_sha384.filter(|p| is_lower_hex_96(p)) else {
+        return Reply::error(
+            "OS_IMAGE_TRUST_SHA384 is not configured; cannot register cold-root delegation",
+            503,
+        );
+    };
+    let existing_state = load_trust_state(db);
+    let raw_trust_json = match body.trust_json {
+        Some(raw) => raw,
+        None => match existing_state.as_ref() {
+            Some(st) if !st.trust_json.is_empty() => st.trust_json.clone(),
+            _ => {
+                return Reply::error(
+                    "trust_json is required when no pinned cold-root trust bundle is stored",
+                    400,
+                );
+            }
+        },
+    };
+    // Verify raw `trust_json` SHA-384 against `OS_IMAGE_TRUST_SHA384` BEFORE parsing JSON.
+    let trust = match verify_trust_bundle_against_pin(&raw_trust_json, pin) {
+        Ok(t) => t,
+        Err(r) => return r,
+    };
+
+    let (delegation_json, signed) = match (body.delegation_json, body.delegation) {
+        (Some(raw), None) => {
+            if raw.is_empty() {
+                return Reply::error("delegation_json must not be empty", 400);
+            }
+            if raw.len() > MAX_DELEGATION_JSON_BYTES {
+                return Reply::error("delegation_json exceeds size limit", 413);
+            }
+            let parsed: SignedColdRootDelegationV4 = match os_image::parse(raw.as_bytes()) {
+                Ok(v) => v,
+                Err(_) => return Reply::error("Invalid or duplicate-key delegation_json", 400),
+            };
+            (raw, parsed)
+        }
+        (None, Some(parsed)) => {
+            let Ok(raw) = serde_json::to_string(&parsed) else {
+                return Reply::error("Failed to serialize delegation", 500);
+            };
+            if raw.len() > MAX_DELEGATION_JSON_BYTES {
+                return Reply::error("delegation exceeds size limit", 413);
+            }
+            (raw, parsed)
+        }
+        _ => {
+            return Reply::error(
+                "Specify exactly one of delegation_json or delegation",
+                400,
+            );
+        }
+    };
+
+    let mut effective_revoked = match existing_state.as_ref() {
+        Some(st) => match parse_revoked_delegations_set(&st.revoked_delegations_json) {
+            Ok(set) => set,
+            Err(r) => return r,
+        },
+        None => BTreeSet::new(),
+    };
+    effective_revoked.extend(trust.revoked_delegations.iter().cloned());
+    if effective_revoked.len() > MAX_REVOKED_DELEGATIONS {
+        return Reply::error(
+            "revoked_delegations exceeds maximum supported size",
+            400,
+        );
+    }
+    let effective_min_seq = existing_state
+        .as_ref()
+        .map_or(0, |st| st.min_delegation_revocation_seq)
+        .max(trust.min_delegation_revocation_seq);
+
+    if let Err(r) =
+        verify_signed_delegation_v4(&signed, &trust, effective_min_seq, &effective_revoked, now)
+    {
+        return r;
+    }
+
+    let d = &signed.delegation;
+    let existing = db
+        .rows::<DelegationRow>(
+            "SELECT id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+                    ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+                    not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+                    created_by, created_at, revoked_at \
+             FROM cold_root_delegations WHERE delegation_id = ? LIMIT 1",
+            vec![text(&d.delegation_id)],
+        )
+        .pop();
+    if let Some(prev) = existing {
+        if prev.revoked_at.is_some() {
+            return Reply::error("Cold-root delegation has been permanently revoked", 403);
+        }
+        return Reply::error("Cold-root delegation already registered", 409);
+    }
+
+    let revoked_vec: Vec<String> = effective_revoked.into_iter().collect();
+    let Ok(revoked_json) = serde_json::to_string(&revoked_vec) else {
+        return Reply::error("Failed to serialize revoked_delegations", 500);
+    };
+
+    db.run(
+        "INSERT INTO cold_root_trust_state(\
+            id, trust_sha384, trust_json, min_delegation_revocation_seq, \
+            revoked_delegations_json, updated_at\
+         ) VALUES(1, ?, ?, ?, ?, ?) \
+         ON CONFLICT(id) DO UPDATE SET \
+            trust_sha384 = excluded.trust_sha384, \
+            trust_json = excluded.trust_json, \
+            min_delegation_revocation_seq = MAX(cold_root_trust_state.min_delegation_revocation_seq, excluded.min_delegation_revocation_seq), \
+            revoked_delegations_json = excluded.revoked_delegations_json, \
+            updated_at = excluded.updated_at",
+        vec![
+            text(pin),
+            text(&raw_trust_json),
+            int(effective_min_seq),
+            text(&revoked_json),
+            int(now),
+        ],
+    );
+
+    db.run(
+        "INSERT INTO cold_root_delegations(\
+            id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+            ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+            not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+            created_by, created_at, revoked_at\
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        vec![
+            text(&d.delegation_id),
+            text(&d.delegation_id),
+            text(&d.scope),
+            text(&d.publisher),
+            text(&d.publisher_key_id),
+            int(d.key_epoch),
+            text(&d.ml_dsa_87_pk_b64),
+            text(&d.dsa_kid_hex),
+            text(&d.slh_dsa_sha2_256s_pk_b64),
+            text(&d.slh_kid_hex),
+            int(d.not_before),
+            int(d.expires_at),
+            int(d.revocation_seq),
+            text(&delegation_json),
+            text(pin),
+            int(caller.uid),
+            int(now),
+        ],
+    );
+
+    audit_event(
+        db,
+        OFFICIAL_PUBLISHER_ORG_ID,
+        caller,
+        "trust.delegation.register",
+        &d.delegation_id,
+        "allow",
+        &format!(
+            "key={} epoch={} seq={}",
+            d.publisher_key_id, d.key_epoch, d.revocation_seq
+        ),
+    );
+
+    let row = DelegationRow {
+        id: d.delegation_id.clone(),
+        delegation_id: d.delegation_id.clone(),
+        scope: d.scope.clone(),
+        publisher: d.publisher.clone(),
+        publisher_key_id: d.publisher_key_id.clone(),
+        key_epoch: d.key_epoch,
+        ml_dsa_87_pk_b64: d.ml_dsa_87_pk_b64.clone(),
+        dsa_kid_hex: d.dsa_kid_hex.clone(),
+        slh_dsa_sha2_256s_pk_b64: d.slh_dsa_sha2_256s_pk_b64.clone(),
+        slh_kid_hex: d.slh_kid_hex.clone(),
+        not_before: d.not_before,
+        expires_at: d.expires_at,
+        revocation_seq: d.revocation_seq,
+        delegation_json,
+        trust_sha384: pin.to_owned(),
+        created_by: caller.uid,
+        created_at: now,
+        revoked_at: None,
+    };
+    let mut reply = Reply::ok(json!({
+        "delegation": hydrate_delegation(&row, true),
+        "min_delegation_revocation_seq": effective_min_seq,
+        "trust_sha384": pin,
+    }));
+    reply.status = 201;
+    reply
+}
+
+pub(crate) fn revoke_delegation_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    delegation_id: &str,
+    bump_min_seq: bool,
+    now: u64,
+) -> Reply {
+    if let Err(r) = require_root_with_sudo(db, caller) {
+        return r;
+    }
+    if !valid_delegation_id(delegation_id) {
+        return Reply::error("Invalid delegation_id", 400);
+    }
+    let Some(row) = db
+        .rows::<DelegationRow>(
+            "SELECT id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+                    ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+                    not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+                    created_by, created_at, revoked_at \
+             FROM cold_root_delegations WHERE id = ? OR delegation_id = ? LIMIT 1",
+            vec![text(delegation_id), text(delegation_id)],
+        )
+        .pop()
+    else {
+        return Reply::error("Cold-root delegation not found", 404);
+    };
+    if row.revoked_at.is_some() {
+        return Reply::error("Cold-root delegation is already revoked", 409);
+    }
+
+    let existing_state = load_trust_state(db);
+    let mut revoked_set = match existing_state.as_ref() {
+        Some(st) => match parse_revoked_delegations_set(&st.revoked_delegations_json) {
+            Ok(set) => set,
+            Err(r) => return r,
+        },
+        None => BTreeSet::new(),
+    };
+    revoked_set.insert(row.delegation_id.clone());
+    if revoked_set.len() > MAX_REVOKED_DELEGATIONS {
+        return Reply::error("revoked_delegations exceeds maximum supported size", 409);
+    }
+    let prev_min_seq = existing_state
+        .as_ref()
+        .map_or(0, |st| st.min_delegation_revocation_seq);
+    let new_min_seq = if bump_min_seq {
+        prev_min_seq.max(row.revocation_seq.saturating_add(1))
+    } else {
+        prev_min_seq
+    };
+    let revoked_vec: Vec<String> = revoked_set.into_iter().collect();
+    let Ok(revoked_json) = serde_json::to_string(&revoked_vec) else {
+        return Reply::error("Failed to serialize revoked_delegations", 500);
+    };
+
+    db.run(
+        "UPDATE cold_root_delegations SET revoked_at = ? WHERE delegation_id = ? AND revoked_at IS NULL",
+        vec![int(now), text(&row.delegation_id)],
+    );
+    if existing_state.is_some() {
+        db.run(
+            "UPDATE cold_root_trust_state \
+             SET min_delegation_revocation_seq = MAX(min_delegation_revocation_seq, ?), \
+                 revoked_delegations_json = ?, \
+                 updated_at = ? \
+             WHERE id = 1",
+            vec![int(new_min_seq), text(&revoked_json), int(now)],
+        );
+    } else {
+        db.run(
+            "INSERT INTO cold_root_trust_state(\
+                id, trust_sha384, trust_json, min_delegation_revocation_seq, \
+                revoked_delegations_json, updated_at\
+             ) VALUES(1, ?, '', ?, ?, ?)",
+            vec![
+                text(&row.trust_sha384),
+                int(new_min_seq),
+                text(&revoked_json),
+                int(now),
+            ],
+        );
+    }
+
+    audit_event(
+        db,
+        OFFICIAL_PUBLISHER_ORG_ID,
+        caller,
+        "trust.delegation.revoke",
+        &row.delegation_id,
+        "allow",
+        &format!("min_seq={new_min_seq} bump={bump_min_seq}"),
+    );
+
+    Reply::ok(json!({
+        "revoked": row.delegation_id,
+        "revoked_at": now,
+        "min_delegation_revocation_seq": new_min_seq,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Tenant Visibility & IAM Helpers
+// ---------------------------------------------------------------------------
+
+fn scope_allows_catalog_read(caller: &ApiCaller) -> bool {
+    caller
+        .scope
+        .as_ref()
+        .is_none_or(|s| s.registry_pull || s.volumes)
+}
+
+fn can_read_personal_catalog(db: &Db, caller: &ApiCaller, org_id: &str) -> bool {
+    if caller.sa_principal.is_some() || caller.machine_credential() || is_guest_id(caller.uid) {
+        return false;
+    }
+    if org_id != personal_org_id(caller.uid) || !scope_allows_catalog_read(caller) {
+        return false;
+    }
+    let Some(view) = get_org_view_by_id(db, org_id) else {
+        return false;
+    };
+    view.is_personal
+        && view.owner_uid == Some(caller.uid)
+        && caller.allows_org(db, org_id)
+        && crate::iam::require_iam(
+            db,
+            &view.org.id,
+            &view.org.slug,
+            &view.org.id,
+            caller,
+            "registry.pull",
+            false,
+        )
+        .is_ok()
+}
+
+fn can_read_org_catalog(db: &Db, caller: &ApiCaller, org_id: &str) -> bool {
+    if is_guest_id(caller.uid) || !scope_allows_catalog_read(caller) {
+        return false;
+    }
+    let Some(view) = get_org_view_by_id(db, org_id) else {
+        return false;
+    };
+    if view.is_personal || is_org_deleting(db, &view.org.id) {
+        return false;
+    }
+    // `caller.allows_org` enforces both `pinned_org` and `check_org_sso_policy` (`org_login_allowed`).
+    if !caller.allows_org(db, &view.org.id) {
+        return false;
+    }
+    if caller.sa_principal.is_none() && member_role(db, &view.org.id, caller.uid).is_none() {
+        return false;
+    }
+    if !crate::iam::actor_has_org_access(db, &view.org.id, &view.org.slug, caller) {
+        return false;
+    }
+    crate::iam::require_iam(
+        db,
+        &view.org.id,
+        &view.org.slug,
+        &view.org.id,
+        caller,
+        "registry.pull",
+        false,
+    )
+    .is_ok()
+}
+
+fn can_read_catalog_row(db: &Db, caller: &ApiCaller, row: &CatalogRow) -> bool {
+    if is_guest_id(caller.uid) {
+        return false;
+    }
+    match CatalogScope::parse(&row.scope) {
+        Some(CatalogScope::OfficialPublic) => row.publisher_org_id == OFFICIAL_PUBLISHER_ORG_ID,
+        Some(CatalogScope::Private) => can_read_personal_catalog(db, caller, &row.publisher_org_id),
+        Some(CatalogScope::Org) => can_read_org_catalog(db, caller, &row.publisher_org_id),
+        None => false,
+    }
+}
+
+fn require_org_publish_iam(
+    db: &Db,
+    caller: &ApiCaller,
+    org_id: &str,
+    org_slug: &str,
+) -> std::result::Result<(), Reply> {
+    if caller.machine_credential() || is_guest_id(caller.uid) {
+        return Err(Reply::error("Permission denied", 403));
+    }
+    if caller.forced_ro() || caller.has_narrow_resource_pin() {
+        return Err(Reply::error(
+            "Credential scope does not allow organization catalog publishing",
+            403,
+        ));
+    }
+    if caller.pinned_org().is_some_and(|p| p != org_id) {
+        return Err(Reply::error("Permission denied", 403));
+    }
+    if let Some(scope) = caller.scope.as_ref()
+        && !scope.registry_push
+    {
+        return Err(Reply::error(
+            "Credential lacks registry.push scope for catalog publishing",
+            403,
+        ));
+    }
+    crate::identity::check_org_sso_policy(
+        db,
+        org_id,
+        org_slug,
+        caller,
+        caller.session_key.as_deref(),
+    )?;
+    if caller.sa_principal.is_none() && member_role(db, org_id, caller.uid).is_none() {
+        return Err(Reply::error("Not an active member of this organization", 403));
+    }
+    if !crate::iam::actor_has_org_access(db, org_id, org_slug, caller) {
+        return Err(Reply::error("Not an active member of this organization", 403));
+    }
+    let is_owner = caller.sa_principal.is_none()
+        && member_role(db, org_id, caller.uid) == Some(OrgRole::Owner)
+        && crate::iam::require_iam(db, org_id, org_slug, org_id, caller, "org.owners.manage", false)
+            .is_ok();
+    let has_push =
+        crate::iam::require_iam(db, org_id, org_slug, org_id, caller, "registry.push", false)
+            .is_ok();
+    if !is_owner && !has_push {
+        return Err(Reply::error(
+            "Requires organization owner or registry.push publish IAM permission",
+            403,
+        ));
+    }
+    Ok(())
+}
+
+fn load_and_check_org_publisher_key(
+    db: &Db,
+    owner_id: &str,
+    publisher_key_id: &str,
+    key_epoch: u32,
+    require_fresh_rotation: bool,
+) -> std::result::Result<(Vec<u8>, Vec<u8>), Reply> {
+    let Some(pk_row) = lookup_publisher_key(db, owner_id, publisher_key_id) else {
+        return Err(Reply::error(
+            "Publisher key not found in owning workspace/organization",
+            403,
+        ));
+    };
+    if pk_row.status != "active" || pk_row.revoked_at.is_some() {
+        return Err(Reply::error("Publisher key is revoked or inactive", 403));
+    }
+    if require_fresh_rotation && pk_row.rotation_required {
+        return Err(Reply::error(
+            "Publisher key requires rotation before publishing new artifacts",
+            409,
+        ));
+    }
+    if pk_row.key_version != key_epoch {
+        return Err(Reply::error(
+            "key_epoch does not match active publisher key version",
+            409,
+        ));
+    }
+    let ml_dsa_pk = decode_b64url_exact_vec(
+        &pk_row.ml_dsa_87_pk_b64,
+        pqc_verify::ML_DSA_87_PUBLIC_KEY_LEN,
+        "publisher_keys.ml_dsa_87_pk_b64",
+    )
+    .map_err(|_| Reply::error("Stored ML-DSA-87 publisher key is corrupt", 500))?;
+    let slh_dsa_pk = decode_b64url_exact_vec(
+        &pk_row.slh_dsa_sha2_256s_pk_b64,
+        pqc_verify::SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
+        "publisher_keys.slh_dsa_sha2_256s_pk_b64",
+    )
+    .map_err(|_| Reply::error("Stored SLH-DSA-SHA2-256s publisher key is corrupt", 500))?;
+    if pqc_verify::key_id_hex(ALG_ML_DSA_87, &ml_dsa_pk) != pk_row.dsa_kid_hex
+        || pqc_verify::key_id_hex(ALG_SLH_DSA_SHA2_256S, &slh_dsa_pk) != pk_row.slh_kid_hex
+    {
+        return Err(Reply::error(
+            "Stored publisher key KID parity check failed",
+            500,
+        ));
+    }
+    Ok((ml_dsa_pk, slh_dsa_pk))
+}
+
+fn verify_catalog_dual_signatures(
+    manifest: &CatalogDdiManifestV4,
+    manifest_json: &[u8],
+    ml_dsa_pk: &[u8],
+    slh_dsa_pk: &[u8],
+    mldsa_sig_b64: &str,
+    slh_sig_b64: &str,
+) -> std::result::Result<(), Reply> {
+    if mldsa_sig_b64.is_empty() || slh_sig_b64.is_empty() {
+        return Err(Reply::error(
+            "Both ML-DSA-87 and SLH-DSA-SHA2-256s signatures are required",
+            403,
+        ));
+    }
+    let mldsa_sig = decode_b64url_exact_vec(
+        mldsa_sig_b64,
+        pqc_verify::ML_DSA_87_SIGNATURE_LEN,
+        "mldsa_sig_b64",
+    )
+    .map_err(|e| Reply::error(&e, 403))?;
+    let slh_sig = decode_b64url_exact_vec(
+        slh_sig_b64,
+        pqc_verify::SLH_DSA_SHA2_256S_SIGNATURE_LEN,
+        "slh_sig_b64",
+    )
+    .map_err(|e| Reply::error(&e, 403))?;
+    let transcript = catalog_ddi_v4_transcript(manifest, manifest_json);
+    if !pqc_verify::verify_ml_dsa_87(
+        SIGNING_DOMAIN_CATALOG_DDI_V4,
+        &transcript,
+        ml_dsa_pk,
+        &mldsa_sig,
+    ) {
+        return Err(Reply::error(
+            "Invalid ML-DSA-87 signature over CatalogDdiManifestV4 transcript",
+            403,
+        ));
+    }
+    if !pqc_verify::verify_slh_dsa_sha2_256s(
+        SIGNING_DOMAIN_CATALOG_DDI_V4,
+        &transcript,
+        slh_dsa_pk,
+        &slh_sig,
+    ) {
+        return Err(Reply::error(
+            "Invalid SLH-DSA-SHA2-256s signature over CatalogDdiManifestV4 transcript",
+            403,
+        ));
+    }
+    Ok(())
+}
+
+fn load_catalog_row_by_id(db: &Db, id: &str) -> Option<CatalogRow> {
+    if !has_sqlite_table(db, "catalog_ddis") {
+        return None;
+    }
+    db.rows::<CatalogRow>(
+        "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+                tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+                mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+                created_by, created_at, revoked_at \
+         FROM catalog_ddis WHERE id = ? LIMIT 1",
+        vec![text(id)],
+    )
+    .pop()
+}
+
+fn merge_optional_field(
+    outer: Option<&str>,
+    inner: Option<&str>,
+    name: &str,
+) -> std::result::Result<Option<String>, Reply> {
+    match (outer, inner) {
+        (Some(o), Some(i)) if o != i => Err(Reply::error(
+            &format!("manifest_json {name} does not match request {name}"),
+            400,
+        )),
+        (Some(o), _) => Ok(Some(o.to_owned())),
+        (None, Some(i)) => Ok(Some(i.to_owned())),
+        (None, None) => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Direct DB Handlers: Catalog DDIs
+// ---------------------------------------------------------------------------
+
+pub(crate) fn list_catalog_db(
+    db: &Db,
+    caller: &ApiCaller,
+    scope_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    org_filter: Option<&str>,
+    include_revoked: bool,
+) -> Reply {
+    if is_guest_id(caller.uid) {
+        return Reply::error("Sign in to Cloud to browse the DDI catalog", 403);
+    }
+    let parsed_scope = match scope_filter.filter(|s| !s.is_empty()) {
+        Some(raw) => match CatalogScope::parse(raw) {
+            Some(s) => Some(s),
+            None => {
+                return Reply::error(
+                    "Invalid catalog scope filter (allowed: official_public, private, org)",
+                    400,
+                );
+            }
+        },
+        None => None,
+    };
+    let parsed_kind = match kind_filter.filter(|s| !s.is_empty()) {
+        Some(raw) => match DdiKind::parse(raw) {
+            Some(k) => Some(k),
+            None => {
+                return Reply::error(
+                    "Invalid DDI kind filter (allowed: rootfs, boot, sysext, confext, home)",
+                    400,
+                );
+            }
+        },
+        None => None,
+    };
+    let mut allowed_org_ids: Vec<String> = Vec::new();
+    let mut include_official = false;
+
+    if let Some(org_slug) = org_filter.filter(|s| !s.is_empty()) {
+        if !valid_slug(org_slug) {
+            return Reply::error("Invalid org filter slug", 400);
+        }
+        if parsed_scope == Some(CatalogScope::OfficialPublic) {
+            return Reply::ok(json!({ "items": [] }));
+        }
+        let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
+            // Return empty rather than 404 to prevent org existence probing via query filter.
+            return Reply::ok(json!({ "items": [] }));
+        };
+        if org_view.is_personal {
+            if parsed_scope != Some(CatalogScope::Org)
+                && can_read_personal_catalog(db, caller, &org_view.org.id)
+            {
+                allowed_org_ids.push(org_view.org.id);
+            }
+        } else if parsed_scope != Some(CatalogScope::Private)
+            && can_read_org_catalog(db, caller, &org_view.org.id)
+        {
+            allowed_org_ids.push(org_view.org.id);
+        }
+    } else {
+        if parsed_scope.is_none() || parsed_scope == Some(CatalogScope::OfficialPublic) {
+            include_official = true;
+        }
+        if parsed_scope.is_none() || parsed_scope == Some(CatalogScope::Private) {
+            let p_org = personal_org_id(caller.uid);
+            if can_read_personal_catalog(db, caller, &p_org) {
+                allowed_org_ids.push(p_org);
+            }
+        }
+        if parsed_scope.is_none() || parsed_scope == Some(CatalogScope::Org) {
+            for view in list_user_org_views(db, caller) {
+                if !view.is_personal && can_read_org_catalog(db, caller, &view.org.id) {
+                    allowed_org_ids.push(view.org.id);
+                }
+            }
+        }
+    }
+
+    if !include_official && allowed_org_ids.is_empty() {
+        return Reply::ok(json!({ "items": [] }));
+    }
+    if !has_sqlite_table(db, "catalog_ddis") {
+        return Reply::ok(json!({ "items": [] }));
+    }
+
+    let mut owner_clauses = Vec::new();
+    let mut args = Vec::new();
+    if include_official {
+        owner_clauses.push("(scope = 'official_public' AND publisher_org_id = ?)".to_owned());
+        args.push(text(OFFICIAL_PUBLISHER_ORG_ID));
+    }
+    if !allowed_org_ids.is_empty() {
+        let placeholders = vec!["?"; allowed_org_ids.len()].join(", ");
+        owner_clauses.push(format!(
+            "(scope IN ('private', 'org') AND publisher_org_id IN ({placeholders}))"
+        ));
+        for oid in allowed_org_ids {
+            args.push(text(&oid));
+        }
+    }
+    let mut sql = format!(
+        "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+                tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+                mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+                created_by, created_at, revoked_at \
+         FROM catalog_ddis WHERE ({})",
+        owner_clauses.join(" OR ")
+    );
+    if let Some(scope) = parsed_scope {
+        sql.push_str(" AND scope = ?");
+        args.push(text(scope.as_str()));
+    }
+    if let Some(kind) = parsed_kind {
+        sql.push_str(" AND kind = ?");
+        args.push(text(kind.as_str()));
+    }
+    if !include_revoked {
+        sql.push_str(" AND revoked_at IS NULL");
+    }
+    sql.push_str(" ORDER BY created_at DESC, id ASC LIMIT ?");
+    args.push(int(MAX_LIST_CATALOG_ROWS as u64));
+
+    let rows = db.rows::<CatalogRow>(&sql, args);
+    // Defense-in-depth per-row authorization filter.
+    let items: Vec<Value> = rows
+        .iter()
+        .filter(|r| can_read_catalog_row(db, caller, r))
+        .map(hydrate_catalog_item)
+        .collect();
+    Reply::ok(json!({ "items": items }))
+}
+
+pub(crate) fn list_org_catalog_db(
+    db: &Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    kind_filter: Option<&str>,
+    include_revoked: bool,
+) -> Reply {
+    if is_guest_id(caller.uid) {
+        return Reply::error("Sign in to Cloud to browse the DDI catalog", 403);
+    }
+    let Some(org_view) = get_org_view_by_slug(db, org_slug) else {
+        return Reply::error("Organization not found", 404);
+    };
+    let scope_str = if org_view.is_personal {
+        if !can_read_personal_catalog(db, caller, &org_view.org.id) {
+            return Reply::error("Permission denied", 403);
+        }
+        CatalogScope::Private.as_str()
+    } else {
+        if let Err(r) = crate::identity::check_org_sso_policy(
+            db,
+            &org_view.org.id,
+            &org_view.org.slug,
+            caller,
+            caller.session_key.as_deref(),
+        ) {
+            return r;
+        }
+        if !can_read_org_catalog(db, caller, &org_view.org.id) {
+            return Reply::error("Permission denied", 403);
+        }
+        CatalogScope::Org.as_str()
+    };
+    list_catalog_db(
+        db,
+        caller,
+        Some(scope_str),
+        kind_filter,
+        Some(org_slug),
+        include_revoked,
+    )
+}
+
+pub(crate) fn get_catalog_db(db: &Db, caller: &ApiCaller, catalog_id: &str) -> Reply {
+    if is_guest_id(caller.uid) {
+        return Reply::error("Sign in to Cloud to view catalog entries", 403);
+    }
+    if !valid_catalog_id(catalog_id) {
+        return Reply::error("Invalid catalog entry ID", 400);
+    }
+    let Some(row) = load_catalog_row_by_id(db, catalog_id) else {
+        return Reply::error("Catalog entry not found", 404);
+    };
+    if !can_read_catalog_row(db, caller, &row) {
+        // Return 404 (never 403) so invisible private/org IDs never leak existence.
+        return Reply::error("Catalog entry not found", 404);
+    }
+    Reply::ok(json!({ "item": hydrate_catalog_item(&row) }))
+}
+
+pub(crate) fn publish_catalog_ddi_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    route_org_slug: Option<&str>,
+    body: PublishCatalogDdiReq,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> Reply {
+    if is_guest_id(caller.uid) || caller.machine_credential() {
+        return Reply::error("Permission denied", 403);
+    }
+    if caller.forced_ro() || caller.has_narrow_resource_pin() {
+        return Reply::error(
+            "Credential scope does not permit publishing catalog artifacts",
+            403,
+        );
+    }
+    // Reject any scope outside `official_public | private | org` (including `"public"`,
+    // `"community"`, etc.) with HTTP 403.
+    let Some(scope) = CatalogScope::parse(&body.scope) else {
+        return Reply::error("3rd-party public images are not permitted", 403);
+    };
+    if let (Some(r_org), Some(b_org)) = (route_org_slug, body.org.as_deref())
+        && r_org != b_org
+    {
+        return Reply::error("Organization slug mismatch between URL path and body", 400);
+    }
+    if route_org_slug.is_some() && scope == CatalogScope::OfficialPublic {
+        return Reply::error(
+            "official_public DDIs must be published via POST /api/cloud/catalog by root",
+            403,
+        );
+    }
+    let Some(kind) = DdiKind::parse(&body.kind) else {
+        return Reply::error(
+            "Invalid DDI kind (allowed: rootfs, boot, sysext, confext, home)",
+            400,
+        );
+    };
+    if !valid_ddi_slug(&body.slug) {
+        return Reply::error(
+            "Invalid DDI slug (1-64 lowercase alphanumeric and hyphens)",
+            400,
+        );
+    }
+    if !valid_ddi_version(&body.version) {
+        return Reply::error("Invalid DDI version", 400);
+    }
+    if !valid_publisher_key_id(&body.publisher_key_id) {
+        return Reply::error("Invalid publisher_key_id", 400);
+    }
+    if body.key_epoch == 0 {
+        return Reply::error("key_epoch must be >= 1", 400);
+    }
+    if !is_lower_hex_96(&body.root_digest_sha384) {
+        return Reply::error(
+            "root_digest_sha384 must be 96 lowercase hex characters",
+            400,
+        );
+    }
+    if body.manifest_json.is_empty() {
+        return Reply::error("manifest_json must not be empty", 400);
+    }
+    if body.manifest_json.len() > MAX_MANIFEST_JSON_BYTES {
+        return Reply::error("manifest_json exceeds maximum size", 413);
+    }
+    let manifest: CatalogDdiManifestV4 = match os_image::parse(body.manifest_json.as_bytes()) {
+        Ok(m) => m,
+        Err(_) => {
+            return Reply::error(
+                "Invalid, unknown-field, or duplicate-key CatalogDdiManifestV4 JSON",
+                400,
+            );
+        }
+    };
+    if CatalogScope::parse(&manifest.scope).is_none() {
+        return Reply::error("3rd-party public images are not permitted", 403);
+    }
+    if manifest.schema_version != SCHEMA_VERSION_V4 {
+        return Reply::error(
+            "Unsupported manifest schema_version (v4 dual-signature required; single-sig v3 rejected)",
+            403,
+        );
+    }
+    if manifest.publisher != body.publisher
+        || manifest.scope != body.scope
+        || manifest.kind != kind
+        || manifest.slug != body.slug
+        || manifest.version != body.version
+        || manifest.publisher_key_id != body.publisher_key_id
+        || manifest.key_epoch != body.key_epoch
+        || manifest.root_digest_sha384 != body.root_digest_sha384
+    {
+        return Reply::error(
+            "manifest_json fields do not match outer publish request fields",
+            400,
+        );
+    }
+    if let Some(desc) = manifest.description.as_deref()
+        && !valid_description(desc)
+    {
+        return Reply::error("Invalid manifest description", 400);
+    }
+    if let Some(arch) = manifest.architecture.as_deref()
+        && !valid_architecture(arch)
+    {
+        return Reply::error("Invalid manifest architecture", 400);
+    }
+
+    let expected_enc = scope.expected_encryption_mode();
+    let requested_enc = match merge_optional_field(
+        body.encryption_mode.as_deref(),
+        manifest.encryption_mode.as_deref(),
+        "encryption_mode",
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(enc) = requested_enc.as_deref()
+        && enc != expected_enc
+    {
+        return match scope {
+            CatalogScope::OfficialPublic => Reply::error(
+                "official_public DDIs must use encryption_mode 'public_unencrypted'",
+                400,
+            ),
+            CatalogScope::Private | CatalogScope::Org => Reply::error(
+                "Private and org DDIs require Wave E ZK encryption ('encrypted')",
+                403,
+            ),
+        };
+    }
+
+    let oci_ref = match merge_optional_field(
+        body.oci_ref.as_deref(),
+        manifest.oci_ref.as_deref(),
+        "oci_ref",
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if let Some(r) = oci_ref.as_deref()
+        && !valid_oci_ref(r)
+    {
+        return Reply::error("Invalid oci_ref", 400);
+    }
+    let tenant = match merge_optional_field(
+        body.tenant.as_deref(),
+        manifest.tenant.as_deref(),
+        "tenant",
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let volume_id = match merge_optional_field(
+        body.volume_id.as_deref(),
+        manifest.volume_id.as_deref(),
+        "volume_id",
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if tenant.is_some() != volume_id.is_some() {
+        return Reply::error(
+            "tenant and volume_id must both be specified or both omitted",
+            400,
+        );
+    }
+    if let (Some(t), Some(v)) = (tenant.as_deref(), volume_id.as_deref())
+        && (!valid_tenant_name(t) || !valid_volume_id(v))
+    {
+        return Reply::error("Invalid tenant or volume_id", 400);
+    }
+
+    let (
+        publisher_org_id,
+        id_org_seg,
+        expected_tenant,
+        ml_dsa_pk,
+        slh_dsa_pk,
+        delegation_id,
+        delegation_json,
+    ) = match scope {
+        CatalogScope::OfficialPublic => {
+            if !can_publish_official_public(db, caller) {
+                return Reply::error(
+                    "Only root may publish official_public catalog DDIs (3rd-party public images are not permitted)",
+                    403,
+                );
+            }
+            if body.publisher != "root" {
+                return Reply::error(
+                    "official_public DDI publisher must be 'root'",
+                    403,
+                );
+            }
+            let (del_row, dsa_pk, slh_pk) = match resolve_verified_official_delegation(
+                db,
+                pinned_trust_sha384,
+                body.delegation_id.as_deref(),
+                &body.publisher_key_id,
+                body.key_epoch,
+                now,
+            ) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            (
+                OFFICIAL_PUBLISHER_ORG_ID.to_owned(),
+                OFFICIAL_ID_SEGMENT.to_owned(),
+                org_tenant_name(&personal_org_slug(0)),
+                dsa_pk,
+                slh_pk,
+                Some(del_row.delegation_id),
+                Some(del_row.delegation_json),
+            )
+        }
+        CatalogScope::Private => {
+            if body.delegation_id.is_some() {
+                return Reply::error(
+                    "Cold-root delegation is restricted to official_public scope",
+                    403,
+                );
+            }
+            if caller.sa_principal.is_some() {
+                return Reply::error(
+                    "Service accounts cannot publish to a human personal workspace",
+                    403,
+                );
+            }
+            let p_slug = personal_org_slug(caller.uid);
+            let p_org_id = personal_org_id(caller.uid);
+            if let Some(req_org) = route_org_slug.or(body.org.as_deref())
+                && req_org != p_slug
+            {
+                return Reply::error(
+                    "Private DDIs may only be published to caller's own personal workspace",
+                    403,
+                );
+            }
+            if body.publisher != p_org_id {
+                return Reply::error(
+                    "Private DDI publisher must match caller's personal workspace ID",
+                    403,
+                );
+            }
+            let Some(org_view) = get_org_view_by_id(db, &p_org_id) else {
+                return Reply::error("Personal workspace not found", 404);
+            };
+            if !org_view.is_personal || org_view.owner_uid != Some(caller.uid) {
+                return Reply::error("Permission denied", 403);
+            }
+            if is_org_deleting(db, &p_org_id) {
+                return Reply::error("Personal workspace is being deleted", 409);
+            }
+            if !caller.allows_org(db, &p_org_id) {
+                return Reply::error("Permission denied", 403);
+            }
+            if let Some(sc) = caller.scope.as_ref()
+                && !sc.registry_push
+            {
+                return Reply::error(
+                    "Credential lacks registry.push scope for catalog publishing",
+                    403,
+                );
+            }
+            let (dsa_pk, slh_pk) = match load_and_check_org_publisher_key(
+                db,
+                &p_org_id,
+                &body.publisher_key_id,
+                body.key_epoch,
+                true,
+            ) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            (
+                p_org_id,
+                p_slug.clone(),
+                org_tenant_name(&p_slug),
+                dsa_pk,
+                slh_pk,
+                None,
+                None,
+            )
+        }
+        CatalogScope::Org => {
+            if body.delegation_id.is_some() {
+                return Reply::error(
+                    "Cold-root delegation is restricted to official_public scope",
+                    403,
+                );
+            }
+            let target_slug = match route_org_slug.or(body.org.as_deref()) {
+                Some(s) => s,
+                None => match body.publisher.strip_prefix("org:") {
+                    Some(s) => s,
+                    None => {
+                        return Reply::error(
+                            "Org DDI publisher must use canonical 'org:<slug>' format",
+                            400,
+                        );
+                    }
+                },
+            };
+            if !valid_slug(target_slug) {
+                return Reply::error("Invalid organization slug", 400);
+            }
+            let Some(org_view) = get_org_view_by_slug(db, target_slug) else {
+                return Reply::error("Organization not found", 404);
+            };
+            if org_view.is_personal {
+                return Reply::error(
+                    "Use scope 'private' when publishing to a personal workspace",
+                    400,
+                );
+            }
+            if is_org_deleting(db, &org_view.org.id) {
+                return Reply::error("Organization is being deleted", 409);
+            }
+            if body.publisher != org_view.org.id {
+                return Reply::error(
+                    "Org DDI publisher must match target organization ID",
+                    403,
+                );
+            }
+            if let Err(r) =
+                require_org_publish_iam(db, caller, &org_view.org.id, &org_view.org.slug)
+            {
+                return r;
+            }
+            let (dsa_pk, slh_pk) = match load_and_check_org_publisher_key(
+                db,
+                &org_view.org.id,
+                &body.publisher_key_id,
+                body.key_epoch,
+                true,
+            ) {
+                Ok(v) => v,
+                Err(r) => return r,
+            };
+            (
+                org_view.org.id,
+                org_view.org.slug.clone(),
+                org_tenant_name(&org_view.org.slug),
+                dsa_pk,
+                slh_pk,
+                None,
+                None,
+            )
+        }
+    };
+
+    // Prevent cross-tenant or private-sysroot volume hijacking.
+    if let (Some(t), Some(v)) = (tenant.as_deref(), volume_id.as_deref()) {
+        if t != expected_tenant {
+            return Reply::error(
+                "Catalog volume tenant must belong to the publishing organization",
+                403,
+            );
+        }
+        if scope == CatalogScope::OfficialPublic {
+            let collides_non_official_sr = !db
+                .rows::<Value>(
+                    "SELECT 1 FROM sysroots WHERE tenant = ? AND volume_id = ? LIMIT 1",
+                    vec![text(t), text(v)],
+                )
+                .is_empty();
+            if collides_non_official_sr {
+                return Reply::error(
+                    "official_public volume_id must not alias an existing sysroot volume",
+                    409,
+                );
+            }
+            let collides_private_cat = !db
+                .rows::<Value>(
+                    "SELECT 1 FROM catalog_ddis \
+                     WHERE tenant = ? AND volume_id = ? AND scope != 'official_public' LIMIT 1",
+                    vec![text(t), text(v)],
+                )
+                .is_empty();
+            if collides_private_cat {
+                return Reply::error(
+                    "official_public volume_id conflicts with a private/org catalog entry",
+                    409,
+                );
+            }
+        } else {
+            let collides_official_cat = !db
+                .rows::<Value>(
+                    "SELECT 1 FROM catalog_ddis \
+                     WHERE tenant = ? AND volume_id = ? AND scope = 'official_public' LIMIT 1",
+                    vec![text(t), text(v)],
+                )
+                .is_empty();
+            if collides_official_cat {
+                return Reply::error(
+                    "Private/org volume_id conflicts with an official_public catalog entry",
+                    409,
+                );
+            }
+        }
+    }
+
+    // Verify BOTH ML-DSA-87 AND SLH-DSA-SHA2-256s signatures over the exact canonical v4 transcript.
+    if let Err(r) = verify_catalog_dual_signatures(
+        &manifest,
+        body.manifest_json.as_bytes(),
+        &ml_dsa_pk,
+        &slh_dsa_pk,
+        &body.mldsa_sig_b64,
+        &body.slh_sig_b64,
+    ) {
+        return r;
+    }
+
+    let id = canonical_catalog_id(&id_org_seg, &body.slug, &body.version);
+    // Reject duplicates (including soft-revoked versions) — published artifact versions are immutable.
+    let exists = !db
+        .rows::<Value>(
+            "SELECT 1 FROM catalog_ddis \
+             WHERE id = ? OR (publisher_org_id = ? AND slug = ? AND version = ?) LIMIT 1",
+            vec![
+                text(&id),
+                text(&publisher_org_id),
+                text(&body.slug),
+                text(&body.version),
+            ],
+        )
+        .is_empty();
+    if exists {
+        return Reply::error(
+            "Catalog DDI version already exists and cannot be overwritten",
+            409,
+        );
+    }
+
+    let manifest_sha384 = sha384_hex(body.manifest_json.as_bytes());
+    db.run(
+        "INSERT INTO catalog_ddis(\
+            id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+            tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+            mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+            created_by, created_at, revoked_at\
+         ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+        vec![
+            text(&id),
+            text(&body.slug),
+            text(&body.version),
+            text(kind.as_str()),
+            text(scope.as_str()),
+            text(&publisher_org_id),
+            text(&body.publisher_key_id),
+            int(body.key_epoch),
+            tenant.as_deref().into(),
+            volume_id.as_deref().into(),
+            oci_ref.as_deref().into(),
+            text(&body.root_digest_sha384),
+            text(&body.manifest_json),
+            text(&manifest_sha384),
+            text(&body.mldsa_sig_b64),
+            text(&body.slh_sig_b64),
+            delegation_id.as_deref().into(),
+            delegation_json.as_deref().into(),
+            text(expected_enc),
+            int(caller.uid),
+            int(now),
+        ],
+    );
+
+    audit_event(
+        db,
+        &publisher_org_id,
+        caller,
+        "catalog.ddi.publish",
+        &id,
+        "allow",
+        &format!(
+            "scope={} kind={} key={} epoch={}",
+            scope.as_str(),
+            kind.as_str(),
+            body.publisher_key_id,
+            body.key_epoch
+        ),
+    );
+
+    let row = CatalogRow {
+        id,
+        slug: body.slug,
+        version: body.version,
+        kind: kind.as_str().to_owned(),
+        scope: scope.as_str().to_owned(),
+        publisher_org_id,
+        publisher_key_id: body.publisher_key_id,
+        key_epoch: body.key_epoch,
+        tenant,
+        volume_id,
+        oci_ref,
+        root_digest_sha384: body.root_digest_sha384,
+        manifest_json: body.manifest_json,
+        manifest_sha384,
+        mldsa_sig_b64: body.mldsa_sig_b64,
+        slh_sig_b64: body.slh_sig_b64,
+        delegation_id,
+        delegation_json,
+        encryption_mode: expected_enc.to_owned(),
+        created_by: caller.uid,
+        created_at: now,
+        revoked_at: None,
+    };
+    let mut reply = Reply::ok(json!({ "item": hydrate_catalog_item(&row) }));
+    reply.status = 201;
+    reply
+}
+
+pub(crate) fn revoke_catalog_ddi_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    catalog_id: &str,
+    now: u64,
+) -> Reply {
+    if is_guest_id(caller.uid) || caller.machine_credential() {
+        return Reply::error("Permission denied", 403);
+    }
+    if !valid_catalog_id(catalog_id) {
+        return Reply::error("Invalid catalog entry ID", 400);
+    }
+    let Some(row) = load_catalog_row_by_id(db, catalog_id) else {
+        return Reply::error("Catalog entry not found", 404);
+    };
+    match CatalogScope::parse(&row.scope) {
+        Some(CatalogScope::OfficialPublic) => {
+            if !can_publish_official_public(db, caller) {
+                return Reply::error(
+                    "Only root may revoke official_public catalog entries",
+                    403,
+                );
+            }
+        }
+        Some(CatalogScope::Private) => {
+            if !can_read_personal_catalog(db, caller, &row.publisher_org_id) {
+                return Reply::error("Catalog entry not found", 404);
+            }
+            if caller.forced_ro() || caller.has_narrow_resource_pin() {
+                return Reply::error("Permission denied", 403);
+            }
+            if let Some(sc) = caller.scope.as_ref()
+                && !sc.registry_push
+            {
+                return Reply::error("Permission denied", 403);
+            }
+        }
+        Some(CatalogScope::Org) => {
+            if !can_read_org_catalog(db, caller, &row.publisher_org_id) {
+                return Reply::error("Catalog entry not found", 404);
+            }
+            if caller.forced_ro() || caller.has_narrow_resource_pin() {
+                return Reply::error("Permission denied", 403);
+            }
+            if let Some(sc) = caller.scope.as_ref()
+                && !sc.registry_push
+            {
+                return Reply::error("Permission denied", 403);
+            }
+            let Some(org_view) = get_org_view_by_id(db, &row.publisher_org_id) else {
+                return Reply::error("Catalog entry not found", 404);
+            };
+            let is_owner = caller.sa_principal.is_none()
+                && member_role(db, &org_view.org.id, caller.uid) == Some(OrgRole::Owner)
+                && crate::iam::require_iam(
+                    db,
+                    &org_view.org.id,
+                    &org_view.org.slug,
+                    &org_view.org.id,
+                    caller,
+                    "org.owners.manage",
+                    false,
+                )
+                .is_ok();
+            let is_publisher_self = caller.sa_principal.is_none()
+                && row.created_by == caller.uid
+                && member_role(db, &org_view.org.id, caller.uid).is_some()
+                && crate::iam::require_iam(
+                    db,
+                    &org_view.org.id,
+                    &org_view.org.slug,
+                    &org_view.org.id,
+                    caller,
+                    "registry.push",
+                    false,
+                )
+                .is_ok();
+            if !is_owner && !is_publisher_self {
+                return Reply::error(
+                    "Only an organization owner or the publishing member may revoke this catalog entry",
+                    403,
+                );
+            }
+        }
+        None => return Reply::error("Catalog entry has unsupported scope", 403),
+    }
+
+    if row.revoked_at.is_some() {
+        return Reply::error("Catalog entry is already revoked", 409);
+    }
+    db.run(
+        "UPDATE catalog_ddis SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+        vec![int(now), text(&row.id)],
+    );
+    audit_event(
+        db,
+        &row.publisher_org_id,
+        caller,
+        "catalog.ddi.revoke",
+        &row.id,
+        "allow",
+        &format!("scope={}", row.scope),
+    );
+    Reply::ok(json!({
+        "revoked": row.id,
+        "revoked_at": now,
+    }))
+}
+
+/// Re-verify a stored `catalog_ddis` row's visibility, non-revoked status, manifest digest,
+/// authoritative key / cold-root delegation, and BOTH `ML-DSA-87` + `SLH-DSA-SHA2-256s` signatures.
+fn verify_catalog_row_for_claim(
+    db: &Db,
+    caller: &ApiCaller,
+    row: &CatalogRow,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> std::result::Result<VerifiedCatalogClaim, Reply> {
+    if !can_read_catalog_row(db, caller, row) {
+        return Err(Reply::error("Catalog entry not found", 404));
+    }
+    if row.revoked_at.is_some() {
+        return Err(Reply::error("Catalog entry has been revoked", 403));
+    }
+    let Some(scope) = CatalogScope::parse(&row.scope) else {
+        return Err(Reply::error("3rd-party public images are not permitted", 403));
+    };
+    if row.encryption_mode != scope.expected_encryption_mode() {
+        return Err(Reply::error(
+            "Catalog entry encryption_mode violates scope policy",
+            403,
+        ));
+    }
+    let actual_manifest_sha = sha384_hex(row.manifest_json.as_bytes());
+    if !ct_eq_bytes(actual_manifest_sha.as_bytes(), row.manifest_sha384.as_bytes()) {
+        return Err(Reply::error("Catalog entry manifest_sha384 mismatch", 403));
+    }
+    let manifest: CatalogDdiManifestV4 = os_image::parse(row.manifest_json.as_bytes())
+        .map_err(|_| Reply::error("Catalog entry manifest_json is invalid", 403))?;
+    let expected_publisher = if scope == CatalogScope::OfficialPublic {
+        "root"
+    } else {
+        row.publisher_org_id.as_str()
+    };
+    if manifest.schema_version != SCHEMA_VERSION_V4
+        || manifest.publisher != expected_publisher
+        || manifest.scope != row.scope
+        || manifest.kind.as_str() != row.kind
+        || manifest.slug != row.slug
+        || manifest.version != row.version
+        || manifest.publisher_key_id != row.publisher_key_id
+        || manifest.key_epoch != row.key_epoch
+        || manifest.root_digest_sha384 != row.root_digest_sha384
+        || !is_lower_hex_96(&row.root_digest_sha384)
+    {
+        return Err(Reply::error(
+            "Catalog entry metadata does not match signed manifest_json",
+            403,
+        ));
+    }
+
+    let (ml_dsa_pk, slh_dsa_pk) = match scope {
+        CatalogScope::OfficialPublic => {
+            let Some(did) = row.delegation_id.as_deref() else {
+                return Err(Reply::error(
+                    "official_public catalog entry is missing cold-root delegation_id",
+                    403,
+                ));
+            };
+            let (_, dsa_pk, slh_pk) = resolve_verified_official_delegation(
+                db,
+                pinned_trust_sha384,
+                Some(did),
+                &row.publisher_key_id,
+                row.key_epoch,
+                now,
+            )?;
+            (dsa_pk, slh_pk)
+        }
+        CatalogScope::Private | CatalogScope::Org => load_and_check_org_publisher_key(
+            db,
+            &row.publisher_org_id,
+            &row.publisher_key_id,
+            row.key_epoch,
+            false,
+        )?,
+    };
+
+    verify_catalog_dual_signatures(
+        &manifest,
+        row.manifest_json.as_bytes(),
+        &ml_dsa_pk,
+        &slh_dsa_pk,
+        &row.mldsa_sig_b64,
+        &row.slh_sig_b64,
+    )?;
+
+    let effective_image_ref = row.oci_ref.clone().unwrap_or_else(|| row.id.clone());
+    Ok(VerifiedCatalogClaim {
+        catalog_id: row.id.clone(),
+        scope,
+        root_digest_sha384: row.root_digest_sha384.clone(),
+        effective_image_ref,
+    })
+}
+
+pub(crate) fn verify_catalog_entry_for_claim(
+    db: &Db,
+    caller: &ApiCaller,
+    catalog_id: &str,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> std::result::Result<VerifiedCatalogClaim, Reply> {
+    if !valid_catalog_id(catalog_id) {
+        return Err(Reply::error("Invalid catalog_id", 400));
+    }
+    let Some(row) = load_catalog_row_by_id(db, catalog_id) else {
+        return Err(Reply::error("Catalog entry not found", 404));
+    };
+    verify_catalog_row_for_claim(db, caller, &row, pinned_trust_sha384, now)
+}
+
+/// Resolve and verify an `oci` sysroot create request by `catalog_id` and/or `image_ref`.
+pub(crate) fn resolve_and_verify_catalog_for_oci_create(
+    db: &Db,
+    caller: &ApiCaller,
+    catalog_id: Option<&str>,
+    image_ref: Option<&str>,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> std::result::Result<VerifiedCatalogClaim, Reply> {
+    if let Some(cid) = catalog_id.map(str::trim).filter(|s| !s.is_empty()) {
+        if !valid_catalog_id(cid) {
+            return Err(Reply::error("Invalid catalog_id", 400));
+        }
+        let Some(row) = load_catalog_row_by_id(db, cid) else {
+            return Err(Reply::error("Catalog entry not found", 404));
+        };
+        if !can_read_catalog_row(db, caller, &row) {
+            return Err(Reply::error("Catalog entry not found", 404));
+        }
+        if let Some(iref) = image_ref.map(str::trim).filter(|s| !s.is_empty())
+            && iref != row.id
+            && row.oci_ref.as_deref() != Some(iref)
+        {
+            return Err(Reply::error(
+                "image_ref does not match referenced catalog_id",
+                400,
+            ));
+        }
+        return verify_catalog_row_for_claim(db, caller, &row, pinned_trust_sha384, now);
+    }
+
+    let Some(iref) = image_ref.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(Reply::error(
+            "image-backed sysroot requires catalog_id or image_ref matching a verified dual-signed catalog entry",
+            400,
+        ));
+    };
+    if iref.starts_with("ddi:") {
+        return verify_catalog_entry_for_claim(db, caller, iref, pinned_trust_sha384, now);
+    }
+    if !valid_oci_ref(iref) {
+        return Err(Reply::error("Invalid image_ref", 400));
+    }
+    if !has_sqlite_table(db, "catalog_ddis") {
+        return Err(Reply::error(
+            "Unverified OCI image_ref: register a dual-signed v4 catalog entry first",
+            403,
+        ));
+    }
+    let candidates = db.rows::<CatalogRow>(
+        "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+                tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+                mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+                created_by, created_at, revoked_at \
+         FROM catalog_ddis WHERE oci_ref = ? ORDER BY created_at DESC, id ASC LIMIT 32",
+        vec![text(iref)],
+    );
+    let visible: Vec<CatalogRow> = candidates
+        .into_iter()
+        .filter(|r| can_read_catalog_row(db, caller, r))
+        .collect();
+    if visible.is_empty() {
+        return Err(Reply::error(
+            "Unverified or unauthorized OCI image_ref: register a dual-signed v4 catalog entry first",
+            403,
+        ));
+    }
+    let active: Vec<CatalogRow> = visible
+        .iter()
+        .filter(|r| r.revoked_at.is_none())
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Err(Reply::error(
+            "Catalog entry for image_ref has been revoked",
+            403,
+        ));
+    }
+    if active.len() > 1 {
+        return Err(Reply::error(
+            "Ambiguous image_ref matches multiple catalog entries; specify catalog_id",
+            409,
+        ));
+    }
+    verify_catalog_row_for_claim(db, caller, &active[0], pinned_trust_sha384, now)
+}
+
+pub(crate) fn claim_catalog_ddi_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    catalog_id: &str,
+    body: ClaimCatalogDdiReq,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> Reply {
+    if is_guest_id(caller.uid) {
+        return Reply::error("Sign in to Cloud to claim catalog DDIs", 403);
+    }
+    if !valid_slug(&body.org) {
+        return Reply::error("Invalid target organization slug", 400);
+    }
+    if !valid_slug(&body.namespace) {
+        return Reply::error("Invalid target namespace slug", 400);
+    }
+    if !valid_catalog_id(catalog_id) {
+        return Reply::error("Invalid catalog entry ID", 400);
+    }
+    let verified = match verify_catalog_entry_for_claim(
+        db,
+        caller,
+        catalog_id,
+        pinned_trust_sha384,
+        now,
+    ) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let req = CreateSysrootReq {
+        slug: body.slug,
+        display_name: body.display_name,
+        backing: SysrootBacking::Oci,
+        image_ref: Some(verified.effective_image_ref.clone()),
+        labels: body.labels,
+        bootable: body.bootable,
+    };
+    crate::tenancy::create_sysroot_with_verified_catalog_db(
+        db,
+        caller,
+        &body.org,
+        &body.namespace,
+        req,
+        Some(verified),
+    )
+}
+
+pub(crate) fn catalog_scope_for_id(db: &Db, catalog_id: &str) -> Option<String> {
+    if !has_sqlite_table(db, "catalog_ddis") {
+        return None;
+    }
+    #[derive(Deserialize)]
+    struct ScopeRow {
+        scope: String,
+    }
+    db.rows::<ScopeRow>(
+        "SELECT scope FROM catalog_ddis WHERE id = ? LIMIT 1",
+        vec![text(catalog_id)],
+    )
+    .pop()
+    .map(|r| r.scope)
+}
+
+pub(crate) fn soft_revoke_org_catalog_ddis(db: &mut Db, org_id: &str, now: u64) {
+    if !has_sqlite_table(db, "catalog_ddis") {
+        return;
+    }
+    db.run(
+        "UPDATE catalog_ddis SET revoked_at = COALESCE(revoked_at, ?) WHERE publisher_org_id = ?",
+        vec![int(now), text(org_id)],
+    );
+}
+
+/// Strictly decide whether a `StorageVolume` grant may initialize or preserve
+/// `VolumeEncryptionMode::PublicUnencrypted` (`creds.rs:1030`, `tenancy.rs:617`).
+///
+/// Grants `true` **ONLY** when:
+/// - Caller is unlocked human `root` (`uid == 0`, no service account, not a node credential).
+/// - An explicit `volume_id` is targeted (never on unscoped volume grants).
+/// - The volume is bound to a non-revoked, `root`-published `official_public` `catalog_ddis` row
+///   (`encryption_mode = 'public_unencrypted'`) — either directly via `(tenant, volume_id)` (not
+///   aliasing any private/org sysroot) or via an `oci` `sysroots` row's `catalog_id`.
+/// - That catalog entry's `cold_root_delegations` row is active (`not_before <= now < expires_at`),
+///   non-revoked, meets `cold_root_trust_state.min_delegation_revocation_seq`, is not in
+///   `revoked_delegations_json`, and matches `pinned_trust_sha384` (when provided).
+///
+/// All `private` and `org` `cowfs`/`oci` sysroots, all non-root callers, and all uncataloged
+/// volumes unconditionally receive **`false`** (mandatory Wave E ZK encryption).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn volume_allows_public_unencrypted(
+    db: &Db,
+    tenant: &str,
+    volume_id: Option<&str>,
+    sysroot_id: Option<&str>,
+    cred_uid: u32,
+    sa_principal: Option<&str>,
+    is_node: bool,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> bool {
+    if cred_uid != 0 || sa_principal.is_some() || is_node {
+        return false;
+    }
+    let Some(vol_id) = volume_id.filter(|v| !v.is_empty()) else {
+        return false;
+    };
+    if !db.user_by_id(0).is_some_and(|(_, u)| !u.locked) {
+        return false;
+    }
+    if !has_sqlite_table(db, "catalog_ddis")
+        || !has_sqlite_table(db, "cold_root_delegations")
+        || !has_sqlite_table(db, "cold_root_trust_state")
+    {
+        return false;
+    }
+    if let Some(pin) = pinned_trust_sha384
+        && !is_lower_hex_96(pin)
+    {
+        return false;
+    }
+
+    let catalog_row = if let Some(sr_id) = sysroot_id {
+        #[derive(Deserialize)]
+        struct SrCat {
+            backing: String,
+            catalog_id: Option<String>,
+        }
+        let Some(sr_cat) = db
+            .rows::<SrCat>(
+                "SELECT backing, catalog_id FROM sysroots WHERE id = ? LIMIT 1",
+                vec![text(sr_id)],
+            )
+            .pop()
+        else {
+            return false;
+        };
+        if sr_cat.backing != SysrootBacking::Oci.as_str() {
+            return false;
+        }
+        let Some(cid) = sr_cat.catalog_id.as_deref() else {
+            return false;
+        };
+        load_catalog_row_by_id(db, cid)
+    } else {
+        // Direct catalog volume publish/access: must not alias any sysroot volume.
+        if !db
+            .rows::<Value>(
+                "SELECT 1 FROM sysroots WHERE tenant = ? AND volume_id = ? LIMIT 1",
+                vec![text(tenant), text(vol_id)],
+            )
+            .is_empty()
+        {
+            return false;
+        }
+        db.rows::<CatalogRow>(
+            "SELECT id, slug, version, kind, scope, publisher_org_id, publisher_key_id, key_epoch, \
+                    tenant, volume_id, oci_ref, root_digest_sha384, manifest_json, manifest_sha384, \
+                    mldsa_sig_b64, slh_sig_b64, delegation_id, delegation_json, encryption_mode, \
+                    created_by, created_at, revoked_at \
+             FROM catalog_ddis \
+             WHERE tenant = ? AND volume_id = ? AND scope = 'official_public' AND revoked_at IS NULL \
+             LIMIT 1",
+            vec![text(tenant), text(vol_id)],
+        )
+        .pop()
+    };
+
+    let Some(cat) = catalog_row else {
+        return false;
+    };
+    if cat.scope != CatalogScope::OfficialPublic.as_str()
+        || cat.encryption_mode != ENCRYPTION_PUBLIC_UNENCRYPTED
+        || cat.publisher_org_id != OFFICIAL_PUBLISHER_ORG_ID
+        || cat.created_by != 0
+        || cat.revoked_at.is_some()
+    {
+        return false;
+    }
+    let Some(did) = cat.delegation_id.as_deref() else {
+        return false;
+    };
+    let Some(del) = db
+        .rows::<DelegationRow>(
+            "SELECT id, delegation_id, scope, publisher, publisher_key_id, key_epoch, \
+                    ml_dsa_87_pk_b64, dsa_kid_hex, slh_dsa_sha2_256s_pk_b64, slh_kid_hex, \
+                    not_before, expires_at, revocation_seq, delegation_json, trust_sha384, \
+                    created_by, created_at, revoked_at \
+             FROM cold_root_delegations WHERE delegation_id = ? LIMIT 1",
+            vec![text(did)],
+        )
+        .pop()
+    else {
+        return false;
+    };
+    if del.revoked_at.is_some()
+        || del.scope != CatalogScope::OfficialPublic.as_str()
+        || del.publisher != "root"
+        || del.publisher_key_id != cat.publisher_key_id
+        || del.key_epoch != cat.key_epoch
+        || del.not_before >= del.expires_at
+        || now < del.not_before
+        || now >= del.expires_at
+    {
+        return false;
+    }
+    let Some(state) = load_trust_state(db) else {
+        return false;
+    };
+    if !is_lower_hex_96(&state.trust_sha384)
+        || !ct_eq_bytes(state.trust_sha384.as_bytes(), del.trust_sha384.as_bytes())
+        || del.revocation_seq < state.min_delegation_revocation_seq
+    {
+        return false;
+    }
+    if let Some(pin) = pinned_trust_sha384
+        && !ct_eq_bytes(del.trust_sha384.as_bytes(), pin.as_bytes())
+    {
+        return false;
+    }
+    if state.trust_json.is_empty()
+        || !ct_eq_bytes(
+            sha384_hex(state.trust_json.as_bytes()).as_bytes(),
+            del.trust_sha384.as_bytes(),
+        )
+    {
+        return false;
+    }
+    let Ok(revoked_set) = parse_revoked_delegations_set(&state.revoked_delegations_json) else {
+        return false;
+    };
+    !revoked_set.contains(&del.delegation_id)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Route Dispatchers (pre-auth + X-OS-Expected-Uid + bounded body stream)
+// ---------------------------------------------------------------------------
+
+fn query_param(url: &Url, name: &str) -> Option<String> {
+    url.query_pairs()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn query_flag(url: &Url, name: &str) -> bool {
+    query_param(url, name).is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_top_route(
+    req: &mut Request,
+    url: &Url,
+    env: &Env,
+    state: &State,
+    segs: &[&str],
+    proc_token: Option<String>,
+    instance_id: Option<String>,
+    key: Option<String>,
+    guest: Option<String>,
+) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
+    let method = req.method();
+    match (method, segs) {
+        // GET /api/cloud/trust/delegations
+        (Method::Get, ["trust", "delegations"]) => {
+            let include_revoked = query_flag(url, "include_revoked");
+            let pin = pinned_trust_sha384_from_env(env);
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                list_delegations_db(db, &caller, pin.as_deref(), include_revoked, auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        // POST /api/cloud/trust/delegations
+        (Method::Post, ["trust", "delegations"]) => {
+            let pin = pinned_trust_sha384_from_env(env);
+            // Pre-authenticate root + active pqcSudo BEFORE reading request body.
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => require_root_with_sudo(db, &c),
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            if pin.is_none() {
+                return Ok(Some(Reply::error(
+                    "OS_IMAGE_TRUST_SHA384 is not configured; cannot register cold-root delegation",
+                    503,
+                )));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_DELEGATION_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = os_image::parse::<RegisterDelegationReq>(&raw) else {
+                return Ok(Some(Reply::error(
+                    "Invalid cold-root delegation request",
+                    400,
+                )));
+            };
+            // Re-verify live root + pqcSudo + X-OS-Expected-Uid after async body read.
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                register_delegation_db(db, &caller, body, pin.as_deref(), auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["trust", "delegations"]) => Ok(Some(Reply::error("Method not allowed", 405))),
+
+        // DELETE /api/cloud/trust/delegations/:id
+        (Method::Delete, ["trust", "delegations", del_id]) => {
+            let del_id = (*del_id).to_owned();
+            let bump_min_seq = query_flag(url, "bump_min_seq");
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                revoke_delegation_db(db, &caller, &del_id, bump_min_seq, auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["trust", "delegations", _]) => Ok(Some(Reply::error("Method not allowed", 405))),
+
+        // GET /api/cloud/catalog
+        (Method::Get, ["catalog"]) => {
+            let scope = query_param(url, "scope");
+            let kind = query_param(url, "kind");
+            let org = query_param(url, "org");
+            let include_revoked = query_flag(url, "include_revoked");
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                list_catalog_db(
+                    db,
+                    &caller,
+                    scope.as_deref(),
+                    kind.as_deref(),
+                    org.as_deref(),
+                    include_revoked,
+                )
+            })?;
+            Ok(Some(reply))
+        }
+        // POST /api/cloud/catalog
+        (Method::Post, ["catalog"]) => {
+            let pin = pinned_trust_sha384_from_env(env);
+            // Pre-authenticate caller + reject narrow pins/RO/guest BEFORE reading bounded body.
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => {
+                        if is_guest_id(c.uid)
+                            || c.machine_credential()
+                            || c.forced_ro()
+                            || c.has_narrow_resource_pin()
+                            || c.scope.as_ref().is_some_and(|s| !s.registry_push)
+                        {
+                            Err(Reply::error(
+                                "Credential scope does not permit publishing catalog artifacts",
+                                403,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_CATALOG_PUBLISH_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = os_image::parse::<PublishCatalogDdiReq>(&raw) else {
+                return Ok(Some(Reply::error("Invalid catalog publish request", 400)));
+            };
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                publish_catalog_ddi_db(db, &caller, None, body, pin.as_deref(), auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["catalog"]) => Ok(Some(Reply::error("Method not allowed", 405))),
+
+        // GET / DELETE /api/cloud/catalog/:id
+        (Method::Get, ["catalog", catalog_id]) => {
+            let catalog_id = (*catalog_id).to_owned();
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                get_catalog_db(db, &caller, &catalog_id)
+            })?;
+            Ok(Some(reply))
+        }
+        (Method::Delete, ["catalog", catalog_id]) => {
+            let catalog_id = (*catalog_id).to_owned();
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                revoke_catalog_ddi_db(db, &caller, &catalog_id, auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["catalog", _]) => Ok(Some(Reply::error("Method not allowed", 405))),
+
+        // POST /api/cloud/catalog/:id/claim
+        (Method::Post, ["catalog", catalog_id, "claim"]) => {
+            let catalog_id = (*catalog_id).to_owned();
+            let pin = pinned_trust_sha384_from_env(env);
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let cid_pre = catalog_id.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => {
+                        if is_guest_id(c.uid) || c.forced_ro() || c.pinned_sr().is_some() {
+                            Err(Reply::error("Permission denied", 403))
+                        } else if !valid_catalog_id(&cid_pre) {
+                            Err(Reply::error("Invalid catalog entry ID", 400))
+                        } else {
+                            match load_catalog_row_by_id(db, &cid_pre) {
+                                Some(row) if can_read_catalog_row(db, &c, &row) => {
+                                    if row.revoked_at.is_some() {
+                                        Err(Reply::error("Catalog entry has been revoked", 403))
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                                _ => Err(Reply::error("Catalog entry not found", 404)),
+                            }
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_CLAIM_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = os_image::parse::<ClaimCatalogDdiReq>(&raw) else {
+                return Ok(Some(Reply::error("Invalid catalog claim request", 400)));
+            };
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                claim_catalog_ddi_db(db, &caller, &catalog_id, body, pin.as_deref(), auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["catalog", _, "claim"]) => Ok(Some(Reply::error("Method not allowed", 405))),
+
+        _ => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn handle_org_route(
+    req: &mut Request,
+    url: &Url,
+    env: &Env,
+    state: &State,
+    org_slug: &str,
+    sub: &[&str],
+    proc_token: Option<String>,
+    instance_id: Option<String>,
+    key: Option<String>,
+    guest: Option<String>,
+) -> Result<Option<Reply>> {
+    let expected_uid = match auth::parse_expected_uid(req) {
+        Ok(v) => v,
+        Err(r) => return Ok(Some(r)),
+    };
+    let method = req.method();
+    let org_slug_owned = org_slug.to_owned();
+    match (method, sub) {
+        // GET /api/cloud/orgs/:org/catalog
+        (Method::Get, ["catalog"]) => {
+            let kind = query_param(url, "kind");
+            let include_revoked = query_flag(url, "include_revoked");
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                list_org_catalog_db(db, &caller, &org_slug_owned, kind.as_deref(), include_revoked)
+            })?;
+            Ok(Some(reply))
+        }
+        // POST /api/cloud/orgs/:org/catalog
+        (Method::Post, ["catalog"]) => {
+            let pin = pinned_trust_sha384_from_env(env);
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let slug_pre = org_slug_owned.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => {
+                        let Some(org_view) = get_org_view_by_slug(db, &slug_pre) else {
+                            return (Err(Reply::error("Organization not found", 404)), false);
+                        };
+                        if is_org_deleting(db, &org_view.org.id) {
+                            Err(Reply::error("Organization is being deleted", 409))
+                        } else if org_view.is_personal {
+                            if c.sa_principal.is_some()
+                                || c.machine_credential()
+                                || is_guest_id(c.uid)
+                                || c.forced_ro()
+                                || c.has_narrow_resource_pin()
+                                || org_view.owner_uid != Some(c.uid)
+                                || !c.allows_org(db, &org_view.org.id)
+                                || c.scope.as_ref().is_some_and(|s| !s.registry_push)
+                            {
+                                Err(Reply::error("Permission denied", 403))
+                            } else {
+                                Ok(())
+                            }
+                        } else {
+                            require_org_publish_iam(db, &c, &org_view.org.id, &org_view.org.slug)
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_CATALOG_PUBLISH_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = os_image::parse::<PublishCatalogDdiReq>(&raw) else {
+                return Ok(Some(Reply::error("Invalid catalog publish request", 400)));
+            };
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                publish_catalog_ddi_db(
+                    db,
+                    &caller,
+                    Some(&org_slug_owned),
+                    body,
+                    pin.as_deref(),
+                    auth::now(),
+                )
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["catalog"]) => Ok(Some(Reply::error("Method not allowed", 405))),
+        _ => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Comprehensive Unit Tests (real deterministic ML-DSA-87 + SLH-DSA-SHA2-256s)
+// ---------------------------------------------------------------------------
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::{
+        tenancy::{
+            TenantService, authorize_tenant, create_org_db, create_sysroot_db,
+            publisher_keys::{CreatePublisherKeyReq, create_publisher_key_db},
+            upsert_member_db, validate_oci_fork_source_db,
+        },
+        test_sql,
+    };
+    use abi::auth_v2::RemoteScope;
+    use os_cloud_iam::tenancy::{CreateOrgReq, UpsertMemberReq};
+    use pqc_auth::publisher_key::{PublisherKeyBundle, sign_dual_with_publisher_bundle_ctx};
+    use std::sync::OnceLock;
+
+    const NOW: u64 = 1_780_000_000;
+    const ROOT_DIGEST_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const ROOT_DIGEST_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    struct KeyFixture {
+        bundle: PublisherKeyBundle,
+        dsa_pk_b64: String,
+        dsa_kid: String,
+        slh_pk_b64: String,
+        slh_kid: String,
+    }
+
+    impl KeyFixture {
+        fn from_tag(tag: u8) -> Self {
+            let bundle = PublisherKeyBundle {
+                ml_dsa_87_seed: [tag; 32],
+                slh_dsa_sk_seed: [tag.wrapping_add(1); 32],
+                slh_dsa_sk_prf: [tag.wrapping_add(2); 32],
+                slh_dsa_pk_seed: [tag.wrapping_add(3); 32],
+            };
+            let pk = bundle.public_keys();
+            Self {
+                bundle,
+                dsa_pk_b64: URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                dsa_kid: pk.dsa_kid_hex,
+                slh_pk_b64: URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                slh_kid: pk.slh_kid_hex,
+            }
+        }
+
+        fn sign_dual(&self, domain: &str, msg: &[u8]) -> (String, String) {
+            let (ml, slh) =
+                sign_dual_with_publisher_bundle_ctx(&self.bundle, msg, domain.as_bytes())
+                    .expect("deterministic dual sign");
+            (URL_SAFE_NO_PAD.encode(&ml), URL_SAFE_NO_PAD.encode(&slh))
+        }
+    }
+
+    struct SignedFixtures {
+        cold_root: KeyFixture,
+        official_delegate: KeyFixture,
+        org_key: KeyFixture,
+        personal_key: KeyFixture,
+        trust_json: String,
+        trust_sha384: String,
+        valid_del_json: String,
+        wrong_scope_del_json: String,
+        expired_del_json: String,
+        low_seq_del_json: String,
+        official_pub_req: PublishCatalogDdiReq,
+        org_pub_req: PublishCatalogDdiReq,
+        personal_pub_req: PublishCatalogDdiReq,
+    }
+
+    fn sign_delegation(
+        cold_root: &KeyFixture,
+        d: ColdRootDelegationV4,
+    ) -> SignedColdRootDelegationV4 {
+        let dsa_pk = URL_SAFE_NO_PAD.decode(&d.ml_dsa_87_pk_b64).unwrap();
+        let slh_pk = URL_SAFE_NO_PAD.decode(&d.slh_dsa_sha2_256s_pk_b64).unwrap();
+        let msg = delegation_v4_transcript(&d, &dsa_pk, &slh_pk);
+        let (ml_sig, slh_sig) = cold_root.sign_dual(SIGNING_DOMAIN_DELEGATION_V4, &msg);
+        SignedColdRootDelegationV4 {
+            delegation: d,
+            signature: DualSignatureV4 {
+                version: SCHEMA_VERSION_V4,
+                domain: SIGNING_DOMAIN_DELEGATION_V4.to_owned(),
+                mldsa: DetachedSigV4 {
+                    format: DETACHED_FORMAT.to_owned(),
+                    version: SCHEMA_VERSION_V4,
+                    alg: ALG_ML_DSA_87.to_owned(),
+                    key: cold_root.dsa_kid.clone(),
+                    signature: ml_sig,
+                },
+                slh: DetachedSigV4 {
+                    format: DETACHED_FORMAT.to_owned(),
+                    version: SCHEMA_VERSION_V4,
+                    alg: ALG_SLH_DSA_SHA2_256S.to_owned(),
+                    key: cold_root.slh_kid.clone(),
+                    signature: slh_sig,
+                },
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sign_catalog_req(
+        key: &KeyFixture,
+        publisher: &str,
+        scope: &str,
+        kind: DdiKind,
+        slug: &str,
+        version: &str,
+        publisher_key_id: &str,
+        key_epoch: u32,
+        root_digest: &str,
+        encryption_mode: &str,
+        tenant: Option<&str>,
+        volume_id: Option<&str>,
+        oci_ref: Option<&str>,
+        delegation_id: Option<&str>,
+    ) -> PublishCatalogDdiReq {
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: SCHEMA_VERSION_V4,
+            publisher: publisher.to_owned(),
+            scope: scope.to_owned(),
+            kind,
+            slug: slug.to_owned(),
+            version: version.to_owned(),
+            publisher_key_id: publisher_key_id.to_owned(),
+            key_epoch,
+            root_digest_sha384: root_digest.to_owned(),
+            encryption_mode: Some(encryption_mode.to_owned()),
+            oci_ref: oci_ref.map(str::to_owned),
+            volume_id: volume_id.map(str::to_owned),
+            tenant: tenant.map(str::to_owned),
+            description: Some("Signed test DDI".to_owned()),
+            architecture: Some("wasm32-wasix".to_owned()),
+            size_bytes: Some(4096),
+            created_at: Some(NOW),
+        };
+        let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let transcript = catalog_ddi_v4_transcript(&manifest, manifest_json.as_bytes());
+        let (ml_sig, slh_sig) = key.sign_dual(SIGNING_DOMAIN_CATALOG_DDI_V4, &transcript);
+        PublishCatalogDdiReq {
+            publisher: publisher.to_owned(),
+            scope: scope.to_owned(),
+            kind: kind.as_str().to_owned(),
+            slug: slug.to_owned(),
+            version: version.to_owned(),
+            publisher_key_id: publisher_key_id.to_owned(),
+            key_epoch,
+            root_digest_sha384: root_digest.to_owned(),
+            manifest_json,
+            mldsa_sig_b64: ml_sig,
+            slh_sig_b64: slh_sig,
+            org: None,
+            tenant: tenant.map(str::to_owned),
+            volume_id: volume_id.map(str::to_owned),
+            oci_ref: oci_ref.map(str::to_owned),
+            delegation_id: delegation_id.map(str::to_owned),
+            encryption_mode: Some(encryption_mode.to_owned()),
+        }
+    }
+
+    fn fixtures() -> &'static SignedFixtures {
+        static CACHE: OnceLock<SignedFixtures> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            let cold_root = KeyFixture::from_tag(0x10);
+            let official_delegate = KeyFixture::from_tag(0x20);
+            let org_key = KeyFixture::from_tag(0x30);
+            let personal_key = KeyFixture::from_tag(0x40);
+
+            let mut root_mldsa_keys = BTreeMap::new();
+            root_mldsa_keys.insert(
+                cold_root.dsa_kid.clone(),
+                TrustKeyEntryWire {
+                    alg: ALG_ML_DSA_87.to_owned(),
+                    public_key: cold_root.dsa_pk_b64.clone(),
+                },
+            );
+            let mut root_slh_keys = BTreeMap::new();
+            root_slh_keys.insert(
+                cold_root.slh_kid.clone(),
+                TrustKeyEntryWire {
+                    alg: ALG_SLH_DSA_SHA2_256S.to_owned(),
+                    public_key: cold_root.slh_pk_b64.clone(),
+                },
+            );
+            let trust = TrustBundleWire {
+                format: TRUST_FORMAT.to_owned(),
+                version: SCHEMA_VERSION_V4,
+                epoch: 1,
+                min_release_seq: 1,
+                root_mldsa_keys,
+                root_slh_keys,
+                release_keys: BTreeMap::new(),
+                release_slh_keys: BTreeMap::new(),
+                revoked: BTreeSet::new(),
+                min_delegation_revocation_seq: 5,
+                revoked_delegations: BTreeSet::new(),
+                delegations: Vec::new(),
+            };
+            let trust_json = serde_json::to_string(&trust).unwrap();
+            let trust_sha384 = sha384_hex(trust_json.as_bytes());
+
+            let base_del = ColdRootDelegationV4 {
+                version: SCHEMA_VERSION_V4,
+                delegation_id: "del-official-2026-01".to_owned(),
+                scope: "official_public".to_owned(),
+                publisher: "root".to_owned(),
+                publisher_key_id: "pk:official:release".to_owned(),
+                key_epoch: 1,
+                ml_dsa_87_pk_b64: official_delegate.dsa_pk_b64.clone(),
+                dsa_kid_hex: official_delegate.dsa_kid.clone(),
+                slh_dsa_sha2_256s_pk_b64: official_delegate.slh_pk_b64.clone(),
+                slh_kid_hex: official_delegate.slh_kid.clone(),
+                not_before: NOW - 60,
+                expires_at: NOW + 3600,
+                revocation_seq: 5,
+            };
+            let valid_del = sign_delegation(&cold_root, base_del.clone());
+            let valid_del_json = serde_json::to_string(&valid_del).unwrap();
+
+            let mut wrong_scope = base_del.clone();
+            wrong_scope.delegation_id = "del-wrong-scope".to_owned();
+            wrong_scope.scope = "org".to_owned();
+            let wrong_scope_del_json = serde_json::to_string(&SignedColdRootDelegationV4 {
+                delegation: wrong_scope,
+                signature: valid_del.signature.clone(),
+            })
+            .unwrap();
+
+            let mut expired = base_del.clone();
+            expired.delegation_id = "del-expired".to_owned();
+            expired.not_before = NOW - 7200;
+            expired.expires_at = NOW - 1;
+            let expired_del_json = serde_json::to_string(&SignedColdRootDelegationV4 {
+                delegation: expired,
+                signature: valid_del.signature.clone(),
+            })
+            .unwrap();
+
+            let mut low_seq = base_del;
+            low_seq.delegation_id = "del-low-seq".to_owned();
+            low_seq.revocation_seq = 4;
+            let low_seq_del_json = serde_json::to_string(&SignedColdRootDelegationV4 {
+                delegation: low_seq,
+                signature: valid_del.signature.clone(),
+            })
+            .unwrap();
+
+            let official_pub_req = sign_catalog_req(
+                &official_delegate,
+                "root",
+                "official_public",
+                DdiKind::Rootfs,
+                "os-base",
+                "1.0.0",
+                "pk:official:release",
+                1,
+                ROOT_DIGEST_A,
+                ENCRYPTION_PUBLIC_UNENCRYPTED,
+                Some("org-personal-0"),
+                Some("vol_official_os_base_1_0_0"),
+                Some("registry.internal/official/os-base:1.0.0"),
+                Some("del-official-2026-01"),
+            );
+            let org_pub_req = sign_catalog_req(
+                &org_key,
+                "org:acme",
+                "org",
+                DdiKind::Sysext,
+                "devtools",
+                "2.1.0",
+                "pk:acme:ci",
+                1,
+                ROOT_DIGEST_B,
+                ENCRYPTION_ENCRYPTED,
+                Some("org-acme"),
+                Some("vol_acme_devtools_2_1_0"),
+                Some("registry.internal/acme/devtools:2.1.0"),
+                None,
+            );
+            let personal_pub_req = sign_catalog_req(
+                &personal_key,
+                "org:personal-501",
+                "private",
+                DdiKind::Rootfs,
+                "my-root",
+                "0.1.0",
+                "pk:personal-501:me",
+                1,
+                ROOT_DIGEST_A,
+                ENCRYPTION_ENCRYPTED,
+                Some("org-personal-501"),
+                Some("vol_alice_my_root_0_1_0"),
+                Some("registry.internal/alice/my-root:0.1.0"),
+                None,
+            );
+
+            SignedFixtures {
+                cold_root,
+                official_delegate,
+                org_key,
+                personal_key,
+                trust_json,
+                trust_sha384,
+                valid_del_json,
+                wrong_scope_del_json,
+                expired_del_json,
+                low_seq_del_json,
+                official_pub_req,
+                org_pub_req,
+                personal_pub_req,
+            }
+        })
+    }
+
+    fn caller(uid: u32, username: &str, session_key: Option<&str>) -> ApiCaller {
+        ApiCaller {
+            uid,
+            username: username.to_owned(),
+            sa_principal: None,
+            session_key: session_key.map(str::to_owned),
+            scope: None,
+            cred: None,
+        }
+    }
+
+    fn seed_root_sudo_session(db: &mut Db) -> String {
+        let (_, root_tok) = auth::issue(db, None, 0);
+        let root_sess_key = auth::token_hash(&root_tok);
+        let mut s = db.session(&root_sess_key).expect("root session");
+        s.sudo_until = auth::now() + 3600;
+        db.set_session(&root_sess_key, &s);
+        root_sess_key
+    }
+
+    fn flip_b64_byte(b64: &str) -> String {
+        let mut raw = URL_SAFE_NO_PAD.decode(b64).unwrap();
+        raw[0] ^= 0x01;
+        URL_SAFE_NO_PAD.encode(&raw)
+    }
+
+    fn setup_db() -> (Db, ApiCaller, ApiCaller, ApiCaller) {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 0, "root");
+        test_sql::user(&mut db, 501, "alice");
+        test_sql::user(&mut db, 502, "bob");
+        let root_sess_key = seed_root_sudo_session(&mut db);
+        let root = caller(0, "root", Some(&root_sess_key));
+        let alice = caller(501, "alice", None);
+        let bob = caller(502, "bob", None);
+
+        let r = create_org_db(
+            &mut db,
+            &alice,
+            CreateOrgReq {
+                slug: "acme".into(),
+                display_name: "Acme".into(),
+            },
+            Some(16),
+        );
+        assert_eq!(r.status, 201, "{:?}", r.body);
+
+        let fx = fixtures();
+        let pk_org = create_publisher_key_db(
+            &mut db,
+            &alice,
+            "acme",
+            CreatePublisherKeyReq {
+                publisher_key_id: Some("pk:acme:ci".into()),
+                slug: "ci".into(),
+                custody_mode: "offline_ci".into(),
+                ml_dsa_87_pk_b64: fx.org_key.dsa_pk_b64.clone(),
+                slh_dsa_sha2_256s_pk_b64: fx.org_key.slh_pk_b64.clone(),
+                dsa_kid_hex: Some(fx.org_key.dsa_kid.clone()),
+                slh_kid_hex: Some(fx.org_key.slh_kid.clone()),
+                key_version: Some(1),
+                wraps: Vec::new(),
+            },
+        );
+        assert_eq!(pk_org.status, 201, "org key create: {:?}", pk_org.body);
+
+        let pk_priv = create_publisher_key_db(
+            &mut db,
+            &alice,
+            "personal-501",
+            CreatePublisherKeyReq {
+                publisher_key_id: Some("pk:personal-501:me".into()),
+                slug: "me".into(),
+                custody_mode: "offline_ci".into(),
+                ml_dsa_87_pk_b64: fx.personal_key.dsa_pk_b64.clone(),
+                slh_dsa_sha2_256s_pk_b64: fx.personal_key.slh_pk_b64.clone(),
+                dsa_kid_hex: Some(fx.personal_key.dsa_kid.clone()),
+                slh_kid_hex: Some(fx.personal_key.slh_kid.clone()),
+                key_version: Some(1),
+                wraps: Vec::new(),
+            },
+        );
+        assert_eq!(pk_priv.status, 201, "personal key create: {:?}", pk_priv.body);
+
+        (db, root, alice, bob)
+    }
+
+    #[test]
+    fn official_delegation_gates_and_dual_sig_publish() {
+        let fx = fixtures();
+        let (mut db, root, alice, _bob) = setup_db();
+        let root_no_sudo = caller(0, "root", None);
+
+        // Missing OS_IMAGE_TRUST_SHA384 fails closed with 503.
+        let r_unpinned = register_delegation_db(
+            &mut db,
+            &root,
+            RegisterDelegationReq {
+                trust_json: Some(fx.trust_json.clone()),
+                delegation_json: Some(fx.valid_del_json.clone()),
+                delegation: None,
+            },
+            None,
+            NOW,
+        );
+        assert_eq!(r_unpinned.status, 503);
+
+        // Non-root gets 403; root without active pqcSudo gets 403.
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &alice,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root_no_sudo,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+
+        // Wrong OS_IMAGE_TRUST_SHA384 pin rejected BEFORE parsing JSON (403).
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some("not-even-json".into()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+
+        // Wrong scope, expired, and revocation_seq below floor delegations all rejected (403).
+        for (label, bad_del) in [
+            ("wrong_scope", &fx.wrong_scope_del_json),
+            ("expired", &fx.expired_del_json),
+            ("low_seq", &fx.low_seq_del_json),
+        ] {
+            let r = register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(bad_del.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            );
+            assert_eq!(r.status, 403, "expected 403 for {label}: {:?}", r.body);
+        }
+
+        // Not-yet-valid and expired (cryptographically valid!) delegations rejected (403).
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW - 120,
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW + 3600,
+            )
+            .status,
+            403
+        );
+
+        // Valid cold-root delegation succeeds (201), duplicate returns 409.
+        let ok_del = register_delegation_db(
+            &mut db,
+            &root,
+            RegisterDelegationReq {
+                trust_json: Some(fx.trust_json.clone()),
+                delegation_json: Some(fx.valid_del_json.clone()),
+                delegation: None,
+            },
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(ok_del.status, 201, "{:?}", ok_del.body);
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: None,
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            409
+        );
+
+        // GET /api/cloud/trust/delegations shows the active delegation to signed-in callers.
+        let list_r = list_delegations_db(&db, &alice, Some(&fx.trust_sha384), false, NOW);
+        assert_eq!(list_r.status, 200);
+        assert_eq!(list_r.body["delegations"].as_array().unwrap().len(), 1);
+        assert_eq!(list_r.body["min_delegation_revocation_seq"], json!(5));
+
+        // Non-root attempting official_public publish gets 403.
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &alice,
+                None,
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+
+        // Any 3rd-party "public" / "community" scope gets 403 even for root.
+        for bad_scope in ["public", "community", "global"] {
+            let mut req = fx.org_pub_req.clone();
+            req.scope = bad_scope.to_owned();
+            assert_eq!(
+                publish_catalog_ddi_db(
+                    &mut db,
+                    &alice,
+                    None,
+                    req.clone(),
+                    Some(&fx.trust_sha384),
+                    NOW,
+                )
+                .status,
+                403
+            );
+            assert_eq!(
+                publish_catalog_ddi_db(&mut db, &root, None, req, Some(&fx.trust_sha384), NOW)
+                    .status,
+                403
+            );
+        }
+
+        // Root official_public publish succeeds (201) with canonical un-squattable ID.
+        let pub_r = publish_catalog_ddi_db(
+            &mut db,
+            &root,
+            None,
+            fx.official_pub_req.clone(),
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(pub_r.status, 201, "{:?}", pub_r.body);
+        assert_eq!(pub_r.body["item"]["id"], json!("ddi:official_public:os-base:1.0.0"));
+        assert_eq!(pub_r.body["item"]["encryption_mode"], json!("public_unencrypted"));
+
+        // Duplicate version rejected with 409 (immutable!).
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root,
+                None,
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            409
+        );
+
+        // Non-root cannot revoke official delegation; root without sudo cannot revoke; root+sudo can.
+        assert_eq!(
+            revoke_delegation_db(&mut db, &alice, "del-official-2026-01", true, NOW).status,
+            403
+        );
+        assert_eq!(
+            revoke_delegation_db(&mut db, &root_no_sudo, "del-official-2026-01", true, NOW).status,
+            403
+        );
+        let rev_r = revoke_delegation_db(&mut db, &root, "del-official-2026-01", true, NOW);
+        assert_eq!(rev_r.status, 200);
+        assert_eq!(rev_r.body["min_delegation_revocation_seq"], json!(6));
+
+        // Re-registering the revoked delegation is permanently rejected (403).
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+
+        // Claiming the official DDI after its delegation is revoked is rejected (403).
+        let claim_after_rev = claim_catalog_ddi_db(
+            &mut db,
+            &alice,
+            "ddi:official_public:os-base:1.0.0",
+            ClaimCatalogDdiReq {
+                org: "acme".into(),
+                namespace: "default".into(),
+                slug: "base-img".into(),
+                display_name: String::new(),
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(claim_after_rev.status, 403);
+    }
+
+    #[test]
+    fn org_and_private_dual_sig_tamper_rotation_and_isolation() {
+        let fx = fixtures();
+        let (mut db, root, alice, bob) = setup_db();
+
+        // Single-sig (missing ML-DSA or missing SLH-DSA) rejected (403).
+        let mut no_ml = fx.org_pub_req.clone();
+        no_ml.mldsa_sig_b64.clear();
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), no_ml, None, NOW).status,
+            403
+        );
+        let mut no_slh = fx.org_pub_req.clone();
+        no_slh.slh_sig_b64.clear();
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), no_slh, None, NOW).status,
+            403
+        );
+
+        // Corrupted ML-DSA-87 or corrupted SLH-DSA-SHA2-256s rejected (403).
+        let mut bad_ml = fx.org_pub_req.clone();
+        bad_ml.mldsa_sig_b64 = flip_b64_byte(&bad_ml.mldsa_sig_b64);
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), bad_ml, None, NOW).status,
+            403
+        );
+        let mut bad_slh = fx.org_pub_req.clone();
+        bad_slh.slh_sig_b64 = flip_b64_byte(&bad_slh.slh_sig_b64);
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), bad_slh, None, NOW).status,
+            403
+        );
+
+        // Padded base64url signature rejected (403).
+        let mut padded_sig = fx.org_pub_req.clone();
+        padded_sig.mldsa_sig_b64.push('=');
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), padded_sig, None, NOW).status,
+            403
+        );
+
+        // Tampered (publisher, scope, root_digest_sha384, key_epoch) rejected.
+        let mut t_pub = fx.org_pub_req.clone();
+        t_pub.publisher = "org:other".into();
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), t_pub, None, NOW).status,
+            400
+        );
+        let mut t_scope = fx.org_pub_req.clone();
+        t_scope.scope = "private".into();
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), t_scope, None, NOW).status,
+            400
+        );
+        let mut t_digest = fx.org_pub_req.clone();
+        t_digest.root_digest_sha384 = ROOT_DIGEST_A.into();
+        t_digest.manifest_json = t_digest.manifest_json.replace(ROOT_DIGEST_B, ROOT_DIGEST_A);
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), t_digest, None, NOW).status,
+            403
+        );
+        let mut t_epoch = fx.org_pub_req.clone();
+        t_epoch.key_epoch = 2;
+        t_epoch.manifest_json = t_epoch
+            .manifest_json
+            .replace("\"key_epoch\":1", "\"key_epoch\":2");
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), t_epoch, None, NOW).status,
+            409
+        );
+
+        // Private/org attempting public_unencrypted rejected (403).
+        let mut t_plain = fx.org_pub_req.clone();
+        t_plain.encryption_mode = Some(ENCRYPTION_PUBLIC_UNENCRYPTED.into());
+        t_plain.manifest_json = t_plain
+            .manifest_json
+            .replace(ENCRYPTION_ENCRYPTED, ENCRYPTION_PUBLIC_UNENCRYPTED);
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), t_plain, None, NOW).status,
+            403
+        );
+
+        // Foreign user Bob and non-member root cannot publish to org:acme (403).
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &bob, Some("acme"), fx.org_pub_req.clone(), None, NOW)
+                .status,
+            403
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &root, Some("acme"), fx.org_pub_req.clone(), None, NOW)
+                .status,
+            403
+        );
+
+        // Narrow resource pin cannot publish to org catalog (403).
+        let mut pinned_alice = caller(501, "alice", None);
+        let mut sc = RemoteScope::full();
+        sc.namespace_id = Some("ns:acme:default".into());
+        pinned_alice.scope = Some(sc);
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &pinned_alice,
+                Some("acme"),
+                fx.org_pub_req.clone(),
+                None,
+                NOW,
+            )
+            .status,
+            403
+        );
+
+        // rotation_required == 1 key MUST be rejected with 409!
+        db.run(
+            "UPDATE publisher_keys SET rotation_required = 1 WHERE owner_id = 'org:acme' AND id = 'pk:acme:ci'",
+            vec![],
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), fx.org_pub_req.clone(), None, NOW)
+                .status,
+            409
+        );
+        db.run(
+            "UPDATE publisher_keys SET rotation_required = 0 WHERE owner_id = 'org:acme' AND id = 'pk:acme:ci'",
+            vec![],
+        );
+
+        // Valid org & personal dual-sig publishes succeed (201).
+        let r_org = publish_catalog_ddi_db(
+            &mut db,
+            &alice,
+            Some("acme"),
+            fx.org_pub_req.clone(),
+            None,
+            NOW,
+        );
+        assert_eq!(r_org.status, 201, "{:?}", r_org.body);
+        assert_eq!(r_org.body["item"]["id"], json!("ddi:acme:devtools:2.1.0"));
+        assert_eq!(r_org.body["item"]["encryption_mode"], json!("encrypted"));
+
+        let r_priv =
+            publish_catalog_ddi_db(&mut db, &alice, None, fx.personal_pub_req.clone(), None, NOW);
+        assert_eq!(r_priv.status, 201, "{:?}", r_priv.body);
+        assert_eq!(
+            r_priv.body["item"]["id"],
+            json!("ddi:personal-501:my-root:0.1.0")
+        );
+
+        // Cross-tenant isolation: Bob & root get 404 on GET/DELETE and empty list!
+        for outsider in [&bob, &root] {
+            assert_eq!(
+                get_catalog_db(&db, outsider, "ddi:acme:devtools:2.1.0").status,
+                404
+            );
+            assert_eq!(
+                get_catalog_db(&db, outsider, "ddi:personal-501:my-root:0.1.0").status,
+                404
+            );
+            assert_eq!(
+                revoke_catalog_ddi_db(&mut db, outsider, "ddi:acme:devtools:2.1.0", NOW).status,
+                404
+            );
+            let lst = list_catalog_db(&db, outsider, None, None, None, false);
+            assert_eq!(lst.body["items"].as_array().unwrap().len(), 0);
+            let lst_f = list_catalog_db(&db, outsider, None, None, Some("acme"), false);
+            assert_eq!(lst_f.body["items"].as_array().unwrap().len(), 0);
+        }
+
+        // Alice sees both her org and private DDIs.
+        let lst_a = list_catalog_db(&db, &alice, None, None, None, false);
+        assert_eq!(lst_a.body["items"].as_array().unwrap().len(), 2);
+
+        // Adding Bob as Viewer lets him read org:acme DDI, NOT Alice's private DDI, and NOT revoke.
+        assert_eq!(
+            upsert_member_db(
+                &mut db,
+                &alice,
+                "acme",
+                UpsertMemberReq {
+                    username: "bob".into(),
+                    role: OrgRole::Viewer,
+                },
+            )
+            .0
+            .status,
+            200
+        );
+        assert_eq!(
+            get_catalog_db(&db, &bob, "ddi:acme:devtools:2.1.0").status,
+            200
+        );
+        assert_eq!(
+            get_catalog_db(&db, &bob, "ddi:personal-501:my-root:0.1.0").status,
+            404
+        );
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &bob, "ddi:acme:devtools:2.1.0", NOW).status,
+            403
+        );
+
+        // Soft revoke by Alice succeeds; version remains permanently reserved (409 on re-publish).
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &alice, "ddi:acme:devtools:2.1.0", NOW).status,
+            200
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), fx.org_pub_req.clone(), None, NOW)
+                .status,
+            409
+        );
+    }
+
+    #[test]
+    fn oci_claim_fork_validation_and_public_unencrypted_tightening() {
+        let fx = fixtures();
+        let (mut db, root, alice, bob) = setup_db();
+
+        // Register official delegation + publish official_public, org, and private DDIs.
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root,
+                None,
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), fx.org_pub_req.clone(), None, NOW)
+                .status,
+            201
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, None, fx.personal_pub_req.clone(), None, NOW)
+                .status,
+            201
+        );
+
+        // Unsigned/unverified OCI ref rejected (403); empty ref rejected (400).
+        let unverified = create_sysroot_db(
+            &mut db,
+            &alice,
+            "acme",
+            "default",
+            CreateSysrootReq {
+                slug: "bad-oci".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Oci,
+                image_ref: Some("docker.io/random/unsigned:latest".into()),
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(unverified.status, 403);
+
+        // Foreign private/org OCI ref rejected for Bob (403, zero leak).
+        let foreign_oci = create_sysroot_db(
+            &mut db,
+            &bob,
+            "personal-502",
+            "default",
+            CreateSysrootReq {
+                slug: "steal".into(),
+                display_name: String::new(),
+                backing: SysrootBacking::Oci,
+                image_ref: Some("registry.internal/acme/devtools:2.1.0".into()),
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(foreign_oci.status, 403);
+
+        // Verified org dual-signed OCI claim via image_ref succeeds (201) with storage_class = os-cowfs-ddi-zk.
+        let org_claim = create_sysroot_db(
+            &mut db,
+            &alice,
+            "acme",
+            "default",
+            CreateSysrootReq {
+                slug: "devimg".into(),
+                display_name: "Dev Image".into(),
+                backing: SysrootBacking::Oci,
+                image_ref: Some("registry.internal/acme/devtools:2.1.0".into()),
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+        );
+        assert_eq!(org_claim.status, 201, "{:?}", org_claim.body);
+        assert_eq!(org_claim.body["sysroot"]["storage_class"], json!("os-cowfs-ddi-zk"));
+        assert_eq!(org_claim.body["sysroot"]["zk_encrypted"], json!(true));
+        assert_eq!(
+            org_claim.body["sysroot"]["catalog_id"],
+            json!("ddi:acme:devtools:2.1.0")
+        );
+        assert_eq!(
+            org_claim.body["sysroot"]["expected_root_sha384"],
+            json!(ROOT_DIGEST_B)
+        );
+
+        // Verified official_public claim by root AND by alice both succeed with storage_class = os-cowfs-ddi-public.
+        let root_off_claim = claim_catalog_ddi_db(
+            &mut db,
+            &root,
+            "ddi:official_public:os-base:1.0.0",
+            ClaimCatalogDdiReq {
+                org: "personal-0".into(),
+                namespace: "default".into(),
+                slug: "official-base".into(),
+                display_name: "Official Base".into(),
+                labels: BTreeMap::new(),
+                bootable: true,
+            },
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(root_off_claim.status, 201, "{:?}", root_off_claim.body);
+        assert_eq!(
+            root_off_claim.body["sysroot"]["storage_class"],
+            json!("os-cowfs-ddi-public")
+        );
+        assert_eq!(root_off_claim.body["sysroot"]["zk_encrypted"], json!(false));
+
+        let alice_off_claim = claim_catalog_ddi_db(
+            &mut db,
+            &alice,
+            "ddi:official_public:os-base:1.0.0",
+            ClaimCatalogDdiReq {
+                org: "acme".into(),
+                namespace: "default".into(),
+                slug: "official-base".into(),
+                display_name: String::new(),
+                labels: BTreeMap::new(),
+                bootable: true,
+            },
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(alice_off_claim.status, 201, "{:?}", alice_off_claim.body);
+        assert_eq!(
+            alice_off_claim.body["sysroot"]["storage_class"],
+            json!("os-cowfs-ddi-public")
+        );
+
+        // Create plain cowfs sysroots for both alice (org) and root (personal).
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice,
+                "acme",
+                "default",
+                CreateSysrootReq {
+                    slug: "privcow".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Cowfs,
+                    image_ref: None,
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &root,
+                "personal-0",
+                "default",
+                CreateSysrootReq {
+                    slug: "rootpriv".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Cowfs,
+                    image_ref: None,
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+            )
+            .status,
+            201
+        );
+
+        // CRITICAL `allow_public_unencrypted` tightening checks:
+        // 1. Alice's org cowfs sysroot -> FALSE!
+        let mut s = RemoteScope::full();
+        let tg_alice_cow = authorize_tenant(
+            &db,
+            501,
+            false,
+            None,
+            &mut s,
+            None,
+            Some("org-acme"),
+            true,
+            TenantService::Volume {
+                volume_id: Some("sr_acme_default_privcow"),
+            },
+        )
+        .unwrap();
+        assert!(!tg_alice_cow.allow_public_unencrypted);
+
+        // 2. Alice's org OCI sysroot -> FALSE!
+        let mut s = RemoteScope::full();
+        let tg_alice_oci = authorize_tenant(
+            &db,
+            501,
+            false,
+            None,
+            &mut s,
+            None,
+            Some("org-acme"),
+            true,
+            TenantService::Volume {
+                volume_id: Some("sr_acme_default_devimg"),
+            },
+        )
+        .unwrap();
+        assert!(!tg_alice_oci.allow_public_unencrypted);
+
+        // 3. Alice's org claim of official_public -> FALSE (non-root can never init plaintext storage!).
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-acme",
+            Some("sr_acme_default_official-base"),
+            Some("sr:acme:default:official-base"),
+            501,
+            None,
+            false,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+
+        // 4. Root's OWN private cowfs sysroot -> FALSE!
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("sr_personal-0_default_rootpriv"),
+            Some("sr:personal-0:default:rootpriv"),
+            0,
+            None,
+            false,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+
+        // 5. Root's direct official_public catalog volume with valid delegation -> TRUE!
+        assert!(volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("vol_official_os_base_1_0_0"),
+            None,
+            0,
+            None,
+            false,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+
+        // 6. Root's official_public OCI claim with valid delegation -> TRUE!
+        assert!(volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("sr_personal-0_default_official-base"),
+            Some("sr:personal-0:default:official-base"),
+            0,
+            None,
+            false,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+
+        // 7. Root's official_public volume when delegation expired -> FALSE!
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("vol_official_os_base_1_0_0"),
+            None,
+            0,
+            None,
+            false,
+            Some(&fx.trust_sha384),
+            NOW + 4000,
+        ));
+
+        // 8. Root's official_public volume with wrong pin -> FALSE!
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("vol_official_os_base_1_0_0"),
+            None,
+            0,
+            None,
+            false,
+            Some(ROOT_DIGEST_A),
+            NOW,
+        ));
+
+        // 9. Root SA or node credential -> FALSE!
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("vol_official_os_base_1_0_0"),
+            None,
+            0,
+            Some("serviceAccount:personal-0:bot"),
+            false,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("vol_official_os_base_1_0_0"),
+            None,
+            0,
+            None,
+            true,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+
+        // 10. OCI fork source validation passes while active, fails (403) once revoked!
+        let sr = crate::tenancy::get_sysroot_by_id(&db, "sr:acme:default:devimg").unwrap();
+        let fork_ok = validate_oci_fork_source_db(&db, &alice, &sr, Some(&fx.trust_sha384), NOW);
+        assert!(fork_ok.is_ok(), "fork validation failed: {:?}", fork_ok);
+        let (cid, root_sha) = fork_ok.unwrap();
+        assert_eq!(cid, "ddi:acme:devtools:2.1.0");
+        assert_eq!(root_sha, ROOT_DIGEST_B);
+
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &alice, "ddi:acme:devtools:2.1.0", NOW).status,
+            200
+        );
+        let fork_rev = validate_oci_fork_source_db(&db, &alice, &sr, Some(&fx.trust_sha384), NOW);
+        assert_eq!(fork_rev.unwrap_err().status, 403);
+
+        // Revoking the official catalog entry also drops allow_public_unencrypted to FALSE!
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &root, "ddi:official_public:os-base:1.0.0", NOW).status,
+            200
+        );
+        assert!(!volume_allows_public_unencrypted(
+            &db,
+            "org-personal-0",
+            Some("vol_official_os_base_1_0_0"),
+            None,
+            0,
+            None,
+            false,
+            Some(&fx.trust_sha384),
+            NOW,
+        ));
+    }
+
+    #[test]
+    fn canonical_id_squatting_blocked() {
+        // `_` is rejected by `valid_slug`, so no user org can squat `ddi:official_public:*`.
+        assert!(!valid_slug(OFFICIAL_ID_SEGMENT));
+        assert!(valid_catalog_id("ddi:official_public:os-base:1.0.0"));
+        assert!(valid_catalog_id("ddi:acme:devtools:2.1.0-rc.1+build7"));
+        assert!(!valid_catalog_id("ddi:official_public:../escape:1.0.0"));
+        assert!(!valid_catalog_id("ddi:acme:devtools:.."));
+        assert!(!valid_catalog_id("ddi:acme:devtools:.hidden"));
+        assert!(!valid_catalog_id("ddi:acme:devtools:1.0:extra"));
+        assert!(!valid_catalog_id("pk:acme:devtools:1.0"));
+    }
+
+    #[test]
+    fn transcript_layouts_match_frozen_contract_byte_for_byte() {
+        let fx = fixtures();
+        let manifest: CatalogDdiManifestV4 =
+            serde_json::from_str(&fx.org_pub_req.manifest_json).unwrap();
+        let got = catalog_ddi_v4_transcript(&manifest, fx.org_pub_req.manifest_json.as_bytes());
+        let expected_digest = Sha384::digest(fx.org_pub_req.manifest_json.as_bytes());
+        let expected = pqc_common::encode_fields(&[
+            b"os.catalog.ddi.v4",
+            b"4",
+            b"org:acme",
+            b"org",
+            b"sysext",
+            b"devtools",
+            b"2.1.0",
+            b"pk:acme:ci",
+            &1u32.to_be_bytes(),
+            ROOT_DIGEST_B.as_bytes(),
+            expected_digest.as_slice(),
+        ]);
+        assert_eq!(got, expected);
+
+        let signed: SignedColdRootDelegationV4 =
+            serde_json::from_str(&fx.valid_del_json).unwrap();
+        let d = &signed.delegation;
+        let dsa_pk = URL_SAFE_NO_PAD.decode(&d.ml_dsa_87_pk_b64).unwrap();
+        let slh_pk = URL_SAFE_NO_PAD.decode(&d.slh_dsa_sha2_256s_pk_b64).unwrap();
+        assert_eq!(dsa_pk.len(), 2592);
+        assert_eq!(slh_pk.len(), 64);
+        let got_del = delegation_v4_transcript(d, &dsa_pk, &slh_pk);
+        let expected_del = pqc_common::encode_fields(&[
+            b"os.delegation.v4",
+            b"4",
+            d.delegation_id.as_bytes(),
+            b"official_public",
+            b"root",
+            d.publisher_key_id.as_bytes(),
+            &d.key_epoch.to_be_bytes(),
+            d.dsa_kid_hex.as_bytes(),
+            d.slh_kid_hex.as_bytes(),
+            &d.not_before.to_be_bytes(),
+            &d.expires_at.to_be_bytes(),
+            &d.revocation_seq.to_be_bytes(),
+            &dsa_pk,
+            &slh_pk,
+        ]);
+        assert_eq!(got_del, expected_del);
+        // Verify real cold_root signature field matches expected key IDs.
+        assert_eq!(signed.signature.mldsa.key, fx.cold_root.dsa_kid);
+        assert_eq!(signed.signature.slh.key, fx.cold_root.slh_kid);
+        assert_eq!(d.dsa_kid_hex, fx.official_delegate.dsa_kid);
+        assert_eq!(d.slh_kid_hex, fx.official_delegate.slh_kid);
+    }
+
+    #[test]
+    fn phase2_hygiene_strict_json_corrupted_delegation_and_revoked_pubkeys() {
+        let fx = fixtures();
+        let (mut db, root, alice, _bob) = setup_db();
+
+        // Corrupted ML-DSA-87 and SLH-DSA-SHA2-256s cold-root signatures on delegation rejected (403).
+        let parsed_del: SignedColdRootDelegationV4 =
+            serde_json::from_str(&fx.valid_del_json).unwrap();
+        let mut bad_ml_del = parsed_del.clone();
+        bad_ml_del.signature.mldsa.signature = flip_b64_byte(&bad_ml_del.signature.mldsa.signature);
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: None,
+                    delegation: Some(bad_ml_del),
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+        let mut bad_slh_del = parsed_del.clone();
+        bad_slh_del.signature.slh.signature = flip_b64_byte(&bad_slh_del.signature.slh.signature);
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: None,
+                    delegation: Some(bad_slh_del),
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+
+        // Unknown fields rejected on request/manifest/delegation structs (`deny_unknown_fields`).
+        assert!(os_image::parse::<ClaimCatalogDdiReq>(
+            br#"{"org":"acme","namespace":"default","slug":"x","extra":1}"#
+        )
+        .is_err());
+        assert!(os_image::parse::<RegisterDelegationReq>(br#"{"unknown":true}"#).is_err());
+        let dup_manifest = format!(
+            "{{\"schema_version\":4,\"schema_version\":4,{}}}",
+            fx.org_pub_req
+                .manifest_json
+                .trim_start_matches("{\"schema_version\":4,")
+        );
+        let mut dup_req = fx.org_pub_req.clone();
+        dup_req.manifest_json = dup_manifest;
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), dup_req, None, NOW).status,
+            400
+        );
+
+        // official_public rejected on org-scoped route; org mismatch rejected (400).
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root,
+                Some("acme"),
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+        let mut mismatch_org = fx.org_pub_req.clone();
+        mismatch_org.org = Some("other".into());
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), mismatch_org, None, NOW).status,
+            400
+        );
+
+        // Cross-tenant volume spoofing rejected (403).
+        let mut spoof_tenant = fx.org_pub_req.clone();
+        spoof_tenant.tenant = Some("org-victim".into());
+        spoof_tenant.manifest_json = spoof_tenant
+            .manifest_json
+            .replace("org-acme", "org-victim");
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), spoof_tenant, None, NOW).status,
+            403
+        );
+
+        // Org-pinned root process token cannot publish official_public; unpinned token with
+        // registry_push can publish official_public once delegation is registered.
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            201
+        );
+        let mut root_org_pinned = caller(0, "root", None);
+        let mut sc_pin = RemoteScope::full();
+        sc_pin.org_id = Some("org:personal-0".into());
+        root_org_pinned.scope = Some(sc_pin);
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root_org_pinned,
+                None,
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+        let mut root_no_push = caller(0, "root", None);
+        let mut sc_nopush = RemoteScope::full();
+        sc_nopush.registry_push = false;
+        root_no_push.scope = Some(sc_nopush);
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root_no_push,
+                None,
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+        let mut root_tok = caller(0, "root", None);
+        root_tok.scope = Some(RemoteScope::full());
+        assert_eq!(
+            publish_catalog_ddi_db(
+                &mut db,
+                &root_tok,
+                None,
+                fx.official_pub_req.clone(),
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            201
+        );
+
+        // Revoking an org's publisher key blocks claiming previously published org DDIs (403).
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &alice, Some("acme"), fx.org_pub_req.clone(), None, NOW)
+                .status,
+            201
+        );
+        db.run(
+            "UPDATE publisher_keys SET status = 'revoked', revoked_at = ? WHERE owner_id = 'org:acme' AND id = 'pk:acme:ci'",
+            vec![int(NOW)],
+        );
+        let claim_rev_key = claim_catalog_ddi_db(
+            &mut db,
+            &alice,
+            "ddi:acme:devtools:2.1.0",
+            ClaimCatalogDdiReq {
+                org: "acme".into(),
+                namespace: "default".into(),
+                slug: "after-rev".into(),
+                display_name: String::new(),
+                labels: BTreeMap::new(),
+                bootable: false,
+            },
+            None,
+            NOW,
+        );
+        assert_eq!(claim_rev_key.status, 403);
+
+        // Single-pass decode_cloud_path_segments handles percent-encoded canonical catalog IDs
+        // and rejects traversal / `%2f` / `%00` / `%5c`.
+        let segs = crate::tenancy::decode_cloud_path_segments(
+            "/api/cloud/catalog/ddi%3Aofficial_public%3Aos-base%3A1.0.0/claim",
+        )
+        .unwrap();
+        assert_eq!(
+            segs,
+            vec!["catalog", "ddi:official_public:os-base:1.0.0", "claim"]
+        );
+        assert!(
+            crate::tenancy::decode_cloud_path_segments("/api/cloud/catalog/ddi%2Fescape").is_err()
+        );
+        assert!(crate::tenancy::decode_cloud_path_segments("/api/cloud/catalog/..").is_err());
+
+        // Org deletion soft-revokes all org catalog_ddis rows.
+        soft_revoke_org_catalog_ddis(&mut db, "org:acme", NOW + 10);
+        let item = get_catalog_db(&db, &alice, "ddi:acme:devtools:2.1.0");
+        assert_eq!(item.status, 200);
+        assert_eq!(item.body["item"]["revoked"], json!(true));
+    }
+}
