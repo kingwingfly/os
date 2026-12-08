@@ -727,15 +727,11 @@ pub(crate) async fn original_mount_attachment(
     )))
 }
 
-/// Keep the Stage 1 anchors and covered mountpoints pinned until every fallible operation
-/// INTEGRATION SEAM (`R5-H17`, `#1211`): once `p3-r6-vfs-cli` lands
-/// `CowFsVolumeDevice::from_mounted_subvol(fs, subvol)`, replace this body with:
-/// `CowFsVolumeDevice::from_mounted_subvol(fs, subvol)`
 pub(crate) fn cowfs_volume_device_for_subvol<H: HeadStore + 'static, P: PackStore + 'static>(
     fs: Rc<CowFs<H, P>>,
-    _subvol: &str,
+    subvol: &str,
 ) -> CowFsVolumeDevice<H, P> {
-    CowFsVolumeDevice::from_mounted(fs)
+    CowFsVolumeDevice::from_mounted_subvol(fs, subvol)
 }
 
 /// Unwind ONLY exact boot-created `(dst, mount_id)` mounts in reverse order using

@@ -3186,9 +3186,6 @@ pub async fn validate_and_apply_boot_bind_mount(
     Ok(())
 }
 
-/// INTEGRATION SEAM (`R5-H13`, `#1211`): once `p3-r6-vfs-cli` lands `Vfs::mount_returning_id`,
-/// replace this body with:
-/// `vfs.mount_returning_id(pid, source, target, fstype, flags, data).await`
 async fn mount_returning_id_seam(
     vfs: &Vfs,
     pid: u32,
@@ -3198,19 +3195,8 @@ async fn mount_returning_id_seam(
     flags: u64,
     data: Option<&str>,
 ) -> vfs::Result<vfs::MountId> {
-    vfs.mount(pid, source, target, fstype, flags, data).await?;
-    match vfs
-        .resolve_open(
-            pid,
-            StartAnchor::Root,
-            target,
-            abi::O_PATH | abi::O_NOFOLLOW,
-        )
-        .await?
-    {
-        vfs::WalkResult::Found { pin, .. } => Ok(pin.id()),
-        _ => Err(Errno::ENOENT),
-    }
+    vfs.mount_returning_id(pid, source, target, fstype, flags, data)
+        .await
 }
 
 /// Same as [`validate_and_apply_boot_bind_mount`], additionally returning the resolved destination
