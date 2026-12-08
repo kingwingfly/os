@@ -1054,6 +1054,15 @@ pub(crate) fn dispatch(
                     vec![text(&repo), text(&digest), text(kind), text(ref_digest)],
                 );
             }
+            crate::storage_do::pin_referrer_for_existing_claims_db(
+                db,
+                &repo,
+                &digest,
+                subject_digest.as_deref(),
+                artifact_type.as_deref(),
+                &refs,
+                now,
+            );
             if let Some(tag_name) = tag {
                 db.run(
                     "INSERT OR REPLACE INTO registry_tags(repo, tag, digest, updated_at) VALUES(?,?,?,?)",
@@ -1116,6 +1125,9 @@ pub(crate) fn dispatch(
                 return Ok(RegistryReply::Done);
             }
             oci_sha256_from_hex(&reference)?;
+            if crate::storage_do::is_oci_manifest_pinned(db, &repo, &reference) {
+                return Err(Errno::EBUSY);
+            }
             let deleted = number(
                 db,
                 "DELETE FROM registry_manifests WHERE repo=? AND digest=? RETURNING 1 n",

@@ -117,7 +117,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     RETIRED_ORG_SLUGS_TABLE,
     "CREATE TABLE IF NOT EXISTS namespaces(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE INDEX IF NOT EXISTS namespaces_org ON namespaces(org_id)",
-    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, catalog_id TEXT, expected_root_sha384 TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
+    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, catalog_id TEXT, expected_root_sha384 TEXT, oci_pin_verified INTEGER NOT NULL DEFAULT 0, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
     "CREATE INDEX IF NOT EXISTS sysroots_org ON sysroots(org_id, namespace_id)",
     "CREATE TABLE IF NOT EXISTS org_members(org_id TEXT NOT NULL, uid INTEGER NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(org_id, uid))",
     "CREATE INDEX IF NOT EXISTS org_members_uid ON org_members(uid)",
@@ -164,6 +164,10 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         (
             "expected_root_sha384",
             "ALTER TABLE sysroots ADD COLUMN expected_root_sha384 TEXT",
+        ),
+        (
+            "oci_pin_verified",
+            "ALTER TABLE sysroots ADD COLUMN oci_pin_verified INTEGER NOT NULL DEFAULT 0",
         ),
     ] {
         if !cols.iter().any(|c| c.name == column) {
@@ -615,6 +619,16 @@ pub(crate) fn authorize_tenant_at(
         }
         let sr = match volume {
             Some(id) => get_sysroot_by_volume(db, &org.id, id).ok()?,
+            None if matches!(service, TenantService::Registry) => scope
+                .sysroot_id
+                .as_deref()
+                .and_then(|id| get_sysroot_by_id(db, id))
+                .filter(|s| {
+                    s.org_id == org.id
+                        && s.backing == SysrootBacking::Oci
+                        && s.tenant.is_none()
+                        && s.volume_id.is_none()
+                }),
             None => None,
         };
         if let Some(sr) = sr.as_ref() {
@@ -717,15 +731,34 @@ pub(crate) fn authorize_tenant_at(
                 admin = !is_node && check("cluster.admin").allowed;
             }
             TenantService::Registry => {
+                // Phase 3 R4 H4: A registry credential explicitly pinned to a digest-only OCI
+                // sysroot claim is strictly read-only and narrowed to that claim's single repo.
+                if let Some(claim_sr) = sr.as_ref() {
+                    let (_, claim_repo, _) = claim_sr
+                        .image_ref
+                        .as_deref()
+                        .and_then(catalog::split_digest_pinned_oci_ref)?;
+                    if !scope.allows_registry(&claim_repo, false) {
+                        return None;
+                    }
+                    scope.registry_repos = vec![claim_repo];
+                    scope.registry_push = false;
+                    force_ro = true;
+                }
                 scope.registry_pull &= check("registry.pull").allowed;
-                // Phase 3 R3 H2: Re-verify active catalog/delegation/pin/visibility state for
-                // digest-only OCI sysroot claims matched by `scope.registry_repos`.
+                // Phase 3 R4 H4: Re-verify active catalog/delegation/pin/visibility state here
+                // only when the credential targets a specific digest-only OCI sysroot claim
+                // (`scope.sysroot_id`); unpinned credentials are filtered strictly per target
+                // manifest digest / claim holder at read time so one revoked claim never blocks
+                // healthy sibling claims, ordinary pulls, or unrelated repositories.
                 if scope.registry_pull
                     && !catalog::verify_registry_pull_digest_claims_active(
                         db,
                         &org.id,
                         scope,
                         None,
+                        None,
+                        &[],
                         cred_uid,
                         is_node,
                         sa_principal,
@@ -3069,6 +3102,22 @@ impl ApiCaller {
     pub(crate) fn forced_ro(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.sysroot_ro)
     }
+    /// Phase 3 R4 H5: True when `volume_id` is forced read-only by `sysroot_ro`, `volumes_ro`, or
+    /// per-volume `ro_volume_ids`.
+    pub(crate) fn volume_forced_ro(&self, volume_id: &str) -> bool {
+        self.scope
+            .as_ref()
+            .is_some_and(|s| s.sysroot_ro || s.is_volume_read_only(volume_id))
+    }
+    /// Phase 3 R4 H5: True when mutating or deleting `sr` is forbidden because `sysroot_ro` is
+    /// set or `sr`'s `volume_id` is read-only under `scope.volumes_ro` / `scope.ro_volume_ids`.
+    pub(crate) fn sysroot_forced_ro(&self, sr: &SysrootRecord) -> bool {
+        self.forced_ro()
+            || sr
+                .volume_id
+                .as_deref()
+                .is_some_and(|v| self.volume_forced_ro(v))
+    }
     /// True when the credential is restricted to a narrower sub-org resource (namespace, sysroot,
     /// or explicit volume list) and therefore must NOT execute org-wide account/membership mutations.
     pub(crate) fn has_narrow_resource_pin(&self) -> bool {
@@ -3895,6 +3944,7 @@ pub(crate) fn prepare_org_delete_db(
     if !caller.allows_org(db, &org_view.org.id)
         || caller.forced_ro()
         || caller.has_narrow_resource_pin()
+        || caller.scope.as_ref().is_some_and(|s| s.volumes_ro)
     {
         return Err(Reply::error("Permission denied", 403));
     }
@@ -4809,6 +4859,96 @@ fn err_catalog_root_digest_mismatch(msg: &str) -> Reply {
     }
 }
 
+/// Phase 3 R4 B1: Fail closed on unbacked encrypted (`private`/`org`) digest-only OCI registry
+/// claims until Wave E encrypted OCI snapshot key wrapping is supported.
+fn err_encrypted_registry_only_claim_unsupported() -> Reply {
+    Reply {
+        status: 409,
+        body: json!({
+            "error": "encrypted_registry_only_claim_unsupported",
+            "message": "Encrypted private/org catalog entries require a materialized same-tenant volume; digest-only registry OCI claims are supported only for official_public (public_unencrypted) images",
+        }),
+        cookie: None,
+        commit: false,
+    }
+}
+
+/// Phase 3 R4 H5: Authorize and begin sysroot deletion, blocking targets whose `volume_id` is
+/// read-only under `scope.volumes_ro` or `scope.ro_volume_ids` (not only `sysroot_ro`).
+pub(crate) fn prepare_sysroot_delete_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    ns_slug: &str,
+    sr_slug: &str,
+) -> Reply {
+    let Some(org) = get_org_by_slug(db, org_slug) else {
+        return Reply::error("Organization not found", 404);
+    };
+    if !caller.allows_org(db, &org.id) || caller.forced_ro() {
+        return Reply::error("Permission denied", 403);
+    }
+    let Some(ns) = get_namespace(db, &org.id, ns_slug) else {
+        return Reply::error("Namespace not found", 404);
+    };
+    if caller.pinned_ns().is_some_and(|p| p != ns.id) {
+        return Reply::error("Permission denied", 403);
+    }
+    let id = sysroot_id_for(&org.slug, &ns.slug, sr_slug);
+    let Some(sr) = lookup_sysroot(db, &id, true) else {
+        return Reply::error("Sysroot not found", 404);
+    };
+    if !caller.includes_sysroot(&sr) || caller.sysroot_forced_ro(&sr) {
+        return Reply::error("Permission denied", 403);
+    }
+    if sr.id == DEFAULT_SYSROOT_ID {
+        return Reply::error("Cannot delete the seeded default cloud sysroot", 409);
+    }
+    let actor = format!(
+        "{}:{}",
+        caller.sa_principal.as_deref().unwrap_or("user"),
+        caller.uid
+    );
+    let retry = !db
+        .rows::<ConfigVal>(
+            "SELECT generation v FROM sysroots WHERE id=? AND state='deleting' AND delete_actor=?",
+            vec![text(&sr.id), text(&actor)],
+        )
+        .is_empty();
+    let del_eval = crate::iam::check_permission_actor(
+        db,
+        &org.id,
+        &org.slug,
+        &sr.id,
+        Some("sysroot"),
+        Some(sr.backing.as_str()),
+        caller,
+        "sysroot.roots.delete",
+    );
+    let creator_allowed = del_eval.effect != IamEffect::Deny
+        && sr.created_by == caller.uid
+        && crate::iam::require_iam(
+            db,
+            &org.id,
+            &org.slug,
+            &sr.id,
+            caller,
+            "sysroot.roots.create",
+            false,
+        )
+        .is_ok();
+    if !del_eval.allowed
+        && !creator_allowed
+        && !(retry && del_eval.effect != IamEffect::Deny)
+    {
+        return Reply::error(&format!("Permission denied: {}", del_eval.reason), 403);
+    }
+    match begin_sysroot_delete(db, &sr, &actor) {
+        Ok(plan) => Reply::ok(json!(plan)),
+        Err(r) => r,
+    }
+}
+
 fn ct_eq_str(a: &str, b: &str) -> bool {
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -5027,6 +5167,9 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
                 }
                 #[cfg(all(test, unix))]
                 OciClaimBacking::MaterializedDigestOci { image_ref } => {
+                    if !vc.is_public_unencrypted_artifact {
+                        return err_encrypted_registry_only_claim_unsupported();
+                    }
                     let Some((canonical_ref, _)) = catalog::parse_digest_pinned_oci_ref(&image_ref)
                     else {
                         return err_catalog_backing_not_materialized(
@@ -5078,6 +5221,12 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
             403,
         );
     }
+    if volume_id
+        .as_deref()
+        .is_some_and(|v| caller.volume_forced_ro(v))
+    {
+        return Reply::error("Permission denied", 403);
+    }
     if sysroot_generation(db, &sr_id).is_some() {
         return Reply::error("Sysroot already exists in this namespace", 409);
     }
@@ -5120,9 +5269,14 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
             );
         }
     }
+    let oci_pin_verified = if body.backing == SysrootBacking::Oci && volume_id.is_none() {
+        1u64
+    } else {
+        0u64
+    };
     db.run(
-        "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation, catalog_id, expected_root_sha384) \
-         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?)",
+        "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
+         VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, lower(hex(randomblob(16))), ?, ?, ?)",
         vec![
             text(&sr_id),
             text(&org.id),
@@ -5139,6 +5293,7 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
             int(now),
             catalog_id_col.as_deref().into(),
             expected_root_col.as_deref().into(),
+            int(oci_pin_verified),
         ],
     );
     let record = SysrootRecord {
@@ -5270,7 +5425,7 @@ fn finish_digest_oci_claim(
 ) -> Option<SysrootRecord> {
     let updated = !db
         .rows::<ConfigVal>(
-            "UPDATE sysroots SET state='ready' WHERE id=? AND fork_op=? AND generation=? \
+            "UPDATE sysroots SET state='ready', oci_pin_verified=1 WHERE id=? AND fork_op=? AND generation=? \
              AND state='creating' RETURNING id AS v",
             vec![text(id), text(op), text(generation)],
         )
@@ -5553,6 +5708,9 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         false,
                     );
                 }
+                if caller.volume_forced_ro(&target_vol) {
+                    return (Err(Reply::error("Permission denied", 403)), false);
+                }
                 if sysroot_generation(db, &sr_id).is_some() {
                     return (
                         Err(Reply::error("Sysroot already exists in this namespace", 409)),
@@ -5651,12 +5809,16 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                 );
             }
 
-            // No same-tenant volume: allow digest-pinned OCI registry backing if present.
+            // No same-tenant volume: allow digest-pinned OCI registry backing ONLY for verified
+            // `official_public` (`public_unencrypted`) catalog artifacts (Phase 3 R4 B1).
             if let Some((canonical_ref, repo, digest_hex)) = verified
                 .source_oci_ref
                 .as_deref()
                 .and_then(catalog::split_digest_pinned_oci_ref)
             {
+                if !verified.is_public_unencrypted_artifact {
+                    return (Err(err_encrypted_registry_only_claim_unsupported()), false);
+                }
                 if caller.scope.as_ref().is_some_and(|scope| {
                     !scope_matches_resource(scope, &org.id, Some(&ns.id), Some(&sr_id), None)
                 }) {
@@ -5749,7 +5911,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         actor,
                         catalog_id: verified.catalog_id,
                         expected_root_sha384: verified.root_digest_sha384,
-                        allow_public_unencrypted: verified.allow_public_unencrypted,
+                        allow_public_unencrypted: verified.is_public_unencrypted_artifact,
                     }),
                     true,
                 );
@@ -5888,7 +6050,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         ),
                     );
                 }
-                if allow_public_unencrypted && !verified.allow_public_unencrypted {
+                if allow_public_unencrypted && !verified.is_public_unencrypted_artifact {
                     return abort(
                         db,
                         Reply::error(
@@ -7514,7 +7676,7 @@ pub async fn handle(
                 let Some(mut sr) = get_sysroot_by_slug(db, &ns.id, &sr_slug) else {
                     return Reply::error("Sysroot not found", 404);
                 };
-                if !caller.includes_sysroot(&sr) {
+                if !caller.includes_sysroot(&sr) || caller.sysroot_forced_ro(&sr) {
                     return Reply::error("Permission denied", 403);
                 }
                 if let Err(r) = crate::identity::check_org_sso_policy(
@@ -7576,66 +7738,7 @@ pub async fn handle(
                     Ok(None) => return Reply::error("Sign in to Cloud first", 401),
                     Err(r) => return r,
                 };
-                let Some(org) = get_org_by_slug(db, &org_slug) else {
-                    return Reply::error("Organization not found", 404);
-                };
-                if !caller.allows_org(db, &org.id) || caller.forced_ro() {
-                    return Reply::error("Permission denied", 403);
-                }
-                let Some(ns) = get_namespace(db, &org.id, &ns_slug) else {
-                    return Reply::error("Namespace not found", 404);
-                };
-                if caller.pinned_ns().is_some_and(|p| p != ns.id) {
-                    return Reply::error("Permission denied", 403);
-                }
-                let id = sysroot_id_for(&org.slug, &ns.slug, &sr_slug);
-                let Some(sr) = lookup_sysroot(db, &id, true) else {
-                    return Reply::error("Sysroot not found", 404);
-                };
-                if !caller.includes_sysroot(&sr) {
-                    return Reply::error("Permission denied", 403);
-                }
-                if sr.id == DEFAULT_SYSROOT_ID {
-                    return Reply::error("Cannot delete the seeded default cloud sysroot", 409);
-                }
-                let actor = format!(
-                    "{}:{}",
-                    caller.sa_principal.as_deref().unwrap_or("user"),
-                    caller.uid
-                );
-                let retry = !db.rows::<ConfigVal>("SELECT generation v FROM sysroots WHERE id=? AND state='deleting' AND delete_actor=?", vec![text(&sr.id),text(&actor)]).is_empty();
-                let del_eval = crate::iam::check_permission_actor(
-                    db,
-                    &org.id,
-                    &org.slug,
-                    &sr.id,
-                    Some("sysroot"),
-                    Some(sr.backing.as_str()),
-                    &caller,
-                    "sysroot.roots.delete",
-                );
-                let creator_allowed = del_eval.effect != IamEffect::Deny
-                    && sr.created_by == caller.uid
-                    && crate::iam::require_iam(
-                        db,
-                        &org.id,
-                        &org.slug,
-                        &sr.id,
-                        &caller,
-                        "sysroot.roots.create",
-                        false,
-                    )
-                    .is_ok();
-                if !del_eval.allowed
-                    && !creator_allowed
-                    && !(retry && del_eval.effect != IamEffect::Deny)
-                {
-                    return Reply::error(&format!("Permission denied: {}", del_eval.reason), 403);
-                }
-                match begin_sysroot_delete(db, &sr, &actor) {
-                    Ok(plan) => Reply::ok(json!(plan)),
-                    Err(r) => r,
-                }
+                prepare_sysroot_delete_db(db, &caller, &org_slug, &ns_slug, &sr_slug)
             })?;
             if prepared.status != 200 {
                 return Ok(prepared);
@@ -7833,6 +7936,7 @@ pub async fn handle(
                     let tenant = org_tenant_name(&org.slug);
                     let target = cowfs_volume_id_for(&org.slug, &target_ns.slug, &target_slug);
                     if caller.pinned_ns().is_some_and(|p| p != src_ns.id)
+                        || caller.volume_forced_ro(&target)
                         || caller.scope.as_ref().is_some_and(|s| {
                             !scope_matches_resource(
                                 s,
@@ -10176,8 +10280,9 @@ mod security_tests {
                 oci_unmat.body["error"],
                 json!("catalog_backing_not_materialized")
             );
-            // Materialized digest-pinned OCI claim succeeds (201) with NO empty volume_id.
-            let oci_ok = create_sysroot_with_catalog_and_backing_db(
+            // Phase 3 R4 B1: Encrypted (`org`) digest-only OCI claims without a materialized
+            // volume MUST fail closed with 409 `encrypted_registry_only_claim_unsupported`.
+            let oci_enc_dig = create_sysroot_with_catalog_and_backing_db(
                 &mut db,
                 &bob,
                 "team-a",
@@ -10197,14 +10302,12 @@ mod security_tests {
                     image_ref: pinned_ref.clone(),
                 },
             );
-            assert_eq!(oci_ok.status, 201, "{:?}", oci_ok.body);
-            assert_eq!(oci_ok.body["sysroot"]["storage_class"], json!("os-cowfs-ddi-zk"));
-            assert_eq!(oci_ok.body["sysroot"]["zk_encrypted"], json!(true));
-            assert_eq!(oci_ok.body["sysroot"]["catalog_id"], json!("ddi:team-a:os:1.0.0"));
-            assert_eq!(oci_ok.body["sysroot"]["expected_root_sha384"], json!(root_sha));
-            assert!(oci_ok.body["sysroot"]["volume_id"].is_null());
-            assert!(oci_ok.body["sysroot"]["tenant"].is_null());
-            assert_eq!(oci_ok.body["sysroot"]["image_ref"], json!(pinned_ref));
+            assert_eq!(oci_enc_dig.status, 409, "{:?}", oci_enc_dig.body);
+            assert_eq!(
+                oci_enc_dig.body["error"],
+                json!("encrypted_registry_only_claim_unsupported")
+            );
+            let _ = root_sha;
         }
         let cow_res = create_sysroot_db(
             &mut db,
@@ -11554,14 +11657,49 @@ mod security_tests {
         }
 
         // `ro_volume_ids` alone counts as a narrow resource pin.
-        let ro_only_caller = ApiCaller {
-            scope: Some(RemoteScope {
-                volumes: true,
-                ro_volume_ids: vec!["sr_h13org_default_esp".into()],
-                ..Default::default()
-            }),
-            ..caller
+        let scoped_caller = |scope: RemoteScope| ApiCaller {
+            uid: 603,
+            username: "h13user".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(scope),
+            cred: None,
         };
+        let ro_only_caller = scoped_caller(RemoteScope {
+            volumes: true,
+            ro_volume_ids: vec!["sr_h13org_default_esp".into()],
+            ..Default::default()
+        });
         assert!(ro_only_caller.has_narrow_resource_pin());
+
+        // Phase 3 R4 H5: Mixed-scope credential with ESP in `ro_volume_ids` (and `sysroot_ro = false`)
+        // MUST be blocked with 403 from deleting or mutating the ESP sysroot, while the writable
+        // sibling `root` sysroot remains deletable.
+        let mixed_caller = scoped_caller(base_scope.clone());
+        let esp_sr = get_sysroot_by_id(&db, "sr:h13org:default:esp").unwrap();
+        let root_sr = get_sysroot_by_id(&db, "sr:h13org:default:root").unwrap();
+        assert!(mixed_caller.sysroot_forced_ro(&esp_sr));
+        assert!(!mixed_caller.sysroot_forced_ro(&root_sr));
+        assert_eq!(
+            prepare_sysroot_delete_db(&mut db, &mixed_caller, "h13org", "default", "esp").status,
+            403,
+            "DELETE of sysroot pinned in ro_volume_ids must return 403"
+        );
+        // `volumes_ro = true` also blocks deleting any volume-backed sysroot.
+        let vols_ro_caller = scoped_caller(RemoteScope {
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec!["sr_h13org_default_root".into()],
+            ..Default::default()
+        });
+        assert_eq!(
+            prepare_sysroot_delete_db(&mut db, &vols_ro_caller, "h13org", "default", "root").status,
+            403
+        );
+        // Sibling writable `root` volume is still deletable by the mixed-scope credential.
+        assert_eq!(
+            prepare_sysroot_delete_db(&mut db, &mixed_caller, "h13org", "default", "root").status,
+            200
+        );
     }
 }

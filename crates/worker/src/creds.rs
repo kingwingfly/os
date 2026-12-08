@@ -840,6 +840,8 @@ pub async fn internal(
                             &tg.tenant,
                             &scope,
                             None,
+                            None,
+                            &[],
                             cred.uid,
                             cred.is_node(),
                             sa_p.as_deref(),
@@ -914,27 +916,69 @@ pub async fn internal(
                 push: bool,
                 #[serde(default)]
                 from_repo: Option<String>,
+                #[serde(default)]
+                digest: Option<String>,
+                #[serde(default)]
+                claim_sysroot_ids: Vec<String>,
+                #[serde(default)]
+                backfill_mode: Option<String>,
+                #[serde(default)]
+                mark_pinned: Vec<(String, String)>,
             }
             let Ok(asked) = req.json::<BearerAsked>().await else {
                 return Ok(Some(Reply::error("Invalid bearer verify request", 400)));
             };
             let pinned_trust_sha384 = crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
-            transact(state, move |db| {
-                (
-                    verify_registry_bearer_db_with_pin(
+            match asked.backfill_mode.as_deref() {
+                Some("list") => transact(state, move |db| {
+                    let claims =
+                        crate::tenancy::catalog::list_unpinned_digest_claims_for_tenant(
+                            db,
+                            &asked.tenant,
+                        );
+                    (Reply::ok(json!({ "backfill": claims })), false)
+                })?,
+                Some("mark_pinned") => transact(state, move |db| {
+                    crate::tenancy::catalog::mark_digest_claims_pinned_for_tenant(
                         db,
-                        asked.uid,
                         &asked.tenant,
-                        asked.ns.as_deref(),
-                        asked.cred_hash.as_deref(),
-                        asked.repo.as_deref(),
-                        asked.push,
-                        asked.from_repo.as_deref(),
-                        pinned_trust_sha384.as_deref(),
-                    ),
-                    false,
-                )
-            })?
+                        &asked.mark_pinned,
+                    );
+                    (Reply::ok(json!({ "ok": true })), true)
+                })?,
+                Some("check_digest") => transact(state, move |db| {
+                    (
+                        check_registry_bearer_digest_db_with_pin(
+                            db,
+                            asked.uid,
+                            &asked.tenant,
+                            asked.ns.as_deref(),
+                            asked.cred_hash.as_deref(),
+                            asked.repo.as_deref(),
+                            asked.digest.as_deref(),
+                            &asked.claim_sysroot_ids,
+                            pinned_trust_sha384.as_deref(),
+                        ),
+                        false,
+                    )
+                })?,
+                _ => transact(state, move |db| {
+                    (
+                        verify_registry_bearer_db_with_pin(
+                            db,
+                            asked.uid,
+                            &asked.tenant,
+                            asked.ns.as_deref(),
+                            asked.cred_hash.as_deref(),
+                            asked.repo.as_deref(),
+                            asked.push,
+                            asked.from_repo.as_deref(),
+                            pinned_trust_sha384.as_deref(),
+                        ),
+                        false,
+                    )
+                })?,
+            }
         }
         "/internal/service-auth/verify-volume" => {
             let expected_uid = match parse_expected_uid_header(
@@ -3009,6 +3053,8 @@ pub(crate) fn verify_registry_basic_db_with_pin(
                 &tg.tenant,
                 &scope,
                 None,
+                None,
+                &[],
                 u.id,
                 false,
                 None,
@@ -3083,6 +3129,8 @@ pub(crate) fn verify_registry_basic_db_with_pin(
                 &tg.tenant,
                 &scope,
                 None,
+                None,
+                &[],
                 cred.uid,
                 false,
                 sa_principal.as_deref(),
@@ -3196,6 +3244,8 @@ pub(crate) fn verify_registry_bearer_db_with_pin(
                     &tg.tenant,
                     &scope,
                     repo,
+                    None,
+                    &[],
                     u.id,
                     false,
                     None,
@@ -3213,6 +3263,8 @@ pub(crate) fn verify_registry_bearer_db_with_pin(
                         &tg.tenant,
                         &scope,
                         Some(src_repo),
+                        None,
+                        &[],
                         u.id,
                         false,
                         None,
@@ -3291,6 +3343,8 @@ pub(crate) fn verify_registry_bearer_db_with_pin(
                     &tg.tenant,
                     &scope,
                     repo,
+                    None,
+                    &[],
                     cred.uid,
                     cred.is_node(),
                     sa_p.as_deref(),
@@ -3308,6 +3362,8 @@ pub(crate) fn verify_registry_bearer_db_with_pin(
                         &tg.tenant,
                         &scope,
                         Some(src_repo),
+                        None,
+                        &[],
                         cred.uid,
                         cred.is_node(),
                         sa_p.as_deref(),
@@ -3336,6 +3392,132 @@ pub(crate) fn verify_registry_bearer_db_with_pin(
                 caller_keys: Vec::new(),
                 allow_public_unencrypted: false,
             }))
+        }
+        _ => Reply::error("unauthorized", 401),
+    }
+}
+
+/// Phase 3 R4 H4 + H3: Digest- and claim-holder-scoped live check for `StorageVolume` registry
+/// pull reads (`backfill_mode = "check_digest"`), returning `{ allowed, backfill }`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_registry_bearer_digest_db_with_pin(
+    db: &Db,
+    uid: u32,
+    tenant: &str,
+    ns: Option<&str>,
+    cred_hash: Option<&str>,
+    repo: Option<&str>,
+    digest: Option<&str>,
+    claim_sysroot_ids: &[String],
+    pinned_trust_sha384: Option<&str>,
+) -> Reply {
+    let now = auth::now();
+    match (ns, cred_hash) {
+        (Some("pat"), Some(pat_hash)) => {
+            let Some(pat) = db.pat_by_hash(pat_hash) else {
+                return Reply::error("unauthorized", 401);
+            };
+            if pat.revoked || pat.expires_at.is_some_and(|e| e <= now) || pat.uid != uid {
+                return Reply::error("unauthorized", 401);
+            }
+            let Some((_, u)) = db.user_by_id(uid) else {
+                return Reply::error("unauthorized", 401);
+            };
+            if u.locked
+                || (u.id == 0 && crate::tenancy::break_glass_disabled(db))
+                || os_core::permissions::is_guest_id(u.id)
+            {
+                return Reply::error("unauthorized", 401);
+            }
+            let Ok(mut scope) = serde_json::from_str::<RemoteScope>(&pat.scope_json) else {
+                return Reply::error("unauthorized", 401);
+            };
+            let Some(tg) = crate::tenancy::authorize_tenant(
+                db,
+                u.id,
+                false,
+                None,
+                &mut scope,
+                None,
+                Some(tenant),
+                false,
+                crate::tenancy::TenantService::Registry,
+            ) else {
+                return Reply::error("denied", 403);
+            };
+            let allowed_repo = repo.map_or(scope.registry_pull, |r| scope.allows_registry(r, false));
+            if !allowed_repo {
+                return Reply::error("denied", 403);
+            }
+            let (allowed, backfill) =
+                crate::tenancy::catalog::check_registry_pull_digest_claims_for_tenant_with_backfill(
+                    db,
+                    &tg.tenant,
+                    &scope,
+                    repo,
+                    digest,
+                    claim_sysroot_ids,
+                    u.id,
+                    false,
+                    None,
+                    None,
+                    pinned_trust_sha384,
+                    now,
+                );
+            Reply::ok(json!({ "allowed": allowed, "backfill": backfill }))
+        }
+        (Some(ns), Some(cred_hash)) => {
+            if !cred_ns_alive(db, ns, now) {
+                return Reply::error("unauthorized", 401);
+            }
+            let Some(cred) = db.credential_of(cred_hash, ns) else {
+                return Reply::error("unauthorized", 401);
+            };
+            if (cred.ns.starts_with("node.") && !cred.is_node())
+                || cred.uid != uid
+                || cred.job().is_some()
+                || cred.instance_id().is_none()
+                || os_core::permissions::is_guest_id(cred.uid)
+            {
+                return Reply::error("unauthorized", 401);
+            }
+            let Some(mut scope) = cred.scope() else {
+                return Reply::error("unauthorized", 401);
+            };
+            let sa_p = cred.sa_principal();
+            let Some(tg) = crate::tenancy::authorize_tenant(
+                db,
+                cred.uid,
+                cred.is_node(),
+                sa_p.as_deref(),
+                &mut scope,
+                cred.ns.strip_prefix("session."),
+                Some(tenant),
+                false,
+                crate::tenancy::TenantService::Registry,
+            ) else {
+                return Reply::error("denied", 403);
+            };
+            let allowed_repo = repo.map_or(scope.registry_pull, |r| scope.allows_registry(r, false));
+            if !allowed_repo {
+                return Reply::error("denied", 403);
+            }
+            let (allowed, backfill) =
+                crate::tenancy::catalog::check_registry_pull_digest_claims_for_tenant_with_backfill(
+                    db,
+                    &tg.tenant,
+                    &scope,
+                    repo,
+                    digest,
+                    claim_sysroot_ids,
+                    cred.uid,
+                    cred.is_node(),
+                    sa_p.as_deref(),
+                    cred.ns.strip_prefix("session."),
+                    pinned_trust_sha384,
+                    now,
+                );
+            Reply::ok(json!({ "allowed": allowed, "backfill": backfill }))
         }
         _ => Reply::error("unauthorized", 401),
     }
