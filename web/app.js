@@ -126,16 +126,21 @@ async function flushPendingCloudSignOut() {
     revStatus = await kernelCall('flush_pending_cloud_revocations');
   } catch { /* retry later when online */ }
   if (pendingCloudLogout) {
-    try {
-      const headers = Number.isInteger(pendingCloudLogoutUid) && pendingCloudLogoutUid >= 0
-        ? { 'X-OS-Expected-Uid': String(pendingCloudLogoutUid) }
-        : {};
-      const res = await fetch('/api/cloud-auth/logout', { method: 'POST', headers });
-      if (res.ok || res.status === 409) {
-        pendingCloudLogout = false;
-        pendingCloudLogoutUid = null;
-      }
-    } catch { /* stay pending until acknowledged */ }
+    if (!Number.isInteger(pendingCloudLogoutUid) || pendingCloudLogoutUid < 0) {
+      pendingCloudLogout = false;
+      pendingCloudLogoutUid = null;
+    } else {
+      try {
+        const res = await fetch('/api/cloud-auth/logout', {
+          method: 'POST',
+          headers: { 'X-OS-Expected-Uid': String(pendingCloudLogoutUid) },
+        });
+        if (res.ok || res.status === 409) {
+          pendingCloudLogout = false;
+          pendingCloudLogoutUid = null;
+        }
+      } catch { /* stay pending until acknowledged */ }
+    }
   }
   return {
     ...(revStatus ?? {}),
@@ -1140,14 +1145,17 @@ async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = 
   const expectedUid = (beforeStatus?.signed_in && Number.isInteger(beforeStatus?.cloud_uid) && beforeStatus.cloud_uid >= 0)
     ? beforeStatus.cloud_uid
     : null;
-  let allowRemote = await canRunRemote();
+  // R6 M4: Require a captured `expectedUid` before issuing or queuing ambient-cookie remote
+  // logout / unlock-share deletion so a detached kernel or failed status lookup can never clear
+  // another account's browser session.
+  let allowRemote = expectedUid !== null && await canRunRemote();
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
   const lockRes = await pqcWipeVaultOnLogout({
     origin: location.origin,
     kernelPort: kernelPort(),
     clearServerShare: allowRemote,
-    shouldClearServerShare: () => canRunRemote(),
+    shouldClearServerShare: () => (expectedUid !== null ? canRunRemote() : false),
     expectedUid,
   }).catch(err => ({
     workerErased: false,
@@ -1158,15 +1166,17 @@ async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = 
   // `POST /api/cloud-auth/logout`.
   allowRemote = allowRemote && await canRunRemote();
   const status = await cloudSignOutKernel();
-  allowRemote = allowRemote && await canRunRemote(
-    Number.isInteger(status?.cloud_session_gen) ? status.cloud_session_gen : null,
-  );
-  if (allowRemote) {
+  allowRemote = allowRemote
+    && Number.isInteger(status?.cloud_session_gen)
+    && await canRunRemote(status.cloud_session_gen);
+  if (allowRemote && expectedUid !== null) {
     pendingCloudLogout = true;
     pendingCloudLogoutUid = expectedUid;
     try {
-      const headers = expectedUid !== null ? { 'X-OS-Expected-Uid': String(expectedUid) } : {};
-      const res = await fetch('/api/cloud-auth/logout', { method: 'POST', headers });
+      const res = await fetch('/api/cloud-auth/logout', {
+        method: 'POST',
+        headers: { 'X-OS-Expected-Uid': String(expectedUid) },
+      });
       if (res.ok || res.status === 409) {
         pendingCloudLogout = false;
         pendingCloudLogoutUid = null;

@@ -329,6 +329,7 @@ pub async fn handle(
                         crate::fds::fixed_digest_close_plan(
                             db,
                             sid,
+                            &acting.process.cred,
                             fd_num,
                             acting.owner().as_deref(),
                             ro,

@@ -2736,7 +2736,12 @@ function redactAccountPortalResponse(portal, response) {
   ) {
     return response;
   }
-  const requireSameGen = !accountActionRequiresCloudAccess(portal.action);
+  // R6 M5: Only `cloud_sign_in` and `cloud_register` legitimately advance `cloudSessionGen`
+  // themselves; `vault_action` and all other account actions must match the generation that
+  // produced the response so a same-seat account switch cannot leak prior cloud context.
+  const isSignInOrRegister = portal.action?.action === 'cloud_sign_in'
+    || portal.action?.action === 'cloud_register';
+  const requireSameGen = !isSignInOrRegister;
   const liveBinding = livePortalCloudAccess(portal, { requireSameSessionGen: false });
   const liveCloud = livePortalCloudAccess(portal, { requireSameSessionGen: requireSameGen });
   if (!portal.cloudAccess || !liveCloud) {
@@ -3992,12 +3997,32 @@ async function guiRequest(type, args) {
       vaultHost.revokePortalVaultGrant(portal.vaultGrantToken);
       portal.vaultGrantToken = null;
     }
-    // R5 H8→M & L3: Retain `portal` until `enqueueSeat` actually admits the event so any backoff
-    // retry re-evaluates live `binding.cloudAccess` + cloud-session generation and strips remote
-    // fields (including `keyless`) immediately before `kernel.gui_host_event`.
+    // R5 H8→M / R6 M6 & L3: Retain `portal` until `enqueueSeat` actually admits the event so any
+    // backoff retry re-evaluates live `binding.cloudAccess` + cloud-session generation and strips
+    // remote fields immediately before `kernel.gui_host_event`. If the portal became stale during
+    // backoff while its compositor surface is still alive, deliver a sanitized cancellation so the
+    // compositor's outstanding request slot never stays stranded (`EBUSY`).
+    let deliveredCanceled = false;
     try {
       await guiInput(() => {
-        if (!currentPortal(portal)) throw { errno: 'ECANCELED' };
+        if (!currentPortal(portal)) {
+          let surfaceAlive = false;
+          try {
+            const b = bindingFor(portal.surface);
+            surfaceAlive = Boolean(b && b.pid === portal.pid && b.endpoint === portal.endpoint);
+          } catch {
+            surfaceAlive = false;
+          }
+          if (!surfaceAlive) throw { errno: 'ECANCELED' };
+          deliveredCanceled = true;
+          const sessionChanged = Boolean(portal.session && portal.session !== guiSession());
+          return {
+            op: 'portal_result',
+            request_id,
+            surface_id,
+            response: canceledPortalResponse(portal.kind, sessionChanged),
+          };
+        }
         return {
           op: 'portal_result',
           request_id,
@@ -4005,6 +4030,9 @@ async function guiRequest(type, args) {
           response: redactAccountPortalResponse(portal, response),
         };
       });
+      if (deliveredCanceled) {
+        throw { errno: 'ECANCELED' };
+      }
       if (
         portal.kind === 'account'
         && portal.action?.action === 'create_sa_key'
@@ -4841,6 +4869,10 @@ async function dispatch(message, host, tab, internal = false) {
       }
       // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5),
       // EXCEPT when invoked for a remote BroadcastChannel invalidation (Codex New High 1: no feedback loop).
+      // R6 H3 (#1081): Advance `portalCloudMint` once on completion and stamp `selfSignOutGen` to
+      // that exact post-`invalidate()` generation only if no concurrent sign-in/switch occurred
+      // during `executeKernelCloudSignOut(...)`.
+      let invalidated = false;
       try {
         const res = await executeKernelCloudSignOut({
           args,
@@ -4849,9 +4881,20 @@ async function dispatch(message, host, tab, internal = false) {
           driveCloudOnlineTarget,
           cloudSignOut: async () => JSON.parse(await kernel.cloud_sign_out()),
         });
-        return { ...(res && typeof res === 'object' ? res : {}), cloud_session_gen: signOutSessionGen };
+        const unchanged = portalCloudMint.getSessionGen() === signOutSessionGen;
+        const postGen = portalCloudMint.invalidate();
+        invalidated = true;
+        if (unchanged) {
+          for (const p of eligibleSignOutPortals) {
+            p.selfSignOutGen = postGen;
+          }
+        }
+        return {
+          ...(res && typeof res === 'object' ? res : {}),
+          cloud_session_gen: unchanged ? postGen : null,
+        };
       } finally {
-        portalCloudMint.invalidate();
+        if (!invalidated) portalCloudMint.invalidate();
       }
     }
     case 'revoke_cloud_tokens_only': {

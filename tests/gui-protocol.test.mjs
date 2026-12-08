@@ -1604,7 +1604,7 @@ test('Phase 2 (#133) Round-4 behavioral regressions: B1 vault grants, H3 hold(),
   assert.ok(bridgeSrc.includes('if (signedIn && liveCloudOk)'), 'H8/R4-H9: status must gate ambient-cookie fetches on live cloudAccess');
   assert.ok(bridgeSrc.includes('checkRemoteLogout: checkLiveCloudAccess'), 'H8/R4-H9: cloud_sign_out must pass live cloudAccess recheck');
   assert.ok(appSrc.includes('clearServerShare: allowRemote'), 'R4-H8: local-only sign-out must skip server unlock-share DELETE');
-  assert.ok(appSrc.includes('if (allowRemote)'), 'H8/R4-H9: cloudSignOut must skip POST /api/cloud-auth/logout when allowRemote is false');
+  assert.ok(appSrc.includes('if (allowRemote && expectedUid !== null)'), 'H8/R4-H9/R6-M4: cloudSignOut must gate POST /api/cloud-auth/logout on allowRemote and captured expectedUid');
   assert.ok(clientSrc.includes("if (type === 'gui_portal_cloud_access')"), 'R4-H9: client.js must expose concurrent gui_portal_cloud_access RPC');
   assert.ok(clientSrc.includes('(!portal.cloudAccess || !liveCloud)'), 'R4-H9: gui_portal_result must redact using live post-await cloudAccess');
   const localFilesSrc = await readFile(new URL('../web/local-files.js', import.meta.url), 'utf8');
@@ -1716,16 +1716,35 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
     assert.equal(wipeFetches[0].method, 'DELETE');
     assert.equal(new Headers(wipeFetches[0].headers).get('X-OS-Expected-Uid'), '1007');
 
-    // R5 H6 / H8->M / L3 wiring checks across app.js & client.js.
+    // R5 H6 / R6 H3 / M4 / M5 / M6 / L3 wiring & coalescer sessionGen checks.
+    const { createPortalCloudMintCoalescer } = await import('../web/kernel/vault-host.js');
+    const coalescer = createPortalCloudMintCoalescer({ mintFn: async () => ({ ok: true }) });
+    // Normal sign-out transition: initial invalidate (G -> G+1), unchanged check, single final
+    // invalidate (G+1 -> G+2) returned to caller matches live `getSessionGen()` (no off-by-one!).
+    coalescer.invalidate();
+    const signOutGen = coalescer.getSessionGen();
+    const unchanged = coalescer.getSessionGen() === signOutGen;
+    assert.equal(unchanged, true);
+    const postGen = coalescer.invalidate();
+    assert.equal(postGen, coalescer.getSessionGen(), 'R6 H3: returned postGen must match live sessionGen');
+    // Concurrent sign-in mid-teardown invalidates `unchanged` so POST /api/cloud-auth/logout is skipped.
+    coalescer.invalidate();
+    const genStart = coalescer.getSessionGen();
+    coalescer.invalidate(); // simulates concurrent cloud_sign_in during executeKernelCloudSignOut
+    assert.equal(coalescer.getSessionGen() === genStart, false);
+
     const [appSrc, clientSrc] = await Promise.all([
       readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
       readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
     ]);
-    assert.ok(appSrc.includes('shouldClearServerShare: () => canRunRemote()'));
+    assert.ok(appSrc.includes('shouldClearServerShare: () => (expectedUid !== null ? canRunRemote() : false)'));
     assert.ok(appSrc.includes('pendingCloudLogoutUid'));
     assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(expectedUid)"));
     assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(pendingCloudLogoutUid)"));
     assert.ok(clientSrc.includes('portal.selfSignOutGen === expectedSessionGen'));
+    assert.ok(clientSrc.includes('if (!invalidated) portalCloudMint.invalidate();'), 'R6 H3: single invalidate on normal sign-out return');
+    assert.ok(clientSrc.includes('const isSignInOrRegister ='), 'R6 M5: vault_action must enforce cloudSessionGen check');
+    assert.ok(clientSrc.includes('canceledPortalResponse(portal.kind, sessionChanged)'), 'R6 M6: stale portal during guiInput backoff must deliver sanitized cancel');
     assert.ok(clientSrc.includes('response: redactAccountPortalResponse(portal, response)'));
     assert.ok(clientSrc.includes('keyless: _kl'));
   } finally {

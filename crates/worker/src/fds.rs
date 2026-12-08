@@ -258,13 +258,51 @@ pub fn yours(db: &Db, sid: &str, fd: u32, caller: Option<&str>) -> Result<()> {
     }
 }
 
-/// A descriptor retains its opener's identity.
+/// A descriptor retains its opener's identity on the primary DO (preserving `sudo` browser
+/// uploads whose subsequent `PUT /api/pwrite` arrives with the non-sudo session cookie).
 fn acting(found: &crate::db::Fd) -> Result<Identity> {
     found
         .cred
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .ok_or(Errno::EBADF.into())
+}
+
+/// R6 H1 (R5 H2): On secondary `cloudfs` DOs (where local `sudo` never applies), constrain the
+/// opener's saved descriptor identity by the live primary-revalidated caller `live`, so revoking
+/// `posix_root`, enabling `root_squash`, or removing an org group immediately takes effect on
+/// already-open job/process descriptors during `pwrite`, `written`, and `close` without ever
+/// escalating a non-root descriptor mid-flight.
+fn effective_acting(db: &Db, found: &crate::db::Fd, live: &Identity) -> Result<Identity> {
+    let opened = acting(found)?;
+    if db.meta("sysroot_id").is_none() {
+        return Ok(opened);
+    }
+    let id = if opened.id != 0 && live.id == 0 {
+        opened.id
+    } else {
+        live.id
+    };
+    let group = if opened.group != 0 && live.group == 0 {
+        opened.group
+    } else {
+        live.group
+    };
+    let groups = if opened.id == 0 {
+        live.groups
+            .iter()
+            .copied()
+            .filter(|&g| id == 0 || g != 0)
+            .collect()
+    } else {
+        opened
+            .groups
+            .iter()
+            .copied()
+            .filter(|g| live.groups.contains(g))
+            .collect()
+    };
+    Ok(Identity { id, group, groups })
 }
 
 /// The descriptor `fd` of `sid`, and the file it still reads or writes. A process's own
@@ -427,7 +465,28 @@ fn open(
             match opening {
                 Opening::Existing { path, node } => (path, node),
                 // O_CREAT for reading makes an empty file, as on Linux.
+                // R6 M2: Enforce declared `size` / `sha256` / `version` constraints against the
+                // empty 0-byte file BEFORE creating the node.
                 Opening::New { path, mut node } => {
+                    validate_sha384_hex(sha256.as_deref())?;
+                    if version.is_some() {
+                        return Err(Errno::ESTALE.into());
+                    }
+                    if size.is_some_and(|s| s != 0) {
+                        return Err(Error::because(
+                            Errno::EIO,
+                            "created read-only open does not match expected size",
+                        ));
+                    }
+                    if sha256
+                        .as_deref()
+                        .is_some_and(|h| !h.eq_ignore_ascii_case(&os_image::digest(b"")))
+                    {
+                        return Err(Error::because(
+                            Errno::EIO,
+                            "created read-only open does not match expected SHA-384",
+                        ));
+                    }
                     node.file = Some(db.empty(cred.id, &path));
                     db.set_node(&path, &node);
                     (path, node)
@@ -728,6 +787,7 @@ pub struct VerifiedFixedDigest {
 pub fn fixed_digest_close_plan(
     db: &mut Db,
     sid: &str,
+    who: &Identity,
     fd: u32,
     caller: Option<&str>,
     read_only: bool,
@@ -746,7 +806,7 @@ pub fn fixed_digest_close_plan(
         return None;
     }
     let expected_sha = file.sha256.clone()?;
-    let actor = acting(&found).ok()?;
+    let actor = effective_acting(db, &found, who).ok()?;
     writable(db, &actor, &file).ok()?;
     let count = file.chunk_count();
     let mut rows = db.chunks(&file.id);
@@ -809,7 +869,7 @@ fn close_with_access(
 fn close_inner(
     db: &mut Db,
     sid: &str,
-    _who: &Identity,
+    who: &Identity,
     fd: u32,
     caller: Option<&str>,
     read_only: bool,
@@ -837,7 +897,7 @@ fn close_inner(
     }
     // Resolve the close result while the descriptor still pins its immutable content.
     // Releasing an unlinked file's last descriptor may collect that content immediately.
-    let closed = closing(db, &acting(&found)?, &found, read_only, verified);
+    let closed = closing(db, &effective_acting(db, &found, who)?, &found, read_only, verified);
     release(db, sid, fd);
     // A new file removed while it was written goes with its last descriptor, as an unlinked
     // file does on Linux. Under a read-only grant (H2), skip mutating/dropping file rows.
@@ -1326,7 +1386,7 @@ fn most(file: &File) -> u64 {
 pub fn pwrite(
     db: &mut Db,
     sid: &str,
-    _who: &Identity,
+    who: &Identity,
     fd: u32,
     index: u64,
     length: u64,
@@ -1348,7 +1408,7 @@ pub fn pwrite(
         .file
         .clone()
         .ok_or_else(|| Error::because(Errno::EBADF, ELSEWHERE))?;
-    let who = &acting(&found)?;
+    let who = &effective_acting(db, &found, who)?;
     let file = unfinished(db, &file)?;
     if file.sequential() {
         if index != file.chunk_count() || !file.size.is_multiple_of(file.chunk_size) {
@@ -1389,7 +1449,7 @@ pub fn pwrite(
 pub fn written(
     db: &mut Db,
     sid: &str,
-    _who: &Identity,
+    who: &Identity,
     fd: u32,
     index: u64,
     key: &str,
@@ -1408,12 +1468,15 @@ pub fn written(
     if !scoped_chunk_of(db, key, &file, index) || !found.writes() {
         return refused(db, Errno::EINVAL.into());
     }
-    let who = &acting(&found)?;
+    let who = match effective_acting(db, &found, who) {
+        Ok(id) => id,
+        Err(error) => return refused(db, error),
+    };
     let file = match unfinished(db, &file) {
         Ok(file) => file,
         Err(error) => return refused(db, error),
     };
-    if let Err(error) = writable(db, who, &file) {
+    if let Err(error) = writable(db, &who, &file) {
         return refused(db, error);
     }
     let now = auth::now();
@@ -2093,7 +2156,7 @@ mod chunk_scope_tests {
             .unwrap()
             .unwrap();
         written(&mut db, sid, &proc.cred, o1.fd, 0, &k0, None, chunk_sz, None).unwrap();
-        assert!(fixed_digest_close_plan(&mut db, sid, o1.fd, None, false).is_none());
+        assert!(fixed_digest_close_plan(&mut db, sid, &proc.cred, o1.fd, None, false).is_none());
         assert_eq!(
             close_with_verified_digest(&mut db, sid, &proc.cred, o1.fd, None, false, None)
                 .unwrap_err()
@@ -2108,7 +2171,8 @@ mod chunk_scope_tests {
             .unwrap();
         written(&mut db, sid, &proc.cred, o2.fd, 1, &k1, None, 12, None).unwrap();
 
-        let plan = fixed_digest_close_plan(&mut db, sid, o2.fd, None, false).expect("plan ready");
+        let plan =
+            fixed_digest_close_plan(&mut db, sid, &proc.cred, o2.fd, None, false).expect("plan ready");
         assert_eq!(plan.file_id, fid);
         assert_eq!(plan.expected_size, total_size);
         assert_eq!(
@@ -2116,7 +2180,7 @@ mod chunk_scope_tests {
             vec![(0, k0.clone(), chunk_sz), (1, k1.clone(), 12)]
         );
         // Read-only grant yields None.
-        assert!(fixed_digest_close_plan(&mut db, sid, o2.fd, None, true).is_none());
+        assert!(fixed_digest_close_plan(&mut db, sid, &proc.cred, o2.fd, None, true).is_none());
 
         // Closing WITHOUT R2 verification proof fails closed (EIO) and does NOT mark complete.
         assert_eq!(
@@ -2240,5 +2304,219 @@ mod chunk_scope_tests {
         assert_eq!(done.size, total_size);
         assert!(db.file(&rep_ok_fid).unwrap().complete());
         assert_eq!(db.node("/live.bin").unwrap().file.as_deref(), Some(rep_ok_fid.as_str()));
+    }
+
+    #[test]
+    fn r7_h1_m2_secondary_open_fd_uses_live_who_and_rdonly_creat_checks_constraints() {
+        let mut db = Db::test_authority();
+        db.set_meta("sysroot_id", "sr:acme:prod:shared");
+        db.set_meta("sysroot_generation", "abcdef0123456789abcdef0123456789");
+        db.set_node("/", &Node::directory(0, 0, 0o755));
+        db.set_node("/root-only", &Node::directory(0, 0, 0o700));
+        db.set_node("/ops-only", &Node::directory(0, 3001, 0o770));
+        db.set_node("/pub", &Node::directory(0, 0, 0o777));
+        let sid = "sess-r7";
+
+        // 1. Secondary fd opened as `uid=0` (`posix_root`) loses write/commit/close once downgraded
+        //    to `uid=1001` or squashed to `uid=65534`.
+        let root_proc = test_process(0);
+        let dropped_cred = Identity {
+            id: 1001,
+            group: 1001,
+            groups: [1001].into_iter().collect(),
+        };
+        let squashed_cred = Identity {
+            id: 65534,
+            group: 65534,
+            groups: [65534].into_iter().collect(),
+        };
+        let r_open: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &root_proc,
+                None,
+                Call::Open {
+                    path: "/root-only/out.bin".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT,
+                    mode: 0o600,
+                    size: Some(10),
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (rk0, _) = pwrite(&mut db, sid, &root_proc.cred, r_open.fd, 0, 10, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pwrite(&mut db, sid, &dropped_cred, r_open.fd, 0, 10, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            pwrite(&mut db, sid, &squashed_cred, r_open.fd, 0, 10, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            written(&mut db, sid, &dropped_cred, r_open.fd, 0, &rk0, None, 10, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            close_with_verified_digest(&mut db, sid, &dropped_cred, r_open.fd, None, false, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // 2. Secondary fd opened with org group `3001` loses pwrite/written/close once `3001` is removed.
+        let ops_proc = Process {
+            cred: Identity {
+                id: 1001,
+                group: 1001,
+                groups: [1001, 3001].into_iter().collect(),
+            },
+            umask: 0o022,
+        };
+        let g_open: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &ops_proc,
+                None,
+                Call::Open {
+                    path: "/ops-only/part.bin".into(),
+                    flags: abi::O_WRONLY | abi::O_CREAT,
+                    mode: 0o660,
+                    size: Some(CHUNK_SIZE + 5),
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let (gk0, _) = pwrite(&mut db, sid, &ops_proc.cred, g_open.fd, 0, CHUNK_SIZE, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &ops_proc.cred, g_open.fd, 0, &gk0, None, CHUNK_SIZE, None).unwrap();
+        let (gk1, _) = pwrite(&mut db, sid, &ops_proc.cred, g_open.fd, 1, 5, None)
+            .unwrap()
+            .unwrap();
+        // Group 3001 revoked -> pwrite, written, and close all fail with EACCES.
+        assert_eq!(
+            pwrite(&mut db, sid, &dropped_cred, g_open.fd, 1, 5, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        assert_eq!(
+            written(&mut db, sid, &dropped_cred, g_open.fd, 1, &gk1, None, 5, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        // Non-root descriptor must NOT escalate even if live `who` later becomes `uid=0`.
+        let g_fd = db.fd(sid, g_open.fd).unwrap();
+        let eff_no_esc = effective_acting(&db, &g_fd, &root_proc.cred).unwrap();
+        assert_eq!(eff_no_esc.id, 1001);
+        assert_eq!(
+            close_with_verified_digest(&mut db, sid, &dropped_cred, g_open.fd, None, false, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+
+        // 3. M2: `O_RDONLY | O_CREAT` enforces size=0, SHA-384(""), and version=None before creating node.
+        let user_proc = test_process(1001);
+        let bad_sha = os_image::digest(b"non-empty");
+        let empty_sha = os_image::digest(b"");
+        assert_eq!(
+            call(
+                &mut db,
+                Some(sid),
+                &user_proc,
+                None,
+                Call::Open {
+                    path: "/pub/ro-bad-sz".into(),
+                    flags: O_RDONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: Some(5),
+                    sha256: None,
+                    version: None,
+                },
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EIO
+        );
+        assert!(db.node("/pub/ro-bad-sz").is_none());
+        assert_eq!(
+            call(
+                &mut db,
+                Some(sid),
+                &user_proc,
+                None,
+                Call::Open {
+                    path: "/pub/ro-bad-sha".into(),
+                    flags: O_RDONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: None,
+                    sha256: Some(bad_sha),
+                    version: None,
+                },
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EIO
+        );
+        assert!(db.node("/pub/ro-bad-sha").is_none());
+        assert_eq!(
+            call(
+                &mut db,
+                Some(sid),
+                &user_proc,
+                None,
+                Call::Open {
+                    path: "/pub/ro-bad-ver".into(),
+                    flags: O_RDONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: Some(0),
+                    sha256: Some(empty_sha.clone()),
+                    version: Some("v1".into()),
+                },
+            )
+            .unwrap_err()
+            .errno,
+            Errno::ESTALE
+        );
+        assert!(db.node("/pub/ro-bad-ver").is_none());
+        let ro_ok: Opened = serde_json::from_value(
+            call(
+                &mut db,
+                Some(sid),
+                &user_proc,
+                None,
+                Call::Open {
+                    path: "/pub/ro-ok".into(),
+                    flags: O_RDONLY | abi::O_CREAT,
+                    mode: 0o644,
+                    size: Some(0),
+                    sha256: Some(empty_sha),
+                    version: None,
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ro_ok.size, 0);
+        assert_eq!(db.node("/pub/ro-ok").unwrap().size, 0);
     }
 }

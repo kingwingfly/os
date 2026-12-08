@@ -99,9 +99,12 @@ fn should_bypass_cloud_delegation(flags: u32, size: Option<u64>, sha256: Option<
         return false;
     }
     let truncates = (flags & abi::O_TRUNC) != 0;
+    let creates = (flags & abi::O_CREAT) != 0;
     let writes_access = (flags & abi::O_ACCMODE) != abi::O_RDONLY;
     let mutates_open = writes_access || truncates;
-    (truncates && !writes_access) || (mutates_open && sha256.is_some() && size.is_none())
+    (truncates && !writes_access)
+        || (creates && !writes_access && (size.is_some() || sha256.is_some()))
+        || (mutates_open && sha256.is_some() && size.is_none())
 }
 pub(crate) const SCOPED_PAGE_PID_BASE: u32 = 0x7fff_0000;
 const READ_STREAM_MAX: usize = 64;
@@ -1684,6 +1687,9 @@ pub(crate) struct StagedCommit {
     /// `Some(ino)` for atomic overwrite of an existing target; `None` for exclusive staged create.
     pub(crate) target_node: Option<vfs::NodeId>,
     pub(crate) target_mode: u16,
+    /// Exact inherited `system.posix_acl_access` JSON bytes when a staged create occurs in a
+    /// directory with an extended `system.posix_acl_default` (R6 H2).
+    pub(crate) target_acl: Option<Vec<u8>>,
 }
 
 #[derive(Clone)]
@@ -11079,7 +11085,8 @@ impl Kernel {
         tmp_opts.create(true).create_new(true);
         for _ in 0..8 {
             let seq = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp_name = format!(".{prefix}.os-stage.{seq}");
+            let suffix = Self::random_stage_suffix(seq);
+            let tmp_name = format!(".{prefix}.os-stage.{suffix}");
             match parent_pin
                 .guard_op(
                     cred,
@@ -11099,6 +11106,7 @@ impl Kernel {
                         tmp_node: tmp_entry.handle.node,
                         target_node: Some(existing.handle.node),
                         target_mode,
+                        target_acl: None,
                     };
                     let fref = FileRef::new_mounted_with_type(
                         parent_pin.clone(),
@@ -11125,9 +11133,51 @@ impl Kernel {
         Ok(None)
     }
 
-    /// R5 H4: Stage a newly created verified file (`size` or `sha256`) inside a private `0o600`
-    /// hidden sibling and atomically publish it with `RenameFlags::NOREPLACE` on `close()`, so
-    /// CloudFS/local readers never observe unchecked bytes at the final path before verification.
+    fn random_stage_suffix(fallback_seq: u64) -> String {
+        let mut buf = [0u8; 16];
+        if crate::fill_csprng_bytes(&mut buf).is_ok() {
+            image::hex(&buf)
+        } else {
+            format!("s{fallback_seq}")
+        }
+    }
+
+    /// R6 H2: Compute exact published `(mode_bits, optional_extended_acl_json)` for a newly
+    /// created file matching `os_core::permissions::created`: when the parent directory carries
+    /// `system.posix_acl_default`, apply `os_core::acl::inherited` (umask ignored, never
+    /// broadening default ACL or extended `mask::`); otherwise fall back to `create_mode & !umask`.
+    async fn resolve_staged_create_mode(
+        fs: &Rc<dyn vfs::Filesystem>,
+        cred: &Cred,
+        parent: &Handle,
+        create_mode: u16,
+        umask: u16,
+    ) -> vfs::Result<(u16, Option<Vec<u8>>)> {
+        let req = create_mode & 0o777;
+        match fs.getxattr(cred, parent, abi::ACL_DEFAULT).await {
+            Ok(raw) => {
+                let default_acl: os_core::acl::Entries =
+                    serde_json::from_slice(&raw).map_err(|_| Errno::EIO)?;
+                let (bits, acl_opt) = os_core::acl::inherited(&default_acl, req);
+                let acl_bytes = match acl_opt {
+                    Some(acl) => Some(
+                        serde_json::to_vec(&os_core::acl::Entries::access(bits, Some(&acl)))
+                            .map_err(|_| Errno::EIO)?,
+                    ),
+                    None => None,
+                };
+                Ok((bits & 0o777, acl_bytes))
+            }
+            Err(Errno::ENODATA | Errno::ENOENT | Errno::EOPNOTSUPP) => {
+                Ok(((req & !umask) & 0o777, None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// R5 H4 / R6 H2: Stage a newly created verified file (`size` or `sha256`) inside a private
+    /// `0o600` unpredictable hidden sibling and atomically publish it with `RenameFlags::NOREPLACE`
+    /// on `close()`, preserving any parent `system.posix_acl_default` without broadening.
     /// Skips `HostFs`/`HelperFs` mounts to preserve their zero-sidecar contract.
     #[allow(clippy::too_many_arguments)]
     async fn try_open_staged_create(
@@ -11154,6 +11204,14 @@ impl Kernel {
         if req_access == vfs::Access::Path {
             return Ok(None);
         }
+        let (target_mode, target_acl) = Self::resolve_staged_create_mode(
+            parent_pin.fs(),
+            cred,
+            parent_handle,
+            create_mode,
+            umask,
+        )
+        .await?;
         static CREATE_STAGE_SEQ: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(1);
         let mut prefix_end = leaf_name.len().min(180);
@@ -11161,7 +11219,6 @@ impl Kernel {
             prefix_end -= 1;
         }
         let prefix = &leaf_name[..prefix_end];
-        let target_mode = (create_mode & !umask) & 0o777;
         let mut tmp_opts = vfs::OpenOptions::new();
         if req_access.reads() {
             tmp_opts.read(true);
@@ -11172,7 +11229,8 @@ impl Kernel {
         tmp_opts.create(true).create_new(true);
         for _ in 0..8 {
             let seq = CREATE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp_name = format!(".{prefix}.os-create.{seq}");
+            let suffix = Self::random_stage_suffix(seq);
+            let tmp_name = format!(".{prefix}.os-create.{suffix}");
             match parent_pin
                 .guard_op(
                     cred,
@@ -11192,6 +11250,7 @@ impl Kernel {
                         tmp_node: tmp_entry.handle.node,
                         target_node: None,
                         target_mode,
+                        target_acl,
                     };
                     let fref = FileRef::new_mounted_with_type(
                         parent_pin.clone(),
@@ -11209,7 +11268,9 @@ impl Kernel {
                 Err(e) => return Err(e),
             }
         }
-        Ok(None)
+        // R6 L1: Exhausting retries on a supported staging backend fails closed rather than
+        // exposing unchecked bytes at the final path.
+        Err(Errno::EEXIST)
     }
 
     /// Compute the local file version string AND (when `capture_rollback` and size fits) capture
@@ -11699,9 +11760,26 @@ impl Kernel {
             return Err(Errno::ESTALE);
         }
 
-        // Restore `target_mode` only inside the closed, locked publish critical section.
+        // Restore exact `target_acl` (when inherited from an extended parent default ACL) or
+        // `target_mode` strictly inside the closed, locked publish critical section (R6 H2).
         let cur_mode = verified_meta.mode & 0o777;
-        if cur_mode != staged.target_mode {
+        let mut perms_updated = false;
+        if let Some(acl_bytes) = staged.target_acl.as_deref() {
+            pin.guard_op(
+                cred,
+                true,
+                true,
+                fs.setxattr(
+                    cred,
+                    &cur_tmp.handle,
+                    abi::ACL_ACCESS,
+                    acl_bytes,
+                    abi::fs::XattrFlags::empty(),
+                ),
+            )
+            .await?;
+            perms_updated = true;
+        } else if cur_mode != staged.target_mode {
             pin.guard_op(
                 cred,
                 true,
@@ -11716,22 +11794,24 @@ impl Kernel {
                 ),
             )
             .await?;
-            // If `target_mode` opened permissions beyond `0o600`, re-read and confirm exact
-            // on-disk bytes after `setattr` so a concurrent writer racing chmod cannot slip through.
-            if (staged.target_mode & 0o077) != 0 {
-                let recheck_exp = expected_sha256.or(verified_digest.as_deref());
-                let (post_chmod_meta, _) = Self::read_and_hash_closed_inode(
-                    fs,
-                    cred,
-                    &cur_tmp.handle,
-                    fresh_contents,
-                    Some(verified_meta.size),
-                    recheck_exp,
-                )
-                .await?;
-                if post_chmod_meta.nlink != 1 || post_chmod_meta.mtime != verified_meta.mtime {
-                    return Err(Errno::ESTALE);
-                }
+            perms_updated = true;
+        }
+        if perms_updated && (staged.target_mode & 0o077) != 0 {
+            // If published permissions opened access beyond `0o600`, re-read and confirm exact
+            // on-disk bytes after permission change so a concurrent writer racing chmod/setfacl
+            // cannot slip through.
+            let recheck_exp = expected_sha256.or(verified_digest.as_deref());
+            let (post_chmod_meta, _) = Self::read_and_hash_closed_inode(
+                fs,
+                cred,
+                &cur_tmp.handle,
+                fresh_contents,
+                Some(verified_meta.size),
+                recheck_exp,
+            )
+            .await?;
+            if post_chmod_meta.nlink != 1 || post_chmod_meta.mtime != verified_meta.mtime {
+                return Err(Errno::ESTALE);
             }
         }
 
@@ -11794,11 +11874,9 @@ impl Kernel {
             }
             abi::fs::RenameFlags::empty()
         } else {
-            match fs.lookup(cred, &staged.parent, &staged.target_name).await {
-                Err(Errno::ENOENT) => abi::fs::RenameFlags::NOREPLACE,
-                Ok(_) => return Err(Errno::EEXIST),
-                Err(e) => return Err(e),
-            }
+            // R6 H3→M: Rely directly on atomic `RenameFlags::NOREPLACE` without an extra
+            // pre-rename destination `lookup` RTT between verification and rename.
+            abi::fs::RenameFlags::NOREPLACE
         };
         if has_live_fd() {
             return Err(Errno::ESTALE);
@@ -12251,7 +12329,8 @@ impl Kernel {
                     None => canonical,
                 };
                 let umask = vfs.process_fs_context(pid)?.borrow().umask;
-                let fwd_version = if mutates_open { version.clone() } else { None };
+                let fwd_mutates = mutates_open || created;
+                let fwd_version = if fwd_mutates { version.clone() } else { None };
                 return self
                     .open_server_device_fd_on_sysroot(
                         pid,
@@ -12260,14 +12339,14 @@ impl Kernel {
                         flags,
                         mode & !umask,
                         cloexec,
-                        if mutates_open { size } else { None },
-                        if mutates_open { sha256 } else { None },
+                        if fwd_mutates { size } else { None },
+                        if fwd_mutates { sha256 } else { None },
                         fwd_version,
                         sysroot_pin,
                     )
                     .await;
             }
-            if mutates_open && let Some(ref expected) = version {
+            if (mutates_open || created) && let Some(ref expected) = version {
                 if pin.fstype() == vfs::FsType::Cloud && !expected.starts_with("local:") {
                     return Err(Errno::EOPNOTSUPP.into());
                 }
@@ -14977,6 +15056,229 @@ mod l25c_ioctl_validation_tests {
                 fs.lookup(&cred, &root_handle, &staged3.tmp_name).await.unwrap_err(),
                 Errno::ENOENT
             );
+        })
+        .expect("future ready");
+    }
+
+    #[test]
+    fn r7_h2_staged_create_preserves_default_acl_and_uses_random_suffix() {
+        let digest = "a".repeat(96);
+        // R6 M2: `O_RDONLY | O_CREAT` with size or digest bypasses cloud delegation.
+        assert!(should_bypass_cloud_delegation(
+            abi::O_RDONLY | abi::O_CREAT,
+            Some(5),
+            None
+        ));
+        assert!(should_bypass_cloud_delegation(
+            abi::O_RDONLY | abi::O_CREAT,
+            None,
+            Some(&digest)
+        ));
+        assert!(!should_bypass_cloud_delegation(
+            abi::O_RDONLY | abi::O_CREAT,
+            None,
+            None
+        ));
+
+        now_or_never(async {
+            let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+            let mem = Rc::new(MemFs::new(
+                FsId("tmpfs:test-r7-h2".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let root_handle = mem.root();
+            let fs: Rc<dyn Filesystem> = mem;
+            let backing = Rc::new(MountBacking::new(fs.clone(), vfs::FsType::TmpFs));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(clock));
+            let vfs = Vfs::boot("test-r7-h2", backing, "tmpfs", factory)
+                .await
+                .unwrap();
+            let pin = vfs.system_namespace().borrow().root_entry().slot.pin();
+            let cred = Cred::root();
+            let lock = Rc::new(Mutex::new(()));
+            let good_sha = image::hex(&Sha384::digest(b"secret"));
+
+            // 1. Minimal restrictive default ACL `0o600` (`other::---`): `0o666` create under
+            //    umask `0o022` MUST publish as `0o600` (NOT broadened to `0o644`).
+            let dir_min = fs.mkdir(&cred, &root_handle, "d_min", 0o755).await.unwrap();
+            let min_acl = os_core::acl::Entries {
+                user: 6,
+                group: 0,
+                other: 0,
+                mask: None,
+                users: Default::default(),
+                groups: Default::default(),
+            };
+            fs.setxattr(
+                &cred,
+                &dir_min.handle,
+                abi::ACL_DEFAULT,
+                &serde_json::to_vec(&min_acl).unwrap(),
+                abi::fs::XattrFlags::empty(),
+            )
+            .await
+            .unwrap();
+            let (f1, _, st1) = Kernel::try_open_staged_create(
+                &vfs,
+                &pin,
+                &dir_min.handle,
+                "a.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_CREAT,
+                0o666,
+                0o022,
+            )
+            .await
+            .unwrap()
+            .expect("st1");
+            // Unpredictable 128-bit (32 hex char) random suffix.
+            let suffix = st1.tmp_name.rsplit(".os-create.").next().unwrap();
+            assert_eq!(suffix.len(), 32);
+            assert!(suffix.bytes().all(|b| b.is_ascii_hexdigit()));
+            f1.write_at_as(&cred, b"secret", 0).await.unwrap();
+            f1.close().await.unwrap();
+            let m1 = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &st1,
+                None,
+                Some(&good_sha),
+                None,
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(m1.mode & 0o777, 0o600, "minimal default ACL must not broaden to 0o644");
+
+            // 2. Extended default ACL with `mask::---` (`u::rw-,g::r--,u:2000:rw-,m::---,o::---`):
+            //    `0o666` create MUST keep `mode == 0o600` and `mask == Some(0)`.
+            let dir_ext0 = fs.mkdir(&cred, &root_handle, "d_ext0", 0o755).await.unwrap();
+            let ext0 = os_core::acl::Entries {
+                user: 6,
+                group: 4,
+                other: 0,
+                mask: Some(0),
+                users: [(2000, 6)].into_iter().collect(),
+                groups: Default::default(),
+            };
+            fs.setxattr(
+                &cred,
+                &dir_ext0.handle,
+                abi::ACL_DEFAULT,
+                &serde_json::to_vec(&ext0).unwrap(),
+                abi::fs::XattrFlags::empty(),
+            )
+            .await
+            .unwrap();
+            let (f2, _, st2) = Kernel::try_open_staged_create(
+                &vfs,
+                &pin,
+                &dir_ext0.handle,
+                "b.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_CREAT,
+                0o666,
+                0o022,
+            )
+            .await
+            .unwrap()
+            .expect("st2");
+            f2.write_at_as(&cred, b"secret", 0).await.unwrap();
+            f2.close().await.unwrap();
+            let m2 = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &st2,
+                None,
+                Some(&good_sha),
+                None,
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(m2.mode & 0o777, 0o600);
+            let b_ent = fs.lookup(&cred, &dir_ext0.handle, "b.txt").await.unwrap();
+            let b_acl: os_core::acl::Entries = serde_json::from_slice(
+                &fs.getxattr(&cred, &b_ent.handle, abi::ACL_ACCESS)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(b_acl.mask, Some(0), "extended default ACL mask::--- must not be raised");
+            assert_eq!(b_acl.other, 0);
+            assert_eq!(b_acl.users.get(&2000), Some(&6));
+
+            // 3. Extended default ACL with `mask::r--`: staged sibling stays `0o600` (`mask=0`)
+            //    while writing and publishes at `0o640` (`mask=4`, NOT `6`!).
+            let dir_ext4 = fs.mkdir(&cred, &root_handle, "d_ext4", 0o755).await.unwrap();
+            let ext4 = os_core::acl::Entries {
+                user: 6,
+                group: 4,
+                other: 0,
+                mask: Some(4),
+                users: [(2000, 6)].into_iter().collect(),
+                groups: Default::default(),
+            };
+            fs.setxattr(
+                &cred,
+                &dir_ext4.handle,
+                abi::ACL_DEFAULT,
+                &serde_json::to_vec(&ext4).unwrap(),
+                abi::fs::XattrFlags::empty(),
+            )
+            .await
+            .unwrap();
+            let (f3, tmp3, st3) = Kernel::try_open_staged_create(
+                &vfs,
+                &pin,
+                &dir_ext4.handle,
+                "c.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_CREAT,
+                0o666,
+                0o000,
+            )
+            .await
+            .unwrap()
+            .expect("st3");
+            assert_eq!(tmp3.metadata.mode & 0o777, 0o600);
+            f3.write_at_as(&cred, b"secret", 0).await.unwrap();
+            f3.close().await.unwrap();
+            let m3 = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &st3,
+                None,
+                Some(&good_sha),
+                None,
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(m3.mode & 0o777, 0o640);
+            let c_ent = fs.lookup(&cred, &dir_ext4.handle, "c.txt").await.unwrap();
+            let c_acl: os_core::acl::Entries = serde_json::from_slice(
+                &fs.getxattr(&cred, &c_ent.handle, abi::ACL_ACCESS)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(c_acl.mask, Some(4));
+            assert_eq!(c_acl.other, 0);
+            assert_eq!(c_acl.users.get(&2000), Some(&6));
         })
         .expect("future ready");
     }
