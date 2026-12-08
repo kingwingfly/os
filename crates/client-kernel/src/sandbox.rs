@@ -928,7 +928,10 @@ fn compute_dek_commit_v2(
         inner.update((f.len() as u32).to_be_bytes());
         inner.update(f);
     }
-    let inner_digest = Zeroizing::new(inner.finalize());
+    let mut inner_raw = inner.finalize();
+    let mut inner_digest = Zeroizing::new([0u8; 48]);
+    inner_digest.copy_from_slice(inner_raw.as_slice());
+    zeroize::Zeroize::zeroize(inner_raw.as_mut_slice());
     let mut outer = Sha384::new();
     outer.update(opad.as_slice());
     outer.update(inner_digest.as_slice());

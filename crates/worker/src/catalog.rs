@@ -5441,7 +5441,7 @@ mod tests {
             root_digest_sha384: ROOT_DIGEST_B.into(),
             manifest_json: org_manifest_json,
             mldsa_sig_b64: ml_sig_b64,
-            slh_sig_b64: slh_sig_b64,
+            slh_sig_b64,
             org: Some("acme".into()),
             tenant: Some("org-acme".into()),
             volume_id: Some("vol_acme_vault_ext".into()),

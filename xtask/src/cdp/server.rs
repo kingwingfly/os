@@ -915,10 +915,10 @@ mod tests {
         assert_eq!(pqc_wasm.status, 200);
         assert_eq!(pqc_wasm.header("Content-Type"), Some("application/wasm"));
 
-        // /boot/entries returns active Release v3 JSON + trust_b64
+        // /boot/entries returns active Release v4 JSON + trust_b64
         let entries = http.get("/boot/entries", &[]).unwrap().json().unwrap();
         assert_eq!(entries["format"], "os.boot");
-        assert_eq!(entries["version"], 3);
+        assert_eq!(entries["version"], os_image::RELEASE_VERSION);
         assert_eq!(entries["default"], "rel-a");
         assert_eq!(entries["trust"]["epoch"], 1);
         assert!(entries["trust_b64"].as_str().is_some_and(|s| !s.is_empty()));
