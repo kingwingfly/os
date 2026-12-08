@@ -2696,7 +2696,10 @@ self.__r5GuiTest = {
 };
 })();`;
 
-  // R4-H11: Mixed desktop session (volumes: true + ro_volume_ids: ['vol-esp']) routes sysroot DELETE/PATCH/PUT-posix to `volumes`.
+  // R4-H11: Mixed desktop session (volumes: true + ro_volume_ids: ['vol-esp']) keeps `/api/cloud/*`
+  // sysroot mutations on `cloud_control` (matching `/dev/cloud-ctl`: kernel/Worker preserve standalone
+  // `ro_volume_ids` to block RO ESP mutations while still allowing scratch sysroot management outside
+  // `volume_ids`) and routes `/api/volumes/*` strictly to `volumes`.
   const mintedKinds = [];
   let cloudState = {
     signed_in: true,
@@ -2750,12 +2753,13 @@ self.__r5GuiTest = {
     clear_volume_key_material: () => {},
   });
   const mixedCases = [
-    ['DELETE', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp', null, 'volumes'],
-    ['PATCH', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp', '{"display_name":"x"}', 'volumes'],
-    ['PUT', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/posix', '{"root_squash":false}', 'volumes'],
+    ['DELETE', '/api/cloud/orgs/acme/namespaces/default/sysroots/sr2', null, 'cloud_control'],
+    ['PATCH', '/api/cloud/orgs/acme/namespaces/default/sysroots/sr2', '{"display_name":"x"}', 'cloud_control'],
+    ['PUT', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/posix', '{"root_squash":false}', 'cloud_control'],
     ['GET', '/api/cloud/orgs/acme/namespaces/default/sysroots', null, 'cloud_control'],
     ['POST', '/api/cloud/orgs/acme/namespaces/default/sysroots', '{}', 'cloud_control'],
     ['POST', '/api/cloud/orgs/acme/namespaces/default/sysroots/esp/fork', '{"target_slug":"clone"}', 'cloud_control'],
+    ['GET', '/api/volumes/vol-esp/dek-requests', null, 'volumes'],
   ];
   for (let i = 0; i < mixedCases.length; i++) {
     const [method, path, body, wantKind] = mixedCases[i];
@@ -2763,7 +2767,7 @@ self.__r5GuiTest = {
     assert.equal(r.http_status, 200, `R4-H11 ${method} ${path} failed: ${JSON.stringify(r)}`);
     assert.equal(mintedKinds[i].kind, wantKind, `R4-H11 mixed session ${method} ${path} must mint ${wantKind}`);
   }
-  // CloudFS-only session (`volumes: false` with standalone `ro_volume_ids`) stays on `cloud_control` so kernel/Worker preserve standalone denial list without false EACCES.
+  // CloudFS-only session (`volumes: false` with standalone `ro_volume_ids`) also stays on `cloud_control`.
   mintedKinds.length = 0;
   cloudState = {
     signed_in: true,

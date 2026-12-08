@@ -5261,8 +5261,14 @@ async function dispatch(message, host, tab, internal = false) {
           || pathname.startsWith('/api/cloud/')
           || isVolumePortalPath
         );
-      const isSysrootMutationPath = (method === 'DELETE' || method === 'PATCH' || method === 'PUT')
-        && /^\/api\/cloud\/orgs\/[^/]+\/namespaces\/[^/]+\/sysroots\/[^/]+(?:\/posix)?$/.test(pathname);
+      // Phase 3 R3-H19 + R4-H11: `/api/volumes/*` portal routes require unstripped
+      // `ServiceMintKind::Volumes`. `/api/cloud/*` (including sysroot `DELETE`/`PATCH` and
+      // `PUT .../posix`) stays on `cloud_control` to match `/dev/cloud-ctl` (`#1180`/`#1189`):
+      // eligible desktop sessions strip only `volumes`/`volume_ids` while keeping standalone
+      // `ro_volume_ids` intact across `RemoteScope::attenuate`/`contains` and Worker
+      // `sysroot_forced_ro`/`require_iam`, blocking RO ESP mutations without breaking create+delete
+      // of scratch sysroots outside `volume_ids` or triggering single-PID token displacement.
+      const mintKind = isVolumePortalPath ? 'volumes' : 'cloud_control';
       if (!['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].includes(method) || !pathOk) {
         return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid Cloud API method or path.' }) };
       }
@@ -5323,16 +5329,6 @@ async function dispatch(message, host, tab, internal = false) {
           if (!portalCloudStillValid()) {
             return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
           }
-          let liveCloudScope = null;
-          try { liveCloudScope = JSON.parse(kernel.cloud_status())?.scope ?? null; } catch {}
-          // Phase 3 R3-H19 + R4-H11: `/api/volumes/*` always requires unstripped `ServiceMintKind::Volumes`.
-          // Sysroot mutations (`DELETE`/`PATCH` sysroot, `PUT .../posix`) also mint `volumes` when
-          // the live session holds `volumes: true` (preserving both `volume_ids` and `ro_volume_ids`),
-          // falling back to `cloud_control` when `volumes` is false (where standalone `ro_volume_ids`
-          // stays intact per #1180).
-          const mintKind = (isVolumePortalPath || (isSysrootMutationPath && liveCloudScope?.volumes === true))
-            ? 'volumes'
-            : 'cloud_control';
           const minted = await coalescePortalCloudMint(
             portal.pid >>> 0,
             expectedUid,
