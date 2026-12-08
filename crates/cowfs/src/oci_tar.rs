@@ -66,6 +66,18 @@ pub struct OciTarImportOptions {
     pub max_component_bytes: usize,
     pub symlink_policy: SymlinkPolicy,
     pub setuid_policy: SetuidPolicy,
+    /// Optional expected staged cowtree Merkle root SHA-384 (`#134` R6-H16). Verified strictly
+    /// before promoting or committing to the target volume (`Errno::ESTALE` on mismatch, leaving
+    /// the target volume completely untouched).
+    pub expected_root_digest: Option<cowtree::Digest>,
+    /// Optional fixed UNIX epoch timestamp (seconds, `nsec = 0`) applied to fresh volume
+    /// formatting and staging inode timestamps so repeating an import of the same archive +
+    /// target volume yields an identical `root_sha384` (`#134` R6-H16).
+    pub stage_timestamp_secs: Option<u64>,
+    /// When `true`, stage and verify (including `expected_root_digest`), delete the temporary
+    /// staging volume, and return the computed `root` without creating, promoting, or committing
+    /// the target volume (`#134` R6-H16).
+    pub dry_run: bool,
 }
 
 impl Default for OciTarImportOptions {
@@ -80,6 +92,9 @@ impl Default for OciTarImportOptions {
             max_component_bytes: abi::NAME_MAX,
             symlink_policy: SymlinkPolicy::StrictConfined,
             setuid_policy: SetuidPolicy::Reject,
+            expected_root_digest: None,
+            stage_timestamp_secs: None,
+            dry_run: false,
         }
     }
 }
@@ -910,10 +925,18 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
     opts: &OciTarImportOptions,
     config: CowFsConfig,
 ) -> Result<(VolumeId, cowtree::Digest, OciImportReport)> {
-    let now = (config.clock)();
-    let mut stage_vol = make_staging_volume_id(base_volume, now, 0);
+    let real_now = (config.clock)();
+    let stage_now = opts
+        .stage_timestamp_secs
+        .map(|sec| Timespec { sec, nsec: 0 })
+        .unwrap_or(real_now);
+    let mut stage_config = config;
+    if opts.stage_timestamp_secs.is_some() {
+        stage_config.clock = Rc::new(move || stage_now);
+    }
+    let mut stage_vol = make_staging_volume_id(base_volume, real_now, 0);
     for attempt in 0..8usize {
-        let candidate = make_staging_volume_id(base_volume, now, attempt);
+        let candidate = make_staging_volume_id(base_volume, real_now, attempt);
         if head_store.read_head(&candidate).await.is_err() {
             stage_vol = candidate;
             break;
@@ -927,20 +950,29 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
                 source_root: root,
                 new_volume: stage_vol.clone(),
                 ephemeral_if_unmodified: false,
-                created_at: now,
+                created_at: real_now,
             })
             .await?;
     } else {
-        CowFs::format_volume(
-            &**head_store,
-            &**pack_store,
-            stage_vol.clone(),
+        if let Some(v) = head_store.format_version().await?
+            && v != cowtree::COWFS_FORMAT_VERSION
+        {
+            return Err(Errno::EPROTONOSUPPORT);
+        }
+        // R6-H16 (#134): Hash the logical target `base_volume` (not the ephemeral `stage_vol`
+        // name derived from wall clock + collision `attempt`) into `RootObject.volume_uuid` and
+        // apply `stage_now` so repeated fresh imports with the same archive + target volume +
+        // fixed timestamp produce the exact identical `root_sha384`.
+        let (mut init_head, init_nodes) = CowFs::<H, P>::build_initial_volume_nodes(
+            base_volume.clone(),
             0,
             0,
             0o755,
-            now,
-        )
-        .await?;
+            stage_now,
+        )?;
+        init_head.volume = stage_vol.clone();
+        init_head.updated_at = real_now;
+        head_store.create_volume(&init_head, &init_nodes).await?;
     }
 
     let stage_fs = match CowFs::open(
@@ -948,7 +980,7 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
         Rc::clone(pack_store),
         stage_vol.clone(),
         CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
-        config,
+        stage_config,
     )
     .await
     {
@@ -973,6 +1005,15 @@ async fn stage_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'static>(
                     return Err(e);
                 }
             };
+            // R6-H16 (#134): Verify expected Merkle root strictly BEFORE returning the staging
+            // root to `adopt_verified_root` or `commit_received_root`, deleting the staging volume
+            // and leaving the target volume completely untouched on mismatch.
+            if let Some(expected_root) = opts.expected_root_digest
+                && stage_head.root != expected_root
+            {
+                let _ = head_store.delete_volume(&stage_vol).await;
+                return Err(Errno::ESTALE);
+            }
             Ok((stage_vol, stage_head.root, report))
         }
         Err(e) => {
@@ -996,7 +1037,9 @@ pub async fn import_oci_tar_layers_into_mounted<H: HeadStore + 'static, P: PackS
     if fs.is_read_only() {
         return Err(Errno::EROFS);
     }
-    fs.commit_tx_group().await?;
+    if !opts.dry_run {
+        fs.commit_tx_group().await?;
+    }
     let head_store = fs.head_store_rc();
     let pack_store = fs.pack_store_rc();
     let base_head = fs.current_head();
@@ -1010,6 +1053,14 @@ pub async fn import_oci_tar_layers_into_mounted<H: HeadStore + 'static, P: PackS
         config,
     )
     .await?;
+    if opts.dry_run {
+        let _ = head_store.delete_volume(&stage_vol).await;
+        report.volume = base_head.volume.0;
+        report.root = digest_to_hex(&stage_root);
+        report.epoch = base_head.epoch;
+        report.snapshot = None;
+        return Ok(report);
+    }
     let adopt_res = fs
         .adopt_verified_root(&base_head, stage_root, snapshot_name)
         .await;
@@ -1050,6 +1101,14 @@ pub async fn import_oci_tar_layers<H: HeadStore + 'static, P: PackStore + 'stati
         config,
     )
     .await?;
+    if opts.dry_run {
+        let _ = head_store.delete_volume(&stage_vol).await;
+        report.volume = volume.0;
+        report.root = digest_to_hex(&stage_root);
+        report.epoch = existing_head.as_ref().map_or(0, |h| h.epoch);
+        report.snapshot = None;
+        return Ok(report);
+    }
 
     let publish_res: Result<cowtree::VolumeHead> = async {
         let mut lease_guard = None;
@@ -2744,5 +2803,238 @@ mod tests {
         .unwrap_err();
         assert_eq!(err, Errno::EOPNOTSUPP);
         assert!(!tmp_dir.exists());
+    }
+
+    #[test]
+    fn r6_h16_expected_root_checked_pre_commit_and_fresh_root_is_deterministic() {
+        let mut b = tar::Builder::new(Vec::new());
+        append_file(&mut b, "usr/bin/app", 0o755, b"#!/bin/sh\necho deterministic\n");
+        append_file(&mut b, "etc/release", 0o644, b"v1.0.0\n");
+        let archive = b.into_inner().unwrap();
+
+        let fixed_ts = 1_700_000_123u64;
+        let wrong_root = cowtree::Digest::from_hex(&"fe".repeat(48)).unwrap();
+        let target_vol = VolumeId("vol-official-det".into());
+
+        let clock_a: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+            sec: 1_710_000_001,
+            nsec: 111,
+        });
+        let clock_b: Rc<dyn Fn() -> Timespec> = Rc::new(|| Timespec {
+            sec: 1_799_999_999,
+            nsec: 999,
+        });
+
+        now_or_never(async {
+            // (b) Dry-run computes deterministic root WITHOUT creating the target volume.
+            let hs_dry = Rc::new(MemoryHeadStore::new());
+            let ps_dry = Rc::new(MemoryPackStore::new());
+            let dry_rep = import_oci_tar_layers(
+                Rc::clone(&hs_dry),
+                Rc::clone(&ps_dry),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    stage_timestamp_secs: Some(fixed_ts),
+                    dry_run: true,
+                    ..Default::default()
+                },
+                Some("snap-ignored"),
+                CowFsConfig::local_native(Rc::clone(&clock_a)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(dry_rep.volume, target_vol.0);
+            assert!(dry_rep.snapshot.is_none());
+            assert_eq!(hs_dry.read_head(&target_vol).await.unwrap_err(), Errno::ENOENT);
+
+            // (a) Mismatched expected_root_digest on fresh unmounted import fails with ESTALE
+            // without creating the target volume.
+            let err_fresh = import_oci_tar_layers(
+                Rc::clone(&hs_dry),
+                Rc::clone(&ps_dry),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(wrong_root),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                Some("snap-bad"),
+                CowFsConfig::local_native(Rc::clone(&clock_a)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_fresh, Errno::ESTALE);
+            assert_eq!(hs_dry.read_head(&target_vol).await.unwrap_err(), Errno::ENOENT);
+
+            // (b) Repeating a fresh import with a different wall clock AND an occupied attempt-0
+            // staging slot yields the EXACT identical root_sha384 as dry_rep, and RootObject stores
+            // `target_vol.0` (not the ephemeral `oci-stage-*` name).
+            let expected_dig = cowtree::Digest::from_hex(&dry_rep.root).unwrap();
+            let hs_1 = Rc::new(MemoryHeadStore::new());
+            let ps_1 = Rc::new(MemoryPackStore::new());
+            let rep_1 = import_oci_tar_layers(
+                Rc::clone(&hs_1),
+                Rc::clone(&ps_1),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(expected_dig),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                Some("v1"),
+                CowFsConfig::local_native(Rc::clone(&clock_a)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rep_1.root, dry_rep.root);
+            let head_1 = hs_1.read_head(&target_vol).await.unwrap();
+            let root_bytes = hs_1.get_node(&head_1.root).await.unwrap();
+            let root_obj = cowtree::RootObject::decode_verified(&head_1.root, &root_bytes).unwrap();
+            assert_eq!(root_obj.volume_uuid, target_vol.0);
+
+            let hs_2 = Rc::new(MemoryHeadStore::new());
+            let ps_2 = Rc::new(MemoryPackStore::new());
+            // Force staging collision on attempt = 0 to prove attempt salt does not perturb root.
+            let colliding = make_staging_volume_id(&target_vol, (clock_b)(), 0);
+            CowFs::format_volume(&*hs_2, &*ps_2, colliding, 0, 0, 0o755, (clock_b)())
+                .await
+                .unwrap();
+            let rep_2 = import_oci_tar_layers(
+                Rc::clone(&hs_2),
+                Rc::clone(&ps_2),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(expected_dig),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                None,
+                CowFsConfig::local_native(Rc::clone(&clock_b)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(rep_2.root, rep_1.root);
+
+            // (a) Mismatched expected_root_digest on EXISTING unmounted volume returns ESTALE and
+            // leaves the target volume head, epoch, and snapshots completely untouched.
+            let mut b2 = tar::Builder::new(Vec::new());
+            append_file(&mut b2, "etc/release", 0o644, b"v2.0.0\n");
+            let archive_v2 = b2.into_inner().unwrap();
+            let err_unmounted = import_oci_tar_layers(
+                Rc::clone(&hs_1),
+                Rc::clone(&ps_1),
+                target_vol.clone(),
+                &[OciTarLayerInput {
+                    bytes: &archive_v2,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(wrong_root),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                Some("v2-bad"),
+                CowFsConfig::local_native(Rc::clone(&clock_b)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_unmounted, Errno::ESTALE);
+            let head_after_unmounted = hs_1.read_head(&target_vol).await.unwrap();
+            assert_eq!(head_after_unmounted.root, head_1.root);
+            assert_eq!(head_after_unmounted.epoch, head_1.epoch);
+            assert!(hs_1.get_snapshot(&target_vol, "v2-bad").await.is_err());
+
+            // (a) Mismatched expected_root_digest on EXISTING mounted RW volume returns ESTALE
+            // without adopting or creating the requested snapshot; also verify has_dirty_overlay().
+            let mounted = CowFs::open(
+                Rc::clone(&hs_1),
+                Rc::clone(&ps_1),
+                target_vol.clone(),
+                CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                CowFsConfig::local_native(Rc::clone(&clock_b)),
+            )
+            .await
+            .unwrap();
+            assert!(!mounted.has_dirty_overlay());
+            let m_head_before = mounted.current_head();
+            let dry_v2 = import_oci_tar_layers_into_mounted(
+                &mounted,
+                &[OciTarLayerInput {
+                    bytes: &archive_v2,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    stage_timestamp_secs: Some(fixed_ts),
+                    dry_run: true,
+                    ..Default::default()
+                },
+                Some("v2-dry"),
+                CowFsConfig::local_native(Rc::clone(&clock_b)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(mounted.current_head().root, m_head_before.root);
+            assert!(hs_1.get_snapshot(&target_vol, "v2-dry").await.is_err());
+
+            let err_mounted = import_oci_tar_layers_into_mounted(
+                &mounted,
+                &[OciTarLayerInput {
+                    bytes: &archive_v2,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(wrong_root),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                Some("v2-mounted-bad"),
+                CowFsConfig::local_native(Rc::clone(&clock_b)),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err_mounted, Errno::ESTALE);
+            assert_eq!(mounted.current_head().root, m_head_before.root);
+            assert_eq!(mounted.current_head().epoch, m_head_before.epoch);
+            assert!(hs_1.get_snapshot(&target_vol, "v2-mounted-bad").await.is_err());
+
+            // Matching expected_root_digest promotes cleanly.
+            let v2_dig = cowtree::Digest::from_hex(&dry_v2.root).unwrap();
+            let ok_mounted = import_oci_tar_layers_into_mounted(
+                &mounted,
+                &[OciTarLayerInput {
+                    bytes: &archive_v2,
+                    expected_diff_id: None,
+                }],
+                &OciTarImportOptions {
+                    expected_root_digest: Some(v2_dig),
+                    stage_timestamp_secs: Some(fixed_ts),
+                    ..Default::default()
+                },
+                Some("v2-ok"),
+                CowFsConfig::local_native(Rc::clone(&clock_b)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(ok_mounted.root, dry_v2.root);
+            assert_eq!(mounted.current_head().root, v2_dig);
+            assert!(hs_1.get_snapshot(&target_vol, "v2-ok").await.is_ok());
+            mounted.close_clean().await.unwrap();
+        });
     }
 }

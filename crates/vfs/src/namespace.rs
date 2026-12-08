@@ -346,6 +346,17 @@ impl MountNamespace {
         Ok(entry)
     }
 
+    /// True when `root_id` is currently attached and every mount in its subtree (including
+    /// `root_id` itself) belongs to `owned` (`#134` R6-H10 / R6-H11).
+    pub fn subtree_all_owned(
+        &self,
+        root_id: MountId,
+        owned: &std::collections::BTreeSet<MountId>,
+    ) -> bool {
+        let postorder = self.collect_subtree_postorder(root_id);
+        !postorder.is_empty() && postorder.iter().all(|id| owned.contains(id))
+    }
+
     /// Lazy `umount2(target, MNT_DETACH)`: detaches `mount_id` and any descendant mounts from
     /// this namespace immediately while keeping existing `MountPin`s and internal subtree mount
     /// crossings functional until the last external pin drops.
@@ -357,6 +368,32 @@ impl MountNamespace {
             return Err(Errno::EINVAL);
         }
         let postorder = self.collect_subtree_postorder(mount_id);
+        Ok(self.detach_subtree_postorder(postorder))
+    }
+
+    /// Like [`Self::detach_subtree`], but verifies atomically under `&mut self` that `mount_id`
+    /// and **every** descendant mount in its subtree belong to `owned`; returns `Err(Errno::EBUSY)`
+    /// without detaching anything if any foreign mount is attached beneath `mount_id`
+    /// (`#134` R6-H10 / R6-H11).
+    pub fn detach_subtree_if_owned(
+        &mut self,
+        mount_id: MountId,
+        owned: &std::collections::BTreeSet<MountId>,
+    ) -> Result<Vec<MountEntry>> {
+        if mount_id == self.root_mount {
+            return Err(Errno::EBUSY);
+        }
+        if !self.mounts.contains_key(&mount_id) {
+            return Err(Errno::EINVAL);
+        }
+        let postorder = self.collect_subtree_postorder(mount_id);
+        if !postorder.iter().all(|id| owned.contains(id)) {
+            return Err(Errno::EBUSY);
+        }
+        Ok(self.detach_subtree_postorder(postorder))
+    }
+
+    fn detach_subtree_postorder(&mut self, postorder: Vec<MountId>) -> Vec<MountEntry> {
         let id_set: HashSet<MountId> = postorder.iter().copied().collect();
         let children_order = self.snapshot_children_for_detached(&id_set);
         let mut removed = Vec::with_capacity(postorder.len());
@@ -371,7 +408,7 @@ impl MountNamespace {
         }
         self.bump_generation();
         DetachedGroup::install(removed, children_order);
-        Ok(Vec::new())
+        Vec::new()
     }
 
     /// Re-parent `mount_id` onto `new_att` (`MS_MOVE` to a non-root target), returning `new_att`

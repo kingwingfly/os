@@ -129,6 +129,10 @@ pub struct CowfsOciPullResp {
     pub nodes_pulled: u64,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Payload for `COWFS_IOC_OCI_IMPORT` (stream a tar or tar+gzip layer from `stream_fd`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -142,6 +146,21 @@ pub struct CowfsOciImportReq {
     pub strip_setuid: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_diff_id: Option<String>,
+    /// Optional expected 96-lowercase-hex cowtree Merkle root head SHA-384 (`#134` R6-H16).
+    /// Verified strictly against the staged root *before* promoting or committing the target
+    /// volume (`ESTALE` on mismatch without mutating the target volume or creating snapshots).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_sha384: Option<String>,
+    /// Optional fixed UNIX epoch timestamp (seconds, `nsec = 0`) applied to fresh volume
+    /// formatting and staging inode timestamps so repeating the same archive against the same
+    /// target volume produces the exact identical deterministic `root_sha384` (`#134` R6-H16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_timestamp_secs: Option<u64>,
+    /// When `true`, stage and verify (`DiffID`, `fsck`, optional `expected_root_sha384`), delete
+    /// the temporary staging volume, and return the computed `root` without creating, promoting,
+    /// or committing the target volume (`#134` R6-H16).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub dry_run: bool,
 }
 
 /// Response for `COWFS_IOC_OCI_IMPORT`.
@@ -264,5 +283,31 @@ mod tests {
         assert!(encoded.contains(r#""tenant":"org-acme""#), "{encoded}");
         let decoded: CowfsOciPushReq = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, with_tenant);
+    }
+
+    #[test]
+    fn oci_import_req_r6_h16_fields_roundtrip_and_default_omission() {
+        let minimal: CowfsOciImportReq = serde_json::from_str(r#"{"stream_fd":3}"#).unwrap();
+        assert!(minimal.expected_root_sha384.is_none());
+        assert!(minimal.stage_timestamp_secs.is_none());
+        assert!(!minimal.dry_run);
+        let encoded_min = serde_json::to_string(&minimal).unwrap();
+        assert!(!encoded_min.contains("expected_root_sha384"), "{encoded_min}");
+        assert!(!encoded_min.contains("stage_timestamp_secs"), "{encoded_min}");
+        assert!(!encoded_min.contains("dry_run"), "{encoded_min}");
+
+        let full = CowfsOciImportReq {
+            stream_fd: 5,
+            snapshot_name: Some("rel-1".into()),
+            target_volume: Some("vol-official-1".into()),
+            strip_setuid: true,
+            expected_diff_id: Some(format!("sha256:{}", "ab".repeat(32))),
+            expected_root_sha384: Some("cd".repeat(48)),
+            stage_timestamp_secs: Some(1_700_000_000),
+            dry_run: true,
+        };
+        let encoded = serde_json::to_string(&full).unwrap();
+        let decoded: CowfsOciImportReq = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, full);
     }
 }

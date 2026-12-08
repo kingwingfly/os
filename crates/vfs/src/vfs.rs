@@ -2081,6 +2081,74 @@ impl Vfs {
         flags: u64,
         data: Option<&str>,
     ) -> Result<MountId> {
+        self.mount_returning_ids(pid, source, target, fstype, flags, data)
+            .await
+            .map(|ids| ids[0])
+    }
+
+    /// Execute a mount transaction and return all affected/allocated [`MountId`]s directly from the
+    /// transaction (`#134` R6-H10): `[bind_id, cloned_child_ids...]` for `MS_BIND | MS_REC`, and a
+    /// single-element `[id]` for all other mount, bind, move, remount, and `MS_PRIVATE` branches.
+    pub async fn mount_returning_ids(
+        &self,
+        pid: u32,
+        source: &str,
+        target: &str,
+        fstype: Option<&str>,
+        flags: u64,
+        data: Option<&str>,
+    ) -> Result<Vec<MountId>> {
+        self.mount_returning_ids_inner(pid, source, target, fstype, flags, data, None)
+            .await
+    }
+
+    /// Execute an `MS_MOVE` transaction while atomically enforcing `expected_root_source` when the
+    /// resolved target is the mount namespace root (`/`), strictly before `switch_root_move`
+    /// mutates the namespace (`#134` R6-B1).
+    ///
+    /// Returns `Err(Errno::EINVAL)` if `flags` is not an `MS_MOVE` transaction. When the resolved
+    /// target is the namespace root, returns `Err(Errno::EACCES)` if `expected_root_source` is
+    /// `None` or disagrees with the resolved source mount's [`MountId`]. Non-root `MS_MOVE`
+    /// targets execute normally.
+    pub async fn move_mount_root_expected(
+        &self,
+        pid: u32,
+        source: &str,
+        target: &str,
+        flags: u64,
+        expected_root_source: Option<MountId>,
+    ) -> Result<MountId> {
+        let clean_with_priv = mount_flags::accepted(flags)?;
+        let clean = clean_with_priv & !mount_flags::MS_PRIVATE;
+        if clean & mount_flags::MS_MOVE == 0
+            || clean & (mount_flags::MS_REMOUNT | mount_flags::MS_BIND) != 0
+        {
+            return Err(Errno::EINVAL);
+        }
+        self.mount_returning_ids_inner(
+            pid,
+            source,
+            target,
+            None,
+            flags,
+            None,
+            Some(expected_root_source),
+        )
+        .await
+        .map(|ids| ids[0])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn mount_returning_ids_inner(
+        &self,
+        pid: u32,
+        source: &str,
+        target: &str,
+        fstype: Option<&str>,
+        flags: u64,
+        data: Option<&str>,
+        expected_root_move_source: Option<Option<MountId>>,
+    ) -> Result<Vec<MountId>> {
         self.with_caller(pid, async move {
             let clean_with_priv = mount_flags::accepted(flags)?;
             let (cred, ns, fs_ctx, fds) = self.snapshot_proc(pid)?;
@@ -2111,7 +2179,7 @@ impl Vfs {
                 if cred.identity.id != 0 {
                     return Err(Errno::EPERM);
                 }
-                return Ok(pin.id());
+                return Ok(vec![pin.id()]);
             }
 
             let clean = non_priv;
@@ -2256,7 +2324,7 @@ impl Vfs {
                     child.slot().set_flags(cf);
                 }
                 ns.borrow_mut().bump_generation();
-                return Ok(pin.id());
+                return Ok(vec![pin.id()]);
             }
 
             // 2. `MS_BIND` (`| MS_REC`)
@@ -2359,6 +2427,7 @@ impl Vfs {
 
                 let ns_id = ns.borrow().id();
                 let bind_id = self.inner.alloc_mount_id();
+                let mut created_ids = vec![bind_id];
                 let req_bind_flags = MountFlags::from_accepted(clean);
                 let apply_bind_flags = |flags: &mut MountFlags| {
                     // R3-H15 / R4-H20 (#134): Apply `MS_RDONLY` and all requested restrictive
@@ -2424,8 +2493,9 @@ impl Vfs {
                         };
                         let mut sub_flags = sub.flags;
                         apply_bind_flags(&mut sub_flags);
+                        let child_id = self.inner.alloc_mount_id();
                         let slot = MountSlot::new(
-                            self.inner.alloc_mount_id(),
+                            child_id,
                             ns_id,
                             sub.root.node,
                             sub.backing,
@@ -2435,6 +2505,7 @@ impl Vfs {
                         );
                         slot.set_allow_other(sub.allow_other);
                         parents.insert(sub.original_id, slot.pin());
+                        created_ids.push(child_id);
                         staged.push_back(MountEntry {
                             slot,
                             parent: Some(child_att),
@@ -2476,7 +2547,7 @@ impl Vfs {
                     .releases
                     .flush_scoped(cred.identity.id, &[])
                     .await;
-                return Ok(bind_id);
+                return Ok(created_ids);
             }
 
             // 3. `MS_MOVE` (including `switch_root` move onto `"/"`)
@@ -2552,7 +2623,15 @@ impl Vfs {
                     if !stage1_tmpfs_root {
                         return Err(Errno::EINVAL);
                     }
-                    let detached = ns.borrow_mut().switch_root_move(src_pin.id())?;
+                    let detached = {
+                        let mut ns_mut = ns.borrow_mut();
+                        if let Some(expected_opt) = expected_root_move_source
+                            && expected_opt != Some(src_pin.id())
+                        {
+                            return Err(Errno::EACCES);
+                        }
+                        ns_mut.switch_root_move(src_pin.id())?
+                    };
                     drop(detached);
                 } else {
                     let dst_last_step = self
@@ -2583,7 +2662,7 @@ impl Vfs {
                     .releases
                     .flush_scoped(cred.identity.id, &[])
                     .await;
-                return Ok(src_pin.id());
+                return Ok(vec![src_pin.id()]);
             }
 
             // 4. New filesystem mount (`fstype` required)
@@ -2724,9 +2803,21 @@ impl Vfs {
                 .releases
                 .flush_scoped(cred.identity.id, &[mounted_prov])
                 .await;
-            Ok(mount_id)
+            Ok(vec![mount_id])
         })
         .await
+    }
+
+    /// True when `root_id` is currently attached in `pid`'s mount namespace and every mount in its
+    /// subtree (including `root_id` itself) belongs to `owned` (`#134` R6-H10 / R6-H11).
+    pub fn subtree_all_owned(
+        &self,
+        pid: u32,
+        root_id: MountId,
+        owned: &std::collections::BTreeSet<MountId>,
+    ) -> bool {
+        self.snapshot_proc(pid)
+            .is_ok_and(|(_, ns, _, _)| ns.borrow().subtree_all_owned(root_id, owned))
     }
 
     pub async fn umount2(&self, pid: u32, target: &str, flags: u32) -> Result<()> {
@@ -2739,6 +2830,36 @@ impl Vfs {
         target: &str,
         flags: u32,
         expected: Option<MountId>,
+    ) -> Result<()> {
+        self.umount2_inner(pid, target, flags, expected, None).await
+    }
+
+    /// Unmount `target` only when its top mount ID equals `expected` AND every mount in `target`'s
+    /// subtree belongs to `owned` (`#134` R6-H10).
+    ///
+    /// Matches [`Self::umount2_expected`] by returning `Ok(())` without mutating the namespace when
+    /// `target` resolves to a different mount ID (or `expected` is no longer attached). When
+    /// `target` resolves to `expected` and any mount in its subtree is absent from `owned`, returns
+    /// `Err(Errno::EBUSY)` strictly before aborting providers, syncing, or detaching anything.
+    pub async fn umount2_expected_owned(
+        &self,
+        pid: u32,
+        target: &str,
+        flags: u32,
+        expected: MountId,
+        owned: &std::collections::BTreeSet<MountId>,
+    ) -> Result<()> {
+        self.umount2_inner(pid, target, flags, Some(expected), Some(owned))
+            .await
+    }
+
+    async fn umount2_inner(
+        &self,
+        pid: u32,
+        target: &str,
+        flags: u32,
+        expected: Option<MountId>,
+        owned: Option<&std::collections::BTreeSet<MountId>>,
     ) -> Result<()> {
         self.with_caller(pid, async move {
             let clean = umount_flags::accepted(flags)?;
@@ -2809,6 +2930,11 @@ impl Vfs {
             if cred.identity.id != 0 && owner_uid != Some(cred.identity.id) {
                 return Err(Errno::EPERM);
             }
+            if let Some(owned_set) = owned
+                && !ns.borrow().subtree_all_owned(target_id, owned_set)
+            {
+                return Err(Errno::EBUSY);
+            }
 
             if clean & umount_flags::MNT_FORCE != 0 {
                 let subtree_providers: Vec<_> = {
@@ -2833,7 +2959,15 @@ impl Vfs {
             }
 
             if clean & umount_flags::MNT_DETACH != 0 {
-                let removed = ns.borrow_mut().detach_subtree(target_id)?;
+                let removed = if let Some(owned_set) = owned {
+                    let mut ns_mut = ns.borrow_mut();
+                    if expected.is_some_and(|id| id != target_id || !ns_mut.contains_mount(id)) {
+                        return Ok(());
+                    }
+                    ns_mut.detach_subtree_if_owned(target_id, owned_set)?
+                } else {
+                    ns.borrow_mut().detach_subtree(target_id)?
+                };
                 drop(removed);
                 let mut flush_provs = Vec::new();
                 if let Some(pp) = parent_prov {
@@ -2852,7 +2986,18 @@ impl Vfs {
                     ns.borrow().check_unmount(target_id)?;
                     fs.sync_fs(&cred).await?;
                 }
-                let removed = ns.borrow_mut().unmount_ordinary(target_id)?;
+                let removed = {
+                    let mut ns_mut = ns.borrow_mut();
+                    if let Some(owned_set) = owned {
+                        if expected.is_some_and(|id| id != target_id || !ns_mut.contains_mount(id)) {
+                            return Ok(());
+                        }
+                        if !ns_mut.subtree_all_owned(target_id, owned_set) {
+                            return Err(Errno::EBUSY);
+                        }
+                    }
+                    ns_mut.unmount_ordinary(target_id)?
+                };
                 let target_prov = Rc::as_ptr(&provider);
                 drop(removed);
                 let mut flush_provs = vec![target_prov];
@@ -5759,5 +5904,206 @@ mod r3_mount_tests {
                 .lines()
                 .any(|l| l.split_whitespace().nth(4) == Some("/m_dst"))
         );
+    }
+
+    #[test]
+    fn r6_h10_rbind_returns_all_ids_and_umount2_expected_owned_blocks_foreign_child() {
+        let vfs = new_tmpfs_vfs();
+        for dir in ["/src", "/dst"] {
+            run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+        }
+        let src_id = run(vfs.mount_returning_ids(1, "tmpfs", "/src", Some("tmpfs"), 0, None))
+            .expect("mount /src");
+        assert_eq!(src_id.len(), 1);
+        run(vfs.mkdirat(1, StartAnchor::Root, "/src/sub", 0o755)).unwrap();
+        let sub_id = run(vfs.mount_returning_ids(1, "tmpfs", "/src/sub", Some("tmpfs"), 0, None))
+            .expect("mount /src/sub");
+        assert_eq!(sub_id.len(), 1);
+        run(vfs.mkdirat(1, StartAnchor::Root, "/src/sub/deep", 0o755)).unwrap();
+        let deep_id =
+            run(vfs.mount_returning_ids(1, "tmpfs", "/src/sub/deep", Some("tmpfs"), 0, None))
+                .expect("mount /src/sub/deep");
+        assert_eq!(deep_id.len(), 1);
+
+        // (a) MS_BIND | MS_REC returns [bind_root, cloned_child, cloned_grandchild].
+        let rbind_ids = run(vfs.mount_returning_ids(
+            1,
+            "/src",
+            "/dst",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC,
+            None,
+        ))
+        .expect("rbind /src -> /dst");
+        assert_eq!(rbind_ids.len(), 3, "expected root + 2 cloned children: {rbind_ids:?}");
+        let owned: std::collections::BTreeSet<MountId> = rbind_ids.iter().copied().collect();
+        assert_eq!(owned.len(), 3, "all returned rbind MountIds must be distinct");
+        let root_bind = rbind_ids[0];
+        let mi_after_rbind = read_mountinfo(&vfs, 1);
+        for (path, expected_id) in [
+            ("/dst", rbind_ids[0]),
+            ("/dst/sub", rbind_ids[1]),
+            ("/dst/sub/deep", rbind_ids[2]),
+        ] {
+            let parsed = mi_after_rbind
+                .lines()
+                .find(|l| l.split_whitespace().nth(4) == Some(path))
+                .and_then(|l| l.split_whitespace().next())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or_else(|| panic!("{path} missing from mountinfo:\n{mi_after_rbind}"));
+            assert_eq!(MountId(parsed), expected_id, "mismatch for {path}");
+        }
+        assert!(vfs.subtree_all_owned(1, root_bind, &owned));
+
+        // (c) Attach a foreign child mount beneath `/dst/sub`: umount2_expected_owned MUST return
+        // EBUSY and leave BOTH the foreign child AND the entire owned rbind subtree untouched.
+        run(vfs.mkdirat(1, StartAnchor::Root, "/dst/sub/foreign", 0o755)).unwrap();
+        let foreign_id = run(vfs.mount_returning_id(
+            1,
+            "tmpfs",
+            "/dst/sub/foreign",
+            Some("tmpfs"),
+            0,
+            None,
+        ))
+        .expect("mount foreign child");
+        assert!(!owned.contains(&foreign_id));
+        assert!(!vfs.subtree_all_owned(1, root_bind, &owned));
+
+        for flags in [
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            umount_flags::MNT_FORCE | umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+        ] {
+            let err = run(vfs.umount2_expected_owned(1, "/dst", flags, root_bind, &owned))
+                .unwrap_err();
+            assert_eq!(err, Errno::EBUSY);
+            let mi = read_mountinfo(&vfs, 1);
+            for path in ["/dst", "/dst/sub", "/dst/sub/deep", "/dst/sub/foreign"] {
+                assert!(
+                    mi.lines().any(|l| l.split_whitespace().nth(4) == Some(path)),
+                    "{path} must remain mounted after EBUSY:\n{mi}"
+                );
+            }
+        }
+
+        // Calling with a different `expected` ID is a harmless Ok(()) no-op matching umount2_expected.
+        run(vfs.umount2_expected_owned(
+            1,
+            "/dst",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            foreign_id,
+            &owned,
+        ))
+        .unwrap();
+        assert!(
+            read_mountinfo(&vfs, 1)
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/dst"))
+        );
+
+        // (b) Remove the foreign mount: now every descendant is in `owned` and detach succeeds.
+        run(vfs.umount2(1, "/dst/sub/foreign", umount_flags::MNT_DETACH)).unwrap();
+        assert!(vfs.subtree_all_owned(1, root_bind, &owned));
+        run(vfs.umount2_expected_owned(
+            1,
+            "/dst",
+            umount_flags::MNT_DETACH | umount_flags::UMOUNT_NOFOLLOW,
+            root_bind,
+            &owned,
+        ))
+        .unwrap();
+        let mi_final = read_mountinfo(&vfs, 1);
+        for path in ["/dst", "/dst/sub", "/dst/sub/deep"] {
+            assert!(
+                !mi_final.lines().any(|l| l.split_whitespace().nth(4) == Some(path)),
+                "{path} should be detached:\n{mi_final}"
+            );
+        }
+        // Unrelated original `/src` mounts stay intact.
+        assert!(
+            mi_final
+                .lines()
+                .any(|l| l.split_whitespace().nth(4) == Some("/src/sub/deep"))
+        );
+    }
+
+    #[test]
+    fn r6_b1_move_mount_root_expected_checks_before_mutating_root() {
+        let vfs = new_tmpfs_vfs();
+        for dir in ["/sysroot", "/other", "/carrier", "/sysroot/carrier"] {
+            run(vfs.mkdirat(1, StartAnchor::Root, dir, 0o755)).unwrap();
+        }
+        let sysroot_id = run(vfs.mount_returning_id(
+            1,
+            "tmpfs",
+            "/sysroot",
+            Some("tmpfs"),
+            0,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/sysroot/carrier", 0o755)).unwrap();
+        let other_id =
+            run(vfs.mount_returning_id(1, "tmpfs", "/other", Some("tmpfs"), 0, None)).unwrap();
+        let carrier_id =
+            run(vfs.mount_returning_id(1, "tmpfs", "/carrier", Some("tmpfs"), 0, None)).unwrap();
+
+        // Non-MS_MOVE flags rejected with EINVAL.
+        assert_eq!(
+            run(vfs.move_mount_root_expected(
+                1,
+                "/sysroot",
+                "/",
+                mount_flags::MS_BIND,
+                Some(sysroot_id),
+            )),
+            Err(Errno::EINVAL)
+        );
+        // Non-root MS_MOVE runs normally regardless of expected_root_source.
+        assert_eq!(
+            run(vfs.move_mount_root_expected(
+                1,
+                "/carrier",
+                "/sysroot/carrier",
+                mount_flags::MS_MOVE,
+                None,
+            )),
+            Ok(carrier_id)
+        );
+
+        let ns = vfs.snapshot_proc(1).unwrap().1;
+        let orig_root = ns.borrow().root_mount_id();
+        // Mismatched or absent expected_root_source fails with EACCES BEFORE mutating `/`.
+        assert_eq!(
+            run(vfs.move_mount_root_expected(1, "/other", "/", mount_flags::MS_MOVE, None)),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(
+            run(vfs.move_mount_root_expected(
+                1,
+                "/other",
+                "/other/..",
+                mount_flags::MS_MOVE,
+                Some(sysroot_id),
+            )),
+            Err(Errno::EACCES)
+        );
+        assert_eq!(ns.borrow().root_mount_id(), orig_root);
+        assert!(!ns.borrow().is_root_switched());
+
+        // Matching expected_root_source succeeds and promotes `sysroot_id` to `/`.
+        assert_eq!(
+            run(vfs.move_mount_root_expected(
+                1,
+                "/sysroot",
+                "/",
+                mount_flags::MS_MOVE,
+                Some(sysroot_id),
+            )),
+            Ok(sysroot_id)
+        );
+        assert_eq!(ns.borrow().root_mount_id(), sysroot_id);
+        assert!(ns.borrow().is_root_switched());
+        assert_ne!(sysroot_id, other_id);
     }
 }

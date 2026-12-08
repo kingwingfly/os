@@ -2072,6 +2072,12 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> CowFs<H, P> {
         elapsed_ns >= i128::from(DIRTY_COMMIT_DEADLINE_SECS) * 1_000_000_000
     }
 
+    /// True when this handle has uncommitted live writes, an in-flight commit, or a pending
+    /// post-commit view (`#134` R6-H8).
+    pub fn has_dirty_overlay(&self) -> bool {
+        self.state.borrow().is_dirty()
+    }
+
     /// Milliseconds remaining until the 5-second dirty commit deadline fires, or `None` if clean /
     /// read-only / closed / unmodified ephemeral fork.
     pub fn ms_until_dirty_deadline(&self) -> Option<u64> {

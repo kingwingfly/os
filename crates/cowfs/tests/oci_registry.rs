@@ -17,7 +17,7 @@ use os_oci::{
     OciImageManifest, OciTokenResponse, parse_sha256_digest,
 };
 use cowtree::memory::{MemoryHeadStore, MemoryPackStore};
-use cowtree::{PackId, WriterMode};
+use cowtree::{HeadStore, PackId, WriterMode};
 use os_cowfs::{
     COWFS_PACK_ID_ANNOTATION, CowFs, CowFsConfig, CowFsOpenMode, CowFsVolumeDevice, OciClient,
     OciHttpReply, OciPushOptions, OciTransport, PackStore, VolumeId, attach_pqc_signature,
@@ -1149,13 +1149,75 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
         assert!(!sink.0.is_empty());
 
         // 2. Import into a fresh volume via VolumeDevice::cowfs_oci_import
+        let imp_hs = Rc::new(MemoryHeadStore::new());
         let imp_dev = CowFsVolumeDevice::unmounted(
             VolumeId("ioctl-imp".into()),
-            Rc::new(MemoryHeadStore::new()),
+            Rc::clone(&imp_hs),
             Rc::new(MemoryPackStore::new()),
             WriterModel::Local,
             Durability::TreeCommit,
             test_clock(),
+        );
+        // R6-H16: dry-run computes exact deterministic root without creating volume; invalid
+        // expected_root_sha384 fails EINVAL; wrong root fails ESTALE leaving volume untouched;
+        // exact root promotes cleanly.
+        let tar_bytes = sink.0.clone();
+        let bad_hex_req = CowfsOciImportReq {
+            stream_fd: 0,
+            snapshot_name: None,
+            target_volume: None,
+            strip_setuid: false,
+            expected_diff_id: None,
+            expected_root_sha384: Some("00".repeat(48)),
+            stage_timestamp_secs: Some(1_700_000_000),
+            dry_run: false,
+        };
+        let mut s_bad_hex = VecStream(tar_bytes.clone(), 0);
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_import(&imp_dev, &bad_hex_req, &mut s_bad_hex)
+                .await
+                .unwrap_err(),
+            abi::Errno::EINVAL
+        );
+        let dry_req = CowfsOciImportReq {
+            stream_fd: 0,
+            snapshot_name: Some("ignored".into()),
+            target_volume: None,
+            strip_setuid: false,
+            expected_diff_id: Some(exp_resp.diff_id.clone()),
+            expected_root_sha384: None,
+            stage_timestamp_secs: Some(1_700_000_000),
+            dry_run: true,
+        };
+        let mut s_dry = VecStream(tar_bytes.clone(), 0);
+        let dry_resp: CowfsOciImportResp =
+            vfs::vblk::VolumeDevice::cowfs_oci_import(&imp_dev, &dry_req, &mut s_dry)
+                .await
+                .unwrap();
+        assert_eq!(
+            imp_hs.read_head(&VolumeId("ioctl-imp".into())).await.unwrap_err(),
+            abi::Errno::ENOENT
+        );
+        let wrong_req = CowfsOciImportReq {
+            stream_fd: 0,
+            snapshot_name: Some("imported".into()),
+            target_volume: None,
+            strip_setuid: false,
+            expected_diff_id: Some(exp_resp.diff_id.clone()),
+            expected_root_sha384: Some("aa".repeat(48)),
+            stage_timestamp_secs: Some(1_700_000_000),
+            dry_run: false,
+        };
+        let mut s_wrong = VecStream(tar_bytes.clone(), 0);
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_import(&imp_dev, &wrong_req, &mut s_wrong)
+                .await
+                .unwrap_err(),
+            abi::Errno::ESTALE
+        );
+        assert_eq!(
+            imp_hs.read_head(&VolumeId("ioctl-imp".into())).await.unwrap_err(),
+            abi::Errno::ENOENT
         );
         let imp_req = CowfsOciImportReq {
             stream_fd: 0,
@@ -1163,12 +1225,16 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
             target_volume: None,
             strip_setuid: false,
             expected_diff_id: Some(exp_resp.diff_id.clone()),
+            expected_root_sha384: Some(dry_resp.root.clone()),
+            stage_timestamp_secs: Some(1_700_000_000),
+            dry_run: false,
         };
-        let mut src_stream = VecStream(sink.0, 0);
+        let mut src_stream = VecStream(tar_bytes, 0);
         let imp_resp: CowfsOciImportResp =
             vfs::vblk::VolumeDevice::cowfs_oci_import(&imp_dev, &imp_req, &mut src_stream)
                 .await
                 .unwrap();
+        assert_eq!(imp_resp.root, dry_resp.root);
         assert_eq!(imp_resp.diff_id, exp_resp.diff_id);
         assert_eq!(imp_resp.snapshot.as_deref(), Some("imported"));
 

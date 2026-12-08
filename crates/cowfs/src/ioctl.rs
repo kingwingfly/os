@@ -1250,6 +1250,21 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
             {
                 return Err(Errno::EINVAL);
             }
+            let expected_root_digest = match req.expected_root_sha384.as_deref() {
+                Some(raw) => {
+                    if raw.len() != 96
+                        || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                    let parsed = cowtree::Digest::from_hex(raw).map_err(|_| Errno::EINVAL)?;
+                    if parsed == cowtree::Digest::ZERO {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
             let mut raw = Vec::new();
             let mut buf = vec![0u8; 64 * 1024];
             let limit = REGISTRY_DEFAULT_MAX_BLOB_BYTES as usize;
@@ -1269,6 +1284,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 } else {
                     SetuidPolicy::Reject
                 },
+                expected_root_digest,
+                stage_timestamp_secs: req.stage_timestamp_secs,
+                dry_run: req.dry_run,
                 ..Default::default()
             };
             let layers = [OciTarLayerInput {

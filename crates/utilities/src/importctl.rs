@@ -81,7 +81,7 @@ Usage:
       [--trust <TRUST_JSON>] [--trust-sha384 <96_HEX>]
       [--stage-official-volume] [--stage-revision <N>]
       [--stage-ttl-secs <60..=3600> | --stage-expires-at-ms <EPOCH_MS>]
-      [--root-sha384 <96_HEX>]
+      [--root-sha384 <96_HEX>] [--stage-timestamp-secs <EPOCH_SECS>] [--dry-run]
       [--manifest-out <PATH>] [--sig-out <PATH>]
       [--register] [--json]
   importctl pull-oci <CATALOG_ID_OR_REF>
@@ -149,19 +149,19 @@ fn normalize_org_id(raw: &str) -> String {
     }
 }
 
-/// Strip an optional `org:` prefix and validate a canonical organization/workspace slug (`R5-M16`).
+/// Strip an optional `org:` prefix and validate a canonical organization/workspace slug matching
+/// kernel `oci_bridge::validate_oci_ioctl_tenant` (`R5-M16`, `R6-M22`): lowercase `[a-z0-9-]` slug
+/// (`abi::sysroot::valid_slug`) or canonical `personal-<u32>` without zero-padding.
 fn canonical_org_slug(raw: &str, label: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     let slug = trimmed.strip_prefix("org:").unwrap_or(trimmed);
-    if slug.is_empty()
-        || slug == "."
-        || slug == ".."
-        || slug.contains(':')
-        || slug.chars().any(char::is_whitespace)
-        || !slug
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    let tenant = format!("org-{slug}");
+    let valid = if slug.starts_with("personal-") {
+        is_personal_workspace_slug(slug)
+    } else {
+        abi::sysroot::valid_slug(slug)
+    };
+    if !valid || !abi::boot::valid_bls_source_segment(&tenant) {
         return Err(format!("invalid organization slug '{raw}' for {label}"));
     }
     Ok(slug.to_owned())
@@ -169,7 +169,7 @@ fn canonical_org_slug(raw: &str, label: &str) -> Result<String, String> {
 
 fn is_personal_workspace_slug(slug: &str) -> bool {
     slug.strip_prefix("personal-")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) && rest.parse::<u32>().is_ok())
+        .is_some_and(|rest| rest.parse::<u32>().is_ok_and(|uid| uid.to_string() == rest))
 }
 
 fn valid_catalog_volume_id(s: &str) -> bool {
@@ -261,6 +261,17 @@ fn resolve_publish_identity(
                 && p != OFFICIAL_PUBLISHER
             {
                 return Err("official_public scope strictly requires --publisher root".into());
+            }
+            let official_org = OFFICIAL_STAGING_TENANT
+                .strip_prefix("org-")
+                .unwrap_or("personal-0");
+            if let Some(raw_org) = meta.org.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let slug = canonical_org_slug(raw_org, "--org")?;
+                if slug != official_org {
+                    return Err(format!(
+                        "official_public scope rejects conflicting --org '{raw_org}' (only '{official_org}' or omitted is allowed)"
+                    ));
+                }
             }
             if let Some(t) = meta.tenant.as_deref().map(str::trim).filter(|s| !s.is_empty())
                 && t != OFFICIAL_STAGING_TENANT
@@ -443,6 +454,16 @@ fn parse_positive_u64(flag: &str, raw: &str) -> Result<u64, String> {
         .map_err(|_| format!("invalid integer for {flag}: '{raw}'"))?;
     if v == 0 {
         return Err(format!("{flag} must be >= 1"));
+    }
+    Ok(v)
+}
+
+/// Parse an official-staging replay-fence revision within the exact SQLite signed-integer range
+/// `1..=i64::MAX as u64` (`#134` R6-M9, matching Worker `catalog.rs`).
+fn parse_stage_revision(flag: &str, raw: &str) -> Result<u64, String> {
+    let v = parse_positive_u64(flag, raw)?;
+    if v > i64::MAX as u64 {
+        return Err(format!("{flag} must be between 1 and {} (got {v})", i64::MAX));
     }
     Ok(v)
 }
@@ -905,15 +926,26 @@ fn fsck_cowfs_snapshot_on_fd(
     Ok(resp)
 }
 
-/// Run authoritative kernel `COWFS_IOC_FSCK` against a `/dev/...` `os-cowfs` device or an
-/// `OSCOWA1` `.cowpack` archive to compute & verify its authentic cowtree Merkle root head
-/// (`#134` H9).
-fn fsck_cowfs_snapshot(
-    target_path: &str,
-    expected_volume: Option<String>,
-    snapshot: Option<String>,
-    archive: bool,
-) -> Result<CowfsFsckResp, String> {
+/// Inspect an already-open descriptor via `fstatat(fd, ".", AT_SYMLINK_NOFOLLOW)` to determine
+/// whether it refers to a directory (`#134` R6-M21). Fails closed on unexpected stat errors rather
+/// than trusting pathname prefixes such as `/dev/`.
+fn fd_is_dir(fd: u32, target_label: &str) -> Result<bool, String> {
+    match batch_call(Call::FstatAt {
+        dirfd: fd.into(),
+        path: ".".into(),
+        nofollow: true,
+    }) {
+        Ok(val) => {
+            let st: abi::Stat = serde_json::from_value(val)
+                .map_err(|e| format!("invalid fstat response on '{target_label}': {e}"))?;
+            Ok(st.is_dir())
+        }
+        Err(e) if e.errno == Errno::ENOTDIR => Ok(false),
+        Err(e) => Err(format!("cannot fstat '{target_label}': {e}")),
+    }
+}
+
+fn open_cowfs_target_ro(target_path: &str) -> Result<FdGuard, String> {
     let opened = batch_call(Call::Open {
         path: target_path.to_owned(),
         flags: abi::O_RDONLY,
@@ -932,9 +964,52 @@ fn fsck_cowfs_snapshot(
     let fd = opened["fd"]
         .as_u64()
         .ok_or_else(|| "cowfs target open returned no fd".to_owned())? as u32;
-    let res = fsck_cowfs_snapshot_on_fd(fd, target_path, expected_volume, snapshot, archive);
-    let _ = batch_call(Call::Close { fd: fd.into() });
-    res
+    Ok(FdGuard(fd))
+}
+
+fn fsck_mounted_cowfs_fd(
+    opened: &OpenedMountedCowfs,
+    target_path: &str,
+    explicit_volume_id: Option<&str>,
+    snapshot: Option<String>,
+) -> Result<CowfsFsckResp, String> {
+    if let Some(existing_vol) = explicit_volume_id
+        && existing_vol != opened.info.volume
+    {
+        return Err(format!(
+            "--volume-id '{existing_vol}' disagrees with mounted cowfs volume '{}' at '{target_path}'",
+            opened.info.volume
+        ));
+    }
+    let resp = fsck_cowfs_snapshot_on_fd(opened.fd.0, target_path, None, snapshot, false)?;
+    if resp.volume != opened.info.volume {
+        return Err(format!(
+            "COWFS_IOC_FSCK volume '{}' disagrees with COWFS_IOC_INFO volume '{}' on '{target_path}'",
+            resp.volume, opened.info.volume
+        ));
+    }
+    Ok(resp)
+}
+
+/// Run authoritative kernel `COWFS_IOC_FSCK` against a `/dev/...` `os-cowfs` device or an
+/// `OSCOWA1` `.cowpack` archive to compute & verify its authentic cowtree Merkle root head
+/// (`#134` H9 / R6-M21). If the opened FD is a directory, always verify its identity via
+/// `COWFS_IOC_INFO` and send `volume: None` instead of a sibling-volume selector.
+fn fsck_cowfs_snapshot(
+    target_path: &str,
+    expected_volume: Option<String>,
+    snapshot: Option<String>,
+    archive: bool,
+) -> Result<CowfsFsckResp, String> {
+    let fd = open_cowfs_target_ro(target_path)?;
+    if !archive && fd_is_dir(fd.0, target_path)? {
+        let info = probe_cowfs_info_on_fd(fd.0, target_path)?.ok_or_else(|| {
+            format!("cannot push plain host directory '{target_path}': not a mounted cowfs volume")
+        })?;
+        let opened = OpenedMountedCowfs { fd, info };
+        return fsck_mounted_cowfs_fd(&opened, target_path, expected_volume.as_deref(), snapshot);
+    }
+    fsck_cowfs_snapshot_on_fd(fd.0, target_path, expected_volume, snapshot, archive)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1320,8 +1395,11 @@ fn stage_official_public_volume(
             "stage-official-volume requires a non-zero lowercase 96-hex --root-sha384, got '{expected_root_sha384}'"
         ));
     }
-    if revision == 0 {
-        return Err("stage-official-volume --revision must be >= 1".into());
+    if revision == 0 || revision > i64::MAX as u64 {
+        return Err(format!(
+            "stage-official-volume --revision must be between 1 and {} (got {revision})",
+            i64::MAX
+        ));
     }
     if ttl_secs.is_some() && explicit_expires_at_ms.is_some() {
         return Err(
@@ -1450,6 +1528,7 @@ fn maybe_stage_official_volume_for_meta(
     if meta.scope != Some(CatalogScope::OfficialPublic) {
         return Err("--stage-official-volume applies only to --scope official_public".into());
     }
+    let _ = resolve_publish_identity(meta, CatalogScope::OfficialPublic, false)?;
     let del_id = meta
         .delegation_id
         .as_deref()
@@ -1577,6 +1656,7 @@ fn open_archive_ro(tar_path: &str) -> Result<FdGuard, String> {
     Ok(FdGuard(in_fd))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_tar_into_cowfs_device(
     tar_path: &str,
     preopened_tar: Option<FdGuard>,
@@ -1584,6 +1664,9 @@ fn import_tar_into_cowfs_device(
     snapshot_name: Option<String>,
     target_volume: Option<String>,
     strip_setuid: bool,
+    expected_root_sha384: Option<String>,
+    stage_timestamp_secs: Option<u64>,
+    dry_run: bool,
 ) -> Result<CowfsOciImportResp, String> {
     let dev_open = batch_call(Call::Open {
         path: dev_path.to_owned(),
@@ -1615,6 +1698,9 @@ fn import_tar_into_cowfs_device(
         target_volume,
         strip_setuid,
         expected_diff_id: None,
+        expected_root_sha384,
+        stage_timestamp_secs,
+        dry_run,
     };
     let res = batch_call(Call::Ioctl {
         fd: dev_fd.0.into(),
@@ -1824,7 +1910,7 @@ fn parse_publish_flag(
         "--stage-official-volume" => meta.stage_official_volume = true,
         "--stage-revision" => {
             let raw = take(i, "--stage-revision")?;
-            meta.stage_revision = Some(parse_positive_u64("--stage-revision", &raw)?);
+            meta.stage_revision = Some(parse_stage_revision("--stage-revision", &raw)?);
         }
         "--stage-ttl-secs" => {
             let raw = take(i, "--stage-ttl-secs")?;
@@ -2014,6 +2100,8 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
     let mut rooted_symlinks = false;
     let mut snapshot: Option<String> = None;
     let mut expected_import_root: Option<String> = None;
+    let mut stage_timestamp_secs: Option<u64> = None;
+    let mut dry_run = false;
     let mut meta = PublishMetaArgs::default();
 
     let mut i = 1;
@@ -2059,6 +2147,17 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                 }
                 expected_import_root = Some(raw.clone());
             }
+            "--stage-timestamp-secs" => {
+                i += 1;
+                let raw = args
+                    .get(i)
+                    .ok_or("missing value for --stage-timestamp-secs")?;
+                let secs = raw.parse::<u64>().map_err(|_| {
+                    format!("--stage-timestamp-secs must be a non-negative integer, got '{raw}'")
+                })?;
+                stage_timestamp_secs = Some(secs);
+            }
+            "--dry-run" => dry_run = true,
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
@@ -2079,6 +2178,21 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
     let is_cowfs_dev = target.starts_with("/dev/");
     if expected_import_root.is_some() && !is_cowfs_dev {
         return Err("--root-sha384 applies only when importing into a /dev/... cowfs volume".into());
+    }
+    if stage_timestamp_secs.is_some() && !is_cowfs_dev {
+        return Err(
+            "--stage-timestamp-secs applies only when importing into a /dev/... cowfs volume"
+                .into(),
+        );
+    }
+    if dry_run && !is_cowfs_dev {
+        return Err("--dry-run applies only when importing into a /dev/... cowfs volume".into());
+    }
+    if dry_run && (meta.stage_official_volume || wants_manifest) {
+        return Err(
+            "--dry-run cannot be combined with --stage-official-volume, --sign-key, --manifest-out, --sig-out, or --register"
+                .into(),
+        );
     }
     validate_no_orphan_stage_flags(&meta)?;
     let mut preopened_tar: Option<FdGuard> = None;
@@ -2130,6 +2244,9 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                 snapshot.clone(),
                 meta.volume_id.clone(),
                 strip_setuid,
+                expected_import_root.clone(),
+                stage_timestamp_secs,
+                dry_run,
             )?;
             if let Some(ref exp_root) = expected_import_root
                 && !ct_eq_str(exp_root, &resp.root)
@@ -2398,6 +2515,7 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
             "uncompressed_bytes": uncompressed_bytes,
             "diff_id": diff_id,
             "root_digest_sha384": root_sha384,
+            "dry_run": dry_run,
             "push": push_resp,
             "signature_referrer_digest": referrer_digest,
             "manifest_json": manifest_json,
@@ -2409,8 +2527,9 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
             serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
         ))
     } else {
+        let verb = if dry_run { "dry-run verified" } else { "imported" };
         let mut msg = format!(
-            "imported {entries_imported} entries ({uncompressed_bytes} bytes, root={root_sha384}) into {target}\n"
+            "{verb} {entries_imported} entries ({uncompressed_bytes} bytes, root={root_sha384}) into {target}\n"
         );
         if let Some(ref sig) = dual_sig {
             msg.push_str(&format!(
@@ -2430,6 +2549,37 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
 struct OpenedMountedCowfs {
     fd: FdGuard,
     info: CowfsInfoResp,
+}
+
+fn probe_cowfs_info_on_fd(fd: u32, path: &str) -> Result<Option<CowfsInfoResp>, String> {
+    match batch_call(Call::Ioctl {
+        fd: fd.into(),
+        request: cowfs_ioctl::COWFS_IOC_INFO,
+        arg: Value::Null,
+    }) {
+        Ok(val) => {
+            let info: CowfsInfoResp = serde_json::from_value(val)
+                .map_err(|e| format!("invalid COWFS_IOC_INFO response on '{path}': {e}"))?;
+            if info.volume.trim().is_empty() {
+                return Err(format!(
+                    "COWFS_IOC_INFO returned empty volume identifier on '{path}'"
+                ));
+            }
+            Ok(Some(info))
+        }
+        Err(e)
+            if matches!(
+                e.errno,
+                Errno::ENOTTY | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::ENOTBLK
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) if matches!(e.errno, Errno::EACCES | Errno::EPERM) => {
+            Err(format!("permission denied probing cowfs mount '{path}'; re-run with sudo"))
+        }
+        Err(e) => Err(format!("COWFS_IOC_INFO failed on '{path}': {e}")),
+    }
 }
 
 /// Probe whether `path` is a mounted `FsType::Cowfs` directory (`#134` R5-H18 / R5-L7).
@@ -2458,34 +2608,7 @@ fn probe_mounted_cowfs_dir(path: &str) -> Result<Option<OpenedMountedCowfs>, Str
             .as_u64()
             .ok_or_else(|| format!("directory open returned no fd for '{path}'"))? as u32,
     );
-    match batch_call(Call::Ioctl {
-        fd: fd.0.into(),
-        request: cowfs_ioctl::COWFS_IOC_INFO,
-        arg: Value::Null,
-    }) {
-        Ok(val) => {
-            let info: CowfsInfoResp = serde_json::from_value(val)
-                .map_err(|e| format!("invalid COWFS_IOC_INFO response on '{path}': {e}"))?;
-            if info.volume.trim().is_empty() {
-                return Err(format!(
-                    "COWFS_IOC_INFO returned empty volume identifier on '{path}'"
-                ));
-            }
-            Ok(Some(OpenedMountedCowfs { fd, info }))
-        }
-        Err(e)
-            if matches!(
-                e.errno,
-                Errno::ENOTTY | Errno::ENOSYS | Errno::EOPNOTSUPP | Errno::ENOTBLK
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(e) if matches!(e.errno, Errno::EACCES | Errno::EPERM) => {
-            Err(format!("permission denied probing cowfs mount '{path}'; re-run with sudo"))
-        }
-        Err(e) => Err(format!("COWFS_IOC_INFO failed on '{path}': {e}")),
-    }
+    Ok(probe_cowfs_info_on_fd(fd.0, path)?.map(|info| OpenedMountedCowfs { fd, info }))
 }
 
 fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
@@ -2560,7 +2683,7 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
         None
     };
 
-    let (target_path, is_cowfs_dev, is_archive, mounted_cowfs) = if let Some((
+    let (target_path, is_cowfs_dev, is_archive, mut mounted_cowfs) = if let Some((
         dir_path,
         snap_opt,
         opened,
@@ -2610,41 +2733,40 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
 
     validate_no_orphan_stage_flags(&meta)?;
     let explicit_volume_id = meta.volume_id.clone();
-    // R5-H18 (#134): On a mounted cowfs directory, compare `--volume-id` against the open FD's
-    // `COWFS_IOC_INFO` volume ID and issue `COWFS_IOC_FSCK` on THAT SAME open FD with
-    // `volume: None` (matching `cowfsck.rs:224-233`) so kernel checks the exact mounted RO head
-    // instead of using `req.volume` to select a sibling volume. Also keep `volume: None` for
-    // direct `/dev/vdN` paths (`device.is_none()`) so `--volume-id` verifies rather than overrides.
+    // R5-H18 / R6-M21 (#134): On a mounted cowfs directory (detected via `fstat` on the opened FD,
+    // including when passed via `--device /dev/...` or a `/dev/...` symlink/mount), compare
+    // `--volume-id` against the open FD's `COWFS_IOC_INFO` volume ID, issue `COWFS_IOC_FSCK` on
+    // THAT SAME open FD with `volume: None` (so kernel checks the exact mounted RO head instead of
+    // selecting a sibling volume), and retain that open FD for subsequent push/attach ioctls.
     let fsck = if let Some(ref opened) = mounted_cowfs {
-        if let Some(ref existing_vol) = explicit_volume_id
-            && existing_vol != &opened.info.volume
-        {
-            return Err(format!(
-                "--volume-id '{existing_vol}' disagrees with mounted cowfs volume '{}' at '{target_path}'",
-                opened.info.volume
-            ));
-        }
-        let resp = fsck_cowfs_snapshot_on_fd(
-            opened.fd.0,
-            &target_path,
-            None,
-            snapshot.clone(),
-            false,
-        )?;
-        if resp.volume != opened.info.volume {
-            return Err(format!(
-                "COWFS_IOC_FSCK volume '{}' disagrees with COWFS_IOC_INFO volume '{}' on '{target_path}'",
-                resp.volume, opened.info.volume
-            ));
-        }
-        resp
-    } else {
-        let selector_volume = if device.is_some() {
-            explicit_volume_id.clone()
+        fsck_mounted_cowfs_fd(opened, &target_path, explicit_volume_id.as_deref(), snapshot.clone())?
+    } else if !is_archive {
+        let fd = open_cowfs_target_ro(&target_path)?;
+        if fd_is_dir(fd.0, &target_path)? {
+            let info = probe_cowfs_info_on_fd(fd.0, &target_path)?.ok_or_else(|| {
+                format!(
+                    "cannot push plain host directory '{target_path}': directory tree hashes are NOT os-cowfs cowtree Merkle roots; import into a /dev/... cowfs volume first (e.g. `importctl import-tar <tar> --target /dev/vdN --snapshot <snap>`)"
+                )
+            })?;
+            let opened = OpenedMountedCowfs { fd, info };
+            let resp = fsck_mounted_cowfs_fd(
+                &opened,
+                &target_path,
+                explicit_volume_id.as_deref(),
+                snapshot.clone(),
+            )?;
+            mounted_cowfs = Some(opened);
+            resp
         } else {
-            None
-        };
-        fsck_cowfs_snapshot(&target_path, selector_volume, snapshot.clone(), is_archive)?
+            let selector_volume = if device.is_some() {
+                explicit_volume_id.clone()
+            } else {
+                None
+            };
+            fsck_cowfs_snapshot_on_fd(fd.0, &target_path, selector_volume, snapshot.clone(), false)?
+        }
+    } else {
+        fsck_cowfs_snapshot(&target_path, None, snapshot.clone(), true)?
     };
     if let Some(ref supplied) = root_sha384
         && !ct_eq_str(supplied, &fsck.root)
@@ -3579,7 +3701,7 @@ fn cmd_stage_official_volume(args: &[String], as_json: bool) -> Result<String, S
             }
             "--revision" => {
                 let raw = take(&mut i, "--revision")?;
-                revision = Some(parse_positive_u64("--revision", &raw)?);
+                revision = Some(parse_stage_revision("--revision", &raw)?);
             }
             "--ttl-secs" => {
                 let raw = take(&mut i, "--ttl-secs")?;
@@ -4171,6 +4293,7 @@ mod tests {
                     assert_eq!(path, "/dev/vd1");
                     Ok(json!({ "fd": 7 }))
                 }
+                Call::FstatAt { .. } => Err(abi::Error::from(Errno::ENOTDIR)),
                 Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
                     let req: CowfsFsckReq = serde_json::from_value(arg.clone()).unwrap();
                     assert_eq!(req.snapshot.as_deref(), Some("v1"));
@@ -4306,6 +4429,7 @@ mod tests {
         let (no_key_err, _) = with_mock_batch(
             move |call| match call {
                 Call::Open { .. } => Ok(json!({ "fd": 8 })),
+                Call::FstatAt { .. } => Err(abi::Error::from(Errno::ENOTDIR)),
                 Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
                     Ok(serde_json::to_value(CowfsFsckResp {
                         ok: true,
@@ -4602,6 +4726,7 @@ mod tests {
         let (oci_tenant_err, _) = with_mock_batch(
             move |call| match call {
                 Call::Open { .. } => Ok(json!({ "fd": 9 })),
+                Call::FstatAt { .. } => Err(abi::Error::from(Errno::ENOTDIR)),
                 Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
                     Ok(serde_json::to_value(CowfsFsckResp {
                         ok: true,
@@ -5242,6 +5367,7 @@ mod tests {
         let (drift_err, _) = with_mock_batch(
             move |call| match call {
                 Call::Open { .. } => Ok(json!({ "fd": 21 })),
+                Call::FstatAt { .. } => Err(abi::Error::from(Errno::ENOTDIR)),
                 Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
                     Ok(mk_fsck("vol-acme", &ra))
                 }
@@ -5553,6 +5679,7 @@ mod tests {
         let priv_out = with_mock_batch(
             move |call| match call {
                 Call::Open { .. } => Ok(json!({ "fd": 81 })),
+                Call::FstatAt { .. } => Err(abi::Error::from(Errno::ENOTDIR)),
                 Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
                     Ok(mk_fsck("vol-priv", &ra))
                 }
@@ -5733,6 +5860,7 @@ mod tests {
         let off_out = with_mock_batch(
             move |call| match call {
                 Call::Open { .. } => Ok(json!({ "fd": 82 })),
+                Call::FstatAt { .. } => Err(abi::Error::from(Errno::ENOTDIR)),
                 Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
                     Ok(mk_fsck("vol-official-staged", &ra))
                 }
@@ -5882,5 +6010,430 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn r6_h16_m9_m21_m22_cli_closures() {
+        use abi::contract::{Durability, WriterModel};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let root_a = "1a".repeat(48);
+
+        // 1. R6-H16: `import-tar` passes `expected_root_sha384`, `stage_timestamp_secs`, and
+        //    `dry_run` inside `CowfsOciImportReq`, rejects `--dry-run` combined with staging/manifest,
+        //    and surfaces pre-commit kernel `ESTALE`.
+        let captured_req: Arc<Mutex<Option<CowfsOciImportReq>>> = Arc::new(Mutex::new(None));
+        let cap_c = captured_req.clone();
+        let ra = root_a.clone();
+        let dry_out = with_mock_batch(
+            move |call| match call {
+                Call::Open { path, .. } if path == "/dev/vd1" => Ok(json!({ "fd": 41 })),
+                Call::Open { path, .. } if path == "/tmp/app.tgz" => Ok(json!({ "fd": 42 })),
+                Call::Ioctl { request, arg, .. }
+                    if *request == cowfs_ioctl::COWFS_IOC_OCI_IMPORT =>
+                {
+                    let req: CowfsOciImportReq = serde_json::from_value(arg.clone()).unwrap();
+                    *cap_c.lock().unwrap() = Some(req);
+                    Ok(serde_json::to_value(CowfsOciImportResp {
+                        volume: "vol-off-1".into(),
+                        root: ra.clone(),
+                        epoch: 0,
+                        snapshot: None,
+                        diff_id: format!("sha256:{}", "dd".repeat(32)),
+                        entries_imported: 2,
+                        uncompressed_bytes: 1024,
+                    })
+                    .unwrap())
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "import-tar",
+                    "/tmp/app.tgz",
+                    "--target",
+                    "/dev/vd1",
+                    "--volume-id",
+                    "vol-off-1",
+                    "--root-sha384",
+                    &root_a,
+                    "--stage-timestamp-secs",
+                    "1700000000",
+                    "--dry-run",
+                    "--json",
+                ]))
+            },
+        )
+        .unwrap();
+        assert!(dry_out.contains(r#""dry_run": true"#), "{dry_out}");
+        let sent = captured_req.lock().unwrap().clone().unwrap();
+        assert_eq!(sent.expected_root_sha384.as_deref(), Some(root_a.as_str()));
+        assert_eq!(sent.stage_timestamp_secs, Some(1_700_000_000));
+        assert!(sent.dry_run);
+
+        let (stale_err, _) = with_mock_batch(
+            |call| match call {
+                Call::Open { path, .. } if path == "/dev/vd1" => Ok(json!({ "fd": 43 })),
+                Call::Open { path, .. } if path == "/tmp/app.tgz" => Ok(json!({ "fd": 44 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_IMPORT => {
+                    Err(abi::Error::from(Errno::ESTALE))
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "import-tar",
+                    "/tmp/app.tgz",
+                    "--target",
+                    "/dev/vd1",
+                    "--root-sha384",
+                    &root_a,
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert!(stale_err.contains("cowfs OCI import failed"), "{stale_err}");
+
+        let (dry_combo_err, _) = run_inner(&sv(&[
+            "import-tar",
+            "/tmp/app.tgz",
+            "--target",
+            "/dev/vd1",
+            "--scope",
+            "official_public",
+            "--volume-id",
+            "vol-off-1",
+            "--delegation-id",
+            "del-1",
+            "--root-sha384",
+            &root_a,
+            "--stage-official-volume",
+            "--dry-run",
+        ]))
+        .unwrap_err();
+        assert!(dry_combo_err.contains("--dry-run"), "{dry_combo_err}");
+
+        // 2. R6-M9: reject `--stage-revision` / `--revision` == 0 or > i64::MAX.
+        let max_ok = i64::MAX.to_string();
+        let over_max = (i64::MAX as u64 + 1).to_string();
+        assert_eq!(
+            parse_stage_revision("--stage-revision", &max_ok).unwrap(),
+            i64::MAX as u64
+        );
+        assert!(parse_stage_revision("--stage-revision", "0").is_err());
+        assert!(parse_stage_revision("--stage-revision", &over_max).is_err());
+        let (rev_zero_err, _) = run_inner(&sv(&[
+            "stage-official-volume",
+            "--volume-id",
+            "vol-1",
+            "--delegation-id",
+            "del-1",
+            "--root-sha384",
+            &root_a,
+            "--revision",
+            "0",
+            "--sign-key",
+            "/tmp/none.key",
+        ]))
+        .unwrap_err();
+        assert!(rev_zero_err.contains("--revision"), "{rev_zero_err}");
+        let (rev_hi_err, _) = run_inner(&sv(&[
+            "stage-official-volume",
+            "--volume-id",
+            "vol-1",
+            "--delegation-id",
+            "del-1",
+            "--root-sha384",
+            &root_a,
+            "--revision",
+            &over_max,
+            "--sign-key",
+            "/tmp/none.key",
+        ]))
+        .unwrap_err();
+        assert!(rev_hi_err.contains(&max_ok), "{rev_hi_err}");
+        let bundle = PublisherKeyBundle::generate().unwrap();
+        assert!(
+            stage_official_public_volume(
+                "vol-1",
+                None,
+                "del-1",
+                None,
+                None,
+                &root_a,
+                0,
+                Some(300),
+                None,
+                &bundle,
+            )
+            .is_err()
+        );
+        assert!(
+            stage_official_public_volume(
+                "vol-1",
+                None,
+                "del-1",
+                None,
+                None,
+                &root_a,
+                i64::MAX as u64 + 1,
+                Some(300),
+                None,
+                &bundle,
+            )
+            .is_err()
+        );
+
+        // 3. R6-M21: `--device /dev/...` opening a mounted CowFS directory FD is detected via
+        //    `fstat` (`Call::FstatAt(fd, ".", nofollow=true)` returning `S_IFDIR`), rejects a
+        //    sibling volume selector BEFORE calling `COWFS_IOC_FSCK`, and sends `volume: None`
+        //    when `--volume-id` matches `COWFS_IOC_INFO` on the retained FD.
+        let dir_stat = serde_json::to_value(abi::Stat {
+            mode: abi::S_IFDIR | 0o755,
+            ..abi::Stat::default()
+        })
+        .unwrap();
+        let mk_info = |vol: &str, root: &str| {
+            serde_json::to_value(CowfsInfoResp {
+                snapshot: None,
+                format_version: 2,
+                volume: vol.into(),
+                root: root.into(),
+                incarnation: 1,
+                fence: 1,
+                epoch: 2,
+                writer_model: WriterModel::Fenced,
+                durability: Durability::FencedCommit,
+                read_only: true,
+                parent_volume: None,
+            })
+            .unwrap()
+        };
+        let mk_fsck = |vol: &str, root: &str| {
+            serde_json::to_value(CowfsFsckResp {
+                ok: true,
+                volume: vol.into(),
+                format_version: 2,
+                epoch: 2,
+                root: root.into(),
+                subvols_checked: 1,
+                nodes_verified: 4,
+                extents_verified: 2,
+                packs_verified: 1,
+                orphan_inodes: 0,
+                errors: Vec::new(),
+            })
+            .unwrap()
+        };
+
+        let ds = dir_stat.clone();
+        let ra = root_a.clone();
+        let fsck_hits = Arc::new(AtomicUsize::new(0));
+        let fh_c = fsck_hits.clone();
+        let (sib_err, _) = with_mock_batch(
+            move |call| match call {
+                Call::Open { path, .. } if path == "/dev/cowfs-mnt" => Ok(json!({ "fd": 51 })),
+                Call::FstatAt {
+                    dirfd: abi::FdRef::Fd(51),
+                    path,
+                    nofollow: true,
+                } if path == "." => Ok(ds.clone()),
+                Call::Ioctl {
+                    fd: abi::FdRef::Fd(51),
+                    request,
+                    ..
+                } if *request == cowfs_ioctl::COWFS_IOC_INFO => Ok(mk_info("vol-mounted", &ra)),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    fh_c.fetch_add(1, Ordering::SeqCst);
+                    panic!("must NOT run fsck with sibling selector on directory FD");
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "push-snapshot",
+                    "vol-sibling",
+                    "--device",
+                    "/dev/cowfs-mnt",
+                    "--kind",
+                    "rootfs",
+                    "--scope",
+                    "org",
+                    "--org",
+                    "acme",
+                    "--slug",
+                    "app",
+                    "--version",
+                    "1.0.0",
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert!(sib_err.contains("disagrees with mounted cowfs volume"), "{sib_err}");
+        assert_eq!(fsck_hits.load(Ordering::SeqCst), 0);
+
+        let ds = dir_stat;
+        let ra = root_a.clone();
+        let seen_fsck_vol: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let sfv_c = seen_fsck_vol.clone();
+        let _ok_dir = with_mock_batch(
+            move |call| match call {
+                Call::Open { path, .. } if path == "/dev/cowfs-mnt" => Ok(json!({ "fd": 52 })),
+                Call::FstatAt {
+                    dirfd: abi::FdRef::Fd(52),
+                    path,
+                    nofollow: true,
+                } if path == "." => Ok(ds.clone()),
+                Call::Ioctl {
+                    fd: abi::FdRef::Fd(52),
+                    request,
+                    ..
+                } if *request == cowfs_ioctl::COWFS_IOC_INFO => Ok(mk_info("vol-mounted", &ra)),
+                Call::Ioctl {
+                    fd: abi::FdRef::Fd(52),
+                    request,
+                    arg,
+                } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    let req: CowfsFsckReq = serde_json::from_value(arg.clone()).unwrap();
+                    *sfv_c.lock().unwrap() = Some(req.volume);
+                    Ok(mk_fsck("vol-mounted", &ra))
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "push-snapshot",
+                    "vol-mounted",
+                    "--device",
+                    "/dev/cowfs-mnt",
+                    "--kind",
+                    "rootfs",
+                    "--scope",
+                    "org",
+                    "--org",
+                    "acme",
+                    "--publisher-key-id",
+                    "pk-1",
+                    "--slug",
+                    "app",
+                    "--version",
+                    "1.0.0",
+                ]))
+            },
+        )
+        .unwrap();
+        assert_eq!(*seen_fsck_vol.lock().unwrap(), Some(None));
+
+        // Real char device (`ENOTDIR` on `FstatAt`) still forwards explicit `--device` volume selector.
+        let ra = root_a;
+        let dev_fsck_vol: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let dfv_c = dev_fsck_vol.clone();
+        let _ok_dev = with_mock_batch(
+            move |call| match call {
+                Call::Open { path, .. } if path == "/dev/vd1" => Ok(json!({ "fd": 53 })),
+                Call::FstatAt {
+                    dirfd: abi::FdRef::Fd(53),
+                    path,
+                    nofollow: true,
+                } if path == "." => Err(abi::Error::from(Errno::ENOTDIR)),
+                Call::Ioctl {
+                    fd: abi::FdRef::Fd(53),
+                    request,
+                    arg,
+                } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    let req: CowfsFsckReq = serde_json::from_value(arg.clone()).unwrap();
+                    *dfv_c.lock().unwrap() = Some(req.volume);
+                    Ok(mk_fsck("vol-sibling", &ra))
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "push-snapshot",
+                    "vol-sibling",
+                    "--device",
+                    "/dev/vd1",
+                    "--kind",
+                    "rootfs",
+                    "--scope",
+                    "org",
+                    "--org",
+                    "acme",
+                    "--publisher-key-id",
+                    "pk-1",
+                    "--slug",
+                    "app",
+                    "--version",
+                    "1.0.0",
+                ]))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *dev_fsck_vol.lock().unwrap(),
+            Some(Some("vol-sibling".to_owned()))
+        );
+
+        // 4. R6-M22: reject conflicting `--org` under `--scope official_public`, and align slug /
+        //    personal-UID validation strictly with kernel `oci_bridge::validate_oci_ioctl_tenant`.
+        for bad in [
+            "Acme",
+            "my_org",
+            "org.dot",
+            "-acme",
+            "acme-",
+            "personal-",
+            "personal-00",
+            "personal-01",
+            "personal-foo",
+            "personal-4294967296",
+            "org:Acme",
+            "org:personal-00",
+        ] {
+            assert!(
+                canonical_org_slug(bad, "--org").is_err(),
+                "must reject invalid slug '{bad}'"
+            );
+        }
+        for (raw, want) in [
+            ("acme", "acme"),
+            ("org:acme-1", "acme-1"),
+            ("personal-0", "personal-0"),
+            ("org:personal-42", "personal-42"),
+        ] {
+            assert_eq!(canonical_org_slug(raw, "--org").unwrap(), want);
+        }
+
+        let bad_off = PublishMetaArgs {
+            org: Some("acme".into()),
+            ..PublishMetaArgs::default()
+        };
+        let Err(bad_off_err) =
+            resolve_publish_identity(&bad_off, CatalogScope::OfficialPublic, false)
+        else {
+            panic!("expected conflicting --org error");
+        };
+        assert!(bad_off_err.contains("conflicting --org"), "{bad_off_err}");
+        let bad_off_uid = PublishMetaArgs {
+            org: Some("personal-1".into()),
+            ..PublishMetaArgs::default()
+        };
+        assert!(resolve_publish_identity(&bad_off_uid, CatalogScope::OfficialPublic, false).is_err());
+        let ok_off_org = PublishMetaArgs {
+            org: Some("personal-0".into()),
+            ..PublishMetaArgs::default()
+        };
+        let resolved_off =
+            resolve_publish_identity(&ok_off_org, CatalogScope::OfficialPublic, false).unwrap();
+        assert_eq!(resolved_off.workspace_tenant, OFFICIAL_STAGING_TENANT);
+        assert!(resolved_off.org_slug.is_none());
     }
 }
