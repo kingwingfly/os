@@ -2059,3 +2059,85 @@ test('Phase 3 (#134): PublishCatalogDdi portalVaultGrants binding/swap/replay re
   assert.equal(await p4, null);
   assert.equal(broker.pendingCount(), 0);
 });
+
+test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separate from root_digest_sha384 and enforces verified canonical catalog items', async () => {
+  const [settingsSrc, vaultWorkerSrc] = await Promise.all([
+    readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/kernel/vault-worker.js', import.meta.url), 'utf8'),
+  ]);
+
+  // H9: Raw `.tar` digest MUST be returned as `archive_sha384`, NEVER written into `[data-catalog-pub-digest]`.
+  assert.equal(
+    /digestInp\.value\s*=\s*info\./.test(settingsSrc),
+    false,
+    'H9: handleCatalogTarSelected must NEVER write raw tar SHA-384 into root_digest_sha384 input',
+  );
+  assert.ok(settingsSrc.includes('archive_sha384'), 'H9: inspectTarArchiveFile must name raw tar digest archive_sha384');
+  assert.ok(
+    settingsSrc.includes('statusEl.dataset.archiveSha384 = info.archive_sha384'),
+    'H9: Settings must record archive_sha384 strictly as pre-check status metadata',
+  );
+  assert.ok(
+    settingsSrc.includes('root_digest_sha384 === catalogTarState.archive_sha384'),
+    'H9: Publish handler must reject submitting raw tar archive_sha384 as root_digest_sha384',
+  );
+  assert.ok(
+    settingsSrc.includes('if (!volume_id && !oci_ref)'),
+    'H9: Publish handler must require a materialized backing target (tenant+volume_id or oci_ref)',
+  );
+
+  // H13: Behavioral check on canonicalCatalogItemId & isActionableVerifiedCatalogItem extracted from settings.js.
+  const helperStart = settingsSrc.indexOf('function canonicalCatalogItemId(item)');
+  const helperEnd = settingsSrc.indexOf('async function handleCatalogTarSelected(file)');
+  assert.ok(helperStart > 0 && helperEnd > helperStart, 'canonical catalog helpers must exist in settings.js');
+  const { canonicalCatalogItemId, isActionableVerifiedCatalogItem } = new Function(
+    `${settingsSrc.slice(helperStart, helperEnd)}; return { canonicalCatalogItemId, isActionableVerifiedCatalogItem };`,
+  )();
+  const goodDigest = 'a'.repeat(96);
+  const validOrg = {
+    id: 'ddi:acme:rootfs:1.0.0',
+    scope: 'org',
+    publisher: 'org:acme',
+    slug: 'rootfs',
+    version: '1.0.0',
+    root_digest_sha384: goodDigest,
+    revoked: false,
+    verification: { status: 'verified' },
+  };
+  const validOfficial = {
+    id: 'ddi:official_public:os-base:4.0.0',
+    scope: 'official_public',
+    publisher: 'root',
+    slug: 'os-base',
+    version: '4.0.0',
+    root_digest_sha384: goodDigest,
+    revoked: false,
+    verification: { status: 'verified' },
+  };
+  assert.equal(canonicalCatalogItemId(validOrg), 'ddi:acme:rootfs:1.0.0');
+  assert.equal(canonicalCatalogItemId(validOfficial), 'ddi:official_public:os-base:4.0.0');
+  assert.equal(isActionableVerifiedCatalogItem(validOrg), true);
+  assert.equal(isActionableVerifiedCatalogItem(validOfficial), true);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, id: 'ddi:evil:rootfs:1.0.0' }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, publisher: 'root' }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOfficial, publisher: 'org:acme' }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, verification: { status: 'invalid' } }), false);
+  assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, revoked: true }), false);
+  assert.equal(
+    settingsSrc.includes('root=cowfs:remote:') || settingsSrc.includes('root=oci:catalog:'),
+    false,
+    'H13: Add boot entry drawer must not synthesize unsupported root strings from raw locators without a claim',
+  );
+  assert.ok(
+    settingsSrc.includes('saveBtn.disabled = busy || !matchingSr;'),
+    'H13: Write BLS Entry button must remain disabled until a verified claim matches',
+  );
+  assert.ok(
+    settingsSrc.includes('scopeOrg: catalogOrgFilter || orgSlug'),
+    'H14: Pin button must store pins in the active filtered workspace scope_org',
+  );
+
+  // H12 static parity check: vault-worker excludes PORTAL_BOUND_VAULT_RPCS.
+  assert.ok(vaultWorkerSrc.includes('PORTAL_BOUND_VAULT_RPCS'));
+  assert.ok(vaultWorkerSrc.includes('requirePortalGrant: true'));
+});

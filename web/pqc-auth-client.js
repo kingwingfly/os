@@ -4698,6 +4698,8 @@ export function pqcVerifyColdRootDelegationV4(
   return {
     ok: true,
     delegationId: d.delegation_id,
+    publisherKeyId: d.publisher_key_id,
+    keyEpoch: d.key_epoch,
     delegateDsaPk,
     delegateSlhPk,
     dsaKidHex: d.dsa_kid_hex,
@@ -4750,22 +4752,56 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
   if (manifest.schema_version !== CATALOG_DDI_V4_VERSION) {
     return invalid('Unsupported manifest schema_version (v4 dual-signature required; v3 rejected).');
   }
-  const expectedPublisher = item.scope === 'official_public' ? 'root' : item.publisher_org_id;
-  const expectedEnc = item.scope === 'official_public' ? 'public_unencrypted' : 'encrypted';
+  const parseOptLocator = v => {
+    if (v === undefined || v === null) return { ok: true, value: null };
+    if (typeof v !== 'string' || v.length === 0) return { ok: false, value: null };
+    return { ok: true, value: v };
+  };
+  const canonicalId = (() => {
+    if (typeof manifest.slug !== 'string' || !manifest.slug || typeof manifest.version !== 'string' || !manifest.version) {
+      return null;
+    }
+    if (manifest.scope === 'official_public') {
+      return manifest.publisher === 'root' ? `ddi:official_public:${manifest.slug}:${manifest.version}` : null;
+    }
+    if ((manifest.scope === 'private' || manifest.scope === 'org') && typeof manifest.publisher === 'string' && manifest.publisher.startsWith('org:')) {
+      const seg = manifest.publisher.slice(4);
+      return /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(seg) ? `ddi:${seg}:${manifest.slug}:${manifest.version}` : null;
+    }
+    return null;
+  })();
+  const expectedPubOrgId = manifest.scope === 'official_public' ? 'official:root' : manifest.publisher;
+  const expectedEnc = manifest.scope === 'official_public' ? 'public_unencrypted' : 'encrypted';
+  const mTenant = parseOptLocator(manifest.tenant);
+  const iTenant = parseOptLocator(item.tenant);
+  const mVol = parseOptLocator(manifest.volume_id);
+  const iVol = parseOptLocator(item.volume_id);
+  const mOci = parseOptLocator(manifest.oci_ref);
+  const iOci = parseOptLocator(item.oci_ref);
+  const outerDelId = parseOptLocator(item.delegation_id);
   if (
-    manifest.publisher !== expectedPublisher
-    || (typeof item.publisher === 'string' && item.publisher !== expectedPublisher)
+    canonicalId === null
+    || item.id !== canonicalId
+    || item.publisher !== manifest.publisher
+    || item.publisher_org_id !== expectedPubOrgId
     || manifest.scope !== item.scope
     || manifest.kind !== item.kind
     || manifest.slug !== item.slug
     || manifest.version !== item.version
+    || typeof manifest.publisher_key_id !== 'string' || !manifest.publisher_key_id
     || manifest.publisher_key_id !== item.publisher_key_id
-    || Number(manifest.key_epoch) !== Number(item.key_epoch)
-    || !Number.isInteger(manifest.key_epoch) || manifest.key_epoch < 1
+    || !Number.isInteger(manifest.key_epoch) || manifest.key_epoch < 1 || manifest.key_epoch > 0xffffffff
+    || !Number.isInteger(item.key_epoch) || manifest.key_epoch !== item.key_epoch
     || !PQC_HEX96_RE.test(String(manifest.root_digest_sha384 ?? ''))
     || manifest.root_digest_sha384 !== item.root_digest_sha384
     || item.encryption_mode !== expectedEnc
     || (manifest.encryption_mode !== undefined && manifest.encryption_mode !== expectedEnc)
+    || !mTenant.ok || !iTenant.ok || mTenant.value !== iTenant.value
+    || !mVol.ok || !iVol.ok || mVol.value !== iVol.value
+    || Boolean(mTenant.value) !== Boolean(mVol.value)
+    || !mOci.ok || !iOci.ok || mOci.value !== iOci.value
+    || !outerDelId.ok
+    || (manifest.scope !== 'official_public' && outerDelId.value !== null)
   ) {
     return invalid('Catalog metadata does not match canonical manifest_json bindings.');
   }
@@ -4791,9 +4827,11 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
   }
 
   let baseResult;
-  if (item.scope === 'official_public') {
-    if (item.publisher_org_id !== 'official:root') {
-      baseResult = invalid('official_public entry has non-root publisher_org_id.');
+  if (manifest.scope === 'official_public') {
+    if (options.delegationsError) {
+      baseResult = unpinned(String(options.delegationsError));
+    } else if (options.delegationsFetchFailed === true) {
+      baseResult = unpinned('Cold-root delegation revocation lookup failed.');
     } else if (!options.trustJson || !PQC_HEX96_RE.test(String(options.pinnedTrustSha384 ?? ''))) {
       baseResult = unpinned('No local pinned OS_IMAGE_TRUST_SHA384 trust bundle loaded to verify cold-root delegation.');
     } else {
@@ -4804,34 +4842,56 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
         const trust = parseStrictUniqueJson(options.trustJson);
         if (!trust || trust.format !== 'os.trust' || trust.version !== CATALOG_DDI_V4_VERSION) {
           baseResult = invalid('Pinned trust bundle is not a valid os.trust v4 document.');
+        } else if (
+          options.requireRemoteRevocations === true
+          && (!Array.isArray(options.delegations)
+            || !Array.isArray(options.revokedDelegations)
+            || !Number.isSafeInteger(options.minDelegationRevocationSeq)
+            || options.minDelegationRevocationSeq < 0)
+        ) {
+          baseResult = unpinned('Missing fresh remote cold-root delegation revocation snapshot.');
         } else {
           // Search ONLY independent `/api/cloud/trust/delegations` + pinned `trust.delegations`
-          // (never trusting arbitrary unpinned pubkeys).
+          // and enforce inner signed ColdRootDelegationV4 parity (Phase 3 R2 H15).
+          const expectedDelId = outerDelId.value;
           const candidates = [];
           const extDelegations = Array.isArray(options.delegations) ? options.delegations : [];
           for (const row of extDelegations) {
-            if (!row || row.revoked_at != null) continue;
+            if (!row || typeof row !== 'object' || row.revoked_at != null) continue;
             if (typeof row.trust_sha384 === 'string' && !pqcCtEqualAscii(row.trust_sha384, options.pinnedTrustSha384)) {
               continue;
             }
-            if (item.delegation_id && row.delegation_id !== item.delegation_id) continue;
-            if (row.publisher_key_id !== item.publisher_key_id || Number(row.key_epoch) !== Number(item.key_epoch)) {
-              continue;
-            }
+            const outerMatch = (
+              (expectedDelId === null || row.delegation_id === expectedDelId)
+              && row.publisher_key_id === manifest.publisher_key_id
+              && row.key_epoch === manifest.key_epoch
+            );
             const parsedDel = typeof row.delegation_json === 'string'
               ? parseStrictUniqueJson(row.delegation_json)
               : row.signed;
-            if (parsedDel) candidates.push(parsedDel);
+            const innerD = parsedDel?.delegation;
+            const innerMatch = Boolean(
+              innerD && typeof innerD === 'object'
+              && (expectedDelId === null || innerD.delegation_id === expectedDelId)
+              && innerD.publisher_key_id === manifest.publisher_key_id
+              && innerD.key_epoch === manifest.key_epoch,
+            );
+            if (!outerMatch && !innerMatch) continue;
+            if (!parsedDel) {
+              candidates.push({ invalidReason: 'Malformed remote delegation_json.' });
+            } else {
+              candidates.push({ signed: parsedDel, outerRow: row });
+            }
           }
           if (Array.isArray(trust.delegations)) {
             for (const signed of trust.delegations) {
               const d = signed?.delegation;
-              if (!d) continue;
-              if (item.delegation_id && d.delegation_id !== item.delegation_id) continue;
-              if (d.publisher_key_id !== item.publisher_key_id || Number(d.key_epoch) !== Number(item.key_epoch)) {
+              if (!d || typeof d !== 'object') continue;
+              if (expectedDelId !== null && d.delegation_id !== expectedDelId) continue;
+              if (d.publisher_key_id !== manifest.publisher_key_id || d.key_epoch !== manifest.key_epoch) {
                 continue;
               }
-              candidates.push(signed);
+              candidates.push({ signed, outerRow: null });
             }
           }
           if (candidates.length === 0) {
@@ -4840,7 +4900,32 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
             let verifiedDel = null;
             let lastReason = 'Cold-root delegation verification failed.';
             for (const cand of candidates) {
-              const delCheck = pqcVerifyColdRootDelegationV4(cand, trust, {
+              if (cand.invalidReason) {
+                lastReason = cand.invalidReason;
+                continue;
+              }
+              const innerD = cand.signed?.delegation;
+              if (cand.outerRow && innerD && typeof innerD === 'object') {
+                const r = cand.outerRow;
+                if (
+                  r.delegation_id !== innerD.delegation_id
+                  || r.publisher_key_id !== innerD.publisher_key_id
+                  || !Number.isInteger(r.key_epoch) || r.key_epoch !== innerD.key_epoch
+                  || (r.scope !== undefined && r.scope !== innerD.scope)
+                  || (r.publisher !== undefined && r.publisher !== innerD.publisher)
+                  || (r.dsa_kid_hex !== undefined && r.dsa_kid_hex !== innerD.dsa_kid_hex)
+                  || (r.slh_kid_hex !== undefined && r.slh_kid_hex !== innerD.slh_kid_hex)
+                  || (r.ml_dsa_87_pk_b64 !== undefined && r.ml_dsa_87_pk_b64 !== innerD.ml_dsa_87_pk_b64)
+                  || (r.slh_dsa_sha2_256s_pk_b64 !== undefined && r.slh_dsa_sha2_256s_pk_b64 !== innerD.slh_dsa_sha2_256s_pk_b64)
+                  || (r.not_before !== undefined && r.not_before !== innerD.not_before)
+                  || (r.expires_at !== undefined && r.expires_at !== innerD.expires_at)
+                  || (r.revocation_seq !== undefined && r.revocation_seq !== innerD.revocation_seq)
+                ) {
+                  lastReason = 'Remote delegation outer row metadata does not match inner signed ColdRootDelegationV4.';
+                  continue;
+                }
+              }
+              const delCheck = pqcVerifyColdRootDelegationV4(cand.signed, trust, {
                 minRevocationSeq: options.minDelegationRevocationSeq ?? 0,
                 revokedDelegations: options.revokedDelegations ?? [],
                 nowSec: options.nowSec ?? Math.floor(Date.now() / 1000),
@@ -4848,6 +4933,14 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
               });
               if (!delCheck.ok) {
                 lastReason = delCheck.reason;
+                continue;
+              }
+              if (
+                delCheck.publisherKeyId !== manifest.publisher_key_id
+                || delCheck.keyEpoch !== manifest.key_epoch
+                || (expectedDelId !== null && delCheck.delegationId !== expectedDelId)
+              ) {
+                lastReason = 'Inner signed ColdRootDelegationV4 does not match manifest publisher_key_id, key_epoch, or delegation_id.';
                 continue;
               }
               const dsaOk = Boolean(pqcVerify.verify_ml_dsa_87(CATALOG_DDI_V4_DOMAIN, transcript, delCheck.delegateDsaPk, mldsaSig));
@@ -4874,17 +4967,22 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
       }
     }
   } else {
-    // Private / Org: verify STRICTLY against independent `/api/cloud/trust/publisher-pins`.
+    // Private / Org: verify STRICTLY against independent `/api/cloud/trust/publisher-pins`
+    // scoped to `scope_org_id` AND `subject_org_id` (Phase 3 R2 H14 — zero cross-scope pooling!).
+    const targetScopeOrgId = typeof options.scopeOrgId === 'string' && options.scopeOrgId.trim()
+      ? options.scopeOrgId.trim()
+      : manifest.publisher;
     const allPins = Array.isArray(options.pins) ? options.pins : [];
     const matchingPins = allPins.filter(pin => (
       pin
       && typeof pin === 'object'
       && pin.revoked_at == null
-      && pin.subject_org_id === item.publisher_org_id
-      && pin.publisher_key_id === item.publisher_key_id
+      && pin.scope_org_id === targetScopeOrgId
+      && pin.subject_org_id === manifest.publisher
+      && pin.publisher_key_id === manifest.publisher_key_id
     ));
     if (matchingPins.length === 0) {
-      baseResult = unpinned(`Publisher key '${item.publisher_key_id}' is not pinned in /api/cloud/trust/publisher-pins.`);
+      baseResult = unpinned(`Publisher key '${manifest.publisher_key_id}' is not pinned in trust scope '${targetScopeOrgId}'.`);
     } else {
       let matched = null;
       let lastReason = 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s signature failed against pinned publisher key.';
@@ -4906,6 +5004,7 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
         if (dsaOk && slhOk) {
           matched = {
             pinId: pin.id,
+            scopeOrgId: targetScopeOrgId,
             dsaKidHex: computedDsaKid,
             slhKidHex: computedSlhKid,
           };
@@ -4919,8 +5018,9 @@ export async function pqcVerifyCatalogDdiItem(item, options = {}) {
         ? {
             status: 'verified',
             badge: 'Verified (Pinned Dual-Sig)',
-            reason: `Verified against independent publisher pin ${matched.pinId}.`,
+            reason: `Verified against independent publisher pin ${matched.pinId} (${matched.scopeOrgId}).`,
             pin_id: matched.pinId,
+            scope_org_id: matched.scopeOrgId,
             dsa_kid_hex: matched.dsaKidHex,
             slh_kid_hex: matched.slhKidHex,
             algorithm: 'ml-dsa-87+slh-dsa-sha2-256s',
@@ -4955,39 +5055,78 @@ export async function pqcVerifyCatalogDdiList(items, options = {}) {
       pqcVerify = null;
     }
   }
+  const api = getCrypto(options.crypto);
   const out = [];
   for (const item of list) {
     const verification = await pqcVerifyCatalogDdiItem(item, { ...options, pqcVerify });
+    const isSigVerified = verification.status === 'verified' || verification.signature_status === 'verified';
     let manifestMeta = null;
     if (typeof item?.manifest_json === 'string') {
       manifestMeta = parseStrictUniqueJson(item.manifest_json);
     }
-    out.push({
-      id: String(item?.id ?? ''),
-      slug: String(item?.slug ?? ''),
-      version: String(item?.version ?? ''),
-      kind: String(item?.kind ?? ''),
-      scope: String(item?.scope ?? ''),
-      publisher: String(item?.publisher ?? ''),
-      publisher_org_id: String(item?.publisher_org_id ?? ''),
-      publisher_key_id: String(item?.publisher_key_id ?? ''),
-      key_epoch: Number(item?.key_epoch ?? 0),
-      tenant: item?.tenant ?? null,
-      volume_id: item?.volume_id ?? null,
-      oci_ref: item?.oci_ref ?? null,
-      root_digest_sha384: String(item?.root_digest_sha384 ?? ''),
-      manifest_sha384: String(item?.manifest_sha384 ?? ''),
-      delegation_id: item?.delegation_id ?? null,
-      encryption_mode: String(item?.encryption_mode ?? ''),
-      description: typeof manifestMeta?.description === 'string' ? manifestMeta.description : null,
-      architecture: typeof manifestMeta?.architecture === 'string' ? manifestMeta.architecture : null,
-      size_bytes: Number.isSafeInteger(manifestMeta?.size_bytes) ? manifestMeta.size_bytes : null,
-      created_by: Number.isInteger(item?.created_by) ? item.created_by : null,
-      created_at: Number.isFinite(Number(item?.created_at)) ? Number(item.created_at) : null,
-      revoked_at: item?.revoked_at ?? null,
-      revoked: Boolean(item?.revoked || item?.revoked_at != null),
-      verification,
-    });
+    if (isSigVerified && manifestMeta && typeof manifestMeta === 'object') {
+      const idSeg = manifestMeta.scope === 'official_public'
+        ? 'official_public'
+        : String(manifestMeta.publisher).slice(4);
+      const computedSha = await sha384Hex(PQC_UTF8_ENC.encode(item.manifest_json), api);
+      const encMode = manifestMeta.encryption_mode
+        ?? (manifestMeta.scope === 'official_public' ? 'public_unencrypted' : 'encrypted');
+      out.push({
+        id: `ddi:${idSeg}:${manifestMeta.slug}:${manifestMeta.version}`,
+        slug: manifestMeta.slug,
+        version: manifestMeta.version,
+        kind: manifestMeta.kind,
+        scope: manifestMeta.scope,
+        publisher: manifestMeta.publisher,
+        publisher_org_id: manifestMeta.scope === 'official_public' ? 'official:root' : manifestMeta.publisher,
+        publisher_key_id: manifestMeta.publisher_key_id,
+        key_epoch: manifestMeta.key_epoch,
+        tenant: typeof manifestMeta.tenant === 'string' && manifestMeta.tenant ? manifestMeta.tenant : null,
+        volume_id: typeof manifestMeta.volume_id === 'string' && manifestMeta.volume_id ? manifestMeta.volume_id : null,
+        oci_ref: typeof manifestMeta.oci_ref === 'string' && manifestMeta.oci_ref ? manifestMeta.oci_ref : null,
+        root_digest_sha384: manifestMeta.root_digest_sha384,
+        manifest_sha384: computedSha,
+        delegation_id: verification.delegation_id ?? null,
+        encryption_mode: encMode,
+        description: typeof manifestMeta.description === 'string' ? manifestMeta.description : null,
+        architecture: typeof manifestMeta.architecture === 'string' ? manifestMeta.architecture : null,
+        size_bytes: Number.isSafeInteger(manifestMeta.size_bytes) ? manifestMeta.size_bytes : null,
+        created_by: Number.isInteger(item?.created_by) ? item.created_by : null,
+        created_at: Number.isSafeInteger(manifestMeta.created_at)
+          ? manifestMeta.created_at
+          : (Number.isFinite(Number(item?.created_at)) ? Number(item.created_at) : null),
+        revoked_at: item?.revoked_at ?? null,
+        revoked: Boolean(item?.revoked || item?.revoked_at != null),
+        verification,
+      });
+    } else {
+      out.push({
+        id: String(item?.id ?? ''),
+        slug: String(item?.slug ?? ''),
+        version: String(item?.version ?? ''),
+        kind: String(item?.kind ?? ''),
+        scope: String(item?.scope ?? ''),
+        publisher: String(item?.publisher ?? ''),
+        publisher_org_id: String(item?.publisher_org_id ?? ''),
+        publisher_key_id: String(item?.publisher_key_id ?? ''),
+        key_epoch: Number.isInteger(item?.key_epoch) ? item.key_epoch : 0,
+        tenant: null,
+        volume_id: null,
+        oci_ref: null,
+        root_digest_sha384: String(item?.root_digest_sha384 ?? ''),
+        manifest_sha384: '',
+        delegation_id: null,
+        encryption_mode: String(item?.encryption_mode ?? ''),
+        description: typeof manifestMeta?.description === 'string' ? manifestMeta.description : null,
+        architecture: typeof manifestMeta?.architecture === 'string' ? manifestMeta.architecture : null,
+        size_bytes: Number.isSafeInteger(manifestMeta?.size_bytes) ? manifestMeta.size_bytes : null,
+        created_by: Number.isInteger(item?.created_by) ? item.created_by : null,
+        created_at: Number.isFinite(Number(item?.created_at)) ? Number(item.created_at) : null,
+        revoked_at: item?.revoked_at ?? null,
+        revoked: Boolean(item?.revoked || item?.revoked_at != null),
+        verification,
+      });
+    }
   }
   return out;
 }

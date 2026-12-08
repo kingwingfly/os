@@ -27,20 +27,55 @@ export function findBootSysroot(target, sysroots) {
     : undefined;
 }
 
-// CowFS volume identity is fixed by the selected BLS root coordinates.
+const VOLUME_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const TENANT_RE = /^[a-z0-9-]{1,64}$/;
+
+export function isValidCloudVolumeId(value) {
+  return typeof value === 'string' && VOLUME_ID_RE.test(value) && value !== '.' && value !== '..';
+}
+
+export function isValidCloudTenant(value) {
+  return typeof value === 'string' && TENANT_RE.test(value);
+}
+
+// CowFS volume identity is fixed by the selected BLS root coordinates; OCI catalog claims
+// carry their verified materialized volume coordinates (canonical or source volume_id).
 export function bootVolumeOptions(target, volumeId, tenant) {
-  if (target.backing !== 'cowfs') return {};
-  const cloudVolumeId = `sr_${target.orgSlug}_${target.nsSlug}_${target.slug}`;
-  const cloudTenant = `org-${target.orgSlug}`;
-  if ((volumeId != null && volumeId !== cloudVolumeId) || (tenant != null && tenant !== cloudTenant)) {
-    throw new Error('CowFS volume or tenant conflicts with the selected root.');
+  if (target.backing === 'cowfs') {
+    const cloudVolumeId = `sr_${target.orgSlug}_${target.nsSlug}_${target.slug}`;
+    const cloudTenant = `org-${target.orgSlug}`;
+    if ((volumeId != null && volumeId !== cloudVolumeId) || (tenant != null && tenant !== cloudTenant)) {
+      throw new Error('CowFS volume or tenant conflicts with the selected root.');
+    }
+    return { cloudVolumeId, cloudTenant };
   }
-  return { cloudVolumeId, cloudTenant };
+  if (target.backing === 'oci') {
+    const rawVol = volumeId == null ? '' : (typeof volumeId === 'string' ? volumeId.trim() : null);
+    const rawTenant = tenant == null ? '' : (typeof tenant === 'string' ? tenant.trim() : null);
+    if (rawVol === null || (rawVol && !isValidCloudVolumeId(rawVol))) {
+      throw new Error('Invalid OCI catalog volume ID.');
+    }
+    if (rawTenant === null || (rawTenant && !isValidCloudTenant(rawTenant))) {
+      throw new Error('Invalid OCI catalog tenant.');
+    }
+    if (!rawVol) {
+      if (rawTenant) {
+        throw new Error('OCI catalog tenant requires a matching volume ID.');
+      }
+      return {};
+    }
+    return rawTenant
+      ? { cloudVolumeId: rawVol, cloudTenant: rawTenant }
+      : { cloudVolumeId: rawVol };
+  }
+  return {};
 }
 
 function imageRepository(imageRef) {
   if (typeof imageRef !== 'string') return null;
-  const ref = imageRef.replace(/^oci:/, '').trim();
+  const trimmed = imageRef.trim();
+  if (!trimmed || trimmed.startsWith('ddi:')) return null;
+  const ref = trimmed.replace(/^oci:/, '').trim();
   const match = /^([^:@]+)(?:@sha256:[0-9a-f]{64}|:[A-Za-z0-9_][A-Za-z0-9._-]{0,127})$/.exec(ref);
   const repo = match?.[1];
   return repo && repo.length <= 255 && repo.split('/').every(s => /^[a-z0-9]+(?:(?:\.|_{1,2}|-+)[a-z0-9]+)*$/.test(s))
@@ -48,25 +83,162 @@ function imageRepository(imageRef) {
 }
 
 export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
-  const volumes = backing === 'cowfs';
-  if (volumes && (typeof volumeId !== 'string' || !volumeId.trim())) {
-    throw new Error('The selected CowFS sysroot has no resolved volume ID.');
+  if (backing === 'cowfs') {
+    const trimmedVol = typeof volumeId === 'string' ? volumeId.trim() : '';
+    if (!isValidCloudVolumeId(trimmedVol)) {
+      throw new Error('The selected CowFS sysroot has no resolved volume ID.');
+    }
+    const ro = Boolean(readOnly);
+    return {
+      cloud_fs: false,
+      volumes: true,
+      volume_ids: [trimmedVol],
+      volumes_ro: ro,
+      devices: [],
+      containers: false,
+      relay: false,
+      registry_pull: false,
+      sysroot_ro: ro,
+    };
   }
-  const registryPull = backing === 'oci';
-  const repo = registryPull ? imageRepository(imageRef) : null;
-  if (registryPull && !repo) {
-    throw new Error('The selected OCI sysroot has no valid image repository.');
+  if (backing === 'oci') {
+    // Phase 3 R2 B1: OCI catalog claims mount their verified os-cowfs volume (requiring
+    // `volumes: true` + explicit `volume_ids`), while digest-pinned OCI registry claims
+    // require `registry_pull: true` + explicit `registry_repos` (or both when present).
+    const rawVol = volumeId == null ? '' : (typeof volumeId === 'string' ? volumeId.trim() : null);
+    if (rawVol === null || (rawVol && !isValidCloudVolumeId(rawVol))) {
+      throw new Error('The selected OCI sysroot has an invalid volume ID.');
+    }
+    const volumes = rawVol.length > 0;
+    const repo = imageRepository(imageRef);
+    const registryPull = repo !== null;
+    if (!volumes && !registryPull) {
+      throw new Error('The selected OCI sysroot has no valid volume ID or image repository.');
+    }
+    return {
+      cloud_fs: false,
+      volumes,
+      volume_ids: volumes ? [rawVol] : [],
+      volumes_ro: true,
+      devices: [],
+      containers: false,
+      relay: false,
+      registry_pull: registryPull,
+      ...(registryPull ? { registry_repos: [repo] } : {}),
+      sysroot_ro: true,
+    };
   }
+  const ro = Boolean(readOnly);
   return {
     cloud_fs: backing === 'cloudfs',
-    volumes,
-    volume_ids: volumes ? [volumeId] : [],
-    volumes_ro: volumes ? readOnly : true,
+    volumes: false,
+    volume_ids: [],
+    volumes_ro: true,
     devices: [],
     containers: false,
     relay: false,
-    registry_pull: registryPull,
-    ...(registryPull ? { registry_repos: [repo] } : {}),
-    sysroot_ro: registryPull || readOnly,
+    registry_pull: false,
+    sysroot_ro: ro,
   };
+}
+
+// Phase 3 R2 H11: Union a selected `cloud:` ESP volume ID into the Stage 0 Cloud boot scope
+// so reopening a Cloud ESP on a distinct volume from the Cloud root does not fail with EACCES.
+export function mergeCloudEspBootScope(baseScope, cloudEspVolumeId) {
+  const espVol = typeof cloudEspVolumeId === 'string' ? cloudEspVolumeId.trim() : '';
+  if (!espVol) return baseScope;
+  if (!isValidCloudVolumeId(espVol)) {
+    throw new Error('Invalid Cloud ESP volume ID.');
+  }
+  if (!baseScope) {
+    return {
+      cloud_fs: false,
+      volumes: true,
+      volume_ids: [espVol],
+      volumes_ro: true,
+      devices: [],
+      containers: false,
+      relay: false,
+      registry_pull: false,
+      sysroot_ro: true,
+    };
+  }
+  const existing = Array.isArray(baseScope.volume_ids) ? baseScope.volume_ids : [];
+  const mergedIds = existing.includes(espVol) ? [...existing] : [...existing, espVol];
+  return {
+    ...baseScope,
+    volumes: true,
+    volume_ids: mergedIds,
+    // Keep read-only unless the selected root volume itself legitimately requested RW.
+    // Stage 1 always opens the Cloud ESP volume itself with `ro: true`.
+    volumes_ro: baseScope.volumes ? Boolean(baseScope.volumes_ro) : true,
+  };
+}
+
+export function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) return false;
+  const proto = Object.getPrototypeOf(scope);
+  if (proto !== Object.prototype && proto !== null) return false;
+  for (const [key, value] of Object.entries(scope)) {
+    switch (key) {
+      case 'cloud_fs': case 'volumes': case 'volumes_ro': case 'registry_pull': case 'sysroot_ro':
+        if (typeof value !== 'boolean') return false;
+        break;
+      case 'volume_ids': case 'registry_repos':
+        if (!Array.isArray(value) || !Array.from(value).every(s => typeof s === 'string' && s.trim().length > 0)) return false;
+        break;
+      case 'devices': case 'cluster_prefixes':
+        if (!Array.isArray(value) || value.length) return false;
+        break;
+      case 'containers': case 'relay': case 'registry_push':
+      case 'cluster_read': case 'cluster_write': case 'cluster_watch': case 'cluster_lease': case 'cluster_compact':
+        if (value !== false) return false;
+        break;
+      case 'policy_epoch':
+        if (!allowIssuedMeta || (value !== null && (!Number.isInteger(value) || value < 0))) return false;
+        break;
+      case 'cluster_node_id': case 'net': case 'overlay': case 'org_id': case 'namespace_id': case 'sysroot_id':
+        if (!allowIssuedMeta || value !== null) return false;
+        break;
+      default: return false;
+    }
+  }
+  return (!scope.volumes || scope.volume_ids?.length > 0)
+    && (!scope.registry_pull || scope.registry_repos?.length > 0);
+}
+
+const CANONICAL_STAGE0_SCOPE_DEFAULTS = Object.freeze({
+  cloud_fs: false,
+  volumes: false,
+  volume_ids: [],
+  volumes_ro: false,
+  devices: [],
+  containers: false,
+  relay: false,
+  registry_pull: false,
+  registry_repos: [],
+  registry_push: false,
+  sysroot_ro: false,
+  cluster_read: false,
+  cluster_write: false,
+  cluster_watch: false,
+  cluster_lease: false,
+  cluster_compact: false,
+  cluster_prefixes: [],
+});
+
+// Phase 3 R2 H11: Compare ALL canonical Stage 0 capability fields so inspecting a Cloud ESP
+// (or switching to a narrower scope) NEVER retains an over-broad prior grant (e.g. `cloud_fs: true`).
+export function matchesBootScope(current, wanted) {
+  if (!validStage0Scope(current, { allowIssuedMeta: true })) return false;
+  if (!validStage0Scope(wanted)) return false;
+  const canonicalWanted = { ...CANONICAL_STAGE0_SCOPE_DEFAULTS, ...wanted };
+  return Object.entries(canonicalWanted).every(([key, value]) => {
+    if (!Array.isArray(value)) return (current[key] ?? false) === value;
+    const actual = Array.isArray(current[key]) ? current[key] : [];
+    if (actual.length !== value.length) return false;
+    const sortedActual = [...actual].sort();
+    const sortedWanted = [...value].sort();
+    return sortedWanted.every((id, i) => id === sortedActual[i]);
+  });
 }

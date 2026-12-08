@@ -1415,7 +1415,8 @@ function verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, options = 
   if (isLegacyV3ArtifactDomain(domain)) {
     throw new Error('Legacy v3 single-signature domain rejected; dual-signed v4 domain required.');
   }
-  if (!isV4ArtifactDomain(domain)) {
+  const isCatalogDdiDomain = domain === SIGNING_DOMAIN_CATALOG_DDI_V4;
+  if (!isV4ArtifactDomain(domain) && !isCatalogDdiDomain) {
     throw new Error(`Unsupported signing domain: ${domain}`);
   }
   const payload = bytes instanceof Uint8Array
@@ -1434,9 +1435,11 @@ function verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, options = 
     throw new Error('Publisher SLH-DSA-SHA2-256s key is revoked.');
   }
 
-  // Source 1: direct paired release keys (never mixed with delegation keys).
+  // Source 1: direct paired release keys (never mixed with delegation keys;
+  // restricted to release/image/kernel/OCI artifact domains).
   if (
-    Object.hasOwn(validTrust.release_keys, sigObj.mldsa.key)
+    !isCatalogDdiDomain
+    && Object.hasOwn(validTrust.release_keys, sigObj.mldsa.key)
     && Object.hasOwn(validTrust.release_slh_keys, sigObj.slh.key)
   ) {
     const mldsaKey = verifySingleDetachedV4With(pqc, domain, payload, sigObj.mldsa, validTrust, {
@@ -1450,14 +1453,84 @@ function verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, options = 
     return { mldsaKey, slhKey, source: 'release_keys', delegationId: null };
   }
 
-  // Source 2: single embedded verified ColdRootDelegationV4 whose paired keys match BOTH signatures.
+  // Phase 3 R2 H1: Embedded `official_public` ColdRootDelegationV4 entries are restricted
+  // STRICTLY to `os.catalog.ddi.v4` — never verify unscoped release/image/kernel/OCI payloads
+  // with an official_public catalog delegation!
+  const matchesEmbeddedDelegation = validTrust.delegations.some(
+    del => del.delegation.dsa_kid_hex === sigObj.mldsa.key
+      && del.delegation.slh_kid_hex === sigObj.slh.key,
+  );
+  if (!isCatalogDdiDomain) {
+    if (matchesEmbeddedDelegation) {
+      throw new Error('Cold-root official_public delegations are restricted strictly to os.catalog.ddi.v4.');
+    }
+    throw new Error('Release publisher key pair is not trusted.');
+  }
+
+  // Source 2: single embedded verified ColdRootDelegationV4 (`os.catalog.ddi.v4` ONLY)
+  // whose paired keys match BOTH signatures and whose bound scope/publisher/keyId/epoch
+  // match the canonical 11-field `os.catalog.ddi.v4` transcript.
   const hasExplicitNow = options && options.nowSec !== undefined && options.nowSec !== null;
-  if (hasExplicitNow || options?.allowDelegations !== false) {
+  if (hasExplicitNow || options?.allowDelegations === true) {
+    const parsedTranscript = (() => {
+      if (!(payload instanceof Uint8Array) || payload.byteLength < 4) return null;
+      const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+      if (view.getUint32(0, false) !== 11) return null;
+      const fields = [];
+      let off = 4;
+      for (let i = 0; i < 11; i++) {
+        if (off + 4 > payload.byteLength) return null;
+        const len = view.getUint32(off, false);
+        off += 4;
+        if (off + len > payload.byteLength) return null;
+        fields.push(payload.subarray(off, off + len));
+        off += len;
+      }
+      if (off !== payload.byteLength) return null;
+      try {
+        const dec = new TextDecoder('utf-8', { fatal: true });
+        const dStr = dec.decode(fields[0]);
+        const sVer = dec.decode(fields[1]);
+        const pub = dec.decode(fields[2]);
+        const scp = dec.decode(fields[3]);
+        const knd = dec.decode(fields[4]);
+        const slg = dec.decode(fields[5]);
+        const ver = dec.decode(fields[6]);
+        const pubKeyId = dec.decode(fields[7]);
+        const rootHex = dec.decode(fields[9]);
+        if (
+          dStr !== SIGNING_DOMAIN_CATALOG_DDI_V4
+          || sVer !== '4'
+          || pub !== OFFICIAL_PUBLISHER
+          || scp !== SCOPE_OFFICIAL_PUBLIC
+          || !['rootfs', 'boot', 'sysext', 'confext', 'home'].includes(knd)
+          || !slg || !ver
+          || !validPublisherId(pubKeyId)
+          || fields[8].byteLength !== 4
+          || !HEX96.test(rootHex)
+          || fields[10].byteLength !== 48
+        ) {
+          return null;
+        }
+        const keyEpoch = new DataView(fields[8].buffer, fields[8].byteOffset, 4).getUint32(0, false);
+        if (keyEpoch < 1) return null;
+        return { publisherKeyId: pubKeyId, keyEpoch };
+      } catch {
+        return null;
+      }
+    })();
+    if (!parsedTranscript) {
+      throw new Error('Cold-root official_public delegations require a canonical 11-field os.catalog.ddi.v4 transcript.');
+    }
     const ts = resolveNowSec(options);
     let lastErr = null;
     for (const del of validTrust.delegations) {
       if (
-        del.delegation.dsa_kid_hex === sigObj.mldsa.key
+        del.delegation.scope === SCOPE_OFFICIAL_PUBLIC
+        && del.delegation.publisher === OFFICIAL_PUBLISHER
+        && del.delegation.publisher_key_id === parsedTranscript.publisherKeyId
+        && del.delegation.key_epoch === parsedTranscript.keyEpoch
+        && del.delegation.dsa_kid_hex === sigObj.mldsa.key
         && del.delegation.slh_kid_hex === sigObj.slh.key
       ) {
         try {
@@ -1489,7 +1562,6 @@ function verifyPqcDetachedWith(pqc, domain, bytes, sigObj, trust, { requiredAlg 
   }
   return verifyDualSignatureV4With(pqc, domain, bytes, sigObj, trust, {
     nowSec,
-    allowDelegations: true,
   }).mldsaKey;
 }
 
@@ -3225,7 +3297,7 @@ function decodeAssetPath(encoded) {
 }
 
 async function verifyInstalledManifests(opfs, releaseId, trust, pqc, cryptoApi, options = {}) {
-  const verifySigOpts = { nowSec: resolveNowSec(options), allowDelegations: true };
+  const verifySigOpts = { nowSec: resolveNowSec(options) };
   const dir = `os-releases/releases/${releaseId}`;
   const manifestBytes = await opfs.readFile(`${dir}/manifest.json`);
   const sigBytes = await opfs.readFile(`${dir}/signature.json`);
@@ -3747,7 +3819,7 @@ export function createOfflineInstaller(options = {}) {
 
       // 2. Fetch & cryptographically verify Release v4 manifest + mandatory dual signature (`os.release.v4`).
       const installNowSec = resolveNowSec(installOpts);
-      const verifySigOpts = { nowSec: installNowSec, allowDelegations: true };
+      const verifySigOpts = { nowSec: installNowSec };
       const manifestBytes = await fetchBytesStrict(`/boot/releases/${releaseId}/manifest.json`, MANIFEST_MAX);
       if (await sha384Hex(manifestBytes, cryptoApi) !== releaseId) {
         throw new Error('Release manifest SHA-384 digest mismatch.');

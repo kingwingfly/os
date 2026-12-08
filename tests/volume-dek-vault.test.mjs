@@ -1544,6 +1544,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     const rotHost = createVaultHost({
       distDir: DIST_DIR,
       cryptoApi,
+      requirePortalGrant: false,
       origin: 'https://vault.test',
       fetchFn: async (url, init) => {
         const u = String(url);
@@ -1796,6 +1797,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
     const makeAuthHost = (name, { withAuthHeaders = true } = {}) => createVaultHost({
       distDir: DIST_DIR,
       cryptoApi,
+      requirePortalGrant: false,
       origin: 'https://vault.test',
       fetchFn: async (url, init) => pkHandler(String(url), init, name),
       getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: name, cloud_uid: name === 'alice' ? 1000 : 1001 }),
@@ -2523,6 +2525,7 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
       const h15Host = createVaultHost({
         distDir: DIST_DIR,
         cryptoApi,
+        requirePortalGrant: false,
         origin: 'https://vault.test',
         fetchFn: async () => {
           sawOfflinePost = true;
@@ -2828,4 +2831,74 @@ test('Phase 3 (#134) vault_sign_publisher_dual: real pqc-auth + pqc-verify dual-
   await assert.rejects(() => racePromise, err => err?.code === 'vault_locked' && err?.errno === 'EACCES');
   assert.equal(seenHeaders.length, beforeFetches, 'mid-mint vault lock must abort before GET/POST');
   assert.equal(host._debugActiveTransientBufferCountForTests(), 0, 'all transient buffers zeroized');
+});
+
+test('Phase 3 R2 H12: createVaultHost defaults requirePortalGrant=true and standalone vault-worker.js blocks portal-bound RPCs', async t => {
+  const { PORTAL_BOUND_VAULT_RPCS } = await import('../web/kernel/vault-host.js');
+  // 1. Bare createVaultHost() with NO requirePortalGrant option MUST fail closed!
+  const defaultHost = createVaultHost({
+    distDir: DIST_DIR,
+    cryptoApi,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 }),
+  });
+  t.after(() => defaultHost.close());
+  for (const rpc of PORTAL_BOUND_VAULT_RPCS) {
+    await assert.rejects(
+      () => defaultHost.handleRpc(rpc, {}),
+      err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+      `H12: default createVaultHost() must reject ungranted ${rpc} with EACCES/unauthorized_portal`,
+    );
+  }
+  assert.equal(
+    PORTAL_BOUND_VAULT_RPCS.has('vault_sign_publisher_dual'),
+    true,
+    'vault_sign_publisher_dual must remain portal-bound',
+  );
+  // Non-portal vault_status remains callable.
+  const status = await defaultHost.handleRpc('vault_status', {});
+  assert.equal(status.unlocked, false);
+
+  // 2. Standalone web/kernel/vault-worker.js executes with requirePortalGrant: true AND excludes
+  //    every PORTAL_BOUND_VAULT_RPCS entry from its pre-desktop Worker allowlist.
+  const workerSrc = await readFile(join(REPO_ROOT, 'web', 'kernel', 'vault-worker.js'), 'utf8');
+  assert.ok(
+    workerSrc.includes('createVaultHost({ requirePortalGrant: true })'),
+    'vault-worker.js must explicitly set requirePortalGrant: true',
+  );
+  const posted = [];
+  const origSelf = globalThis.self;
+  const origBroadcastChannel = globalThis.BroadcastChannel;
+  const fakeSelf = {
+    location: { href: 'https://vault.test/assets/vault-worker.js' },
+    postMessage: msg => posted.push(msg),
+    onmessage: null,
+  };
+  globalThis.self = fakeSelf;
+  globalThis.BroadcastChannel = undefined;
+  try {
+    const modUrl = new URL(`../web/kernel/vault-worker.js?h12=${Date.now()}`, import.meta.url);
+    const workerMod = await import(modUrl.href);
+    assert.equal(typeof fakeSelf.onmessage, 'function', 'vault-worker.js must install self.onmessage');
+    for (const rpc of PORTAL_BOUND_VAULT_RPCS) {
+      assert.equal(workerMod.STANDALONE_VAULT_RPCS.has(rpc), false, `STANDALONE_VAULT_RPCS must exclude ${rpc}`);
+      posted.length = 0;
+      await fakeSelf.onmessage({ data: { v: 2, id: `req-${rpc}`, type: rpc, args: {} } });
+      assert.equal(posted.length, 1);
+      assert.equal(posted[0].id, `req-${rpc}`);
+      assert.equal(posted[0].err?.errno, 'EACCES', `standalone vault-worker must reject ${rpc} with EACCES`);
+      assert.equal(posted[0].err?.code, 'unauthorized_portal');
+    }
+    posted.length = 0;
+    await fakeSelf.onmessage({ data: { v: 2, id: 'req-unknown', type: 'vault_nonexistent', args: {} } });
+    assert.equal(posted[0].err?.errno, 'ENOSYS');
+    posted.length = 0;
+    await fakeSelf.onmessage({ data: { v: 2, id: 'req-status', type: 'vault_status', args: {} } });
+    assert.equal(posted[0].err, undefined);
+    assert.equal(posted[0].ok?.unlocked, false);
+  } finally {
+    if (origBroadcastChannel === undefined) delete globalThis.BroadcastChannel;
+    else globalThis.BroadcastChannel = origBroadcastChannel;
+    if (origSelf === undefined) delete globalThis.self;
+    else globalThis.self = origSelf;
+  }
 });

@@ -1319,12 +1319,64 @@ function verifyDualWithRawKeys(domain, payload, sigObj, mldsaPk, slhPk, pqc) {
   return { mldsaKey: dsaKid, slhKey: slhKid };
 }
 
+const CATALOG_DDI_KINDS = new Set(['rootfs', 'boot', 'sysext', 'confext', 'home']);
+
+function parseOfficialCatalogDdiV4Transcript(payload) {
+  if (!(payload instanceof Uint8Array) || payload.byteLength < 4) return null;
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const count = view.getUint32(0, false);
+  if (count !== 11) return null;
+  const fields = [];
+  let off = 4;
+  for (let i = 0; i < count; i++) {
+    if (off + 4 > payload.byteLength) return null;
+    const len = view.getUint32(off, false);
+    off += 4;
+    if (off + len > payload.byteLength) return null;
+    fields.push(payload.subarray(off, off + len));
+    off += len;
+  }
+  if (off !== payload.byteLength) return null;
+  try {
+    const dec = new TextDecoder('utf-8', { fatal: true });
+    const domain = dec.decode(fields[0]);
+    const schemaVer = dec.decode(fields[1]);
+    const publisher = dec.decode(fields[2]);
+    const scope = dec.decode(fields[3]);
+    const kind = dec.decode(fields[4]);
+    const slug = dec.decode(fields[5]);
+    const version = dec.decode(fields[6]);
+    const publisherKeyId = dec.decode(fields[7]);
+    const rootDigestSha384 = dec.decode(fields[9]);
+    if (
+      domain !== SIGNING_DOMAIN_CATALOG_DDI_V4
+      || schemaVer !== '4'
+      || publisher !== OFFICIAL_PUBLISHER
+      || scope !== SCOPE_OFFICIAL_PUBLIC
+      || !CATALOG_DDI_KINDS.has(kind)
+      || !slug || !version
+      || !validPublisherId(publisherKeyId)
+      || fields[8].byteLength !== 4
+      || !HEX96.test(rootDigestSha384)
+      || fields[10].byteLength !== 48
+    ) {
+      return null;
+    }
+    const keyEpoch = new DataView(fields[8].buffer, fields[8].byteOffset, 4).getUint32(0, false);
+    if (keyEpoch < 1) return null;
+    return { publisher, scope, publisherKeyId, keyEpoch };
+  } catch {
+    return null;
+  }
+}
+
 export function verifyDualSignatureV4(domain, rawPayloadBytes, sigObj, trust, pqc, options = {}) {
   const validTrust = validateTrustV4(trust, pqc);
   if (isLegacyV3ArtifactDomain(domain)) {
     throw new Error('Legacy v3 single-signature domain rejected; dual-signed v4 domain required.');
   }
-  if (!isV4ArtifactDomain(domain)) {
+  const isCatalogDdiDomain = domain === SIGNING_DOMAIN_CATALOG_DDI_V4;
+  if (!isV4ArtifactDomain(domain) && !isCatalogDdiDomain) {
     throw new Error('Unknown or disallowed v4 artifact signing domain.');
   }
   const payload = rawPayloadBytes instanceof Uint8Array
@@ -1343,9 +1395,11 @@ export function verifyDualSignatureV4(domain, rawPayloadBytes, sigObj, trust, pq
     throw new Error('Publisher SLH-DSA-SHA2-256s key is revoked.');
   }
 
-  // Source 1: active non-revoked direct release key pair (NEVER mixed across sources).
+  // Source 1: active non-revoked direct release key pair (NEVER mixed across sources;
+  // restricted to release/image/kernel/OCI artifact domains).
   if (
-    Object.hasOwn(validTrust.release_keys, sigObj.mldsa.key)
+    !isCatalogDdiDomain
+    && Object.hasOwn(validTrust.release_keys, sigObj.mldsa.key)
     && Object.hasOwn(validTrust.release_slh_keys, sigObj.slh.key)
   ) {
     const mldsaKey = verifyDetachedPqcV4(
@@ -1369,14 +1423,38 @@ export function verifyDualSignatureV4(domain, rawPayloadBytes, sigObj, trust, pq
     return { mldsaKey, slhKey, source: 'release_keys', delegationId: null };
   }
 
-  // Source 2: single embedded verified ColdRootDelegationV4 whose paired keys match BOTH signatures.
+  // Phase 3 R2 H1: Embedded `official_public` ColdRootDelegationV4 entries are restricted
+  // STRICTLY to `os.catalog.ddi.v4` — never accept an official_public catalog delegation
+  // over unscoped `os.release.v4`, `os.image.v4`, `os.kernel.v4`, or `os.oci.artifact.v4` bytes!
+  const matchesEmbeddedDelegation = validTrust.delegations.some(
+    del => del.delegation.dsa_kid_hex === sigObj.mldsa.key
+      && del.delegation.slh_kid_hex === sigObj.slh.key,
+  );
+  if (!isCatalogDdiDomain) {
+    if (matchesEmbeddedDelegation) {
+      throw new Error('Cold-root official_public delegations are restricted strictly to os.catalog.ddi.v4.');
+    }
+    throw new Error('Release publisher key pair is not trusted.');
+  }
+
+  // Source 2: single embedded verified ColdRootDelegationV4 (`os.catalog.ddi.v4` ONLY)
+  // whose paired keys match BOTH signatures and whose bound scope/publisher/keyId/epoch
+  // match the canonical 11-field `os.catalog.ddi.v4` transcript.
   const hasExplicitNow = options && options.nowSec !== undefined && options.nowSec !== null;
   if (hasExplicitNow || options?.allowDelegations === true) {
+    const parsedTranscript = parseOfficialCatalogDdiV4Transcript(payload);
+    if (!parsedTranscript) {
+      throw new Error('Cold-root official_public delegations require a canonical 11-field os.catalog.ddi.v4 transcript.');
+    }
     const ts = resolveNowSec(options);
     let lastErr = null;
     for (const del of validTrust.delegations) {
       if (
-        del.delegation.dsa_kid_hex === sigObj.mldsa.key
+        del.delegation.scope === SCOPE_OFFICIAL_PUBLIC
+        && del.delegation.publisher === OFFICIAL_PUBLISHER
+        && del.delegation.publisher_key_id === parsedTranscript.publisherKeyId
+        && del.delegation.key_epoch === parsedTranscript.keyEpoch
+        && del.delegation.dsa_kid_hex === sigObj.mldsa.key
         && del.delegation.slh_kid_hex === sigObj.slh.key
       ) {
         try {
@@ -2211,7 +2289,7 @@ async function verifyKernelDescriptorV4Bytes(
     kernelSigObj,
     trust,
     pqc,
-    { nowSec: resolveNowSec(options), allowDelegations: true },
+    { nowSec: resolveNowSec(options) },
   );
   const kernelText = decoder.decode(kernelBytes);
   const desc = validateWasmDescriptorCommon(
@@ -2259,7 +2337,7 @@ async function verifyInitramfsDescriptorV4Bytes(
     initramfsSigObj,
     trust,
     pqc,
-    { nowSec: resolveNowSec(options), allowDelegations: true },
+    { nowSec: resolveNowSec(options) },
   );
   const initramfsDescText = decoder.decode(initramfsBytes);
   const desc = validateWasmDescriptorCommon(
@@ -2310,7 +2388,7 @@ export async function verifyReleaseArtifactsAgainstTrust({
     sigObj,
     trust,
     pqc,
-    { nowSec, allowDelegations: true },
+    { nowSec },
   );
   const release = parseStrictJsonBytes(releaseBytes, 'release manifest');
   validateReleaseMetadataV4(release);
@@ -2434,7 +2512,7 @@ export async function authenticateOnlineReleaseV4(targetReleaseId, options = {})
       signature,
       effectiveTrust,
       pqc,
-      { nowSec, allowDelegations: true },
+      { nowSec },
     );
     const release = parseStrictJsonText(releaseText, 'release manifest');
     validateReleaseMetadataV4(release);
@@ -2571,7 +2649,7 @@ export function verifyRelease(options = {}) {
         signature,
         effectiveTrust,
         pqc,
-        { nowSec, allowDelegations: true },
+        { nowSec },
       );
       validateReleaseMetadataV4(release);
       const explicitSeq = extractReleaseSeq(release);
@@ -2649,7 +2727,7 @@ export function verifyRelease(options = {}) {
         signature,
         effectiveTrust,
         pqc,
-        { nowSec, allowDelegations: true },
+        { nowSec },
       );
 
       const release = parseStrictJsonBytes(bytes, 'release manifest');

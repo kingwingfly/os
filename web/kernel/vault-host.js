@@ -1082,7 +1082,10 @@ export function createVaultHost(options = {}) {
   const stagedTtlMs = typeof options.stagedTtlMs === 'number' && options.stagedTtlMs > 0
     ? options.stagedTtlMs
     : STAGED_TTL_MS;
-  const requirePortalGrant = options.requirePortalGrant === true;
+  // Phase 3 R2 H12: Fail closed by default — every portal-bound vault RPC (including
+  // `vault_sign_publisher_dual`) requires a valid single-use bound portal grant. Only isolated
+  // Node unit tests may explicitly pass `requirePortalGrant: false`.
+  const requirePortalGrant = !(isNodeRuntime() && options.requirePortalGrant === false);
   const portalVaultGrants = new Map();
 
   const instanceId = getCryptoApi().randomUUID?.()

@@ -177,6 +177,9 @@
     pendingPinConfirm = null;
   }
 
+  const CATALOG_TAR_IDLE_HINT =
+    'No archive selected. Safety pre-check inspects .tar/.tar.gz (preserves ELF binaries & rejects unsafe paths/quotas) and computes archive_sha384 only — import & push COWP packs via importctl, then enter the committed os-cowfs Merkle root SHA-384 below.';
+
   function resetCatalogSessionState() {
     catalogLoadSeq += 1;
     catalogPubKeysSeq += 1;
@@ -197,6 +200,12 @@
     clearCatalogTransientActions();
     const tarInp = root.querySelector('[data-catalog-tar-input]');
     if (tarInp) tarInp.value = '';
+    const tarStatus = root.querySelector('[data-catalog-tar-status]');
+    if (tarStatus) {
+      delete tarStatus.dataset.archiveSha384;
+      tarStatus.className = 'catalog-tar-status card-sub';
+      tarStatus.textContent = CATALOG_TAR_IDLE_HINT;
+    }
     const digestInp = root.querySelector('[data-catalog-pub-digest]');
     if (digestInp) digestInp.value = '';
     const slugInp = root.querySelector('[data-catalog-pub-slug]');
@@ -1254,8 +1263,10 @@
       pos = dataStart + paddedSize;
     }
     if (entries === 0) throw new Error('Archive contains zero entries.');
+    // Phase 3 R2 H9: Hash of raw `.tar` archive bytes is strictly a safety pre-check digest
+    // (`archive_sha384`), NEVER an `os-cowfs` cowtree Merkle head (`root_digest_sha384`)!
     const digestBuf = await crypto.subtle.digest('SHA-384', tarBytes);
-    const sha384 = bytesToLowerHex(new Uint8Array(digestBuf));
+    const archive_sha384 = bytesToLowerHex(new Uint8Array(digestBuf));
     return {
       ok: true,
       name,
@@ -1263,32 +1274,56 @@
       elfCount,
       totalBytes: totalFileBytes,
       archiveBytes: tarBytes.byteLength,
-      sha384,
+      archive_sha384,
     };
+  }
+
+  function canonicalCatalogItemId(item) {
+    if (!item || typeof item !== 'object' || !item.slug || !item.version) return null;
+    if (item.scope === 'official_public') {
+      return item.publisher === 'root' ? `ddi:official_public:${item.slug}:${item.version}` : null;
+    }
+    if ((item.scope === 'private' || item.scope === 'org') && typeof item.publisher === 'string' && item.publisher.startsWith('org:')) {
+      const seg = item.publisher.slice(4);
+      return /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(seg)
+        ? `ddi:${seg}:${item.slug}:${item.version}`
+        : null;
+    }
+    return null;
+  }
+
+  function isActionableVerifiedCatalogItem(item) {
+    if (!item || item.revoked || item.verification?.status !== 'verified') return false;
+    const canon = canonicalCatalogItemId(item);
+    return canon !== null
+      && item.id === canon
+      && /^[a-f0-9]{96}$/.test(String(item.root_digest_sha384 || ''));
   }
 
   async function handleCatalogTarSelected(file) {
     const statusEl = root.querySelector('[data-catalog-tar-status]');
-    const digestInp = root.querySelector('[data-catalog-pub-digest]');
     const slugInp = root.querySelector('[data-catalog-pub-slug]');
     if (!file) {
       catalogTarState = null;
       if (statusEl) {
+        delete statusEl.dataset.archiveSha384;
         statusEl.className = 'catalog-tar-status card-sub';
-        statusEl.textContent = 'No archive selected. Preserves ELF binaries & arbitrary files; enforces archive safety & quotas only.';
+        statusEl.textContent = CATALOG_TAR_IDLE_HINT;
       }
       return;
     }
     const startSeq = catalogLoadSeq;
     if (statusEl) {
+      delete statusEl.dataset.archiveSha384;
       statusEl.className = 'catalog-tar-status card-sub';
-      statusEl.textContent = `Checking archive safety & computing SHA-384 for ${file.name}…`;
+      statusEl.textContent = `Checking archive safety & computing archive_sha384 for ${file.name}…`;
     }
     try {
       const info = await inspectTarArchiveFile(file);
       if (catalogLoadSeq !== startSeq) return;
       catalogTarState = info;
-      if (digestInp) digestInp.value = info.sha384;
+      // Phase 3 R2 H9: NEVER populate `[data-catalog-pub-digest]` with raw `.tar` archive_sha384!
+      // `root_digest_sha384` MUST be the committed `os-cowfs` cowtree Merkle head after pack upload.
       if (slugInp && !slugInp.value.trim()) {
         const guessed = info.name
           .replace(/\.(?:tar\.gz|tgz|tar)$/i, '')
@@ -1299,14 +1334,16 @@
         if (guessed) slugInp.value = guessed;
       }
       if (statusEl) {
+        statusEl.dataset.archiveSha384 = info.archive_sha384;
         statusEl.className = 'catalog-tar-status card-sub is-ok';
         const elfNote = info.elfCount > 0 ? ` (${info.elfCount} ELF binary file(s) preserved faithfully)` : '';
-        statusEl.textContent = `Archive safety passed: ${info.entries} entry(s)${elfNote}, ${formatCatalogBytes(info.totalBytes)} · SHA-384 ${info.sha384.slice(0, 20)}…`;
+        statusEl.textContent = `Archive safety pre-check passed: ${info.entries} entry(s)${elfNote}, ${formatCatalogBytes(info.totalBytes)} · archive_sha384 ${info.archive_sha384.slice(0, 20)}… (NOT a cowtree root_digest_sha384 — import into os-cowfs & push COWP packs via importctl, then paste the committed Merkle root SHA-384 below).`;
       }
     } catch (err) {
       if (catalogLoadSeq !== startSeq) return;
       catalogTarState = { ok: false, name: file.name, message: String(err?.message ?? err) };
       if (statusEl) {
+        delete statusEl.dataset.archiveSha384;
         statusEl.className = 'catalog-tar-status card-sub is-err';
         statusEl.textContent = `Rejected unsafe archive: ${catalogTarState.message}`;
       }
@@ -1320,7 +1357,7 @@
     sel.replaceChildren();
     const blank = document.createElement('option');
     blank.value = '';
-    const verified = catalogItems.filter(it => it?.verification?.status === 'verified' && !it.revoked);
+    const verified = catalogItems.filter(isActionableVerifiedCatalogItem);
     blank.textContent = catalogLoading
       ? 'Verifying catalog DDIs…'
       : (verified.length > 0
@@ -1361,7 +1398,8 @@
           pins_count: Number(resp.body?.pins_count || 0),
           local_trust_sha384: resp.body?.local_trust_sha384 || null,
           pinned_trust_sha384: resp.body?.pinned_trust_sha384 || null,
-          min_delegation_revocation_seq: Number(resp.body?.min_delegation_revocation_seq || 0),
+          min_delegation_revocation_seq: resp.body?.min_delegation_revocation_seq ?? null,
+          delegations_error: resp.body?.delegations_error || null,
         };
         catalogLoaded = true;
         catalogError = null;
@@ -1536,6 +1574,10 @@
 
     const drawer = root.querySelector('[data-catalog-publish-drawer]');
     if (drawer) drawer.hidden = !catalogPublishOpen;
+    const digestInp = root.querySelector('[data-catalog-pub-digest]');
+    if (digestInp) {
+      digestInp.placeholder = '96-hex os-cowfs cowtree Merkle root SHA-384 (from imported volume / COWP snapshot — NOT raw .tar archive_sha384)';
+    }
 
     const vaultNote = root.querySelector('[data-catalog-pub-vault-note]');
     if (vaultNote) {
@@ -1596,7 +1638,7 @@
     const busy = Boolean(state?.busy);
     const ctx = state?.cloud?.signed_in ? effectiveCloudContext(state.cloud) : null;
     if (countBadge) {
-      const vCount = catalogItems.filter(it => it?.verification?.status === 'verified' && !it.revoked).length;
+      const vCount = catalogItems.filter(isActionableVerifiedCatalogItem).length;
       countBadge.textContent = catalogLoading
         ? 'Verifying…'
         : `${catalogItems.length} DDI${catalogItems.length === 1 ? '' : 's'} (${vCount} verified)`;
@@ -1605,7 +1647,10 @@
       const trustTag = catalogMeta.local_trust_sha384
         ? `local trust pin ${catalogMeta.local_trust_sha384.slice(0, 12)}…`
         : 'no local OS_IMAGE_TRUST_SHA384 pin loaded';
-      summaryEl.textContent = `Independent client-side verification (ML-DSA-87 + SLH-DSA-SHA2-256s): ${catalogMeta.pins_count} active publisher pin(s) loaded · ${trustTag}. Raw metadata pubkeys are never trusted.`;
+      const delWarn = catalogMeta.delegations_error
+        ? ` · official_public revocation check failed closed (${catalogMeta.delegations_error})`
+        : '';
+      summaryEl.textContent = `Independent client-side verification (ML-DSA-87 + SLH-DSA-SHA2-256s): ${catalogMeta.pins_count} active publisher pin(s) loaded · ${trustTag}${delWarn}. Raw metadata pubkeys are never trusted.`;
     }
     listEl.replaceChildren();
     if (catalogLoading) {
@@ -1622,7 +1667,7 @@
     }
     for (const item of catalogItems) {
       const v = item.verification || { status: 'invalid', badge: 'Invalid Signature / Tampered', reason: 'Missing verification status.' };
-      const isVerified = v.status === 'verified' && !item.revoked;
+      const isVerified = isActionableVerifiedCatalogItem(item);
       const isUnpinned = v.status === 'unpinned' && !item.revoked;
       const isBootableKind = item.kind === 'rootfs' || item.kind === 'boot';
       const card = el('div', 'catalog-item');
@@ -1811,14 +1856,22 @@
       }
 
       if (activeBootItemId === item.id && isVerified && isBootableKind) {
-        const matchingSr = (ctx?.sysroots || []).find(s => s.catalog_id === item.id);
+        const matchingSr = (ctx?.sysroots || []).find(
+          s => s.catalog_id === item.id
+            && (!s.expected_root_sha384 || s.expected_root_sha384 === item.root_digest_sha384),
+        );
         const defaultRoot = matchingSr
           ? `root=oci:sr:${matchingSr.org_slug}:${matchingSr.namespace_slug}:${matchingSr.slug} ro init=/usr/bin/init`
-          : (item.tenant && item.volume_id
-              ? `root=cowfs:remote:${item.tenant}/${item.volume_id} ro init=/usr/bin/init`
-              : `root=oci:catalog:${item.id} ro init=/usr/bin/init`);
+          : '';
         const box = el('div', 'catalog-inline-drawer');
         box.append(el('strong', null, `Add local /boot BLS entry for ${item.slug}:${item.version}`));
+        if (!matchingSr) {
+          box.append(el(
+            'div',
+            'card-sub',
+            'Claim this verified DDI into a workspace first so a valid root=oci:sr:<org>:<ns>:<slug> boot entry can be generated from the verified claim.',
+          ));
+        }
         const grid = el('div', 'iam-form-grid-3');
         const idLbl = el('label', 'field-stack');
         idLbl.append(el('span', null, 'Entry filename'));
@@ -1869,6 +1922,7 @@
         const bActs = el('div', 'card-actions');
         const saveBtn = el('button', 'btn-primary', 'Write BLS Entry');
         saveBtn.type = 'button';
+        saveBtn.disabled = busy || !matchingSr;
         saveBtn.dataset.catalogBootSubmit = item.id;
         const canBtn = el('button', 'btn-secondary', 'Cancel');
         canBtn.type = 'button';
@@ -1908,8 +1962,9 @@
       }
       const statusEl = root.querySelector('[data-catalog-tar-status]');
       if (statusEl) {
+        delete statusEl.dataset.archiveSha384;
         statusEl.className = 'catalog-tar-status card-sub';
-        statusEl.textContent = 'No archive selected. Preserves ELF binaries & arbitrary files; enforces archive safety & quotas only.';
+        statusEl.textContent = CATALOG_TAR_IDLE_HINT;
       }
       return true;
     }
@@ -1934,11 +1989,19 @@
         return true;
       }
       if (!org_slug || !publisher_key_id || !slug || !version || !/^[a-f0-9]{96}$/.test(root_digest_sha384)) {
-        showToast('error', 'Select an org and wrapped publisher key, and enter slug, version, and 96-hex SHA-384 root digest.');
+        showToast('error', 'Select an org and wrapped publisher key, and enter slug, version, and 96-hex os-cowfs Merkle root SHA-384 digest.');
+        return true;
+      }
+      if (catalogTarState?.ok && root_digest_sha384 === catalogTarState.archive_sha384) {
+        showToast('error', 'root_digest_sha384 cannot be the raw .tar archive_sha384. Import the archive into os-cowfs, push its COWP packs, and enter the committed cowtree Merkle root SHA-384.');
         return true;
       }
       if (Boolean(tenant) !== Boolean(volume_id)) {
         showToast('error', 'Specify both tenant and volume ID, or leave both blank.');
+        return true;
+      }
+      if (!volume_id && !oci_ref) {
+        showToast('error', 'Specify a materialized backing target (tenant + volume ID of the uploaded COWP volume, or a digest-pinned OCI ref) before publishing.');
         return true;
       }
       pendingVaultRefresh = 'catalog';
@@ -2037,7 +2100,12 @@
     const claimSub = e.target.closest('[data-catalog-claim-submit]');
     if (claimSub) {
       const itemId = claimSub.dataset.catalogClaimSubmit;
-      const esc = CSS.escape(itemId);
+      const item = catalogItems.find(it => it.id === itemId);
+      if (!isActionableVerifiedCatalogItem(item)) {
+        showToast('error', 'Refusing to claim: catalog DDI is not verified with a canonical signed ID.');
+        return true;
+      }
+      const esc = CSS.escape(item.id);
       const org = (root.querySelector(`[data-catalog-claim-org="${esc}"]`)?.value || '').trim();
       const namespace = (root.querySelector(`[data-catalog-claim-ns="${esc}"]`)?.value || '').trim();
       const slug = (root.querySelector(`[data-catalog-claim-slug="${esc}"]`)?.value || '').trim();
@@ -2047,7 +2115,7 @@
         return true;
       }
       const reqSeq = catalogLoadSeq;
-      const resp = await cloudApiCall('POST', `/api/cloud/catalog/${encodeURIComponent(itemId)}/claim`, {
+      const resp = await cloudApiCall('POST', `/api/cloud/catalog/${encodeURIComponent(item.id)}/claim`, {
         org,
         namespace,
         slug,
@@ -2056,7 +2124,7 @@
       if (catalogLoadSeq !== reqSeq) return true;
       if (resp.status >= 200 && resp.status < 300) {
         activeClaimItemId = null;
-        showToast('notice', `Claimed image-backed volume "${org}/${namespace}/${slug}" from ${itemId}.`);
+        showToast('notice', `Claimed image-backed volume "${org}/${namespace}/${slug}" from ${item.id}.`);
         send({ t: 'refresh' });
         void refreshRichContext();
         renderCatalogList();
@@ -2068,7 +2136,12 @@
     const bootSub = e.target.closest('[data-catalog-boot-submit]');
     if (bootSub) {
       const itemId = bootSub.dataset.catalogBootSubmit;
-      const esc = CSS.escape(itemId);
+      const item = catalogItems.find(it => it.id === itemId);
+      if (!isActionableVerifiedCatalogItem(item)) {
+        showToast('error', 'Refusing to write boot entry: catalog DDI is not verified with a canonical signed ID.');
+        return true;
+      }
+      const esc = CSS.escape(item.id);
       const entry_id = (root.querySelector(`[data-catalog-boot-id="${esc}"]`)?.value || '').trim();
       const title = (root.querySelector(`[data-catalog-boot-title="${esc}"]`)?.value || '').trim();
       const version = (root.querySelector(`[data-catalog-boot-version="${esc}"]`)?.value || '').trim() || '3.0.0-os';
@@ -2136,7 +2209,7 @@
       }
       pendingPinConfirm = {
         itemId,
-        scopeOrg: orgSlug,
+        scopeOrg: catalogOrgFilter || orgSlug,
         subjectOrgId: found.owner_id || item.publisher_org_id,
         publisherKeyId: found.id,
         label: found.slug || found.id,
@@ -5495,6 +5568,12 @@
               catalogTarState = null;
               const tarInp = root.querySelector('[data-catalog-tar-input]');
               if (tarInp) tarInp.value = '';
+              const statusEl = root.querySelector('[data-catalog-tar-status]');
+              if (statusEl) {
+                delete statusEl.dataset.archiveSha384;
+                statusEl.className = 'catalog-tar-status card-sub';
+                statusEl.textContent = CATALOG_TAR_IDLE_HINT;
+              }
               void loadCatalogData();
             }
           }
