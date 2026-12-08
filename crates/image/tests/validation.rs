@@ -1390,36 +1390,61 @@ fn cold_root_delegation_v4_validation_expiry_revocation_and_official_ddi_binding
     let forged = sign_cold_root_delegation_v4(delegation, &rel_ml, &rel_slh).unwrap();
     assert!(forged.verify_cold_root_delegation_v4(&trust, 1_500).is_err());
 
-    // Embedded delegation works with `verify_dual_at` (within window), rejected by `verify_dual`
-    // (no timestamp), rejected outside window, and NEVER mix-and-matched with `release_keys`.
+    // Phase 3 R2 H1: Embedded `official_public` delegation MUST be rejected on all 4 unscoped v4
+    // artifact domains (`os.release.v4`, `os.image.v4`, `os.kernel.v4`, `os.oci.artifact.v4`),
+    // even inside its validity window, and NEVER mix-and-matched with `release_keys`.
     let mut trust_with_del = trust.clone();
     trust_with_del.delegations.push(signed.clone());
     let artifact = b"{\"format\":\"os.image\"}";
-    let del_sig = signed_dual(artifact, SIGNING_DOMAIN_IMAGE_V4, &del_ml, &del_slh);
+    for domain in [
+        SIGNING_DOMAIN_RELEASE_V4,
+        SIGNING_DOMAIN_IMAGE_V4,
+        SIGNING_DOMAIN_KERNEL_V4,
+        SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+    ] {
+        let del_sig = signed_dual(artifact, domain, &del_ml, &del_slh);
+        assert!(
+            trust_with_del
+                .verify_dual(domain, artifact, &del_sig)
+                .is_err(),
+            "verify_dual must reject embedded delegation for {domain}"
+        );
+        let err = trust_with_del
+            .verify_dual_at(domain, artifact, &del_sig, 1_500)
+            .unwrap_err();
+        assert!(
+            err.0.contains("os.catalog.ddi.v4"),
+            "verify_dual_at must restrict embedded delegation on {domain}, got: {err}"
+        );
+        let mixed_sig = signed_dual(artifact, domain, &rel_ml, &del_slh);
+        assert!(
+            trust_with_del
+                .verify_dual_at(domain, artifact, &mixed_sig, 1_500)
+                .is_err(),
+            "mixed release/delegation key pair must fail for {domain}"
+        );
+        // Active direct `(release_keys, release_slh_keys)` continue to verify artifact domains.
+        let rel_sig = signed_dual(artifact, domain, &rel_ml, &rel_slh);
+        assert!(
+            trust_with_del
+                .verify_dual_at(domain, artifact, &rel_sig, 1_500)
+                .is_ok(),
+            "direct release keys must still verify {domain}"
+        );
+    }
+
+    // Unscoped arbitrary bytes under `os.catalog.ddi.v4` MUST also be rejected even when signed
+    // by the delegated key pair.
+    let raw_cat_sig = signed_dual(artifact, SIGNING_DOMAIN_CATALOG_DDI_V4, &del_ml, &del_slh);
     assert!(
         trust_with_del
-            .verify_dual(SIGNING_DOMAIN_IMAGE_V4, artifact, &del_sig)
-            .is_err()
-    );
-    assert_eq!(
-        trust_with_del
-            .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, artifact, &del_sig, 1_500)
-            .unwrap(),
-        (del_ml_kid.clone(), del_slh_kid.clone())
-    );
-    assert!(
-        trust_with_del
-            .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, artifact, &del_sig, 2_000)
-            .is_err()
-    );
-    let mixed_sig = signed_dual(artifact, SIGNING_DOMAIN_IMAGE_V4, &rel_ml, &del_slh);
-    assert!(
-        trust_with_del
-            .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, artifact, &mixed_sig, 1_500)
+            .verify_dual_at(SIGNING_DOMAIN_CATALOG_DDI_V4, artifact, &raw_cat_sig, 1_500)
             .is_err()
     );
 
-    // End-to-end `verify_official_catalog_ddi_v4`: positive + publisher_key_id/key_epoch mismatch.
+    // End-to-end `verify_official_catalog_ddi_v4` AND `Trust::verify_dual_at(SIGNING_DOMAIN_CATALOG_DDI_V4, ...)`:
+    // positive within window, rejected by `verify_dual` (no timestamp), rejected outside window,
+    // rejected on `publisher_key_id`/`key_epoch`/scope/publisher mismatch, and rejected for raw `release_keys`.
     let official_manifest = CatalogDdiManifestV4 {
         schema_version: CATALOG_DDI_VERSION,
         publisher: "root".into(),
@@ -1441,20 +1466,89 @@ fn cold_root_delegation_v4_validation_expiry_revocation_and_official_ddi_binding
     };
     let official_raw = serde_json::to_vec(&official_manifest).unwrap();
     let official_sig = sign_catalog_ddi_v4(&official_raw, &del_ml, &del_slh).unwrap();
+    let official_sig_bytes = serde_json::to_vec(&official_sig).unwrap();
     assert!(
         verify_official_catalog_ddi_v4(&official_raw, &official_sig, &signed, &trust, 1_500)
             .is_ok()
     );
     assert!(
+        trust_with_del
+            .verify_dual(SIGNING_DOMAIN_CATALOG_DDI_V4, &official_raw, &official_sig_bytes)
+            .is_err()
+    );
+    assert_eq!(
+        trust_with_del
+            .verify_dual_at(
+                SIGNING_DOMAIN_CATALOG_DDI_V4,
+                &official_raw,
+                &official_sig_bytes,
+                1_500,
+            )
+            .unwrap(),
+        (del_ml_kid.clone(), del_slh_kid.clone())
+    );
+    assert!(
+        trust_with_del
+            .verify_dual_at(
+                SIGNING_DOMAIN_CATALOG_DDI_V4,
+                &official_raw,
+                &official_sig_bytes,
+                2_000,
+            )
+            .is_err()
+    );
+    assert!(
         verify_official_catalog_ddi_v4(&official_raw, &official_sig, &signed, &trust, 2_000)
             .is_err()
     );
-    let mut wrong_epoch = official_manifest;
+    let rel_cat_sig =
+        serde_json::to_vec(&sign_catalog_ddi_v4(&official_raw, &rel_ml, &rel_slh).unwrap())
+            .unwrap();
+    assert!(
+        trust_with_del
+            .verify_dual_at(
+                SIGNING_DOMAIN_CATALOG_DDI_V4,
+                &official_raw,
+                &rel_cat_sig,
+                1_500,
+            )
+            .is_err()
+    );
+    let mut wrong_epoch = official_manifest.clone();
     wrong_epoch.key_epoch = 3;
     let wrong_epoch_raw = serde_json::to_vec(&wrong_epoch).unwrap();
     let wrong_epoch_sig = sign_catalog_ddi_v4(&wrong_epoch_raw, &del_ml, &del_slh).unwrap();
+    let wrong_epoch_sig_bytes = serde_json::to_vec(&wrong_epoch_sig).unwrap();
     assert!(
         verify_official_catalog_ddi_v4(&wrong_epoch_raw, &wrong_epoch_sig, &signed, &trust, 1_500)
+            .is_err()
+    );
+    assert!(
+        trust_with_del
+            .verify_dual_at(
+                SIGNING_DOMAIN_CATALOG_DDI_V4,
+                &wrong_epoch_raw,
+                &wrong_epoch_sig_bytes,
+                1_500,
+            )
+            .is_err()
+    );
+    let mut wrong_scope = official_manifest;
+    wrong_scope.scope = CatalogScope::Org;
+    wrong_scope.publisher = "org:acme".into();
+    wrong_scope.encryption_mode = Some(ENCRYPTION_MODE_ENCRYPTED.into());
+    let wrong_scope_raw = serde_json::to_vec(&wrong_scope).unwrap();
+    let wrong_scope_sig =
+        serde_json::to_vec(&sign_catalog_ddi_v4(&wrong_scope_raw, &del_ml, &del_slh).unwrap())
+            .unwrap();
+    assert!(
+        trust_with_del
+            .verify_dual_at(
+                SIGNING_DOMAIN_CATALOG_DDI_V4,
+                &wrong_scope_raw,
+                &wrong_scope_sig,
+                1_500,
+            )
             .is_err()
     );
 }

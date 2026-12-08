@@ -2302,12 +2302,19 @@ impl Trust {
         self.verify_dual_inner(domain, bytes, signature_bytes, None)
     }
 
-    /// Verify a mandatory dual [`DualSignatureV4`] under a v4 artifact domain, accepting either:
-    /// 1. Active non-revoked `(release_keys, release_slh_keys)`, OR
-    /// 2. A single embedded [`SignedColdRootDelegationV4`] in `self.delegations` that verifies at
-    ///    Unix timestamp `now` (`official_public`, `root`, non-expired, non-revoked, above
-    ///    `min_delegation_revocation_seq`, valid dual cold-root signatures) whose paired
-    ///    `(dsa_kid_hex, slh_kid_hex)` matches both signature keys.
+    /// Verify a mandatory dual [`DualSignatureV4`] under a v4 signing domain:
+    /// 1. For the 4 v4 release/artifact domains (`os.release.v4`, `os.image.v4`,
+    ///    `os.oci.artifact.v4`, `os.kernel.v4`), accepts **ONLY** active non-revoked
+    ///    `(release_keys, release_slh_keys)`. Embedded `official_public`
+    ///    [`ColdRootDelegationV4`] entries are **never** accepted for unscoped release, image,
+    ///    kernel, or OCI bytes (Phase 3 R2 H1).
+    /// 2. For [`SIGNING_DOMAIN_CATALOG_DDI_V4`] (`os.catalog.ddi.v4`), accepts **ONLY** a single
+    ///    embedded [`SignedColdRootDelegationV4`] in `self.delegations` that verifies at Unix
+    ///    timestamp `now` (`official_public`, `root`, non-expired, non-revoked, above
+    ///    `min_delegation_revocation_seq`, valid dual cold-root signatures) over `bytes` parsed as
+    ///    a scope-bearing [`CatalogDdiManifestV4`] whose `scope`, `publisher`,
+    ///    `publisher_key_id`, and `key_epoch` match the delegation (via
+    ///    [`verify_official_catalog_ddi_v4`]).
     ///
     /// Never mixes an ML-DSA-87 key from one source with an SLH-DSA-SHA2-256s key from another.
     pub fn verify_dual_at(
@@ -2333,8 +2340,9 @@ impl Trust {
                 "legacy v3 single-signature domain rejected; dual-signed v4 domain required".into(),
             ));
         }
+        let is_catalog_ddi = domain == SIGNING_DOMAIN_CATALOG_DDI_V4;
         require(
-            is_v4_artifact_domain(domain),
+            is_v4_artifact_domain(domain) || is_catalog_ddi,
             "unknown or disallowed v4 artifact signing domain",
         )?;
         require(bytes.len() <= MANIFEST_MAX, "manifest too large")?;
@@ -2348,6 +2356,35 @@ impl Trust {
             !self.revoked.contains(&signature.slh.key),
             "publisher SLH-DSA-SHA2-256s key revoked",
         )?;
+
+        if is_catalog_ddi {
+            let Some(ts) = now else {
+                return Err(Error(
+                    "os.catalog.ddi.v4 delegation verification requires explicit timestamp (use verify_dual_at)"
+                        .into(),
+                ));
+            };
+            // Parse and validate the scope-bearing `CatalogDdiManifestV4` before checking
+            // delegations so arbitrary unscoped bytes can never verify under `os.catalog.ddi.v4`.
+            let _ = CatalogDdiManifestV4::parse(bytes)?;
+            let mut last_err: Option<Error> = None;
+            for del in &self.delegations {
+                if del.delegation.dsa_kid_hex == signature.mldsa.key
+                    && del.delegation.slh_kid_hex == signature.slh.key
+                {
+                    match verify_official_catalog_ddi_v4(bytes, &signature, del, self, ts) {
+                        Ok((_manifest, dsa_kid, slh_kid)) => return Ok((dsa_kid, slh_kid)),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
+            return Err(Error(
+                "untrusted official_public catalog delegation key pair".into(),
+            ));
+        }
 
         if self.release_keys.contains_key(&signature.mldsa.key)
             && self.release_slh_keys.contains_key(&signature.slh.key)
@@ -2371,24 +2408,14 @@ impl Trust {
             return Ok((mldsa_kid, slh_kid));
         }
 
-        if let Some(ts) = now {
-            let mut last_err: Option<Error> = None;
-            for del in &self.delegations {
-                if del.delegation.dsa_kid_hex == signature.mldsa.key
-                    && del.delegation.slh_kid_hex == signature.slh.key
-                {
-                    match del.verify_cold_root_delegation_v4(self, ts) {
-                        Ok((mldsa_pk, slh_pk)) => {
-                            return signature
-                                .verify_with_raw_keys(domain, bytes, &mldsa_pk, &slh_pk);
-                        }
-                        Err(e) => last_err = Some(e),
-                    }
-                }
-            }
-            if let Some(err) = last_err {
-                return Err(err);
-            }
+        if self.delegations.iter().any(|del| {
+            del.delegation.dsa_kid_hex == signature.mldsa.key
+                || del.delegation.slh_kid_hex == signature.slh.key
+        }) {
+            return Err(Error(
+                "official_public cold-root delegations are strictly restricted to os.catalog.ddi.v4 manifests"
+                    .into(),
+            ));
         }
 
         Err(Error("untrusted publisher key pair".into()))

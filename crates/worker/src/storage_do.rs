@@ -532,14 +532,23 @@ pub(crate) struct CheckApprovedWrapReceiptReply {
     pub receipt: Option<ApprovedWrapReceipt>,
 }
 
-/// Wire wrapper for `/internal/catalog-fork` supporting optional `source_snapshot` while leaving
-/// `CatalogFork` struct literals in `tenancy.rs` source-compatible during parallel slice builds.
+/// Wire wrapper for `/internal/catalog-fork` supporting optional `source_snapshot`, explicit
+/// destination `PublicUnencrypted` authorization (fail-closed `false`, Phase 3 R2 H6), and
+/// standalone catalog-volume sourcing (Phase 3 R2 B1).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CatalogForkRequest {
     #[serde(flatten)]
     pub fork: CatalogFork,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_snapshot: Option<String>,
+    /// True ONLY when unlocked human `root` forks/claims a verified `official_public` catalog DDI
+    /// with an active cold-root delegation; all `private`/`org` forks MUST pass `false`.
+    #[serde(default)]
+    pub dst_allow_public_unencrypted: bool,
+    /// When `true` and `fork.source_generation` is empty, `fork.source` is a standalone catalog
+    /// volume (not a `sysroots` row), verified to have no `volume_generations` fence row.
+    #[serde(default)]
+    pub source_is_catalog_volume: bool,
 }
 
 /// Wire wrapper for `/internal/rotation-handoffs` allowing optional per-volume IAM-allowed
@@ -1493,6 +1502,8 @@ impl StorageVolume {
         let wire: CatalogForkRequest = serde_json::from_str(&req.text().await?)?;
         let cmd = wire.fork;
         let source_snapshot = wire.source_snapshot;
+        let dst_allow_public_unencrypted = wire.dst_allow_public_unencrypted;
+        let source_is_catalog_volume = wire.source_is_catalog_volume;
         let tenant = cmd.tenant.clone();
         if self
             .env
@@ -1508,7 +1519,13 @@ impl StorageVolume {
         }
         let commit = cmd.commit.is_some();
         let result = tx(&self.state, move |db| {
-            apply_catalog_fork_with_snapshot(db, cmd, source_snapshot.as_deref())
+            apply_catalog_fork_with_options(
+                db,
+                cmd,
+                source_snapshot.as_deref(),
+                dst_allow_public_unencrypted,
+                source_is_catalog_volume,
+            )
         });
         match result {
             Ok(head) => {
@@ -2449,20 +2466,36 @@ fn save_inventory_cursor(db: &mut Db, prefix: &str, cursor: Option<&str>) {
 
 #[allow(dead_code)]
 fn apply_catalog_fork(db: &mut Db, cmd: CatalogFork) -> VResult<Option<VolumeHead>> {
-    apply_catalog_fork_with_snapshot(db, cmd, None)
+    apply_catalog_fork_with_options(db, cmd, None, false, false)
 }
 
+#[allow(dead_code)]
 fn apply_catalog_fork_with_snapshot(
     db: &mut Db,
     cmd: CatalogFork,
     source_snapshot: Option<&str>,
+) -> VResult<Option<VolumeHead>> {
+    apply_catalog_fork_with_options(db, cmd, source_snapshot, false, false)
+}
+
+fn apply_catalog_fork_with_options(
+    db: &mut Db,
+    cmd: CatalogFork,
+    source_snapshot: Option<&str>,
+    dst_allow_public_unencrypted: bool,
+    source_is_catalog_volume: bool,
 ) -> VResult<Option<VolumeHead>> {
     if let Some(snap) = source_snapshot
         && (snap.is_empty() || snap.len() > 255 || snap.contains('\0'))
     {
         return Err(Errno::EINVAL);
     }
-    fence_volume_generation(db, &cmd.source, Some(&cmd.source_generation), false)?;
+    let src_gen = if source_is_catalog_volume && cmd.source_generation.is_empty() {
+        None
+    } else {
+        Some(cmd.source_generation.as_str())
+    };
+    fence_volume_generation(db, &cmd.source, src_gen, false)?;
     if let Some(res) = &cmd.commit {
         fence_volume_generation(db, &res.target, Some(&res.target_generation), false)?;
         let revision = serde_json::json!(res.source_head).to_string();
@@ -2523,7 +2556,18 @@ fn apply_catalog_fork_with_snapshot(
     if let Some(h) = current.as_ref() {
         let mut fork = fresh(db, &res.target, h.root)?;
         fork.parent_volume = Some(cmd.source.clone());
-        copy_volume_encryption_for_fork(db, &cmd.source, &res.target, &mut fork, true)?;
+        copy_volume_encryption_for_fork(
+            db,
+            &cmd.source,
+            &res.target,
+            &mut fork,
+            dst_allow_public_unencrypted,
+        )?;
+        // Phase 3 R2 H6: Forked `PublicUnencrypted` catalog children start sealed at `epoch >= 1`
+        // (never `0`) so the immutable `EROFS` guard in `Op::AttachRw` applies immediately.
+        if fork.encryption.as_ref().is_some_and(|m| !m.mode.is_encrypted()) {
+            fork.epoch = h.epoch.max(1);
+        }
         save(db, &fork);
     } else if !matches!(head(db, &res.target), Err(Errno::ENOENT)) {
         return Err(Errno::EEXIST);
@@ -2987,6 +3031,11 @@ fn copy_volume_encryption_for_fork(
         VolumeEncryptionMode::PublicUnencrypted => {
             if !dst_allow_public_unencrypted {
                 return Err(Errno::EACCES);
+            }
+            // Phase 3 R2 H6: Initialize every `PublicUnencrypted` forked child at `epoch >= 1`
+            // so `Op::AttachRw` immediately enforces `EROFS` across all fork paths.
+            if dst_head.epoch < 1 {
+                dst_head.epoch = 1;
             }
             meta.clone()
         }
@@ -7054,11 +7103,16 @@ fn rpc_with_fork_policy(
         )),
         Op::AttachRw { mode } => {
             let mut h = head_with_encryption(db, v)?;
-            // Once a `PublicUnencrypted` catalog sysroot has been committed (`epoch >= 1`), it is
-            // permanently immutable — refuse further RW writer leases (`EROFS`). Initial publish at
-            // `epoch == 0` stays permitted so catalog sysroot builds complete cleanly.
-            if h.encryption.as_ref().is_some_and(|m| !m.mode.is_encrypted()) && h.epoch >= 1 {
-                return Err(Errno::EROFS.into());
+            // Once a `PublicUnencrypted` catalog sysroot has been committed or forked
+            // (`epoch >= 1`), it is permanently immutable — refuse further RW writer leases
+            // (`EROFS`). Initial publish at `epoch == 0` requires explicit `allow_public_unencrypted`.
+            if h.encryption.as_ref().is_some_and(|m| !m.mode.is_encrypted()) {
+                if h.epoch >= 1 {
+                    return Err(Errno::EROFS.into());
+                }
+                if !g.allow_public_unencrypted {
+                    return Err(Errno::EACCES.into());
+                }
             }
             let busy = number(
                 db,
@@ -7089,6 +7143,11 @@ fn rpc_with_fork_policy(
                             &mut h,
                             fork_allow_public,
                         )?;
+                        if h.encryption.as_ref().is_some_and(|m| !m.mode.is_encrypted())
+                            && h.epoch >= 1
+                        {
+                            return Err(Errno::EROFS.into());
+                        }
                         forked_from = Some(v.clone());
                     }
                     WriterMode::ForceTakeover => {}
@@ -10725,7 +10784,7 @@ mod security_tests {
         // Upgrading PublicUnencrypted -> Encrypted via ReformatVolume works, then downgrading back is forbidden!
         let Reply::Attached { head: sr_att, .. } = run_rpc(
             &mut db,
-            &admin_grant,
+            &sr_admin_grant,
             &sr_vol,
             Op::AttachRw {
                 mode: WriterMode::Exclusive,
@@ -10736,7 +10795,7 @@ mod security_tests {
         };
         let Reply::Head(upgraded) = run_rpc(
             &mut db,
-            &admin_grant,
+            &sr_admin_grant,
             &sr_vol,
             Op::ReformatVolume {
                 expected: sr_att,
@@ -11783,7 +11842,7 @@ mod security_tests {
         .unwrap();
         let Reply::Attached { head: pub_att, .. } = run_rpc(
             &mut db,
-            &alice_g,
+            &alice_pub_g,
             &pub_sr,
             Op::AttachRw {
                 mode: WriterMode::Exclusive,
@@ -19337,6 +19396,220 @@ mod security_tests {
                 vec![text(&vol_fresh.0), text(&alice.kem_kid_hex)],
             ),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn phase3_r2_h6_catalog_fork_plaintext_policy_and_epoch_sealing() {
+        let mut db = init_test_db("org-personal-0");
+        let root_id = TestIdentity::generate();
+        let src_vol = VolumeId("vol_official_os_base".into());
+        let (src_root, src_nodes) = make_plaintext_tree(&src_vol, b"official-os-base-root", None);
+
+        // Wire `CatalogForkRequest` defaults `dst_allow_public_unencrypted` to `false` (fail-closed).
+        let wire: CatalogForkRequest = serde_json::from_value(serde_json::json!({
+            "tenant": "org-personal-0",
+            "source": "vol_official_os_base",
+            "source_generation": "",
+            "commit": null
+        }))
+        .unwrap();
+        assert!(!wire.dst_allow_public_unencrypted);
+        assert!(!wire.source_is_catalog_volume);
+
+        // Initialize a `PublicUnencrypted` catalog source volume at `epoch == 0`.
+        let mut root_pub_grant = root_id.grant("org-personal-0", "root-pub", true);
+        root_pub_grant.allow_public_unencrypted = true;
+        let Reply::Head(src_head) = run_rpc(
+            &mut db,
+            &root_pub_grant,
+            &src_vol,
+            Op::CreateVolume {
+                head: empty_head(&src_vol, src_root, 1),
+                nodes: src_nodes,
+                encryption_mode: Some(VolumeEncryptionMode::PublicUnencrypted),
+                initial_epoch: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Head");
+        };
+        assert_eq!(src_head.epoch, 0);
+
+        // H6: `Op::AttachRw` at `epoch == 0` on `PublicUnencrypted` MUST reject callers lacking
+        // `allow_public_unencrypted` (`EACCES`).
+        let mut no_pub_grant = root_id.grant("org-personal-0", "no-pub", true);
+        no_pub_grant.allow_public_unencrypted = false;
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &no_pub_grant,
+                &src_vol,
+                Op::AttachRw {
+                    mode: WriterMode::Exclusive,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EACCES)
+        );
+
+        // H6: Forking a `PublicUnencrypted` volume with `dst_allow_public_unencrypted = false`
+        // (all private/org forks and non-root callers) MUST fail closed with `Errno::EACCES`!
+        let priv_dst = VolumeId("sr_personal-0_default_privfork".into());
+        let g_priv = "1".repeat(32);
+        db.run(
+            "INSERT INTO volume_generations VALUES(?, ?, 0)",
+            vec![text(&priv_dst.0), text(&g_priv)],
+        );
+        let obs = apply_catalog_fork_with_options(
+            &mut db,
+            CatalogFork {
+                tenant: "org-personal-0".into(),
+                source: src_vol.clone(),
+                source_generation: String::new(),
+                commit: None,
+            },
+            None,
+            false,
+            true,
+        )
+        .unwrap();
+        assert_eq!(obs.as_ref().map(|h| h.root), Some(src_root));
+
+        assert_eq!(
+            apply_catalog_fork_with_options(
+                &mut db,
+                CatalogFork {
+                    tenant: "org-personal-0".into(),
+                    source: src_vol.clone(),
+                    source_generation: String::new(),
+                    commit: Some(ForkReservation {
+                        op: "op-priv-reject".into(),
+                        target: priv_dst.clone(),
+                        target_generation: g_priv,
+                        source_head: obs.clone(),
+                    }),
+                },
+                None,
+                false,
+                true,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        assert_eq!(head(&db, &priv_dst).unwrap_err(), Errno::ENOENT);
+
+        // H6: Authorized `official_public` fork (`dst_allow_public_unencrypted = true`) succeeds
+        // AND initializes child at `epoch = 1` (never `0`!) even when source was `epoch == 0`.
+        let pub_dst = VolumeId("sr_personal-0_default_pubfork".into());
+        let g_pub = "2".repeat(32);
+        db.run(
+            "INSERT INTO volume_generations VALUES(?, ?, 0)",
+            vec![text(&pub_dst.0), text(&g_pub)],
+        );
+        let committed = apply_catalog_fork_with_options(
+            &mut db,
+            CatalogFork {
+                tenant: "org-personal-0".into(),
+                source: src_vol.clone(),
+                source_generation: String::new(),
+                commit: Some(ForkReservation {
+                    op: "op-pub-ok".into(),
+                    target: pub_dst.clone(),
+                    target_generation: g_pub.clone(),
+                    source_head: obs,
+                }),
+            },
+            None,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(committed.is_some());
+        let child_head = head_with_encryption(&mut db, &pub_dst).unwrap();
+        assert_eq!(child_head.root, src_root);
+        assert!(
+            child_head.epoch >= 1,
+            "PublicUnencrypted forked child must start at epoch >= 1, got {}",
+            child_head.epoch
+        );
+        assert_eq!(
+            child_head.encryption.as_ref().map(|e| e.mode),
+            Some(VolumeEncryptionMode::PublicUnencrypted)
+        );
+
+        // `Op::AttachRw` on the forked `PublicUnencrypted` child immediately returns `EROFS`!
+        let mut child_grant = root_pub_grant.clone();
+        child_grant.volume_generation = Some(g_pub);
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &child_grant,
+                &pub_dst,
+                Op::AttachRw {
+                    mode: WriterMode::Exclusive,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EROFS)
+        );
+
+        // `source_is_catalog_volume = true` with empty `source_generation` MUST fail with `ESTALE`
+        // when targeting a sysroot-fenced volume (cannot bypass generation fencing!).
+        assert_eq!(
+            apply_catalog_fork_with_options(
+                &mut db,
+                CatalogFork {
+                    tenant: "org-personal-0".into(),
+                    source: pub_dst.clone(),
+                    source_generation: String::new(),
+                    commit: None,
+                },
+                None,
+                false,
+                true,
+            )
+            .unwrap_err(),
+            Errno::ESTALE
+        );
+
+        // `Op::Fork` on a `PublicUnencrypted` source with `fork_allow_public = true` also seals
+        // the child at `epoch >= 1` (`EROFS` on `AttachRw`).
+        let rpc_dst = VolumeId("vol_official_rpc_fork".into());
+        let mut rpc_fork_g = root_pub_grant.clone();
+        rpc_fork_g.fork_destination = Some(rpc_dst.0.clone());
+        let Reply::Head(rpc_child) = rpc_with_fork_policy(
+            &mut db,
+            &rpc_fork_g,
+            &src_vol,
+            Op::Fork {
+                request: w::ForkRequest {
+                    source_volume: src_vol.clone(),
+                    source_snapshot: None,
+                    source_root: src_root,
+                    new_volume: rpc_dst.clone(),
+                    ephemeral_if_unmodified: false,
+                    created_at: now(),
+                },
+            },
+            true,
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Head from Op::Fork");
+        };
+        assert!(rpc_child.epoch >= 1);
+        assert_eq!(
+            run_rpc(
+                &mut db,
+                &root_pub_grant,
+                &rpc_dst,
+                Op::AttachRw {
+                    mode: WriterMode::Exclusive,
+                },
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EROFS)
         );
     }
 }

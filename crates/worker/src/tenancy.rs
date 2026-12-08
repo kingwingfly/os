@@ -519,6 +519,33 @@ pub fn authorize_tenant(
     allow_unrestricted_other_user: bool,
     service: TenantService<'_>,
 ) -> Option<TenantGrant> {
+    authorize_tenant_at(
+        db,
+        cred_uid,
+        is_node,
+        sa_principal,
+        scope,
+        session_key,
+        asked_tenant,
+        allow_unrestricted_other_user,
+        service,
+        auth::now(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn authorize_tenant_at(
+    db: &Db,
+    cred_uid: u32,
+    is_node: bool,
+    sa_principal: Option<&str>,
+    scope: &mut RemoteScope,
+    session_key: Option<&str>,
+    asked_tenant: Option<&str>,
+    allow_unrestricted_other_user: bool,
+    service: TenantService<'_>,
+    now: u64,
+) -> Option<TenantGrant> {
     if is_guest_id(cred_uid) {
         return None;
     }
@@ -631,6 +658,26 @@ pub fn authorize_tenant(
                 volume_read &= read;
                 volume_write &= write;
                 if let Some(sr) = &sr {
+                    // Phase 3 R2 H4: Re-verify source catalog DDI non-revocation, active
+                    // cold-root delegation (for `official_public`), active independent consumer
+                    // pin (for `private`/`org`), and cross-workspace source visibility on every
+                    // mount/volume grant for `SysrootBacking::Oci` claims.
+                    if sr.backing == SysrootBacking::Oci
+                        && !catalog::verify_oci_sysroot_claim_active_for_grant(
+                            db,
+                            &sr.id,
+                            &sr.org_id,
+                            cred_uid,
+                            is_node,
+                            sa_principal,
+                            session_key,
+                            None,
+                            false,
+                            now,
+                        )
+                    {
+                        return None;
+                    }
                     volume_generation = Some(sysroot_generation(db, &sr.id)?);
                     is_sysroot = matches!(sr.backing, SysrootBacking::Cowfs | SysrootBacking::Oci);
                     sysroot_id = Some(sr.id.clone());
@@ -647,7 +694,7 @@ pub fn authorize_tenant(
                     sa_principal,
                     is_node,
                     None,
-                    auth::now(),
+                    now,
                 );
                 force_ro |= !volume_write;
                 admin = !is_node && check("volume.admin").allowed;
@@ -2575,14 +2622,27 @@ pub(crate) fn lookup_sysroot_catalog_meta(db: &Db, sr_id: &str) -> (Option<Strin
     .map_or((None, None), |r| (r.catalog_id, r.expected_root_sha384))
 }
 
-pub(crate) fn sysroot_claim_view(db: &Db, sr: SysrootRecord) -> WorkerSysrootClaimView {
+pub(crate) fn sysroot_claim_view_for_caller(
+    db: &Db,
+    caller: &ApiCaller,
+    sr: SysrootRecord,
+) -> WorkerSysrootClaimView {
+    sysroot_claim_view_for_caller_at(db, caller, sr, auth::now())
+}
+
+pub(crate) fn sysroot_claim_view_for_caller_at(
+    db: &Db,
+    caller: &ApiCaller,
+    sr: SysrootRecord,
+    now: u64,
+) -> WorkerSysrootClaimView {
     let claim_generation = sysroot_claim_generation(db, &sr);
-    let (catalog_id, expected_root_sha384) = lookup_sysroot_catalog_meta(db, &sr.id);
+    let (mut catalog_id, mut expected_root_sha384) = lookup_sysroot_catalog_meta(db, &sr.id);
     let mut base = SysrootClaimView::from_record(sr, claim_generation);
     if base.sysroot.backing == SysrootBacking::Oci {
         let is_official_public = catalog_id
             .as_deref()
-            .and_then(|cid| catalog::catalog_scope_for_id(db, cid))
+            .and_then(|cid| catalog::catalog_scope_for_id_at(db, cid, None, now))
             .is_some_and(|s| s == catalog::CatalogScope::OfficialPublic.as_str());
         if is_official_public {
             base.storage_class = "os-cowfs-ddi-public".to_owned();
@@ -2590,6 +2650,20 @@ pub(crate) fn sysroot_claim_view(db: &Db, sr: SysrootRecord) -> WorkerSysrootCla
         } else {
             base.storage_class = "os-cowfs-ddi-zk".to_owned();
             base.zk_encrypted = true;
+        }
+        // Phase 3 R2 H4: Mask cross-workspace source `catalog_id`, `expected_root_sha384`, and
+        // matching source `image_ref` whenever the caller lacks visibility to the source catalog entry.
+        if let Some(cid) = catalog_id.as_deref() {
+            let (visible, hidden_oci_ref) = catalog::caller_catalog_visibility(db, caller, cid);
+            if !visible {
+                if base.sysroot.image_ref.as_deref() == Some(cid)
+                    || (hidden_oci_ref.is_some() && base.sysroot.image_ref == hidden_oci_ref)
+                {
+                    base.sysroot.image_ref = None;
+                }
+                catalog_id = None;
+                expected_root_sha384 = None;
+            }
         }
     }
     WorkerSysrootClaimView {
@@ -3876,7 +3950,7 @@ pub(crate) fn cloud_context_db(db: &mut Db, caller: Option<&ApiCaller>) -> Reply
     let namespaces = list_user_namespaces(db, c);
     let sysroots: Vec<WorkerSysrootClaimView> = list_user_sysroots(db, c)
         .into_iter()
-        .map(|sr| sysroot_claim_view(db, sr))
+        .map(|sr| sysroot_claim_view_for_caller(db, c, sr))
         .collect();
     Reply::ok(json!({
         "signed_in": true,
@@ -4576,7 +4650,8 @@ pub(crate) fn remove_member_db(
 }
 
 /// Validate that an image-backed (`SysrootBacking::Oci`) source sysroot still points to an
-/// active, visible, non-revoked, dual-signed v4 catalog entry matching `expected_root_sha384`.
+/// active, visible, non-revoked, dual-signed v4 catalog entry pinned in `source.org_id` (H3)
+/// and matching `expected_root_sha384`.
 pub(crate) fn validate_oci_fork_source_db(
     db: &Db,
     caller: &ApiCaller,
@@ -4584,9 +4659,9 @@ pub(crate) fn validate_oci_fork_source_db(
     pinned_trust_sha384: Option<&str>,
     now: u64,
 ) -> std::result::Result<(String, String), Reply> {
-    let (Some(catalog_id), expected_root) = lookup_sysroot_catalog_meta(db, &source.id) else {
+    let (Some(catalog_id), Some(expected_root)) = lookup_sysroot_catalog_meta(db, &source.id) else {
         return Err(Reply::error(
-            "Unverified image-backed sysroot cannot be forked without a catalog_id",
+            "Unverified image-backed sysroot cannot be forked without catalog_id and expected_root_sha384",
             403,
         ));
     };
@@ -4594,18 +4669,71 @@ pub(crate) fn validate_oci_fork_source_db(
         db,
         caller,
         &catalog_id,
+        &source.org_id,
         pinned_trust_sha384,
         now,
     )?;
-    if let Some(exp) = expected_root.as_deref()
-        && exp != verified.root_digest_sha384
-    {
+    if expected_root != verified.root_digest_sha384 {
         return Err(Reply::error(
             "Source sysroot expected_root_sha384 does not match catalog entry",
             403,
         ));
     }
     Ok((verified.catalog_id, verified.root_digest_sha384))
+}
+
+/// Verified materialization state for a `SysrootBacking::Oci` catalog claim (Phase 3 R2 B1).
+/// Prevents ever inserting a `state = 'ready'` OCI sysroot with an unmaterialized empty `volume_id`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OciClaimBacking {
+    /// Same-tenant source volume head was verified equal to `expected_root_sha384` and forked into
+    /// canonical `(org-<org_slug>, sr_<org_slug>_<ns_slug>_<slug>)`.
+    /// Production HTTP handlers always fork via `materialize_oci_catalog_claim_http` (two-phase
+    /// `STORAGE` DO observe + commit); this variant exists strictly for pure-SQLite unit tests.
+    #[cfg(all(test, unix))]
+    MaterializedVolume,
+    /// Digest-pinned OCI registry manifest (`<repo>@sha256:<64hex>`) was verified present in target
+    /// tenant R2 storage (`tenant = None, volume_id = None`).
+    MaterializedDigestOci { image_ref: String },
+    /// No verified backing materialization — always rejected with HTTP `409`.
+    Unmaterialized,
+}
+
+fn err_catalog_backing_not_materialized(msg: &str) -> Reply {
+    Reply {
+        status: 409,
+        body: json!({
+            "error": "catalog_backing_not_materialized",
+            "message": msg,
+        }),
+        cookie: None,
+        commit: false,
+    }
+}
+
+fn err_catalog_root_digest_mismatch(msg: &str) -> Reply {
+    Reply {
+        status: 409,
+        body: json!({
+            "error": "catalog_root_digest_mismatch",
+            "message": msg,
+        }),
+        cookie: None,
+        commit: false,
+    }
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -4633,7 +4761,17 @@ pub(crate) fn create_sysroot_db(
     ns_slug: &str,
     body: CreateSysrootReq,
 ) -> Reply {
-    create_sysroot_with_catalog_db(db, caller, org_slug, ns_slug, body, None, None, auth::now())
+    create_sysroot_with_catalog_and_backing_db(
+        db,
+        caller,
+        org_slug,
+        ns_slug,
+        body,
+        None,
+        None,
+        auth::now(),
+        OciClaimBacking::Unmaterialized,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4647,10 +4785,39 @@ pub(crate) fn create_sysroot_with_catalog_db(
     pinned_trust_sha384: Option<&str>,
     now: u64,
 ) -> Reply {
+    create_sysroot_with_catalog_and_backing_db(
+        db,
+        caller,
+        org_slug,
+        ns_slug,
+        body,
+        catalog_id,
+        pinned_trust_sha384,
+        now,
+        OciClaimBacking::Unmaterialized,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_sysroot_with_catalog_and_backing_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    org_slug: &str,
+    ns_slug: &str,
+    body: CreateSysrootReq,
+    catalog_id: Option<String>,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+    oci_backing: OciClaimBacking,
+) -> Reply {
     let verified_catalog = if body.backing == SysrootBacking::Oci {
+        let Some(org) = get_org_by_slug(db, org_slug) else {
+            return Reply::error("Organization not found", 404);
+        };
         match catalog::resolve_and_verify_catalog_for_oci_create(
             db,
             caller,
+            &org.id,
             catalog_id.as_deref(),
             body.image_ref.as_deref(),
             pinned_trust_sha384,
@@ -4668,16 +4835,28 @@ pub(crate) fn create_sysroot_with_catalog_db(
         }
         None
     };
-    create_sysroot_with_verified_catalog_db(db, caller, org_slug, ns_slug, body, verified_catalog)
+    create_sysroot_with_verified_catalog_and_backing_db(
+        db,
+        caller,
+        org_slug,
+        ns_slug,
+        body,
+        verified_catalog,
+        oci_backing,
+        now,
+    )
 }
 
-pub(crate) fn create_sysroot_with_verified_catalog_db(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
     db: &mut Db,
     caller: &ApiCaller,
     org_slug: &str,
     ns_slug: &str,
     mut body: CreateSysrootReq,
     verified_catalog: Option<catalog::VerifiedCatalogClaim>,
+    oci_backing: OciClaimBacking,
+    now: u64,
 ) -> Reply {
     if body.bootable {
         body.labels
@@ -4699,24 +4878,6 @@ pub(crate) fn create_sysroot_with_verified_catalog_db(
     if let Err(msg) = validate_labels(&body.labels) {
         return Reply::error(msg, 400);
     }
-    let (catalog_id_col, expected_root_col) = if body.backing == SysrootBacking::Oci {
-        let Some(vc) = verified_catalog else {
-            return Reply::error(
-                "image-backed sysroot requires a verified dual-signed v4 catalog entry",
-                403,
-            );
-        };
-        body.image_ref = Some(vc.effective_image_ref);
-        (Some(vc.catalog_id), Some(vc.root_digest_sha384))
-    } else {
-        if body.image_ref.is_some() || verified_catalog.is_some() {
-            return Reply::error(
-                "image_ref and catalog_id are only valid for image-backed sysroots",
-                400,
-            );
-        }
-        (None, None)
-    };
     let Some(org) = get_org_by_slug(db, org_slug) else {
         return Reply::error("Organization not found", 404);
     };
@@ -4742,14 +4903,70 @@ pub(crate) fn create_sysroot_with_verified_catalog_db(
         return r;
     }
     let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
-    let (tenant, volume_id, do_name) = match body.backing {
-        SysrootBacking::Cowfs | SysrootBacking::Oci => (
-            Some(org_tenant_name(&org.slug)),
-            Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
-            None,
-        ),
-        SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
-    };
+    let target_tenant = org_tenant_name(&org.slug);
+    let ((catalog_id_col, expected_root_col), (tenant, volume_id, do_name)) =
+        if body.backing == SysrootBacking::Oci {
+            let Some(vc) = verified_catalog else {
+                return Reply::error(
+                    "image-backed sysroot requires a verified dual-signed v4 catalog entry",
+                    403,
+                );
+            };
+            let coords = match oci_backing {
+                #[cfg(all(test, unix))]
+                OciClaimBacking::MaterializedVolume => {
+                    if vc.source_tenant.as_deref() != Some(target_tenant.as_str())
+                        || vc
+                            .source_volume_id
+                            .as_deref()
+                            .is_none_or(str::is_empty)
+                    {
+                        return err_catalog_backing_not_materialized(
+                            "Catalog source volume is missing or belongs to another tenant shard",
+                        );
+                    }
+                    body.image_ref = Some(vc.effective_image_ref);
+                    (
+                        Some(target_tenant),
+                        Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
+                        None,
+                    )
+                }
+                OciClaimBacking::MaterializedDigestOci { image_ref } => {
+                    let Some((canonical_ref, _)) = catalog::parse_digest_pinned_oci_ref(&image_ref)
+                    else {
+                        return err_catalog_backing_not_materialized(
+                            "OCI registry claim requires a digest-pinned <repo>@sha256:... image_ref",
+                        );
+                    };
+                    body.image_ref = Some(canonical_ref);
+                    (None, None, None)
+                }
+                OciClaimBacking::Unmaterialized => {
+                    return err_catalog_backing_not_materialized(
+                        "Catalog entry backing is not materialized in target workspace storage",
+                    );
+                }
+            };
+            ((Some(vc.catalog_id), Some(vc.root_digest_sha384)), coords)
+        } else {
+            if body.image_ref.is_some() || verified_catalog.is_some() {
+                return Reply::error(
+                    "image_ref and catalog_id are only valid for image-backed sysroots",
+                    400,
+                );
+            }
+            let coords = match body.backing {
+                SysrootBacking::Cowfs => (
+                    Some(target_tenant),
+                    Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
+                    None,
+                ),
+                SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
+                SysrootBacking::Oci => unreachable!(),
+            };
+            ((None, None), coords)
+        };
     if caller.scope.as_ref().is_some_and(|scope| {
         !scope_matches_resource(
             scope,
@@ -4781,7 +4998,6 @@ pub(crate) fn create_sysroot_with_verified_catalog_db(
     if !create_eval.allowed {
         return Reply::error(&format!("Permission denied: {}", create_eval.reason), 403);
     }
-    let now = auth::now();
     let labels_json = serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
     if body.backing == SysrootBacking::Cloudfs {
         let Some(claim_do_name) = do_name.as_deref() else {
@@ -4845,10 +5061,628 @@ pub(crate) fn create_sysroot_with_verified_catalog_db(
         created_by: caller.uid,
         created_at: now,
     };
-    let view = sysroot_claim_view(db, record);
+    let view = sysroot_claim_view_for_caller_at(db, caller, record, now);
     let mut reply = Reply::ok(json!({ "sysroot": view }));
     reply.status = 201;
     reply
+}
+
+async fn abort_and_purge_creating(
+    env: &Env,
+    state: &State,
+    sr_id: String,
+    op: String,
+    target_generation: String,
+    actor: String,
+) {
+    if let Ok(Some(cleanup)) = crate::db::transact(state, move |db| {
+        let plan = abort_creating_fork(db, &sr_id, &op, &target_generation, &actor);
+        let commit = plan.is_some();
+        (plan, commit)
+    }) {
+        let _ = purge_and_finish(env, state, cleanup).await;
+    }
+}
+
+/// Phase 3 R2 B1: Atomic HTTP materialization path shared by BOTH `POST /api/cloud/catalog/:id/claim`
+/// and `POST /api/cloud/orgs/:org/namespaces/:ns/sysroots` (`backing: "oci"`).
+///
+/// Never returns `201` with an unmaterialized empty `volume_id`:
+/// - For same-tenant `os-cowfs` catalog volumes, reserves `state = 'creating'`, inspects live
+///   `STORAGE` DO head, requires `head.is_some()` AND `head.root == expected_root_sha384`, commits
+///   an O(1) `/internal/catalog-fork` into canonical `(org-<org>, sr_<org>_<ns>_<slug>)` (honoring
+///   H6 `dst_allow_public_unencrypted` and `epoch >= 1` sealing), re-verifies live catalog +
+///   delegation / consumer pin (H3), and marks `state = 'ready'`.
+/// - For catalog entries without a same-tenant volume that carry a digest-pinned OCI reference
+///   (`<repo>@sha256:<64hex>`), verifies the manifest exists in target tenant R2
+///   (`t/{target_tenant}/manifests/{sha256}`) and stores `tenant = None, volume_id = None`.
+/// - Otherwise fails closed with HTTP `409` `{ "error": "catalog_backing_not_materialized" }`
+///   (or `"catalog_root_digest_mismatch"` on root mismatch).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn materialize_oci_catalog_claim_http(
+    env: &Env,
+    state: &State,
+    org_slug: String,
+    ns_slug: String,
+    mut body: CreateSysrootReq,
+    catalog_id: Option<String>,
+    pin: Option<String>,
+    proc_token: Option<String>,
+    instance_id: Option<String>,
+    key: Option<String>,
+    guest: Option<String>,
+    expected_uid: Option<u32>,
+) -> Result<Reply> {
+    if body.bootable {
+        body.labels
+            .insert(abi::sysroot::LABEL_OS_BOOTABLE.into(), "true".into());
+        body.labels
+            .entry(abi::sysroot::LABEL_OS_USR.into())
+            .or_insert_with(|| abi::boot::OS_USR_IMAGE_CURRENT.into());
+    }
+    if !valid_slug(&body.slug) {
+        return Ok(Reply::error(
+            "Invalid sysroot slug (lowercase alphanumeric and hyphens, 1-32 chars)",
+            400,
+        ));
+    }
+    let display_name = match clean_display_name(&body.display_name, &body.slug) {
+        Ok(v) => v,
+        Err(r) => return Ok(r),
+    };
+    if let Err(msg) = validate_labels(&body.labels) {
+        return Ok(Reply::error(msg, 400));
+    }
+
+    enum ClaimPlan {
+        ForkVolume {
+            sr_id: String,
+            org_id: String,
+            tenant: String,
+            source: VolumeId,
+            source_sr_id: Option<String>,
+            source_generation: String,
+            source_is_catalog_volume: bool,
+            target: VolumeId,
+            target_generation: String,
+            fork_op: String,
+            actor: String,
+            catalog_id: String,
+            expected_root_sha384: String,
+            dst_allow_public_unencrypted: bool,
+        },
+        DigestOci {
+            target_tenant: String,
+            canonical_ref: String,
+            digest_hex: String,
+            catalog_id: String,
+        },
+    }
+
+    let plan_res = crate::db::transact(state, {
+        let org_slug = org_slug.clone();
+        let ns_slug = ns_slug.clone();
+        let body = body.clone();
+        let display_name = display_name.clone();
+        let catalog_id = catalog_id.clone();
+        let pin = pin.clone();
+        let proc_token = proc_token.clone();
+        let instance_id = instance_id.clone();
+        let key = key.clone();
+        let guest = guest.clone();
+        move |db| {
+            let caller = match resolve_api_caller_checked(
+                db,
+                proc_token.as_deref(),
+                instance_id.as_deref(),
+                key.as_deref(),
+                guest.as_deref(),
+                expected_uid,
+            ) {
+                Ok(Some(c)) => c,
+                Ok(None) => return (Err(Reply::error("Sign in to Cloud first", 401)), false),
+                Err(r) => return (Err(r), false),
+            };
+            if is_guest_id(caller.uid) {
+                return (
+                    Err(Reply::error("Sign in to Cloud to claim catalog DDIs", 403)),
+                    false,
+                );
+            }
+            let Some(org) = get_org_by_slug(db, &org_slug) else {
+                return (Err(Reply::error("Organization not found", 404)), false);
+            };
+            if is_org_deleting(db, &org.id) {
+                return (
+                    Err(Reply::error("Organization is being deleted", 409)),
+                    false,
+                );
+            }
+            if !caller.allows_org(db, &org.id) || caller.pinned_sr().is_some() || caller.forced_ro()
+            {
+                return (Err(Reply::error("Permission denied", 403)), false);
+            }
+            let Some(ns) = get_namespace(db, &org.id, &ns_slug) else {
+                return (Err(Reply::error("Namespace not found", 404)), false);
+            };
+            if caller.pinned_ns().is_some_and(|p| p != ns.id) {
+                return (Err(Reply::error("Permission denied", 403)), false);
+            }
+            if let Err(r) = crate::identity::check_org_sso_policy(
+                db,
+                &org.id,
+                &org.slug,
+                &caller,
+                caller.session_key.as_deref(),
+            ) {
+                return (Err(r), false);
+            }
+            let now = auth::now();
+            let verified = match catalog::resolve_and_verify_catalog_for_oci_create(
+                db,
+                &caller,
+                &org.id,
+                catalog_id.as_deref(),
+                body.image_ref.as_deref(),
+                pin.as_deref(),
+                now,
+            ) {
+                Ok(v) => v,
+                Err(r) => return (Err(r), false),
+            };
+            let sr_id = sysroot_id_for(&org.slug, &ns.slug, &body.slug);
+            let target_tenant = org_tenant_name(&org.slug);
+            let same_tenant_vol = verified
+                .source_tenant
+                .as_deref()
+                .filter(|&t| t == target_tenant)
+                .and(verified.source_volume_id.as_deref())
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+
+            if let Some(src_vol) = same_tenant_vol {
+                let target_vol = cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug);
+                if caller.scope.as_ref().is_some_and(|scope| {
+                    !scope_matches_resource(
+                        scope,
+                        &org.id,
+                        Some(&ns.id),
+                        Some(&sr_id),
+                        Some(target_vol.as_str()),
+                    )
+                }) {
+                    return (
+                        Err(Reply::error(
+                            "Cannot create an unmapped volume with a volume-scoped credential",
+                            403,
+                        )),
+                        false,
+                    );
+                }
+                if sysroot_generation(db, &sr_id).is_some() {
+                    return (
+                        Err(Reply::error("Sysroot already exists in this namespace", 409)),
+                        false,
+                    );
+                }
+                clear_sysroot_policy(db, &sr_id);
+                let create_eval = crate::iam::check_permission_actor(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &sr_id,
+                    Some("sysroot"),
+                    Some(SysrootBacking::Oci.as_str()),
+                    &caller,
+                    "sysroot.roots.create",
+                );
+                if !create_eval.allowed {
+                    return (
+                        Err(Reply::error(
+                            &format!("Permission denied: {}", create_eval.reason),
+                            403,
+                        )),
+                        false,
+                    );
+                }
+                let (source_sr_id, source_generation, source_is_catalog_volume) =
+                    match get_sysroot_by_volume(db, &org.id, &src_vol) {
+                        Ok(Some(src_sr)) => {
+                            let Some(src_gen) = sysroot_generation(db, &src_sr.id) else {
+                                return (
+                                    Err(Reply::error("Missing source volume generation", 409)),
+                                    false,
+                                );
+                            };
+                            (Some(src_sr.id), src_gen, false)
+                        }
+                        Ok(None) => (None, String::new(), true),
+                        Err(Errno::EBUSY) => {
+                            return (
+                                Err(Reply::error(
+                                    "Catalog source volume is currently being created or deleted",
+                                    409,
+                                )),
+                                false,
+                            );
+                        }
+                        Err(_) => {
+                            return (
+                                Err(Reply::error("Failed to inspect source catalog volume", 500)),
+                                false,
+                            );
+                        }
+                    };
+                let labels_json =
+                    serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
+                let fork_op = auth::random_token();
+                db.run(
+                    "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, \
+                     tenant, volume_id, image_ref, labels_json, created_by, created_at, state, \
+                     source_id, fork_op, source_generation, generation, catalog_id, expected_root_sha384) \
+                     VALUES(?, ?, ?, ?, ?, 'oci', ?, ?, ?, ?, ?, ?, 'creating', ?, ?, ?, \
+                     lower(hex(randomblob(16))), ?, ?) ON CONFLICT(id) DO NOTHING",
+                    vec![
+                        text(&sr_id),
+                        text(&org.id),
+                        text(&ns.id),
+                        text(&body.slug),
+                        text(&display_name),
+                        text(&target_tenant),
+                        text(&target_vol),
+                        text(&verified.effective_image_ref),
+                        text(&labels_json),
+                        int(caller.uid),
+                        int(now),
+                        text(&verified.catalog_id),
+                        text(&fork_op),
+                        text(&source_generation),
+                        text(&verified.catalog_id),
+                        text(&verified.root_digest_sha384),
+                    ],
+                );
+                let Some(target_generation) = db
+                    .rows::<ConfigVal>(
+                        "SELECT generation v FROM sysroots WHERE id=? AND fork_op=? AND state='creating'",
+                        vec![text(&sr_id), text(&fork_op)],
+                    )
+                    .pop()
+                    .map(|r| r.v)
+                else {
+                    return (
+                        Err(Reply::error("Sysroot already exists in this namespace", 409)),
+                        false,
+                    );
+                };
+                let actor = format!(
+                    "{}:{}",
+                    caller.sa_principal.as_deref().unwrap_or("user"),
+                    caller.uid
+                );
+                return (
+                    Ok(ClaimPlan::ForkVolume {
+                        sr_id,
+                        org_id: org.id,
+                        tenant: target_tenant,
+                        source: VolumeId(src_vol),
+                        source_sr_id,
+                        source_generation,
+                        source_is_catalog_volume,
+                        target: VolumeId(target_vol),
+                        target_generation,
+                        fork_op,
+                        actor,
+                        catalog_id: verified.catalog_id,
+                        expected_root_sha384: verified.root_digest_sha384,
+                        dst_allow_public_unencrypted: verified.allow_public_unencrypted,
+                    }),
+                    true,
+                );
+            }
+
+            // No same-tenant volume: allow digest-pinned OCI registry backing if present.
+            if let Some((canonical_ref, digest_hex)) = verified
+                .source_oci_ref
+                .as_deref()
+                .and_then(catalog::parse_digest_pinned_oci_ref)
+            {
+                if caller.scope.as_ref().is_some_and(|scope| {
+                    !scope_matches_resource(scope, &org.id, Some(&ns.id), Some(&sr_id), None)
+                }) {
+                    return (
+                        Err(Reply::error(
+                            "Cannot create an unmapped sysroot with a resource-scoped credential",
+                            403,
+                        )),
+                        false,
+                    );
+                }
+                if sysroot_generation(db, &sr_id).is_some() {
+                    return (
+                        Err(Reply::error("Sysroot already exists in this namespace", 409)),
+                        false,
+                    );
+                }
+                let create_eval = crate::iam::check_permission_actor(
+                    db,
+                    &org.id,
+                    &org.slug,
+                    &sr_id,
+                    Some("sysroot"),
+                    Some(SysrootBacking::Oci.as_str()),
+                    &caller,
+                    "sysroot.roots.create",
+                );
+                if !create_eval.allowed {
+                    return (
+                        Err(Reply::error(
+                            &format!("Permission denied: {}", create_eval.reason),
+                            403,
+                        )),
+                        false,
+                    );
+                }
+                return (
+                    Ok(ClaimPlan::DigestOci {
+                        target_tenant,
+                        canonical_ref,
+                        digest_hex,
+                        catalog_id: verified.catalog_id,
+                    }),
+                    false,
+                );
+            }
+
+            (
+                Err(err_catalog_backing_not_materialized(
+                    "Catalog entry lacks a materialized volume in target workspace or digest-pinned OCI manifest",
+                )),
+                false,
+            )
+        }
+    })?;
+
+    let plan = match plan_res {
+        Ok(p) => p,
+        Err(r) => return Ok(r),
+    };
+
+    match plan {
+        ClaimPlan::DigestOci {
+            target_tenant,
+            canonical_ref,
+            digest_hex,
+            catalog_id: resolved_cid,
+        } => {
+            let bucket = match env.bucket("FILES") {
+                Ok(b) => b,
+                Err(_) => return Ok(Reply::error("Storage bucket unavailable", 503)),
+            };
+            let key_path = crate::storage_do::manifest_key(&target_tenant, &digest_hex);
+            match bucket.head(key_path).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Ok(err_catalog_backing_not_materialized(
+                        "Digest-pinned OCI manifest is not materialized in target workspace registry",
+                    ));
+                }
+                Err(_) => {
+                    return Ok(Reply::error(
+                        "Failed to verify OCI manifest availability in storage",
+                        502,
+                    ));
+                }
+            }
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                create_sysroot_with_catalog_and_backing_db(
+                    db,
+                    &caller,
+                    &org_slug,
+                    &ns_slug,
+                    body,
+                    Some(resolved_cid),
+                    pin.as_deref(),
+                    auth::now(),
+                    OciClaimBacking::MaterializedDigestOci {
+                        image_ref: canonical_ref,
+                    },
+                )
+            })?;
+            Ok(reply)
+        }
+        ClaimPlan::ForkVolume {
+            sr_id,
+            org_id,
+            tenant,
+            source,
+            source_sr_id,
+            source_generation,
+            source_is_catalog_volume,
+            target,
+            target_generation,
+            fork_op,
+            actor,
+            catalog_id: resolved_cid,
+            expected_root_sha384,
+            dst_allow_public_unencrypted,
+        } => {
+            let observed = match storage_fork(
+                env,
+                crate::storage_do::CatalogForkRequest {
+                    fork: crate::storage_do::CatalogFork {
+                        tenant: tenant.clone(),
+                        source: source.clone(),
+                        source_generation: source_generation.clone(),
+                        commit: None,
+                    },
+                    source_snapshot: None,
+                    dst_allow_public_unencrypted: false,
+                    source_is_catalog_volume,
+                },
+            )
+            .await
+            {
+                Ok(Some(head)) => head,
+                Ok(None) | Err(Errno::ENOENT) => {
+                    abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
+                        .await;
+                    return Ok(err_catalog_backing_not_materialized(
+                        "Catalog source volume is not materialized in storage",
+                    ));
+                }
+                Err(e) => return fork_error(env, state, fork_op, actor, e).await,
+            };
+
+            let observed_root_hex = cowtree::digest_to_hex(&observed.root);
+            if !ct_eq_str(&observed_root_hex, &expected_root_sha384) {
+                abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
+                    .await;
+                return Ok(err_catalog_root_digest_mismatch(
+                    "Catalog source volume head root does not match signed root_digest_sha384",
+                ));
+            }
+
+            let revision = Some(observed);
+            let revision_json = serde_json::to_string(&revision)?;
+            let op_save = fork_op.clone();
+            let rev_save = revision_json.clone();
+            let saved = crate::db::transact(state, move |db| {
+                let row = db
+                    .rows::<ConfigVal>(
+                        "UPDATE sysroots SET source_revision=COALESCE(source_revision,?) \
+                         WHERE fork_op=? AND state='creating' RETURNING source_revision v",
+                        vec![text(&rev_save), text(&op_save)],
+                    )
+                    .pop();
+                (row, true)
+            })?;
+            if saved.is_none() {
+                abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
+                    .await;
+                return Ok(Reply::error("Catalog claim reservation changed", 409));
+            }
+
+            let commit_cmd = crate::storage_do::CatalogForkRequest {
+                fork: crate::storage_do::CatalogFork {
+                    tenant,
+                    source,
+                    source_generation: source_generation.clone(),
+                    commit: Some(crate::storage_do::ForkReservation {
+                        op: fork_op.clone(),
+                        target,
+                        target_generation: target_generation.clone(),
+                        source_head: revision.clone(),
+                    }),
+                },
+                source_snapshot: None,
+                dst_allow_public_unencrypted,
+                source_is_catalog_volume,
+            };
+            match storage_fork(env, commit_cmd).await {
+                Ok(confirmed) if confirmed == revision => {}
+                Ok(_) => {
+                    abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
+                        .await;
+                    return Ok(Reply::error("Storage fork revision mismatch", 502));
+                }
+                Err(e) => return fork_error(env, state, fork_op, actor, e).await,
+            }
+
+            let (final_reply, abort_plan) = crate::db::transact(state, move |db| {
+                let abort = |db: &mut Db, reply: Reply| {
+                    let cleanup =
+                        abort_creating_fork(db, &sr_id, &fork_op, &target_generation, &actor);
+                    let commit = cleanup.is_some();
+                    ((reply, cleanup), commit)
+                };
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return abort(db, Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => return abort(db, r),
+                };
+                let now = auth::now();
+                let verified = match catalog::verify_catalog_entry_for_claim(
+                    db,
+                    &caller,
+                    &resolved_cid,
+                    &org_id,
+                    pin.as_deref(),
+                    now,
+                ) {
+                    Ok(v) => v,
+                    Err(r) => return abort(db, r),
+                };
+                if !ct_eq_str(&verified.root_digest_sha384, &expected_root_sha384) {
+                    return abort(
+                        db,
+                        err_catalog_root_digest_mismatch(
+                            "Catalog root_digest_sha384 changed during claim",
+                        ),
+                    );
+                }
+                if dst_allow_public_unencrypted && !verified.allow_public_unencrypted {
+                    return abort(
+                        db,
+                        Reply::error(
+                            "PublicUnencrypted catalog authorization is no longer valid",
+                            403,
+                        ),
+                    );
+                }
+                let create_eval = crate::iam::check_permission_actor(
+                    db,
+                    &org_id,
+                    &org_slug,
+                    &sr_id,
+                    Some("sysroot"),
+                    Some(SysrootBacking::Oci.as_str()),
+                    &caller,
+                    "sysroot.roots.create",
+                );
+                if !create_eval.allowed {
+                    return abort(
+                        db,
+                        Reply::error(&format!("Permission denied: {}", create_eval.reason), 403),
+                    );
+                }
+                if let Some(ref src_sr) = source_sr_id
+                    && sysroot_generation(db, src_sr).as_ref() != Some(&source_generation)
+                {
+                    return abort(db, Reply::error("Source volume generation changed", 409));
+                }
+                let Some(record) = finish_fork(db, &sr_id, &fork_op, &revision_json) else {
+                    return abort(db, Reply::error("Catalog claim reservation lost", 409));
+                };
+                let view = sysroot_claim_view_for_caller_at(db, &caller, record, now);
+                let mut reply = Reply::ok(json!({ "sysroot": view }));
+                reply.status = 201;
+                ((reply, None), true)
+            })?;
+            if let Some(cleanup) = abort_plan {
+                let _ = purge_and_finish(env, state, cleanup).await;
+            }
+            Ok(final_reply)
+        }
+    }
 }
 
 async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
@@ -4921,7 +5755,10 @@ async fn fork_error(
     actor: String,
     error: Errno,
 ) -> Result<Reply> {
-    if matches!(error, Errno::ESTALE | Errno::EEXIST | Errno::ENOENT | Errno::EINVAL) {
+    if matches!(
+        error,
+        Errno::ESTALE | Errno::EEXIST | Errno::ENOENT | Errno::EINVAL | Errno::EACCES | Errno::EROFS
+    ) {
         let cleanup = crate::db::transact(state, move |db| {
             let reserved = db
                 .rows::<ConfigVal>(
@@ -6006,7 +6843,7 @@ pub async fn handle(
                         )
                         .is_ok()
                     })
-                    .map(|s| sysroot_claim_view(db, s))
+                    .map(|s| sysroot_claim_view_for_caller(db, &caller, s))
                     .collect();
                 Reply::ok(json!({ "sysroots": sysroots }))
             })
@@ -6065,6 +6902,23 @@ pub async fn handle(
                 bootable: wire.bootable,
             };
             let catalog_id = wire.catalog_id;
+            if body.backing == SysrootBacking::Oci {
+                return materialize_oci_catalog_claim_http(
+                    env,
+                    state,
+                    org_slug,
+                    ns_slug,
+                    body,
+                    catalog_id,
+                    pin,
+                    proc_token,
+                    instance_id,
+                    key,
+                    guest,
+                    expected_uid,
+                )
+                .await;
+            }
             api::run(state, move |db| {
                 let caller = match resolve_api_caller_checked(
                     db,
@@ -6170,7 +7024,7 @@ pub async fn handle(
                     "UPDATE sysroots SET labels_json = ? WHERE id = ?",
                     vec![text(&labels_json), text(&sr.id)],
                 );
-                Reply::ok(json!({ "sysroot": sysroot_claim_view(db, sr) }))
+                Reply::ok(json!({ "sysroot": sysroot_claim_view_for_caller(db, &caller, sr) }))
             })
         }
 
@@ -6313,6 +7167,8 @@ pub async fn handle(
                 actor: String,
                 target: VolumeId,
                 tenant: String,
+                dst_allow_public_unencrypted: bool,
+                expected_root_sha384: Option<String>,
             }
             let display = display_name.clone();
             let requested_labels = body.labels.clone();
@@ -6381,20 +7237,34 @@ pub async fn handle(
                             false,
                         );
                     }
-                    let (fork_catalog_id, fork_expected_root) =
+                    let now = auth::now();
+                    let (fork_catalog_id, fork_expected_root, dst_allow_public_unencrypted) =
                         if source.backing == SysrootBacking::Oci {
                             match validate_oci_fork_source_db(
                                 db,
                                 &caller,
                                 &source,
                                 fork_pin.as_deref(),
-                                auth::now(),
+                                now,
                             ) {
-                                Ok((cid, root_sha)) => (Some(cid), Some(root_sha)),
+                                Ok((cid, root_sha)) => {
+                                    // Phase 3 R2 H6: Allow `PublicUnencrypted` ONLY for unlocked
+                                    // human `root` forking a verified active `official_public`
+                                    // catalog entry; all `private`/`org` forks strictly `false`.
+                                    let allow_pub =
+                                        catalog::catalog_entry_allows_public_unencrypted_for_caller(
+                                            db,
+                                            &caller,
+                                            &cid,
+                                            fork_pin.as_deref(),
+                                            now,
+                                        );
+                                    (Some(cid), Some(root_sha), allow_pub)
+                                }
                                 Err(r) => return (Err(r), false),
                             }
                         } else {
-                            (None, None)
+                            (None, None, false)
                         };
                     let Some(target_ns) = get_namespace(db, &org.id, &target_ns_slug) else {
                         return (Err(Reply::error("Target namespace not found", 404)), false);
@@ -6488,6 +7358,8 @@ pub async fn handle(
                             source: VolumeId(src.clone()),
                             target: VolumeId(target),
                             tenant,
+                            dst_allow_public_unencrypted,
+                            expected_root_sha384: fork_expected_root,
                         }),
                         true,
                     )
@@ -6511,6 +7383,8 @@ pub async fn handle(
                                 commit: None,
                             },
                             source_snapshot: source_snapshot.clone(),
+                            dst_allow_public_unencrypted: false,
+                            source_is_catalog_volume: false,
                         },
                     )
                     .await
@@ -6534,9 +7408,41 @@ pub async fn handle(
                     serde_json::from_str(&json)?
                 }
             };
+            if let Some(ref exp_root) = plan.expected_root_sha384 {
+                let Some(ref head) = revision else {
+                    abort_and_purge_creating(
+                        env,
+                        state,
+                        plan.id,
+                        plan.reservation.fork_op,
+                        plan.target_generation,
+                        plan.actor,
+                    )
+                    .await;
+                    return Ok(err_catalog_backing_not_materialized(
+                        "Source OCI sysroot volume is empty or not materialized in storage",
+                    ));
+                };
+                let got_hex = cowtree::digest_to_hex(&head.root);
+                if !ct_eq_str(&got_hex, exp_root) {
+                    abort_and_purge_creating(
+                        env,
+                        state,
+                        plan.id,
+                        plan.reservation.fork_op,
+                        plan.target_generation,
+                        plan.actor,
+                    )
+                    .await;
+                    return Ok(err_catalog_root_digest_mismatch(
+                        "Source OCI sysroot head root does not match signed root_digest_sha384",
+                    ));
+                }
+            }
             let revision_json = serde_json::to_string(&revision)?;
             let op = plan.reservation.fork_op;
             let target_generation = plan.target_generation.clone();
+            let dst_allow_public = plan.dst_allow_public_unencrypted;
             let command = crate::storage_do::CatalogForkRequest {
                 fork: crate::storage_do::CatalogFork {
                     tenant: plan.tenant,
@@ -6550,6 +7456,8 @@ pub async fn handle(
                     }),
                 },
                 source_snapshot: source_snapshot.clone(),
+                dst_allow_public_unencrypted: dst_allow_public,
+                source_is_catalog_volume: false,
             };
             match storage_fork(env, command).await {
                 Ok(confirmed) if confirmed == revision => (),
@@ -6592,16 +7500,35 @@ pub async fn handle(
                 let Some(sr) = get_sysroot_by_id(db, &source) else {
                     return abort(db, Reply::error("Source sysroot disappeared", 409));
                 };
-                if sr.backing == SysrootBacking::Oci
-                    && let Err(r) = validate_oci_fork_source_db(
+                if sr.backing == SysrootBacking::Oci {
+                    let now = auth::now();
+                    let cid = match validate_oci_fork_source_db(
                         db,
                         &caller,
                         &sr,
                         fork_pin.as_deref(),
-                        auth::now(),
-                    )
-                {
-                    return abort(db, r);
+                        now,
+                    ) {
+                        Ok((cid, _)) => cid,
+                        Err(r) => return abort(db, r),
+                    };
+                    if dst_allow_public
+                        && !catalog::catalog_entry_allows_public_unencrypted_for_caller(
+                            db,
+                            &caller,
+                            &cid,
+                            fork_pin.as_deref(),
+                            now,
+                        )
+                    {
+                        return abort(
+                            db,
+                            Reply::error(
+                                "PublicUnencrypted catalog fork authorization is no longer valid",
+                                403,
+                            ),
+                        );
+                    }
                 }
                 if !check_fork_target(
                     db,
@@ -6621,7 +7548,7 @@ pub async fn handle(
                     return abort(db, Reply::error("Fork reservation lost", 409));
                 };
                 let mut payload = json!({
-                    "sysroot": sysroot_claim_view(db, record),
+                    "sysroot": sysroot_claim_view_for_caller(db, &caller, record),
                     "forked_from": source,
                     "cow_volume_forked": revision.is_some(),
                 });
@@ -8650,7 +9577,8 @@ mod security_tests {
                 auth::now(),
             );
             assert_eq!(pub_res.status, 201, "{:?}", pub_res.body);
-            let oci_ok = create_sysroot_db(
+            // H3: Unpinned direct OCI sysroot create fails closed (403 publisher_key_not_pinned).
+            let oci_unpinned = create_sysroot_db(
                 &mut db,
                 &bob,
                 "team-a",
@@ -8664,11 +9592,79 @@ mod security_tests {
                     bootable: false,
                 },
             );
+            assert_eq!(oci_unpinned.status, 403, "{:?}", oci_unpinned.body);
+            assert_eq!(oci_unpinned.body["error"], json!("publisher_key_not_pinned"));
+
+            // Pin publisher key in consuming org `team-a`.
+            assert_eq!(
+                publisher_keys::create_pin_db(
+                    &mut db,
+                    &bob,
+                    publisher_keys::CreatePublisherPinReq {
+                        scope_org_id: None,
+                        scope_org: Some("team-a".into()),
+                        subject_org_id: "org:team-a".into(),
+                        publisher_key_id: "pk:team-a:rel".into(),
+                        label: "Team A release pin".into(),
+                        ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(&pk.ml_dsa_87_pk),
+                        slh_dsa_sha2_256s_pk_b64: URL_SAFE_NO_PAD.encode(&pk.slh_dsa_sha2_256s_pk),
+                        dsa_kid_hex: None,
+                        slh_kid_hex: None,
+                    },
+                )
+                .status,
+                201
+            );
+            // B1: Unmaterialized OCI claim MUST NOT return 201 (409 catalog_backing_not_materialized).
+            let oci_unmat = create_sysroot_db(
+                &mut db,
+                &bob,
+                "team-a",
+                "default",
+                CreateSysrootReq {
+                    slug: "img".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Oci,
+                    image_ref: Some("registry/os:latest".into()),
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+            );
+            assert_eq!(oci_unmat.status, 409, "{:?}", oci_unmat.body);
+            assert_eq!(
+                oci_unmat.body["error"],
+                json!("catalog_backing_not_materialized")
+            );
+            // Materialized digest-pinned OCI claim succeeds (201) with NO empty volume_id.
+            let pinned_ref = format!("registry/os@sha256:{}", "d".repeat(64));
+            let oci_ok = create_sysroot_with_catalog_and_backing_db(
+                &mut db,
+                &bob,
+                "team-a",
+                "default",
+                CreateSysrootReq {
+                    slug: "img".into(),
+                    display_name: String::new(),
+                    backing: SysrootBacking::Oci,
+                    image_ref: Some("registry/os:latest".into()),
+                    labels: BTreeMap::new(),
+                    bootable: false,
+                },
+                None,
+                None,
+                auth::now(),
+                OciClaimBacking::MaterializedDigestOci {
+                    image_ref: pinned_ref.clone(),
+                },
+            );
             assert_eq!(oci_ok.status, 201, "{:?}", oci_ok.body);
             assert_eq!(oci_ok.body["sysroot"]["storage_class"], json!("os-cowfs-ddi-zk"));
             assert_eq!(oci_ok.body["sysroot"]["zk_encrypted"], json!(true));
             assert_eq!(oci_ok.body["sysroot"]["catalog_id"], json!("ddi:team-a:os:1.0.0"));
             assert_eq!(oci_ok.body["sysroot"]["expected_root_sha384"], json!(root_sha));
+            assert!(oci_ok.body["sysroot"]["volume_id"].is_null());
+            assert!(oci_ok.body["sysroot"]["tenant"].is_null());
+            assert_eq!(oci_ok.body["sysroot"]["image_ref"], json!(pinned_ref));
         }
         let cow_res = create_sysroot_db(
             &mut db,

@@ -1028,6 +1028,23 @@ pub async fn internal(
                         } else {
                             None
                         };
+                        // Phase 3 R2 H4: Re-verify source catalog DDI non-revocation, active
+                        // cold-root delegation (against `OS_IMAGE_TRUST_SHA384` + rotated trust),
+                        // active independent consumer pin, and cross-workspace visibility at
+                        // volume-grant time for all `SysrootBacking::Oci` claims.
+                        if !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+                            db,
+                            &tg.tenant,
+                            tg.sysroot_id.as_deref(),
+                            cred.uid,
+                            cred.is_node(),
+                            sa_p.as_deref(),
+                            cred.ns.strip_prefix("session."),
+                            pinned_trust_sha384.as_deref(),
+                            auth::now(),
+                        ) {
+                            return None;
+                        }
                         // Phase 3 (#134): grant `PublicUnencrypted` ONLY when unlocked human `root`
                         // targets a verified, non-revoked `official_public` `catalog_ddis` volume
                         // whose cold-root delegation is active and anchored to `OS_IMAGE_TRUST_SHA384`.
@@ -1150,6 +1167,18 @@ pub async fn internal(
                                         volume_id: asked_volume_recheck.as_deref(),
                                     },
                                 )?;
+                                let still_catalog_active =
+                                    crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+                                        db,
+                                        &tg.tenant,
+                                        tg.sysroot_id.as_deref(),
+                                        cred.uid,
+                                        cred.is_node(),
+                                        sa_p.as_deref(),
+                                        cred.ns.strip_prefix("session."),
+                                        pinned_trust_recheck.as_deref(),
+                                        auth::now(),
+                                    );
                                 let still_allow_public = !grant_allow_public
                                     || (tg.allow_public_unencrypted
                                         && pinned_trust_recheck.as_deref().is_some_and(|pin| {
@@ -1165,7 +1194,11 @@ pub async fn internal(
                                                 auth::now(),
                                             )
                                         }));
-                                Some(tg.tenant == expected_tenant && still_allow_public)
+                                Some(
+                                    tg.tenant == expected_tenant
+                                        && still_catalog_active
+                                        && still_allow_public,
+                                )
                             })()
                             .unwrap_or(false);
                             (if ok { Ok(()) } else { Err(VerifyVolumeErr::Forbidden) }, false)
@@ -1219,6 +1252,8 @@ pub async fn internal(
                 return Ok(Some(crate::api::errno_reply(&Errno::EINVAL.into())));
             }
             let vol_owned = vol_id.to_owned();
+            let pinned_trust_members =
+                crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             let outcome = transact(state, move |db| {
                 let result = resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(
                     |cred| {
@@ -1249,6 +1284,19 @@ pub async fn internal(
                             },
                         )?;
                         if !tg.volume_read && !tg.volume_write {
+                            return None;
+                        }
+                        if !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+                            db,
+                            &tg.tenant,
+                            tg.sysroot_id.as_deref(),
+                            cred.uid,
+                            cred.is_node(),
+                            sa_p.as_deref(),
+                            cred.ns.strip_prefix("session."),
+                            pinned_trust_members.as_deref(),
+                            auth::now(),
+                        ) {
                             return None;
                         }
                         let has_pending = !crate::tenancy::list_pending_volume_revocations(
