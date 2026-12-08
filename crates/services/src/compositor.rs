@@ -3182,7 +3182,11 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 Ok(())
             }
             AccountPortalAction::VerifyCatalog {
-                scope, kind, org, ..
+                scope,
+                kind,
+                org,
+                target_scope_org,
+                ..
             } => {
                 if let Some(sc) = scope
                     && !sc.is_empty()
@@ -3199,6 +3203,12 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
                 if let Some(o) = org
                     && !o.is_empty()
                     && (!valid_identifier(o, 64) || o == "." || o == "..")
+                {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(tso) = target_scope_org
+                    && !tso.is_empty()
+                    && (!valid_identifier(tso, 64) || tso == "." || tso == "..")
                 {
                     return Err(Errno::EINVAL);
                 }
@@ -6073,6 +6083,16 @@ mod tests {
                 scope: Some("public".into()),
                 kind: None,
                 org: None,
+                target_scope_org: None,
+                include_revoked: false,
+                expected_uid: None,
+            },
+            AccountPortalAction::VerifyCatalog {
+                request_id: 8,
+                scope: Some("org".into()),
+                kind: None,
+                org: None,
+                target_scope_org: Some("../bad".into()),
                 include_revoked: false,
                 expected_uid: None,
             },
@@ -6274,6 +6294,7 @@ mod tests {
                         scope: Some("org".into()),
                         kind: Some("rootfs".into()),
                         org: Some("acme".into()),
+                        target_scope_org: Some("beta".into()),
                         include_revoked: false,
                         expected_uid: Some(1000),
                     },

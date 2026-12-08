@@ -1294,10 +1294,13 @@ fn run_oci_push(args: &[String]) -> i32 {
     };
     let req = CowfsOciPushReq {
         reference,
+        volume: None,
         snapshot,
         tar,
         max_layers_per_shard,
         allow_public_unencrypted,
+        expected_root_sha384: None,
+        attach_signature: None,
     };
     let arg = serde_json::to_value(&req).unwrap_or(serde_json::Value::Null);
     let res = send_ioctl_on_fd(fd, cowfs_ioctl::COWFS_IOC_OCI_PUSH, arg);

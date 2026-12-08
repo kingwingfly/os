@@ -6147,7 +6147,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
 
     let digest_a = "a".repeat(96);
     let digest_b = "b".repeat(96);
-    let org_oci_ref = format!("registry.internal/{org_slug}/devtools:1.0.0");
+    let org_oci_ref = format!("registry.internal/{org_slug}/devtools@sha256:{}", "1".repeat(64));
     let org_req = build_signed_catalog_ddi_req(
         &org_pub_bundle,
         &org_id,
@@ -6180,7 +6180,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         None,
         Some(&personal_tenant),
         Some(&format!("vol_{personal_slug}_my_root")),
-        Some(&format!("registry.internal/{personal_slug}/my-root:1.0.0")),
+        Some(&format!("registry.internal/{personal_slug}/my-root@sha256:{}", "2".repeat(64))),
         None,
         Some("Alice private rootfs DDI"),
     )?;
@@ -6346,10 +6346,19 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
 
     // 3. Cold-root delegation rejection (expired / wrong-scope / non-root / unpinned fail-closed).
+    // R2-H17 (#134): `/api/cloud/trust/delegations` fails closed with HTTP 503 when
+    // `OS_IMAGE_TRUST_SHA384` or `cold_root_trust_state` is uninitialized on a fresh server.
     let (dst, del_state, dtxt) =
         api_json(&mut root_cli, "GET", "/api/cloud/trust/delegations", None, &[])?;
-    ensure_eq(dst, 200, &format!("GET delegations: {dtxt}"))?;
-    let pinned_trust = del_state["pinned_trust_sha384"].as_str().map(str::to_owned);
+    ensure(
+        dst == 200 || dst == 503,
+        format!("GET delegations expected 200 or 503 (uninitialized trust), got {dst}: {dtxt}"),
+    )?;
+    let pinned_trust = if dst == 200 {
+        del_state["pinned_trust_sha384"].as_str().map(str::to_owned)
+    } else {
+        None
+    };
 
     let now_sec = SystemTime::now()
         .duration_since(UNIX_EPOCH)

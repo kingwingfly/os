@@ -1538,13 +1538,8 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("loader.conf missing default os-alt.conf: {loader_text}"),
     )?;
 
-    // Re-select os-alt.conf (refresh resets selection to active), press `e`, edit cmdline, Enter to reboot!
-    kbd_page.wait_for(
-        READY,
-        POLL,
-        r#"document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
-    )?;
-    kbd_page.press_key("ArrowDown", "ArrowDown", 40)?;
+    // `setSelectedAsDefault` preserves selection on `local:os-alt.conf` via `preferredQualifiedId`
+    // (`console-window.js`), so confirm `local:os-alt.conf` remains selected before pressing `e`!
     kbd_page.wait_for(
         READY,
         POLL,
@@ -1573,7 +1568,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     check(
         edited_cmdline.as_str().map(str::trim)
             == Some(
-                "BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw rootflags=subvol=@ init=/usr/bin/init alt_entry=1 stage0_live_edit=42",
+                "BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw alt_entry=1 stage0_live_edit=42",
             ),
         format!("unexpected live-edited /proc/cmdline: {edited_cmdline}"),
     )?;

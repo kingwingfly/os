@@ -1586,18 +1586,14 @@ async fn resolve_native_stage1_esp_with_policy(
             }
         }
 
-        let mut cmdline = if selected.cmdline().is_empty()
-            && let Some(def_cmd) = kernel.default_cmdline.as_deref()
-        {
-            let trimmed = def_cmd.trim();
-            if trimmed.is_empty() {
-                selected.full_proc_cmdline()
-            } else {
-                format!("BOOT_IMAGE={} {trimmed}", selected.kernel_path())
-            }
-        } else {
-            selected.full_proc_cmdline()
-        };
+        // R2-B1 / R2-H6 (#134): Share the exact UKI cmdline authority evaluator with the browser
+        // kernel: never let unsigned BLS `options` replace a signed `os.wasm.uki` `default_cmdline`,
+        // fail closed on blank UKI `default_cmdline`, and reject conflicting root= requests.
+        abi::boot::check_uki_requested_root_conflict(&selected, &kernel, None, false)
+            .map_err(|e| format!("UKI boot policy conflict (EPERM): {e}"))?;
+        let mut cmdline =
+            abi::boot::resolve_effective_cmdline_with_kernel(&selected, Some(&kernel), None)
+                .map_err(|e| format!("UKI cmdline authority error (EPERM): {e}"))?;
         let parsed_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
             .map_err(|e| format!("invalid BLS cmdline root=: {e}"))?;
         if let Some(raw_init) = abi::boot::cmdline_param(&cmdline, "init")
@@ -1608,7 +1604,8 @@ async fn resolve_native_stage1_esp_with_policy(
             return Err(format!("invalid BLS init= parameter: {raw_init}"));
         }
 
-        if !oneshot_used
+        if !abi::boot::kernel_locks_uki_cmdline(&kernel)
+            && !oneshot_used
             && selected.id == abi::boot::BOOT_DEFAULT_ENTRY_ID
             && matches!(parsed_target, abi::boot::RootTarget::CowfsLocal { .. })
         {
@@ -1658,6 +1655,8 @@ async fn resolve_native_stage1_esp_with_policy(
             }
         }
 
+        abi::boot::verify_uki_cmdline_authority(&kernel, &cmdline)
+            .map_err(|e| format!("UKI cmdline authority violation (EPERM): {e}"))?;
         let final_root_target = abi::boot::parse_root_target_from_cmdline(&cmdline)
             .map_err(|e| format!("invalid finalized BLS cmdline root=: {e}"))?;
         let volatile_mode = abi::boot::parse_systemd_volatile(&cmdline)

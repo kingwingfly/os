@@ -46,6 +46,12 @@ pub const KERNEL_KIND_KERNEL: &str = "os.wasm.kernel";
 pub const KERNEL_KIND_INITRAMFS: &str = "os.wasm.initramfs";
 /// Unified Boot Bundle (UKI equivalent) descriptor kind (`#134` Phase 3, dual-signed under `os.kernel.v4`).
 pub const KERNEL_KIND_UKI: &str = "os.wasm.uki";
+/// `WasmKernelDescriptor::expected_root_kind` value for an `os.release.v4` `Kind::RootTemplate`
+/// JSON manifest SHA-384 digest (`#134` R2-H5).
+pub const EXPECTED_ROOT_KIND_ROOT_TEMPLATE: &str = "os.image.root_template.json.sha384";
+/// `WasmKernelDescriptor::expected_root_kind` value for an `os-cowfs` cowtree Merkle root head
+/// SHA-384 digest (`#134` R2-H5).
+pub const EXPECTED_ROOT_KIND_COWFS_ROOT: &str = "os.cowfs.root.sha384";
 /// Current schema version for [`LockedBootPolicy`] (`/run/os/boot-policy.json`).
 pub const LOCKED_BOOT_POLICY_VERSION: u32 = 1;
 /// Maximum byte length of a `tenant` or `volume_id` segment in a source-qualified Cloud BLS ID.
@@ -128,6 +134,11 @@ pub struct WasmKernelDescriptor {
     /// Optional lowercase 96-hex SHA-384 digest of the expected root image bound to this UKI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_root_sha384: Option<String>,
+    /// Optional semantic kind of `expected_root_sha384`
+    /// (`"os.image.root_template.json.sha384"` for a release root-template JSON manifest digest
+    /// vs `"os.cowfs.root.sha384"` for an `os-cowfs` cowtree Merkle root head; `#134` R2-H5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_kind: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
@@ -192,6 +203,21 @@ impl WasmKernelDescriptor {
                     .into(),
             );
         }
+        if let Some(ref root_kind) = self.expected_root_kind {
+            if !matches!(
+                root_kind.as_str(),
+                EXPECTED_ROOT_KIND_ROOT_TEMPLATE | EXPECTED_ROOT_KIND_COWFS_ROOT
+            ) {
+                return Err(format!(
+                    "kernel descriptor expected_root_kind '{root_kind}' is unsupported"
+                ));
+            }
+            if self.expected_root_sha384.is_none() {
+                return Err(
+                    "kernel descriptor expected_root_kind requires expected_root_sha384".into(),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -248,6 +274,17 @@ impl WasmKernelDescriptor {
             if !is_lower_hex_sha384(expected_root) {
                 return Err("expected root sha384 is invalid".into());
             }
+            if self.expected_root_kind.as_deref() == Some(EXPECTED_ROOT_KIND_COWFS_ROOT) {
+                // Dedicated cowtree Merkle head pin (`os.cowfs.root.sha384`): verified against
+                // the mounted `os-cowfs` root head rather than the release root-template JSON.
+                if self.expected_root_sha384.is_none() {
+                    return Err(
+                        "kernel descriptor expected_root_kind=os.cowfs.root.sha384 missing expected_root_sha384"
+                            .into(),
+                    );
+                }
+                return Ok(());
+            }
             match self.expected_root_sha384.as_deref() {
                 Some(desc_root) if desc_root != expected_root => {
                     return Err(format!(
@@ -302,6 +339,7 @@ pub fn default_kernel_descriptor_with_digests(
         initramfs_sha384: Some(initramfs_sha384.into()),
         default_cmdline: None,
         expected_root_sha384: None,
+        expected_root_kind: None,
         capabilities: vec![
             "bls-v1".into(),
             "fstab-v1".into(),
@@ -341,6 +379,7 @@ pub fn default_uki_descriptor(
         initramfs_sha384: Some(initramfs_sha384.into()),
         default_cmdline: default_cmdline.map(str::to_string),
         expected_root_sha384: expected_root_sha384.map(str::to_string),
+        expected_root_kind: None,
         capabilities: vec![
             "uki-v1".into(),
             "bls-v1".into(),
@@ -372,8 +411,274 @@ pub fn default_initramfs_descriptor_with_digest(
         initramfs_sha384: None,
         default_cmdline: None,
         expected_root_sha384: None,
+        expected_root_kind: None,
         capabilities: vec!["cowfsck".into(), "switch_root".into(), "crypttab-v1".into()],
     }
+}
+
+/// Extract the parameter key name from a whitespace-delimited kernel command-line token.
+pub fn cmdline_token_key(tok: &str) -> &str {
+    tok.split_once('=').map_or(tok, |(k, _)| k)
+}
+
+/// Returns `true` when `kernel` is a signed Unified Boot Bundle (`os.wasm.uki`).
+///
+/// Every `os.wasm.uki` locks security-critical cmdline authority (`#134` H2 / R2-H6) and MUST
+/// carry a non-empty `default_cmdline` (absent/blank defaults fail closed rather than falling
+/// back to unsigned BLS `options`).
+pub fn kernel_locks_uki_cmdline(kernel: &WasmKernelDescriptor) -> bool {
+    kernel.is_uki()
+}
+
+/// Security-critical kernel command line parameters that unsigned BLS `options` or caller
+/// `cmdlineOverride` must NEVER override or inject when booting a signed `os.wasm.uki`
+/// (`#134` H2 / R2-H6).
+pub fn is_uki_locked_cmdline_key(key: &str) -> bool {
+    matches!(
+        key,
+        "root"
+            | "rootflags"
+            | "rootfstype"
+            | "rootwait"
+            | "rootdigest"
+            | "pinned_root"
+            | "ro"
+            | "rw"
+            | "init"
+            | "initrd"
+            | "BOOT_IMAGE"
+            | "os.usr"
+            | "os.root"
+            | "os.root.sha384"
+            | "os.recovery"
+            | "os.fsck"
+            | "os.esp"
+            | "os.policy"
+            | "os.trust"
+            | "os.verify"
+            | "systemd.volatile"
+            | "systemd.unit"
+            | "systemd.debug-shell"
+            | "systemd.mask"
+            | "systemd.wants"
+            | "systemd.setenv"
+            | "rd.luks"
+            | "rd.break"
+            | "rd.shell"
+            | "rd.emergency"
+            | "single"
+            | "emergency"
+            | "rescue"
+            | "S"
+            | "1"
+            | "selinux"
+            | "enforcing"
+            | "apparmor"
+            | "lockdown"
+            | "module.sig_enforce"
+    ) || key.starts_with("rd.luks.")
+        || key.starts_with("luks.")
+        || key.starts_with("rd.break.")
+        || key.starts_with("rd.shell.")
+        || key.starts_with("systemd.")
+        || key.starts_with("os.root.")
+        || key.starts_with("os.usr.")
+        || key.starts_with("os.trust.")
+        || key.starts_with("os.policy.")
+        || key.starts_with("ima_")
+}
+
+/// Shared browser + `os-native` effective kernel command line evaluator (`#134` H2 / R2-H6).
+///
+/// For `os.wasm.uki`:
+/// - Fails closed if `default_cmdline` is missing or whitespace-only (NEVER falls back to
+///   unsigned BLS `options` or `cmdlineOverride`).
+/// - Treats the signed `default_cmdline` as authoritative and appends only non-security-critical
+///   tokens whose keys are neither locked nor already present in `default_cmdline`.
+pub fn resolve_effective_cmdline_with_kernel(
+    entry: &BlsEntry,
+    kernel: Option<&WasmKernelDescriptor>,
+    cmdline: Option<&str>,
+) -> Result<String, String> {
+    if let Some(k) = kernel
+        && k.is_uki()
+    {
+        let Some(def) = k
+            .default_cmdline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Err(
+                "signed UKI (os.wasm.uki) requires a non-empty authoritative default_cmdline"
+                    .into(),
+            );
+        };
+        let def_keys: std::collections::BTreeSet<&str> =
+            def.split_whitespace().map(cmdline_token_key).collect();
+        let bls_cmd = entry.cmdline();
+        let extra_src = cmdline.unwrap_or(&bls_cmd);
+        let mut out = format!("BOOT_IMAGE={} {def}", entry.kernel_path());
+        for tok in extra_src.split_whitespace() {
+            let key = cmdline_token_key(tok);
+            if is_uki_locked_cmdline_key(key) || def_keys.contains(key) {
+                continue;
+            }
+            out.push(' ');
+            out.push_str(tok);
+        }
+        return Ok(out);
+    }
+    Ok(match cmdline {
+        Some(custom) => format!("BOOT_IMAGE={} {}", entry.kernel_path(), custom.trim()),
+        None => {
+            if entry.cmdline().is_empty()
+                && let Some(def) = kernel
+                    .and_then(|k| k.default_cmdline.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Ok(format!("BOOT_IMAGE={} {def}", entry.kernel_path()));
+            }
+            entry.full_proc_cmdline()
+        }
+    })
+}
+
+/// Fail closed (`R2-B1`) if a signed `os.wasm.uki` binds `root=` in `default_cmdline` while the
+/// caller's selected BLS `options`, `cmdlineOverride`, or Stage 0 cloud boot hints explicitly
+/// target a conflicting root (preventing Stage 0 from minting cloud/catalog credentials while
+/// Stage 1 silently boots a local root).
+pub fn check_uki_requested_root_conflict(
+    entry: &BlsEntry,
+    kernel: &WasmKernelDescriptor,
+    cmdline: Option<&str>,
+    has_cloud_root_hints: bool,
+) -> Result<(), String> {
+    if !kernel.is_uki() {
+        return Ok(());
+    }
+    let Some(def) = kernel
+        .default_cmdline
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "signed UKI (os.wasm.uki) requires a non-empty authoritative default_cmdline".into(),
+        );
+    };
+    let def_has_root = def.split_whitespace().any(|t| cmdline_token_key(t) == "root");
+    if !def_has_root {
+        return Ok(());
+    }
+    let def_root = parse_root_target_from_cmdline(def)?;
+    let def_is_cloud = matches!(
+        def_root,
+        RootTarget::CloudFs { .. } | RootTarget::Oci { .. } | RootTarget::RemoteCowfs { .. }
+    );
+    if has_cloud_root_hints && !def_is_cloud {
+        return Err(
+            "selected cloud/catalog boot target conflicts with root-bound signed UKI default_cmdline"
+                .into(),
+        );
+    }
+    let bls_cmd = entry.cmdline();
+    let req_src = cmdline.unwrap_or(&bls_cmd);
+    let req_has_root = req_src
+        .split_whitespace()
+        .any(|t| cmdline_token_key(t) == "root");
+    if req_has_root {
+        let req_root = parse_root_target_from_cmdline(req_src).map_err(|e| {
+            format!("requested BLS root= conflicts with root-bound signed UKI ({e})")
+        })?;
+        let req_is_cloud = matches!(
+            req_root,
+            RootTarget::CloudFs { .. } | RootTarget::Oci { .. } | RootTarget::RemoteCowfs { .. }
+        );
+        if (req_is_cloud || def_is_cloud) && req_root != def_root {
+            return Err(
+                "requested cloud/catalog root= conflicts with root-bound signed UKI default_cmdline"
+                    .into(),
+            );
+        }
+        if req_root != def_root {
+            return Err(
+                "requested root= disagrees with root-bound signed UKI default_cmdline".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Defense-in-depth verifier ensuring `effective_cmdline` preserves every locked and signed token
+/// of an `os.wasm.uki`'s mandatory non-empty `default_cmdline` (`#134` H2 / R2-H6).
+pub fn verify_uki_cmdline_authority(
+    kernel: &WasmKernelDescriptor,
+    effective_cmdline: &str,
+) -> Result<(), String> {
+    if !kernel.is_uki() {
+        return Ok(());
+    }
+    let Some(def) = kernel
+        .default_cmdline
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(
+            "signed UKI (os.wasm.uki) requires a non-empty authoritative default_cmdline".into(),
+        );
+    };
+    let def_tokens: Vec<&str> = def.split_whitespace().collect();
+    let def_keys: std::collections::BTreeSet<&str> =
+        def_tokens.iter().map(|t| cmdline_token_key(t)).collect();
+    let def_locked: Vec<&str> = def_tokens
+        .iter()
+        .copied()
+        .filter(|t| {
+            let k = cmdline_token_key(t);
+            is_uki_locked_cmdline_key(k) || def_keys.contains(k)
+        })
+        .collect();
+    let eff_tokens: Vec<&str> = effective_cmdline.split_whitespace().collect();
+    let eff_body = match eff_tokens.first() {
+        Some(first) if first.starts_with("BOOT_IMAGE=") => &eff_tokens[1..],
+        _ => &eff_tokens[..],
+    };
+    let eff_locked: Vec<&str> = eff_body
+        .iter()
+        .copied()
+        .filter(|t| {
+            let k = cmdline_token_key(t);
+            is_uki_locked_cmdline_key(k) || def_keys.contains(k)
+        })
+        .collect();
+    if eff_locked != def_locked {
+        return Err(
+            "effective_cmdline attempted to override or inject security-critical signed UKI default_cmdline parameter"
+                .into(),
+        );
+    }
+    if let Ok(def_root) = parse_root_target_from_cmdline(def) {
+        let eff_root = parse_root_target_from_cmdline(effective_cmdline)?;
+        if eff_root != def_root {
+            return Err(
+                "effective_cmdline root target disagrees with signed UKI default_cmdline".into(),
+            );
+        }
+    }
+    if parse_init_from_cmdline(effective_cmdline) != parse_init_from_cmdline(def) {
+        return Err("effective_cmdline init= disagrees with signed UKI default_cmdline".into());
+    }
+    let def_vol = parse_systemd_volatile(def)?;
+    let eff_vol = parse_systemd_volatile(effective_cmdline)?;
+    if eff_vol != def_vol {
+        return Err(
+            "effective_cmdline systemd.volatile disagrees with signed UKI default_cmdline".into(),
+        );
+    }
+    Ok(())
 }
 
 pub fn default_initramfs_descriptor(version: &str) -> WasmKernelDescriptor {

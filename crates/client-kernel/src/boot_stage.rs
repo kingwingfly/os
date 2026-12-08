@@ -1899,11 +1899,29 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
-        let mut effective_cmdline = crate::linux_boot::effective_cmdline_with_kernel(
+        let mut effective_cmdline = match crate::linux_boot::resolve_boot_cmdline_strict(
             &esp_state.selected,
             Some(&kernel_desc),
             None,
-        );
+            false,
+        ) {
+            Ok(cmd) => cmd,
+            Err(e) => {
+                drop(esp_dirty_guard);
+                let _ = esp.fs.close_clean().await;
+                return Ok(self
+                    .enter_recovery(
+                        RecoveryReason::IoError {
+                            errno: errno_name(e.errno),
+                            detail: e.to_string(),
+                        },
+                        profile_vol_hint,
+                        Vec::new(),
+                        format!("Refused invalid or conflicting UKI command line: {e}"),
+                    )
+                    .await);
+            }
+        };
         let mut parsed_bls_target =
             match abi::boot::parse_root_target_from_cmdline(&effective_cmdline) {
                 Ok(t) => t,
@@ -2626,6 +2644,31 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                 None,
             )
             .await?;
+        // R2-H12 (#134): Check `/sysroot<init_path>` BEFORE overlaying `/usr` so packaged
+        // `os.usr` never masks an imported native ELF (`\x7fELF`) or non-Wasm init (`ENOEXEC`).
+        if let Err(init_err) =
+            crate::cloud_session::validate_stage2_init_in_sysroot_detailed(&self.vfs, &plan.init_path)
+                .await
+            && init_err.errno == Errno::ENOEXEC
+        {
+            self.teardown_sysroot_mounts().await;
+            drop(plan.esp_dirty_guard);
+            let _ = plan.esp.fs.close_clean().await;
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: "ENOEXEC".into(),
+                        detail: format!(
+                            "errno=ENOEXEC, init={}, reason={}",
+                            plan.init_path, init_err.message
+                        ),
+                    },
+                    None,
+                    Vec::new(),
+                    format!("Root filesystem is not bootable (ENOEXEC): {}.", init_err.message),
+                )
+                .await);
+        }
         self.mount_stage2_usr_and_tmp(now, true, plan.mount_ddi_usr)
             .await?;
         if let Err(detail) = resolve_default_account_at_prefix(
@@ -2839,6 +2882,32 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         }
 
+        // R2-H12 (#134): Check `/sysroot<init_path>` BEFORE overlaying `/usr` so packaged
+        // `os.usr` never masks an imported native ELF (`\x7fELF`) or non-Wasm init (`ENOEXEC`).
+        if let Err(init_err) =
+            crate::cloud_session::validate_stage2_init_in_sysroot_detailed(&self.vfs, &plan.init_path)
+                .await
+            && init_err.errno == Errno::ENOEXEC
+        {
+            self.teardown_sysroot_mounts().await;
+            let _ = snap_fs.close_clean().await;
+            drop(plan.esp_dirty_guard);
+            let _ = plan.esp.fs.close_clean().await;
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: "ENOEXEC".into(),
+                        detail: format!(
+                            "errno=ENOEXEC, init={}, reason={}",
+                            plan.init_path, init_err.message
+                        ),
+                    },
+                    Some(volume_uuid.to_string()),
+                    Vec::new(),
+                    format!("Root filesystem is not bootable (ENOEXEC): {}.", init_err.message),
+                )
+                .await);
+        }
         self.mount_stage2_usr_and_tmp(now, false, plan.mount_ddi_usr)
             .await?;
         if let Err(detail) = resolve_default_account_at_prefix(
@@ -3049,6 +3118,33 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             }
         }
 
+        // R2-H12 (#134): Check `/sysroot<init_path>` BEFORE overlaying `/usr` so packaged
+        // `os.usr` never masks an imported native ELF (`\x7fELF`) or non-Wasm init (`ENOEXEC`).
+        if let Err(init_err) =
+            crate::cloud_session::validate_stage2_init_in_sysroot_detailed(&self.vfs, &plan.init_path)
+                .await
+            && init_err.errno == Errno::ENOEXEC
+        {
+            self.teardown_sysroot_mounts().await;
+            drop(dirty_guard);
+            let _ = opened.fs.close_clean().await;
+            drop(plan.esp_dirty_guard);
+            let _ = plan.esp.fs.close_clean().await;
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: "ENOEXEC".into(),
+                        detail: format!(
+                            "errno=ENOEXEC, init={}, reason={}",
+                            plan.init_path, init_err.message
+                        ),
+                    },
+                    Some(info.volume_uuid),
+                    Vec::new(),
+                    format!("Root filesystem is not bootable (ENOEXEC): {}.", init_err.message),
+                )
+                .await);
+        }
         self.mount_stage2_usr_and_tmp(now, !preserve_unmodified, plan.mount_ddi_usr)
             .await?;
 
@@ -4327,6 +4423,136 @@ mod cgroup_bridge_tests {
         assert_eq!(
             bridge.stat_cgroup("/user/test-grp").unwrap().controllers,
             "cpu io memory pids devices"
+        );
+    }
+
+    #[test]
+    fn r2_h12_pre_overlay_init_check_rejects_elf_before_usr_mount_masks_it() {
+        let root_fs = Rc::new(MemFs::new(
+            FsId("mem:r2-h12-root".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let sysroot_fs = Rc::new(MemFs::new(
+            FsId("mem:r2-h12-sysroot".into()),
+            2,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let usr_overlay_fs = Rc::new(MemFs::new(
+            FsId("mem:r2-h12-usr".into()),
+            3,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let cred = Cred::root();
+        let rr = root_fs.root();
+        vfs::now_or_never(root_fs.mkdir(&cred, &rr, "sysroot", 0o755))
+            .unwrap()
+            .unwrap();
+        // Seed native ELF `\x7fELF` at `/sysroot/usr/bin/init`.
+        let sr = sysroot_fs.root();
+        let usr = vfs::now_or_never(sysroot_fs.mkdir(&cred, &sr, "usr", 0o755))
+            .unwrap()
+            .unwrap();
+        let bin = vfs::now_or_never(sysroot_fs.mkdir(&cred, &usr.handle, "bin", 0o755))
+            .unwrap()
+            .unwrap();
+        let mut wo = abi::fs::OpenOptions::new();
+        wo.write(true);
+        let (_, oh) = vfs::now_or_never(sysroot_fs.create(&cred, &bin.handle, "init", 0o755, &wo))
+            .unwrap()
+            .unwrap();
+        vfs::now_or_never(sysroot_fs.write_at(
+            &oh,
+            b"\x7fELF\x02\x01\x01\0native-elf-init",
+            abi::fs::WriteAt::Offset(0),
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(sysroot_fs.release(&oh)).unwrap().unwrap();
+        // Seed valid Wasm `\0asm` inside the `/usr` overlay (which would mask ELF if mounted first!).
+        let ur = usr_overlay_fs.root();
+        let ubin = vfs::now_or_never(usr_overlay_fs.mkdir(&cred, &ur, "bin", 0o755))
+            .unwrap()
+            .unwrap();
+        let (_, uoh) =
+            vfs::now_or_never(usr_overlay_fs.create(&cred, &ubin.handle, "init", 0o755, &wo))
+                .unwrap()
+                .unwrap();
+        vfs::now_or_never(usr_overlay_fs.write_at(
+            &uoh,
+            b"\0asm\x01\0\0\0",
+            abi::fs::WriteAt::Offset(0),
+        ))
+        .unwrap()
+        .unwrap();
+        vfs::now_or_never(usr_overlay_fs.release(&uoh))
+            .unwrap()
+            .unwrap();
+
+        let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0))));
+        let vfs = vfs::now_or_never(Vfs::boot(
+            "test-r2-h12",
+            Rc::new(MountBacking::new(root_fs as Rc<dyn Filesystem>, FsType::TmpFs)),
+            "tmpfs",
+            factory,
+        ))
+        .unwrap()
+        .unwrap();
+        let ns = vfs.system_namespace();
+        vfs::now_or_never(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            Rc::new(MountBacking::new(sysroot_fs as Rc<dyn Filesystem>, FsType::TmpFs)),
+            None,
+            "sysroot",
+            "/sysroot",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+
+        // Pre-overlay check (what OfflineBootRuntime now runs before `mount_stage2_usr_and_tmp`)
+        // MUST reject `/usr/bin/init` with ENOEXEC!
+        let err = vfs::now_or_never(
+            crate::cloud_session::validate_stage2_init_in_sysroot_detailed(&vfs, "/usr/bin/init"),
+        )
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(err.errno, Errno::ENOEXEC);
+
+        // Demonstrate that mounting `/usr` overlay WOULD have masked it with `\0asm`!
+        vfs::now_or_never(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            Rc::new(MountBacking::new(usr_overlay_fs as Rc<dyn Filesystem>, FsType::TmpFs)),
+            None,
+            "usr-overlay",
+            "/sysroot/usr",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(
+            vfs::now_or_never(validate_init_executable_in_root(
+                &vfs,
+                "/sysroot",
+                "/usr/bin/init"
+            ))
+            .unwrap()
+            .is_ok()
         );
     }
 }

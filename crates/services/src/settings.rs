@@ -383,6 +383,8 @@ pub enum SettingsUiMsg {
         kind: Option<String>,
         #[serde(default)]
         org: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_scope_org: Option<String>,
         #[serde(default)]
         include_revoked: bool,
     },

@@ -15,12 +15,14 @@
 
 use crate::sysrootctl::{format_cloud_ctl_open_error, url_encode_param, validate_segment};
 use abi::contract::cowfs_ioctl;
-use abi::registry::{CowfsOciImportReq, CowfsOciImportResp, CowfsOciPushReq, CowfsOciPushResp};
+use abi::registry::{
+    CowfsOciAttachSig, CowfsOciImportReq, CowfsOciImportResp, CowfsOciPushReq, CowfsOciPushResp,
+};
 use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
 use abi::volume::{CowfsFsckReq, CowfsFsckResp};
 use abi::{Call, Errno};
 use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use cowfs::oci_client::{
     ALG_ML_DSA_87, ALG_SLH_DSA_SHA2_256S, CATALOG_DDI_VERSION, CatalogDdiManifestV4, CatalogScope,
     DdiKind, Detached, DualSignatureV4, ENCRYPTION_MODE_ENCRYPTED,
@@ -325,6 +327,64 @@ fn load_sign_bundle(path: &str) -> Result<LoadedSignBundle, String> {
     }
 }
 
+/// Reserved signing domain for OCI 1.1 dual-signed v4 artifact signature referrers
+/// (`application/vnd.os.signature.v4+json`, `#134` R2-B3).
+const SIGNING_DOMAIN_OCI_ARTIFACT_V4: &str = "os.oci.artifact.v4";
+
+/// Returns `true` iff `raw` is a digest-pinned OCI reference `<repo>@sha256:<64 lowercase hex>`
+/// (`#134` R2-H11). Rejects tag-only references, uppercase hex, whitespace, and control chars.
+fn is_digest_pinned_oci_ref(raw: &str) -> bool {
+    let trimmed = raw.strip_prefix("oci:").unwrap_or(raw);
+    let Some((repo, digest)) = trimmed.split_once('@') else {
+        return false;
+    };
+    if repo.is_empty()
+        || repo.len() > 256
+        || !repo.is_ascii()
+        || repo.chars().any(|c| c.is_whitespace() || c.is_control())
+        || repo.contains(['@', '*', '?', '#'])
+    {
+        return false;
+    }
+    let Some(hex) = digest.strip_prefix("sha256:") else {
+        return false;
+    };
+    hex.len() == 64
+        && hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn sign_oci_artifact_dual(
+    subject_bytes: &[u8],
+    bundle: &PublisherKeyBundle,
+) -> Result<DualSignatureV4, String> {
+    let (mldsa_sig, slh_sig) = sign_dual_with_publisher_bundle_ctx(
+        bundle,
+        subject_bytes,
+        SIGNING_DOMAIN_OCI_ARTIFACT_V4.as_bytes(),
+    )?;
+    let pubkeys = bundle.public_keys();
+    Ok(DualSignatureV4 {
+        version: SIGNATURE_VERSION,
+        domain: SIGNING_DOMAIN_OCI_ARTIFACT_V4.to_owned(),
+        mldsa: Detached {
+            format: "os.signature".into(),
+            version: SIGNATURE_VERSION,
+            alg: ALG_ML_DSA_87.into(),
+            key: pubkeys.dsa_kid_hex,
+            signature: URL_SAFE_NO_PAD.encode(&mldsa_sig),
+        },
+        slh: Detached {
+            format: "os.signature".into(),
+            version: SIGNATURE_VERSION,
+            alg: ALG_SLH_DSA_SHA2_256S.into(),
+            key: pubkeys.slh_kid_hex,
+            signature: URL_SAFE_NO_PAD.encode(&slh_sig),
+        },
+    })
+}
+
 fn sign_catalog_manifest_dual(
     manifest_json: &str,
     bundle: &PublisherKeyBundle,
@@ -596,12 +656,16 @@ fn fsck_cowfs_snapshot(
 }
 
 /// Upload native `COWP` snapshot packs from an attached `/dev/...` `os-cowfs` device via
-/// `COWFS_IOC_OCI_PUSH` (`#134` H9). `allow_public_unencrypted` is enabled strictly for
-/// `official_public`; `private` and `org` snapshots always remain ZK-encrypted.
+/// `COWFS_IOC_OCI_PUSH` (`#134` H9 / R2-H10). `allow_public_unencrypted` is enabled strictly for
+/// `official_public`; `private` and `org` snapshots always remain ZK-encrypted. Validates
+/// `expected_volume` against the opened device inside the ioctl and returns the kernel receipt
+/// carrying the exact uploaded `volume`, `root_sha384`, `manifest_digest`, and `manifest_bytes_b64`.
 fn push_cowfs_packs_oci(
     dev_path: &str,
     reference: &str,
+    expected_volume: Option<String>,
     snapshot: Option<String>,
+    expected_root_sha384: Option<String>,
     scope: CatalogScope,
 ) -> Result<CowfsOciPushResp, String> {
     let opened = batch_call(Call::Open {
@@ -624,10 +688,13 @@ fn push_cowfs_packs_oci(
         .ok_or_else(|| "cowfs device open returned no fd".to_owned())? as u32;
     let req = CowfsOciPushReq {
         reference: reference.to_owned(),
+        volume: expected_volume,
         snapshot,
         tar: false,
         max_layers_per_shard: None,
         allow_public_unencrypted: scope == CatalogScope::OfficialPublic,
+        expected_root_sha384,
+        attach_signature: None,
     };
     let res = batch_call(Call::Ioctl {
         fd: fd.into(),
@@ -640,12 +707,134 @@ fn push_cowfs_packs_oci(
     res
 }
 
+/// Dual-sign the exact uploaded OCI manifest/index bytes locally under `os.oci.artifact.v4` and
+/// attach the mandatory `application/vnd.os.signature.v4+json` referrer via `COWFS_IOC_OCI_PUSH`
+/// (`#134` R2-B3). Private signing keys never cross the ioctl boundary.
+fn sign_and_attach_oci_signature_referrer(
+    dev_path: &str,
+    pushed: &CowfsOciPushResp,
+    expected_volume: Option<String>,
+    bundle: &PublisherKeyBundle,
+) -> Result<String, String> {
+    let raw_b64 = pushed.manifest_bytes_b64.as_deref().ok_or_else(|| {
+        "COWFS_IOC_OCI_PUSH receipt missing manifest_bytes_b64; cannot attach required v4 OCI signature referrer"
+            .to_owned()
+    })?;
+    let manifest_bytes = BASE64_STD
+        .decode(raw_b64.trim())
+        .map_err(|e| format!("invalid manifest_bytes_b64 in push receipt: {e}"))?;
+    let computed_digest = cowfs::oci_sha256(&manifest_bytes).to_prefixed();
+    if !ct_eq_str(&computed_digest, &pushed.manifest_digest) {
+        return Err(format!(
+            "push receipt manifest_bytes_b64 sha256 ({computed_digest}) disagrees with manifest_digest ({})",
+            pushed.manifest_digest
+        ));
+    }
+    if let Some(sz) = pushed.manifest_size
+        && sz != manifest_bytes.len() as u64
+    {
+        return Err(format!(
+            "push receipt manifest_size ({sz}) disagrees with decoded manifest length ({})",
+            manifest_bytes.len()
+        ));
+    }
+    let dual = sign_oci_artifact_dual(&manifest_bytes, bundle)?;
+    let sig_json = serde_json::to_string(&dual)
+        .map_err(|e| format!("cannot encode os.oci.artifact.v4 signature: {e}"))?;
+    let pinned_ref = format!("{}@{}", pushed.repo, pushed.manifest_digest);
+    let opened = batch_call(Call::Open {
+        path: dev_path.to_owned(),
+        flags: abi::O_RDONLY,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    })
+    .map_err(|e| format!("cannot open cowfs device '{dev_path}' to attach OCI signature: {e}"))?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| "cowfs device open returned no fd".to_owned())? as u32;
+    let req = CowfsOciPushReq {
+        reference: pinned_ref,
+        volume: expected_volume,
+        snapshot: None,
+        tar: false,
+        max_layers_per_shard: None,
+        allow_public_unencrypted: false,
+        expected_root_sha384: None,
+        attach_signature: Some(CowfsOciAttachSig {
+            subject_digest: pushed.manifest_digest.clone(),
+            subject_media_type: pushed.media_type.clone(),
+            subject_size: manifest_bytes.len() as u64,
+            signature_json: sig_json,
+        }),
+    };
+    let res = batch_call(Call::Ioctl {
+        fd: fd.into(),
+        request: cowfs_ioctl::COWFS_IOC_OCI_PUSH,
+        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
+    })
+    .map_err(|e| {
+        format!("failed to attach os.oci.artifact.v4 signature referrer on '{dev_path}': {e}")
+    })
+    .and_then(|v| serde_json::from_value::<CowfsOciPushResp>(v).map_err(|e| e.to_string()))
+    .map(|r| r.manifest_digest);
+    let _ = batch_call(Call::Close { fd: fd.into() });
+    res
+}
+
+/// Extract & verify the exact uploaded cowtree Merkle root head from a `COWFS_IOC_OCI_PUSH`
+/// receipt (`#134` R2-H10).
+fn verified_push_receipt_root(
+    pushed: &CowfsOciPushResp,
+    expected_volume: &str,
+    explicit_root: Option<&str>,
+) -> Result<(String, String), String> {
+    if let Some(ref pushed_vol) = pushed.volume
+        && pushed_vol != expected_volume
+    {
+        return Err(format!(
+            "COWFS_IOC_OCI_PUSH uploaded volume '{pushed_vol}' but verified volume was '{expected_volume}'"
+        ));
+    }
+    let root = pushed.root_sha384.as_deref().ok_or_else(|| {
+        "COWFS_IOC_OCI_PUSH receipt missing authoritative root_sha384 cowtree head".to_owned()
+    })?;
+    if !is_lower_hex_96(root) || root.bytes().all(|b| b == b'0') {
+        return Err(format!(
+            "COWFS_IOC_OCI_PUSH receipt returned invalid or zero root_sha384 '{root}'"
+        ));
+    }
+    if let Some(exp) = explicit_root
+        && !ct_eq_str(exp, root)
+    {
+        return Err(format!(
+            "--root-sha384 ({exp}) disagrees with uploaded cowfs Merkle root ({root})"
+        ));
+    }
+    let pinned_ref = format!("{}@{}", pushed.repo, pushed.manifest_digest);
+    if !is_digest_pinned_oci_ref(&pinned_ref) {
+        return Err(format!(
+            "COWFS_IOC_OCI_PUSH did not return a digest-pinned sha256 manifest digest: '{pinned_ref}'"
+        ));
+    }
+    Ok((root.to_owned(), pinned_ref))
+}
+
 /// Verify via `/api/cloud/context` that a remote `cowfs` backing `(tenant, volume_id)` exists
-/// before registering a volume-backed catalog entry (`#134` H9).
+/// and agrees with the verified cowtree Merkle root head & scope encryption mode before
+/// registering a volume-backed catalog entry (`#134` H9 / R2-H11).
 fn verify_remote_backing_volume_exists(
     volume_id: &str,
     expected_tenant: Option<&str>,
+    verified_root_sha384: &str,
+    scope: CatalogScope,
 ) -> Result<String, String> {
+    if !is_lower_hex_96(verified_root_sha384) || verified_root_sha384.bytes().all(|b| b == b'0') {
+        return Err(format!(
+            "volume-only publish requires a verified non-zero 96-hex cowtree Merkle root head, got '{verified_root_sha384}'"
+        ));
+    }
     let ctx = check_status(cloud_api("GET", "/api/cloud/context", None)?)?;
     let sysroots = ctx["sysroots"]
         .as_array()
@@ -661,6 +850,26 @@ fn verify_remote_backing_volume_exists(
             "backing remote cowfs volume '{volume_id}' not found in /api/cloud/context; push COWP packs with --oci-ref or attach/create the remote cowfs volume first"
         ));
     };
+    if let Some(ctx_root) = sr["expected_root_sha384"]
+        .as_str()
+        .or_else(|| sr["labels"]["os.root.sha384"].as_str())
+        .or_else(|| sr["labels"]["os.cowfs.root_sha384"].as_str())
+        .filter(|s| !s.is_empty())
+        && !ct_eq_str(ctx_root, verified_root_sha384)
+    {
+        return Err(format!(
+            "backing remote cowfs volume '{volume_id}' context head ({ctx_root}) disagrees with verified cowtree head ({verified_root_sha384})"
+        ));
+    }
+    let want_zk = scope != CatalogScope::OfficialPublic;
+    if let Some(zk) = sr["zk_encrypted"].as_bool()
+        && zk != want_zk
+    {
+        return Err(format!(
+            "backing remote cowfs volume '{volume_id}' encryption mode (zk_encrypted={zk}) disagrees with scope '{}'",
+            scope.as_str()
+        ));
+    }
     sr["tenant"]
         .as_str()
         .filter(|t| !t.is_empty())
@@ -883,6 +1092,21 @@ fn build_sign_and_maybe_register(
     }
     if meta.sig_out.is_some() && loaded_key.is_none() {
         return Err("--sig-out requires --sign-key <bundle-file>".into());
+    }
+    // R2-H11 (#134): Reject tag-only `oci_ref` and unpaired `(tenant, volume_id)` before signing
+    // or sending to `POST /api/cloud/catalog` (Worker rejects both with HTTP 400).
+    if let Some(ref oci_ref) = meta.oci_ref
+        && !is_digest_pinned_oci_ref(oci_ref)
+    {
+        return Err(format!(
+            "--oci-ref must be digest-pinned (<repo>@sha256:<64 lowercase hex>); tag-only reference '{oci_ref}' is rejected"
+        ));
+    }
+    if meta.volume_id.is_some() != meta.tenant.is_some() {
+        return Err(
+            "catalog publish requires either BOTH --tenant and --volume-id or NEITHER (omit both for digest-pinned registry-only publish)"
+                .into(),
+        );
     }
     let publisher = match (scope, meta.publisher.as_deref(), meta.org.as_deref()) {
         (CatalogScope::OfficialPublic, Some(p), _) if p != OFFICIAL_PUBLISHER => {
@@ -1178,22 +1402,62 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
             )
         };
 
-    // H9 (#134): If registering from a `/dev/...` cowfs device, upload COWP packs (when
-    // `--oci-ref` is supplied) or verify the remote backing cowfs volume exists before signing
-    // and registering metadata.
+    // H9 / R2-B3 / R2-H10 / R2-H11 (#134): If registering from a `/dev/...` cowfs device, upload
+    // COWP packs + attach dual-signed v4 OCI signature referrer (when `--oci-ref` is supplied),
+    // or verify the remote backing cowfs volume & cowtree head before signing and registering.
+    let mut root_sha384 = root_sha384;
     let mut push_resp: Option<CowfsOciPushResp> = None;
+    let mut referrer_digest: Option<String> = None;
     if is_cowfs_dev && meta.register {
         let scope = meta
             .scope
             .ok_or("missing required --scope <official_public|private|org>")?;
         if let Some(ref raw_ref) = meta.oci_ref.clone() {
-            let pushed = push_cowfs_packs_oci(&target, raw_ref, snapshot.clone(), scope)?;
-            if pushed.manifest_digest.starts_with("sha256:") {
-                meta.oci_ref = Some(format!("{}@{}", pushed.repo, pushed.manifest_digest));
+            let sign_key_path = meta.sign_key.as_deref().ok_or(
+                "--register with --oci-ref requires --sign-key <bundle-file> for mandatory v4 dual signing and OCI signature referrer attachment",
+            )?;
+            let loaded_key = load_sign_bundle(sign_key_path)?;
+            let expected_vol = meta
+                .volume_id
+                .clone()
+                .or_else(|| volume_out.clone())
+                .unwrap_or_default();
+            let vol_filter = (!expected_vol.is_empty()).then_some(expected_vol.clone());
+            let pushed = push_cowfs_packs_oci(
+                &target,
+                raw_ref,
+                vol_filter.clone(),
+                snapshot.clone(),
+                Some(root_sha384.clone()),
+                scope,
+            )?;
+            let (uploaded_root, pinned_ref) = verified_push_receipt_root(
+                &pushed,
+                pushed.volume.as_deref().unwrap_or(&expected_vol),
+                Some(&root_sha384),
+            )?;
+            let ref_dig = sign_and_attach_oci_signature_referrer(
+                &target,
+                &pushed,
+                vol_filter,
+                &loaded_key.bundle,
+            )?;
+            root_sha384 = uploaded_root;
+            meta.oci_ref = Some(pinned_ref);
+            // R2-H11: On digest-pinned registry-only publish (no explicit `--tenant`), omit BOTH
+            // `volume_id` and `tenant` (`None`, never `volume_id: Some` with `tenant: None`).
+            if meta.tenant.is_none() {
+                meta.volume_id = None;
             }
+            referrer_digest = Some(ref_dig);
             push_resp = Some(pushed);
         } else if let Some(ref vol_id) = meta.volume_id.clone() {
-            let tenant = verify_remote_backing_volume_exists(vol_id, meta.tenant.as_deref())?;
+            let tenant = verify_remote_backing_volume_exists(
+                vol_id,
+                meta.tenant.as_deref(),
+                &root_sha384,
+                scope,
+            )?;
             if meta.tenant.is_none() {
                 meta.tenant = Some(tenant);
             }
@@ -1219,6 +1483,7 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
             "diff_id": diff_id,
             "root_digest_sha384": root_sha384,
             "push": push_resp,
+            "signature_referrer_digest": referrer_digest,
             "manifest_json": manifest_json,
             "dual_signature": dual_sig,
             "registered": registered,
@@ -1335,9 +1600,11 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
         ));
     };
 
+    let explicit_volume_id = meta.volume_id.clone();
+    let explicit_tenant = meta.tenant.clone();
     let fsck = fsck_cowfs_snapshot(
         &target_path,
-        meta.volume_id.clone(),
+        explicit_volume_id.clone(),
         snapshot.clone(),
         is_archive,
     )?;
@@ -1349,40 +1616,87 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
             fsck.root
         ));
     }
-    if let Some(ref existing_vol) = meta.volume_id {
-        if existing_vol != &fsck.volume {
-            return Err(format!(
-                "--volume-id '{existing_vol}' disagrees with verified cowfs volume '{}'",
-                fsck.volume
-            ));
-        }
-    } else if !fsck.volume.is_empty() {
-        meta.volume_id = Some(fsck.volume.clone());
+    if let Some(ref existing_vol) = explicit_volume_id
+        && existing_vol != &fsck.volume
+    {
+        return Err(format!(
+            "--volume-id '{existing_vol}' disagrees with verified cowfs volume '{}'",
+            fsck.volume
+        ));
     }
-    let resolved_root = fsck.root.clone();
+    let mut resolved_root = fsck.root.clone();
 
     let scope = meta
         .scope
         .ok_or("missing required --scope <official_public|private|org>")?;
     let mut size_bytes: Option<u64> = None;
     let mut push_resp: Option<CowfsOciPushResp> = None;
+    let mut referrer_digest: Option<String> = None;
     if is_cowfs_dev {
         if let Some(raw_ref) = meta.oci_ref.clone() {
-            let pushed = push_cowfs_packs_oci(&target_path, &raw_ref, snapshot.clone(), scope)?;
+            // R2-B3 (#134): Production OCI registry snapshot pull requires a dual-signed v4
+            // `application/vnd.os.signature.v4+json` referrer; require `--sign-key` up front!
+            let sign_key_path = meta.sign_key.as_deref().ok_or(
+                "push-snapshot with --oci-ref requires --sign-key <bundle-file> to attach mandatory v4 dual-signed OCI signature referrer (os.oci.artifact.v4)",
+            )?;
+            let loaded_key = load_sign_bundle(sign_key_path)?;
+            let pushed = push_cowfs_packs_oci(
+                &target_path,
+                &raw_ref,
+                Some(fsck.volume.clone()),
+                snapshot.clone(),
+                root_sha384.clone(),
+                scope,
+            )?;
+            // R2-H10 (#134): Sign the exact committed cowtree head returned by the push receipt
+            // (never a stale pre-commit fsck head or mismatched volume).
+            let (uploaded_root, pinned_ref) =
+                verified_push_receipt_root(&pushed, &fsck.volume, root_sha384.as_deref())?;
+            let ref_dig = sign_and_attach_oci_signature_referrer(
+                &target_path,
+                &pushed,
+                Some(fsck.volume.clone()),
+                &loaded_key.bundle,
+            )?;
+            resolved_root = uploaded_root;
             size_bytes = Some(pushed.bytes_pushed);
-            if pushed.manifest_digest.starts_with("sha256:") {
-                meta.oci_ref = Some(format!("{}@{}", pushed.repo, pushed.manifest_digest));
+            meta.oci_ref = Some(pinned_ref);
+            // R2-H11 (#134): On digest-pinned registry-only publish (no explicit `--tenant`),
+            // omit BOTH `volume_id` and `tenant` (`None`, never `volume_id: Some` with
+            // `tenant: None` which Worker rejects with HTTP 400).
+            if explicit_tenant.is_none() {
+                meta.volume_id = None;
+                meta.tenant = None;
+            } else if meta.volume_id.is_none() && !fsck.volume.is_empty() {
+                meta.volume_id = Some(fsck.volume.clone());
             }
+            referrer_digest = Some(ref_dig);
             push_resp = Some(pushed);
         } else if meta.register {
+            if meta.volume_id.is_none() && !fsck.volume.is_empty() {
+                meta.volume_id = Some(fsck.volume.clone());
+            }
             let vol_id = meta.volume_id.clone().ok_or(
                 "--register without --oci-ref requires a verified remote cowfs --volume-id",
             )?;
-            let tenant = verify_remote_backing_volume_exists(&vol_id, meta.tenant.as_deref())?;
+            let tenant = verify_remote_backing_volume_exists(
+                &vol_id,
+                meta.tenant.as_deref(),
+                &resolved_root,
+                scope,
+            )?;
             if meta.tenant.is_none() {
                 meta.tenant = Some(tenant);
             }
+        } else if explicit_tenant.is_none() {
+            // Detached local manifest generation without `--tenant`: avoid emitting unpaired
+            // `volume_id: Some` with `tenant: None`.
+            meta.volume_id = None;
+        } else if meta.volume_id.is_none() && !fsck.volume.is_empty() {
+            meta.volume_id = Some(fsck.volume.clone());
         }
+    } else if explicit_tenant.is_none() {
+        meta.volume_id = None;
     }
 
     let (manifest_json, dual_sig, registered) =
@@ -1397,6 +1711,7 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
             "digest_kind": "cowtree_head_sha384",
             "root_digest_sha384": resolved_root,
             "push": push_resp,
+            "signature_referrer_digest": referrer_digest,
             "manifest_json": manifest_json,
             "dual_signature": dual_sig,
             "registered": registered,
@@ -2583,12 +2898,22 @@ mod tests {
         assert!(raw_err.contains("/dev/"), "{raw_err}");
 
         // 3. `/dev/vd1@v1` verifies real cowtree Merkle root via `COWFS_IOC_FSCK`, uploads COWP
-        //    packs via `COWFS_IOC_OCI_PUSH` with `allow_public_unencrypted = false` (org ZK),
-        //    pins `oci_ref` to `repo@sha256:...`, and registers the verified manifest!
-        let real_root = "42".repeat(48);
-        let sha256_dig = format!("sha256:{}", "99".repeat(32));
-        let real_root_c = real_root.clone();
+        //    packs via `COWFS_IOC_OCI_PUSH` with `volume` check & `allow_public_unencrypted = false`,
+        //    attaches mandatory v4 dual-signed `os.oci.artifact.v4` referrer (`R2-B3`), signs the
+        //    push receipt's committed `root_sha384` (`R2-H10`), omits BOTH `volume_id` and `tenant`
+        //    on digest-pinned registry-only publish (`R2-H11`), and registers the verified manifest!
+        let pre_fsck_root = "41".repeat(48);
+        let committed_root = "42".repeat(48);
+        let fake_manifest = br#"{"schemaVersion":2,"artifactType":"application/vnd.os.cowfs.snapshot.v1"}"#;
+        let sha256_dig = cowfs::oci_sha256(fake_manifest).to_prefixed();
+        let ref_sig_dig = format!("sha256:{}", "aa".repeat(32));
+        let pre_fsck_c = pre_fsck_root.clone();
+        let committed_c = committed_root.clone();
         let sha256_c = sha256_dig.clone();
+        let ref_sig_c = ref_sig_dig.clone();
+        let manifest_b64 = BASE64_STD.encode(fake_manifest);
+        let push_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let push_calls_c = push_calls.clone();
         let pushed_out = with_mock_batch(
             move |call| match call {
                 Call::Open { path, .. } => {
@@ -2604,7 +2929,7 @@ mod tests {
                         volume: "sr_acme_default_app".into(),
                         format_version: 2,
                         epoch: 4,
-                        root: real_root_c.clone(),
+                        root: pre_fsck_c.clone(),
                         subvols_checked: 1,
                         nodes_verified: 10,
                         extents_verified: 3,
@@ -2616,37 +2941,73 @@ mod tests {
                 }
                 Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
                     let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
-                    assert_eq!(req.reference, "acme/app:1.0.0");
-                    assert_eq!(req.snapshot.as_deref(), Some("v1"));
-                    assert!(!req.tar);
-                    assert!(
-                        !req.allow_public_unencrypted,
-                        "org scope must keep COWP packs ZK-encrypted"
-                    );
-                    Ok(serde_json::to_value(CowfsOciPushResp {
-                        repo: "acme/app".into(),
-                        reference: "1.0.0".into(),
-                        manifest_digest: sha256_c.clone(),
-                        media_type: "application/vnd.os.cowfs.snapshot.v1+json".into(),
-                        shards: 1,
-                        packs_pushed: 2,
-                        bytes_pushed: 8192,
-                    })
-                    .unwrap())
+                    let n = push_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(req.volume.as_deref(), Some("sr_acme_default_app"));
+                    if n == 0 {
+                        assert_eq!(req.reference, "acme/app:1.0.0");
+                        assert_eq!(req.snapshot.as_deref(), Some("v1"));
+                        assert!(!req.tar);
+                        assert!(req.attach_signature.is_none());
+                        assert!(
+                            !req.allow_public_unencrypted,
+                            "org scope must keep COWP packs ZK-encrypted"
+                        );
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "acme/app".into(),
+                            reference: "1.0.0".into(),
+                            manifest_digest: sha256_c.clone(),
+                            media_type: "application/vnd.oci.image.manifest.v1+json".into(),
+                            shards: 1,
+                            packs_pushed: 2,
+                            bytes_pushed: 8192,
+                            volume: Some("sr_acme_default_app".into()),
+                            root_sha384: Some(committed_c.clone()),
+                            manifest_size: Some(fake_manifest.len() as u64),
+                            manifest_bytes_b64: Some(manifest_b64.clone()),
+                        })
+                        .unwrap())
+                    } else {
+                        let sig = req.attach_signature.expect("second call attaches v4 OCI referrer");
+                        assert_eq!(sig.subject_digest, sha256_c);
+                        assert_eq!(sig.subject_size, fake_manifest.len() as u64);
+                        let parsed = DualSignatureV4::parse(sig.signature_json.as_bytes()).unwrap();
+                        parsed
+                            .validate_structure(SIGNING_DOMAIN_OCI_ARTIFACT_V4)
+                            .unwrap();
+                        Ok(serde_json::to_value(CowfsOciPushResp {
+                            repo: "acme/app".into(),
+                            reference: sha256_c.clone(),
+                            manifest_digest: ref_sig_c.clone(),
+                            media_type: "application/vnd.os.signature.v4+json".into(),
+                            shards: 0,
+                            packs_pushed: 0,
+                            bytes_pushed: sig.signature_json.len() as u64,
+                            volume: Some("sr_acme_default_app".into()),
+                            root_sha384: None,
+                            manifest_size: None,
+                            manifest_bytes_b64: None,
+                        })
+                        .unwrap())
+                    }
                 }
                 Call::Close { .. } => Ok(json!({})),
                 other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
             },
             || {
+                let committed_check = committed_root.clone();
+                let sha256_check = sha256_dig.clone();
                 with_mock(
                     move |method, path, body| {
                         assert_eq!(method, "POST");
                         assert_eq!(path, "/api/cloud/catalog");
                         let b = body.unwrap();
                         assert_eq!(b["publisher"], "org:acme");
-                        assert_eq!(b["root_digest_sha384"], real_root);
-                        assert_eq!(b["volume_id"], "sr_acme_default_app");
-                        assert_eq!(b["oci_ref"], format!("acme/app@{sha256_dig}"));
+                        // R2-H10: Signed & registered root MUST be the push receipt's committed head!
+                        assert_eq!(b["root_digest_sha384"], committed_check);
+                        // R2-H11: Digest-pinned registry-only publish omits BOTH volume_id and tenant!
+                        assert!(b.get("volume_id").is_none(), "unexpected volume_id: {b}");
+                        assert!(b.get("tenant").is_none(), "unexpected tenant: {b}");
+                        assert_eq!(b["oci_ref"], format!("acme/app@{sha256_check}"));
                         assert_eq!(b["encryption_mode"], "encrypted");
                         Ok(CloudApiIoctlResp {
                             status: 201,
@@ -2679,10 +3040,90 @@ mod tests {
             },
         )
         .unwrap();
+        assert_eq!(push_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         let pv: Value = serde_json::from_str(&pushed_out).unwrap();
         assert_eq!(pv["digest_kind"], "cowtree_head_sha384");
+        assert_eq!(pv["root_digest_sha384"], committed_root);
         assert_eq!(pv["push"]["packs_pushed"], 2);
+        assert_eq!(pv["signature_referrer_digest"], ref_sig_dig);
         assert_eq!(pv["registered"]["item"]["id"], "ddi:acme:app:1.0.0");
+
+        // 4. R2-B3: push-snapshot with --oci-ref WITHOUT --sign-key fails clearly before push.
+        let missing_key_root = "43".repeat(48);
+        let (no_key_err, _) = with_mock_batch(
+            move |call| match call {
+                Call::Open { .. } => Ok(json!({ "fd": 8 })),
+                Call::Ioctl { request, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    Ok(serde_json::to_value(CowfsFsckResp {
+                        ok: true,
+                        volume: "sr_acme_default_app".into(),
+                        format_version: 2,
+                        epoch: 1,
+                        root: missing_key_root.clone(),
+                        subvols_checked: 1,
+                        nodes_verified: 1,
+                        extents_verified: 0,
+                        packs_verified: 1,
+                        orphan_inodes: 0,
+                        errors: Vec::new(),
+                    })
+                    .unwrap())
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("should not push: {other:?}"))),
+            },
+            || {
+                run_inner(&sv(&[
+                    "push-snapshot",
+                    "/dev/vd1@v1",
+                    "--kind",
+                    "rootfs",
+                    "--scope",
+                    "org",
+                    "--org",
+                    "acme",
+                    "--slug",
+                    "app",
+                    "--version",
+                    "1.0.1",
+                    "--oci-ref",
+                    "acme/app:1.0.1",
+                ]))
+            },
+        )
+        .unwrap_err();
+        assert!(no_key_err.contains("--sign-key"), "{no_key_err}");
+
+        // 5. R2-H11: tag-only oci_ref rejected in build_sign_and_maybe_register; digest-pinned passes.
+        assert!(!is_digest_pinned_oci_ref("acme/app:1.0.0"));
+        assert!(!is_digest_pinned_oci_ref(&format!("acme/app@sha256:{}", "AA".repeat(32))));
+        assert!(is_digest_pinned_oci_ref(&format!("acme/app@sha256:{}", "ab".repeat(32))));
+        let bad_meta = PublishMetaArgs {
+            kind: Some(DdiKind::Rootfs),
+            scope: Some(CatalogScope::Org),
+            org: Some("acme".into()),
+            slug: Some("app".into()),
+            version: Some("1.0.2".into()),
+            oci_ref: Some("acme/app:1.0.2".into()),
+            sign_key: Some(key_path.to_str().unwrap().into()),
+            ..Default::default()
+        };
+        assert!(
+            build_sign_and_maybe_register(&bad_meta, &committed_root, None)
+                .unwrap_err()
+                .contains("digest-pinned")
+        );
+        let unpaired_meta = PublishMetaArgs {
+            oci_ref: Some(format!("acme/app@sha256:{}", "ab".repeat(32))),
+            volume_id: Some("sr_acme_default_app".into()),
+            tenant: None,
+            ..bad_meta
+        };
+        assert!(
+            build_sign_and_maybe_register(&unpaired_meta, &committed_root, None)
+                .unwrap_err()
+                .contains("BOTH --tenant and --volume-id")
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

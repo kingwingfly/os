@@ -3,7 +3,7 @@
 
 use abi::Errno;
 use os_oci::OciReference;
-use cowfs::oci_snapshot::{OciPullOptions, open_oci_snapshot_cowfs_with_options};
+use cowfs::oci_snapshot::{OciPullOptions, open_oci_snapshot_cowfs_pinned};
 use cowfs::{CowFsConfig, OciClient, OciHttpReply, OciTransport};
 use std::{cell::RefCell, rc::Rc};
 use vfs::{
@@ -220,8 +220,26 @@ pub(crate) async fn mount_oci_cowfs(
     vblk: Rc<VblkRegistry>,
     devfs: Rc<crate::remote_volume_bridge::BrowserDevFs>,
 ) -> vfs::Result<MountedFs> {
+    mount_oci_cowfs_with_options(source, opts, None, None, caller, vblk, devfs).await
+}
+
+/// Mount an `oci:` `cowfs` snapshot artifact lazily read-only with an optional pinned cowtree
+/// Merkle root head (`expected_root_digest`) and explicit Wave E `VolumeCryptoContext`
+/// (`#134` R2-B3 / R2-H5).
+pub(crate) async fn mount_oci_cowfs_with_options(
+    source: &str,
+    opts: &CowfsMountOptions,
+    expected_root_digest: Option<cowtree::CasDigest>,
+    crypto: Option<cowtree::VolumeCryptoContext>,
+    caller: (Rc<RefCell<crate::State>>, Option<u32>, Cred),
+    vblk: Rc<VblkRegistry>,
+    devfs: Rc<crate::remote_volume_bridge::BrowserDevFs>,
+) -> vfs::Result<MountedFs> {
     if opts.takeover {
         return Err(Errno::EINVAL);
+    }
+    if expected_root_digest == Some(cowtree::CasDigest::ZERO) {
+        return Err(Errno::EACCES);
     }
     let oci_ref = OciReference::parse(source).ok_or(Errno::EINVAL)?;
     let (state, pid, cred) = caller;
@@ -231,11 +249,28 @@ pub(crate) async fn mount_oci_cowfs(
     };
     let transport = BrowserOciTransport::derive(state, pid, &cred, &oci_ref.repo, false).await?;
     let client = OciClient::new("", Rc::new(transport));
-    let cfg = CowFsConfig::remote(Rc::new(crate::cowfs_bridge::now_timespec))
+    let allow_public_unencrypted = opts.public_unencrypted && opts.ro;
+    let effective_crypto = match crypto {
+        Some(ctx) => {
+            if allow_public_unencrypted && ctx.is_encrypted() {
+                return Err(Errno::EACCES);
+            }
+            if !allow_public_unencrypted && !ctx.is_encrypted() {
+                return Err(Errno::EACCES);
+            }
+            Some(ctx)
+        }
+        None if allow_public_unencrypted => Some(cowtree::VolumeCryptoContext::public_unencrypted()),
+        None => None,
+    };
+    let mut cfg = CowFsConfig::remote(Rc::new(crate::cowfs_bridge::now_timespec))
         .with_arena(cowtree::ArenaConfig::fixed_32mib())
         .with_subvol(&opts.subvol);
+    if let Some(ref ctx) = effective_crypto {
+        cfg = cfg.with_crypto(ctx.clone());
+    }
     let fs = Rc::new(
-        open_oci_snapshot_cowfs_with_options(
+        open_oci_snapshot_cowfs_pinned(
             client,
             &oci_ref.repo,
             &oci_ref.reference,
@@ -243,12 +278,20 @@ pub(crate) async fn mount_oci_cowfs(
             oci_trust.trust.as_ref(),
             oci_trust.allow_unsigned_dev,
             OciPullOptions {
-                allow_public_unencrypted: opts.public_unencrypted && opts.ro,
+                allow_public_unencrypted,
+                crypto: effective_crypto,
                 ..OciPullOptions::default()
             },
+            expected_root_digest,
         )
         .await?,
     );
+    if let Some(expected_root) = expected_root_digest
+        && fs.current_head().root != expected_root
+    {
+        let _ = fs.close_clean().await;
+        return Err(Errno::EACCES);
+    }
     let device: Rc<dyn vfs::vblk::VolumeDevice> =
         Rc::new(cowfs::CowFsVolumeDevice::from_mounted(fs.clone()).with_source(source.to_string()));
     let name = vblk.attach(device.clone());

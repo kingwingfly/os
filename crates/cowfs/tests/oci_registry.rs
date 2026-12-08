@@ -1177,10 +1177,13 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
         // Default ioctl push without explicit allow_public_unencrypted fails closed (Wave E H6).
         let push_denied = CowfsOciPushReq {
             reference: "ioctl/test:v1".into(),
+            volume: None,
             snapshot: None,
             tar: false,
             max_layers_per_shard: None,
             allow_public_unencrypted: false,
+            expected_root_sha384: None,
+            attach_signature: None,
         };
         assert_eq!(
             vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &push_denied, reg.transport("reg"))
@@ -1188,18 +1191,58 @@ fn oci_08_volume_device_ioctls_work_without_new_syscalls_and_reject_unknown_fiel
                 .unwrap_err(),
             Errno::EACCES
         );
-        let push_req = CowfsOciPushReq {
+        // R2-H10 (#134): mismatched `volume` fails with EINVAL; stale `expected_root_sha384` fails ESTALE.
+        let wrong_vol_req = CowfsOciPushReq {
             reference: "ioctl/test:v1".into(),
+            volume: Some("wrong-volume-id".into()),
             snapshot: None,
             tar: false,
             max_layers_per_shard: None,
             allow_public_unencrypted: true,
+            expected_root_sha384: None,
+            attach_signature: None,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &wrong_vol_req, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::EINVAL
+        );
+        let stale_root_req = CowfsOciPushReq {
+            reference: "ioctl/test:v1".into(),
+            volume: None,
+            snapshot: None,
+            tar: false,
+            max_layers_per_shard: None,
+            allow_public_unencrypted: true,
+            expected_root_sha384: Some("ff".repeat(48)),
+            attach_signature: None,
+        };
+        assert_eq!(
+            vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &stale_root_req, reg.transport("reg"))
+                .await
+                .unwrap_err(),
+            Errno::ESTALE
+        );
+        let push_req = CowfsOciPushReq {
+            reference: "ioctl/test:v1".into(),
+            volume: None,
+            snapshot: None,
+            tar: false,
+            max_layers_per_shard: None,
+            allow_public_unencrypted: true,
+            expected_root_sha384: None,
+            attach_signature: None,
         };
         let push_resp: CowfsOciPushResp =
             vfs::vblk::VolumeDevice::cowfs_oci_push(&dev, &push_req, reg.transport("reg"))
                 .await
                 .unwrap();
         assert_eq!(push_resp.repo, "ioctl/test");
+        assert!(push_resp.volume.as_deref().is_some_and(|v| !v.is_empty()));
+        assert!(push_resp.root_sha384.as_deref().is_some_and(|r| r.len() == 96));
+        assert!(push_resp.manifest_bytes_b64.is_some());
+        assert!(push_resp.manifest_size.is_some_and(|sz| sz > 0));
 
         let pull_head = Rc::new(MemoryHeadStore::new());
         let pull_packs = Rc::new(MemoryPackStore::new());
@@ -1741,10 +1784,13 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
             for snap in [None, Some("s1".to_string())] {
                 let req = CowfsOciPushReq {
                     reference: "leak/enc:v1".into(),
+                    volume: None,
                     snapshot: snap,
                     tar: true,
                     max_layers_per_shard: None,
                     allow_public_unencrypted: allow_pub,
+                    expected_root_sha384: None,
+                    attach_signature: None,
                 };
                 assert_eq!(
                     vfs::vblk::VolumeDevice::cowfs_oci_push(&enc_dev, &req, reg.transport("reg"))
@@ -1766,10 +1812,13 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
         );
         let unm_req = CowfsOciPushReq {
             reference: "leak/enc-unm:v1".into(),
+            volume: None,
             snapshot: None,
             tar: true,
             max_layers_per_shard: None,
             allow_public_unencrypted: true,
+            expected_root_sha384: None,
+            attach_signature: None,
         };
         assert_eq!(
             vfs::vblk::VolumeDevice::cowfs_oci_push(&unmounted_enc, &unm_req, reg.transport("reg"))
@@ -1820,10 +1869,13 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
                 &pub_dev,
                 &CowfsOciPushReq {
                     reference: "pub/tar:v1".into(),
+                    volume: None,
                     snapshot: None,
                     tar: true,
                     max_layers_per_shard: None,
                     allow_public_unencrypted: false,
+                    expected_root_sha384: None,
+                    attach_signature: None,
                 },
                 reg.transport("reg"),
             )
@@ -1835,10 +1887,13 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
             &pub_dev,
             &CowfsOciPushReq {
                 reference: "pub/tar:v1".into(),
+                volume: None,
                 snapshot: None,
                 tar: true,
                 max_layers_per_shard: None,
                 allow_public_unencrypted: true,
+                expected_root_sha384: None,
+                attach_signature: None,
             },
             reg.transport("reg"),
         )
@@ -1866,10 +1921,13 @@ fn wave_e_h6_ioctl_tar_push_blocks_encrypted_and_requires_public_opt_in() {
                 &leg_dev,
                 &CowfsOciPushReq {
                     reference: "pub/legacy:v1".into(),
+                    volume: None,
                     snapshot: None,
                     tar: true,
                     max_layers_per_shard: None,
                     allow_public_unencrypted: true,
+                    expected_root_sha384: None,
+                    attach_signature: None,
                 },
                 reg.transport("reg"),
             )
@@ -2143,10 +2201,13 @@ fn wave_e_h8_ioctl_pull_forwards_initial_epoch_and_adopts_lineage() {
             &src_dev,
             &CowfsOciPushReq {
                 reference: "org/h8:v2".into(),
+                volume: None,
                 snapshot: None,
                 tar: false,
                 max_layers_per_shard: None,
                 allow_public_unencrypted: false,
+                expected_root_sha384: None,
+                attach_signature: None,
             },
             reg.transport("reg"),
         )

@@ -384,6 +384,7 @@ struct VerifyCatalogParams {
     scope: Option<String>,
     kind: Option<String>,
     org: Option<String>,
+    target_scope_org: Option<String>,
     include_revoked: bool,
 }
 
@@ -636,6 +637,7 @@ impl SettingsApp {
                     scope: vc.scope.clone(),
                     kind: vc.kind.clone(),
                     org: vc.org.clone(),
+                    target_scope_org: vc.target_scope_org.clone(),
                     include_revoked: vc.include_revoked,
                     expected_uid: item.expected_uid,
                 }
@@ -1934,6 +1936,7 @@ impl SettingsApp {
                 scope,
                 kind,
                 org,
+                target_scope_org,
                 include_revoked,
             } => {
                 let scope_clean = scope
@@ -1947,6 +1950,11 @@ impl SettingsApp {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let org_clean = org
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let target_scope_org_clean = target_scope_org
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
@@ -1981,6 +1989,16 @@ impl SettingsApp {
                         json!({ "error": "Invalid organization filter slug." }),
                     );
                 }
+                if target_scope_org_clean
+                    .as_deref()
+                    .is_some_and(|o| !valid_sa_path_segment(o))
+                {
+                    return self.complete_cloud_api(
+                        CloudApiTarget::Ui { req_id },
+                        400,
+                        json!({ "error": "Invalid target organization scope slug." }),
+                    );
+                }
                 if self.cloud_api_get_queue.len() >= 64 {
                     return self.complete_cloud_api(
                         CloudApiTarget::Ui { req_id },
@@ -2005,6 +2023,7 @@ impl SettingsApp {
                         scope: scope_clean,
                         kind: kind_clean,
                         org: org_clean,
+                        target_scope_org: target_scope_org_clean,
                         include_revoked,
                     }),
                     expected_uid,

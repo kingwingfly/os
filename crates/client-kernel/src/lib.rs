@@ -445,6 +445,35 @@ fn issued_scope_fits(
     allowed.as_ref().unwrap_or(session).attenuate(issued) == *issued
 }
 
+/// Returns `true` when an interactive desktop `ServiceMintKind::CloudControl` token should drop
+/// explicit `volumes`/`volume_ids`/`ro_volume_ids` (and registry repo lists) so control-plane
+/// APIs guarded by `has_narrow_resource_pin()` (e.g. `POST /api/cloud/trust/publisher-pins`)
+/// succeed for full desktop sessions (`org_id`/`namespace_id`/`sysroot_id` all `None` and
+/// `cloud_fs == true`), while volume-only or resource-pinned credentials stay strictly blocked
+/// (`#134` live `#1143` `phase3-catalog-and-boot`).
+pub(crate) fn should_strip_volume_pin_for_cloud_control(
+    effective_scope: &RemoteScope,
+    scope_cap: Option<&RemoteScope>,
+) -> bool {
+    effective_scope.cloud_fs
+        && effective_scope.org_id.is_none()
+        && effective_scope.namespace_id.is_none()
+        && effective_scope.sysroot_id.is_none()
+        && !effective_scope.volume_ids.is_empty()
+        && scope_cap.is_none_or(|cap| cap.volume_ids.is_empty())
+}
+
+pub(crate) fn strip_volume_pin_for_cloud_control(scope: &RemoteScope) -> RemoteScope {
+    let mut out = scope.clone();
+    out.volumes = false;
+    out.volume_ids.clear();
+    out.ro_volume_ids.clear();
+    out.registry_pull = false;
+    out.registry_push = false;
+    out.registry_repos.clear();
+    out
+}
+
 pub(crate) async fn mint_for_service(
     state: &Rc<RefCell<State>>,
     pid: u32,
@@ -482,10 +511,23 @@ pub(crate) async fn mint_for_service(
             s.cloud_root_active,
         )
     };
+    let session_effective_scope = cloud_session.as_ref().filter(|cs| !cs.revoked).map(|cs| {
+        match &scope_cap {
+            Some(cap) => kernel::proc_table::intersect_remote_scope(&cs.scope, cap),
+            None => cs.scope.clone(),
+        }
+    });
+    let strip_for_control = matches!(kind, ServiceMintKind::CloudControl)
+        && session_effective_scope
+            .as_ref()
+            .is_some_and(|s| should_strip_volume_pin_for_cloud_control(s, scope_cap.as_ref()));
     if let Some(rem) = existing {
+        let cap_ok = scope_cap
+            .as_ref()
+            .is_none_or(|cap| cap.attenuate(&rem.scope) == rem.scope);
         let ok = match kind {
             ServiceMintKind::CloudFs => rem.cloud_access,
-            ServiceMintKind::CloudControl => true,
+            ServiceMintKind::CloudControl => !strip_for_control || rem.scope.volume_ids.is_empty(),
             ServiceMintKind::Volumes => rem.scope.volumes,
             ServiceMintKind::Registry { write } => {
                 if write {
@@ -497,14 +539,33 @@ pub(crate) async fn mint_for_service(
             ServiceMintKind::NetEgress => rem.scope.has_net(),
             ServiceMintKind::Overlay => rem.scope.has_overlay(),
         };
-        if !ok
-            || scope_cap
-                .as_ref()
-                .is_some_and(|cap| cap.attenuate(&rem.scope) != rem.scope)
-        {
+        if ok && cap_ok {
+            return Ok(rem);
+        }
+        // If `rem` was previously stripped for general `CloudControl` (or still carries volume
+        // pins while the caller now requests unpinned `CloudControl`), allow re-minting strictly
+        // within `cs.scope ∩ scope_cap` (which `issued_scope_fits` re-verifies post-await).
+        let is_control_strip_upgrade = cap_ok
+            && session_effective_scope.as_ref().is_some_and(|eff| {
+                let want_strip =
+                    strip_for_control && !rem.scope.volume_ids.is_empty() && rem.scope.cloud_fs;
+                let was_stripped = should_strip_volume_pin_for_cloud_control(eff, scope_cap.as_ref())
+                    && rem.scope.cloud_fs
+                    && !rem.scope.volumes
+                    && rem.scope.volume_ids.is_empty()
+                    && !rem.scope.registry_pull
+                    && !rem.scope.registry_push
+                    && match kind {
+                        ServiceMintKind::Volumes => eff.volumes,
+                        ServiceMintKind::Registry { write: true } => eff.registry_push,
+                        ServiceMintKind::Registry { write: false } => eff.registry_pull,
+                        _ => false,
+                    };
+                want_strip || was_stripped
+            });
+        if !is_control_strip_upgrade {
             return Err(Errno::EACCES.into());
         }
-        return Ok(rem);
     }
     let Some(cs) = cloud_session else {
         return Err(Error::because(
@@ -585,12 +646,17 @@ pub(crate) async fn mint_for_service(
             "process local identity does not match active cloud session owner",
         ));
     }
+    let mint_scope = if strip_for_control {
+        strip_volume_pin_for_cloud_control(&effective_scope)
+    } else {
+        effective_scope.clone()
+    };
     let (instance_id, host_proof) = ensure_remote_attached_state(state).await?;
     let mint_req = auth_v2::Request::MintServiceCred(MintServiceCred {
         instance_id: instance_id.clone(),
         host_proof: host_proof.clone(),
-        scope: effective_scope.clone(),
-        cloud_access: effective_scope.cloud_fs,
+        scope: mint_scope.clone(),
+        cloud_access: mint_scope.cloud_fs,
         umask: 0o022,
         cgroup: Some(cgroup.clone()),
         generation: None,

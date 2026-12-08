@@ -801,23 +801,33 @@ pub fn boot_with_options(
     let root_template_id = write_image(out, &root_template_img)?;
     let mut base = installed(assets, out, name)?;
     base.provenance = p.clone();
-    let default_cmdline = if recovery {
-        "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1"
+    let kernel_desc = if recovery {
+        let default_cmdline =
+            "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+        let mut uki = abi::boot::default_uki_descriptor(
+            "3.0.0-os",
+            &client_kernel_sha384,
+            &initramfs_id,
+            Some(default_cmdline),
+            Some(&root_template_id),
+        );
+        uki.expected_root_kind = Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE.into());
+        uki
     } else {
-        "root=cowfs:UUID=auto rw rootflags=subvol=@ init=/usr/bin/init"
+        // R2-B1 (#134): The generic packaged multi-root release kernel serves local, CloudFS,
+        // remote CowFS, and OCI catalog BLS entries, so it MUST NOT emit a root-locked
+        // `os.wasm.uki` binding `root=cowfs:UUID=auto rw` (which would discard cloud/catalog
+        // `root=` options). Locked `os.wasm.uki` descriptors are reserved strictly for dedicated
+        // root-bound UKIs (such as `--recovery` above or `bootctl install-uki`).
+        let mut desc = abi::boot::default_kernel_descriptor_with_digests(
+            "3.0.0-os",
+            &client_kernel_sha384,
+            &initramfs_id,
+        );
+        desc.expected_root_sha384 = Some(root_template_id.clone());
+        desc.expected_root_kind = Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE.into());
+        desc
     };
-    // B2 (#134): The packaged OS release UKI pins `expected_root_sha384` strictly to
-    // `release.root_template` (SHA-384 of the `Kind::RootTemplate` `Image` JSON manifest),
-    // verified by `Release::verify_kernel_descriptor_binding` & `ReleaseKernelBinding`.
-    // Runtime catalog DDI mounts enforce their dual-signed `os-cowfs` cowtree Merkle head
-    // separately without colliding with this template JSON digest.
-    let kernel_desc = abi::boot::default_uki_descriptor(
-        "3.0.0-os",
-        &client_kernel_sha384,
-        &initramfs_id,
-        Some(default_cmdline),
-        Some(&root_template_id),
-    );
     let kernel_bytes = serde_json::to_vec(&kernel_desc)?;
     let kernel_descriptor_sha384 = digest(&kernel_bytes);
     let initramfs_desc =
@@ -903,7 +913,7 @@ pub fn boot_with_options(
             "release_id": id,
             "name": name,
             "uki_kind": abi::boot::KERNEL_KIND_UKI,
-            "default_cmdline": default_cmdline,
+            "default_cmdline": kernel_desc.default_cmdline.as_deref().unwrap_or(""),
             "expected_root_sha384": root_template_id,
             "expected_root_kind": "os.image.root_template.json.sha384",
             "offline_only": true,

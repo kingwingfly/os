@@ -1586,6 +1586,10 @@ pub async fn export_and_push_oci_image<
             &manifest_bytes,
         )
         .await?;
+    use base64::Engine as _;
+    let cur_head = fs.current_head();
+    let manifest_bytes_b64 = (manifest_bytes.len() <= 2 * 1024 * 1024)
+        .then(|| base64::engine::general_purpose::STANDARD.encode(&manifest_bytes));
     Ok(CowfsOciPushResp {
         repo: repo.into(),
         reference: reference.into(),
@@ -1594,6 +1598,10 @@ pub async fn export_and_push_oci_image<
         shards: 1,
         packs_pushed: 1,
         bytes_pushed,
+        volume: Some(cur_head.volume.0),
+        root_sha384: Some(cur_head.root.to_hex()),
+        manifest_size: Some(manifest_bytes.len() as u64),
+        manifest_bytes_b64,
     })
 }
 

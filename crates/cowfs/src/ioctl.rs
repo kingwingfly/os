@@ -875,6 +875,54 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
         Box::pin(async move {
             let oci_ref = OciReference::parse(&req.reference).ok_or(Errno::EINVAL)?;
             let client = OciClient::new("", Rc::new(transport));
+            // R2-H10 (#134): Reject any requested `--volume-id` that disagrees with the opened
+            // device's volume so callers can never FSCK one volume and push another.
+            if let Some(ref want_vol) = req.volume
+                && (want_vol.is_empty()
+                    || want_vol.contains(['/', '\0'])
+                    || want_vol != &self.volume.0)
+            {
+                return Err(Errno::EINVAL);
+            }
+            // R2-B3 (#134): Attach a locally dual-signed `os.oci.artifact.v4` referrer without
+            // sending private signing keys across the ioctl boundary.
+            if let Some(ref sig) = req.attach_signature {
+                if req.tar {
+                    return Err(Errno::EINVAL);
+                }
+                let (ref_digest, _) = crate::oci_client::attach_pqc_signature(
+                    &client,
+                    &oci_ref.repo,
+                    &sig.subject_digest,
+                    &sig.subject_media_type,
+                    sig.subject_size,
+                    sig.signature_json.as_bytes(),
+                )
+                .await?;
+                return Ok(CowfsOciPushResp {
+                    repo: oci_ref.repo,
+                    reference: sig.subject_digest.clone(),
+                    manifest_digest: ref_digest,
+                    media_type: os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4.into(),
+                    shards: 0,
+                    packs_pushed: 0,
+                    bytes_pushed: sig.signature_json.len() as u64,
+                    volume: Some(self.volume.0.clone()),
+                    root_sha384: None,
+                    manifest_size: None,
+                    manifest_bytes_b64: None,
+                });
+            }
+            let expected_root_digest = match req.expected_root_sha384.as_deref() {
+                Some(raw) => {
+                    let parsed = cowtree::Digest::from_hex(raw.trim()).map_err(|_| Errno::EINVAL)?;
+                    if parsed == cowtree::Digest::ZERO {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(parsed)
+                }
+                None => None,
+            };
             if let Some(snap) = req.snapshot.as_deref()
                 && (snap.is_empty() || snap.contains(['/', '\0']))
             {
@@ -991,6 +1039,9 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 return res;
             }
 
+            // R2-H10 (#134): Commit any pending tx group FIRST on a writable mount, then capture
+            // and pin that exact committed cowtree head so verification and upload operate on the
+            // exact same immutable revision and return its authoritative `root_sha384`.
             let mut pinned_head = None;
             if let Some(fs) = &self.mounted
                 && req.snapshot.is_none()
@@ -998,14 +1049,13 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                 if !fs.is_read_only() {
                     fs.commit_tx_group().await?;
                 }
-                if fs.is_read_only() {
-                    pinned_head = Some(fs.current_head());
-                }
+                pinned_head = Some(fs.current_head());
             }
             let opts = OciPushOptions {
                 max_layers_per_shard: req.max_layers_per_shard.unwrap_or(128).max(1),
                 allow_public_unencrypted: req.allow_public_unencrypted,
                 strict_encryption_policy: true,
+                expected_root_digest,
                 ..OciPushOptions::default()
             };
             push_cowfs_snapshot_pinned(

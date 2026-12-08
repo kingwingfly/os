@@ -288,6 +288,8 @@ pub enum AccountPortalAction {
         kind: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         org: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_scope_org: Option<String>,
         #[serde(default)]
         include_revoked: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

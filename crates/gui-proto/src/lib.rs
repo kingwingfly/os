@@ -1574,7 +1574,7 @@ mod tests {
             .is_err()
         );
         let verify_cat: AccountPortalAction = serde_json::from_str(
-            r#"{"action":"verify_catalog","request_id":9,"scope":"org","kind":"rootfs","org":"acme","include_revoked":false,"expected_uid":1000}"#,
+            r#"{"action":"verify_catalog","request_id":9,"scope":"org","kind":"rootfs","org":"acme","target_scope_org":"beta","include_revoked":false,"expected_uid":1000}"#,
         )
         .unwrap();
         assert!(
@@ -1587,6 +1587,15 @@ mod tests {
             serde_json::from_str::<AccountPortalAction>(&serde_json::to_string(&verify_cat).unwrap())
                 .unwrap(),
             verify_cat
+        );
+        let verify_cat_no_target: AccountPortalAction = serde_json::from_str(
+            r#"{"action":"verify_catalog","request_id":10,"scope":"org","kind":"rootfs","org":"acme","include_revoked":false}"#,
+        )
+        .unwrap();
+        assert!(
+            !serde_json::to_string(&verify_cat_no_target)
+                .unwrap()
+                .contains("target_scope_org")
         );
         assert!(
             serde_json::from_str::<AccountPortalAction>(

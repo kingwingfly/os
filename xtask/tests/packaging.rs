@@ -264,9 +264,12 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
         panic!("expected file node for /etc/os-release");
     }
 
-    // H2/C2/Phase 3 UKI: kernel.json binds kind=os.wasm.uki, sha384=client_kernel_sha384,
-    // initramfs_sha384=release.initramfs, default_cmdline, expected_root_sha384=release.root_template,
-    // and its exact bytes hash to release.kernel_descriptor_sha384.
+    // H2/C2/R2-B1 (#134): Generic packaged multi-root release kernel.json binds
+    // kind=os.wasm.kernel (NEVER locking `root=cowfs:UUID=auto rw` via `os.wasm.uki`, which is
+    // reserved for dedicated root-bound UKIs such as `--recovery`), sha384=client_kernel_sha384,
+    // initramfs_sha384=release.initramfs, expected_root_sha384=release.root_template with
+    // expected_root_kind=os.image.root_template.json.sha384, and its exact bytes hash to
+    // release.kernel_descriptor_sha384.
     let id = one.trim();
     let kernel_bytes = fs::read(root.join(format!("one/releases/{id}/kernel.json"))).unwrap();
     assert_eq!(
@@ -274,17 +277,21 @@ fn assembly_is_deterministic_v3_and_signed_bytes_and_chunks_are_checked() {
         release.kernel_descriptor_sha384
     );
     let kernel_desc = abi::boot::parse_kernel_descriptor(&kernel_bytes).unwrap();
-    assert!(kernel_desc.is_uki());
-    assert_eq!(kernel_desc.kind, abi::boot::KERNEL_KIND_UKI);
+    assert!(!kernel_desc.is_uki());
+    assert_eq!(kernel_desc.kind, abi::boot::KERNEL_KIND_KERNEL);
     assert_eq!(kernel_desc.sha384, release.loader.client_kernel_sha384);
     assert_eq!(
         kernel_desc.initramfs_sha384.as_deref(),
         Some(release.initramfs.as_str())
     );
-    assert!(kernel_desc.default_cmdline.is_some());
+    assert!(kernel_desc.default_cmdline.is_none());
     assert_eq!(
         kernel_desc.expected_root_sha384.as_deref(),
         Some(release.root_template.as_str())
+    );
+    assert_eq!(
+        kernel_desc.expected_root_kind.as_deref(),
+        Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE)
     );
     // F1 / H2: initramfs.json binds kind=os.wasm.initramfs, architecture=wasm32,
     // sha384=release.initramfs, and its exact bytes hash to release.initramfs_descriptor_sha384.
@@ -2105,6 +2112,10 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
     assert_eq!(
         rec_kernel.expected_root_sha384.as_deref(),
         Some(rec_rel.root_template.as_str())
+    );
+    assert_eq!(
+        rec_kernel.expected_root_kind.as_deref(),
+        Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE)
     );
 
     // H1: Signing a release bundle with an `official_public` catalog delegation keypair MUST be

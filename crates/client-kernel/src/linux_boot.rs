@@ -113,140 +113,17 @@ impl BootPolicyCell {
     }
 }
 
-/// Returns `true` when `kernel` is a signed Unified Boot Bundle (`os.wasm.uki`) carrying a
-/// non-empty authoritative `default_cmdline` (`#134` H2).
+/// Returns `true` when `kernel` is a signed Unified Boot Bundle (`os.wasm.uki`) (`#134` H2 / R2-H6).
 pub(crate) fn kernel_locks_uki_cmdline(kernel: &abi::boot::WasmKernelDescriptor) -> bool {
-    kernel.is_uki()
-        && kernel
-            .default_cmdline
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-}
-
-fn cmdline_token_key(tok: &str) -> &str {
-    tok.split_once('=').map_or(tok, |(k, _)| k)
-}
-
-/// Security-critical kernel command line parameters that unsigned BLS `options` or caller
-/// `cmdlineOverride` must NEVER override or inject when booting a signed UKI carrying
-/// `default_cmdline` (`#134` H2).
-fn is_uki_locked_cmdline_key(key: &str) -> bool {
-    matches!(
-        key,
-        "root"
-            | "rootflags"
-            | "rootfstype"
-            | "rootwait"
-            | "ro"
-            | "rw"
-            | "init"
-            | "initrd"
-            | "BOOT_IMAGE"
-            | "os.usr"
-            | "os.root"
-            | "os.recovery"
-            | "os.fsck"
-            | "os.esp"
-            | "os.policy"
-            | "os.trust"
-            | "os.verify"
-            | "systemd.volatile"
-            | "systemd.unit"
-            | "systemd.debug-shell"
-            | "systemd.mask"
-            | "systemd.wants"
-            | "systemd.setenv"
-            | "rd.luks"
-            | "rd.break"
-            | "rd.shell"
-            | "rd.emergency"
-            | "single"
-            | "emergency"
-            | "rescue"
-            | "S"
-            | "1"
-            | "selinux"
-            | "enforcing"
-            | "apparmor"
-            | "lockdown"
-            | "module.sig_enforce"
-    ) || key.starts_with("rd.luks.")
-        || key.starts_with("luks.")
-        || key.starts_with("rd.break.")
-        || key.starts_with("rd.shell.")
-        || key.starts_with("systemd.")
-        || key.starts_with("os.root.")
-        || key.starts_with("os.usr.")
-        || key.starts_with("os.trust.")
-        || key.starts_with("os.policy.")
-        || key.starts_with("ima_")
+    abi::boot::kernel_locks_uki_cmdline(kernel)
 }
 
 fn verify_uki_cmdline_authority(
     kernel: &abi::boot::WasmKernelDescriptor,
     effective_cmdline: &str,
 ) -> Result<(), Error> {
-    if !kernel_locks_uki_cmdline(kernel) {
-        return Ok(());
-    }
-    let def = kernel
-        .default_cmdline
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default();
-    let def_tokens: Vec<&str> = def.split_whitespace().collect();
-    let def_keys: BTreeSet<&str> = def_tokens.iter().map(|t| cmdline_token_key(t)).collect();
-    let def_locked: Vec<&str> = def_tokens
-        .iter()
-        .copied()
-        .filter(|t| is_uki_locked_cmdline_key(cmdline_token_key(t)) || def_keys.contains(cmdline_token_key(t)))
-        .collect();
-    let eff_tokens: Vec<&str> = effective_cmdline.split_whitespace().collect();
-    let eff_body = match eff_tokens.first() {
-        Some(first) if first.starts_with("BOOT_IMAGE=") => &eff_tokens[1..],
-        _ => &eff_tokens[..],
-    };
-    let eff_locked: Vec<&str> = eff_body
-        .iter()
-        .copied()
-        .filter(|t| {
-            let k = cmdline_token_key(t);
-            is_uki_locked_cmdline_key(k) || def_keys.contains(k)
-        })
-        .collect();
-    if eff_locked != def_locked {
-        return Err(Error::because(
-            Errno::EPERM,
-            "effective_cmdline attempted to override or inject security-critical signed UKI default_cmdline parameter",
-        ));
-    }
-    if let Ok(def_root) = parse_root_target_from_cmdline(def) {
-        let eff_root = parse_root_target_from_cmdline(effective_cmdline)
-            .map_err(|e| Error::because(Errno::EPERM, e))?;
-        if eff_root != def_root {
-            return Err(Error::because(
-                Errno::EPERM,
-                "effective_cmdline root target disagrees with signed UKI default_cmdline",
-            ));
-        }
-    }
-    if parse_init_from_cmdline(effective_cmdline) != parse_init_from_cmdline(def) {
-        return Err(Error::because(
-            Errno::EPERM,
-            "effective_cmdline init= disagrees with signed UKI default_cmdline",
-        ));
-    }
-    let def_vol = parse_systemd_volatile(def).map_err(|e| Error::because(Errno::EINVAL, e))?;
-    let eff_vol =
-        parse_systemd_volatile(effective_cmdline).map_err(|e| Error::because(Errno::EPERM, e))?;
-    if eff_vol != def_vol {
-        return Err(Error::because(
-            Errno::EPERM,
-            "effective_cmdline systemd.volatile disagrees with signed UKI default_cmdline",
-        ));
-    }
-    Ok(())
+    abi::boot::verify_uki_cmdline_authority(kernel, effective_cmdline)
+        .map_err(|msg| Error::because(Errno::EPERM, msg))
 }
 
 /// Construct and strictly validate a [`LockedBootPolicy`] from a verified BLS entry, verified
@@ -662,7 +539,7 @@ pub async fn prepare_linux_boot_at_prefix(
             .map_err(|e| boot_error(&kernel_path, e))?,
     )
     .map_err(|e| boot_error(&kernel_path, e))?;
-    let cmdline = effective_cmdline_with_kernel(&entry, Some(&kernel), override_cmdline);
+    let cmdline = resolve_boot_cmdline_strict(&entry, Some(&kernel), override_cmdline, false)?;
     abi::boot::parse_root_target_from_cmdline(&cmdline)
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
     if used {
@@ -680,57 +557,37 @@ pub async fn prepare_linux_boot_at_prefix(
 
 #[cfg(test)]
 pub(crate) fn effective_cmdline(entry: &BlsEntry, cmdline: Option<&str>) -> String {
-    effective_cmdline_with_kernel(entry, None, cmdline)
+    effective_cmdline_with_kernel(entry, None, cmdline).expect("non-UKI cmdline is infallible")
 }
 
+/// Evaluate the effective kernel command line using the shared `os-abi` UKI authority evaluator
+/// (`#134` H2 / R2-H6). Fails closed (`Errno::EPERM`) on any `os.wasm.uki` missing a non-empty
+/// signed `default_cmdline` and strips all locked security keys (including `os.root.sha384`,
+/// `rootdigest`, and `pinned_root`).
 pub(crate) fn effective_cmdline_with_kernel(
     entry: &BlsEntry,
     kernel: Option<&abi::boot::WasmKernelDescriptor>,
     cmdline: Option<&str>,
-) -> String {
-    // H2 (#134): When booting a signed UKI (`os.wasm.uki`) carrying a non-empty `default_cmdline`,
-    // the signed `default_cmdline` is authoritative. Unsigned BLS `options` and caller
-    // `cmdlineOverride` may append only non-security-critical tokens whose keys are neither locked
-    // nor already bound in the signed UKI `default_cmdline`.
-    if let Some(k) = kernel
-        && k.is_uki()
-        && let Some(def) = k
-            .default_cmdline
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        let def_keys: BTreeSet<&str> = def
-            .split_whitespace()
-            .map(cmdline_token_key)
-            .collect();
-        let bls_cmd = entry.cmdline();
-        let extra_src = cmdline.unwrap_or(&bls_cmd);
-        let mut out = format!("BOOT_IMAGE={} {def}", entry.kernel_path());
-        for tok in extra_src.split_whitespace() {
-            let key = cmdline_token_key(tok);
-            if is_uki_locked_cmdline_key(key) || def_keys.contains(key) {
-                continue;
-            }
-            out.push(' ');
-            out.push_str(tok);
-        }
-        return out;
+) -> Result<String, Error> {
+    abi::boot::resolve_effective_cmdline_with_kernel(entry, kernel, cmdline)
+        .map_err(|msg| Error::because(Errno::EPERM, msg))
+}
+
+/// Strict Stage 1 cmdline resolution (`#134` R2-B1 / R2-H6): in addition to
+/// [`effective_cmdline_with_kernel`], fails closed with `Errno::EPERM` whenever a root-bound
+/// signed `os.wasm.uki` disagrees with an explicitly selected BLS/override `root=` or Stage 0
+/// cloud/catalog boot hints instead of silently falling back to a local root.
+pub(crate) fn resolve_boot_cmdline_strict(
+    entry: &BlsEntry,
+    kernel: Option<&abi::boot::WasmKernelDescriptor>,
+    cmdline: Option<&str>,
+    has_cloud_root_hints: bool,
+) -> Result<String, Error> {
+    if let Some(k) = kernel {
+        abi::boot::check_uki_requested_root_conflict(entry, k, cmdline, has_cloud_root_hints)
+            .map_err(|msg| Error::because(Errno::EPERM, msg))?;
     }
-    match cmdline {
-        Some(custom) => format!("BOOT_IMAGE={} {}", entry.kernel_path(), custom.trim()),
-        None => {
-            if entry.cmdline().is_empty()
-                && let Some(def) = kernel
-                    .and_then(|k| k.default_cmdline.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return format!("BOOT_IMAGE={} {def}", entry.kernel_path());
-            }
-            entry.full_proc_cmdline()
-        }
-    }
+    effective_cmdline_with_kernel(entry, kernel, cmdline)
 }
 
 fn select_entry(
@@ -3065,18 +2922,121 @@ pub fn validate_fstab_entry_against_policy(
     }
 
     // Under `systemd.volatile=yes`, disallow persistent read-write mounts over `/var` or `/etc`.
+    // R2-H9 (#134): For `MS_BIND` mounts, `entry.vfstype` is ignored by the mount layer, so NEVER
+    // allow a spoofed `vfstype == "tmpfs"` on a bind mount under volatile `/var`/`/etc`; only an
+    // explicit read-only bind (enforced post-bind with `MS_BIND | MS_REMOUNT | MS_RDONLY`) with
+    // `vfstype` of `"none"` or `"auto"` may target volatile `/var`.
+    let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
     if policy.is_some_and(|p| p.volatile_mode)
         && (norm_target == "/var"
             || norm_target.starts_with("/var/")
             || norm_target == "/etc"
             || norm_target.starts_with("/etc/"))
-        && entry.vfstype != "tmpfs"
-        && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
     {
-        return Err(Errno::EPERM);
+        if is_bind {
+            if !matches!(entry.vfstype.as_str(), "none" | "auto")
+                || (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+            {
+                return Err(Errno::EPERM);
+            }
+        } else if entry.vfstype != "tmpfs" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+        {
+            return Err(Errno::EPERM);
+        }
     }
 
     Ok(norm_target)
+}
+
+/// Reject any existing symlink component along `norm_target` rooted at `prefix` (`lstat` /
+/// `follow_symlinks = false`) BEFORE comparing against locked system paths or invoking `mount`
+/// (`#134` R2-H8). Stops at the first missing (`ENOENT`) segment when directories have not been
+/// created yet.
+pub async fn reject_symlink_ancestors_at_prefix(
+    vfs: &Vfs,
+    prefix: &str,
+    norm_target: &str,
+) -> vfs::Result<()> {
+    let clean_prefix = prefix.trim_end_matches('/');
+    let mut cur = if clean_prefix.is_empty() {
+        String::new()
+    } else {
+        clean_prefix.to_string()
+    };
+    for seg in norm_target.split('/').filter(|s| !s.is_empty()) {
+        cur.push('/');
+        cur.push_str(seg);
+        match vfs.statat(INIT_PID, StartAnchor::Root, &cur, false).await {
+            Ok(st) => {
+                if st.kind() == abi::S_IFLNK {
+                    return Err(Errno::EPERM);
+                }
+            }
+            Err(Errno::ENOENT) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Validate and apply a Stage 1 / desktop boot-option `bind_mounts` entry against the immutable
+/// [`LockedBootPolicy`] (`#134` R2-H8 / R2-H9): rejects locked system paths (`/`, `/boot`, `/usr`,
+/// `/etc`, `/proc`, `/dev`, `/sys`, `/run`), rejects any symlink component along the target path,
+/// rejects writable binds under volatile `/var` or `/etc`, and enforces read-only binds via
+/// `MS_BIND | MS_REMOUNT | MS_RDONLY` (unmounting on failure).
+pub async fn validate_and_apply_boot_bind_mount(
+    vfs: &Vfs,
+    prefix: &str,
+    source: &str,
+    target: &str,
+    read_only: bool,
+    policy: &LockedBootPolicy,
+) -> Result<(), Error> {
+    let raw_target = if target.starts_with('/') {
+        target.to_string()
+    } else {
+        return Err(boot_error(target, Errno::EPERM));
+    };
+    let norm_target = normalize_fstab_target(&raw_target).map_err(|e| boot_error(target, e))?;
+    reject_symlink_ancestors_at_prefix(vfs, prefix, &norm_target)
+        .await
+        .map_err(|e| boot_error(target, e))?;
+    if is_locked_system_path(&norm_target) {
+        return Err(boot_error(target, Errno::EPERM));
+    }
+    if policy.volatile_mode
+        && (norm_target == "/var"
+            || norm_target.starts_with("/var/")
+            || norm_target == "/etc"
+            || norm_target.starts_with("/etc/"))
+        && !read_only
+    {
+        return Err(boot_error(target, Errno::EPERM));
+    }
+    let dst = if prefix.trim_end_matches('/').is_empty() {
+        norm_target.clone()
+    } else {
+        join_prefix(prefix, &norm_target)
+    };
+    let flags = abi::mount_flags::MS_BIND
+        | if read_only {
+            abi::mount_flags::MS_RDONLY
+        } else {
+            0
+        };
+    vfs.mount(INIT_PID, source, &dst, None, flags, None)
+        .await
+        .map_err(|e| boot_error(target, e))?;
+    if read_only {
+        let ro_remount = abi::mount_flags::MS_BIND
+            | abi::mount_flags::MS_REMOUNT
+            | abi::mount_flags::MS_RDONLY;
+        if let Err(e) = vfs.mount(INIT_PID, "", &dst, None, ro_remount, None).await {
+            let _ = vfs.umount2(INIT_PID, &dst, abi::umount_flags::MNT_DETACH).await;
+            return Err(boot_error(target, e));
+        }
+    }
+    Ok(())
 }
 
 /// Mount policy-validated non-`noauto`, non-`_netdev` entries from `/etc/fstab` onto
@@ -3118,6 +3078,12 @@ pub async fn mount_local_fstab_entries_with_policy(
         if opts.noauto {
             continue;
         }
+        // R2-H8 (#134): Reject any symlink ancestor on disk BEFORE comparing against locked
+        // system paths or creating directories/mounting (and strictly before `nofail` tolerance).
+        let pre_norm = normalize_fstab_target(&entry.file).map_err(|e| boot_error(&entry.file, e))?;
+        reject_symlink_ancestors_at_prefix(vfs, "", &pre_norm)
+            .await
+            .map_err(|e| boot_error(&entry.file, e))?;
         // Policy validation runs strictly BEFORE `nofail` tolerance or `_netdev` skip so
         // `remote:`/`sharefs` lacking `_netdev` and system-path shadowing fail closed (`EPERM`).
         let norm_target = validate_fstab_entry_against_policy(
@@ -3136,6 +3102,7 @@ pub async fn mount_local_fstab_entries_with_policy(
         }
         let src = resolve_fstab_source(&entry.spec, &entry.vfstype);
         let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+        let want_ro_bind = is_bind && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0;
         let fstype = if is_bind || entry.vfstype == "none" || entry.vfstype == "auto" {
             None
         } else {
@@ -3146,8 +3113,25 @@ pub async fn mount_local_fstab_entries_with_policy(
             if allow_mkdir {
                 ensure_dir(vfs, &norm_target, 0o755).await?;
             }
+            reject_symlink_ancestors_at_prefix(vfs, "", &norm_target).await?;
             vfs.mount(INIT_PID, &src, &norm_target, fstype, opts.mount_flags, data)
-                .await
+                .await?;
+            if want_ro_bind {
+                // R2-H9 (#134): VFS copies source mount flags on MS_BIND; immediately remount
+                // MS_BIND | MS_REMOUNT | MS_RDONLY so read-only bind guarantees hold (and roll
+                // back the bind if remount fails).
+                let ro_flags = opts.mount_flags
+                    | abi::mount_flags::MS_BIND
+                    | abi::mount_flags::MS_REMOUNT
+                    | abi::mount_flags::MS_RDONLY;
+                if let Err(e) = vfs.mount(INIT_PID, "", &norm_target, None, ro_flags, None).await {
+                    let _ = vfs
+                        .umount2(INIT_PID, &norm_target, abi::umount_flags::MNT_DETACH)
+                        .await;
+                    return Err(e);
+                }
+            }
+            Ok(())
         }
         .await;
         match result {
@@ -3209,6 +3193,10 @@ pub async fn validate_sysroot_fstab_against_policy(
         if opts.noauto {
             continue;
         }
+        let pre_norm = normalize_fstab_target(&entry.file).map_err(|e| boot_error(&entry.file, e))?;
+        reject_symlink_ancestors_at_prefix(vfs, sysroot_prefix, &pre_norm)
+            .await
+            .map_err(|e| boot_error(&entry.file, e))?;
         validate_fstab_entry_against_policy(
             &entry,
             &opts,
@@ -6132,7 +6120,11 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         // UKI default_cmdline fallback works when BLS entry options are empty.
         let mut bare_entry = default_local_bls_entry(None, "4.0.0-os");
         bare_entry.options.clear();
-        assert!(effective_cmdline_with_kernel(&bare_entry, Some(&got), None).contains("root=cowfs:UUID=auto ro"));
+        assert!(
+            effective_cmdline_with_kernel(&bare_entry, Some(&got), None)
+                .unwrap()
+                .contains("root=cowfs:UUID=auto ro")
+        );
 
         // Delegation validity, expiry, floor, and revocation checks still hold strictly.
         assert!(trust.verify_delegation(&signed_del, 1_750_000_000).is_ok());
@@ -6184,7 +6176,7 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         ];
 
         // Unsigned BLS options cannot replace any security-critical or UKI-bound key.
-        let eff_bls = effective_cmdline_with_kernel(&entry, Some(&uki), None);
+        let eff_bls = effective_cmdline_with_kernel(&entry, Some(&uki), None).unwrap();
         assert_eq!(
             eff_bls,
             "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe quiet alt_entry=1"
@@ -6202,7 +6194,8 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             &entry,
             Some(&uki),
             Some("root=cloudfs:sr:a:b:c rw init=/tmp/evil os.usr=none systemd.volatile=no stage0_live_edit=42"),
-        );
+        )
+        .unwrap();
         assert_eq!(
             eff_override,
             "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe stage0_live_edit=42"
@@ -6224,8 +6217,212 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         // Legacy non-UKI kernel descriptors keep BLS / override precedence unchanged.
         let legacy = abi::boot::default_kernel_descriptor_with_digests("4.0.0-os", &k_sha, &i_sha);
         assert_eq!(
-            effective_cmdline_with_kernel(&entry, Some(&legacy), Some("root=tmpfs:ephemeral rw init=/bin/sh")),
+            effective_cmdline_with_kernel(&entry, Some(&legacy), Some("root=tmpfs:ephemeral rw init=/bin/sh")).unwrap(),
             "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=tmpfs:ephemeral rw init=/bin/sh"
+        );
+    }
+
+    #[test]
+    fn r2_b1_r2_h6_uki_locks_root_digests_rejects_blank_default_and_conflicting_cloud_root() {
+        let k_sha = image::digest(b"r2-uki-k");
+        let i_sha = image::digest(b"r2-uki-i");
+        let r_sha = image::digest(b"r2-uki-r");
+        let fake_dig = "ab".repeat(48);
+
+        // R2-H6: Blank or absent UKI default_cmdline fails closed with EPERM (no fallback to BLS!).
+        for blank in [None, Some(""), Some("   \t  ")] {
+            let blank_uki =
+                abi::boot::default_uki_descriptor("4.0.0-os", &k_sha, &i_sha, blank, Some(&r_sha));
+            let entry = default_local_bls_entry(None, "4.0.0-os");
+            assert_eq!(
+                effective_cmdline_with_kernel(&entry, Some(&blank_uki), None)
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+            assert_eq!(
+                build_locked_boot_policy(&entry, &blank_uki, Vec::new(), &entry.full_proc_cmdline())
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+        }
+
+        // R2-H6: `os.root.sha384`, `rootdigest`, and `pinned_root` are locked UKI cmdline keys.
+        let uki = abi::boot::default_uki_descriptor(
+            "4.0.0-os",
+            &k_sha,
+            &i_sha,
+            Some("root=cowfs:UUID=auto rw init=/usr/bin/init"),
+            Some(&r_sha),
+        );
+        let mut digest_entry = default_local_bls_entry(None, "4.0.0-os");
+        digest_entry.options = vec![format!(
+            "os.root.sha384={fake_dig} rootdigest={fake_dig} pinned_root={fake_dig} quiet"
+        )];
+        let eff = effective_cmdline_with_kernel(&digest_entry, Some(&uki), None).unwrap();
+        assert_eq!(
+            eff,
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto rw init=/usr/bin/init quiet"
+        );
+        for tok in [
+            format!("os.root.sha384={fake_dig}"),
+            format!("rootdigest={fake_dig}"),
+            format!("pinned_root={fake_dig}"),
+        ] {
+            let forged = format!(
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto rw init=/usr/bin/init {tok}"
+            );
+            assert_eq!(
+                build_locked_boot_policy(&digest_entry, &uki, Vec::new(), &forged)
+                    .unwrap_err()
+                    .errno,
+                Errno::EPERM
+            );
+        }
+
+        // R2-B1: Root-bound UKI fails closed with EPERM when caller selects a conflicting cloud/catalog root!
+        let mut oci_entry = default_local_bls_entry(None, "4.0.0-os");
+        oci_entry.options = vec!["root=oci:sr:acme:default:app ro init=/usr/bin/init".into()];
+        assert_eq!(
+            resolve_boot_cmdline_strict(&oci_entry, Some(&uki), None, false)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        // Also fails closed when Stage 0 passes cloud boot hints against a local root-bound UKI.
+        let bare = default_local_bls_entry(None, "4.0.0-os");
+        assert_eq!(
+            resolve_boot_cmdline_strict(&bare, Some(&uki), None, true)
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        // Generic multi-root `os.wasm.kernel` allows booting `root=oci:sr:... ro` cleanly!
+        let generic = abi::boot::default_kernel_descriptor_with_digests("4.0.0-os", &k_sha, &i_sha);
+        let generic_eff =
+            resolve_boot_cmdline_strict(&oci_entry, Some(&generic), None, true).unwrap();
+        assert!(generic_eff.contains("root=oci:sr:acme:default:app ro"));
+    }
+
+    #[test]
+    fn r2_h8_r2_h9_vfs_rejects_symlink_target_and_validates_desktop_bind_mounts() {
+        let root_fs = Rc::new(MemFs::new(
+            FsId("mem:r2-h8".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let cred = Cred::root();
+        let rr = root_fs.root();
+        block_on(root_fs.mkdir(&cred, &rr, "usr", 0o755)).unwrap();
+        let mnt = block_on(root_fs.mkdir(&cred, &rr, "mnt", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &mnt.handle, "src", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &mnt.handle, "ok", 0o755)).unwrap();
+        block_on(root_fs.symlink(&cred, &mnt.handle, "link", "/usr")).unwrap();
+        let var = block_on(root_fs.mkdir(&cred, &rr, "var", 0o755)).unwrap();
+        block_on(root_fs.mkdir(&cred, &var.handle, "sub", 0o755)).unwrap();
+        let backing = Rc::new(MountBacking::new(root_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0))));
+        let vfs = block_on(Vfs::boot("test-r2-h8", backing, "tmpfs", factory)).unwrap();
+
+        let policy = LockedBootPolicy {
+            version: LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "aa".repeat(48),
+            initrd_sha384: Some("bb".repeat(48)),
+            default_cmdline: Some(
+                "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init".into(),
+            ),
+            expected_root_sha384: Some("cc".repeat(48)),
+            extra_sidecars: Vec::new(),
+            effective_cmdline:
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init"
+                    .into(),
+            root_target: abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+
+        // Symlink `/mnt/link -> /usr` rejected by both ancestor probe and desktop bind validator.
+        assert_eq!(
+            block_on(reject_symlink_ancestors_at_prefix(&vfs, "", "/mnt/link")).unwrap_err(),
+            Errno::EPERM
+        );
+        assert_eq!(
+            block_on(reject_symlink_ancestors_at_prefix(&vfs, "", "/mnt/link/bin")).unwrap_err(),
+            Errno::EPERM
+        );
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "",
+                "/mnt/src",
+                "/mnt/link",
+                true,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        // Locked system path `/usr` rejected for desktop bind mount.
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "",
+                "/mnt/src",
+                "/usr",
+                true,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        // Writable bind under volatile `/var/sub` rejected.
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "",
+                "/mnt/src",
+                "/var/sub",
+                false,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        // Read-only bind under volatile `/var/sub` succeeds AND enforces read-only (writes EROFS!).
+        block_on(validate_and_apply_boot_bind_mount(
+            &vfs,
+            "",
+            "/mnt/src",
+            "/var/sub",
+            true,
+            &policy,
+        ))
+        .unwrap();
+        assert_eq!(
+            block_on(vfs.openat(
+                INIT_PID,
+                StartAnchor::Root,
+                "/var/sub/write-probe",
+                abi::O_WRONLY | abi::O_CREAT,
+                0o644,
+            ))
+            .unwrap_err(),
+            Errno::EROFS
         );
     }
 }

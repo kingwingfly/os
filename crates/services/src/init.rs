@@ -954,36 +954,119 @@ mod helpers {
             return Err("EPERM: cannot remount read-only boot root rw");
         }
 
+        let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
         if policy.is_some_and(|p| p.volatile_mode)
             && (norm_target == "/var"
                 || norm_target.starts_with("/var/")
                 || norm_target == "/etc"
                 || norm_target.starts_with("/etc/"))
-            && entry.vfstype != "tmpfs"
-            && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
         {
-            return Err("EPERM: persistent writable mount over /var or /etc forbidden under systemd.volatile=yes");
+            if is_bind {
+                if !matches!(entry.vfstype.as_str(), "none" | "auto")
+                    || (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+                {
+                    return Err("EPERM: bind mount over volatile /var or /etc requires none/auto fstype and MS_RDONLY");
+                }
+            } else if entry.vfstype != "tmpfs"
+                && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+            {
+                return Err("EPERM: persistent writable mount over /var or /etc forbidden under systemd.volatile=yes");
+            }
         }
 
         Ok(norm_target)
     }
 
+    /// Reject any symlink component along `norm_target` using an `lstat` probe BEFORE comparing
+    /// against `LOCKED_SYSTEM_PATHS` or issuing any mount (`#134` R2-H8).
+    fn check_fstab_target_no_symlinks<L>(
+        norm_target: &str,
+        lstat_is_symlink: &mut L,
+    ) -> Result<(), &'static str>
+    where
+        L: FnMut(&str) -> io::Result<Option<bool>>,
+    {
+        let mut cur = String::new();
+        for seg in norm_target.split('/').filter(|s| !s.is_empty()) {
+            cur.push('/');
+            cur.push_str(seg);
+            match lstat_is_symlink(&cur) {
+                Ok(Some(true)) => {
+                    return Err("EPERM: fstab mount target traverses a symlink");
+                }
+                Ok(Some(false)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    return Err("EPERM: cannot lstat fstab mount target component");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn host_lstat_is_symlink(path: &str) -> io::Result<Option<bool>> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => Ok(Some(meta.file_type().is_symlink())),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+            {
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     /// Mount `/etc/fstab` entries in order during Stage 2 PID 1 startup (when `only_netdev = false`,
     /// skipping `_netdev` so offline boot never blocks) or upon `cloud-online` activation
-    /// (`only_netdev = true`). Strictly enforces [`abi::boot::LockedBootPolicy`] and active
-    /// `crypttab` mappers BEFORE honoring `nofail` or executing any mount (`#134` H8).
+    /// (`only_netdev = true`). Strictly enforces [`abi::boot::LockedBootPolicy`], ancestor `lstat`
+    /// symlink rejection, read-only bind remounting, and active `crypttab` mappers BEFORE honoring
+    /// `nofail` or executing any mount (`#134` H8 / R2-H8 / R2-H9).
     pub fn apply_fstab_mounts_with_policy<F, E>(
         fstab_text: &str,
         mountinfo_text: &str,
         only_netdev: bool,
         policy: Option<&abi::boot::LockedBootPolicy>,
         active_crypt_mappers: &std::collections::BTreeSet<String>,
+        boot_loader_exists: E,
+        mount_fn: F,
+    ) -> Vec<String>
+    where
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+        E: FnMut() -> bool,
+    {
+        apply_fstab_mounts_with_policy_and_lstat(
+            fstab_text,
+            mountinfo_text,
+            only_netdev,
+            policy,
+            active_crypt_mappers,
+            boot_loader_exists,
+            |_| Ok(None),
+            |_| Ok(()),
+            mount_fn,
+        )
+    }
+
+    /// Extended variant of [`apply_fstab_mounts_with_policy`] injecting `lstat` symlink ancestor
+    /// checks and rollback `umount_fn` (used by live PID 1 `mount_system_fstab` and R2-H8/R2-H9 tests).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_fstab_mounts_with_policy_and_lstat<F, E, L, U>(
+        fstab_text: &str,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        policy: Option<&abi::boot::LockedBootPolicy>,
+        active_crypt_mappers: &std::collections::BTreeSet<String>,
         mut boot_loader_exists: E,
+        mut lstat_is_symlink: L,
+        mut umount_fn: U,
         mut mount_fn: F,
     ) -> Vec<String>
     where
         F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
         E: FnMut() -> bool,
+        L: FnMut(&str) -> io::Result<Option<bool>>,
+        U: FnMut(&str) -> io::Result<()>,
     {
         let mut mounted: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
         for line in mountinfo_text.lines() {
@@ -1006,9 +1089,20 @@ mod helpers {
             }
             // Run policy validation strictly BEFORE `nofail` tolerance on matching entries (and
             // always on non-`noauto` entries during the local boot pass so `remote:` lacking
-            // `_netdev` and locked system-path shadowing fail closed).
+            // `_netdev`, symlink traversal, and locked system-path shadowing fail closed).
             let should_validate = !only_netdev || opts.netdev;
             if !should_validate {
+                continue;
+            }
+            let pre_norm = match normalize_fstab_target(&entry.file) {
+                Ok(t) => t,
+                Err(reason) => {
+                    errors.push(format!("{}: {reason}", entry.file));
+                    continue;
+                }
+            };
+            if let Err(reason) = check_fstab_target_no_symlinks(&pre_norm, &mut lstat_is_symlink) {
+                errors.push(format!("{}: {reason}", entry.file));
                 continue;
             }
             let norm_target = match validate_fstab_entry_against_policy(
@@ -1036,6 +1130,7 @@ mod helpers {
             }
             let src = abi::boot::resolve_fstab_source(&entry.spec, &entry.vfstype);
             let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+            let want_ro_bind = is_bind && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0;
             let fstype = if is_bind || entry.vfstype == "none" || entry.vfstype == "auto" {
                 None
             } else {
@@ -1044,6 +1139,29 @@ mod helpers {
             let data = (!opts.fs_data.is_empty()).then_some(opts.fs_data.as_str());
             match mount_fn(&src, &norm_target, fstype, opts.mount_flags, data) {
                 Ok(()) => {
+                    if want_ro_bind {
+                        // R2-H9 (#134): VFS copies source mount RW flags on `MS_BIND`; enforce
+                        // `MS_BIND | MS_REMOUNT | MS_RDONLY` immediately and roll back on failure.
+                        let ro_flags = opts.mount_flags
+                            | abi::mount_flags::MS_BIND
+                            | abi::mount_flags::MS_REMOUNT
+                            | abi::mount_flags::MS_RDONLY;
+                        if let Err(err) = mount_fn("", &norm_target, None, ro_flags, None) {
+                            let _ = umount_fn(&norm_target);
+                            let volatile_sensitive = policy.is_some_and(|p| p.volatile_mode)
+                                && (norm_target == "/var"
+                                    || norm_target.starts_with("/var/")
+                                    || norm_target == "/etc"
+                                    || norm_target.starts_with("/etc/"));
+                            if volatile_sensitive || !opts.nofail {
+                                errors.push(format!(
+                                    "{}: read-only bind remount failed: {err}",
+                                    entry.file
+                                ));
+                            }
+                            continue;
+                        }
+                    }
                     mounted.insert(norm_target);
                 }
                 Err(err) => {
@@ -1160,13 +1278,15 @@ mod helpers {
                 )]);
             }
         };
-        let errors = apply_fstab_mounts_with_policy(
+        let errors = apply_fstab_mounts_with_policy_and_lstat(
             &fstab,
             mountinfo_text,
             only_netdev,
             Some(&policy),
             &active_mappers,
             boot_loader_exists,
+            host_lstat_is_symlink,
+            |tgt| os_posix::umount2(std::path::Path::new(tgt), abi::umount_flags::MNT_DETACH),
             mount_fn,
         );
         if errors.is_empty() {
@@ -2174,9 +2294,23 @@ mod runtime {
             only_netdev,
             || Path::new(abi::boot::BOOT_LOADER_CONF).is_file(),
             |src, tgt, fstype, flags, data| {
-                let _ = fs::create_dir_all(tgt);
+                let is_remount = (flags & abi::mount_flags::MS_REMOUNT) != 0;
+                if !is_remount {
+                    check_fstab_target_no_symlinks(tgt, &mut host_lstat_is_symlink).map_err(
+                        |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg),
+                    )?;
+                    let _ = fs::create_dir_all(tgt);
+                    check_fstab_target_no_symlinks(tgt, &mut host_lstat_is_symlink).map_err(
+                        |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg),
+                    )?;
+                }
+                let src_path = if src.is_empty() {
+                    None
+                } else {
+                    Some(std::path::Path::new(src))
+                };
                 os_posix::mount(
-                    Some(std::path::Path::new(src)),
+                    src_path,
                     std::path::Path::new(tgt),
                     fstype,
                     flags,
@@ -2993,17 +3127,33 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             }
         });
         // Skips `/`, `/tmp` (already mounted), `/mnt/manual` (noauto), `/mnt/cloud-extra` (_netdev).
+        // R2-H9 (#134): `bind,ro` immediately follows `MS_BIND` with `MS_BIND | MS_REMOUNT | MS_RDONLY`.
         assert_eq!(
             local_calls
                 .iter()
                 .map(|c| c.1.as_str())
                 .collect::<Vec<_>>(),
-            vec!["/mnt/auto", "/mnt/bind", "/mnt/broken", "/mnt/strict-fail"]
+            vec![
+                "/mnt/auto",
+                "/mnt/bind",
+                "/mnt/bind",
+                "/mnt/broken",
+                "/mnt/strict-fail"
+            ]
         );
-        // Bind mount passes fstype=None and MS_BIND | MS_RDONLY.
+        // Bind mount passes fstype=None and MS_BIND | MS_RDONLY, followed by RO remount.
         let bind_call = &local_calls[1];
         assert_eq!(bind_call.0, "/var/data");
         assert_eq!(bind_call.2, None);
+        let bind_remount = &local_calls[2];
+        assert_eq!(bind_remount.0, "");
+        assert_ne!(
+            bind_remount.3 & abi::mount_flags::MS_REMOUNT,
+            0,
+            "expected MS_REMOUNT on read-only bind follow-up"
+        );
+        assert_ne!(bind_remount.3 & abi::mount_flags::MS_BIND, 0);
+        assert_ne!(bind_remount.3 & abi::mount_flags::MS_RDONLY, 0);
         assert_ne!(bind_call.3 & abi::mount_flags::MS_BIND, 0);
         assert_ne!(bind_call.3 & abi::mount_flags::MS_RDONLY, 0);
         // `nofail` on `/mnt/broken` is tolerated; `/mnt/strict-fail` is reported.
@@ -3294,5 +3444,120 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
         )
         .unwrap();
         assert_eq!(targets, vec!["/mnt/vault", "/var"]);
+    }
+
+    #[test]
+    fn r2_h8_r2_h9_rejects_symlink_ancestors_and_spoofed_volatile_binds() {
+        let policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "aa".repeat(48),
+            initrd_sha384: Some("bb".repeat(48)),
+            default_cmdline: Some(
+                "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init".into(),
+            ),
+            expected_root_sha384: Some("cc".repeat(48)),
+            extra_sidecars: Vec::new(),
+            effective_cmdline:
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init"
+                    .into(),
+            root_target: abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+        let empty = std::collections::BTreeSet::new();
+
+        // R2-H8: `/mnt/link` is a symlink (e.g. pointing to `/usr`) -> rejected BEFORE mount even with `nofail`!
+        let mut mounted_any = false;
+        let errs = apply_fstab_mounts_with_policy_and_lstat(
+            "/dev/vd1 /mnt/link/sub cowfs rw,nofail 0 0\n",
+            "",
+            false,
+            Some(&policy),
+            &empty,
+            || false,
+            |p| Ok(Some(p == "/mnt/link")),
+            |_| Ok(()),
+            |_, _, _, _, _| {
+                mounted_any = true;
+                Ok(())
+            },
+        );
+        assert!(!mounted_any);
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("symlink"), "{errs:?}");
+
+        // R2-H9: Spoofed `tmpfs` fstype on a writable `bind` under volatile `/var` is REJECTED!
+        let mut called = Vec::new();
+        let errs_rw_bind = apply_fstab_mounts_with_policy_and_lstat(
+            "/mnt/persist /var/lib/app tmpfs bind,rw,nofail 0 0\n/mnt/persist /var/cache none bind,rw,nofail 0 0\n",
+            "",
+            false,
+            Some(&policy),
+            &empty,
+            || false,
+            |_| Ok(Some(false)),
+            |_| Ok(()),
+            |src, tgt, _, flags, _| {
+                called.push((src.to_string(), tgt.to_string(), flags));
+                Ok(())
+            },
+        );
+        assert!(called.is_empty());
+        assert_eq!(errs_rw_bind.len(), 2, "{errs_rw_bind:?}");
+
+        // R2-H9: Read-only `bind` with `none` fstype issues immediate `MS_BIND | MS_REMOUNT | MS_RDONLY`.
+        let mut ops = Vec::new();
+        let errs_ro_bind = apply_fstab_mounts_with_policy_and_lstat(
+            "/mnt/persist /var/ro-data none bind,ro 0 0\n",
+            "",
+            false,
+            Some(&policy),
+            &empty,
+            || false,
+            |_| Ok(Some(false)),
+            |_| Ok(()),
+            |src, tgt, _, flags, _| {
+                ops.push((src.to_string(), tgt.to_string(), flags));
+                Ok(())
+            },
+        );
+        assert!(errs_ro_bind.is_empty(), "{errs_ro_bind:?}");
+        assert_eq!(ops.len(), 2);
+        assert_ne!(ops[1].2 & abi::mount_flags::MS_REMOUNT, 0);
+        assert_ne!(ops[1].2 & abi::mount_flags::MS_BIND, 0);
+        assert_ne!(ops[1].2 & abi::mount_flags::MS_RDONLY, 0);
+
+        // R2-H9: If the RO bind remount fails under volatile `/var`, unmount rolls back and fails even with `nofail`!
+        let mut unmounted = Vec::new();
+        let errs_ro_fail = apply_fstab_mounts_with_policy_and_lstat(
+            "/mnt/persist /var/ro-data none bind,ro,nofail 0 0\n",
+            "",
+            false,
+            Some(&policy),
+            &empty,
+            || false,
+            |_| Ok(Some(false)),
+            |tgt| {
+                unmounted.push(tgt.to_string());
+                Ok(())
+            },
+            |_, _, _, flags, _| {
+                if (flags & abi::mount_flags::MS_REMOUNT) != 0 {
+                    Err(io::Error::new(io::ErrorKind::PermissionDenied, "EBUSY"))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(unmounted, vec!["/var/ro-data"]);
+        assert_eq!(errs_ro_fail.len(), 1, "{errs_ro_fail:?}");
     }
 }

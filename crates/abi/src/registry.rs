@@ -5,12 +5,28 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Detached mandatory v4 dual signature (`ML-DSA-87` + `SLH-DSA-SHA2-256s`, `os.oci.artifact.v4`)
+/// attached as an OCI 1.1 `application/vnd.os.signature.v4+json` referrer targeting an uploaded
+/// snapshot manifest/index (`#134` R2-B3). Private signing keys never cross the ioctl boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CowfsOciAttachSig {
+    pub subject_digest: String,
+    pub subject_media_type: String,
+    pub subject_size: u64,
+    pub signature_json: String,
+}
+
 /// Payload for `COWFS_IOC_OCI_PUSH`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CowfsOciPushReq {
     /// OCI reference (`<repo>:<tag>` or `<repo>@sha256:<hex>`).
     pub reference: String,
+    /// Optional expected volume UUID; rejected with `EINVAL` if it disagrees with the opened
+    /// block device's volume (`#134` R2-H10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
     /// Optional snapshot name (default: current committed head).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
@@ -25,6 +41,14 @@ pub struct CowfsOciPushReq {
     /// layers (Wave E H6; defaults to `false`). Always rejected on `Encrypted` volumes.
     #[serde(default)]
     pub allow_public_unencrypted: bool,
+    /// Optional expected 96-lowercase-hex cowtree Merkle root head SHA-384 (`#134` R2-H10).
+    /// Fails closed (`ESTALE`) when the pinned head differs from this expectation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_sha384: Option<String>,
+    /// When present, attaches a detached `os.oci.artifact.v4` dual signature referrer for an
+    /// already-uploaded manifest digest without re-uploading `COWP` packs (`#134` R2-B3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attach_signature: Option<CowfsOciAttachSig>,
 }
 
 /// Response for `COWFS_IOC_OCI_PUSH`.
@@ -38,6 +62,19 @@ pub struct CowfsOciPushResp {
     pub shards: u32,
     pub packs_pushed: u64,
     pub bytes_pushed: u64,
+    /// Authoritative volume UUID whose pinned head was uploaded (`#134` R2-H10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
+    /// Exact 96-lowercase-hex cowtree Merkle root head SHA-384 uploaded (`#134` R2-H10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_sha384: Option<String>,
+    /// Exact byte length of the top-level uploaded OCI manifest/index (`#134` R2-B3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_size: Option<u64>,
+    /// Standard base64-encoded exact bytes of the top-level uploaded OCI manifest/index for local
+    /// `os.oci.artifact.v4` dual signing (`#134` R2-B3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_bytes_b64: Option<String>,
 }
 
 /// Payload for `COWFS_IOC_OCI_PULL`.
