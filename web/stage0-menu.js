@@ -959,7 +959,18 @@ export function installStage0BootMenu() {
         payload.cloudVolumeId = sysroot.volume_id;
         payload.cloudTenant = sysroot.tenant;
       } else if (sysroot?.backing === 'oci') {
-        payload.cloudImageRef = sysroot.image_ref;
+        if (typeof sysroot.image_ref === 'string' && sysroot.image_ref) {
+          payload.cloudImageRef = sysroot.image_ref;
+        }
+        if (typeof sysroot.volume_id === 'string' && sysroot.volume_id) {
+          payload.cloudVolumeId = sysroot.volume_id;
+        }
+        if (typeof sysroot.tenant === 'string' && sysroot.tenant) {
+          payload.cloudTenant = sysroot.tenant;
+        }
+        if (typeof sysroot.catalog_id === 'string' && sysroot.catalog_id) {
+          payload.cloudCatalogId = sysroot.catalog_id;
+        }
       }
       const res = await kernelPort().request('stage0_boot', payload);
       if (res?.stage === 'stage0_menu') {

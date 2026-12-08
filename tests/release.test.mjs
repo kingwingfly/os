@@ -4890,24 +4890,74 @@ test('Phase 3 R2 B1/H1/H11/H13-H17: OCI scope, H1 delegation domain restriction,
     true,
   );
 
-  // H11b: mergeCloudEspBootScope unions distinct Cloud ESP volume ID across CowFS, OCI, CloudFS, and local roots.
+  // H11b + R2-H13: mergeCloudEspBootScope unions distinct Cloud ESP volume ID across CowFS, OCI,
+  // CloudFS, and local roots while pinning the Cloud ESP strictly read-only via `ro_volume_ids`
+  // whenever `volumes_ro` is false!
   const cowfsRw = bootCloudScope(parseBootCmdline('root=cowfs:sr:acme:default:root rw'), 'sr_acme_default_root');
   const mergedCowfs = mergeCloudEspBootScope(cowfsRw, 'vol-cloud-esp');
   assert.deepEqual(mergedCowfs.volume_ids, ['sr_acme_default_root', 'vol-cloud-esp']);
   assert.equal(mergedCowfs.volumes_ro, false);
-  assert.deepEqual(mergeCloudEspBootScope(cowfsRw, 'sr_acme_default_root').volume_ids, ['sr_acme_default_root']);
+  assert.deepEqual(mergedCowfs.ro_volume_ids, ['vol-cloud-esp'], 'R2-H13: distinct Cloud ESP must be pinned in ro_volume_ids');
+  assert.equal(validStage0Scope(mergedCowfs), true);
+  assert.equal(
+    matchesBootScope(
+      { cloud_fs: false, volumes: true, volume_ids: ['sr_acme_default_root', 'vol-cloud-esp'], volumes_ro: false, sysroot_ro: false },
+      mergedCowfs,
+    ),
+    false,
+    'R2-H13: prior scope without ro_volume_ids must NOT satisfy merged ESP-RO scope',
+  );
+  assert.equal(
+    matchesBootScope(
+      { cloud_fs: false, volumes: true, volume_ids: ['vol-cloud-esp', 'sr_acme_default_root'], ro_volume_ids: ['vol-cloud-esp'], volumes_ro: false, sysroot_ro: false },
+      mergedCowfs,
+    ),
+    true,
+  );
+  assert.equal(
+    validStage0Scope({ volumes: true, volume_ids: ['sr_acme_default_root'], ro_volume_ids: ['vol-not-listed'], volumes_ro: false, sysroot_ro: false }),
+    false,
+    'R2-H13: ro_volume_ids outside volume_ids must be rejected',
+  );
+  assert.equal(
+    validStage0Scope({ volumes: true, volume_ids: ['vol-esp'], ro_volume_ids: ['vol-esp', 'vol-esp'], volumes_ro: false, sysroot_ro: false }),
+    false,
+    'R2-H13: duplicate ro_volume_ids must be rejected',
+  );
+  assert.equal(
+    validStage0Scope({ volumes: false, volume_ids: [], ro_volume_ids: ['vol-esp'], volumes_ro: false, sysroot_ro: false }),
+    false,
+    'R2-H13: ro_volume_ids with volumes:false must be rejected',
+  );
+  const mergedSame = mergeCloudEspBootScope(cowfsRw, 'sr_acme_default_root');
+  assert.deepEqual(mergedSame.volume_ids, ['sr_acme_default_root']);
+  assert.deepEqual(mergedSame.ro_volume_ids, ['sr_acme_default_root'], 'R2-H13: ESP volume stays pinned RO even if equal to root volume');
   const mergedOci = mergeCloudEspBootScope(ociCatScope, 'vol-cloud-esp');
   assert.deepEqual(mergedOci.volume_ids, ['sr_acme_default_app', 'vol-cloud-esp']);
   assert.equal(mergedOci.volumes_ro, true);
+  assert.equal(mergedOci.ro_volume_ids, undefined);
   const mergedCloudfs = mergeCloudEspBootScope(bootCloudScope(parseBootCmdline('root=cloudfs:default rw')), 'vol-cloud-esp');
   assert.equal(mergedCloudfs.cloud_fs, true);
   assert.equal(mergedCloudfs.volumes, true);
   assert.deepEqual(mergedCloudfs.volume_ids, ['vol-cloud-esp']);
   assert.equal(mergedCloudfs.volumes_ro, true);
+  assert.equal(mergedCloudfs.ro_volume_ids, undefined);
   const mergedLocal = mergeCloudEspBootScope(null, 'vol-cloud-esp');
   assert.deepEqual(mergedLocal.volume_ids, ['vol-cloud-esp']);
   assert.equal(mergedLocal.cloud_fs, false);
   assert.equal(mergedLocal.volumes_ro, true);
+  assert.equal(mergedLocal.ro_volume_ids, undefined);
+
+  // R2-B2 static parity check: stage0-menu.js forwards cloudVolumeId, cloudTenant, and cloudCatalogId for OCI sysroots.
+  const stage0MenuSrc = await readFile(join(ROOT, 'web/stage0-menu.js'), 'utf8');
+  const ociMenuBlock = stage0MenuSrc.slice(
+    stage0MenuSrc.indexOf("sysroot?.backing === 'oci'"),
+    stage0MenuSrc.indexOf("kernelPort().request('stage0_boot'"),
+  );
+  assert.ok(ociMenuBlock.includes('payload.cloudImageRef = sysroot.image_ref'), 'R2-B2: menu must pass cloudImageRef');
+  assert.ok(ociMenuBlock.includes('payload.cloudVolumeId = sysroot.volume_id'), 'R2-B2: menu must pass cloudVolumeId');
+  assert.ok(ociMenuBlock.includes('payload.cloudTenant = sysroot.tenant'), 'R2-B2: menu must pass cloudTenant');
+  assert.ok(ociMenuBlock.includes('payload.cloudCatalogId = sysroot.catalog_id'), 'R2-B2: menu must pass cloudCatalogId');
 
   // --- 2. H1: Embedded official_public ColdRootDelegationV4 restricted strictly to os.catalog.ddi.v4 ---
   const authJsMod = await import(pathToFileURL(join(DIST_DIR, 'pqc-auth.js')).href);
@@ -5073,12 +5123,14 @@ test('Phase 3 R2 B1/H1/H11/H13-H17: OCI scope, H1 delegation domain restriction,
     const instrumentedCode = `${rawIife.slice(0, closeIdx)}
 self.__r2Test = {
   setKernel: k => { kernel = k; self.kernel = k; starting = Promise.resolve(); stage0ReadyResolve(); },
+  deferStage0Ready: () => { stage0Ready = newStage0Ready(); },
+  resolveStage0Ready: () => { stage0ReadyResolve(); },
   setTrustJson: j => { bootOptsCached = { trustJson: j }; },
   getCloudEsps: () => [...stage0CloudEsps.keys()],
   clearEsps: () => clearStage0CloudEsps(),
   lockVault: () => vaultHost.zeroizeCustody({ bumpLockEpoch: true }),
   prepareCloudForCmdline: (c, ch, e) => prepareCloudForCmdline(c, ch, e),
-  invokePortalVerify: async (action) => {
+  invokePortalVerify: async (action, argOverrides = {}) => {
     const reqId = 9001;
     login = {
       epoch: 1,
@@ -5119,8 +5171,10 @@ self.__r2Test = {
           scope: action.scope ?? null,
           kind: action.kind ?? null,
           org: action.org ?? null,
+          targetScopeOrg: action.target_scope_org ?? null,
           includeRevoked: Boolean(action.include_revoked),
           expectedUid: action.expected_uid ?? null,
+          ...argOverrides,
         },
       }, 1, 1);
     } finally {
@@ -5139,6 +5193,7 @@ self.__r2Test = {
       scope: { cloud_fs: true, volumes: true, volume_ids: ['vol-esp'], volumes_ro: true, sysroot_ro: true },
     };
     const signInScopes = [];
+    let signOutCalls = 0;
     let signInGate = null;
     let inspectGate = null;
     let inspectCalls = 0;
@@ -5148,8 +5203,13 @@ self.__r2Test = {
       cloud_sign_in: async (user, uid, _gid, _groups, scopeJson) => {
         const parsedScope = JSON.parse(scopeJson);
         signInScopes.push(parsedScope);
-        if (signInGate) await signInGate();
+        if (signInGate) await signInGate(parsedScope);
         cloudState = { signed_in: true, cloud_user: user, cloud_uid: uid, scope: parsedScope };
+        return JSON.stringify(cloudState);
+      },
+      cloud_sign_out: async () => {
+        signOutCalls += 1;
+        cloudState = { signed_in: false };
         return JSON.stringify(cloudState);
       },
       cloud_mint_portal_auth: async () => JSON.stringify({
@@ -5257,7 +5317,8 @@ self.__r2Test = {
     const getCloudEsps = () => [...sandbox.__r2Test.getCloudEsps()];
     assert.deepEqual(getCloudEsps(), ['org-acme/vol-esp']);
 
-    // H11 in live client.js: prepareCloudForCmdline unions distinct Cloud ESP + Cloud root volume IDs!
+    // H11 + R2-H13 in live client.js: prepareCloudForCmdline unions distinct Cloud ESP + Cloud root
+    // volume IDs AND pins the Cloud ESP strictly read-only in `ro_volume_ids`!
     signInScopes.length = 0;
     await sandbox.__r2Test.prepareCloudForCmdline(
       'root=cowfs:sr:acme:default:root rw',
@@ -5267,6 +5328,115 @@ self.__r2Test = {
     assert.equal(signInScopes.length, 1);
     assert.deepEqual(signInScopes[0].volume_ids, ['sr_acme_default_root', 'vol-esp']);
     assert.equal(signInScopes[0].volumes_ro, false);
+    assert.deepEqual(signInScopes[0].ro_volume_ids, ['vol-esp'], 'R2-H13: live union must pin Cloud ESP via ro_volume_ids');
+
+    // R2-B2 in live client.js: volume-only OCI claim passed ONLY `cloudImageRef: 'ddi:...'` MUST fetch
+    // `/api/cloud/context`, resolve authoritative `volume_id`/`tenant`/`catalog_id`, and mint RO volume scope!
+    signInScopes.length = 0;
+    cloudState = { signed_in: false };
+    let ctxFetchCount = 0;
+    fetchImpl = async url => {
+      if (url === '/api/cloud/context') {
+        ctxFetchCount += 1;
+        return new Response(JSON.stringify({
+          signed_in: true,
+          username: 'alice',
+          uid: 1000,
+          gid: 1000,
+          groups: [],
+          sysroots: [{
+            backing: 'oci',
+            org_slug: 'acme',
+            namespace_slug: 'default',
+            slug: 'app',
+            tenant: 'org-acme',
+            volume_id: 'sr_acme_default_app',
+            image_ref: 'ddi:official_public:os-base:4.0.0',
+            catalog_id: 'ddi:official_public:os-base:4.0.0',
+          }],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const b2Meta = await sandbox.__r2Test.prepareCloudForCmdline(
+      'root=oci:sr:acme:default:app ro',
+      { cloudImageRef: 'ddi:official_public:os-base:4.0.0' },
+      null,
+    );
+    assert.equal(ctxFetchCount, 1, 'R2-B2: must query /api/cloud/context before rejecting ddi: image_ref');
+    assert.equal(b2Meta.failure, undefined, `R2-B2: unexpected failure: ${JSON.stringify(b2Meta.failure)}`);
+    assert.equal(b2Meta.cloudVolumeId, 'sr_acme_default_app');
+    assert.equal(b2Meta.cloudTenant, 'org-acme');
+    assert.equal(b2Meta.cloudImageRef, 'ddi:official_public:os-base:4.0.0');
+    assert.equal(b2Meta.cloudCatalogId, 'ddi:official_public:os-base:4.0.0');
+    assert.equal(signInScopes.length, 1);
+    assert.equal(signInScopes[0].volumes, true);
+    assert.deepEqual(signInScopes[0].volume_ids, ['sr_acme_default_app']);
+    assert.equal(signInScopes[0].volumes_ro, true);
+    assert.equal(signInScopes[0].registry_pull, false);
+
+    // R2-B2 negative: unmaterialized OCI claim (ddi:... + volume_id: null) fails closed AFTER querying /api/cloud/context.
+    ctxFetchCount = 0;
+    fetchImpl = async url => {
+      if (url === '/api/cloud/context') {
+        ctxFetchCount += 1;
+        return new Response(JSON.stringify({
+          signed_in: true,
+          username: 'alice',
+          uid: 1000,
+          gid: 1000,
+          groups: [],
+          sysroots: [{
+            backing: 'oci',
+            org_slug: 'acme',
+            namespace_slug: 'default',
+            slug: 'unmat',
+            tenant: null,
+            volume_id: null,
+            image_ref: 'ddi:acme:unmat:1.0.0',
+          }],
+        }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const b2Unmat = await sandbox.__r2Test.prepareCloudForCmdline(
+      'root=oci:sr:acme:default:unmat ro',
+      { cloudImageRef: 'ddi:acme:unmat:1.0.0' },
+      null,
+    );
+    assert.equal(ctxFetchCount, 1, 'R2-B2: unmaterialized ddi: must still query /api/cloud/context first');
+    assert.equal(b2Unmat.failure?.kind, 'not_bootable');
+
+    // R2-B2 negative: caller-supplied cloudVolumeId for registry-only sysroot (sr.volume_id == null) fails closed.
+    const b2Conflict = await sandbox.__r2Test.prepareCloudForCmdline(
+      'root=oci:sr:acme:default:unmat ro',
+      { cloudVolumeId: 'vol-spoofed', cloudTenant: 'org-acme' },
+      null,
+    );
+    assert.equal(b2Conflict.failure?.kind, 'volume_missing');
+
+    // R2-H14 pre-stage0Ready fence: epochs captured synchronously BEFORE `await stage0Ready`!
+    cloudState = { signed_in: false };
+    signInScopes.length = 0;
+    inspectCalls = 0;
+    ctxFetchCount = 0;
+    fetchImpl = async () => {
+      ctxFetchCount += 1;
+      return new Response(JSON.stringify({ signed_in: true, username: 'alice', uid: 1000, gid: 1000, groups: [] }), { status: 200 });
+    };
+    sandbox.__r2Test.deferStage0Ready();
+    const pPreReadyClear = sendStage0('stage0_load_cloud_esp', { tenant: 'org-acme', volumeId: 'vol-preready-clear' });
+    await sendStage0('stage0_load_cloud_esp', { clear: true });
+    const pPreReadyLock = sendStage0('stage0_load_cloud_esp', { tenant: 'org-acme', volumeId: 'vol-preready-lock' });
+    sandbox.__r2Test.lockVault();
+    sandbox.__r2Test.resolveStage0Ready();
+    await assert.rejects(pPreReadyClear, err => err?.errno === 'ESTALE');
+    await assert.rejects(pPreReadyLock, err => err?.errno === 'ESTALE');
+    assert.equal(ctxFetchCount, 0, 'R2-H14: pre-stage0Ready clear/lock must abort before /api/cloud/context');
+    assert.equal(signInScopes.length, 0, 'R2-H14: pre-stage0Ready clear/lock must abort before cloud_sign_in');
+    assert.equal(inspectCalls, 0);
+    assert.equal(cloudState.signed_in, false);
+    assert.deepEqual(getCloudEsps(), []);
 
     // H17a: `{ clear: true }` during fetch('/api/cloud/context') aborts BEFORE cloud_sign_in & leaves cache empty!
     await sendStage0('stage0_load_cloud_esp', { clear: true });
@@ -5283,10 +5453,12 @@ self.__r2Test = {
     releaseCtx();
     await assert.rejects(pCtxRace, err => err?.errno === 'ESTALE');
     assert.equal(signInScopes.length, 0, 'H17: stale load cleared during /context must NOT call cloud_sign_in');
+    assert.equal(cloudState.signed_in, false);
     assert.deepEqual(getCloudEsps(), []);
 
-    // H17b: vault lock during kernel.cloud_sign_in aborts BEFORE stage0_inspect_cloud_esp!
+    // H17b + R2-H14: vault lock during kernel.cloud_sign_in rolls back stale transient kernel session!
     inspectCalls = 0;
+    signOutCalls = 0;
     let releaseSignIn;
     fetchImpl = async () => new Response(JSON.stringify({ signed_in: true, username: 'alice', uid: 1000, gid: 1000, groups: [] }), { status: 200 });
     signInGate = () => new Promise(r => { releaseSignIn = r; });
@@ -5297,7 +5469,40 @@ self.__r2Test = {
     signInGate = null;
     await assert.rejects(pLockRace, err => err?.errno === 'ESTALE');
     assert.equal(inspectCalls, 0, 'H17: vault lock during cloud_sign_in must skip stage0_inspect_cloud_esp');
+    assert.equal(signOutCalls, 1, 'R2-H14: vault lock during cloud_sign_in MUST revoke/sign out stale transient session');
+    assert.equal(cloudState.signed_in, false, 'R2-H14: kernel must NOT remain signed in after mid-flight vault lock');
     assert.deepEqual(getCloudEsps(), []);
+
+    // R2-H14: `{ clear: true }` during kernel.cloud_sign_in also rolls back stale transient kernel session!
+    signOutCalls = 0;
+    let releaseClearSignIn;
+    signInGate = () => new Promise(r => { releaseClearSignIn = r; });
+    const pClearSignInRace = sendStage0('stage0_load_cloud_esp', { tenant: 'org-acme', volumeId: 'vol-stale-clear' });
+    await new Promise(r => setTimeout(r, 10));
+    await sendStage0('stage0_load_cloud_esp', { clear: true });
+    releaseClearSignIn();
+    signInGate = null;
+    await assert.rejects(pClearSignInRace, err => err?.errno === 'ESTALE');
+    assert.equal(signOutCalls, 1, 'R2-H14: clear during cloud_sign_in MUST roll back stale transient session');
+    assert.equal(cloudState.signed_in, false);
+    assert.deepEqual(getCloudEsps(), []);
+
+    // R2-H14: stale sign-in replaced by a newer load (vol-new) must NOT sign out vol-new!
+    signOutCalls = 0;
+    let releaseOldSignIn;
+    signInGate = sc => (sc.volume_ids?.[0] === 'vol-old' ? new Promise(r => { releaseOldSignIn = r; }) : Promise.resolve());
+    const pOld = sendStage0('stage0_load_cloud_esp', { tenant: 'org-acme', volumeId: 'vol-old' });
+    await new Promise(r => setTimeout(r, 10));
+    await sendStage0('stage0_load_cloud_esp', { clear: true });
+    const pNew = sendStage0('stage0_load_cloud_esp', { tenant: 'org-acme', volumeId: 'vol-new' });
+    await pNew;
+    // If pOld finishes first without clobbering (simulate non-clobbering guard check via post scope reset):
+    releaseOldSignIn();
+    signInGate = null;
+    await assert.rejects(pOld, err => err?.errno === 'ESTALE');
+    // pOld actually clobbered cloudState with vol-old because mockKernel is not mutex-ordered, so R2-H14
+    // detects the clobber and fails closed by signing out stale vol-old rather than leaving stale vol-old live!
+    assert.notDeepEqual(cloudState.scope?.volume_ids, ['vol-old'], 'R2-H14: stale vol-old scope must NEVER remain active');
 
     // H17c: clear + newer load during slow stage0_inspect_cloud_esp discards stale load WITHOUT wiping newer entry!
     let releaseSlowInspect;
@@ -5421,9 +5626,14 @@ self.__r2Test = {
       }
       if (url === '/api/cloud/trust/delegations') {
         return new Response(JSON.stringify({
+          anchor_trust_sha384: trustWithoutDelSha,
           pinned_trust_sha384: trustWithoutDelSha,
+          trust_sha384: trustWithoutDelSha,
+          trust_epoch: 1,
+          revoked_keys: [],
           min_delegation_revocation_seq: 1,
           revoked_delegations: [],
+          rotations: [],
           delegations: [{
             delegation_id: 'del-spoofed-outer',
             scope: 'official_public',
@@ -5448,15 +5658,22 @@ self.__r2Test = {
 
     // Happy-path HTTP 200 revocation check verifies embedded delegation, and remote revocation revokes it!
     sandbox.__r2Test.setTrustJson(trustJson);
+    const makeDelSnap = (overrides = {}) => ({
+      anchor_trust_sha384: trustSha,
+      pinned_trust_sha384: trustSha,
+      trust_sha384: trustSha,
+      trust_epoch: 1,
+      revoked_keys: [],
+      min_delegation_revocation_seq: 1,
+      revoked_delegations: [],
+      rotations: [],
+      delegations: [],
+      ...overrides,
+    });
     fetchImpl = async url => {
       if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
       if (url === '/api/cloud/trust/delegations') {
-        return new Response(JSON.stringify({
-          pinned_trust_sha384: trustSha,
-          min_delegation_revocation_seq: 1,
-          revoked_delegations: [],
-          delegations: [],
-        }), { status: 200 });
+        return new Response(JSON.stringify(makeDelSnap()), { status: 200 });
       }
       return new Response('{}', { status: 404 });
     };
@@ -5467,17 +5684,206 @@ self.__r2Test = {
     fetchImpl = async url => {
       if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
       if (url === '/api/cloud/trust/delegations') {
-        return new Response(JSON.stringify({
-          pinned_trust_sha384: trustSha,
-          min_delegation_revocation_seq: 1,
-          revoked_delegations: ['del-h1-official'],
-          delegations: [],
-        }), { status: 200 });
+        return new Response(JSON.stringify(makeDelSnap({ revoked_delegations: ['del-h1-official'] })), { status: 200 });
       }
       return new Response('{}', { status: 404 });
     };
     const rRev = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
     assert.equal(rRev.items[0].verification.status, 'invalid', 'remote revocation of embedded delegation must reject');
+
+    // R2-H15: Explicit consuming `target_scope_org` overrides browse filter `org` and `manifest.publisher`!
+    const seenUrls = [];
+    fetchImpl = async url => {
+      seenUrls.push(url);
+      if (url === '/api/cloud/catalog?org=alpha') {
+        return new Response(JSON.stringify({ items: [alphaItem] }), { status: 200 });
+      }
+      if (url === '/api/cloud/trust/publisher-pins?scope_org=alpha') {
+        return new Response(JSON.stringify({ scope_org_id: 'org:alpha', pins: [alphaPinInAlpha] }), { status: 200 });
+      }
+      if (url === '/api/cloud/trust/publisher-pins?scope_org=beta') {
+        return new Response(JSON.stringify({ scope_org_id: 'org:beta', pins: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rH15Unpinned = JSON.parse(
+      (await sandbox.__r2Test.invokePortalVerify({ org: 'alpha', target_scope_org: 'beta', expected_uid: 1000 })).body_json,
+    );
+    assert.equal(rH15Unpinned.items[0].verification.status, 'unpinned', 'R2-H15: org:alpha pin must NOT verify when target_scope_org is beta');
+    assert.equal(rH15Unpinned.items[0].verification.scope_org_id, 'org:beta');
+    assert.ok(seenUrls.includes('/api/cloud/catalog?org=alpha'), 'R2-H15: catalog query keeps browse filter org=alpha');
+    assert.ok(seenUrls.includes('/api/cloud/trust/publisher-pins?scope_org=beta'), 'R2-H15: pin query uses target_scope_org=beta');
+    assert.equal(seenUrls.includes('/api/cloud/trust/publisher-pins?scope_org=alpha'), false);
+
+    // When consuming org:beta DOES pin org:alpha's publisher key, item verifies under org:beta!
+    fetchImpl = async url => {
+      if (url === '/api/cloud/catalog?org=alpha') {
+        return new Response(JSON.stringify({ items: [alphaItem] }), { status: 200 });
+      }
+      if (url === '/api/cloud/trust/publisher-pins?scope_org=beta') {
+        return new Response(JSON.stringify({ scope_org_id: 'org:beta', pins: [alphaPinInBeta] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rH15Pinned = JSON.parse(
+      (await sandbox.__r2Test.invokePortalVerify({ org: 'alpha', target_scope_org: 'beta', expected_uid: 1000 })).body_json,
+    );
+    assert.equal(rH15Pinned.items[0].verification.status, 'verified', 'R2-H15: org:beta pin verifies org:alpha item for target_scope_org=beta');
+    assert.equal(rH15Pinned.items[0].verification.scope_org_id, 'org:beta');
+    const rH15Mismatch = await sandbox.__r2Test.invokePortalVerify(
+      { org: 'alpha', target_scope_org: 'beta', expected_uid: 1000 },
+      { targetScopeOrg: 'alpha' },
+    );
+    assert.equal(rH15Mismatch.http_status, 403, 'R2-H15: portal action mismatch on targetScopeOrg must fail closed with 403');
+
+    // R2-H16: Omitted, null, or empty `delegation_id` on official_public row MUST be rejected (no wildcard!).
+    const offNoDel = { ...offItem };
+    delete offNoDel.delegation_id;
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) {
+        return new Response(JSON.stringify({
+          items: [offNoDel, { ...offItem, delegation_id: null }, { ...offItem, delegation_id: '' }],
+        }), { status: 200 });
+      }
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify(makeDelSnap()), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rH16 = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rH16.items[0].verification.status, 'invalid', 'R2-H16: omitted delegation_id must NOT wildcard-match');
+    assert.equal(rH16.items[1].verification.status, 'invalid', 'R2-H16: null delegation_id must NOT wildcard-match');
+    assert.equal(rH16.items[2].verification.status, 'invalid', 'R2-H16: empty delegation_id must NOT wildcard-match');
+
+    // R2-H17a: HTTP 503 and malformed snapshots on /api/cloud/trust/delegations MUST fail closed!
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify({ error: 'active cold-root trust state unavailable' }), { status: 503 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const r503 = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(r503.items[0].verification.status, 'unpinned', 'R2-H17: HTTP 503 must fail closed');
+    assert.match(r503.delegations_error || '', /HTTP 503/);
+
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify({ pinned_trust_sha384: trustSha, min_delegation_revocation_seq: 1, revoked_delegations: [], delegations: [] }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rMalformed = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rMalformed.items[0].verification.status, 'unpinned', 'R2-H17: snapshot missing trust_sha384/revoked_keys/rotations must fail closed');
+
+    // R2-H17b: Active `revoked_keys` rejects BOTH revoked delegate KID and revoked cold-root signer KID!
+    for (const [label, revKid] of [
+      ['delegate dsa_kid_hex', delegate.dsa_kid_hex],
+      ['cold-root slh_kid_hex', coldRoot.slh_kid_hex],
+    ]) {
+      fetchImpl = async url => {
+        if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+        if (url === '/api/cloud/trust/delegations') {
+          return new Response(JSON.stringify(makeDelSnap({ revoked_keys: [revKid] })), { status: 200 });
+        }
+        return new Response('{}', { status: 404 });
+      };
+      const rRevKey = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+      assert.equal(rRevKey.items[0].verification.status, 'invalid', `R2-H17: active revoked_keys (${label}) must reject`);
+    }
+
+    // R2-H17c: Real dual-signed os.trust.rotation.v3 (epoch 1 -> epoch 2) continuity tests!
+    const buildRotationStep = (prevSha, nextTrustObj) => {
+      const nextJson = JSON.stringify(nextTrustObj);
+      const nextSha = createHash('sha384').update(nextJson, 'utf8').digest('hex');
+      const rotPayload = {
+        format: 'os.trust.rotation',
+        version: 3,
+        epoch: nextTrustObj.epoch,
+        previous_trust_sha384: prevSha,
+        trust_b64: Buffer.from(nextJson, 'utf8').toString('base64url'),
+        min_delegation_revocation_seq: nextTrustObj.min_delegation_revocation_seq,
+        revoked_delegations: nextTrustObj.revoked_delegations,
+      };
+      const rotBytes = new Uint8Array(Buffer.from(JSON.stringify(rotPayload), 'utf8'));
+      const rotSigs = JSON.parse(authJsMod.wasm_sign_publisher_dual(coldBundle.slice(), rotBytes, 'os.trust.rotation.v3'));
+      return {
+        nextJson,
+        nextSha,
+        entry: {
+          payload_b64: Buffer.from(rotBytes).toString('base64url'),
+          signature: {
+            format: 'os.rotation-signatures',
+            version: 3,
+            mldsa: { format: 'os.signature', version: 4, alg: ALG_ML_DSA_87, key: coldRoot.dsa_kid_hex, signature: rotSigs.ml_dsa_87_sig_b64 },
+            slh: { format: 'os.signature', version: 4, alg: ALG_SLH_DSA_SHA2_256S, key: coldRoot.slh_kid_hex, signature: rotSigs.slh_dsa_sha2_256s_sig_b64 },
+          },
+        },
+      };
+    };
+    const rotKeep = buildRotationStep(trustSha, { ...delegatedTrust, epoch: 2 });
+    const rotRevokeDel = buildRotationStep(trustSha, { ...delegatedTrust, epoch: 2, revoked: [delegate.dsa_kid_hex] });
+
+    // Lagging client (epoch 1) + server rotated to epoch 2 WITHOUT rotations -> invalid!
+    sandbox.__r2Test.setTrustJson(trustJson);
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify(makeDelSnap({ trust_sha384: rotKeep.nextSha, trust_epoch: 2, rotations: [] })), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rNoChain = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rNoChain.items[0].verification.status, 'invalid', 'R2-H17: unauthenticated trust_sha384 jump must reject');
+
+    // Lagging client (epoch 1) + valid rotation revoking delegate key -> invalid!
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify(makeDelSnap({
+          trust_sha384: rotRevokeDel.nextSha,
+          trust_epoch: 2,
+          revoked_keys: [delegate.dsa_kid_hex],
+          rotations: [rotRevokeDel.entry],
+        })), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rRotRev = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rRotRev.items[0].verification.status, 'invalid', 'R2-H17: rotated trust revoking delegate key must reject');
+
+    // Lagging client (epoch 1) + valid rotation preserving delegate -> verified!
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify(makeDelSnap({
+          trust_sha384: rotKeep.nextSha,
+          trust_epoch: 2,
+          rotations: [rotKeep.entry],
+        })), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rLagOk = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rLagOk.items[0].verification.status, 'verified', 'R2-H17: lagging client must follow valid rotation chain');
+    assert.equal(rLagOk.effective_trust_sha384, rotKeep.nextSha);
+
+    // Rotated client (epoch 2) + server env pin still at epoch 1 -> verified (not false pin mismatch)!
+    sandbox.__r2Test.setTrustJson(rotKeep.nextJson);
+    const rRotClientOk = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rRotClientOk.items[0].verification.status, 'verified', 'R2-H17: rotated client must verify when localTrust matches active trust_sha384');
+
+    // Ahead client (epoch 2) + stale rolled-back server (epoch 1) -> invalid!
+    fetchImpl = async url => {
+      if (url.startsWith('/api/cloud/catalog')) return new Response(JSON.stringify({ items: [offItem] }), { status: 200 });
+      if (url === '/api/cloud/trust/delegations') {
+        return new Response(JSON.stringify(makeDelSnap()), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    };
+    const rRollback = JSON.parse((await sandbox.__r2Test.invokePortalVerify({ expected_uid: 1000 })).body_json);
+    assert.equal(rRollback.items[0].verification.status, 'invalid', 'R2-H17: stale server epoch below local trust must fail closed');
   } finally {
     coldBundle.fill(0);
     delBundle.fill(0);

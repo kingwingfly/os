@@ -1288,6 +1288,7 @@ export function installDesktopCompatBridge({
             scope: action.scope ?? null,
             kind: action.kind ?? null,
             org: action.org ?? null,
+            targetScopeOrg: action.target_scope_org ?? null,
             includeRevoked: Boolean(action.include_revoked),
             expectedUid,
           });

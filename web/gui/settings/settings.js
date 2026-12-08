@@ -151,6 +151,7 @@
   let catalogScopeFilter = ''; // '' | 'official_public' | 'private' | 'org'
   let catalogKindFilter = ''; // '' | 'rootfs' | 'boot' | 'sysext' | 'confext' | 'home'
   let catalogOrgFilter = '';
+  let catalogTargetOrg = '';
   let catalogIncludeRevoked = false;
   let catalogItems = [];
   let catalogLoaded = false;
@@ -186,6 +187,7 @@
     catalogScopeFilter = '';
     catalogKindFilter = '';
     catalogOrgFilter = '';
+    catalogTargetOrg = '';
     catalogIncludeRevoked = false;
     catalogItems = [];
     catalogLoaded = false;
@@ -414,7 +416,7 @@
     });
   }
 
-  function verifyCatalogCall({ scope = '', kind = '', org = '', include_revoked = false } = {}) {
+  function verifyCatalogCall({ scope = '', kind = '', org = '', target_scope_org = '', include_revoked = false } = {}) {
     return new Promise((resolve, reject) => {
       const req_id = ++cloudApiReqSeq;
       const timer = setTimeout(() => {
@@ -425,14 +427,16 @@
         resolve: resp => { clearTimeout(timer); resolve(resp); },
         reject: err => { clearTimeout(timer); reject(err); },
       });
-      send({
+      const msg = {
         t: 'verify_catalog',
         req_id,
         scope: scope || null,
         kind: kind || null,
         org: org || null,
         include_revoked: Boolean(include_revoked),
-      });
+      };
+      if (target_scope_org) msg.target_scope_org = target_scope_org;
+      send(msg);
     });
   }
 
@@ -1300,6 +1304,49 @@
       && /^[a-f0-9]{96}$/.test(String(item.root_digest_sha384 || ''));
   }
 
+  // Phase 3 R3 H11: Match Worker `parse_digest_pinned_oci_ref` (`[oci:]<repo>@sha256:<64hex>`).
+  // Rejects tag-only OCI refs, uppercase digests, `..`, backslashes, and bare `ddi:` identifiers.
+  function isDigestPinnedOciRef(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    const noPrefix = trimmed.startsWith('oci:') ? trimmed.slice(4).trim() : trimmed;
+    if (!noPrefix || noPrefix.length > 256 || noPrefix.startsWith('ddi:') || noPrefix.includes('..')) {
+      return false;
+    }
+    if (!/^[\x21-\x7e]+$/.test(noPrefix) || noPrefix.includes('\\')) return false;
+    const idx = noPrefix.lastIndexOf('@sha256:');
+    if (idx <= 0) return false;
+    const repoPart = noPrefix.slice(0, idx);
+    const digestHex = noPrefix.slice(idx + 8);
+    if (!/^[0-9a-f]{64}$/.test(digestHex)) return false;
+    if (repoPart.includes('@') || repoPart.includes(':')) return false;
+    return repoPart.split('/').every(
+      seg => seg.length >= 1 && seg.length <= 128 && /^[a-z0-9](?:[a-z0-9._-]*[a-z0-9])?$/.test(seg),
+    );
+  }
+
+  function validateCatalogPublishBacking({ tenant = null, volume_id = null, oci_ref = null } = {}) {
+    const cleanTenant = typeof tenant === 'string' ? tenant.trim() : '';
+    const cleanVol = typeof volume_id === 'string' ? volume_id.trim() : '';
+    const cleanOci = typeof oci_ref === 'string' ? oci_ref.trim() : '';
+    if (Boolean(cleanTenant) !== Boolean(cleanVol)) {
+      return { ok: false, error: 'Specify both tenant and volume ID, or leave both blank (never volume_id without tenant).' };
+    }
+    if (cleanTenant && !/^[a-z0-9-]{1,64}$/.test(cleanTenant)) {
+      return { ok: false, error: 'Invalid tenant format (expected 1-64 lowercase alphanumeric or hyphen characters).' };
+    }
+    if (cleanVol && (!/^[A-Za-z0-9._-]{1,128}$/.test(cleanVol) || cleanVol === '.' || cleanVol === '..')) {
+      return { ok: false, error: 'Invalid volume ID format.' };
+    }
+    if (!cleanVol && !cleanOci) {
+      return { ok: false, error: 'Specify a materialized backing target (paired tenant + volume ID, or a digest-pinned <repo>@sha256:<64hex> OCI ref) before publishing.' };
+    }
+    if (cleanOci && !isDigestPinnedOciRef(cleanOci)) {
+      return { ok: false, error: 'OCI ref must be digest-pinned as <repo>@sha256:<64 lowercase hex> (tag-only references are rejected).' };
+    }
+    return { ok: true };
+  }
+
   async function handleCatalogTarSelected(file) {
     const statusEl = root.querySelector('[data-catalog-tar-status]');
     const slugInp = root.querySelector('[data-catalog-pub-slug]');
@@ -1387,6 +1434,7 @@
         scope: catalogScopeFilter,
         kind: catalogKindFilter,
         org: catalogOrgFilter,
+        target_scope_org: catalogTargetOrg,
         include_revoked: catalogIncludeRevoked,
       });
       if (catalogLoadSeq !== reqSeq || !state?.cloud?.signed_in || currentCloudAccountKey() !== reqAcctKey) {
@@ -1394,10 +1442,18 @@
       }
       if (resp.status >= 200 && resp.status < 300) {
         catalogItems = Array.isArray(resp.body?.items) ? resp.body.items : [];
+        if (activeClaimItemId && !isActionableVerifiedCatalogItem(catalogItems.find(it => it.id === activeClaimItemId))) {
+          activeClaimItemId = null;
+        }
         catalogMeta = {
           pins_count: Number(resp.body?.pins_count || 0),
+          target_scope_org: resp.body?.target_scope_org || catalogTargetOrg || null,
+          trust_scope_org_id: resp.body?.trust_scope_org_id || null,
           local_trust_sha384: resp.body?.local_trust_sha384 || null,
+          effective_trust_sha384: resp.body?.effective_trust_sha384 || null,
           pinned_trust_sha384: resp.body?.pinned_trust_sha384 || null,
+          trust_sha384: resp.body?.trust_sha384 || null,
+          trust_epoch: resp.body?.trust_epoch ?? null,
           min_delegation_revocation_seq: resp.body?.min_delegation_revocation_seq ?? null,
           delegations_error: resp.body?.delegations_error || null,
         };
@@ -1578,6 +1634,10 @@
     if (digestInp) {
       digestInp.placeholder = '96-hex os-cowfs cowtree Merkle root SHA-384 (from imported volume / COWP snapshot — NOT raw .tar archive_sha384)';
     }
+    const ociPubInp = root.querySelector('[data-catalog-pub-oci]');
+    if (ociPubInp) {
+      ociPubInp.placeholder = 'acme/my-rootfs@sha256:<64 lowercase hex> (digest-pinned; tag-only rejected)';
+    }
 
     const vaultNote = root.querySelector('[data-catalog-pub-vault-note]');
     if (vaultNote) {
@@ -1615,6 +1675,34 @@
         orgFilterSel.append(opt);
       }
       orgFilterSel.value = [...orgFilterSel.options].some(o => o.value === prev) ? prev : '';
+      // Phase 3 R3 H15: Separate consuming destination workspace selector (`target_scope_org`)
+      // from browse filter `org` so Verified/Unpinned badges always reflect the claim target org.
+      let targetOrgSel = root.querySelector('[data-catalog-target-org]');
+      if (!targetOrgSel && orgFilterSel.parentElement) {
+        targetOrgSel = document.createElement('select');
+        targetOrgSel.dataset.catalogTargetOrg = '';
+        targetOrgSel.setAttribute('aria-label', 'Verify pins for claim target organization');
+        orgFilterSel.insertAdjacentElement('afterend', targetOrgSel);
+      }
+      if (targetOrgSel) {
+        const prevTarget = catalogTargetOrg;
+        targetOrgSel.replaceChildren();
+        const defOpt = document.createElement('option');
+        defOpt.value = '';
+        defOpt.textContent = 'Verify for: Publisher / Filter org';
+        targetOrgSel.append(defOpt);
+        for (const o of orgs) {
+          const opt = document.createElement('option');
+          opt.value = o.slug;
+          opt.textContent = isPersonalOrg(o)
+            ? `Verify for: My Workspace (${o.slug})`
+            : `Verify for: ${o.display_name ? `${o.display_name} (${o.slug})` : o.slug}`;
+          targetOrgSel.append(opt);
+        }
+        const nextVal = [...targetOrgSel.options].some(o => o.value === prevTarget) ? prevTarget : '';
+        targetOrgSel.value = nextVal;
+        catalogTargetOrg = nextVal;
+      }
     }
     const incRevChk = root.querySelector('[data-catalog-include-revoked]');
     if (incRevChk) incRevChk.checked = catalogIncludeRevoked;
@@ -1644,13 +1732,18 @@
         : `${catalogItems.length} DDI${catalogItems.length === 1 ? '' : 's'} (${vCount} verified)`;
     }
     if (summaryEl && catalogMeta) {
-      const trustTag = catalogMeta.local_trust_sha384
-        ? `local trust pin ${catalogMeta.local_trust_sha384.slice(0, 12)}…`
+      const activeSha = catalogMeta.effective_trust_sha384 || catalogMeta.local_trust_sha384;
+      const epochNote = Number.isInteger(catalogMeta.trust_epoch) ? ` (epoch ${catalogMeta.trust_epoch})` : '';
+      const trustTag = activeSha
+        ? `trust ${activeSha.slice(0, 12)}…${epochNote}`
         : 'no local OS_IMAGE_TRUST_SHA384 pin loaded';
+      const scopeNote = catalogMeta.target_scope_org
+        ? ` · verifying pins for claim target org:${catalogMeta.target_scope_org}`
+        : '';
       const delWarn = catalogMeta.delegations_error
         ? ` · official_public revocation check failed closed (${catalogMeta.delegations_error})`
         : '';
-      summaryEl.textContent = `Independent client-side verification (ML-DSA-87 + SLH-DSA-SHA2-256s): ${catalogMeta.pins_count} active publisher pin(s) loaded · ${trustTag}${delWarn}. Raw metadata pubkeys are never trusted.`;
+      summaryEl.textContent = `Independent client-side verification (ML-DSA-87 + SLH-DSA-SHA2-256s): ${catalogMeta.pins_count} active publisher pin(s) loaded${scopeNote} · ${trustTag}${delWarn}. Raw metadata pubkeys are never trusted.`;
     }
     listEl.replaceChildren();
     if (catalogLoading) {
@@ -1756,7 +1849,7 @@
       if (pendingPinConfirm?.itemId === item.id) {
         const box = el('div', 'catalog-inline-drawer');
         box.append(el('strong', null, 'Verify dual public key fingerprints before pinning independently:'));
-        box.append(el('div', 'catalog-pin-fp', `Subject: ${pendingPinConfirm.subjectOrgId} · Key: ${pendingPinConfirm.publisherKeyId}`));
+        box.append(el('div', 'catalog-pin-fp', `Trust scope: org:${pendingPinConfirm.scopeOrg} · Subject: ${pendingPinConfirm.subjectOrgId} · Key: ${pendingPinConfirm.publisherKeyId}`));
         box.append(el('div', 'catalog-pin-fp', `ML-DSA-87 KID: ${pendingPinConfirm.dsa_kid_hex}`));
         box.append(el('div', 'catalog-pin-fp', `SLH-DSA-256s KID: ${pendingPinConfirm.slh_kid_hex}`));
         box.append(el('div', 'card-sub', 'Click "Confirm Pin Key" above to store this key in /api/cloud/trust/publisher-pins and re-verify dual signatures.'));
@@ -1778,6 +1871,15 @@
           opt.textContent = isPersonalOrg(o) ? `My Workspace (${o.slug})` : o.slug;
           orgSel.append(opt);
         }
+        const verifiedScopeSlug = String(v.scope_org_id || '').startsWith('org:')
+          ? String(v.scope_org_id).slice(4)
+          : '';
+        const pubOrgSlug = String(item.publisher_org_id || '').startsWith('org:')
+          ? String(item.publisher_org_id).slice(4)
+          : '';
+        const preferredClaimOrg = [catalogTargetOrg, verifiedScopeSlug, catalogOrgFilter, pubOrgSlug]
+          .find(slug => slug && [...orgSel.options].some(o => o.value === slug));
+        if (preferredClaimOrg) orgSel.value = preferredClaimOrg;
         orgLbl.append(orgSel);
 
         const nsLbl = el('label', 'field-stack');
@@ -1997,11 +2099,16 @@
         return true;
       }
       if (Boolean(tenant) !== Boolean(volume_id)) {
-        showToast('error', 'Specify both tenant and volume ID, or leave both blank.');
+        showToast('error', 'Specify both tenant and volume ID, or leave both blank (never volume_id without tenant).');
         return true;
       }
       if (!volume_id && !oci_ref) {
-        showToast('error', 'Specify a materialized backing target (tenant + volume ID of the uploaded COWP volume, or a digest-pinned OCI ref) before publishing.');
+        showToast('error', 'Specify a materialized backing target (paired tenant + volume ID, or a digest-pinned <repo>@sha256:<64hex> OCI ref) before publishing.');
+        return true;
+      }
+      const backingCheck = validateCatalogPublishBacking({ tenant, volume_id, oci_ref });
+      if (!backingCheck.ok) {
+        showToast('error', backingCheck.error);
         return true;
       }
       pendingVaultRefresh = 'catalog';
@@ -2114,6 +2221,18 @@
         showToast('error', 'Select org, namespace, and claim slug.');
         return true;
       }
+      if (item.scope !== 'official_public') {
+        const expectedScopeId = `org:${org}`;
+        const verifiedScopeId = item.verification?.scope_org_id || null;
+        if (verifiedScopeId !== expectedScopeId) {
+          catalogTargetOrg = org;
+          const targetSel = root.querySelector('[data-catalog-target-org]');
+          if (targetSel && [...targetSel.options].some(o => o.value === org)) targetSel.value = org;
+          showToast('error', `Re-verifying publisher pin in consuming workspace "${expectedScopeId}" before claiming.`);
+          void loadCatalogData();
+          return true;
+        }
+      }
       const reqSeq = catalogLoadSeq;
       const resp = await cloudApiCall('POST', `/api/cloud/catalog/${encodeURIComponent(item.id)}/claim`, {
         org,
@@ -2209,7 +2328,7 @@
       }
       pendingPinConfirm = {
         itemId,
-        scopeOrg: catalogOrgFilter || orgSlug,
+        scopeOrg: catalogTargetOrg || catalogOrgFilter || orgSlug,
         subjectOrgId: found.owner_id || item.publisher_org_id,
         publisherKeyId: found.id,
         label: found.slug || found.id,
@@ -4530,6 +4649,11 @@
       catalogOrgFilter = e.target.value || '';
       clearCatalogTransientActions();
       void loadCatalogData();
+    } else if (e.target.matches('[data-catalog-target-org]')) {
+      catalogTargetOrg = e.target.value || '';
+      pendingPinConfirm = null;
+      pendingRevokeCatalogId = null;
+      void loadCatalogData();
     } else if (e.target.matches('[data-catalog-include-revoked]')) {
       catalogIncludeRevoked = Boolean(e.target.checked);
       clearCatalogTransientActions();
@@ -4544,7 +4668,21 @@
       void handleCatalogTarSelected(file);
     } else if (e.target.matches('[data-catalog-claim-org]')) {
       const itemId = e.target.dataset.catalogClaimOrg || '';
-      syncCatalogClaimNamespaces(itemId, e.target.value || '');
+      const nextOrg = e.target.value || '';
+      syncCatalogClaimNamespaces(itemId, nextOrg);
+      const claimItem = catalogItems.find(it => it.id === itemId);
+      if (nextOrg && claimItem && claimItem.scope !== 'official_public') {
+        const curScope = claimItem.verification?.scope_org_id || (catalogTargetOrg ? `org:${catalogTargetOrg}` : null);
+        if (catalogTargetOrg !== nextOrg || curScope !== `org:${nextOrg}`) {
+          catalogTargetOrg = nextOrg;
+          const targetSel = root.querySelector('[data-catalog-target-org]');
+          if (targetSel && [...targetSel.options].some(o => o.value === nextOrg)) {
+            targetSel.value = nextOrg;
+          }
+          pendingPinConfirm = null;
+          void loadCatalogData();
+        }
+      }
     } else if (e.target.matches('[data-iam-dek-vol-select]')) {
       const opt = e.target.selectedOptions?.[0];
       const vol = e.target.value || '';

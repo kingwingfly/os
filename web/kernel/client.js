@@ -18,6 +18,7 @@ import {
   releaseId,
   resetLegacyOfflineState,
   verifyReleaseArtifactsAgainstTrust,
+  verifyTrustRotationV3,
 } from '../release.js';
 import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
@@ -981,6 +982,12 @@ const STAGE0_RPCS = new Set([
 // cloud sign-out, account switch, reboot, and detach so stale in-flight loads never repopulate.
 const stage0CloudEsps = new Map();
 let cloudEspEpoch = 0;
+// Phase 3 R3 H14: Track every kernel `cloud_sign_in` sequence & intent so a stale
+// `stage0_load_cloud_esp` sign-in rolls back its own transient session without tearing
+// down a newer legitimate sign-in.
+let kernelCloudSignInSeq = 0;
+let lastKernelCloudSignInUid = null;
+let lastKernelCloudSignInScope = null;
 function getCachedCloudEspEntries() {
   const out = [];
   for (const rec of stage0CloudEsps.values()) {
@@ -1288,7 +1295,7 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
       return { failure: { kind: 'not_bootable', message: err.message } };
     }
     if (alreadyScoped(scope)) return {};
-  } else if (target.backing !== 'oci' || choice?.cloudImageRef || choice?.cloudVolumeId) {
+  } else if (target.backing !== 'oci') {
     try {
       scope = mergeCloudEspBootScope(
         bootCloudScope(target, volume.cloudVolumeId, choice?.cloudImageRef),
@@ -1303,6 +1310,9 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
     if (scope && alreadyScoped(scope)) return volume;
   }
 
+  // Phase 3 R3 B2: For `oci` roots (including volume-backed claims whose `image_ref` is `ddi:...`),
+  // ALWAYS query `/api/cloud/context` to resolve authoritative `(volume_id, tenant, image_ref,
+  // catalog_id)` before rejecting a `ddi:` ref or reusing a prior Cloud scope.
   let ctx;
   try {
     const res = await fetch('/api/cloud/context');
@@ -1314,34 +1324,57 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
   if (ctx?.signed_in !== true) {
     return { failure: { kind: 'cloud_auth_required', message: 'Sign in to boot the selected Cloud sysroot.' } };
   }
+  let resolvedImageRef = typeof choice?.cloudImageRef === 'string' && choice.cloudImageRef.trim()
+    ? choice.cloudImageRef.trim()
+    : null;
+  let resolvedCatalogId = typeof choice?.cloudCatalogId === 'string' && choice.cloudCatalogId.trim()
+    ? choice.cloudCatalogId.trim()
+    : null;
   if (target.backing) {
     const sr = findBootSysroot(target, ctx.sysroots);
     if (sr) {
       try {
         if (target.backing === 'oci') {
-          if (
-            choice?.cloudVolumeId != null && sr.volume_id != null && choice.cloudVolumeId !== sr.volume_id
-          ) {
+          const srVol = typeof sr.volume_id === 'string' && sr.volume_id.trim() ? sr.volume_id.trim() : null;
+          const srTenant = typeof sr.tenant === 'string' && sr.tenant.trim() ? sr.tenant.trim() : null;
+          const srImg = typeof sr.image_ref === 'string' && sr.image_ref.trim() ? sr.image_ref.trim() : null;
+          const srCat = typeof sr.catalog_id === 'string' && sr.catalog_id.trim() ? sr.catalog_id.trim() : null;
+          const reqVol = typeof choice?.cloudVolumeId === 'string' && choice.cloudVolumeId.trim()
+            ? choice.cloudVolumeId.trim()
+            : null;
+          const reqTenant = typeof choice?.cloudTenant === 'string' && choice.cloudTenant.trim()
+            ? choice.cloudTenant.trim()
+            : null;
+          if (reqVol !== null && srVol !== null && reqVol !== srVol) {
             throw new Error('OCI catalog volume ID conflicts with the selected sysroot.');
           }
-          if (
-            choice?.cloudTenant != null && sr.tenant != null && choice.cloudTenant !== sr.tenant
-          ) {
+          if (reqTenant !== null && srTenant !== null && reqTenant !== srTenant) {
             throw new Error('OCI catalog tenant conflicts with the selected sysroot.');
           }
-          volume = bootVolumeOptions(target, sr.volume_id ?? choice?.cloudVolumeId, sr.tenant ?? choice?.cloudTenant);
+          if (reqVol !== null && srVol === null) {
+            throw new Error('OCI catalog volume ID is not present on the selected sysroot.');
+          }
+          if (reqTenant !== null && srTenant === null) {
+            throw new Error('OCI catalog tenant is not present on the selected sysroot.');
+          }
+          if (resolvedCatalogId !== null && srCat !== null && resolvedCatalogId !== srCat) {
+            throw new Error('OCI catalog ID conflicts with the selected sysroot.');
+          }
+          volume = bootVolumeOptions(target, srVol, srTenant);
+          resolvedImageRef = srImg ?? resolvedImageRef;
+          resolvedCatalogId = srCat ?? resolvedCatalogId;
         } else {
           bootVolumeOptions(target, sr.volume_id, sr.tenant);
         }
       } catch (err) {
         return { failure: { kind: 'volume_missing', message: err.message } };
       }
-    } else if (target.backing === 'oci' && !choice?.cloudImageRef && !choice?.cloudVolumeId) {
+    } else if (target.backing === 'oci' && !resolvedImageRef && !choice?.cloudVolumeId) {
       return { failure: { kind: 'not_bootable', message: 'The selected OCI sysroot was not found in Cloud context.' } };
     }
     try {
       scope = mergeCloudEspBootScope(
-        bootCloudScope(target, volume.cloudVolumeId, sr?.image_ref ?? choice?.cloudImageRef),
+        bootCloudScope(target, volume.cloudVolumeId, resolvedImageRef),
         cloudEspVolumeId,
       );
     } catch (err) {
@@ -1365,6 +1398,9 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
       clearStage0CloudEsps();
     }
     try {
+      kernelCloudSignInSeq += 1;
+      lastKernelCloudSignInUid = nextUid;
+      lastKernelCloudSignInScope = scope;
       await kernel.cloud_sign_in(
         nextUser,
         nextUid,
@@ -1376,7 +1412,11 @@ async function prepareCloudForCmdline(cmdline, choice, espOpts = null) {
       return { failure: { kind: 'cloud_auth_required', message: `Cloud sign-in failed: ${failure(err).detail}` } };
     }
   }
-  return volume;
+  return {
+    ...volume,
+    ...(target.backing === 'oci' && resolvedImageRef ? { cloudImageRef: resolvedImageRef } : {}),
+    ...(target.backing === 'oci' && resolvedCatalogId ? { cloudCatalogId: resolvedCatalogId } : {}),
+  };
 }
 
 function isLoopbackHost() {
@@ -2088,8 +2128,12 @@ function boot(bootOverride = null) {
             ...(cloudEspTenant ? { cloudEspTenant } : {}),
             ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
             ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
-            ...(typeof effectiveOverride.cloudImageRef === 'string' && effectiveOverride.cloudImageRef ? { cloudImageRef: effectiveOverride.cloudImageRef } : {}),
-            ...(typeof effectiveOverride.cloudCatalogId === 'string' && effectiveOverride.cloudCatalogId ? { cloudCatalogId: effectiveOverride.cloudCatalogId } : {}),
+            ...(cloudMeta.cloudImageRef
+              ? { cloudImageRef: cloudMeta.cloudImageRef }
+              : (typeof effectiveOverride.cloudImageRef === 'string' && effectiveOverride.cloudImageRef ? { cloudImageRef: effectiveOverride.cloudImageRef } : {})),
+            ...(cloudMeta.cloudCatalogId
+              ? { cloudCatalogId: cloudMeta.cloudCatalogId }
+              : (typeof effectiveOverride.cloudCatalogId === 'string' && effectiveOverride.cloudCatalogId ? { cloudCatalogId: effectiveOverride.cloudCatalogId } : {})),
           };
 
           const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
@@ -4970,6 +5014,9 @@ async function dispatch(message, host, tab, internal = false) {
       // Phase 2 R8 (#1094) hardening: unconditionally bump/reset portal cloud session state before
       // awaiting `kernel.cloud_sign_in` to close the narrow same-UID concurrent sign-out race.
       resetPortalCloudSessionState({ retireAccountPortals: false });
+      kernelCloudSignInSeq += 1;
+      lastKernelCloudSignInUid = nextCloudUid;
+      lastKernelCloudSignInScope = null;
       const res = JSON.parse(await kernel.cloud_sign_in(
         nextCloudUser,
         nextCloudUid,
@@ -5273,6 +5320,9 @@ async function dispatch(message, host, tab, internal = false) {
       const scope = args?.scope === undefined || args?.scope === null || args?.scope === '' ? null : String(args.scope);
       const kind = args?.kind === undefined || args?.kind === null || args?.kind === '' ? null : String(args.kind);
       const org = args?.org === undefined || args?.org === null || args?.org === '' ? null : String(args.org);
+      const targetScopeOrg = args?.targetScopeOrg === undefined || args?.targetScopeOrg === null || args?.targetScopeOrg === ''
+        ? null
+        : String(args.targetScopeOrg);
       const includeRevoked = Boolean(args?.includeRevoked);
       const expectedUid = args?.expectedUid === undefined || args?.expectedUid === null ? null : args.expectedUid;
       if (
@@ -5280,6 +5330,7 @@ async function dispatch(message, host, tab, internal = false) {
         || (pAct.scope ?? null) !== scope
         || (pAct.kind ?? null) !== kind
         || (pAct.org ?? null) !== org
+        || (pAct.target_scope_org ?? null) !== targetScopeOrg
         || Boolean(pAct.include_revoked) !== includeRevoked
         || (pAct.expected_uid ?? null) !== expectedUid
       ) {
@@ -5293,6 +5344,9 @@ async function dispatch(message, host, tab, internal = false) {
       }
       if (org !== null && (!/^[A-Za-z0-9._-]{1,64}$/.test(org) || org === '.' || org === '..')) {
         return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid organization slug filter.' }) };
+      }
+      if (targetScopeOrg !== null && (!/^[A-Za-z0-9._-]{1,64}$/.test(targetScopeOrg) || targetScopeOrg === '.' || targetScopeOrg === '..')) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid target_scope_org slug.' }) };
       }
       if (expectedUid !== null && (!Number.isInteger(expectedUid) || expectedUid < 0 || expectedUid > 0xffffffff)) {
         return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid expected_uid.' }) };
@@ -5476,7 +5530,11 @@ async function dispatch(message, host, tab, internal = false) {
         let needDelegations = scope === 'official_public';
         let needPersonalPins = false;
         const orgSlugsToFetch = new Set();
-        if (org !== null) {
+        // Phase 3 R3 H15: When caller provides explicit consuming workspace `targetScopeOrg`,
+        // fetch and enforce pins strictly for `org:<targetScopeOrg>` (independent of browse filter `org`).
+        if (targetScopeOrg !== null) {
+          orgSlugsToFetch.add(targetScopeOrg);
+        } else if (org !== null) {
           orgSlugsToFetch.add(org);
         } else {
           for (const it of rawItems) {
@@ -5517,8 +5575,10 @@ async function dispatch(message, host, tab, internal = false) {
           }
         }
 
-        // Phase 3 R2 H16: Fail closed on ANY non-2xx / network / parse / malformed error fetching
-        // `/api/cloud/trust/delegations` (never evaluate local delegations with floor 0 & empty revocations!).
+        // Phase 3 R2 H16 + R3 H17: Fail closed on ANY non-2xx (including 503) / network / parse /
+        // malformed active trust snapshot from `/api/cloud/trust/delegations` (require non-null
+        // `anchor_trust_sha384`, `pinned_trust_sha384`, `trust_sha384`, `trust_epoch`, `revoked_keys`,
+        // `min_delegation_revocation_seq`, `revoked_delegations`, `rotations`, `delegations`).
         let delData = null;
         let delFetchErr = null;
         if (needDelegations || rawItems.length === 0) {
@@ -5527,14 +5587,26 @@ async function dispatch(message, host, tab, internal = false) {
             if (dRes.status === 409) return { http_status: 409, body_json: JSON.stringify(dRes.data) };
             if (dRes.status >= 200 && dRes.status < 300) {
               const dd = dRes.data;
+              const isValidRotationEntry = r => Boolean(
+                r && typeof r === 'object' && !Array.isArray(r)
+                && typeof r.payload_b64 === 'string' && r.payload_b64.length > 0
+                && r.signature && typeof r.signature === 'object' && !Array.isArray(r.signature),
+              );
               if (
                 !dd || typeof dd !== 'object' || Array.isArray(dd)
+                || typeof dd.anchor_trust_sha384 !== 'string' || !HEX96_RE.test(dd.anchor_trust_sha384)
+                || typeof dd.pinned_trust_sha384 !== 'string' || !HEX96_RE.test(dd.pinned_trust_sha384)
+                || typeof dd.trust_sha384 !== 'string' || !HEX96_RE.test(dd.trust_sha384)
+                || !Number.isSafeInteger(dd.trust_epoch) || dd.trust_epoch < 1
+                || !Array.isArray(dd.revoked_keys)
+                || !dd.revoked_keys.every(k => typeof k === 'string' && HEX96_RE.test(k))
                 || !Number.isSafeInteger(dd.min_delegation_revocation_seq) || dd.min_delegation_revocation_seq < 0
                 || !Array.isArray(dd.revoked_delegations)
                 || !dd.revoked_delegations.every(id => typeof id === 'string' && id.length > 0 && id.length <= 128)
+                || !Array.isArray(dd.rotations) || !dd.rotations.every(isValidRotationEntry)
                 || !Array.isArray(dd.delegations)
               ) {
-                delFetchErr = 'Malformed /api/cloud/trust/delegations revocation snapshot.';
+                delFetchErr = 'Malformed /api/cloud/trust/delegations active trust snapshot.';
               } else {
                 delData = dd;
               }
@@ -5547,13 +5619,21 @@ async function dispatch(message, host, tab, internal = false) {
         }
         // Anchor official_public strictly to the Worker's own locally authenticated trustJson!
         const localTrustJson = typeof bootOptsCached?.trustJson === 'string' && bootOptsCached.trustJson ? bootOptsCached.trustJson : null;
+        const localTrustBytes = localTrustJson ? enc.encode(localTrustJson) : null;
         let localTrustSha = null;
         let localTrust = null;
-        if (localTrustJson) {
-          localTrustSha = hexFromBytes(new Uint8Array(await self.crypto.subtle.digest('SHA-384', enc.encode(localTrustJson))));
+        if (localTrustBytes) {
+          localTrustSha = hexFromBytes(new Uint8Array(await self.crypto.subtle.digest('SHA-384', localTrustBytes)));
           try {
             const parsedTrust = parseStrictJsonText(localTrustJson, 'os.trust');
-            if (parsedTrust?.format === 'os.trust' && parsedTrust?.version === 4) localTrust = parsedTrust;
+            if (
+              parsedTrust?.format === 'os.trust'
+              && parsedTrust?.version === 4
+              && Number.isSafeInteger(parsedTrust?.epoch)
+              && parsedTrust.epoch >= 1
+            ) {
+              localTrust = parsedTrust;
+            }
           } catch { localTrust = null; }
         }
         let pqc = null;
@@ -5564,13 +5644,123 @@ async function dispatch(message, host, tab, internal = false) {
         if (!portalCloudStillValid()) {
           return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
         }
+        // Phase 3 R3 H17: Resolve authenticated active trust bundle once per call by verifying
+        // `trust_sha384` / `trust_epoch` continuity from `localTrustBytes` (stepping strictly via
+        // dual-signed `os.trust.rotation.v3` entries when the server has rotated ahead).
+        let effectiveTrust = null;
+        let effectiveTrustSha = null;
+        let activeTrustErr = null;
+        const acceptedRowTrustShas = new Set();
+        if (needDelegations && localTrust && localTrustSha && delData && pqc) {
+          try {
+            const dec = new TextDecoder('utf-8', { fatal: true });
+            const parsedRots = [];
+            for (let i = 0; i < delData.rotations.length; i++) {
+              const r = delData.rotations[i];
+              const rotBytes = decodeBase64UrlStrict(r.payload_b64);
+              const payload = parseStrictJsonText(dec.decode(rotBytes), 'os.trust.rotation v3');
+              if (
+                !payload || typeof payload !== 'object' || Array.isArray(payload)
+                || payload.format !== 'os.trust.rotation' || payload.version !== 3
+                || !Number.isSafeInteger(payload.epoch) || payload.epoch < 2
+                || typeof payload.previous_trust_sha384 !== 'string' || !HEX96_RE.test(payload.previous_trust_sha384)
+                || typeof payload.trust_b64 !== 'string' || !payload.trust_b64
+              ) {
+                throw new Error('Malformed os.trust.rotation v3 step in delegations snapshot.');
+              }
+              const nextBytes = decodeBase64UrlStrict(payload.trust_b64);
+              const nextSha = hexFromBytes(new Uint8Array(await self.crypto.subtle.digest('SHA-384', nextBytes)));
+              if (i > 0) {
+                const prev = parsedRots[i - 1];
+                if (payload.epoch !== prev.payload.epoch + 1 || !ctEqStr(payload.previous_trust_sha384, prev.nextSha)) {
+                  throw new Error('Discontinuous trust rotation chain in delegations snapshot.');
+                }
+              }
+              parsedRots.push({ rotBytes, signature: r.signature, payload, nextSha });
+            }
+            if (ctEqStr(localTrustSha, delData.trust_sha384)) {
+              if (localTrust.epoch !== delData.trust_epoch) {
+                activeTrustErr = 'Server trust_epoch disagrees with local authenticated trust bundle.';
+              } else if (parsedRots.length === 0 && !ctEqStr(delData.trust_sha384, delData.pinned_trust_sha384)) {
+                activeTrustErr = 'Server pinned_trust_sha384 disagrees with unrotated active trust_sha384.';
+              } else if (
+                parsedRots.length > 0
+                && (!ctEqStr(parsedRots[parsedRots.length - 1].nextSha, delData.trust_sha384)
+                  || parsedRots[parsedRots.length - 1].payload.epoch !== delData.trust_epoch)
+              ) {
+                activeTrustErr = 'Server trust rotation chain tip disagrees with active trust_sha384.';
+              } else {
+                effectiveTrust = localTrust;
+                effectiveTrustSha = localTrustSha;
+                acceptedRowTrustShas.add(effectiveTrustSha);
+                acceptedRowTrustShas.add(delData.anchor_trust_sha384);
+                acceptedRowTrustShas.add(delData.pinned_trust_sha384);
+                for (const pr of parsedRots) acceptedRowTrustShas.add(pr.nextSha);
+              }
+            } else if (delData.trust_epoch <= localTrust.epoch) {
+              activeTrustErr = 'Server active trust_sha384/trust_epoch lags behind or diverges from local authenticated trust bundle.';
+            } else if (parsedRots.length === 0) {
+              activeTrustErr = 'Server active trust_sha384 advanced without a verified os.trust.rotation.v3 chain.';
+            } else {
+              let startIdx = -1;
+              if (
+                ctEqStr(parsedRots[0].payload.previous_trust_sha384, localTrustSha)
+                && parsedRots[0].payload.epoch === localTrust.epoch + 1
+              ) {
+                startIdx = 0;
+              } else {
+                for (let i = 0; i < parsedRots.length; i++) {
+                  if (parsedRots[i].payload.epoch === localTrust.epoch && ctEqStr(parsedRots[i].nextSha, localTrustSha)) {
+                    startIdx = i + 1;
+                    break;
+                  }
+                }
+              }
+              if (startIdx < 0 || startIdx >= parsedRots.length) {
+                activeTrustErr = 'Server trust rotation chain does not connect to local authenticated trust bundle.';
+              } else {
+                let curBytes = localTrustBytes;
+                let curTrust = localTrust;
+                let curSha = localTrustSha;
+                acceptedRowTrustShas.add(curSha);
+                for (let i = startIdx; i < parsedRots.length; i++) {
+                  const step = await verifyTrustRotationV3(
+                    curBytes,
+                    curTrust,
+                    parsedRots[i].rotBytes,
+                    parsedRots[i].signature,
+                    pqc,
+                    self.crypto,
+                  );
+                  curBytes = step.rawTrustBytes;
+                  curTrust = step.trust;
+                  curSha = hexFromBytes(new Uint8Array(await self.crypto.subtle.digest('SHA-384', curBytes)));
+                  acceptedRowTrustShas.add(curSha);
+                }
+                if (!ctEqStr(curSha, delData.trust_sha384) || curTrust.epoch !== delData.trust_epoch) {
+                  activeTrustErr = 'Verified trust rotation chain tip disagrees with server trust_sha384/trust_epoch.';
+                } else {
+                  effectiveTrust = curTrust;
+                  effectiveTrustSha = curSha;
+                  acceptedRowTrustShas.add(delData.anchor_trust_sha384);
+                  acceptedRowTrustShas.add(delData.pinned_trust_sha384);
+                }
+              }
+            }
+          } catch (err) {
+            activeTrustErr = `Active trust rotation verification failed: ${String(err?.message ?? err)}`;
+          }
+        }
         const nowSec = Math.floor(Date.now() / 1000);
-        // Phase 3 R2 H15 + H16: Verify inner signed ColdRootDelegationV4 fields strictly against
-        // both outer remote row metadata (when present) and inner signed manifest, requiring a
-        // fresh verified `/api/cloud/trust/delegations` revocation snapshot.
-        const verifyDel = (signed, trustObj, { manifest: targetManifest, expectedDelegationId = null, outerRow = null }) => {
+        // Phase 3 R2 H15/H16 + R3 H16/H17: Verify inner signed ColdRootDelegationV4 fields strictly
+        // against outer remote row metadata (when present), inner signed manifest, required non-empty
+        // `expectedDelegationId` (no wildcard!), and active rotated `revoked_keys`.
+        const verifyDel = (signed, trustObj, { manifest: targetManifest, expectedDelegationId, outerRow = null }) => {
           if (!delData) {
             return { ok: false, reason: delFetchErr || 'Cold-root delegation revocation state unavailable.' };
+          }
+          if (typeof expectedDelegationId !== 'string' || !expectedDelegationId || expectedDelegationId.length > 128) {
+            return { ok: false, reason: 'official_public catalog item requires an explicit non-empty delegation_id.' };
           }
           if (!signed || typeof signed !== 'object' || Array.isArray(signed) || Object.keys(signed).length !== 2 || !signed.delegation || !signed.signature) {
             return { ok: false, reason: 'Malformed ColdRootDelegationV4 envelope.' };
@@ -5619,25 +5809,34 @@ async function dispatch(message, host, tab, internal = false) {
             || d.publisher !== targetManifest.publisher
             || d.publisher_key_id !== targetManifest.publisher_key_id
             || d.key_epoch !== targetManifest.key_epoch
-            || (expectedDelegationId !== null && d.delegation_id !== expectedDelegationId)
+            || d.delegation_id !== expectedDelegationId
           ) {
             return { ok: false, reason: 'Inner signed ColdRootDelegationV4 does not match manifest publisher_key_id, key_epoch, or delegation_id.' };
           }
           if (!Number.isSafeInteger(d.not_before) || !Number.isSafeInteger(d.expires_at) || d.not_before >= d.expires_at || nowSec < d.not_before || nowSec >= d.expires_at) {
             return { ok: false, reason: 'Cold-root delegation is expired or not yet valid.' };
           }
+          const localFloor = localTrust?.min_delegation_revocation_seq === undefined ? 0 : localTrust.min_delegation_revocation_seq;
           const trustFloor = trustObj?.min_delegation_revocation_seq === undefined ? 0 : trustObj.min_delegation_revocation_seq;
-          if (!Number.isSafeInteger(trustFloor) || trustFloor < 0) {
-            return { ok: false, reason: 'Invalid local trust bundle min_delegation_revocation_seq.' };
+          if (!Number.isSafeInteger(localFloor) || localFloor < 0 || !Number.isSafeInteger(trustFloor) || trustFloor < 0) {
+            return { ok: false, reason: 'Invalid trust bundle min_delegation_revocation_seq.' };
           }
-          const floor = Math.max(delData.min_delegation_revocation_seq, trustFloor);
+          const floor = Math.max(delData.min_delegation_revocation_seq, localFloor, trustFloor);
           if (!Number.isSafeInteger(d.revocation_seq) || d.revocation_seq < floor) {
             return { ok: false, reason: 'Cold-root delegation revocation_seq below minimum floor.' };
           }
-          const revDels = new Set([...delData.revoked_delegations, ...(Array.isArray(trustObj?.revoked_delegations) ? trustObj.revoked_delegations : [])]);
+          const revDels = new Set([
+            ...delData.revoked_delegations,
+            ...(Array.isArray(localTrust?.revoked_delegations) ? localTrust.revoked_delegations : []),
+            ...(Array.isArray(trustObj?.revoked_delegations) ? trustObj.revoked_delegations : []),
+          ]);
           if (revDels.has(d.delegation_id)) return { ok: false, reason: 'Cold-root delegation revoked.' };
-          const revKids = new Set(Array.isArray(trustObj?.revoked) ? trustObj.revoked : []);
-          if (revKids.has(d.dsa_kid_hex) || revKids.has(d.slh_kid_hex)) return { ok: false, reason: 'Delegate key revoked in trust bundle.' };
+          const revKids = new Set([
+            ...(Array.isArray(localTrust?.revoked) ? localTrust.revoked : []),
+            ...(Array.isArray(trustObj?.revoked) ? trustObj.revoked : []),
+            ...delData.revoked_keys,
+          ]);
+          if (revKids.has(d.dsa_kid_hex) || revKids.has(d.slh_kid_hex)) return { ok: false, reason: 'Delegate key revoked in active trust snapshot.' };
           let delDsaPk, delSlhPk, rootDsaPk, rootSlhPk, rootDsaSig, rootSlhSig;
           try {
             delDsaPk = decodeBase64UrlStrict(d.ml_dsa_87_pk_b64, ML_DSA_87_PK_BYTES);
@@ -5748,7 +5947,9 @@ async function dispatch(message, host, tab, internal = false) {
                 && Boolean(mTenant.value) === Boolean(mVol.value)
                 && mOci.ok && iOci.ok && mOci.value === iOci.value
                 && outerDelId.ok
-                && (manifest.scope === 'official_public' || outerDelId.value === null);
+                && (manifest.scope === 'official_public'
+                  ? (outerDelId.value !== null && outerDelId.value.length <= 128)
+                  : outerDelId.value === null);
               if (!validOuterBindings) {
                 verification = makeInvalid('Outer catalog row metadata does not match inner signed CatalogDdiManifestV4 bindings.');
               } else {
@@ -5771,18 +5972,24 @@ async function dispatch(message, host, tab, internal = false) {
                     if (!localTrust || !localTrustSha) {
                       verification = makeUnpinned('No locally authenticated OS_IMAGE_TRUST_SHA384 v4 trust bundle loaded.');
                     } else if (!delData) {
-                      // Phase 3 R2 H16: Never fall back to embedded delegations without fresh revocation state!
+                      // Phase 3 R2 H16 + R3 H17: Never fall back to embedded delegations without a verified active trust snapshot!
                       verification = makeUnpinned(delFetchErr || 'Cold-root delegation revocation lookup failed.');
-                    } else if (typeof delData.pinned_trust_sha384 === 'string' && delData.pinned_trust_sha384 && !ctEqStr(delData.pinned_trust_sha384, localTrustSha)) {
-                      verification = makeInvalid('Server pinned_trust_sha384 disagrees with local authenticated trust bundle.');
+                    } else if (activeTrustErr || !effectiveTrust) {
+                      verification = makeInvalid(activeTrustErr || 'Failed to authenticate active cold-root trust snapshot.');
                     } else {
                       const expectedDelegationId = outerDelId.value;
                       const cands = [];
                       for (const row of delData.delegations) {
                         if (!row || typeof row !== 'object' || row.revoked_at != null) continue;
-                        if (typeof row.trust_sha384 === 'string' && !ctEqStr(row.trust_sha384, localTrustSha)) continue;
+                        if (
+                          typeof row.trust_sha384 === 'string'
+                          && (!HEX96_RE.test(row.trust_sha384)
+                            || ![...acceptedRowTrustShas].some(s => ctEqStr(row.trust_sha384, s)))
+                        ) {
+                          continue;
+                        }
                         const outerMatch = (
-                          (expectedDelegationId === null || row.delegation_id === expectedDelegationId)
+                          row.delegation_id === expectedDelegationId
                           && row.publisher_key_id === manifest.publisher_key_id
                           && row.key_epoch === manifest.key_epoch
                         );
@@ -5800,7 +6007,7 @@ async function dispatch(message, host, tab, internal = false) {
                         const innerD = parsedRowDel?.delegation;
                         const innerMatch = Boolean(
                           innerD && typeof innerD === 'object'
-                          && (expectedDelegationId === null || innerD.delegation_id === expectedDelegationId)
+                          && innerD.delegation_id === expectedDelegationId
                           && innerD.publisher_key_id === manifest.publisher_key_id
                           && innerD.key_epoch === manifest.key_epoch,
                         );
@@ -5811,10 +6018,10 @@ async function dispatch(message, host, tab, internal = false) {
                           cands.push({ signed: parsedRowDel, outerRow: row });
                         }
                       }
-                      for (const signed of (Array.isArray(localTrust.delegations) ? localTrust.delegations : [])) {
+                      for (const signed of (Array.isArray(effectiveTrust.delegations) ? effectiveTrust.delegations : [])) {
                         const d = signed?.delegation;
                         if (!d || typeof d !== 'object') continue;
-                        if (expectedDelegationId !== null && d.delegation_id !== expectedDelegationId) continue;
+                        if (d.delegation_id !== expectedDelegationId) continue;
                         if (d.publisher_key_id !== manifest.publisher_key_id || d.key_epoch !== manifest.key_epoch) continue;
                         cands.push({ signed, outerRow: null });
                       }
@@ -5825,7 +6032,7 @@ async function dispatch(message, host, tab, internal = false) {
                         let lastErr = 'Cold-root delegation verification failed.';
                         for (const c of cands) {
                           if (c.invalidReason) { lastErr = c.invalidReason; continue; }
-                          const chk = verifyDel(c.signed, localTrust, {
+                          const chk = verifyDel(c.signed, effectiveTrust, {
                             manifest,
                             expectedDelegationId,
                             outerRow: c.outerRow,
@@ -5842,11 +6049,13 @@ async function dispatch(message, host, tab, internal = false) {
                       }
                     }
                   } else {
-                    // Phase 3 R2 H14: Match strictly against the single target workspace `scope_org_id`
+                    // Phase 3 R2 H14 + R3 H15: Match strictly against the consuming destination
+                    // workspace `targetScopeOrg` (falling back to browse filter `org` or `manifest.publisher`)
                     // AND `subject_org_id === manifest.publisher` — never cross-org or pooled pins!
-                    const targetScopeOrgId = org !== null ? `org:${org}` : manifest.publisher;
+                    const effectiveScopeSlug = targetScopeOrg ?? org;
+                    const targetScopeOrgId = effectiveScopeSlug !== null ? `org:${effectiveScopeSlug}` : manifest.publisher;
                     if (pinFetchErrors.has(targetScopeOrgId)) {
-                      verification = makeUnpinned(pinFetchErrors.get(targetScopeOrgId));
+                      verification = { ...makeUnpinned(pinFetchErrors.get(targetScopeOrgId)), scope_org_id: targetScopeOrgId };
                     } else {
                       const scopedPins = pinsByScopeOrg.get(targetScopeOrgId) ?? [];
                       const matchedPins = scopedPins.filter(
@@ -5855,7 +6064,10 @@ async function dispatch(message, host, tab, internal = false) {
                           && p.publisher_key_id === manifest.publisher_key_id,
                       );
                       if (matchedPins.length === 0) {
-                        verification = makeUnpinned(`Publisher key '${manifest.publisher_key_id}' is not pinned in trust scope '${targetScopeOrgId}'.`);
+                        verification = {
+                          ...makeUnpinned(`Publisher key '${manifest.publisher_key_id}' is not pinned in trust scope '${targetScopeOrgId}'.`),
+                          scope_org_id: targetScopeOrgId,
+                        };
                       } else {
                         let okPin = null;
                         let lastErr = 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s signature failed against pinned publisher key.';
@@ -5875,7 +6087,7 @@ async function dispatch(message, host, tab, internal = false) {
                         }
                         verification = okPin
                           ? { status: 'verified', badge: 'Verified (Pinned Dual-Sig)', reason: `Verified against independent pin ${okPin.id} (${okPin.scopeOrgId}).`, pin_id: okPin.id, scope_org_id: okPin.scopeOrgId, dsa_kid_hex: okPin.dKid, slh_kid_hex: okPin.sKid, algorithm: 'ml-dsa-87+slh-dsa-sha2-256s' }
-                          : makeInvalid(lastErr);
+                          : { ...makeInvalid(lastErr), scope_org_id: targetScopeOrgId };
                       }
                     }
                   }
@@ -5958,10 +6170,15 @@ async function dispatch(message, host, tab, internal = false) {
           body_json: JSON.stringify({
             items: verifiedItems,
             pins_count: uniquePinIds.size,
+            target_scope_org: targetScopeOrg,
+            trust_scope_org_id: (targetScopeOrg ?? org) !== null ? `org:${targetScopeOrg ?? org}` : null,
             local_trust_sha384: localTrustSha,
+            effective_trust_sha384: effectiveTrustSha ?? localTrustSha,
             pinned_trust_sha384: delData?.pinned_trust_sha384 ?? null,
+            trust_sha384: delData?.trust_sha384 ?? null,
+            trust_epoch: delData?.trust_epoch ?? null,
             min_delegation_revocation_seq: delData ? delData.min_delegation_revocation_seq : null,
-            delegations_error: delFetchErr,
+            delegations_error: delFetchErr ?? activeTrustErr,
             verified_at: nowSec,
           }),
         };
@@ -6544,6 +6761,17 @@ async function handle(port, message) {
       return;
     }
     if (STAGE0_RPCS.has(message.type)) {
+      // Phase 3 R3 H14: Handle `{ clear: true }` synchronously and capture BOTH
+      // `portalCloudMint` session generation AND `cloudEspEpoch` synchronously at RPC entry
+      // BEFORE `await stage0Ready`, so any clear/lock/sign-out/account-switch while Stage 0
+      // initializes immediately fences out pending `stage0_load_cloud_esp` calls.
+      if (message.type === 'stage0_load_cloud_esp' && message.args?.clear === true) {
+        clearStage0CloudEsps();
+        port.postMessage({ v: VERSION, id: message.id, ok: { ok: true, cleared: true, entries: [] } });
+        return;
+      }
+      const rpcEspSessionGen = portalCloudMint.getSessionGen();
+      const rpcStartEspEpoch = cloudEspEpoch;
       if (!starting) void boot(message.bootOverride ?? null).catch(() => {});
       await stage0Ready;
       self.kernel = kernel;
@@ -6597,9 +6825,13 @@ async function handle(port, message) {
           throw Object.assign(new Error('Invalid Stage 0 Cloud boot scope'), { errno: 'EINVAL' });
         }
         clearStage0CloudEsps();
+        const stage0Uid = Number(a.cloudUid ?? 0);
+        kernelCloudSignInSeq += 1;
+        lastKernelCloudSignInUid = stage0Uid;
+        lastKernelCloudSignInScope = scope;
         value = JSON.parse(await kernel.cloud_sign_in(
           String(a.cloudUser ?? ''),
-          Number(a.cloudUid ?? 0),
+          stage0Uid,
           Number(a.cloudGid ?? a.cloudUid ?? 0),
           JSON.stringify(Array.isArray(a.cloudGroups) ? a.cloudGroups : []),
           JSON.stringify(scope),
@@ -6610,6 +6842,18 @@ async function handle(port, message) {
           clearStage0CloudEsps();
           value = { ok: true, cleared: true, entries: [] };
         } else {
+          // Phase 3 R2 H17 + R3 H14: Use `rpcEspSessionGen` and `rpcStartEspEpoch` captured
+          // synchronously BEFORE `await stage0Ready`, and roll back any transient `cloud_sign_in`
+          // committed mid-flight if clear/lock/sign-out/account-switch fires before completion.
+          const espSessionGen = rpcEspSessionGen;
+          let startEspEpoch = rpcStartEspEpoch;
+          const espFenceStale = () => (
+            portalCloudMint.getSessionGen() !== espSessionGen
+            || cloudEspEpoch !== startEspEpoch
+          );
+          if (espFenceStale()) {
+            throw Object.assign(new Error('Cloud session or ESP state changed before loading Cloud /boot ESP.'), { errno: 'ESTALE' });
+          }
           const tenant = typeof a.tenant === 'string' ? a.tenant.trim() : '';
           const volumeId = typeof a.volumeId === 'string' ? a.volumeId.trim() : '';
           const expectedPublicRoot = typeof a.expectedPublicRoot === 'string' && a.expectedPublicRoot.trim()
@@ -6624,15 +6868,6 @@ async function handle(port, message) {
           if (globalThis.navigator?.onLine === false) {
             throw Object.assign(new Error('Offline — Cloud /boot ESP loading requires network access; local ESP remains active.'), { errno: 'ENETUNREACH' });
           }
-          // Phase 3 R2 H17: Capture BOTH `espSessionGen` AND `startEspEpoch` synchronously at entry
-          // BEFORE any `await` (context fetch, sign-in, or inspect) so clear/lock/sign-out/detach
-          // discards stale completions before re-attaching or repopulating `stage0CloudEsps`.
-          const espSessionGen = portalCloudMint.getSessionGen();
-          let startEspEpoch = cloudEspEpoch;
-          const espFenceStale = () => (
-            portalCloudMint.getSessionGen() !== espSessionGen
-            || cloudEspEpoch !== startEspEpoch
-          );
           // Phase 3 R2 H11: Enforce exact minimal read-only RemoteScope scoped strictly to `[volumeId]`
           // with all unrelated capabilities explicitly `false` (never retaining prior `cloud_fs: true`).
           const roScope = {
@@ -6651,6 +6886,38 @@ async function handle(port, message) {
           }
           const curCloud = stage0CloudStatus();
           let espStartUid = curCloud?.signed_in === true ? (curCloud.cloud_uid ?? null) : null;
+          let didTransientSignIn = false;
+          let mySignInSeq = 0;
+          let signedInUid = null;
+          const rollbackStaleEspSignIn = async () => {
+            if (!didTransientSignIn) return;
+            didTransientSignIn = false;
+            const post = stage0CloudStatus();
+            const newerSignInStarted = kernelCloudSignInSeq !== mySignInSeq;
+            const clobberedNewer = Boolean(
+              newerSignInStarted
+              && post?.signed_in === true
+              && post.cloud_uid === signedInUid
+              && matchesBootScope(post.scope, roScope)
+              && (lastKernelCloudSignInUid !== signedInUid
+                || !lastKernelCloudSignInScope
+                || !matchesBootScope(lastKernelCloudSignInScope, roScope)),
+            );
+            if (newerSignInStarted && !clobberedNewer) return;
+            clearKernelVolumeKeyMaterial();
+            if (post?.signed_in === true) {
+              try {
+                if (typeof kernel?.cloud_sign_out === 'function') {
+                  await kernel.cloud_sign_out();
+                } else if (typeof kernel?.cloud_revoke_tokens_only === 'function') {
+                  await kernel.cloud_revoke_tokens_only();
+                }
+              } catch {}
+            }
+            if (clobberedNewer) {
+              clearStage0CloudEsps();
+            }
+          };
           if (curCloud?.signed_in !== true || !matchesBootScope(curCloud.scope, roScope)) {
             let ctx = null;
             const res = await fetch('/api/cloud/context', { credentials: 'same-origin', redirect: 'error', cache: 'no-store' });
@@ -6671,26 +6938,51 @@ async function handle(port, message) {
               startEspEpoch = clearStage0CloudEsps();
             }
             espStartUid = nextUid;
-            await kernel.cloud_sign_in(
-              nextUser,
-              nextUid,
-              Number(ctx.gid ?? ctx.uid),
-              JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
-              JSON.stringify(roScope),
-            );
+            signedInUid = nextUid;
+            mySignInSeq = ++kernelCloudSignInSeq;
+            lastKernelCloudSignInUid = nextUid;
+            lastKernelCloudSignInScope = roScope;
+            didTransientSignIn = true;
+            try {
+              await kernel.cloud_sign_in(
+                nextUser,
+                nextUid,
+                Number(ctx.gid ?? ctx.uid),
+                JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
+                JSON.stringify(roScope),
+              );
+            } catch (err) {
+              if (espFenceStale()) {
+                await rollbackStaleEspSignIn();
+                throw Object.assign(new Error('Cloud session or ESP state changed during Cloud /boot ESP sign-in.'), { errno: 'ESTALE' });
+              }
+              didTransientSignIn = false;
+              throw err;
+            }
             if (espFenceStale()) {
+              await rollbackStaleEspSignIn();
               throw Object.assign(new Error('Cloud session or ESP state changed during Cloud /boot ESP sign-in.'), { errno: 'ESTALE' });
             }
           }
           if (typeof kernel?.stage0_inspect_cloud_esp !== 'function') {
             throw Object.assign(new Error('Kernel does not support stage0_inspect_cloud_esp.'), { errno: 'ENOSYS' });
           }
-          const parsed = JSON.parse(await kernel.stage0_inspect_cloud_esp(
-            tenant,
-            volumeId,
-            expectedPublicRoot ?? undefined,
-          ));
+          let parsed;
+          try {
+            parsed = JSON.parse(await kernel.stage0_inspect_cloud_esp(
+              tenant,
+              volumeId,
+              expectedPublicRoot ?? undefined,
+            ));
+          } catch (err) {
+            if (espFenceStale()) {
+              await rollbackStaleEspSignIn();
+              throw Object.assign(new Error('Cloud session or ESP state changed while inspecting Cloud /boot ESP.'), { errno: 'ESTALE' });
+            }
+            throw err;
+          }
           if (espFenceStale()) {
+            await rollbackStaleEspSignIn();
             throw Object.assign(new Error('Cloud session or ESP state changed while inspecting Cloud /boot ESP.'), { errno: 'ESTALE' });
           }
           const postCloud = stage0CloudStatus();
@@ -6698,6 +6990,7 @@ async function handle(port, message) {
             postCloud?.signed_in !== true
             || (espStartUid !== null && postCloud?.cloud_uid !== espStartUid)
           ) {
+            await rollbackStaleEspSignIn();
             clearStage0CloudEsps();
             throw Object.assign(new Error('Cloud session changed while inspecting Cloud /boot ESP.'), { errno: 'ESTALE' });
           }

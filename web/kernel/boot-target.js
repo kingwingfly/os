@@ -142,8 +142,9 @@ export function bootCloudScope({ backing, readOnly }, volumeId, imageRef) {
   };
 }
 
-// Phase 3 R2 H11: Union a selected `cloud:` ESP volume ID into the Stage 0 Cloud boot scope
-// so reopening a Cloud ESP on a distinct volume from the Cloud root does not fail with EACCES.
+// Phase 3 R2 H11 + R3 H13: Union a selected `cloud:` ESP volume ID into the Stage 0 Cloud boot
+// scope so reopening a Cloud ESP on a distinct volume from the Cloud root succeeds WITHOUT
+// granting write authority to the Cloud ESP volume (`ro_volume_ids` keeps the ESP strictly RO).
 export function mergeCloudEspBootScope(baseScope, cloudEspVolumeId) {
   const espVol = typeof cloudEspVolumeId === 'string' ? cloudEspVolumeId.trim() : '';
   if (!espVol) return baseScope;
@@ -165,14 +166,28 @@ export function mergeCloudEspBootScope(baseScope, cloudEspVolumeId) {
   }
   const existing = Array.isArray(baseScope.volume_ids) ? baseScope.volume_ids : [];
   const mergedIds = existing.includes(espVol) ? [...existing] : [...existing, espVol];
-  return {
+  const volumesRo = baseScope.volumes ? Boolean(baseScope.volumes_ro) : true;
+  const existingRo = Array.isArray(baseScope.ro_volume_ids) ? baseScope.ro_volume_ids : [];
+  const nextScope = {
     ...baseScope,
     volumes: true,
     volume_ids: mergedIds,
-    // Keep read-only unless the selected root volume itself legitimately requested RW.
-    // Stage 1 always opens the Cloud ESP volume itself with `ro: true`.
-    volumes_ro: baseScope.volumes ? Boolean(baseScope.volumes_ro) : true,
+    // Keep global read-only unless the selected root volume itself legitimately requested RW.
+    // When `volumes_ro` is false, pin `espVol` inside `ro_volume_ids` so the minted credential
+    // never grants write authority to the Cloud ESP volume (R2-H13).
+    volumes_ro: volumesRo,
   };
+  if (!volumesRo) {
+    const roSet = [];
+    for (const id of existingRo) {
+      if (mergedIds.includes(id) && !roSet.includes(id)) roSet.push(id);
+    }
+    if (!roSet.includes(espVol)) roSet.push(espVol);
+    nextScope.ro_volume_ids = roSet;
+  } else {
+    delete nextScope.ro_volume_ids;
+  }
+  return nextScope;
 }
 
 export function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
@@ -186,6 +201,9 @@ export function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
         break;
       case 'volume_ids': case 'registry_repos':
         if (!Array.isArray(value) || !Array.from(value).every(s => typeof s === 'string' && s.trim().length > 0)) return false;
+        break;
+      case 'ro_volume_ids':
+        if (!Array.isArray(value) || !Array.from(value).every(s => typeof s === 'string' && s === s.trim() && isValidCloudVolumeId(s))) return false;
         break;
       case 'devices': case 'cluster_prefixes':
         if (!Array.isArray(value) || value.length) return false;
@@ -203,7 +221,12 @@ export function validStage0Scope(scope, { allowIssuedMeta = false } = {}) {
       default: return false;
     }
   }
+  const volumeIdSet = new Set(Array.isArray(scope.volume_ids) ? scope.volume_ids : []);
+  const roVols = Array.isArray(scope.ro_volume_ids) ? scope.ro_volume_ids : [];
+  const roVolsValid = roVols.length === 0
+    || (Boolean(scope.volumes) && new Set(roVols).size === roVols.length && roVols.every(id => volumeIdSet.has(id)));
   return (!scope.volumes || scope.volume_ids?.length > 0)
+    && roVolsValid
     && (!scope.registry_pull || scope.registry_repos?.length > 0);
 }
 
@@ -211,6 +234,7 @@ const CANONICAL_STAGE0_SCOPE_DEFAULTS = Object.freeze({
   cloud_fs: false,
   volumes: false,
   volume_ids: [],
+  ro_volume_ids: [],
   volumes_ro: false,
   devices: [],
   containers: false,

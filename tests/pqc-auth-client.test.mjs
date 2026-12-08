@@ -7016,6 +7016,137 @@ test('Phase 3 R2 H13/H14/H15/H16: strict outer-vs-manifest parity, scope_org_id 
       'unpinned',
       'H16: missing remote revocation snapshot with requireRemoteRevocations=true must fail closed',
     );
+
+    // R2-H16: Omitted, null, or empty delegation_id on official_public row MUST NOT wildcard-match!
+    const offMissingDel = { ...offItem };
+    delete offMissingDel.delegation_id;
+    for (const [label, candidateItem] of [
+      ['omitted delegation_id', offMissingDel],
+      ['null delegation_id', { ...offItem, delegation_id: null }],
+      ['empty delegation_id', { ...offItem, delegation_id: '' }],
+    ]) {
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(candidateItem, {
+          delegations: [baseDelRow],
+          trustJson: trustWithEmbedded,
+          pinnedTrustSha384: shaEmbedded,
+          nowSec: 1760000000,
+          pqcVerify: verifyMod,
+          crypto: webcrypto,
+        })).status,
+        'invalid',
+        `R2-H16: ${label} must fail closed as invalid`,
+      );
+    }
+
+    // R2-H17: Active revokedKeys rejects BOTH revoked delegate KID and revoked cold-root signer KID!
+    for (const [label, revokedKid] of [
+      ['delegate dsa_kid_hex', orgKey.dsa_kid_hex],
+      ['delegate slh_kid_hex', orgKey.slh_kid_hex],
+      ['cold-root dsa_kid_hex', coldRoot.dsa_kid_hex],
+      ['cold-root slh_kid_hex', coldRoot.slh_kid_hex],
+    ]) {
+      assert.equal(
+        (await pqcVerifyCatalogDdiItem(offItem, {
+          delegations: [],
+          revokedKeys: [revokedKid],
+          trustJson: trustWithEmbedded,
+          pinnedTrustSha384: shaEmbedded,
+          nowSec: 1760000000,
+          pqcVerify: verifyMod,
+          crypto: webcrypto,
+        })).status,
+        'invalid',
+        `R2-H17: revokedKeys containing ${label} must reject`,
+      );
+    }
+    // R2-H17: Mismatched active trustSha384 without verified os.trust.rotation.v3 fails closed!
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        delegations: [],
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        trustSha384: 'e'.repeat(96),
+        trustEpoch: 2,
+        rotations: [],
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'invalid',
+      'R2-H17: active trustSha384 jump without rotation chain must fail closed',
+    );
+    // R2-H17: Verified dual-signed rotation chain advances trust and enforces rotated key revocation!
+    const rotatedObjOk = { ...JSON.parse(trustWithEmbedded), epoch: 2 };
+    const rotatedJsonOk = JSON.stringify(rotatedObjOk);
+    const rotatedShaOk = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(rotatedJsonOk, 'utf8'))).toString('hex');
+    const rotBytesOk = new Uint8Array(Buffer.from(JSON.stringify({
+      format: 'os.trust.rotation',
+      version: 3,
+      epoch: 2,
+      previous_trust_sha384: shaEmbedded,
+      trust_b64: Buffer.from(rotatedJsonOk, 'utf8').toString('base64url'),
+    }), 'utf8'));
+    const rotSigsOk = JSON.parse(authMod.wasm_sign_publisher_dual(coldBundle.slice(), rotBytesOk, 'os.trust.rotation.v3'));
+    const rotEntryOk = {
+      payload_b64: Buffer.from(rotBytesOk).toString('base64url'),
+      signature: {
+        format: 'os.rotation-signatures',
+        version: 3,
+        mldsa: { format: 'os.signature', version: 4, alg: 'ml-dsa-87', key: coldRoot.dsa_kid_hex, signature: rotSigsOk.ml_dsa_87_sig_b64 },
+        slh: { format: 'os.signature', version: 4, alg: 'slh-dsa-sha2-256s', key: coldRoot.slh_kid_hex, signature: rotSigsOk.slh_dsa_sha2_256s_sig_b64 },
+      },
+    };
+    const rotVerified = await pqcVerifyCatalogDdiItem(offItem, {
+      delegations: [],
+      revokedKeys: [],
+      trustJson: trustWithEmbedded,
+      pinnedTrustSha384: shaEmbedded,
+      trustSha384: rotatedShaOk,
+      trustEpoch: 2,
+      rotations: [rotEntryOk],
+      nowSec: 1760000000,
+      pqcVerify: verifyMod,
+      crypto: webcrypto,
+    });
+    assert.equal(rotVerified.status, 'verified', 'R2-H17: valid os.trust.rotation.v3 chain must verify');
+    assert.equal(rotVerified.trust_sha384, rotatedShaOk);
+
+    const rotatedObjRev = { ...JSON.parse(trustWithEmbedded), epoch: 2, revoked: [orgKey.dsa_kid_hex] };
+    const rotatedJsonRev = JSON.stringify(rotatedObjRev);
+    const rotatedShaRev = Buffer.from(await webcrypto.subtle.digest('SHA-384', Buffer.from(rotatedJsonRev, 'utf8'))).toString('hex');
+    const rotBytesRev = new Uint8Array(Buffer.from(JSON.stringify({
+      format: 'os.trust.rotation',
+      version: 3,
+      epoch: 2,
+      previous_trust_sha384: shaEmbedded,
+      trust_b64: Buffer.from(rotatedJsonRev, 'utf8').toString('base64url'),
+    }), 'utf8'));
+    const rotSigsRev = JSON.parse(authMod.wasm_sign_publisher_dual(coldBundle.slice(), rotBytesRev, 'os.trust.rotation.v3'));
+    assert.equal(
+      (await pqcVerifyCatalogDdiItem(offItem, {
+        delegations: [],
+        revokedKeys: [],
+        trustJson: trustWithEmbedded,
+        pinnedTrustSha384: shaEmbedded,
+        trustSha384: rotatedShaRev,
+        trustEpoch: 2,
+        rotations: [{
+          payload_b64: Buffer.from(rotBytesRev).toString('base64url'),
+          signature: {
+            format: 'os.rotation-signatures',
+            version: 3,
+            mldsa: { format: 'os.signature', version: 4, alg: 'ml-dsa-87', key: coldRoot.dsa_kid_hex, signature: rotSigsRev.ml_dsa_87_sig_b64 },
+            slh: { format: 'os.signature', version: 4, alg: 'slh-dsa-sha2-256s', key: coldRoot.slh_kid_hex, signature: rotSigsRev.slh_dsa_sha2_256s_sig_b64 },
+          },
+        }],
+        nowSec: 1760000000,
+        pqcVerify: verifyMod,
+        crypto: webcrypto,
+      })).status,
+      'invalid',
+      'R2-H17: rotated bundle revoking delegate key must reject even if revokedKeys option omitted',
+    );
   } finally {
     orgBundle.fill(0);
     coldBundle.fill(0);

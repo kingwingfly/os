@@ -2061,9 +2061,10 @@ test('Phase 3 (#134): PublishCatalogDdi portalVaultGrants binding/swap/replay re
 });
 
 test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separate from root_digest_sha384 and enforces verified canonical catalog items', async () => {
-  const [settingsSrc, vaultWorkerSrc] = await Promise.all([
+  const [settingsSrc, vaultWorkerSrc, bridgeSrc] = await Promise.all([
     readFile(new URL('../web/gui/settings/settings.js', import.meta.url), 'utf8'),
     readFile(new URL('../web/kernel/vault-worker.js', import.meta.url), 'utf8'),
+    readFile(new URL('../web/gui/compat-bridge.js', import.meta.url), 'utf8'),
   ]);
 
   // H9: Raw `.tar` digest MUST be returned as `archive_sha384`, NEVER written into `[data-catalog-pub-digest]`.
@@ -2090,8 +2091,13 @@ test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separat
   const helperStart = settingsSrc.indexOf('function canonicalCatalogItemId(item)');
   const helperEnd = settingsSrc.indexOf('async function handleCatalogTarSelected(file)');
   assert.ok(helperStart > 0 && helperEnd > helperStart, 'canonical catalog helpers must exist in settings.js');
-  const { canonicalCatalogItemId, isActionableVerifiedCatalogItem } = new Function(
-    `${settingsSrc.slice(helperStart, helperEnd)}; return { canonicalCatalogItemId, isActionableVerifiedCatalogItem };`,
+  const {
+    canonicalCatalogItemId,
+    isActionableVerifiedCatalogItem,
+    isDigestPinnedOciRef,
+    validateCatalogPublishBacking,
+  } = new Function(
+    `${settingsSrc.slice(helperStart, helperEnd)}; return { canonicalCatalogItemId, isActionableVerifiedCatalogItem, isDigestPinnedOciRef, validateCatalogPublishBacking };`,
   )();
   const goodDigest = 'a'.repeat(96);
   const validOrg = {
@@ -2123,6 +2129,35 @@ test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separat
   assert.equal(isActionableVerifiedCatalogItem({ ...validOfficial, publisher: 'org:acme' }), false);
   assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, verification: { status: 'invalid' } }), false);
   assert.equal(isActionableVerifiedCatalogItem({ ...validOrg, revoked: true }), false);
+
+  // R2-H11 [UI]: Reject tag-only OCI refs, uppercase digests, `ddi:`, `oci://`, and unpaired volume_id/tenant!
+  const sha256Good = '0123456789abcdef'.repeat(4);
+  assert.equal(isDigestPinnedOciRef(`acme/rootfs@sha256:${sha256Good}`), true);
+  assert.equal(isDigestPinnedOciRef(`oci:registry.example.com/acme/rootfs@sha256:${sha256Good}`), true);
+  for (const badRef of [
+    'acme/rootfs:1.0.0',
+    'oci:acme/rootfs:latest',
+    `oci://registry.local/acme/rootfs@sha256:${sha256Good}`,
+    `acme/rootfs:1.0.0@sha256:${sha256Good}`,
+    `acme/rootfs@sha256:${sha256Good.toUpperCase()}`,
+    `acme/rootfs@sha256:${'a'.repeat(63)}`,
+    'ddi:acme:rootfs:1.0.0',
+    `acme/../evil@sha256:${sha256Good}`,
+    '',
+  ]) {
+    assert.equal(isDigestPinnedOciRef(badRef), false, `R2-H11: must reject oci_ref "${badRef}"`);
+  }
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: 'vol-1', oci_ref: null }).ok, true);
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: null, oci_ref: `acme/rootfs@sha256:${sha256Good}` }).ok, true);
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: 'vol-1', oci_ref: `acme/rootfs@sha256:${sha256Good}` }).ok, true);
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: 'vol-1', oci_ref: null }).ok, false, 'R2-H11: volume_id without tenant must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: 'vol-1', oci_ref: `acme/rootfs@sha256:${sha256Good}` }).ok, false, 'R2-H11: volume_id without tenant with oci_ref must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: null, oci_ref: null }).ok, false, 'R2-H11: tenant without volume_id must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: null, oci_ref: 'acme/rootfs:1.0.0' }).ok, false, 'R2-H11: tag-only oci_ref must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: 'org-acme', volume_id: 'vol-1', oci_ref: 'acme/rootfs:latest' }).ok, false, 'R2-H11: tag-only oci_ref alongside volume must be rejected');
+  assert.equal(validateCatalogPublishBacking({ tenant: null, volume_id: null, oci_ref: null }).ok, false, 'R2-H11: empty backing must be rejected');
+  assert.ok(settingsSrc.includes('validateCatalogPublishBacking({ tenant, volume_id, oci_ref })'));
+
   assert.equal(
     settingsSrc.includes('root=cowfs:remote:') || settingsSrc.includes('root=oci:catalog:'),
     false,
@@ -2132,9 +2167,27 @@ test('Phase 3 R2 H9/H12/H13: Settings tar pre-check keeps archive_sha384 separat
     settingsSrc.includes('saveBtn.disabled = busy || !matchingSr;'),
     'H13: Write BLS Entry button must remain disabled until a verified claim matches',
   );
+  // R2-H15: Separate consuming workspace `target_scope_org` wired across settings.js + compat-bridge.js!
   assert.ok(
-    settingsSrc.includes('scopeOrg: catalogOrgFilter || orgSlug'),
-    'H14: Pin button must store pins in the active filtered workspace scope_org',
+    settingsSrc.includes('scopeOrg: catalogTargetOrg || catalogOrgFilter || orgSlug'),
+    'R2-H15: Pin button must store pins in consuming target org scope before browse filter',
+  );
+  assert.ok(
+    settingsSrc.includes('if (target_scope_org) msg.target_scope_org = target_scope_org;'),
+    'R2-H15: verifyCatalogCall must forward explicit target_scope_org separately from org filter',
+  );
+  assert.ok(
+    settingsSrc.includes("targetOrgSel.dataset.catalogTargetOrg = ''")
+    && settingsSrc.includes("e.target.matches('[data-catalog-target-org]')"),
+    'R2-H15: Settings UI must expose consuming destination org selector and re-verify on change',
+  );
+  assert.ok(
+    settingsSrc.includes('verifiedScopeId !== expectedScopeId'),
+    'R2-H15: Claim submit must guard against claiming into an org whose pin scope was not verified',
+  );
+  assert.ok(
+    bridgeSrc.includes('targetScopeOrg: action.target_scope_org ?? null'),
+    'R2-H15: compat-bridge must forward target_scope_org into portal_verify_catalog',
   );
 
   // H12 static parity check: vault-worker excludes PORTAL_BOUND_VAULT_RPCS.
