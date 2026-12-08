@@ -1,10 +1,13 @@
 use os_image::*;
+#[cfg(feature = "signing")]
 use sha2::{Digest, Sha384};
+#[cfg(feature = "signing")]
 use slh_dsa::signature::rand_core::{Infallible, TryCryptoRng, TryRng};
 use std::collections::BTreeMap;
 
 /// Deterministic SHA-384 counter DRBG for repeatable test-only SLH-DSA key generation through the
 /// exact public `SigningKey::new(&mut rng) -> to_bytes() -> try_from(&[u8; 128])` path.
+#[cfg(feature = "signing")]
 struct TestDrbg {
     seed: [u8; 32],
     counter: u64,
@@ -12,6 +15,7 @@ struct TestDrbg {
     pos: usize,
 }
 
+#[cfg(feature = "signing")]
 impl TestDrbg {
     fn new(seed: [u8; 32]) -> Self {
         Self {
@@ -33,6 +37,7 @@ impl TestDrbg {
     }
 }
 
+#[cfg(feature = "signing")]
 impl TryRng for TestDrbg {
     type Error = Infallible;
 
@@ -63,8 +68,10 @@ impl TryRng for TestDrbg {
     }
 }
 
+#[cfg(feature = "signing")]
 impl TryCryptoRng for TestDrbg {}
 
+#[cfg(feature = "signing")]
 fn test_slh_key(tag: u8) -> [u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN] {
     let mut rng = TestDrbg::new([tag; 32]);
     slh_dsa_keygen(&mut rng)
@@ -182,7 +189,7 @@ fn boot_image() -> Image {
         ],
     )
 }
-fn release_v3() -> Release {
+fn release_v4() -> Release {
     Release {
         format: "os.release".into(),
         version: RELEASE_VERSION,
@@ -220,8 +227,15 @@ fn release_v3() -> Release {
         provenance: BTreeMap::new(),
     }
 }
-fn signed_mldsa(bytes: &[u8], domain: &str, seed: &[u8; 32]) -> Vec<u8> {
-    serde_json::to_vec(&sign_mldsa87(domain, bytes, seed).unwrap()).unwrap()
+
+#[cfg(feature = "signing")]
+fn signed_dual(
+    bytes: &[u8],
+    domain: &str,
+    mldsa_seed: &[u8; ML_DSA_87_SEED_LEN],
+    slh_sk: &[u8; SLH_DSA_SHA2_256S_SECRET_KEY_LEN],
+) -> Vec<u8> {
+    serde_json::to_vec(&sign_dual_v4(domain, bytes, mldsa_seed, slh_sk).unwrap()).unwrap()
 }
 
 #[test]
@@ -271,13 +285,19 @@ fn metadata_versions_and_chunk_digests_fail_closed() {
         ("acl", serde_json::json!([])),
         ("version", serde_json::json!(1)),
         ("version", serde_json::json!(2)),
-        ("version", serde_json::json!(4)),
+        ("version", serde_json::json!(IMAGE_VERSION_V3)),
+        ("version", serde_json::json!(5)),
         ("features", serde_json::json!(["unknown"])),
     ] {
         let mut v = v.clone();
         v[field] = value;
         assert!(Image::parse(&serde_json::to_vec(&v).unwrap()).is_err());
     }
+    // Explicit v3 rejection error message.
+    let mut v3_img = serde_json::to_value(base()).unwrap();
+    v3_img["version"] = serde_json::json!(IMAGE_VERSION_V3);
+    let v3_err = Image::parse(&serde_json::to_vec(&v3_img).unwrap()).unwrap_err();
+    assert!(v3_err.0.contains("v3"), "unexpected error: {v3_err}");
     v["entries"][0]["xattrs"] = serde_json::json!({"security.capability":"x"});
     assert!(Image::parse(&serde_json::to_vec(&v).unwrap()).is_err());
 
@@ -493,28 +513,105 @@ fn initramfs_and_root_template_validation_enforce_stage1_invariants() {
 }
 
 #[test]
-fn mldsa87_signature_binds_exact_bytes_v3_domain_key_id_and_revocation() {
-    let seed = [42u8; 32];
-    let pk = mldsa87_public_key_from_seed(&seed);
+fn base64url_strict_decoding_rejects_padding_non_canonical_and_wrong_lengths() {
+    let sample = [0x01u8, 0x02, 0x03, 0xff];
+    let enc = b64url_encode(&sample);
+    assert_eq!(b64url_decode_exact(&enc, sample.len()).unwrap(), sample);
+    // Reject padding `=`.
+    assert!(b64url_decode_strict(&format!("{enc}==")).is_err());
+    assert!(b64url_decode_exact(&format!("{enc}=="), sample.len()).is_err());
+    // Reject standard base64 `+` and `/`.
+    assert!(b64url_decode_strict("ab+c").is_err());
+    assert!(b64url_decode_strict("ab/c").is_err());
+    // Reject non-canonical trailing bits: 1 byte 0x00 encodes as "AA"; "AB" sets low unused bits.
+    assert_eq!(b64url_encode(&[0x00]), "AA");
+    assert_eq!(b64url_decode_exact("AA", 1).unwrap(), vec![0x00]);
+    assert!(b64url_decode_strict("AB").is_err());
+    assert!(b64url_decode_exact("AB", 1).is_err());
+    // Reject whitespace and wrong expected decoded lengths.
+    assert!(b64url_decode_strict(&format!(" {enc}")).is_err());
+    assert!(b64url_decode_exact(&enc, sample.len() + 1).is_err());
+    assert!(b64url_decode_exact(&enc, sample.len() - 1).is_err());
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn dual_signature_v4_binds_exact_bytes_domain_both_algs_and_rejects_v3_single_sig() {
+    let ml_seed = [42u8; 32];
+    let slh_sk = test_slh_key(43);
+    let ml_pk = mldsa87_public_key_from_seed(&ml_seed);
+    let slh_pk = slh_dsa_public_key_from_secret(&slh_sk).unwrap();
     let mut trust = Trust::default();
-    let id = trust.add_release_key(&pk).unwrap();
-    assert_eq!(id.len(), 96);
-    assert_eq!(id, key_id_hex(ALG_ML_DSA_87, &pk));
+    assert_eq!(trust.version, 4);
+    assert_eq!(IMAGE_VERSION, 4);
+    assert_eq!(RELEASE_VERSION, 4);
+    assert_eq!(TRUST_VERSION, 4);
+    assert_eq!(SIGNATURE_VERSION, 4);
+    let ml_id = trust.add_release_key(&ml_pk).unwrap();
+    let slh_id = trust.add_release_slh_key(&slh_pk).unwrap();
+    assert_eq!(ml_id.len(), 96);
+    assert_eq!(slh_id.len(), 96);
+    assert_eq!(ml_id, key_id_hex(ALG_ML_DSA_87, &ml_pk));
+    assert_eq!(slh_id, key_id_hex(ALG_SLH_DSA_SHA2_256S, &slh_pk));
 
     let bytes = serde_json::to_vec(&base()).unwrap();
     for domain in [
+        SIGNING_DOMAIN_RELEASE_V4,
+        SIGNING_DOMAIN_IMAGE_V4,
+        SIGNING_DOMAIN_OCI_ARTIFACT_V4,
+        SIGNING_DOMAIN_KERNEL_V4,
+    ] {
+        let sig = signed_dual(&bytes, domain, &ml_seed, &slh_sk);
+        assert_eq!(
+            trust.verify_dual(domain, &bytes, &sig).unwrap(),
+            (ml_id.clone(), slh_id.clone())
+        );
+        assert_eq!(trust.verify(domain, &bytes, &sig).unwrap(), ml_id);
+    }
+
+    let img_sig = signed_dual(&bytes, SIGNING_DOMAIN_IMAGE_V4, &ml_seed, &slh_sk);
+
+    // Signing helpers explicitly reject legacy v3 artifact domains.
+    for v3_dom in [
         SIGNING_DOMAIN_RELEASE_V3,
         SIGNING_DOMAIN_IMAGE_V3,
         SIGNING_DOMAIN_OCI_ARTIFACT_V3,
         SIGNING_DOMAIN_KERNEL_V3,
     ] {
-        let sig = signed_mldsa(&bytes, domain, &seed);
-        assert_eq!(trust.verify(domain, &bytes, &sig).unwrap(), id);
+        assert!(sign_mldsa87(v3_dom, &bytes, &ml_seed).is_err());
+        assert!(sign_slh_dsa(v3_dom, &bytes, &slh_sk).is_err());
+        assert!(sign_dual_v4(v3_dom, &bytes, &ml_seed, &slh_sk).is_err());
+        let err = trust.verify_dual(v3_dom, &bytes, &img_sig).unwrap_err();
+        assert!(err.0.contains("v3"), "unexpected error: {err}");
     }
 
-    let img_sig = signed_mldsa(&bytes, SIGNING_DOMAIN_IMAGE_V3, &seed);
+    // Single-sig v3 AND single-sig v4 `os.signature` payloads MUST be rejected with explicit error.
+    let single_v4 = serde_json::to_vec(
+        &sign_mldsa87(SIGNING_DOMAIN_IMAGE_V4, &bytes, &ml_seed).unwrap(),
+    )
+    .unwrap();
+    let err = trust
+        .verify(SIGNING_DOMAIN_IMAGE_V4, &bytes, &single_v4)
+        .unwrap_err();
+    assert!(
+        err.0.contains("single-signature"),
+        "unexpected single-sig error: {err}"
+    );
+    let mut single_v3_val: Detached = parse(&single_v4).unwrap();
+    single_v3_val.version = SIGNATURE_VERSION_V3;
+    let err = trust
+        .verify(
+            SIGNING_DOMAIN_IMAGE_V4,
+            &bytes,
+            &serde_json::to_vec(&single_v3_val).unwrap(),
+        )
+        .unwrap_err();
+    assert!(
+        err.0.contains("single-signature"),
+        "unexpected v3 single-sig error: {err}"
+    );
 
-    // v1/v2 domains and rotation domain MUST be rejected by single-sig verify.
+    // v1/v2 domains, rotation, catalog, and delegation domains rejected by artifact verify_dual.
     for bad_dom in [
         "os.image.v1",
         "os.image.v2",
@@ -522,113 +619,166 @@ fn mldsa87_signature_binds_exact_bytes_v3_domain_key_id_and_revocation() {
         "os.release.v2",
         "os.oci.artifact.v1",
         SIGNING_DOMAIN_TRUST_ROTATION_V3,
+        SIGNING_DOMAIN_CATALOG_DDI_V4,
+        SIGNING_DOMAIN_DELEGATION_V4,
     ] {
-        assert!(trust.verify(bad_dom, &bytes, &img_sig).is_err());
+        assert!(trust.verify_dual(bad_dom, &bytes, &img_sig).is_err());
     }
 
-    // Wrong v3 domain rejected (explicit FIPS 204 ctx binding).
+    // Wrong v4 domain rejected (both header mismatch AND explicit FIPS 204/205 ctx binding).
     assert!(
         trust
-            .verify(SIGNING_DOMAIN_RELEASE_V3, &bytes, &img_sig)
+            .verify_dual(SIGNING_DOMAIN_RELEASE_V4, &bytes, &img_sig)
             .is_err()
     );
+    let mut relabeled: DualSignatureV4 = parse(&img_sig).unwrap();
+    relabeled.domain = SIGNING_DOMAIN_RELEASE_V4.into();
     assert!(
         trust
-            .verify(SIGNING_DOMAIN_KERNEL_V3, &bytes, &img_sig)
+            .verify_dual(
+                SIGNING_DOMAIN_RELEASE_V4,
+                &bytes,
+                &serde_json::to_vec(&relabeled).unwrap()
+            )
             .is_err()
     );
 
-    // Empty-context ML-DSA-87 signature MUST NOT verify under v3 domain.
-    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(seed));
+    // Corrupted ML-DSA-87 alone (with valid SLH-DSA) fails closed.
+    let mut bad_ml: DualSignatureV4 = parse(&img_sig).unwrap();
+    let mut ml_raw = b64url_decode_exact(&bad_ml.mldsa.signature, ML_DSA_87_SIGNATURE_LEN).unwrap();
+    ml_raw[17] ^= 0x01;
+    bad_ml.mldsa.signature = b64url_encode(&ml_raw);
+    assert!(
+        trust
+            .verify_dual(
+                SIGNING_DOMAIN_IMAGE_V4,
+                &bytes,
+                &serde_json::to_vec(&bad_ml).unwrap()
+            )
+            .is_err()
+    );
+
+    // Corrupted SLH-DSA-SHA2-256s alone (with valid ML-DSA-87) fails closed.
+    let mut bad_slh: DualSignatureV4 = parse(&img_sig).unwrap();
+    let mut slh_raw =
+        b64url_decode_exact(&bad_slh.slh.signature, SLH_DSA_SHA2_256S_SIGNATURE_LEN).unwrap();
+    slh_raw[4096] ^= 0x80;
+    bad_slh.slh.signature = b64url_encode(&slh_raw);
+    assert!(
+        trust
+            .verify_dual(
+                SIGNING_DOMAIN_IMAGE_V4,
+                &bytes,
+                &serde_json::to_vec(&bad_slh).unwrap()
+            )
+            .is_err()
+    );
+
+    // Downgraded DualSignatureV4 version = 3 rejected explicitly.
+    let mut bad_ver: DualSignatureV4 = parse(&img_sig).unwrap();
+    bad_ver.version = SIGNATURE_VERSION_V3;
+    let err = trust
+        .verify_dual(
+            SIGNING_DOMAIN_IMAGE_V4,
+            &bytes,
+            &serde_json::to_vec(&bad_ver).unwrap(),
+        )
+        .unwrap_err();
+    assert!(err.0.contains("v3"), "unexpected error: {err}");
+
+    // Empty-context ML-DSA-87 signature MUST NOT verify inside DualSignatureV4.
+    let sk = ml_dsa::SigningKey::<ml_dsa::MlDsa87>::from_seed(&ml_dsa::Seed::from(ml_seed));
     let empty_ctx = sk
         .expanded_key()
         .sign_deterministic(&bytes, b"")
         .unwrap()
         .encode();
-    let empty_detached = serde_json::to_vec(&Detached {
-        format: "os.signature".into(),
-        version: SIGNATURE_VERSION,
-        alg: ALG_ML_DSA_87.into(),
-        key: id.clone(),
-        signature: b64url_encode(empty_ctx.as_slice()),
-    })
-    .unwrap();
+    let mut empty_dual: DualSignatureV4 = parse(&img_sig).unwrap();
+    empty_dual.mldsa.signature = b64url_encode(empty_ctx.as_slice());
     assert!(
         trust
-            .verify(SIGNING_DOMAIN_IMAGE_V3, &bytes, &empty_detached)
+            .verify_dual(
+                SIGNING_DOMAIN_IMAGE_V4,
+                &bytes,
+                &serde_json::to_vec(&empty_dual).unwrap()
+            )
             .is_err()
     );
 
-    // Raw-byte tampering (even a single trailing space) rejected.
+    // Raw-byte tampering (single trailing space) rejected.
     let mut changed = bytes.clone();
     changed.push(b' ');
     assert!(
         trust
-            .verify(SIGNING_DOMAIN_IMAGE_V3, &changed, &img_sig)
+            .verify_dual(SIGNING_DOMAIN_IMAGE_V4, &changed, &img_sig)
             .is_err()
     );
 
-    // Untrusted empty trust bundle rejected.
+    // Trust missing release_slh_keys rejected even when ML-DSA release key matches.
+    let mut no_slh_trust = trust.clone();
+    no_slh_trust.release_slh_keys.clear();
     assert!(
-        Trust::default()
-            .verify(SIGNING_DOMAIN_IMAGE_V3, &bytes, &img_sig)
+        no_slh_trust
+            .verify_dual(SIGNING_DOMAIN_IMAGE_V4, &bytes, &img_sig)
             .is_err()
     );
 
-    // Key ID mismatch in Trust rejected by both validate() and verify().
+    // Legacy v3 Trust rejected explicitly.
+    let mut v3_trust_val = serde_json::to_value(&trust).unwrap();
+    v3_trust_val["version"] = serde_json::json!(TRUST_VERSION_V3);
+    let err = Trust::parse(&serde_json::to_vec(&v3_trust_val).unwrap()).unwrap_err();
+    assert!(err.0.contains("v3"), "unexpected error: {err}");
+
+    // Key ID mismatch in Trust rejected.
     let mut bad_key_id_trust = Trust::default();
     bad_key_id_trust.release_keys.insert(
         "a".repeat(96),
         TrustKeyEntry {
             alg: ALG_ML_DSA_87.into(),
-            public_key: b64url_encode(&pk),
+            public_key: b64url_encode(&ml_pk),
         },
     );
     assert!(bad_key_id_trust.validate().is_err());
+
+    // Revoking SLH-DSA key alone immediately fails verification.
+    let mut revoked_slh = trust.clone();
+    revoked_slh.revoked.insert(slh_id);
     assert!(
-        bad_key_id_trust
-            .verify(SIGNING_DOMAIN_IMAGE_V3, &bytes, &img_sig)
+        revoked_slh
+            .verify_dual(SIGNING_DOMAIN_IMAGE_V4, &bytes, &img_sig)
             .is_err()
     );
 
-    // Mismatched alg in detached signature rejected.
-    let mut bad_alg: Detached = parse(&img_sig).unwrap();
-    bad_alg.alg = ALG_SLH_DSA_SHA2_256S.into();
+    // Revoking ML-DSA key alone immediately fails verification.
+    trust.revoked.insert(ml_id);
     assert!(
         trust
-            .verify(
-                SIGNING_DOMAIN_IMAGE_V3,
-                &bytes,
-                &serde_json::to_vec(&bad_alg).unwrap()
-            )
-            .is_err()
-    );
-
-    // Revocation wins immediately.
-    trust.revoked.insert(id);
-    assert!(
-        trust
-            .verify(SIGNING_DOMAIN_IMAGE_V3, &bytes, &img_sig)
+            .verify_dual(SIGNING_DOMAIN_IMAGE_V4, &bytes, &img_sig)
             .is_err()
     );
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
     let root_ml_1 = [0x11u8; 32];
     let root_slh_1 = test_slh_key(0x21);
-    let rel_1 = [0x31u8; 32];
+    let rel_ml_1 = [0x31u8; 32];
+    let rel_slh_1 = test_slh_key(0x41);
 
     let root_ml_2 = [0x12u8; 32];
     let root_slh_2 = test_slh_key(0x22);
-    let rel_2 = [0x32u8; 32];
+    let rel_ml_2 = [0x32u8; 32];
+    let rel_slh_2 = test_slh_key(0x42);
 
     // Epoch 1 trust bundle.
     let mut trust1 = Trust {
         epoch: 1,
         min_release_seq: 1,
+        min_delegation_revocation_seq: 2,
         ..Trust::default()
     };
+    trust1.revoked_delegations.insert("del-old-0".into());
     let root_ml_1_id = trust1
         .add_root_mldsa_key(&mldsa87_public_key_from_seed(&root_ml_1))
         .unwrap();
@@ -636,16 +786,22 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
         .add_root_slh_key(&slh_dsa_public_key_from_secret(&root_slh_1).unwrap())
         .unwrap();
     let rel_1_id = trust1
-        .add_release_key(&mldsa87_public_key_from_seed(&rel_1))
+        .add_release_key(&mldsa87_public_key_from_seed(&rel_ml_1))
+        .unwrap();
+    trust1
+        .add_release_slh_key(&slh_dsa_public_key_from_secret(&rel_slh_1).unwrap())
         .unwrap();
     // Preserve custom pretty formatting to verify exact raw-byte hashing across chained rotations!
     let raw_t1 = serde_json::to_vec_pretty(&trust1).unwrap();
 
-    // Epoch 2 trust bundle: revokes rel_1, adds rel_2 + root_2 keys, bumps min_release_seq = 5.
+    // Epoch 2 trust bundle: revokes rel_1, adds rel_2 + root_2 keys, bumps min_release_seq = 5,
+    // raises min_delegation_revocation_seq = 4, and revokes "del-old-1".
     let mut trust2 = trust1.clone();
     trust2.epoch = 2;
     trust2.min_release_seq = 5;
+    trust2.min_delegation_revocation_seq = 4;
     trust2.revoked.insert(rel_1_id.clone());
+    trust2.revoked_delegations.insert("del-old-1".into());
     trust2
         .add_root_mldsa_key(&mldsa87_public_key_from_seed(&root_ml_2))
         .unwrap();
@@ -653,7 +809,10 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
         .add_root_slh_key(&slh_dsa_public_key_from_secret(&root_slh_2).unwrap())
         .unwrap();
     let rel_2_id = trust2
-        .add_release_key(&mldsa87_public_key_from_seed(&rel_2))
+        .add_release_key(&mldsa87_public_key_from_seed(&rel_ml_2))
+        .unwrap();
+    trust2
+        .add_release_slh_key(&slh_dsa_public_key_from_secret(&rel_slh_2).unwrap())
         .unwrap();
     let raw_t2 = serde_json::to_vec(&trust2).unwrap();
 
@@ -663,22 +822,22 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
     let (verified_raw_t2, verified_t2) = Trust::verify_rotation(&raw_t1, &rot_1_2, &sig_1_2).unwrap();
     assert_eq!(verified_raw_t2, raw_t2);
     assert_eq!(verified_t2, trust2);
-    // After rotation, rel_1 is revoked and rel_2 verifies cleanly.
+    // After rotation, rel_1 is revoked and rel_2 dual-verifies cleanly.
     assert!(
         verified_t2
             .verify(
-                SIGNING_DOMAIN_IMAGE_V3,
+                SIGNING_DOMAIN_IMAGE_V4,
                 b"{}",
-                &signed_mldsa(b"{}", SIGNING_DOMAIN_IMAGE_V3, &rel_1)
+                &signed_dual(b"{}", SIGNING_DOMAIN_IMAGE_V4, &rel_ml_1, &rel_slh_1)
             )
             .is_err()
     );
     assert_eq!(
         verified_t2
             .verify(
-                SIGNING_DOMAIN_IMAGE_V3,
+                SIGNING_DOMAIN_IMAGE_V4,
                 b"{}",
-                &signed_mldsa(b"{}", SIGNING_DOMAIN_IMAGE_V3, &rel_2)
+                &signed_dual(b"{}", SIGNING_DOMAIN_IMAGE_V4, &rel_ml_2, &rel_slh_2)
             )
             .unwrap(),
         rel_2_id
@@ -701,7 +860,8 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
 
     // 1. Corrupting ONLY the ML-DSA-87 signature fails closed even with valid SLH-DSA-SHA2-256s!
     let mut bad_ml_sigs: RotationSignatures = parse(&sig_1_2).unwrap();
-    let mut ml_bytes = b64url_decode_exact(&bad_ml_sigs.mldsa.signature, ML_DSA_87_SIGNATURE_LEN).unwrap();
+    let mut ml_bytes =
+        b64url_decode_exact(&bad_ml_sigs.mldsa.signature, ML_DSA_87_SIGNATURE_LEN).unwrap();
     ml_bytes[0] ^= 0x01;
     bad_ml_sigs.mldsa.signature = b64url_encode(&ml_bytes);
     assert!(
@@ -731,7 +891,7 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
     // 3. Release key cannot stand in for root_mldsa_keys!
     let mut rel_as_root: RotationSignatures = parse(&sig_1_2).unwrap();
     rel_as_root.mldsa =
-        sign_mldsa87(SIGNING_DOMAIN_TRUST_ROTATION_V3, &rot_1_2, &rel_1).unwrap();
+        sign_mldsa87(SIGNING_DOMAIN_TRUST_ROTATION_V3, &rot_1_2, &rel_ml_1).unwrap();
     assert!(
         Trust::verify_rotation(
             &raw_t1,
@@ -752,8 +912,7 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
     assert!(Trust::verify_rotation(&raw_t1, &tampered_rot, &sig_1_2).is_err());
 
     // Helper to build raw dual-signed rotation without self-verification for negative policy tests.
-    let sign_unchecked = |cur_raw: &[u8], rot: &TrustRotation| -> (Vec<u8>, Vec<u8>) {
-        let _ = cur_raw;
+    let sign_unchecked = |rot: &TrustRotation| -> (Vec<u8>, Vec<u8>) {
         let rot_raw = serde_json::to_vec(rot).unwrap();
         let sigs = RotationSignatures {
             format: "os.rotation-signatures".into(),
@@ -764,7 +923,7 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
         (rot_raw, serde_json::to_vec(&sigs).unwrap())
     };
 
-    // 6. Epoch rollback / skip rejected (epoch 2 -> 2 or epoch 2 -> 4).
+    // 6. Epoch rollback / skip rejected (epoch 2 -> 1, 2, or 4).
     for bad_epoch in [1u64, 2, 4] {
         let mut t = trust2.clone();
         t.epoch = bad_epoch;
@@ -775,8 +934,10 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
             epoch: bad_epoch,
             previous_trust_sha384: sha384_hex(&raw_t2),
             trust_b64: b64url_encode(&t_raw),
+            min_delegation_revocation_seq: None,
+            revoked_delegations: vec![],
         };
-        let (r, s) = sign_unchecked(&raw_t2, &rot);
+        let (r, s) = sign_unchecked(&rot);
         assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
     }
 
@@ -792,8 +953,10 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
             epoch: 3,
             previous_trust_sha384: sha384_hex(&raw_t2),
             trust_b64: b64url_encode(&t_raw),
+            min_delegation_revocation_seq: None,
+            revoked_delegations: vec![],
         };
-        let (r, s) = sign_unchecked(&raw_t2, &rot);
+        let (r, s) = sign_unchecked(&rot);
         assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
     }
 
@@ -809,15 +972,74 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
             epoch: 3,
             previous_trust_sha384: sha384_hex(&raw_t2),
             trust_b64: b64url_encode(&t_raw),
+            min_delegation_revocation_seq: None,
+            revoked_delegations: vec![],
         };
-        let (r, s) = sign_unchecked(&raw_t2, &rot);
+        let (r, s) = sign_unchecked(&rot);
+        assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
+    }
+
+    // 8b. min_delegation_revocation_seq rollback rejected (4 -> 3)!
+    {
+        let mut t = trust2.clone();
+        t.epoch = 3;
+        t.min_delegation_revocation_seq = 3;
+        let t_raw = serde_json::to_vec(&t).unwrap();
+        let rot = TrustRotation {
+            format: "os.trust.rotation".into(),
+            version: ROTATION_VERSION,
+            epoch: 3,
+            previous_trust_sha384: sha384_hex(&raw_t2),
+            trust_b64: b64url_encode(&t_raw),
+            min_delegation_revocation_seq: Some(3),
+            revoked_delegations: vec![],
+        };
+        let (r, s) = sign_unchecked(&rot);
+        assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
+    }
+
+    // 8c. Dropping a previously revoked delegation rejected!
+    {
+        let mut t = trust2.clone();
+        t.epoch = 3;
+        t.revoked_delegations.remove("del-old-0");
+        let t_raw = serde_json::to_vec(&t).unwrap();
+        let rot = TrustRotation {
+            format: "os.trust.rotation".into(),
+            version: ROTATION_VERSION,
+            epoch: 3,
+            previous_trust_sha384: sha384_hex(&raw_t2),
+            trust_b64: b64url_encode(&t_raw),
+            min_delegation_revocation_seq: Some(4),
+            revoked_delegations: vec!["del-old-1".into()],
+        };
+        let (r, s) = sign_unchecked(&rot);
+        assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
+    }
+
+    // 8d. Rotation payload min_delegation_revocation_seq disagreeing with next_trust rejected!
+    {
+        let mut t = trust2.clone();
+        t.epoch = 3;
+        t.min_delegation_revocation_seq = 5;
+        let t_raw = serde_json::to_vec(&t).unwrap();
+        let rot = TrustRotation {
+            format: "os.trust.rotation".into(),
+            version: ROTATION_VERSION,
+            epoch: 3,
+            previous_trust_sha384: sha384_hex(&raw_t2),
+            trust_b64: b64url_encode(&t_raw),
+            min_delegation_revocation_seq: Some(6),
+            revoked_delegations: vec![],
+        };
+        let (r, s) = sign_unchecked(&rot);
         assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
     }
 
     // 9. Duplicate JSON keys inside trust_b64 payload rejected via strict::parse!
     {
         let dup_json = format!(
-            r#"{{"format":"os.trust","version":3,"epoch":3,"epoch":3,"min_release_seq":5,"root_mldsa_keys":{{}},"root_slh_keys":{{}},"release_keys":{{}},"revoked":["{rel_1_id}"]}}"#
+            r#"{{"format":"os.trust","version":4,"epoch":3,"epoch":3,"min_release_seq":5,"root_mldsa_keys":{{}},"root_slh_keys":{{}},"release_keys":{{}},"revoked":["{rel_1_id}"]}}"#
         );
         let rot = TrustRotation {
             format: "os.trust.rotation".into(),
@@ -825,8 +1047,10 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
             epoch: 3,
             previous_trust_sha384: sha384_hex(&raw_t2),
             trust_b64: b64url_encode(dup_json.as_bytes()),
+            min_delegation_revocation_seq: None,
+            revoked_delegations: vec![],
         };
-        let (r, s) = sign_unchecked(&raw_t2, &rot);
+        let (r, s) = sign_unchecked(&rot);
         assert!(Trust::verify_rotation(&raw_t2, &r, &s).is_err());
     }
 
@@ -840,9 +1064,404 @@ fn dual_signed_trust_rotation_enforces_both_roots_monotonicity_and_raw_bytes() {
     }
 }
 
+#[cfg(feature = "signing")]
 #[test]
-fn release_v3_compatibility_and_loader_binding_fail_closed() {
-    let mut r = release_v3();
+fn catalog_ddi_v4_transcript_and_dual_signature_tamper_rejections() {
+    let ml_seed = [0x51u8; 32];
+    let slh_sk = test_slh_key(0x52);
+    let ml_pk = mldsa87_public_key_from_seed(&ml_seed);
+    let slh_pk = slh_dsa_public_key_from_secret(&slh_sk).unwrap();
+    let expected_ml_kid = key_id_hex(ALG_ML_DSA_87, &ml_pk);
+    let expected_slh_kid = key_id_hex(ALG_SLH_DSA_SHA2_256S, &slh_pk);
+
+    let base_manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: "org:acme".into(),
+        scope: CatalogScope::Org,
+        kind: DdiKind::Rootfs,
+        slug: "dev-sysroot".into(),
+        version: "1.2.3-rc.1+build4".into(),
+        publisher_key_id: "pubk:acme-main".into(),
+        key_epoch: 3,
+        root_digest_sha384: digest(b"cowfs-merkle-root"),
+        encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+        oci_ref: Some("acme/dev-sysroot:1.2.3".into()),
+        volume_id: Some("vol-abc-123".into()),
+        tenant: Some("acme".into()),
+        description: Some("Acme Rust dev sysroot".into()),
+        architecture: Some("wasm32".into()),
+        size_bytes: Some(1_048_576),
+        created_at: Some(1_760_000_000),
+    };
+    let manifest_json = serde_json::to_vec(&base_manifest).unwrap();
+
+    // Byte-for-byte transcript layout assertion (`#1101` §1).
+    let transcript = catalog_ddi_v4_transcript(&base_manifest, &manifest_json).unwrap();
+    let fields = pqc_common::decode_fields(&transcript).unwrap();
+    assert_eq!(fields.len(), 11);
+    assert_eq!(fields[0], b"os.catalog.ddi.v4");
+    assert_eq!(fields[1], b"4");
+    assert_eq!(fields[2], b"org:acme");
+    assert_eq!(fields[3], b"org");
+    assert_eq!(fields[4], b"rootfs");
+    assert_eq!(fields[5], b"dev-sysroot");
+    assert_eq!(fields[6], b"1.2.3-rc.1+build4");
+    assert_eq!(fields[7], b"pubk:acme-main");
+    assert_eq!(fields[8], &3u32.to_be_bytes());
+    assert_eq!(fields[9], base_manifest.root_digest_sha384.as_bytes());
+    let expected_hash = Sha384::digest(&manifest_json);
+    assert_eq!(fields[10], expected_hash.as_slice());
+    assert_eq!(fields[10].len(), 48);
+
+    // Positive dual-sig sign & verify.
+    let sig = sign_catalog_ddi_v4(&manifest_json, &ml_seed, &slh_sk).unwrap();
+    assert_eq!(sig.version, 4);
+    assert_eq!(sig.domain, SIGNING_DOMAIN_CATALOG_DDI_V4);
+    let (parsed, dsa_kid, slh_kid) =
+        verify_catalog_ddi_v4(&manifest_json, &sig, &ml_pk, &slh_pk).unwrap();
+    assert_eq!(parsed, base_manifest);
+    assert_eq!(dsa_kid, expected_ml_kid);
+    assert_eq!(slh_kid, expected_slh_kid);
+
+    // Tampering any canonical field or even whitespace MUST reject the signature.
+    let mut mutations: Vec<CatalogDdiManifestV4> = Vec::new();
+    let mut m = base_manifest.clone();
+    m.publisher = "org:evil".into();
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.scope = CatalogScope::Private;
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.kind = DdiKind::Sysext;
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.slug = "other-sysroot".into();
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.version = "1.2.4".into();
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.publisher_key_id = "pubk:spoofed".into();
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.key_epoch = 4;
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.root_digest_sha384 = digest(b"tampered-root");
+    mutations.push(m);
+    let mut m = base_manifest.clone();
+    m.description = Some("tampered description".into());
+    mutations.push(m);
+    for tampered in mutations {
+        let raw = serde_json::to_vec(&tampered).unwrap();
+        assert!(verify_catalog_ddi_v4(&raw, &sig, &ml_pk, &slh_pk).is_err());
+    }
+    let mut ws = manifest_json.clone();
+    ws.push(b' ');
+    assert!(verify_catalog_ddi_v4(&ws, &sig, &ml_pk, &slh_pk).is_err());
+
+    // Corrupted ML-DSA or SLH-DSA rejected.
+    let mut bad_ml = sig.clone();
+    let mut raw_ml = b64url_decode_exact(&bad_ml.mldsa.signature, ML_DSA_87_SIGNATURE_LEN).unwrap();
+    raw_ml[0] ^= 0x01;
+    bad_ml.mldsa.signature = b64url_encode(&raw_ml);
+    assert!(verify_catalog_ddi_v4(&manifest_json, &bad_ml, &ml_pk, &slh_pk).is_err());
+
+    let mut bad_slh = sig;
+    let mut raw_slh =
+        b64url_decode_exact(&bad_slh.slh.signature, SLH_DSA_SHA2_256S_SIGNATURE_LEN).unwrap();
+    raw_slh[0] ^= 0x01;
+    bad_slh.slh.signature = b64url_encode(&raw_slh);
+    assert!(verify_catalog_ddi_v4(&manifest_json, &bad_slh, &ml_pk, &slh_pk).is_err());
+
+    // Scope, publisher, encryption_mode, key_epoch, and unknown/duplicate field rejections.
+    assert!(CatalogScope::parse("public").is_err());
+    assert!(CatalogScope::parse("community").is_err());
+    for (s, expected) in [
+        ("official_public", CatalogScope::OfficialPublic),
+        ("private", CatalogScope::Private),
+        ("org", CatalogScope::Org),
+    ] {
+        assert_eq!(CatalogScope::parse(s).unwrap(), expected);
+        assert_eq!(expected.as_str(), s);
+    }
+    for (k, expected) in [
+        ("rootfs", DdiKind::Rootfs),
+        ("boot", DdiKind::Boot),
+        ("sysext", DdiKind::Sysext),
+        ("confext", DdiKind::Confext),
+        ("home", DdiKind::Home),
+    ] {
+        assert_eq!(DdiKind::parse(k).unwrap(), expected);
+        assert_eq!(expected.as_str(), k);
+    }
+    assert!(DdiKind::parse("kernel").is_err());
+
+    let mut bad_official_pub = base_manifest.clone();
+    bad_official_pub.scope = CatalogScope::OfficialPublic;
+    bad_official_pub.encryption_mode = Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into());
+    assert!(bad_official_pub.validate().is_err()); // publisher != "root"
+
+    let mut bad_official_enc = bad_official_pub;
+    bad_official_enc.publisher = OFFICIAL_PUBLISHER.into();
+    assert!(bad_official_enc.validate().is_ok());
+    bad_official_enc.encryption_mode = Some(ENCRYPTION_MODE_ENCRYPTED.into());
+    assert!(bad_official_enc.validate().is_err());
+
+    let mut bad_org_enc = base_manifest.clone();
+    bad_org_enc.encryption_mode = Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into());
+    assert!(bad_org_enc.validate().is_err());
+
+    let mut bad_epoch = base_manifest.clone();
+    bad_epoch.key_epoch = 0;
+    assert!(bad_epoch.validate().is_err());
+
+    let mut bad_extra = serde_json::to_value(&base_manifest).unwrap();
+    bad_extra["extra"] = serde_json::json!("nope");
+    assert!(CatalogDdiManifestV4::parse(&serde_json::to_vec(&bad_extra).unwrap()).is_err());
+}
+
+#[cfg(feature = "signing")]
+#[test]
+fn cold_root_delegation_v4_validation_expiry_revocation_and_official_ddi_binding() {
+    let root_ml = [0x71u8; 32];
+    let root_slh = test_slh_key(0x72);
+    let del_ml = [0x73u8; 32];
+    let del_slh = test_slh_key(0x74);
+    let rel_ml = [0x75u8; 32];
+    let rel_slh = test_slh_key(0x76);
+
+    let del_ml_pk = mldsa87_public_key_from_seed(&del_ml);
+    let del_slh_pk = slh_dsa_public_key_from_secret(&del_slh).unwrap();
+    let del_ml_kid = key_id_hex(ALG_ML_DSA_87, &del_ml_pk);
+    let del_slh_kid = key_id_hex(ALG_SLH_DSA_SHA2_256S, &del_slh_pk);
+
+    let mut trust = Trust {
+        epoch: 1,
+        min_delegation_revocation_seq: 5,
+        ..Trust::default()
+    };
+    trust
+        .add_root_mldsa_key(&mldsa87_public_key_from_seed(&root_ml))
+        .unwrap();
+    trust
+        .add_root_slh_key(&slh_dsa_public_key_from_secret(&root_slh).unwrap())
+        .unwrap();
+    trust
+        .add_release_key(&mldsa87_public_key_from_seed(&rel_ml))
+        .unwrap();
+    trust
+        .add_release_slh_key(&slh_dsa_public_key_from_secret(&rel_slh).unwrap())
+        .unwrap();
+
+    let delegation = ColdRootDelegationV4 {
+        version: DELEGATION_VERSION,
+        delegation_id: "del-root-2026-q4".into(),
+        scope: "official_public".into(),
+        publisher: "root".into(),
+        publisher_key_id: "pubk:root-official".into(),
+        key_epoch: 2,
+        ml_dsa_87_pk_b64: b64url_encode(&del_ml_pk),
+        dsa_kid_hex: del_ml_kid.clone(),
+        slh_dsa_sha2_256s_pk_b64: b64url_encode(&del_slh_pk),
+        slh_kid_hex: del_slh_kid.clone(),
+        not_before: 1_000,
+        expires_at: 2_000,
+        revocation_seq: 5,
+    };
+
+    // Byte-for-byte transcript layout assertion (`#1101` §2).
+    let transcript = delegation_v4_transcript(&delegation).unwrap();
+    let fields = pqc_common::decode_fields(&transcript).unwrap();
+    assert_eq!(fields.len(), 14);
+    assert_eq!(fields[0], b"os.delegation.v4");
+    assert_eq!(fields[1], b"4");
+    assert_eq!(fields[2], b"del-root-2026-q4");
+    assert_eq!(fields[3], b"official_public");
+    assert_eq!(fields[4], b"root");
+    assert_eq!(fields[5], b"pubk:root-official");
+    assert_eq!(fields[6], &2u32.to_be_bytes());
+    assert_eq!(fields[7], del_ml_kid.as_bytes());
+    assert_eq!(fields[8], del_slh_kid.as_bytes());
+    assert_eq!(fields[9], &1_000u64.to_be_bytes());
+    assert_eq!(fields[10], &2_000u64.to_be_bytes());
+    assert_eq!(fields[11], &5u64.to_be_bytes());
+    assert_eq!(fields[12], del_ml_pk.as_slice());
+    assert_eq!(fields[13], del_slh_pk.as_slice());
+
+    let signed = sign_cold_root_delegation_v4(delegation.clone(), &root_ml, &root_slh).unwrap();
+    let rt = SignedColdRootDelegationV4::parse(&serde_json::to_vec(&signed).unwrap()).unwrap();
+    assert_eq!(rt, signed);
+
+    // Valid at inclusive `not_before` and `expires_at - 1`.
+    assert_eq!(
+        signed.verify_cold_root_delegation_v4(&trust, 1_000).unwrap(),
+        (del_ml_pk.clone(), del_slh_pk.clone())
+    );
+    assert!(signed.verify_cold_root_delegation_v4(&trust, 1_999).is_ok());
+
+    // Not-yet-valid and expired rejected (`now < not_before`, `now >= expires_at`).
+    assert!(signed.verify_cold_root_delegation_v4(&trust, 999).is_err());
+    assert!(signed.verify_cold_root_delegation_v4(&trust, 2_000).is_err());
+    assert!(signed.verify_cold_root_delegation_v4(&trust, 2_500).is_err());
+
+    // `revocation_seq` below `trust.min_delegation_revocation_seq` rejected.
+    let mut higher_floor = trust.clone();
+    higher_floor.min_delegation_revocation_seq = 6;
+    assert!(
+        signed
+            .verify_cold_root_delegation_v4(&higher_floor, 1_500)
+            .is_err()
+    );
+
+    // Revoked `delegation_id` rejected.
+    let mut revoked_id = trust.clone();
+    revoked_id
+        .revoked_delegations
+        .insert("del-root-2026-q4".into());
+    assert!(
+        signed
+            .verify_cold_root_delegation_v4(&revoked_id, 1_500)
+            .is_err()
+    );
+
+    // Revoked delegate ML-DSA or SLH-DSA KID rejected.
+    let mut revoked_dsa = trust.clone();
+    revoked_dsa.revoked.insert(del_ml_kid.clone());
+    assert!(
+        signed
+            .verify_cold_root_delegation_v4(&revoked_dsa, 1_500)
+            .is_err()
+    );
+    let mut revoked_slh = trust.clone();
+    revoked_slh.revoked.insert(del_slh_kid.clone());
+    assert!(
+        signed
+            .verify_cold_root_delegation_v4(&revoked_slh, 1_500)
+            .is_err()
+    );
+
+    // Derived KID mismatch rejected.
+    let mut bad_kid = delegation.clone();
+    bad_kid.dsa_kid_hex = "0".repeat(96);
+    assert!(bad_kid.validate().is_err());
+    let mut bad_slh_kid = delegation.clone();
+    bad_slh_kid.slh_kid_hex = "0".repeat(96);
+    assert!(bad_slh_kid.validate().is_err());
+
+    // Even when cryptographically signed by BOTH cold-root keys, invalid scope / publisher /
+    // time window MUST fail verification!
+    let force_sign = |d: ColdRootDelegationV4| -> SignedColdRootDelegationV4 {
+        let t = delegation_v4_transcript(&d).unwrap();
+        let sig = sign_dual_v4(SIGNING_DOMAIN_DELEGATION_V4, &t, &root_ml, &root_slh).unwrap();
+        SignedColdRootDelegationV4 {
+            delegation: d,
+            signature: sig,
+        }
+    };
+    for bad_scope in ["private", "org", "public"] {
+        let mut d = delegation.clone();
+        d.scope = bad_scope.into();
+        assert!(
+            force_sign(d)
+                .verify_cold_root_delegation_v4(&trust, 1_500)
+                .is_err()
+        );
+    }
+    let mut bad_pub = delegation.clone();
+    bad_pub.publisher = "acme".into();
+    assert!(
+        force_sign(bad_pub)
+            .verify_cold_root_delegation_v4(&trust, 1_500)
+            .is_err()
+    );
+    for (nb, exp) in [(1_500, 1_500), (2_000, 1_000)] {
+        let mut d = delegation.clone();
+        d.not_before = nb;
+        d.expires_at = exp;
+        assert!(
+            force_sign(d)
+                .verify_cold_root_delegation_v4(&trust, 1_500)
+                .is_err()
+        );
+    }
+
+    // Release keys cannot sign a cold-root delegation!
+    let forged = sign_cold_root_delegation_v4(delegation, &rel_ml, &rel_slh).unwrap();
+    assert!(forged.verify_cold_root_delegation_v4(&trust, 1_500).is_err());
+
+    // Embedded delegation works with `verify_dual_at` (within window), rejected by `verify_dual`
+    // (no timestamp), rejected outside window, and NEVER mix-and-matched with `release_keys`.
+    let mut trust_with_del = trust.clone();
+    trust_with_del.delegations.push(signed.clone());
+    let artifact = b"{\"format\":\"os.image\"}";
+    let del_sig = signed_dual(artifact, SIGNING_DOMAIN_IMAGE_V4, &del_ml, &del_slh);
+    assert!(
+        trust_with_del
+            .verify_dual(SIGNING_DOMAIN_IMAGE_V4, artifact, &del_sig)
+            .is_err()
+    );
+    assert_eq!(
+        trust_with_del
+            .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, artifact, &del_sig, 1_500)
+            .unwrap(),
+        (del_ml_kid.clone(), del_slh_kid.clone())
+    );
+    assert!(
+        trust_with_del
+            .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, artifact, &del_sig, 2_000)
+            .is_err()
+    );
+    let mixed_sig = signed_dual(artifact, SIGNING_DOMAIN_IMAGE_V4, &rel_ml, &del_slh);
+    assert!(
+        trust_with_del
+            .verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, artifact, &mixed_sig, 1_500)
+            .is_err()
+    );
+
+    // End-to-end `verify_official_catalog_ddi_v4`: positive + publisher_key_id/key_epoch mismatch.
+    let official_manifest = CatalogDdiManifestV4 {
+        schema_version: CATALOG_DDI_VERSION,
+        publisher: "root".into(),
+        scope: CatalogScope::OfficialPublic,
+        kind: DdiKind::Boot,
+        slug: "official-boot".into(),
+        version: "4.0.0".into(),
+        publisher_key_id: "pubk:root-official".into(),
+        key_epoch: 2,
+        root_digest_sha384: digest(b"official-boot-root"),
+        encryption_mode: Some(ENCRYPTION_MODE_PUBLIC_UNENCRYPTED.into()),
+        oci_ref: None,
+        volume_id: None,
+        tenant: None,
+        description: None,
+        architecture: Some("wasm32".into()),
+        size_bytes: None,
+        created_at: None,
+    };
+    let official_raw = serde_json::to_vec(&official_manifest).unwrap();
+    let official_sig = sign_catalog_ddi_v4(&official_raw, &del_ml, &del_slh).unwrap();
+    assert!(
+        verify_official_catalog_ddi_v4(&official_raw, &official_sig, &signed, &trust, 1_500)
+            .is_ok()
+    );
+    assert!(
+        verify_official_catalog_ddi_v4(&official_raw, &official_sig, &signed, &trust, 2_000)
+            .is_err()
+    );
+    let mut wrong_epoch = official_manifest;
+    wrong_epoch.key_epoch = 3;
+    let wrong_epoch_raw = serde_json::to_vec(&wrong_epoch).unwrap();
+    let wrong_epoch_sig = sign_catalog_ddi_v4(&wrong_epoch_raw, &del_ml, &del_slh).unwrap();
+    assert!(
+        verify_official_catalog_ddi_v4(&wrong_epoch_raw, &wrong_epoch_sig, &signed, &trust, 1_500)
+            .is_err()
+    );
+}
+
+#[test]
+fn release_v4_compatibility_and_loader_binding_fail_closed() {
+    let mut r = release_v4();
     assert!(r.validate().is_ok());
     assert!(r.verify_boot_loader(&boot_image()).is_ok());
     assert_eq!(
@@ -855,10 +1474,13 @@ fn release_v3_compatibility_and_loader_binding_fail_closed() {
         ]
     );
 
-    // v1 and v2 release manifests are refused.
-    for bad_ver in [1u32, 2, 4] {
+    // v1, v2, v3, and v5 release manifests are refused.
+    for bad_ver in [1u32, 2, RELEASE_VERSION_V3, 5] {
         r.version = bad_ver;
-        assert!(r.validate().is_err());
+        let err = r.validate().unwrap_err();
+        if bad_ver == RELEASE_VERSION_V3 {
+            assert!(err.0.contains("v3"), "unexpected error: {err}");
+        }
     }
     r.version = RELEASE_VERSION;
 
@@ -887,18 +1509,18 @@ fn release_v3_compatibility_and_loader_binding_fail_closed() {
     // Tampered client_kernel_sha384 OR pqc_verify_sha384 fails verify_boot_loader.
     r.loader.client_kernel_sha384 = digest(b"wrong");
     assert!(r.verify_boot_loader(&boot_image()).is_err());
-    r = release_v3();
+    r = release_v4();
     r.loader.pqc_verify_sha384 = digest(b"wrong-pqc");
     assert!(r.verify_boot_loader(&boot_image()).is_err());
 
     // Boot image missing pqc-verify assets fails verify_boot_loader.
-    r = release_v3();
+    r = release_v4();
     let mut missing_pqc = boot_image();
     missing_pqc.entries.retain(|e| e.path != "/pqc_verify_bg.wasm");
     assert!(r.verify_boot_loader(&missing_pqc).is_err());
 
     // Optional monotonic release_seq parses and omits cleanly when None.
-    r = release_v3();
+    r = release_v4();
     let without_seq = serde_json::to_vec(&r).unwrap();
     assert!(!String::from_utf8_lossy(&without_seq).contains("release_seq"));
     r.release_seq = Some(42);
@@ -1005,9 +1627,11 @@ fn verify_content_checks_multi_chunk_sha384_digests_and_rejects_mismatch() {
     );
 }
 
+#[cfg(feature = "signing")]
 #[test]
 fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
     let rel_seed = [0x61u8; 32];
+    let rel_slh = test_slh_key(0x64);
     let root_ml = [0x62u8; 32];
     let root_slh = test_slh_key(0x63);
 
@@ -1020,6 +1644,9 @@ fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
         .add_release_key(&mldsa87_public_key_from_seed(&rel_seed))
         .unwrap();
     trust_ep1
+        .add_release_slh_key(&slh_dsa_public_key_from_secret(&rel_slh).unwrap())
+        .unwrap();
+    trust_ep1
         .add_root_mldsa_key(&mldsa87_public_key_from_seed(&root_ml))
         .unwrap();
     trust_ep1
@@ -1027,20 +1654,23 @@ fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
         .unwrap();
 
     // Floor 0 allows unsequenced and sequenced releases, but still rejects malformed/conflicting provenance seq.
-    let mut r_unseq = release_v3();
+    let mut r_unseq = release_v4();
     assert!(trust_ep1.check_release_seq(&r_unseq).is_ok());
     r_unseq.provenance.insert("release_seq".into(), "7".into());
     assert_eq!(r_unseq.effective_release_seq().unwrap(), Some(7));
     assert!(trust_ep1.check_release_seq(&r_unseq).is_ok());
 
     for bad in ["", "-1", "+1", " 1", "1a", "99999999999999999999999999"] {
-        let mut r_bad = release_v3();
+        let mut r_bad = release_v4();
         r_bad.provenance.insert("release_seq".into(), bad.into());
-        assert!(trust_ep1.check_release_seq(&r_bad).is_err(), "accepted {bad:?}");
+        assert!(
+            trust_ep1.check_release_seq(&r_bad).is_err(),
+            "accepted {bad:?}"
+        );
         assert!(r_bad.validate().is_err(), "validate accepted {bad:?}");
     }
 
-    let mut r_conflict = release_v3();
+    let mut r_conflict = release_v4();
     r_conflict.release_seq = Some(5);
     r_conflict
         .provenance
@@ -1056,10 +1686,10 @@ fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
     assert!(trust_ep1.check_release_seq(&r_conflict).is_ok());
 
     // Floor > 0 rejects missing sequence and below-floor sequence, even with the SAME publisher key!
-    let mut r_seq1 = release_v3();
+    let mut r_seq1 = release_v4();
     r_seq1.release_seq = Some(1);
     let r_seq1_bytes = serde_json::to_vec(&r_seq1).unwrap();
-    let r_seq1_sig = signed_mldsa(&r_seq1_bytes, SIGNING_DOMAIN_RELEASE_V3, &rel_seed);
+    let r_seq1_sig = signed_dual(&r_seq1_bytes, SIGNING_DOMAIN_RELEASE_V4, &rel_seed, &rel_slh);
 
     let mut trust_floor1 = trust_ep1.clone();
     trust_floor1.min_release_seq = 1;
@@ -1068,11 +1698,11 @@ fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
     // Under floor 1: seq=1 verifies, unsequenced fails.
     assert!(
         trust_floor1
-            .verify(SIGNING_DOMAIN_RELEASE_V3, &r_seq1_bytes, &r_seq1_sig)
+            .verify(SIGNING_DOMAIN_RELEASE_V4, &r_seq1_bytes, &r_seq1_sig)
             .is_ok()
     );
     assert!(trust_floor1.check_release_seq(&r_seq1).is_ok());
-    assert!(trust_floor1.check_release_seq(&release_v3()).is_err());
+    assert!(trust_floor1.check_release_seq(&release_v4()).is_err());
 
     // Raise floor to 2 via dual-signed rotation while keeping the EXACT SAME release key!
     let mut trust_floor2 = trust_floor1.clone();
@@ -1086,13 +1716,13 @@ fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
     // Signature still matches the same release key, but check_release_seq retires seq=1 and unsequenced!
     assert!(
         verified_t2
-            .verify(SIGNING_DOMAIN_RELEASE_V3, &r_seq1_bytes, &r_seq1_sig)
+            .verify(SIGNING_DOMAIN_RELEASE_V4, &r_seq1_bytes, &r_seq1_sig)
             .is_ok()
     );
     assert!(verified_t2.check_release_seq(&r_seq1).is_err());
-    assert!(verified_t2.check_release_seq(&release_v3()).is_err());
+    assert!(verified_t2.check_release_seq(&release_v4()).is_err());
 
-    let mut r_seq2 = release_v3();
+    let mut r_seq2 = release_v4();
     r_seq2.release_seq = Some(2);
     assert!(verified_t2.check_release_seq(&r_seq2).is_ok());
 
@@ -1107,14 +1737,20 @@ fn trust_check_release_seq_enforces_signed_floor_and_provenance_consistency() {
 }
 
 #[test]
-fn release_kernel_descriptor_sha384_and_binding_fail_closed() {
-    let mut r = release_v3();
-    let kernel_raw = b"{\"kind\":\"os.wasm.kernel\",\"sha384\":\"...\"}";
-    r.kernel_descriptor_sha384 = digest(kernel_raw);
+fn release_kernel_descriptor_sha384_and_uki_binding_fail_closed() {
+    let mut r = release_v4();
+    let kernel_raw = serde_json::to_vec(&serde_json::json!({
+        "kind": "os.wasm.kernel",
+        "architecture": "wasm32",
+        "sha384": r.loader.client_kernel_sha384,
+        "initramfs_sha384": r.initramfs,
+    }))
+    .unwrap();
+    r.kernel_descriptor_sha384 = digest(&kernel_raw);
     assert!(r.validate().is_ok());
     assert!(
         r.verify_kernel_descriptor_binding(
-            kernel_raw,
+            &kernel_raw,
             &r.loader.client_kernel_sha384,
             Some(&r.initramfs)
         )
@@ -1141,7 +1777,7 @@ fn release_kernel_descriptor_sha384_and_binding_fail_closed() {
     );
     assert!(
         r.verify_kernel_descriptor_binding(
-            kernel_raw,
+            &kernel_raw,
             &digest(b"wrong-kernel-wasm"),
             Some(&r.initramfs)
         )
@@ -1149,21 +1785,138 @@ fn release_kernel_descriptor_sha384_and_binding_fail_closed() {
     );
     assert!(
         r.verify_kernel_descriptor_binding(
-            kernel_raw,
+            &kernel_raw,
             &r.loader.client_kernel_sha384,
             Some(&digest(b"wrong-initramfs"))
         )
         .is_err()
     );
     assert!(
-        r.verify_kernel_descriptor_binding(kernel_raw, &r.loader.client_kernel_sha384, None)
+        r.verify_kernel_descriptor_binding(&kernel_raw, &r.loader.client_kernel_sha384, None)
             .is_err()
     );
+
+    // Positive UKI descriptor binding (`os.wasm.uki`, `default_cmdline`, `expected_root_sha384 == root_template`).
+    let uki_raw = serde_json::to_vec(&serde_json::json!({
+        "kind": "os.wasm.uki",
+        "architecture": "wasm32",
+        "sha384": r.loader.client_kernel_sha384,
+        "initramfs_sha384": r.initramfs,
+        "default_cmdline": "root=cowfs:UUID=auto ro os.usr=current quiet",
+        "expected_root_sha384": r.root_template,
+    }))
+    .unwrap();
+    let mut r_uki = release_v4();
+    r_uki.kernel_descriptor_sha384 = digest(&uki_raw);
+    r_uki
+        .verify_kernel_descriptor_binding(
+            &uki_raw,
+            &r_uki.loader.client_kernel_sha384,
+            Some(&r_uki.initramfs),
+        )
+        .unwrap();
+
+    // Mismatched expected_root_sha384 rejected by default binding; explicit root binding accepts when matched.
+    let uki_base_root = serde_json::to_vec(&serde_json::json!({
+        "kind": "os.wasm.uki",
+        "architecture": "wasm32",
+        "sha384": r.loader.client_kernel_sha384,
+        "initramfs_sha384": r.initramfs,
+        "expected_root_sha384": r.base,
+    }))
+    .unwrap();
+    let mut r_uki_base = release_v4();
+    r_uki_base.kernel_descriptor_sha384 = digest(&uki_base_root);
+    assert!(
+        r_uki_base
+            .verify_kernel_descriptor_binding(
+                &uki_base_root,
+                &r_uki_base.loader.client_kernel_sha384,
+                Some(&r_uki_base.initramfs),
+            )
+            .is_err()
+    );
+    r_uki_base
+        .verify_kernel_descriptor_binding_with_root(
+            &uki_base_root,
+            &r_uki_base.loader.client_kernel_sha384,
+            Some(&r_uki_base.initramfs),
+            &r_uki_base.base,
+        )
+        .unwrap();
+
+    // Negative UKI cases: missing initramfs_sha384 in JSON, control chars in default_cmdline,
+    // malformed expected_root_sha384, wrong kind, wrong arch, duplicate keys.
+    for bad_raw in [
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "os.wasm.uki",
+            "architecture": "wasm32",
+            "sha384": r.loader.client_kernel_sha384,
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "os.wasm.uki",
+            "architecture": "wasm32",
+            "sha384": r.loader.client_kernel_sha384,
+            "initramfs_sha384": r.initramfs,
+            "default_cmdline": "quiet\ninit=/bin/sh",
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "os.wasm.uki",
+            "architecture": "wasm32",
+            "sha384": r.loader.client_kernel_sha384,
+            "initramfs_sha384": r.initramfs,
+            "default_cmdline": "quiet\0evil",
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "os.wasm.uki",
+            "architecture": "wasm32",
+            "sha384": r.loader.client_kernel_sha384,
+            "initramfs_sha384": r.initramfs,
+            "expected_root_sha384": r.root_template.to_ascii_uppercase(),
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "os.wasm.initramfs",
+            "architecture": "wasm32",
+            "sha384": r.loader.client_kernel_sha384,
+            "initramfs_sha384": r.initramfs,
+        }))
+        .unwrap(),
+        serde_json::to_vec(&serde_json::json!({
+            "kind": "os.wasm.uki",
+            "architecture": "x86_64",
+            "sha384": r.loader.client_kernel_sha384,
+            "initramfs_sha384": r.initramfs,
+        }))
+        .unwrap(),
+        format!(
+            r#"{{"kind":"os.wasm.uki","kind":"os.wasm.uki","sha384":"{}","initramfs_sha384":"{}"}}"#,
+            r.loader.client_kernel_sha384, r.initramfs
+        )
+        .into_bytes(),
+    ] {
+        let mut r_bad = release_v4();
+        r_bad.kernel_descriptor_sha384 = digest(&bad_raw);
+        assert!(
+            r_bad
+                .verify_kernel_descriptor_binding(
+                    &bad_raw,
+                    &r_bad.loader.client_kernel_sha384,
+                    Some(&r_bad.initramfs),
+                )
+                .is_err(),
+            "expected failure for {}",
+            String::from_utf8_lossy(&bad_raw)
+        );
+    }
 }
 
 #[test]
 fn release_initramfs_descriptor_sha384_and_binding_fail_closed() {
-    let mut r = release_v3();
+    let mut r = release_v4();
     let initramfs_raw = b"{\"kind\":\"os.wasm.initramfs\",\"architecture\":\"wasm32\"}";
     r.initramfs_descriptor_sha384 = digest(initramfs_raw);
     assert!(r.validate().is_ok());

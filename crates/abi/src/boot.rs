@@ -37,10 +37,21 @@ pub const DEV_MAPPER_CONTROL: &str = "/dev/mapper/control";
 pub const LUKS2_MAX_KEYFILE_BYTES: usize = 8 * 1024 * 1024;
 
 pub const ACTIVE_BOOT_ENTRY_PATH: &str = "/run/os/boot-entry.json";
+pub const BOOT_POLICY_PATH: &str = "/run/os/boot-policy.json";
 pub const CRYPTTAB_STATUS_PATH: &str = "/run/crypttab/status.json";
 pub const PROC_CMDLINE_PATH: &str = "/proc/cmdline";
 
 pub const KERNEL_ABI_VERSION: u32 = 1;
+pub const KERNEL_KIND_KERNEL: &str = "os.wasm.kernel";
+pub const KERNEL_KIND_INITRAMFS: &str = "os.wasm.initramfs";
+/// Unified Boot Bundle (UKI equivalent) descriptor kind (`#134` Phase 3, dual-signed under `os.kernel.v4`).
+pub const KERNEL_KIND_UKI: &str = "os.wasm.uki";
+/// Current schema version for [`LockedBootPolicy`] (`/run/os/boot-policy.json`).
+pub const LOCKED_BOOT_POLICY_VERSION: u32 = 1;
+/// Maximum byte length of a `tenant` or `volume_id` segment in a source-qualified Cloud BLS ID.
+pub const MAX_BLS_SOURCE_SEGMENT_LEN: usize = 128;
+/// Maximum byte length of a validated boot kernel command line (`default_cmdline` / `effective_cmdline`).
+pub const MAX_BOOT_CMDLINE_LEN: usize = 4096;
 
 /// FIPS 180-4 SHA-384 of the empty byte slice `b""`.
 pub const EMPTY_SHA384: &str =
@@ -68,13 +79,32 @@ pub fn boot_version_for_generation(generation: Option<&str>) -> Result<String, S
     }
 }
 
+/// Validate a kernel command line string (`default_cmdline` / `effective_cmdline`):
+/// bounded byte length, no NUL bytes, and no Unicode/ASCII control characters.
+pub fn valid_boot_cmdline(cmdline: &str) -> bool {
+    cmdline.len() <= MAX_BOOT_CMDLINE_LEN
+        && !cmdline.contains('\0')
+        && !cmdline.chars().any(char::is_control)
+}
+
+fn valid_boot_abs_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() > 1
+        && path.len() <= 4096
+        && !path.contains('\0')
+        && !path.chars().any(char::is_control)
+        && path[1..]
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
 // ============================================================================
-// Multi-Kernel WASM Boot Contract v1 (Pure-PQC SHA-384 + os.kernel.v3)
+// Multi-Kernel WASM Boot Contract v1 (Pure-PQC SHA-384 + os.kernel.v4 / UKI)
 // ============================================================================
 
-/// Verifiable kernel artifact descriptor stored at `/boot/vmlinuz-<name>` so Stage 0 can
-/// inspect, verify (`os.kernel.v3` ML-DSA-87 signature + SHA-384 kernel/initramfs digests), and
-/// boot alternative WASM kernel implementations.
+/// Verifiable kernel or Unified Boot Bundle (UKI) artifact descriptor stored at `/boot/vmlinuz-<name>`
+/// so Stage 0 can inspect, verify (`os.kernel.v4` dual `ML-DSA-87` + `SLH-DSA-SHA2-256s` signature +
+/// SHA-384 kernel/initramfs/root digests), and boot alternative WASM kernel implementations.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WasmKernelDescriptor {
@@ -89,25 +119,96 @@ pub struct WasmKernelDescriptor {
     pub sha384: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initramfs: Option<String>,
-    /// Lowercase 96-hex SHA-384 digest of the initramfs image (mandatory when `initramfs` is set).
+    /// Lowercase 96-hex SHA-384 digest of the initramfs image (mandatory when `initramfs` is set or `is_uki()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initramfs_sha384: Option<String>,
+    /// Optional UKI default kernel command line (no NUL or control characters, `<= 4096` bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cmdline: Option<String>,
+    /// Optional lowercase 96-hex SHA-384 digest of the expected root image bound to this UKI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_sha384: Option<String>,
     #[serde(default)]
     pub capabilities: Vec<String>,
 }
 
 impl WasmKernelDescriptor {
-    /// Enforce Release v3 artifact binding (H2 / C2): verify that this kernel descriptor binds to
-    /// the exact SHA-384 digest of `client_kernel_bg.wasm` and (when expected) the exact SHA-384
-    /// digest of the full `Kind::Initramfs` image manifest.
+    /// Returns `true` if this descriptor represents a Unified Boot Bundle (`os.wasm.uki`).
+    pub fn is_uki(&self) -> bool {
+        self.kind == KERNEL_KIND_UKI
+    }
+
+    /// Returns `true` if this descriptor is a bootable kernel (`os.wasm.kernel` or `os.wasm.uki`).
+    pub fn is_bootable_kernel(&self) -> bool {
+        self.kind == KERNEL_KIND_KERNEL || self.kind == KERNEL_KIND_UKI
+    }
+
+    /// Validate structural invariants of this descriptor (ABI version, digests, UKI fields).
+    pub fn validate(&self) -> Result<(), String> {
+        if self.abi_version != KERNEL_ABI_VERSION {
+            return Err(format!(
+                "unsupported kernel boot ABI version {} (expected {KERNEL_ABI_VERSION})",
+                self.abi_version
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err("kernel descriptor missing name".into());
+        }
+        if self.wasm_path.trim().is_empty() {
+            return Err("kernel descriptor missing wasm_path".into());
+        }
+        if !is_lower_hex_sha384(&self.sha384) {
+            return Err("kernel descriptor missing valid 96-hex sha384 digest".into());
+        }
+        if self.initramfs.is_some() || self.is_uki() {
+            if !self
+                .initramfs_sha384
+                .as_deref()
+                .is_some_and(is_lower_hex_sha384)
+            {
+                return Err(
+                    "kernel descriptor with initramfs or UKI kind requires valid 96-hex initramfs_sha384 digest"
+                        .into(),
+                );
+            }
+        } else if let Some(ref init_sha) = self.initramfs_sha384
+            && !is_lower_hex_sha384(init_sha)
+        {
+            return Err("kernel descriptor has invalid initramfs_sha384 digest".into());
+        }
+        if let Some(ref cmdline) = self.default_cmdline
+            && !valid_boot_cmdline(cmdline)
+        {
+            return Err(
+                "kernel descriptor default_cmdline contains NUL/control characters or exceeds max length"
+                    .into(),
+            );
+        }
+        if let Some(ref root_sha) = self.expected_root_sha384
+            && !is_lower_hex_sha384(root_sha)
+        {
+            return Err(
+                "kernel descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Enforce Release artifact binding (H2 / C2 / Phase 3 UKI): verify that this descriptor is a
+    /// `wasm32` `os.wasm.kernel` or `os.wasm.uki` bound to the exact SHA-384 digest of
+    /// `client_kernel_bg.wasm` and (when expected) the exact SHA-384 digest of the `Kind::Initramfs`
+    /// image manifest, and that any present UKI fields (`default_cmdline`, `expected_root_sha384`)
+    /// are well-formed.
     pub fn validate_release_binding(
         &self,
         expected_kernel_sha384: &str,
         expected_initramfs_sha384: Option<&str>,
     ) -> Result<(), String> {
-        if self.kind != "os.wasm.kernel" || self.architecture != "wasm32" {
-            return Err("descriptor is not a wasm32 os.wasm.kernel".into());
+        if !self.is_bootable_kernel() || self.architecture != "wasm32" {
+            return Err("descriptor is not a wasm32 os.wasm.kernel or os.wasm.uki".into());
         }
+        self.validate()?;
         if !is_lower_hex_sha384(expected_kernel_sha384) {
             return Err("expected kernel sha384 is invalid".into());
         }
@@ -131,11 +232,44 @@ impl WasmKernelDescriptor {
         Ok(())
     }
 
-    /// Enforce Release v3 initramfs descriptor binding (F1 / H2): verify that this descriptor is
+    /// Enforce full UKI / kernel descriptor binding including `expected_root_sha384`.
+    ///
+    /// When `expected_root_sha384` is `Some(root)`:
+    /// - If `self.expected_root_sha384` is `Some(desc_root)`, it MUST equal `root`.
+    /// - If `self.is_uki()`, `self.expected_root_sha384` MUST be present and equal `root`.
+    pub fn validate_uki_binding(
+        &self,
+        expected_kernel_sha384: &str,
+        expected_initramfs_sha384: &str,
+        expected_root_sha384: Option<&str>,
+    ) -> Result<(), String> {
+        self.validate_release_binding(expected_kernel_sha384, Some(expected_initramfs_sha384))?;
+        if let Some(expected_root) = expected_root_sha384 {
+            if !is_lower_hex_sha384(expected_root) {
+                return Err("expected root sha384 is invalid".into());
+            }
+            match self.expected_root_sha384.as_deref() {
+                Some(desc_root) if desc_root != expected_root => {
+                    return Err(format!(
+                        "kernel descriptor expected_root_sha384 {desc_root} does not match expected root {expected_root}"
+                    ));
+                }
+                None if self.is_uki() => {
+                    return Err(
+                        "UKI descriptor missing required expected_root_sha384 binding".into(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce Release initramfs descriptor binding (F1 / H2): verify that this descriptor is
     /// a `wasm32` `os.wasm.initramfs` descriptor whose `sha384` matches the exact SHA-384 digest
     /// of the full `Kind::Initramfs` image manifest (`release.initramfs`).
     pub fn validate_initramfs_binding(&self, release_initramfs_sha384: &str) -> Result<(), String> {
-        if self.kind != "os.wasm.initramfs" || self.architecture != "wasm32" {
+        if self.kind != KERNEL_KIND_INITRAMFS || self.architecture != "wasm32" {
             return Err("descriptor is not a wasm32 os.wasm.initramfs".into());
         }
         if !is_lower_hex_sha384(release_initramfs_sha384) {
@@ -158,7 +292,7 @@ pub fn default_kernel_descriptor_with_digests(
 ) -> WasmKernelDescriptor {
     WasmKernelDescriptor {
         abi_version: KERNEL_ABI_VERSION,
-        kind: "os.wasm.kernel".into(),
+        kind: KERNEL_KIND_KERNEL.into(),
         name: "os-wasm".into(),
         version: version.into(),
         architecture: "wasm32".into(),
@@ -166,6 +300,8 @@ pub fn default_kernel_descriptor_with_digests(
         sha384: kernel_sha384.into(),
         initramfs: Some(BOOT_DEFAULT_INITRD_PATH.into()),
         initramfs_sha384: Some(initramfs_sha384.into()),
+        default_cmdline: None,
+        expected_root_sha384: None,
         capabilities: vec![
             "bls-v1".into(),
             "fstab-v1".into(),
@@ -184,13 +320,49 @@ pub fn default_kernel_descriptor(version: &str) -> WasmKernelDescriptor {
     default_kernel_descriptor_with_digests(version, EMPTY_SHA384, EMPTY_SHA384)
 }
 
+/// Construct a Unified Boot Bundle (`os.wasm.uki`) descriptor bundling kernel digest, initrd
+/// digest, optional default command line, and optional expected root image `SHA-384` digest.
+pub fn default_uki_descriptor(
+    version: &str,
+    kernel_sha384: &str,
+    initramfs_sha384: &str,
+    default_cmdline: Option<&str>,
+    expected_root_sha384: Option<&str>,
+) -> WasmKernelDescriptor {
+    WasmKernelDescriptor {
+        abi_version: KERNEL_ABI_VERSION,
+        kind: KERNEL_KIND_UKI.into(),
+        name: "os-wasm-uki".into(),
+        version: version.into(),
+        architecture: "wasm32".into(),
+        wasm_path: "/pkg/client_kernel_bg.wasm".into(),
+        sha384: kernel_sha384.into(),
+        initramfs: Some(BOOT_DEFAULT_INITRD_PATH.into()),
+        initramfs_sha384: Some(initramfs_sha384.into()),
+        default_cmdline: default_cmdline.map(str::to_string),
+        expected_root_sha384: expected_root_sha384.map(str::to_string),
+        capabilities: vec![
+            "uki-v1".into(),
+            "bls-v1".into(),
+            "fstab-v1".into(),
+            "crypttab-v1".into(),
+            "cowfs".into(),
+            "tmpfs".into(),
+            "procfs".into(),
+            "devtmpfs".into(),
+            "sharefs".into(),
+            "cloudfs".into(),
+        ],
+    }
+}
+
 pub fn default_initramfs_descriptor_with_digest(
     version: &str,
     initramfs_sha384: &str,
 ) -> WasmKernelDescriptor {
     WasmKernelDescriptor {
         abi_version: KERNEL_ABI_VERSION,
-        kind: "os.wasm.initramfs".into(),
+        kind: KERNEL_KIND_INITRAMFS.into(),
         name: "initramfs-os".into(),
         version: version.into(),
         architecture: "wasm32".into(),
@@ -198,6 +370,8 @@ pub fn default_initramfs_descriptor_with_digest(
         sha384: initramfs_sha384.into(),
         initramfs: None,
         initramfs_sha384: None,
+        default_cmdline: None,
+        expected_root_sha384: None,
         capabilities: vec!["cowfsck".into(), "switch_root".into(), "crypttab-v1".into()],
     }
 }
@@ -208,8 +382,8 @@ pub fn default_initramfs_descriptor(version: &str) -> WasmKernelDescriptor {
 
 /// Strictly parse and validate a JSON [`WasmKernelDescriptor`].
 ///
-/// Rejects raw `\0asm` binaries unconditionally (production paths require a signed JSON
-/// descriptor with explicit SHA-384 kernel and initramfs digests verified under `os.kernel.v3`).
+/// Rejects raw `\0asm` binaries unconditionally (production paths require a dual-signed JSON
+/// descriptor with explicit SHA-384 kernel and initramfs digests verified under `os.kernel.v4`).
 pub fn parse_kernel_descriptor(raw: &[u8]) -> Result<WasmKernelDescriptor, String> {
     if raw.len() >= 4 && &raw[..4] == b"\0asm" {
         return Err(
@@ -219,34 +393,7 @@ pub fn parse_kernel_descriptor(raw: &[u8]) -> Result<WasmKernelDescriptor, Strin
     }
     let desc: WasmKernelDescriptor =
         serde_json::from_slice(raw).map_err(|e| format!("invalid kernel descriptor: {e}"))?;
-    if desc.abi_version != KERNEL_ABI_VERSION {
-        return Err(format!(
-            "unsupported kernel boot ABI version {} (expected {KERNEL_ABI_VERSION})",
-            desc.abi_version
-        ));
-    }
-    if desc.name.trim().is_empty() {
-        return Err("kernel descriptor missing name".into());
-    }
-    if desc.wasm_path.trim().is_empty() {
-        return Err("kernel descriptor missing wasm_path".into());
-    }
-    if !is_lower_hex_sha384(&desc.sha384) {
-        return Err("kernel descriptor missing valid 96-hex sha384 digest".into());
-    }
-    if desc.initramfs.is_some() {
-        if !desc
-            .initramfs_sha384
-            .as_deref()
-            .is_some_and(is_lower_hex_sha384)
-        {
-            return Err("kernel descriptor with initramfs requires valid 96-hex initramfs_sha384 digest".into());
-        }
-    } else if let Some(ref init_sha) = desc.initramfs_sha384
-        && !is_lower_hex_sha384(init_sha)
-    {
-        return Err("kernel descriptor has invalid initramfs_sha384 digest".into());
-    }
+    desc.validate()?;
     Ok(desc)
 }
 
@@ -371,6 +518,9 @@ pub fn format_loader_conf(cfg: &LoaderConfig) -> String {
 }
 
 /// Validate a BLS entry filename (`<name>.conf`, no path traversal).
+///
+/// Strictly accepts bare on-disk filenames only (rejects `local:` / `cloud:` prefixes,
+/// `:`, `/`, `\`, NUL, and whitespace).
 pub fn valid_bls_entry_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
@@ -380,6 +530,227 @@ pub fn valid_bls_entry_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@'))
+}
+
+/// Validate a `tenant` or `volume_id` segment inside a [`BlsEntrySource::Cloud`] identifier:
+/// non-empty, `<= 128` bytes, ASCII `[A-Za-z0-9._-]`, rejecting `.`, `..`, embedded `..`,
+/// `:`, `/`, `\`, NUL, control chars, and whitespace.
+pub fn valid_bls_source_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= MAX_BLS_SOURCE_SEGMENT_LEN
+        && seg != "."
+        && seg != ".."
+        && !seg.contains("..")
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Authoritative origin of a Boot Loader Specification entry (`#134` Phase 3).
+///
+/// Isolates local ESP entries (`local:<id>`) from Cloud `/boot` ESP entries
+/// (`cloud:<tenant>/<volume_id>/<id>`) so identical filenames cannot redirect local
+/// `.extra.d/` sidecars, `crypttab` prompts, globs, `oneshot`, or boot counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BlsEntrySource {
+    #[default]
+    Local,
+    Cloud {
+        tenant: String,
+        volume_id: String,
+    },
+}
+
+impl<'de> Deserialize<'de> for BlsEntrySource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct RawBlsEntrySource {
+            kind: String,
+            tenant: Option<String>,
+            volume_id: Option<String>,
+        }
+        let raw = RawBlsEntrySource::deserialize(deserializer)?;
+        match raw.kind.as_str() {
+            "local" => {
+                if raw.tenant.is_some() || raw.volume_id.is_some() {
+                    return Err(serde::de::Error::custom(
+                        "local BlsEntrySource must not include tenant or volume_id",
+                    ));
+                }
+                Ok(Self::Local)
+            }
+            "cloud" => {
+                let tenant = raw
+                    .tenant
+                    .ok_or_else(|| serde::de::Error::missing_field("tenant"))?;
+                let volume_id = raw
+                    .volume_id
+                    .ok_or_else(|| serde::de::Error::missing_field("volume_id"))?;
+                Ok(Self::Cloud { tenant, volume_id })
+            }
+            other => Err(serde::de::Error::unknown_variant(
+                other,
+                &["local", "cloud"],
+            )),
+        }
+    }
+}
+
+impl BlsEntrySource {
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Local => Ok(()),
+            Self::Cloud { tenant, volume_id } => {
+                if !valid_bls_source_segment(tenant) {
+                    return Err(format!("invalid cloud BLS tenant segment '{tenant}'"));
+                }
+                if !valid_bls_source_segment(volume_id) {
+                    return Err(format!("invalid cloud BLS volume_id segment '{volume_id}'"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    pub const fn is_cloud(&self) -> bool {
+        matches!(self, Self::Cloud { .. })
+    }
+
+    /// Format the canonical source-qualified BLS identifier for `entry_id`.
+    pub fn qualify(&self, entry_id: &str) -> Result<String, String> {
+        format_qualified_bls_id(self, entry_id)
+    }
+}
+
+/// Format a canonical source-qualified BLS entry identifier:
+/// - `Local` -> `"local:<entry_id>"`
+/// - `Cloud { tenant, volume_id }` -> `"cloud:<tenant>/<volume_id>/<entry_id>"`
+pub fn format_qualified_bls_id(source: &BlsEntrySource, entry_id: &str) -> Result<String, String> {
+    source.validate()?;
+    if !valid_bls_entry_id(entry_id) {
+        return Err(format!("invalid BLS entry id '{entry_id}'"));
+    }
+    match source {
+        BlsEntrySource::Local => Ok(format!("local:{entry_id}")),
+        BlsEntrySource::Cloud { tenant, volume_id } => {
+            Ok(format!("cloud:{tenant}/{volume_id}/{entry_id}"))
+        }
+    }
+}
+
+/// Strictly parse a source-qualified BLS entry identifier (`"local:<id>"` or
+/// `"cloud:<tenant>/<volume_id>/<id>"`). Rejects bare filenames, unknown schemes,
+/// extra/missing slashes, whitespace, control chars, and invalid segments.
+pub fn parse_qualified_bls_id(raw: &str) -> Result<(BlsEntrySource, String), String> {
+    if let Some(id) = raw.strip_prefix("local:") {
+        if !valid_bls_entry_id(id) {
+            return Err(format!("invalid local qualified BLS entry id '{raw}'"));
+        }
+        return Ok((BlsEntrySource::Local, id.to_string()));
+    }
+    if let Some(rest) = raw.strip_prefix("cloud:") {
+        let mut parts = rest.split('/');
+        let (Some(tenant), Some(volume_id), Some(id), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(format!(
+                "invalid cloud qualified BLS entry id '{raw}' (expected cloud:<tenant>/<volume_id>/<entry_id>)"
+            ));
+        };
+        if !valid_bls_source_segment(tenant) {
+            return Err(format!(
+                "invalid tenant segment in qualified BLS entry id '{raw}'"
+            ));
+        }
+        if !valid_bls_source_segment(volume_id) {
+            return Err(format!(
+                "invalid volume_id segment in qualified BLS entry id '{raw}'"
+            ));
+        }
+        if !valid_bls_entry_id(id) {
+            return Err(format!(
+                "invalid entry filename in qualified BLS entry id '{raw}'"
+            ));
+        }
+        return Ok((
+            BlsEntrySource::Cloud {
+                tenant: tenant.to_string(),
+                volume_id: volume_id.to_string(),
+            },
+            id.to_string(),
+        ));
+    }
+    Err(format!(
+        "qualified BLS entry id must start with 'local:' or 'cloud:': '{raw}'"
+    ))
+}
+
+/// Parse either an explicit source-qualified BLS ID (`local:...` / `cloud:...`) or a legacy bare
+/// `<name>.conf` filename, resolving bare IDs **strictly** to [`BlsEntrySource::Local`].
+pub fn parse_local_or_qualified_bls_id(raw: &str) -> Result<(BlsEntrySource, String), String> {
+    if raw.starts_with("local:") || raw.starts_with("cloud:") {
+        return parse_qualified_bls_id(raw);
+    }
+    if raw.contains(':') {
+        return Err(format!("unsupported BLS entry source scheme in '{raw}'"));
+    }
+    if !valid_bls_entry_id(raw) {
+        return Err(format!("invalid bare BLS entry id '{raw}'"));
+    }
+    Ok((BlsEntrySource::Local, raw.to_string()))
+}
+
+fn valid_bls_glob_pattern(pat: &str) -> bool {
+    !pat.is_empty()
+        && pat.len() <= 128
+        && !pat.starts_with('.')
+        && !pat.contains([':', '/', '\\', '\0'])
+        && pat.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'*' | b'?')
+        })
+}
+
+fn parse_scoped_bls_selector<'a>(
+    raw: &'a str,
+    scope: &BlsEntrySource,
+) -> Option<&'a str> {
+    if let Some(pat) = raw.strip_prefix("local:") {
+        return (scope.is_local() && valid_bls_glob_pattern(pat)).then_some(pat);
+    }
+    if let Some(rest) = raw.strip_prefix("cloud:") {
+        let mut parts = rest.split('/');
+        let (Some(tenant), Some(volume_id), Some(pat), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return None;
+        };
+        if !valid_bls_source_segment(tenant)
+            || !valid_bls_source_segment(volume_id)
+            || !valid_bls_glob_pattern(pat)
+        {
+            return None;
+        }
+        return match scope {
+            BlsEntrySource::Cloud {
+                tenant: st,
+                volume_id: sv,
+            } if st == tenant && sv == volume_id => Some(pat),
+            _ => None,
+        };
+    }
+    if raw.contains(':') {
+        return None;
+    }
+    valid_bls_glob_pattern(raw).then_some(raw)
 }
 
 /// Canonicalize a BLS `linux` / `initrd` path into an absolute `/boot/...` path.
@@ -398,6 +769,10 @@ pub fn resolve_boot_artifact_path(raw: &str) -> String {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlsEntry {
     pub id: String,
+    #[serde(default)]
+    pub source: BlsEntrySource,
+    #[serde(default)]
+    pub qualified_id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -415,6 +790,26 @@ pub struct BlsEntry {
 }
 
 impl BlsEntry {
+    /// Return this entry's canonical source-qualified ID, verifying consistency when
+    /// `self.qualified_id` is already populated.
+    pub fn effective_qualified_id(&self) -> Result<String, String> {
+        let expected = format_qualified_bls_id(&self.source, &self.id)?;
+        if !self.qualified_id.is_empty() && self.qualified_id != expected {
+            return Err(format!(
+                "BLS entry qualified_id '{}' disagrees with source/id '{expected}'",
+                self.qualified_id
+            ));
+        }
+        Ok(expected)
+    }
+
+    /// Tag this entry with an explicit [`BlsEntrySource`] and populate `qualified_id`.
+    pub fn with_source(mut self, source: BlsEntrySource) -> Result<Self, String> {
+        let qid = format_qualified_bls_id(&source, &self.id)?;
+        self.source = source;
+        self.qualified_id = qid;
+        Ok(self)
+    }
     /// Concatenated kernel command line (`options` lines joined by single space).
     pub fn cmdline(&self) -> String {
         self.options
@@ -536,6 +931,8 @@ pub fn parse_bls_entry(id: &str, text: &str) -> Result<BlsEntry, String> {
     let title = title.unwrap_or_else(|| id.trim_end_matches(".conf").to_string());
     Ok(BlsEntry {
         id: id.to_string(),
+        source: BlsEntrySource::Local,
+        qualified_id: format!("local:{id}"),
         title,
         version,
         machine_id,
@@ -545,6 +942,15 @@ pub fn parse_bls_entry(id: &str, text: &str) -> Result<BlsEntry, String> {
         options,
         architecture,
     })
+}
+
+/// Parse a BLS Type #1 entry and assign its authoritative [`BlsEntrySource`] + `qualified_id`.
+pub fn parse_bls_entry_with_source(
+    source: BlsEntrySource,
+    id: &str,
+    text: &str,
+) -> Result<BlsEntry, String> {
+    parse_bls_entry(id, text)?.with_source(source)
 }
 
 pub fn format_bls_entry(entry: &BlsEntry) -> String {
@@ -623,7 +1029,8 @@ pub fn compare_version_str(a: &str, b: &str) -> Ordering {
 }
 
 /// Sort BLS entries in standard `systemd-boot` order:
-/// `sort-key` ascending (entries with `sort-key` first), then `version` descending, then `id` ascending.
+/// `sort-key` ascending (entries with `sort-key` first), then `version` descending, then `id`
+/// ascending, breaking identical-filename ties deterministically by `source` (`Local` before `Cloud`).
 pub fn sort_bls_entries(entries: &mut [BlsEntry]) {
     entries.sort_by(|a, b| match (&a.sort_key, &b.sort_key) {
         (Some(sa), Some(sb)) => sa
@@ -634,14 +1041,16 @@ pub fn sort_bls_entries(entries: &mut [BlsEntry]) {
                     a.version.as_deref().unwrap_or(""),
                 )
             })
-            .then_with(|| a.id.cmp(&b.id)),
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.source.cmp(&b.source)),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => compare_version_str(
             b.version.as_deref().unwrap_or(""),
             a.version.as_deref().unwrap_or(""),
         )
-        .then_with(|| a.id.cmp(&b.id)),
+        .then_with(|| a.id.cmp(&b.id))
+        .then_with(|| a.source.cmp(&b.source)),
     });
 }
 
@@ -674,30 +1083,70 @@ pub fn bls_glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-/// Resolve the entry that Stage 0 / `systemd-boot` should boot:
-/// 1. `oneshot` exact or glob match (consumed once on boot),
-/// 2. `loader.default` exact or glob match,
-/// 3. First entry in sorted BLS order.
+fn entry_matches_scope(entry: &BlsEntry, scope: &BlsEntrySource) -> bool {
+    entry.source == *scope && entry.effective_qualified_id().is_ok()
+}
+
+/// Resolve the entry that Stage 0 / `systemd-boot` should boot within a **single** [`BlsEntrySource`]:
+/// 1. `oneshot` exact or glob match inside `scope` (consumed once on boot),
+/// 2. `loader.default` exact or glob match inside `scope`,
+/// 3. First valid entry in sorted BLS order belonging strictly to `scope`.
+///
+/// Globs (e.g. `os-*.conf`), bare filenames, `oneshot`, and qualified selectors pointing to a
+/// different source **never** cross between `Local` and `Cloud`, or across two different Cloud ESPs.
+pub fn resolve_boot_entry_scoped<'a>(
+    entries: &'a [BlsEntry],
+    loader: &LoaderConfig,
+    oneshot: Option<&str>,
+    scope: &BlsEntrySource,
+) -> Option<&'a BlsEntry> {
+    if scope.validate().is_err() {
+        return None;
+    }
+    if let Some(one) = oneshot.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(pat) = parse_scoped_bls_selector(one, scope)
+        && let Some(found) = entries
+            .iter()
+            .find(|e| entry_matches_scope(e, scope) && (e.id == pat || bls_glob_match(pat, &e.id)))
+    {
+        return Some(found);
+    }
+    if let Some(def) = loader.default.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && let Some(pat) = parse_scoped_bls_selector(def, scope)
+        && let Some(found) = entries
+            .iter()
+            .find(|e| entry_matches_scope(e, scope) && (e.id == pat || bls_glob_match(pat, &e.id)))
+    {
+        return Some(found);
+    }
+    entries.iter().find(|e| entry_matches_scope(e, scope))
+}
+
+/// Resolve a **local** ESP boot entry (`scope = BlsEntrySource::Local`).
+///
+/// Legacy bare `<name>.conf` / glob patterns in local `loader.conf` and `oneshot` resolve
+/// **strictly** to [`BlsEntrySource::Local`] entries and never match Cloud ESP entries.
 pub fn resolve_boot_entry<'a>(
     entries: &'a [BlsEntry],
     loader: &LoaderConfig,
     oneshot: Option<&str>,
 ) -> Option<&'a BlsEntry> {
-    if let Some(one) = oneshot.map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = entries
-            .iter()
-            .find(|e| e.id == one || bls_glob_match(one, &e.id))
-    {
-        return Some(found);
-    }
-    if let Some(def) = loader.default.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        && let Some(found) = entries
-            .iter()
-            .find(|e| e.id == def || bls_glob_match(def, &e.id))
-    {
-        return Some(found);
-    }
-    entries.first()
+    resolve_boot_entry_scoped(entries, loader, oneshot, &BlsEntrySource::Local)
+}
+
+/// Strictly look up a single BLS entry by exact source-qualified ID (`local:<id>` or
+/// `cloud:<tenant>/<volume_id>/<id>`), rejecting ambiguous/bare IDs and tampered `qualified_id`s.
+pub fn find_boot_entry_by_qualified_id<'a>(
+    entries: &'a [BlsEntry],
+    raw_qualified_id: &str,
+) -> Result<Option<&'a BlsEntry>, String> {
+    let (source, id) = parse_qualified_bls_id(raw_qualified_id)?;
+    let expected_qid = format_qualified_bls_id(&source, &id)?;
+    Ok(entries.iter().find(|e| {
+        e.source == source
+            && e.id == id
+            && e.effective_qualified_id().as_deref() == Ok(expected_qid.as_str())
+    }))
 }
 
 /// Runtime record written to `/run/os/boot-entry.json` (`0444`) by Stage 1 so `bootctl status`,
@@ -705,6 +1154,10 @@ pub fn resolve_boot_entry<'a>(
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActiveBootEntry {
     pub entry_id: String,
+    #[serde(default)]
+    pub source: BlsEntrySource,
+    #[serde(default)]
+    pub qualified_id: String,
     pub title: String,
     pub version: String,
     pub linux: String,
@@ -715,6 +1168,170 @@ pub struct ActiveBootEntry {
     pub fallback_used: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<WasmKernelDescriptor>,
+}
+
+/// Ordered sidecar artifact discovered under `<entry>.extra.d/` on the **same** ESP as the
+/// selected BLS entry and bound into [`LockedBootPolicy`] prior to `crypttab` unlock.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExtraSidecarEntry {
+    pub name: String,
+    pub kind: String,
+    pub sha384: String,
+    pub path: String,
+}
+
+impl ExtraSidecarEntry {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty()
+            || self.name.len() > 128
+            || self.name == "."
+            || self.name == ".."
+            || self.name.contains(['/', '\\', '\0'])
+            || self.name.chars().any(char::is_control)
+        {
+            return Err(format!("invalid sidecar name '{}'", self.name));
+        }
+        if self.kind.is_empty()
+            || self.kind.len() > 64
+            || !self
+                .kind
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return Err(format!("invalid sidecar kind '{}'", self.kind));
+        }
+        if !is_lower_hex_sha384(&self.sha384) {
+            return Err("sidecar sha384 must be a 96-character lowercase hex SHA-384 digest".into());
+        }
+        if !valid_boot_abs_path(&self.path) {
+            return Err(format!("invalid sidecar path '{}'", self.path));
+        }
+        Ok(())
+    }
+}
+
+/// Immutable write-once boot policy finalized at Stage 1 (`/run/os/boot-policy.json`, `0444`)
+/// **before** prompting for any `crypttab` passphrase or unlocking `/var` (`#134` Phase 3).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedBootPolicy {
+    pub version: u32,
+    pub qualified_id: String,
+    pub source: BlsEntrySource,
+    pub entry_id: String,
+    pub uki_sha384: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd_sha384: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cmdline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_sha384: Option<String>,
+    #[serde(default)]
+    pub extra_sidecars: Vec<ExtraSidecarEntry>,
+    pub effective_cmdline: String,
+    pub root_target: RootTarget,
+    pub volatile_mode: bool,
+    pub init_path: String,
+    pub locked_at_stage: String,
+}
+
+impl LockedBootPolicy {
+    /// Strictly validate every digest, source-qualified identifier, sidecar, cmdline, and flag.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != LOCKED_BOOT_POLICY_VERSION {
+            return Err(format!(
+                "unsupported locked boot policy version {} (expected {LOCKED_BOOT_POLICY_VERSION})",
+                self.version
+            ));
+        }
+        let expected_qid = format_qualified_bls_id(&self.source, &self.entry_id)?;
+        if self.qualified_id != expected_qid {
+            return Err(format!(
+                "locked boot policy qualified_id '{}' does not match source/entry_id '{expected_qid}'",
+                self.qualified_id
+            ));
+        }
+        if !is_lower_hex_sha384(&self.uki_sha384) {
+            return Err("locked boot policy uki_sha384 must be a 96-hex SHA-384 digest".into());
+        }
+        if let Some(ref initrd) = self.initrd_sha384
+            && !is_lower_hex_sha384(initrd)
+        {
+            return Err("locked boot policy initrd_sha384 must be a 96-hex SHA-384 digest".into());
+        }
+        if let Some(ref def_cmd) = self.default_cmdline
+            && !valid_boot_cmdline(def_cmd)
+        {
+            return Err("locked boot policy default_cmdline is invalid".into());
+        }
+        if let Some(ref root_sha) = self.expected_root_sha384
+            && !is_lower_hex_sha384(root_sha)
+        {
+            return Err(
+                "locked boot policy expected_root_sha384 must be a 96-hex SHA-384 digest".into(),
+            );
+        }
+        for sidecar in &self.extra_sidecars {
+            sidecar.validate()?;
+        }
+        if !valid_boot_cmdline(&self.effective_cmdline) {
+            return Err("locked boot policy effective_cmdline is invalid".into());
+        }
+        let parsed_volatile = parse_systemd_volatile(&self.effective_cmdline)
+            .map_err(str::to_string)?;
+        let has_volatile_param = parse_cmdline_params(&self.effective_cmdline)
+            .iter()
+            .any(|(k, _)| k == "systemd.volatile");
+        if has_volatile_param && parsed_volatile != self.volatile_mode {
+            return Err(
+                "locked boot policy volatile_mode disagrees with effective_cmdline systemd.volatile"
+                    .into(),
+            );
+        }
+        if !valid_boot_abs_path(&self.init_path) {
+            return Err(format!(
+                "locked boot policy init_path '{}' is invalid",
+                self.init_path
+            ));
+        }
+        if self.locked_at_stage.is_empty()
+            || self.locked_at_stage.len() > 32
+            || !self
+                .locked_at_stage
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+        {
+            return Err(format!(
+                "locked boot policy locked_at_stage '{}' is invalid",
+                self.locked_at_stage
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Strictly parse `systemd.volatile=` from a Linux kernel command line.
+///
+/// Accepts `yes|no|0|1|true|false` (ASCII case-insensitive; last occurrence wins when all
+/// occurrences are valid). Fails closed on bare `systemd.volatile`, empty value, or any
+/// unsupported value (such as `state`, `overlay`, `maybe`, etc.).
+pub fn parse_systemd_volatile(cmdline: &str) -> Result<bool, &'static str> {
+    let mut result = false;
+    for (key, val) in parse_cmdline_params(cmdline) {
+        if key != "systemd.volatile" {
+            continue;
+        }
+        let raw = val.ok_or("systemd.volatile requires an explicit boolean value")?;
+        match raw.to_ascii_lowercase().as_str() {
+            "yes" | "1" | "true" => result = true,
+            "no" | "0" | "false" => result = false,
+            _ => {
+                return Err("invalid systemd.volatile value (expected yes|no|0|1|true|false)");
+            }
+        }
+    }
+    Ok(result)
 }
 
 pub fn default_loader_conf_text() -> String {
@@ -728,6 +1345,8 @@ pub fn default_local_bls_entry(volume_uuid: Option<&str>, version: &str) -> BlsE
     };
     BlsEntry {
         id: BOOT_DEFAULT_ENTRY_ID.into(),
+        source: BlsEntrySource::Local,
+        qualified_id: format!("local:{BOOT_DEFAULT_ENTRY_ID}"),
         title: "OS Local (CowFS)".into(),
         version: Some(version.into()),
         machine_id: None,
@@ -750,9 +1369,12 @@ pub fn cloud_sysroot_bls_entry(
     version: &str,
 ) -> BlsEntry {
     let id = format!("os-cloud-{org_slug}-{ns_slug}-{sr_slug}.conf");
+    let qualified_id = format!("local:{id}");
     let rw_flag = if read_only { "ro" } else { "rw" };
     BlsEntry {
         id,
+        source: BlsEntrySource::Local,
+        qualified_id,
         title: format!("OS Cloud ({org_slug}/{ns_slug}/{sr_slug})"),
         version: Some(version.into()),
         machine_id: None,
@@ -1860,6 +2482,8 @@ sr:acme:prod:team     /mnt/team     cloudfs rw,nofail,_netdev              0 0
 
         let mk = |id: &str, sort_key: Option<&str>, version: Option<&str>| BlsEntry {
             id: id.into(),
+            source: BlsEntrySource::Local,
+            qualified_id: format!("local:{id}"),
             title: id.into(),
             version: version.map(str::to_string),
             machine_id: None,
@@ -2192,5 +2816,453 @@ data /var/lib/data.luks /etc/cryptsetup-keys.d/data.key luks2,allow-discards,tri
                 "CRYPT".into()
             )]
         );
+    }
+
+    #[test]
+    fn uki_descriptor_validation_and_binding() {
+        let k_sha = os_sha256::sha384_hex(b"kernel-wasm");
+        let i_sha = os_sha256::sha384_hex(b"initramfs-img");
+        let r_sha = os_sha256::sha384_hex(b"root-template-img");
+        let other_sha = os_sha256::sha384_hex(b"other-root-img");
+
+        // Legacy kernel descriptor omits UKI optional fields when None.
+        let legacy = default_kernel_descriptor_with_digests("4.0.0", &k_sha, &i_sha);
+        assert!(!legacy.is_uki());
+        assert!(legacy.is_bootable_kernel());
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("default_cmdline"));
+        assert!(!legacy_json.contains("expected_root_sha384"));
+
+        // UKI descriptor round-trip & binding.
+        let uki = default_uki_descriptor(
+            "4.0.0",
+            &k_sha,
+            &i_sha,
+            Some("root=cowfs:UUID=auto ro os.usr=current quiet"),
+            Some(&r_sha),
+        );
+        assert_eq!(uki.kind, KERNEL_KIND_UKI);
+        assert!(uki.is_uki());
+        assert!(uki.is_bootable_kernel());
+        let raw = serde_json::to_vec(&uki).unwrap();
+        assert_eq!(parse_kernel_descriptor(&raw).unwrap(), uki);
+        uki.validate_release_binding(&k_sha, Some(&i_sha)).unwrap();
+        uki.validate_uki_binding(&k_sha, &i_sha, Some(&r_sha))
+            .unwrap();
+
+        // Mismatched expected_root_sha384 rejected.
+        assert!(
+            uki.validate_uki_binding(&k_sha, &i_sha, Some(&other_sha))
+                .is_err()
+        );
+        // UKI missing expected_root_sha384 fails when caller requires root binding.
+        let uki_no_root = default_uki_descriptor("4.0.0", &k_sha, &i_sha, None, None);
+        assert!(uki_no_root.validate().is_ok());
+        assert!(
+            uki_no_root
+                .validate_uki_binding(&k_sha, &i_sha, Some(&r_sha))
+                .is_err()
+        );
+        // Non-UKI kernel descriptor with no expected_root_sha384 still passes validate_uki_binding,
+        // but if expected_root_sha384 IS set on it, it must match!
+        legacy
+            .validate_uki_binding(&k_sha, &i_sha, Some(&r_sha))
+            .unwrap();
+        let mut legacy_wrong_root = legacy.clone();
+        legacy_wrong_root.expected_root_sha384 = Some(other_sha.clone());
+        assert!(
+            legacy_wrong_root
+                .validate_uki_binding(&k_sha, &i_sha, Some(&r_sha))
+                .is_err()
+        );
+
+        // UKI without initramfs_sha384 rejected even when initramfs is None.
+        let mut uki_no_initrd = uki.clone();
+        uki_no_initrd.initramfs = None;
+        uki_no_initrd.initramfs_sha384 = None;
+        assert!(parse_kernel_descriptor(&serde_json::to_vec(&uki_no_initrd).unwrap()).is_err());
+
+        // Malformed expected_root_sha384 rejected.
+        for bad_root in ["".to_string(), "a".repeat(64), r_sha.to_ascii_uppercase()] {
+            let mut bad = uki.clone();
+            bad.expected_root_sha384 = Some(bad_root);
+            assert!(parse_kernel_descriptor(&serde_json::to_vec(&bad).unwrap()).is_err());
+        }
+
+        // Control chars, NUL, and oversized default_cmdline rejected.
+        let oversized = "a".repeat(MAX_BOOT_CMDLINE_LEN + 1);
+        for bad_cmd in [
+            "quiet\0evil",
+            "quiet\ninit=/bin/sh",
+            "quiet\rinit=/bin/sh",
+            "quiet\tinit=/bin/sh",
+            "quiet\x1b[31m",
+            "quiet\x7f",
+            oversized.as_str(),
+        ] {
+            let mut bad = uki.clone();
+            bad.default_cmdline = Some(bad_cmd.into());
+            assert!(
+                parse_kernel_descriptor(&serde_json::to_vec(&bad).unwrap()).is_err(),
+                "expected invalid cmdline {bad_cmd:?}"
+            );
+        }
+
+        // Unknown fields still rejected (`deny_unknown_fields`).
+        let mut v = serde_json::to_value(&uki).unwrap();
+        v["extra_untrusted"] = serde_json::json!(true);
+        assert!(parse_kernel_descriptor(&serde_json::to_vec(&v).unwrap()).is_err());
+    }
+
+    #[test]
+    fn source_qualified_bls_ids_and_isolation() {
+        let local = BlsEntrySource::Local;
+        let cloud_a = BlsEntrySource::Cloud {
+            tenant: "acme_prod.1".into(),
+            volume_id: "esp-vol-1".into(),
+        };
+        let cloud_b = BlsEntrySource::Cloud {
+            tenant: "acme_prod.1".into(),
+            volume_id: "esp-vol-2".into(),
+        };
+
+        // valid_bls_entry_id remains strictly bare filenames only.
+        assert!(valid_bls_entry_id("os-local.conf"));
+        assert!(!valid_bls_entry_id("local:os-local.conf"));
+        assert!(!valid_bls_entry_id("cloud:acme/esp-1/os-local.conf"));
+
+        // Formatting & strict parsing.
+        assert_eq!(
+            format_qualified_bls_id(&local, "os-local.conf").unwrap(),
+            "local:os-local.conf"
+        );
+        assert_eq!(
+            format_qualified_bls_id(&cloud_a, "os-local.conf").unwrap(),
+            "cloud:acme_prod.1/esp-vol-1/os-local.conf"
+        );
+        assert_eq!(
+            parse_qualified_bls_id("local:os-local.conf").unwrap(),
+            (local.clone(), "os-local.conf".into())
+        );
+        assert_eq!(
+            parse_qualified_bls_id("cloud:acme_prod.1/esp-vol-1/os-local.conf").unwrap(),
+            (cloud_a.clone(), "os-local.conf".into())
+        );
+
+        // Legacy bare helper resolves bare IDs strictly to Local, rejects unknown schemes.
+        assert_eq!(
+            parse_local_or_qualified_bls_id("os-local.conf").unwrap(),
+            (local.clone(), "os-local.conf".into())
+        );
+        assert_eq!(
+            parse_local_or_qualified_bls_id("cloud:acme_prod.1/esp-vol-1/os-local.conf").unwrap(),
+            (cloud_a.clone(), "os-local.conf".into())
+        );
+        assert!(parse_local_or_qualified_bls_id("remote:os-local.conf").is_err());
+
+        // Strict parse_qualified_bls_id rejections.
+        let over_seg = "t".repeat(MAX_BLS_SOURCE_SEGMENT_LEN + 1);
+        let over_qid = format!("cloud:{over_seg}/vol/os-local.conf");
+        for bad in [
+            "",
+            "os-local.conf",
+            " local:os-local.conf",
+            "local:os-local.conf ",
+            "local:../evil.conf",
+            "local:a/b.conf",
+            "remote:os-local.conf",
+            "cloud:",
+            "cloud:acme/os-local.conf",
+            "cloud:acme/vol/extra/os-local.conf",
+            "cloud:/vol/os-local.conf",
+            "cloud:acme//os-local.conf",
+            "cloud:./vol/os-local.conf",
+            "cloud:../vol/os-local.conf",
+            "cloud:a..b/vol/os-local.conf",
+            "cloud:acme/../os-local.conf",
+            "cloud:acme/./os-local.conf",
+            "cloud:a:b/vol/os-local.conf",
+            "cloud:acme/v\\1/os-local.conf",
+            "cloud:acme/v 1/os-local.conf",
+            "cloud:acme/v\x00x/os-local.conf",
+            "cloud:acme/v\x01x/os-local.conf",
+            "cloud:acme/v\n1/os-local.conf",
+            "cloud:acme/vol/notconf",
+            over_qid.as_str(),
+        ] {
+            assert!(
+                parse_qualified_bls_id(bad).is_err(),
+                "expected invalid qualified BLS id {bad:?}"
+            );
+        }
+
+        // BlsEntrySource serde + strict deny_unknown_fields on both Local and Cloud variants.
+        let src_json = serde_json::to_value(&cloud_a).unwrap();
+        assert_eq!(
+            src_json,
+            serde_json::json!({"kind": "cloud", "tenant": "acme_prod.1", "volume_id": "esp-vol-1"})
+        );
+        assert_eq!(
+            serde_json::from_value::<BlsEntrySource>(src_json).unwrap(),
+            cloud_a
+        );
+        assert_eq!(
+            serde_json::from_value::<BlsEntrySource>(serde_json::json!({"kind": "local"})).unwrap(),
+            BlsEntrySource::Local
+        );
+        for bad_src in [
+            serde_json::json!({"kind": "local", "extra": 1}),
+            serde_json::json!({"kind": "local", "tenant": "acme"}),
+            serde_json::json!({"kind": "cloud", "tenant": "acme", "volume_id": "v1", "extra": 1}),
+            serde_json::json!({"kind": "cloud", "tenant": "acme"}),
+            serde_json::json!({"kind": "remote"}),
+        ] {
+            assert!(
+                serde_json::from_value::<BlsEntrySource>(bad_src.clone()).is_err(),
+                "expected invalid BlsEntrySource {bad_src}"
+            );
+        }
+
+        // Collision isolation: Cloud entries carry HIGHER version so they sort BEFORE Local!
+        let e_cloud_a_main = parse_bls_entry_with_source(
+            cloud_a.clone(),
+            "os-local.conf",
+            "title Cloud A Main\nversion 9.0.0\nsort-key os\nlinux /vmlinuz\n",
+        )
+        .unwrap();
+        let e_cloud_a_alt = parse_bls_entry_with_source(
+            cloud_a.clone(),
+            "os-alt.conf",
+            "title Cloud A Alt\nversion 8.0.0\nsort-key os\nlinux /vmlinuz\n",
+        )
+        .unwrap();
+        let e_cloud_b_main = parse_bls_entry_with_source(
+            cloud_b.clone(),
+            "os-local.conf",
+            "title Cloud B Main\nversion 9.5.0\nsort-key os\nlinux /vmlinuz\n",
+        )
+        .unwrap();
+        let e_local_main = parse_bls_entry(
+            "os-local.conf",
+            "title Local Main\nversion 1.0.0\nsort-key os\nlinux /vmlinuz\n",
+        )
+        .unwrap();
+        let mut merged = vec![
+            e_local_main.clone(),
+            e_cloud_a_main.clone(),
+            e_cloud_a_alt.clone(),
+            e_cloud_b_main.clone(),
+        ];
+        sort_bls_entries(&mut merged);
+        assert_eq!(merged[0].source, cloud_b);
+        assert_eq!(merged[1].source, cloud_a);
+
+        // Local glob and oneshot NEVER cross into Cloud ESP entries.
+        let glob_loader = LoaderConfig {
+            default: Some("os-*.conf".into()),
+            ..LoaderConfig::default()
+        };
+        assert_eq!(
+            resolve_boot_entry(&merged, &glob_loader, None).unwrap(),
+            &e_local_main
+        );
+        assert_eq!(
+            resolve_boot_entry(&merged, &glob_loader, Some("os-alt.conf")).unwrap(),
+            &e_local_main
+        );
+        assert_eq!(
+            resolve_boot_entry(
+                &merged,
+                &glob_loader,
+                Some("cloud:acme_prod.1/esp-vol-1/os-local.conf")
+            )
+            .unwrap(),
+            &e_local_main
+        );
+        // When only Cloud entries exist, local resolution returns None (no cross-source fallback).
+        let cloud_only = vec![e_cloud_a_main.clone(), e_cloud_b_main.clone()];
+        assert!(resolve_boot_entry(&cloud_only, &glob_loader, None).is_none());
+
+        // Scoped resolution for Cloud A matches only Cloud A (never Local or Cloud B).
+        assert_eq!(
+            resolve_boot_entry_scoped(&merged, &glob_loader, None, &cloud_a).unwrap(),
+            &e_cloud_a_main
+        );
+        assert_eq!(
+            resolve_boot_entry_scoped(
+                &merged,
+                &glob_loader,
+                Some("cloud:acme_prod.1/esp-vol-1/os-alt.conf"),
+                &cloud_a
+            )
+            .unwrap(),
+            &e_cloud_a_alt
+        );
+        assert_eq!(
+            resolve_boot_entry_scoped(
+                &merged,
+                &glob_loader,
+                Some("cloud:acme_prod.1/esp-vol-2/os-local.conf"),
+                &cloud_a
+            )
+            .unwrap(),
+            &e_cloud_a_main
+        );
+        assert_eq!(
+            resolve_boot_entry_scoped(&merged, &glob_loader, Some("local:os-local.conf"), &cloud_a)
+                .unwrap(),
+            &e_cloud_a_main
+        );
+
+        // Exact lookup by qualified_id distinguishes identical filenames cleanly.
+        assert_eq!(
+            find_boot_entry_by_qualified_id(&merged, "local:os-local.conf").unwrap(),
+            Some(&e_local_main)
+        );
+        assert_eq!(
+            find_boot_entry_by_qualified_id(&merged, "cloud:acme_prod.1/esp-vol-2/os-local.conf")
+                .unwrap(),
+            Some(&e_cloud_b_main)
+        );
+        assert!(find_boot_entry_by_qualified_id(&merged, "os-local.conf").is_err());
+
+        // Tampered qualified_id disagreeing with source/id is ignored (fail-closed).
+        let mut tampered = e_local_main.clone();
+        tampered.qualified_id = "cloud:evil/vol/os-local.conf".into();
+        assert!(tampered.effective_qualified_id().is_err());
+        assert!(resolve_boot_entry(&[tampered.clone()], &glob_loader, None).is_none());
+        assert_eq!(
+            find_boot_entry_by_qualified_id(&[tampered], "local:os-local.conf").unwrap(),
+            None
+        );
+
+        // Legacy JSON without `source` / `qualified_id` deserializes cleanly to Local.
+        let legacy_active: ActiveBootEntry = serde_json::from_value(serde_json::json!({
+            "entry_id": "os-local.conf",
+            "title": "OS Local",
+            "version": "4.0.0",
+            "linux": "/vmlinuz-os-wasm",
+            "cmdline": "root=cowfs:UUID=auto rw",
+            "oneshot_used": false,
+            "fallback_used": false
+        }))
+        .unwrap();
+        assert_eq!(legacy_active.source, BlsEntrySource::Local);
+        assert_eq!(legacy_active.qualified_id, "");
+    }
+
+    #[test]
+    fn locked_boot_policy_serde_validation_and_systemd_volatile() {
+        // parse_systemd_volatile positive & negative matrix.
+        assert!(!parse_systemd_volatile("root=cowfs:UUID=auto rw quiet").unwrap());
+        for truthy in ["yes", "1", "true", "YES", "True"] {
+            assert!(
+                parse_systemd_volatile(&format!("root=ephemeral systemd.volatile={truthy}"))
+                    .unwrap(),
+                "expected true for {truthy}"
+            );
+        }
+        for falsy in ["no", "0", "false", "NO", "False"] {
+            assert!(
+                !parse_systemd_volatile(&format!("root=ephemeral systemd.volatile={falsy}"))
+                    .unwrap(),
+                "expected false for {falsy}"
+            );
+        }
+        // Last valid occurrence wins.
+        assert!(!parse_systemd_volatile("systemd.volatile=yes systemd.volatile=no").unwrap());
+        assert!(parse_systemd_volatile("systemd.volatile=0 systemd.volatile=1").unwrap());
+        // Quoted inside another parameter's value does not trigger.
+        assert!(!parse_systemd_volatile(r#"note="systemd.volatile=yes" rw"#).unwrap());
+        // Invalid values fail closed even when followed by a valid token.
+        for bad in [
+            "systemd.volatile",
+            "systemd.volatile=",
+            "systemd.volatile=state",
+            "systemd.volatile=overlay",
+            "systemd.volatile=y",
+            "systemd.volatile=n",
+            "systemd.volatile=on",
+            "systemd.volatile=off",
+            "systemd.volatile=2",
+            "systemd.volatile=maybe",
+            "systemd.volatile=bogus systemd.volatile=yes",
+        ] {
+            assert!(
+                parse_systemd_volatile(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+
+        let uki_sha = os_sha256::sha384_hex(b"uki");
+        let initrd_sha = os_sha256::sha384_hex(b"initrd");
+        let root_sha = os_sha256::sha384_hex(b"root");
+        let sidecar_sha = os_sha256::sha384_hex(b"sidecar");
+        let policy = LockedBootPolicy {
+            version: LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "cloud:acme/esp-1/os-local.conf".into(),
+            source: BlsEntrySource::Cloud {
+                tenant: "acme".into(),
+                volume_id: "esp-1".into(),
+            },
+            entry_id: "os-local.conf".into(),
+            uki_sha384: uki_sha.clone(),
+            initrd_sha384: Some(initrd_sha),
+            default_cmdline: Some("root=cowfs:UUID=auto ro".into()),
+            expected_root_sha384: Some(root_sha),
+            extra_sidecars: vec![ExtraSidecarEntry {
+                name: "10-debug.addon".into(),
+                kind: "addon".into(),
+                sha384: sidecar_sha,
+                path: "/boot/loader/entries/os-local.conf.extra.d/10-debug.addon".into(),
+            }],
+            effective_cmdline: "root=cowfs:UUID=auto ro systemd.volatile=yes".into(),
+            root_target: RootTarget::CowfsLocal {
+                volume_uuid: None,
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+        policy.validate().unwrap();
+        let json = serde_json::to_vec(&policy).unwrap();
+        let rt: LockedBootPolicy = serde_json::from_slice(&json).unwrap();
+        assert_eq!(rt, policy);
+
+        // deny_unknown_fields on LockedBootPolicy and ExtraSidecarEntry.
+        let mut v = serde_json::to_value(&policy).unwrap();
+        v["unknown"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<LockedBootPolicy>(v).is_err());
+
+        let mut sv = serde_json::to_value(&policy.extra_sidecars[0]).unwrap();
+        sv["unknown"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<ExtraSidecarEntry>(sv).is_err());
+
+        // Inconsistent qualified_id, volatile_mode, version, sidecar path, init_path rejected.
+        let mut bad_qid = policy.clone();
+        bad_qid.qualified_id = "local:os-local.conf".into();
+        assert!(bad_qid.validate().is_err());
+
+        let mut bad_vol = policy.clone();
+        bad_vol.volatile_mode = false;
+        assert!(bad_vol.validate().is_err());
+
+        let mut bad_ver = policy.clone();
+        bad_ver.version = 2;
+        assert!(bad_ver.validate().is_err());
+
+        let mut bad_sidecar = policy.clone();
+        bad_sidecar.extra_sidecars[0].path = "/boot/../etc/shadow".into();
+        assert!(bad_sidecar.validate().is_err());
+
+        let mut bad_init = policy.clone();
+        bad_init.init_path = "/usr//bin/init".into();
+        assert!(bad_init.validate().is_err());
+
+        let mut bad_stage = policy;
+        bad_stage.locked_at_stage = "Stage 1!".into();
+        assert!(bad_stage.validate().is_err());
     }
 }
