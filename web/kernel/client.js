@@ -5,6 +5,8 @@ import {
   authenticateOnlineReleaseV3,
   decodeBase64UrlStrict,
   isLegacyProfileError,
+  loadPqcVerify,
+  parseStrictJsonText,
   releaseId,
   resetLegacyOfflineState,
   verifyReleaseArtifactsAgainstTrust,
@@ -13,11 +15,19 @@ import { imageBlobRead } from './image-pager.js';
 import { createBootProfileStore } from './boot-profile.js';
 import { createCowfsStore } from './cowfs-store.js';
 import {
+  buildCatalogDdiV4Transcript,
+  CATALOG_DDI_V4_DOMAIN,
   createKernelRemoteSyncHandler,
   createPortalCloudMintCoalescer,
+  createStage1CrypttabBroker,
   createVaultHost,
+  encodeFields,
   executeKernelCloudSignOut,
+  ML_DSA_87_PK_BYTES,
+  ML_DSA_87_SIG_BYTES,
   PORTAL_BOUND_VAULT_RPCS,
+  SLH_DSA_SHA2_256S_PK_BYTES,
+  SLH_DSA_SHA2_256S_SIG_BYTES,
   VAULT_HOST_RPCS,
 } from './vault-host.js';
 import { runPreviewJob, cancelPreviewJobsForSurface, resetAllPreviewWorkers, setPreviewActivityListener } from './preview-workers.js';
@@ -952,8 +962,35 @@ const STAGE0_RPCS = new Set([
   'stage0_esp_set_default',
   'stage0_esp_save_entry',
   'stage0_cloud_sign_in',
+  'stage0_load_cloud_esp',
   'stage0_reset_legacy_profile',
+  'stage1_crypttab_reply',
 ]);
+
+// Phase 3 (#134): Transient read-only Cloud `/boot` ESP entries keyed by `<tenant>/<volumeId>`.
+// Always cleared on vault lock, cloud sign-out, account switch, detach, or `{ clear: true }`.
+const stage0CloudEsps = new Map();
+function getCachedCloudEspEntries() {
+  const out = [];
+  for (const rec of stage0CloudEsps.values()) {
+    if (Array.isArray(rec?.entries)) {
+      for (const e of rec.entries) out.push(e);
+    }
+  }
+  return out;
+}
+function clearStage0CloudEsps() {
+  stage0CloudEsps.clear();
+  if (stage0PausedState) {
+    stage0PausedState = { ...stage0PausedState, cloudEntries: [] };
+  }
+}
+
+// Phase 3 (#134): Interactive Stage 1 `crypttab` passphrase prompt broker.
+const stage1CrypttabBroker = createStage1CrypttabBroker({
+  broadcast: (event, value) => broadcast({ v: VERSION, type: 'event', event, value }),
+});
+self.stage1_prompt_crypttab = async reqJson => await stage1CrypttabBroker.prompt(reqJson);
 
 // Wave C Decision 3 + Codex H4/H5/H6/H7: dedicated Worker-side PQC vault custody host.
 // All UserSecretBundle generation-for-custody, unwrap, public-key verification, and split-share
@@ -1047,6 +1084,8 @@ const vaultHost = createVaultHost({
     // Wave E: Synchronously drop & zeroize cached remote volume DEKs and keyrings in client-kernel
     // whenever the vault locks, logs out, switches users, rotates identity, or powers off.
     clearKernelVolumeKeyMaterial();
+    clearStage0CloudEsps();
+    stage1CrypttabBroker.cancelAll('vault_locked');
   },
   onVaultUnlocked: () => {
     // Wave E Round-4b (#5): Re-resolve crypto contexts & reconcile any preserved pending commit
@@ -1159,17 +1198,55 @@ function stage0CloudStatus() {
 function waitForStage0Choice(state) {
   currentBootStage = 'stage0_menu';
   stage0BootInFlight = false;
-  stage0PausedState = { ...state, cloudSignedIn: stage0CloudStatus()?.signed_in === true };
+  stage0PausedState = {
+    ...state,
+    cloudEntries: getCachedCloudEspEntries(),
+    cloudSignedIn: stage0CloudStatus()?.signed_in === true,
+  };
   const choice = new Promise((resolve, reject) => { stage0SelectionWait = { resolve, reject }; });
   broadcast({ v: VERSION, type: 'event', event: 'stage0-menu', value: stage0PausedState });
   return choice;
 }
 
+function parseCloudQualifiedEntryId(raw) {
+  if (typeof raw !== 'string' || !raw.startsWith('cloud:')) return null;
+  const parts = raw.slice(6).split('/');
+  if (parts.length !== 3) return null;
+  const [tenant, volumeId, id] = parts;
+  if (!tenant || !volumeId || !id) return null;
+  return { tenant, volumeId, id };
+}
+
+function findEntryForQualifiedOrBareId(espInfo, rawId) {
+  const localEntries = Array.isArray(espInfo?.entries) ? espInfo.entries : [];
+  const cloudEntries = getCachedCloudEspEntries();
+  if (!rawId) return espInfo?.selected ?? null;
+  if (rawId.startsWith('cloud:')) {
+    const exact = cloudEntries.find(e => e?.qualified_id === rawId);
+    if (exact) return exact;
+    const parsed = parseCloudQualifiedEntryId(rawId);
+    if (!parsed) return null;
+    return cloudEntries.find(
+      e => e?.source?.kind === 'cloud'
+        && e.source.tenant === parsed.tenant
+        && e.source.volume_id === parsed.volumeId
+        && e.id === parsed.id,
+    ) ?? null;
+  }
+  if (rawId.startsWith('local:')) {
+    const bare = rawId.slice(6);
+    return localEntries.find(
+      e => e?.qualified_id === rawId || (e?.source?.kind !== 'cloud' && e?.id === bare),
+    ) ?? null;
+  }
+  if (rawId.includes(':')) return null;
+  // Legacy bare `<name>.conf` resolves STRICTLY to Local (never matching Cloud ESP entries!).
+  return localEntries.find(e => e?.source?.kind !== 'cloud' && e?.id === rawId) ?? null;
+}
+
 function extractEntryCmdline(espInfo, choice) {
   const id = typeof choice.bootEntry === 'string' ? choice.bootEntry.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '') : '';
-  const entry = choice.bootEntryOverride ?? (id
-    ? espInfo?.entries?.find(e => e.id === id)
-    : espInfo?.selected);
+  const entry = choice.bootEntryOverride ?? findEntryForQualifiedOrBareId(espInfo, id);
   return Array.isArray(entry?.options) ? entry.options.join(' ') : String(entry?.options ?? '');
 }
 
@@ -1303,6 +1380,11 @@ const ALLOWED_CALLER_BOOT_OPT_KEYS = new Set([
   'cmdlineOverride',
   'cloudVolumeId',
   'cloudTenant',
+  'cloudEspTenant',
+  'cloudEspVolumeId',
+  'cloudEspExpectedPublicRoot',
+  'cloudImageRef',
+  'cloudCatalogId',
 ]);
 
 function mergeAuthenticatedBootOpts(callerOpts, cachedOpts) {
@@ -1960,6 +2042,20 @@ function boot(bootOverride = null) {
           const replacedRoot = !pendingChoice && (effectiveOverride.bootEntryOverride || effectiveOverride.bootEntry)
             && cmdline !== entryCmdline && target.root !== parseBootCmdline(entryCmdline).root;
           const cloudMeta = await prepareCloudForCmdline(cmdline, replacedRoot ? null : effectiveOverride);
+          const cloudEspParsed = parseCloudQualifiedEntryId(effectiveOverride.bootEntry);
+          const cachedCloudEsp = cloudEspParsed
+            ? stage0CloudEsps.get(`${cloudEspParsed.tenant}/${cloudEspParsed.volumeId}`) ?? null
+            : null;
+          const cloudEspTenant = typeof effectiveOverride.cloudEspTenant === 'string' && effectiveOverride.cloudEspTenant
+            ? effectiveOverride.cloudEspTenant
+            : (cloudEspParsed?.tenant ?? null);
+          const cloudEspVolumeId = typeof effectiveOverride.cloudEspVolumeId === 'string' && effectiveOverride.cloudEspVolumeId
+            ? effectiveOverride.cloudEspVolumeId
+            : (cloudEspParsed?.volumeId ?? null);
+          const rawEspRoot = typeof effectiveOverride.cloudEspExpectedPublicRoot === 'string'
+            ? effectiveOverride.cloudEspExpectedPublicRoot.trim().toLowerCase()
+            : (cachedCloudEsp?.expectedPublicRoot ?? null);
+          const cloudEspExpectedPublicRoot = rawEspRoot && /^[a-f0-9]{96}$/.test(rawEspRoot) ? rawEspRoot : null;
           const attemptOpts = {
             ...(bootOptsCached ?? {}),
             ...(effectiveOverride.bootEntry ? { bootEntry: effectiveOverride.bootEntry } : {}),
@@ -1967,6 +2063,11 @@ function boot(bootOverride = null) {
             ...(typeof effectiveOverride.cmdlineOverride === 'string' ? { cmdlineOverride: effectiveOverride.cmdlineOverride } : {}),
             ...(cloudMeta.cloudVolumeId ? { cloudVolumeId: cloudMeta.cloudVolumeId } : {}),
             ...(cloudMeta.cloudTenant ? { cloudTenant: cloudMeta.cloudTenant } : {}),
+            ...(cloudEspTenant ? { cloudEspTenant } : {}),
+            ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
+            ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
+            ...(typeof effectiveOverride.cloudImageRef === 'string' && effectiveOverride.cloudImageRef ? { cloudImageRef: effectiveOverride.cloudImageRef } : {}),
+            ...(typeof effectiveOverride.cloudCatalogId === 'string' && effectiveOverride.cloudCatalogId ? { cloudCatalogId: effectiveOverride.cloudCatalogId } : {}),
           };
 
           const needsFirstUuid = Boolean(profile?.root?.cow_fs && !profile.root.cow_fs.volume_uuid);
@@ -1976,7 +2077,7 @@ function boot(bootOverride = null) {
               stage1_failure: {
                 ...cloudMeta.failure,
                 root_spec: target.root,
-                entry_id: effectiveOverride.bootEntryOverride?.id ?? effectiveOverride.bootEntry ?? espInfo?.selected?.id,
+                entry_id: effectiveOverride.bootEntryOverride?.qualified_id ?? effectiveOverride.bootEntryOverride?.id ?? effectiveOverride.bootEntry ?? espInfo?.selected?.qualified_id ?? espInfo?.selected?.id,
               },
             };
           } else if (needsFirstUuid && !target.backing) {
@@ -2669,6 +2770,7 @@ const portalCloudMint = createPortalCloudMintCoalescer({
 function resetPortalCloudSessionState({ retireAccountPortals = false } = {}) {
   portalCloudMint.invalidate();
   vaultHost.clearPortalVaultGrants();
+  clearStage0CloudEsps();
   for (const portal of [...guiPortals.values()]) {
     portal.selfSignOutGen = null;
     if (retireAccountPortals && portal.kind === 'account' && accountActionRequiresCloudAccess(portal.action)) {
@@ -2814,7 +2916,7 @@ function retirePortal(portal, notify, sessionChanged = false, customResponse = n
   }
   if (notify) {
     let response = customResponse;
-    if (!response && portal.kind === 'account' && portal.action?.action === 'cloud_api') {
+    if (!response && portal.kind === 'account' && (portal.action?.action === 'cloud_api' || portal.action?.action === 'verify_catalog')) {
       const reqId = Number.isInteger(portal.action.request_id) ? portal.action.request_id >>> 0 : 0;
       response = {
         portal: 'account',
@@ -3251,7 +3353,7 @@ self.onGuiDisplayCmd = raw => {
       || (kind === 'mounts' && Boolean(action?.cloud) && !portal.cloudAccess)
       || (kind === 'account' && accountActionRequiresCloudAccess(action) && !portal.cloudAccess);
     if (forbidden || !currentPortal(portal)) {
-      const customResp = forbidden && kind === 'account' && action?.action === 'cloud_api'
+      const customResp = forbidden && kind === 'account' && (action?.action === 'cloud_api' || action?.action === 'verify_catalog')
         ? {
             portal: 'account',
             outcome: {
@@ -4825,6 +4927,8 @@ async function dispatch(message, host, tab, internal = false) {
       } else {
         clearKernelVolumeKeyMaterial();
       }
+      stage1CrypttabBroker.cancelAll('power_action');
+      clearStage0CloudEsps();
       return { ok: true, action, bootMenu: effectiveBootMenu, clean: true, closed };
     }
     case 'flush_root': return JSON.parse(await kernel.flush_root());
@@ -4839,8 +4943,10 @@ async function dispatch(message, host, tab, internal = false) {
         && (prevCloud.cloud_uid !== nextCloudUid || prevCloud.cloud_user !== nextCloudUser)
       ) {
         clearKernelVolumeKeyMaterial();
-        resetPortalCloudSessionState({ retireAccountPortals: false });
       }
+      // Phase 2 R8 (#1094) hardening: unconditionally bump/reset portal cloud session state before
+      // awaiting `kernel.cloud_sign_in` to close the narrow same-UID concurrent sign-out race.
+      resetPortalCloudSessionState({ retireAccountPortals: false });
       const res = JSON.parse(await kernel.cloud_sign_in(
         nextCloudUser,
         nextCloudUid,
@@ -4869,6 +4975,7 @@ async function dispatch(message, host, tab, internal = false) {
           eligibleSignOutPortals.push(p);
         }
       }
+      stage1CrypttabBroker.cancelAll('cloud_sign_out');
       resetPortalCloudSessionState({ retireAccountPortals: true });
       const signOutSessionGen = portalCloudMint.getSessionGen();
       // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5),
@@ -4917,6 +5024,7 @@ async function dispatch(message, host, tab, internal = false) {
       }
     }
     case 'revoke_cloud_tokens_only': {
+      stage1CrypttabBroker.cancelAll('cloud_tokens_revoked');
       resetPortalCloudSessionState({ retireAccountPortals: true });
       zeroizeVaultCustody({ broadcastType: 'vault-logout' });
       try {
@@ -5125,6 +5233,412 @@ async function dispatch(message, host, tab, internal = false) {
         return { http_status: 401, body_json: JSON.stringify({ error: 'Service credential policy epoch is stale.' }) };
       } catch (err) {
         return { http_status: 502, body_json: JSON.stringify({ error: String(err?.message ?? err ?? 'Cloud API request failed.') }) };
+      }
+    }
+    case 'portal_verify_catalog': {
+      // Phase 3 (#134): Fetch catalog items + independent trust anchors (`/api/cloud/trust/publisher-pins`
+      // and `/api/cloud/trust/delegations`) strictly inside the Worker using the live portal's scoped
+      // `X-Process-Token` + `X-OS-Instance` + `X-OS-Expected-Uid` (`redirect: 'error'`), then verify
+      // BOTH `ML-DSA-87` and `SLH-DSA-SHA2-256s` via lazy compile-time-pinned `dist/pqc_verify_bg.wasm`.
+      // Never trusts raw pubkeys embedded in catalog metadata!
+      const reqId = args?.portalRequest;
+      const portal = Number.isInteger(reqId) ? guiPortals.get(reqId) : null;
+      if (!portal || portal.kind !== 'account' || !portal.cloudAccess || !currentPortal(portal)) {
+        return { http_status: 403, body_json: JSON.stringify({ error: 'Permission denied.' }) };
+      }
+      const pAct = portal.action;
+      const scope = args?.scope === undefined || args?.scope === null || args?.scope === '' ? null : String(args.scope);
+      const kind = args?.kind === undefined || args?.kind === null || args?.kind === '' ? null : String(args.kind);
+      const org = args?.org === undefined || args?.org === null || args?.org === '' ? null : String(args.org);
+      const includeRevoked = Boolean(args?.includeRevoked);
+      const expectedUid = args?.expectedUid === undefined || args?.expectedUid === null ? null : args.expectedUid;
+      if (
+        pAct?.action !== 'verify_catalog'
+        || (pAct.scope ?? null) !== scope
+        || (pAct.kind ?? null) !== kind
+        || (pAct.org ?? null) !== org
+        || Boolean(pAct.include_revoked) !== includeRevoked
+        || (pAct.expected_uid ?? null) !== expectedUid
+      ) {
+        return { http_status: 403, body_json: JSON.stringify({ error: 'Portal request mismatch.' }) };
+      }
+      if (scope !== null && !['official_public', 'private', 'org'].includes(scope)) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid catalog scope filter.' }) };
+      }
+      if (kind !== null && !['rootfs', 'boot', 'sysext', 'confext', 'home'].includes(kind)) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid DDI kind filter.' }) };
+      }
+      if (org !== null && (!/^[A-Za-z0-9._-]{1,64}$/.test(org) || org === '.' || org === '..')) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid organization slug filter.' }) };
+      }
+      if (expectedUid !== null && (!Number.isInteger(expectedUid) || expectedUid < 0 || expectedUid > 0xffffffff)) {
+        return { http_status: 400, body_json: JSON.stringify({ error: 'Invalid expected_uid.' }) };
+      }
+      const startCloudGen = portalCloudMint.getSessionGen();
+      const portalCloudStillValid = () => (
+        currentPortal(portal)
+        && Boolean(portal.cloudAccess)
+        && portal.cloudSessionGen === startCloudGen
+        && portalCloudMint.getSessionGen() === startCloudGen
+      );
+      const enc = new TextEncoder();
+      const readTextMax = async (response, maxBytes) => {
+        if (response?.body && typeof response.body.getReader === 'function') {
+          const reader = response.body.getReader();
+          const chunks = [];
+          let total = 0;
+          try {
+            for (;;) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength) {
+                total += value.byteLength;
+                if (total > maxBytes) {
+                  await reader.cancel().catch(() => {});
+                  return { tooLarge: true, text: '' };
+                }
+                chunks.push(value);
+              }
+            }
+          } finally {
+            try { reader.releaseLock(); } catch {}
+          }
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+          return { tooLarge: false, text: new TextDecoder().decode(merged) };
+        }
+        const raw = await response.text();
+        if (enc.encode(raw).length > maxBytes) return { tooLarge: true, text: '' };
+        return { tooLarge: false, text: raw };
+      };
+      const scopedGet = async (urlPath, maxBytes = 2 * 1024 * 1024) => {
+        let failedToken = null;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (!portalCloudStillValid()) return { status: 409, data: { error: 'cloud_session_changed' } };
+          const minted = await coalescePortalCloudMint(portal.pid >>> 0, expectedUid, attempt > 0, failedToken, startCloudGen);
+          if (!portalCloudStillValid()) return { status: 409, data: { error: 'cloud_session_changed' } };
+          if (!minted || minted.ok !== true) {
+            return { status: Number.isInteger(minted?.status) ? minted.status : 403, data: { error: minted?.error || 'Permission denied.' } };
+          }
+          const headers = {
+            Accept: 'application/json',
+            'X-Process-Token': minted.token,
+            'X-OS-Instance': minted.instance_id,
+            ...(expectedUid !== null ? { 'X-OS-Expected-Uid': String(expectedUid) } : {}),
+          };
+          const resp = await fetch(urlPath, { method: 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store', headers });
+          if (!portalCloudStillValid()) return { status: 409, data: { error: 'cloud_session_changed' } };
+          if (resp.status >= 300 && resp.status < 400) return { status: 502, data: { error: 'Upstream redirect rejected.' } };
+          const bodyRead = await readTextMax(resp, maxBytes);
+          if (bodyRead.tooLarge) return { status: 502, data: { error: 'Upstream catalog response exceeded Worker limit.' } };
+          let parsed = {};
+          try { parsed = bodyRead.text.trim() ? JSON.parse(bodyRead.text) : {}; } catch {
+            return { status: resp.ok ? 502 : resp.status, data: { error: resp.ok ? 'Malformed JSON from server.' : `HTTP ${resp.status}` } };
+          }
+          if (attempt === 0 && resp.status === 401 && typeof parsed?.error === 'string' && /policy epoch is stale|invalid or expired service credential/i.test(parsed.error)) {
+            failedToken = minted.token;
+            continue;
+          }
+          return { status: resp.status, data: parsed };
+        }
+        return { status: 401, data: { error: 'Service credential policy epoch is stale.' } };
+      };
+      const ctEqStr = (a, b) => {
+        if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+        let diff = 0;
+        for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+        return diff === 0;
+      };
+      const hexFromBytes = bytes => {
+        let s = '';
+        for (let i = 0; i < bytes.length; i++) s += bytes[i].toString(16).padStart(2, '0');
+        return s;
+      };
+      const u32Be = n => { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, n >>> 0, false); return b; };
+      const u64Be = n => { const b = new Uint8Array(8); new DataView(b.buffer).setBigUint64(0, BigInt(n), false); return b; };
+      const HEX96_RE = /^[a-f0-9]{96}$/;
+      const ALLOWED_MANIFEST_KEYS = new Set([
+        'schema_version', 'publisher', 'scope', 'kind', 'slug', 'version',
+        'publisher_key_id', 'key_epoch', 'root_digest_sha384', 'encryption_mode',
+        'oci_ref', 'volume_id', 'tenant', 'description', 'architecture', 'size_bytes', 'created_at',
+      ]);
+      const ALLOWED_DEL_KEYS = new Set([
+        'version', 'delegation_id', 'scope', 'publisher', 'publisher_key_id', 'key_epoch',
+        'ml_dsa_87_pk_b64', 'dsa_kid_hex', 'slh_dsa_sha2_256s_pk_b64', 'slh_kid_hex',
+        'not_before', 'expires_at', 'revocation_seq',
+      ]);
+      try {
+        const qs = new URLSearchParams();
+        if (scope) qs.set('scope', scope);
+        if (kind) qs.set('kind', kind);
+        if (org) qs.set('org', org);
+        if (includeRevoked) qs.set('include_revoked', '1');
+        const catPath = qs.toString() ? `/api/cloud/catalog?${qs.toString()}` : '/api/cloud/catalog';
+        const catRes = await scopedGet(catPath, 24 * 1024 * 1024);
+        if (catRes.status < 200 || catRes.status >= 300) {
+          return { http_status: catRes.status, body_json: JSON.stringify(catRes.data) };
+        }
+        const rawItems = Array.isArray(catRes.data?.items) ? catRes.data.items : [];
+        const orgSlugs = new Set();
+        if (org) orgSlugs.add(org);
+        let needDelegations = scope === 'official_public';
+        for (const it of rawItems) {
+          if (it?.scope === 'official_public') needDelegations = true;
+          if (it?.scope === 'org' && typeof it.publisher_org_id === 'string' && it.publisher_org_id.startsWith('org:')) {
+            const s = it.publisher_org_id.slice(4);
+            if (/^[A-Za-z0-9._-]{1,64}$/.test(s) && !s.startsWith('personal-')) orgSlugs.add(s);
+          }
+        }
+        const pins = [];
+        const seenPinIds = new Set();
+        const addPins = list => {
+          if (!Array.isArray(list)) return;
+          for (const p of list) {
+            if (p && typeof p === 'object' && p.revoked_at == null && !seenPinIds.has(p.id)) {
+              seenPinIds.add(p.id);
+              pins.push(p);
+            }
+          }
+        };
+        const personalPinsRes = await scopedGet('/api/cloud/trust/publisher-pins');
+        if (personalPinsRes.status === 409) return { http_status: 409, body_json: JSON.stringify(personalPinsRes.data) };
+        if (personalPinsRes.status >= 200 && personalPinsRes.status < 300) addPins(personalPinsRes.data?.pins);
+        for (const s of orgSlugs) {
+          const oPins = await scopedGet(`/api/cloud/trust/publisher-pins?scope_org=${encodeURIComponent(s)}`);
+          if (oPins.status === 409) return { http_status: 409, body_json: JSON.stringify(oPins.data) };
+          if (oPins.status >= 200 && oPins.status < 300) addPins(oPins.data?.pins);
+        }
+        let delData = null;
+        if (needDelegations || rawItems.length === 0) {
+          const dRes = await scopedGet('/api/cloud/trust/delegations');
+          if (dRes.status === 409) return { http_status: 409, body_json: JSON.stringify(dRes.data) };
+          if (dRes.status >= 200 && dRes.status < 300) delData = dRes.data;
+        }
+        // Anchor official_public strictly to the Worker's own locally authenticated trustJson!
+        const localTrustJson = typeof bootOptsCached?.trustJson === 'string' && bootOptsCached.trustJson ? bootOptsCached.trustJson : null;
+        let localTrustSha = null;
+        let localTrust = null;
+        if (localTrustJson) {
+          localTrustSha = hexFromBytes(new Uint8Array(await self.crypto.subtle.digest('SHA-384', enc.encode(localTrustJson))));
+          try {
+            const parsedTrust = parseStrictJsonText(localTrustJson, 'os.trust');
+            if (parsedTrust?.format === 'os.trust' && parsedTrust?.version === 4) localTrust = parsedTrust;
+          } catch { localTrust = null; }
+        }
+        let pqc = null;
+        let pqcErr = null;
+        if (rawItems.length > 0) {
+          try { pqc = await loadPqcVerify(); } catch (err) { pqcErr = String(err?.message ?? err); }
+        }
+        if (!portalCloudStillValid()) {
+          return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
+        }
+        const nowSec = Math.floor(Date.now() / 1000);
+        const verifyDel = (signed, trustObj) => {
+          if (!signed || typeof signed !== 'object' || Object.keys(signed).length !== 2 || !signed.delegation || !signed.signature) {
+            return { ok: false, reason: 'Malformed ColdRootDelegationV4 envelope.' };
+          }
+          const d = signed.delegation;
+          const sig = signed.signature;
+          for (const k of Object.keys(d)) if (!ALLOWED_DEL_KEYS.has(k)) return { ok: false, reason: `Unknown delegation field '${k}'.` };
+          if (d.version !== 4 || d.scope !== 'official_public' || d.publisher !== 'root') {
+            return { ok: false, reason: 'Delegation not scoped to v4 official_public root.' };
+          }
+          if (!Number.isSafeInteger(d.not_before) || !Number.isSafeInteger(d.expires_at) || d.not_before >= d.expires_at || nowSec < d.not_before || nowSec >= d.expires_at) {
+            return { ok: false, reason: 'Cold-root delegation is expired or not yet valid.' };
+          }
+          const floor = Math.max(Number(delData?.min_delegation_revocation_seq || 0), Number(trustObj?.min_delegation_revocation_seq || 0));
+          if (!Number.isSafeInteger(d.revocation_seq) || d.revocation_seq < floor) {
+            return { ok: false, reason: 'Cold-root delegation revocation_seq below minimum floor.' };
+          }
+          const revDels = new Set([...(Array.isArray(delData?.revoked_delegations) ? delData.revoked_delegations : []), ...(Array.isArray(trustObj?.revoked_delegations) ? trustObj.revoked_delegations : [])]);
+          if (revDels.has(d.delegation_id)) return { ok: false, reason: 'Cold-root delegation revoked.' };
+          const revKids = new Set(Array.isArray(trustObj?.revoked) ? trustObj.revoked : []);
+          if (revKids.has(d.dsa_kid_hex) || revKids.has(d.slh_kid_hex)) return { ok: false, reason: 'Delegate key revoked in trust bundle.' };
+          let delDsaPk, delSlhPk, rootDsaPk, rootSlhPk, rootDsaSig, rootSlhSig;
+          try {
+            delDsaPk = decodeBase64UrlStrict(d.ml_dsa_87_pk_b64, ML_DSA_87_PK_BYTES);
+            delSlhPk = decodeBase64UrlStrict(d.slh_dsa_sha2_256s_pk_b64, SLH_DSA_SHA2_256S_PK_BYTES);
+            if (pqc.key_id_hex('ml-dsa-87', delDsaPk) !== d.dsa_kid_hex || pqc.key_id_hex('slh-dsa-sha2-256s', delSlhPk) !== d.slh_kid_hex) {
+              return { ok: false, reason: 'Delegate KID mismatch.' };
+            }
+            if (sig.version !== 4 || sig.domain !== 'os.delegation.v4' || sig.mldsa?.alg !== 'ml-dsa-87' || sig.slh?.alg !== 'slh-dsa-sha2-256s' || sig.mldsa?.format !== 'os.signature' || sig.slh?.format !== 'os.signature' || sig.mldsa?.version !== 4 || sig.slh?.version !== 4) {
+              return { ok: false, reason: 'Invalid DualSignatureV4 on delegation.' };
+            }
+            if (revKids.has(sig.mldsa.key) || revKids.has(sig.slh.key)) return { ok: false, reason: 'Cold-root signer revoked.' };
+            const rD = trustObj?.root_mldsa_keys?.[sig.mldsa.key];
+            const rS = trustObj?.root_slh_keys?.[sig.slh.key];
+            if (!rD || !rS) return { ok: false, reason: 'Cold-root signer not in pinned trust bundle.' };
+            rootDsaPk = decodeBase64UrlStrict(rD.public_key, ML_DSA_87_PK_BYTES);
+            rootSlhPk = decodeBase64UrlStrict(rS.public_key, SLH_DSA_SHA2_256S_PK_BYTES);
+            if (pqc.key_id_hex('ml-dsa-87', rootDsaPk) !== sig.mldsa.key || pqc.key_id_hex('slh-dsa-sha2-256s', rootSlhPk) !== sig.slh.key) {
+              return { ok: false, reason: 'Cold-root signer KID mismatch.' };
+            }
+            rootDsaSig = decodeBase64UrlStrict(sig.mldsa.signature, ML_DSA_87_SIG_BYTES);
+            rootSlhSig = decodeBase64UrlStrict(sig.slh.signature, SLH_DSA_SHA2_256S_SIG_BYTES);
+          } catch {
+            return { ok: false, reason: 'Invalid cold-root delegation key or signature encoding.' };
+          }
+          const dt = encodeFields([
+            'os.delegation.v4', '4', d.delegation_id, d.scope, d.publisher, d.publisher_key_id,
+            u32Be(Number(d.key_epoch)), d.dsa_kid_hex, d.slh_kid_hex,
+            u64Be(d.not_before), u64Be(d.expires_at), u64Be(d.revocation_seq),
+            delDsaPk, delSlhPk,
+          ]);
+          if (!pqc.verify_ml_dsa_87('os.delegation.v4', dt, rootDsaPk, rootDsaSig) || !pqc.verify_slh_dsa_sha2_256s('os.delegation.v4', dt, rootSlhPk, rootSlhSig)) {
+            return { ok: false, reason: 'Cold-root delegation dual signature verification failed.' };
+          }
+          return { ok: true, delegationId: d.delegation_id, delDsaPk, delSlhPk, dsaKidHex: d.dsa_kid_hex, slhKidHex: d.slh_kid_hex };
+        };
+
+        const verifiedItems = [];
+        for (const item of rawItems) {
+          let manifest = null;
+          let verification;
+          const makeInvalid = reason => ({ status: 'invalid', badge: 'Invalid Signature / Tampered', reason, algorithm: 'ml-dsa-87+slh-dsa-sha2-256s' });
+          const makeUnpinned = reason => ({ status: 'unpinned', badge: 'Unpinned', reason, algorithm: 'ml-dsa-87+slh-dsa-sha2-256s' });
+          try {
+            if (!['official_public', 'private', 'org'].includes(item?.scope)) {
+              verification = makeInvalid('Forbidden catalog scope (3rd-party public images disabled).');
+            } else if (typeof item?.manifest_json !== 'string' || !item.manifest_json) {
+              verification = makeInvalid('Missing canonical manifest_json.');
+            } else {
+              manifest = parseStrictJsonText(item.manifest_json, 'CatalogDdiManifestV4');
+              const badKey = !manifest || typeof manifest !== 'object' || Array.isArray(manifest) || Object.keys(manifest).some(k => !ALLOWED_MANIFEST_KEYS.has(k));
+              const expPub = item.scope === 'official_public' ? 'root' : item.publisher_org_id;
+              const expEnc = item.scope === 'official_public' ? 'public_unencrypted' : 'encrypted';
+              if (badKey || manifest.schema_version !== 4 || manifest.publisher !== expPub || manifest.scope !== item.scope || manifest.kind !== item.kind || manifest.slug !== item.slug || manifest.version !== item.version || manifest.publisher_key_id !== item.publisher_key_id || Number(manifest.key_epoch) !== Number(item.key_epoch) || !HEX96_RE.test(String(manifest.root_digest_sha384 ?? '')) || manifest.root_digest_sha384 !== item.root_digest_sha384 || item.encryption_mode !== expEnc || (manifest.encryption_mode !== undefined && manifest.encryption_mode !== expEnc)) {
+                verification = makeInvalid('Manifest fields do not match catalog metadata bindings or schema v4.');
+              } else {
+                const mldsaSig = decodeBase64UrlStrict(item.mldsa_sig_b64, ML_DSA_87_SIG_BYTES);
+                const slhSig = decodeBase64UrlStrict(item.slh_sig_b64, SLH_DSA_SHA2_256S_SIG_BYTES);
+                const mShaRaw = new Uint8Array(await self.crypto.subtle.digest('SHA-384', enc.encode(item.manifest_json)));
+                if (typeof item.manifest_sha384 === 'string' && item.manifest_sha384 && !ctEqStr(hexFromBytes(mShaRaw), item.manifest_sha384)) {
+                  verification = makeInvalid('manifest_sha384 does not match SHA-384(manifest_json).');
+                } else if (!pqc) {
+                  verification = makeUnpinned(`Dual-sig verifier unavailable: ${pqcErr || 'not loaded'}`);
+                } else {
+                  const transcript = buildCatalogDdiV4Transcript(manifest, mShaRaw);
+                  if (item.scope === 'official_public') {
+                    if (item.publisher_org_id !== 'official:root') {
+                      verification = makeInvalid('official_public entry has non-root publisher_org_id.');
+                    } else if (!localTrust || !localTrustSha) {
+                      verification = makeUnpinned('No locally authenticated OS_IMAGE_TRUST_SHA384 v4 trust bundle loaded.');
+                    } else if (typeof delData?.pinned_trust_sha384 === 'string' && delData.pinned_trust_sha384 && !ctEqStr(delData.pinned_trust_sha384, localTrustSha)) {
+                      verification = makeInvalid('Server pinned_trust_sha384 disagrees with local authenticated trust bundle.');
+                    } else {
+                      const cands = [];
+                      for (const row of (Array.isArray(delData?.delegations) ? delData.delegations : [])) {
+                        if (!row || row.revoked_at != null) continue;
+                        if (typeof row.trust_sha384 === 'string' && !ctEqStr(row.trust_sha384, localTrustSha)) continue;
+                        if (item.delegation_id && row.delegation_id !== item.delegation_id) continue;
+                        if (row.publisher_key_id !== item.publisher_key_id || Number(row.key_epoch) !== Number(item.key_epoch)) continue;
+                        try { cands.push(parseStrictJsonText(row.delegation_json, 'ColdRootDelegationV4')); } catch {}
+                      }
+                      for (const signed of (Array.isArray(localTrust.delegations) ? localTrust.delegations : [])) {
+                        const d = signed?.delegation;
+                        if (!d) continue;
+                        if (item.delegation_id && d.delegation_id !== item.delegation_id) continue;
+                        if (d.publisher_key_id !== item.publisher_key_id || Number(d.key_epoch) !== Number(item.key_epoch)) continue;
+                        cands.push(signed);
+                      }
+                      if (cands.length === 0) {
+                        verification = makeUnpinned('No active cold-root delegation found in independent trust store.');
+                      } else {
+                        let okDel = null;
+                        let lastErr = 'Cold-root delegation verification failed.';
+                        for (const c of cands) {
+                          const chk = verifyDel(c, localTrust);
+                          if (!chk.ok) { lastErr = chk.reason; continue; }
+                          if (pqc.verify_ml_dsa_87(CATALOG_DDI_V4_DOMAIN, transcript, chk.delDsaPk, mldsaSig) && pqc.verify_slh_dsa_sha2_256s(CATALOG_DDI_V4_DOMAIN, transcript, chk.delSlhPk, slhSig)) {
+                            okDel = chk; break;
+                          }
+                          lastErr = 'Dual signature failed against verified cold-root delegate key.';
+                        }
+                        verification = okDel
+                          ? { status: 'verified', badge: 'Verified (Pinned Dual-Sig)', reason: `Verified via cold-root delegation ${okDel.delegationId}.`, delegation_id: okDel.delegationId, dsa_kid_hex: okDel.dsaKidHex, slh_kid_hex: okDel.slhKidHex, algorithm: 'ml-dsa-87+slh-dsa-sha2-256s' }
+                          : makeInvalid(lastErr);
+                      }
+                    }
+                  } else {
+                    const matchedPins = pins.filter(p => p.subject_org_id === item.publisher_org_id && p.publisher_key_id === item.publisher_key_id);
+                    if (matchedPins.length === 0) {
+                      verification = makeUnpinned(`Publisher key '${item.publisher_key_id}' is not pinned in /api/cloud/trust/publisher-pins.`);
+                    } else {
+                      let okPin = null;
+                      let lastErr = 'Dual ML-DSA-87 + SLH-DSA-SHA2-256s signature failed against pinned publisher key.';
+                      for (const pin of matchedPins) {
+                        let dPk, sPk;
+                        try {
+                          dPk = decodeBase64UrlStrict(pin.ml_dsa_87_pk_b64, ML_DSA_87_PK_BYTES);
+                          sPk = decodeBase64UrlStrict(pin.slh_dsa_sha2_256s_pk_b64, SLH_DSA_SHA2_256S_PK_BYTES);
+                        } catch { lastErr = 'Pinned publisher key bytes are malformed.'; continue; }
+                        const dKid = pqc.key_id_hex('ml-dsa-87', dPk);
+                        const sKid = pqc.key_id_hex('slh-dsa-sha2-256s', sPk);
+                        if (dKid !== pin.dsa_kid_hex || sKid !== pin.slh_kid_hex) { lastErr = 'Pinned publisher key KID mismatch.'; continue; }
+                        const dOk = Boolean(pqc.verify_ml_dsa_87(CATALOG_DDI_V4_DOMAIN, transcript, dPk, mldsaSig));
+                        const sOk = Boolean(pqc.verify_slh_dsa_sha2_256s(CATALOG_DDI_V4_DOMAIN, transcript, sPk, slhSig));
+                        if (dOk && sOk) { okPin = { id: pin.id, dKid, sKid }; break; }
+                        lastErr = !dOk && !sOk ? 'Both ML-DSA-87 and SLH-DSA-SHA2-256s failed against pin.' : (!dOk ? 'ML-DSA-87 signature failed against pin.' : 'SLH-DSA-SHA2-256s signature failed against pin.');
+                      }
+                      verification = okPin
+                        ? { status: 'verified', badge: 'Verified (Pinned Dual-Sig)', reason: `Verified against independent pin ${okPin.id}.`, pin_id: okPin.id, dsa_kid_hex: okPin.dKid, slh_kid_hex: okPin.sKid, algorithm: 'ml-dsa-87+slh-dsa-sha2-256s' }
+                        : makeInvalid(lastErr);
+                    }
+                  }
+                }
+              }
+            }
+          } catch (err) {
+            verification = makeInvalid(String(err?.message ?? 'Malformed manifest or signature.'));
+          }
+          if (item?.revoked === true || item?.revoked_at != null) {
+            verification = { ...verification, signature_status: verification.status, status: 'revoked', badge: 'Revoked', reason: `Revoked (${verification.badge}).` };
+          }
+          verifiedItems.push({
+            id: String(item?.id ?? ''),
+            slug: String(item?.slug ?? ''),
+            version: String(item?.version ?? ''),
+            kind: String(item?.kind ?? ''),
+            scope: String(item?.scope ?? ''),
+            publisher: String(item?.publisher ?? ''),
+            publisher_org_id: String(item?.publisher_org_id ?? ''),
+            publisher_key_id: String(item?.publisher_key_id ?? ''),
+            key_epoch: Number(item?.key_epoch ?? 0),
+            tenant: item?.tenant ?? null,
+            volume_id: item?.volume_id ?? null,
+            oci_ref: item?.oci_ref ?? null,
+            root_digest_sha384: String(item?.root_digest_sha384 ?? ''),
+            manifest_sha384: String(item?.manifest_sha384 ?? ''),
+            delegation_id: item?.delegation_id ?? null,
+            encryption_mode: String(item?.encryption_mode ?? ''),
+            description: typeof manifest?.description === 'string' ? manifest.description : null,
+            architecture: typeof manifest?.architecture === 'string' ? manifest.architecture : null,
+            size_bytes: Number.isSafeInteger(manifest?.size_bytes) ? manifest.size_bytes : null,
+            created_by: Number.isInteger(item?.created_by) ? item.created_by : null,
+            created_at: Number.isFinite(Number(item?.created_at)) ? Number(item.created_at) : null,
+            revoked_at: item?.revoked_at ?? null,
+            revoked: Boolean(item?.revoked || item?.revoked_at != null),
+            verification,
+          });
+        }
+        if (!portalCloudStillValid()) {
+          return { http_status: 409, body_json: JSON.stringify({ error: 'cloud_session_changed' }) };
+        }
+        return {
+          http_status: 200,
+          body_json: JSON.stringify({
+            items: verifiedItems,
+            pins_count: pins.length,
+            local_trust_sha384: localTrustSha,
+            pinned_trust_sha384: delData?.pinned_trust_sha384 ?? null,
+            min_delegation_revocation_seq: delData?.min_delegation_revocation_seq ?? 0,
+            verified_at: nowSec,
+          }),
+        };
+      } catch (err) {
+        return { http_status: 502, body_json: JSON.stringify({ error: String(err?.message ?? err ?? 'Catalog verification failed.') }) };
       }
     }
     case 'attach_cloud_sysroot': {
@@ -5340,7 +5854,12 @@ async function dispatch(message, host, tab, internal = false) {
     case 'service_auth_hello': return JSON.parse(await kernel.service_auth_hello(args.versions ? JSON.stringify(args.versions) : undefined));
     case 'service_auth_attach': return JSON.parse(await kernel.service_auth_attach());
     case 'mint_remote_cred': return JSON.parse(await kernel.mint_remote_cred(args.pid, args.scope ? JSON.stringify(args.scope) : undefined, !!args.sudo, host));
-    case 'detach_instance': return JSON.parse(await kernel.detach_instance());
+    case 'detach_instance': {
+      // Phase 2 R8 (#1094) hardening: reset portal cloud session state on instance detach.
+      stage1CrypttabBroker.cancelAll('detach_instance');
+      resetPortalCloudSessionState({ retireAccountPortals: true });
+      return JSON.parse(await kernel.detach_instance());
+    }
     case 'exec':
       if (args.serviceGrant && !internal) throw { errno: 'EPERM' };
       return exec(args, tab, host);
@@ -5588,6 +6107,7 @@ const isConcurrentCall = type => (
     'system_power_action',
     'revoke_cloud_tokens_only',
     'portal_cloud_api',
+    'portal_verify_catalog',
     'gui_portal_cloud_access',
     'overlay_webrtc_port', 'overlay_debug_state',
     'set_active_session',
@@ -5708,11 +6228,18 @@ async function handle(port, message) {
             const freshEsp = JSON.parse(await kernel.stage0_inspect(
               cowfsStore,
               stage0CachedProfile ? JSON.stringify(stage0CachedProfile) : undefined,
+              bootOptsCached ? JSON.stringify(bootOptsCached) : undefined,
             ));
-            if (stage0PausedState === paused) stage0PausedState = { ...paused, esp: freshEsp };
+            if (stage0PausedState === paused) {
+              stage0PausedState = { ...paused, esp: freshEsp, cloudEntries: getCachedCloudEspEntries() };
+            }
           } catch {}
         }
-        value = { ...(stage0PausedState ?? { paused: false }), cloudSignedIn: stage0CloudStatus()?.signed_in === true };
+        value = {
+          ...(stage0PausedState ?? { paused: false }),
+          cloudEntries: getCachedCloudEspEntries(),
+          cloudSignedIn: stage0CloudStatus()?.signed_in === true,
+        };
       } else if (message.type === 'stage0_boot') {
         if (!stage0SelectionWait) {
           if (stage0BootInFlight) {
@@ -5741,6 +6268,7 @@ async function handle(port, message) {
         if (!validStage0Scope(scope)) {
           throw Object.assign(new Error('Invalid Stage 0 Cloud boot scope'), { errno: 'EINVAL' });
         }
+        clearStage0CloudEsps();
         value = JSON.parse(await kernel.cloud_sign_in(
           String(a.cloudUser ?? ''),
           Number(a.cloudUid ?? 0),
@@ -5749,6 +6277,91 @@ async function handle(port, message) {
           JSON.stringify(scope),
         ));
         resetPortalCloudSessionState({ retireAccountPortals: false });
+      } else if (message.type === 'stage0_load_cloud_esp') {
+        if (a.clear === true) {
+          clearStage0CloudEsps();
+          value = { ok: true, cleared: true, entries: [] };
+        } else {
+          const tenant = typeof a.tenant === 'string' ? a.tenant.trim() : '';
+          const volumeId = typeof a.volumeId === 'string' ? a.volumeId.trim() : '';
+          const expectedPublicRoot = typeof a.expectedPublicRoot === 'string' && a.expectedPublicRoot.trim()
+            ? a.expectedPublicRoot.trim().toLowerCase()
+            : null;
+          if (!/^[a-z0-9-]{1,64}$/.test(tenant) || !/^[A-Za-z0-9._-]{1,128}$/.test(volumeId) || volumeId === '.' || volumeId === '..') {
+            throw Object.assign(new Error('stage0_load_cloud_esp requires valid tenant and volumeId.'), { errno: 'EINVAL' });
+          }
+          if (expectedPublicRoot !== null && !/^[a-f0-9]{96}$/.test(expectedPublicRoot)) {
+            throw Object.assign(new Error('expectedPublicRoot must be a 96-character lowercase SHA-384 hex digest.'), { errno: 'EINVAL' });
+          }
+          if (globalThis.navigator?.onLine === false) {
+            throw Object.assign(new Error('Offline — Cloud /boot ESP loading requires network access; local ESP remains active.'), { errno: 'ENETUNREACH' });
+          }
+          // Enforce explicit read-only RemoteScope scoped strictly to `[volumeId]`.
+          const roScope = {
+            volumes: true,
+            volume_ids: [volumeId],
+            volumes_ro: true,
+            sysroot_ro: true,
+          };
+          if (!validStage0Scope(roScope)) {
+            throw Object.assign(new Error('Invalid read-only Cloud ESP scope.'), { errno: 'EINVAL' });
+          }
+          const curCloud = stage0CloudStatus();
+          if (curCloud?.signed_in !== true || !matchesBootScope(curCloud.scope, roScope)) {
+            let ctx = null;
+            const res = await fetch('/api/cloud/context', { credentials: 'same-origin', redirect: 'error', cache: 'no-store' });
+            if (res.ok) ctx = await res.json();
+            if (ctx?.signed_in !== true) {
+              throw Object.assign(new Error('Sign in to Cloud first to load a Cloud /boot ESP.'), { errno: 'EACCES' });
+            }
+            const nextUser = String(ctx.username ?? 'user');
+            const nextUid = Number(ctx.uid);
+            if (curCloud?.signed_in === true && (curCloud.cloud_uid !== nextUid || curCloud.cloud_user !== nextUser)) {
+              clearKernelVolumeKeyMaterial();
+              clearStage0CloudEsps();
+            }
+            await kernel.cloud_sign_in(
+              nextUser,
+              nextUid,
+              Number(ctx.gid ?? ctx.uid),
+              JSON.stringify(Array.isArray(ctx.groups) ? ctx.groups : []),
+              JSON.stringify(roScope),
+            );
+          }
+          if (typeof kernel?.stage0_inspect_cloud_esp !== 'function') {
+            throw Object.assign(new Error('Kernel does not support stage0_inspect_cloud_esp.'), { errno: 'ENOSYS' });
+          }
+          const espSessionGen = portalCloudMint.getSessionGen();
+          const espStartUid = stage0CloudStatus()?.cloud_uid ?? null;
+          const parsed = JSON.parse(await kernel.stage0_inspect_cloud_esp(
+            tenant,
+            volumeId,
+            expectedPublicRoot ?? undefined,
+          ));
+          const postCloud = stage0CloudStatus();
+          if (
+            portalCloudMint.getSessionGen() !== espSessionGen
+            || postCloud?.signed_in !== true
+            || (espStartUid !== null && postCloud?.cloud_uid !== espStartUid)
+          ) {
+            clearStage0CloudEsps();
+            throw Object.assign(new Error('Cloud session changed while inspecting Cloud /boot ESP.'), { errno: 'ESTALE' });
+          }
+          const entries = Array.isArray(parsed?.entries) ? parsed.entries : [];
+          stage0CloudEsps.set(`${tenant}/${volumeId}`, {
+            tenant,
+            volumeId,
+            expectedPublicRoot,
+            esp: parsed,
+            entries,
+          });
+          if (stage0PausedState) {
+            stage0PausedState = { ...stage0PausedState, cloudEntries: getCachedCloudEspEntries() };
+          }
+          value = parsed;
+        }
+      } else if (message.type === 'stage1_crypttab_reply') {
+        value = stage1CrypttabBroker.reply(a);
       } else if (message.type === 'stage0_reset_legacy_profile') {
         const nextProfile = bootProfileStore ? await bootProfileStore.resetLegacyGeneration() : null;
         if (offlineInstaller?.resetLegacyProfile) {

@@ -380,11 +380,19 @@ enum CloudApiTarget {
     },
 }
 
+struct VerifyCatalogParams {
+    scope: Option<String>,
+    kind: Option<String>,
+    org: Option<String>,
+    include_revoked: bool,
+}
+
 struct QueuedCloudApi {
     portal_req_id: u32,
     method: String,
     path: String,
     body_json: Option<String>,
+    verify_catalog: Option<VerifyCatalogParams>,
     expected_uid: Option<u32>,
     target: CloudApiTarget,
 }
@@ -397,6 +405,75 @@ fn valid_sa_path_segment(val: &str) -> bool {
         && val
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn valid_publisher_key_id(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && val != "."
+        && val != ".."
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_ddi_slug(val: &str) -> bool {
+    let b = val.as_bytes();
+    let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty()
+        && b.len() <= 64
+        && is_alnum(b[0])
+        && is_alnum(b[b.len() - 1])
+        && b.iter().all(|&c| is_alnum(c) || c == b'-')
+}
+
+fn valid_ddi_version(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 128
+        && !val.starts_with('.')
+        && !val.contains("..")
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn valid_lower_hex_96(val: &str) -> bool {
+    val.len() == 96
+        && val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_catalog_id(val: &str) -> bool {
+    let mut parts = val.split(':');
+    let (Some("ddi"), Some(org_seg), Some(slug), Some(version), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        return false;
+    };
+    (org_seg == "official_public" || valid_ddi_slug(org_seg))
+        && valid_ddi_slug(slug)
+        && valid_ddi_version(version)
+}
+
+fn valid_oci_ref(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 256
+        && !val.contains("..")
+        && val.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+}
+
+fn valid_boot_artifact_rel_path(val: &str) -> bool {
+    !val.is_empty()
+        && val.len() <= 256
+        && val.starts_with('/')
+        && !val.contains("..")
+        && !val.contains("//")
+        && val.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
 }
 
 const MAX_CTRL_ACCEPTS_PER_TICK: usize = 4;
@@ -553,17 +630,27 @@ impl SettingsApp {
             return self.send_or_queue_finalize_sa_key(action);
         }
         if let Some(item) = self.cloud_api_get_queue.pop_front() {
+            let action = if let Some(ref vc) = item.verify_catalog {
+                AccountPortalAction::VerifyCatalog {
+                    request_id: item.portal_req_id,
+                    scope: vc.scope.clone(),
+                    kind: vc.kind.clone(),
+                    org: vc.org.clone(),
+                    include_revoked: vc.include_revoked,
+                    expected_uid: item.expected_uid,
+                }
+            } else {
+                AccountPortalAction::CloudApi {
+                    request_id: item.portal_req_id,
+                    method: item.method.clone(),
+                    path: item.path.clone(),
+                    body_json: None,
+                    expected_uid: item.expected_uid,
+                }
+            };
             let req = ClientReq::Portal {
                 surface_id: self.surface_id,
-                request: PortalRequest::Account {
-                    action: AccountPortalAction::CloudApi {
-                        request_id: item.portal_req_id,
-                        method: item.method.clone(),
-                        path: item.path.clone(),
-                        body_json: None,
-                        expected_uid: item.expected_uid,
-                    },
-                },
+                request: PortalRequest::Account { action },
             };
             self.cloud_api_get_in_flight = Some(item);
             return self.queue_seat(PendingSeatReq::CloudApiGet, &req);
@@ -659,6 +746,7 @@ impl SettingsApp {
             method: method_upper.clone(),
             path: path.to_owned(),
             body_json,
+            verify_catalog: None,
             expected_uid,
             target,
         };
@@ -755,12 +843,14 @@ impl SettingsApp {
                     self.core.error = Some("Cloud returned a different or invalid sysroot.".into());
                     return self.push_snapshot();
                 }
+                let is_oci = matches!(backing, abi::sysroot::SysrootBacking::Oci);
                 let bootable_label = sr
                     .get("labels")
                     .and_then(|l| l.get(LABEL_OS_BOOTABLE))
                     .and_then(Value::as_str);
-                if !matches!(bootable_label, None | Some("false") | Some("0"))
-                    || sr.get("bootable").and_then(Value::as_bool) == Some(true)
+                if !is_oci
+                    && (!matches!(bootable_label, None | Some("false") | Some("0"))
+                        || sr.get("bootable").and_then(Value::as_bool) == Some(true))
                 {
                     self.core.busy = false;
                     self.core.notice = None;
@@ -768,7 +858,7 @@ impl SettingsApp {
                         Some("Cloud did not confirm creation of a non-bootable sysroot.".into());
                     return self.push_snapshot();
                 }
-                if bootable {
+                if bootable && !is_oci {
                     let tenant = sr
                         .get("tenant")
                         .and_then(Value::as_str)
@@ -1204,7 +1294,7 @@ impl SettingsApp {
             } => {
                 let org_slug = org_slug.trim().to_owned();
                 let publisher_key_id = publisher_key_id.trim().to_owned();
-                if !valid_sa_path_segment(&org_slug) || !valid_sa_path_segment(&publisher_key_id) {
+                if !valid_sa_path_segment(&org_slug) || !valid_publisher_key_id(&publisher_key_id) {
                     self.core.error = Some("Valid organization and publisher key ID are required.".into());
                     return self.push_snapshot();
                 }
@@ -1301,6 +1391,7 @@ impl SettingsApp {
                 namespace_slug,
                 slug,
                 backing,
+                catalog_id,
                 image_ref,
                 bootable,
             } => {
@@ -1309,25 +1400,58 @@ impl SettingsApp {
                     self.core.error = Some(err);
                     return self.push_snapshot();
                 }
-                if matches!(backing, abi::sysroot::SysrootBacking::Oci) {
-                    self.core.notice = None;
-                    self.core.error = Some(
-                        "Image-backed (oci) claims are coming in Phase 3 after dual-signature verification.".into(),
-                    );
-                    return self.push_snapshot();
+                let catalog_id_clean = catalog_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let image_ref_clean = image_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let is_oci = matches!(backing, abi::sysroot::SysrootBacking::Oci);
+                if is_oci {
+                    if catalog_id_clean.is_none() && image_ref_clean.is_none() {
+                        self.core.notice = None;
+                        self.core.error = Some(
+                            "Image-backed (oci) claims require a verified catalog_id or image_ref."
+                                .into(),
+                        );
+                        return self.push_snapshot();
+                    }
+                    if let Some(ref cid) = catalog_id_clean
+                        && !valid_catalog_id(cid)
+                    {
+                        self.core.notice = None;
+                        self.core.error = Some(
+                            "Invalid catalog_id (expected ddi:<org|official_public>:<slug>:<version>)."
+                                .into(),
+                        );
+                        return self.push_snapshot();
+                    }
+                    if let Some(ref img) = image_ref_clean
+                        && !valid_oci_ref(img)
+                    {
+                        self.core.notice = None;
+                        self.core.error = Some("Invalid image_ref for OCI claim.".into());
+                        return self.push_snapshot();
+                    }
                 }
                 let mut payload = json!({
                     "slug": slug,
                     "backing": backing,
-                    "bootable": false,
+                    "bootable": if is_oci { bootable } else { false },
                 });
-                if let Some(img) = image_ref
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                if is_oci
                     && let Some(obj) = payload.as_object_mut()
                 {
-                    obj.insert("image_ref".into(), Value::String(img.to_owned()));
+                    if let Some(cid) = catalog_id_clean {
+                        obj.insert("catalog_id".into(), Value::String(cid));
+                    }
+                    if let Some(img) = image_ref_clean {
+                        obj.insert("image_ref".into(), Value::String(img));
+                    }
                 }
                 let post_path = format!(
                     "/api/cloud/orgs/{org_slug}/namespaces/{namespace_slug}/sysroots"
@@ -1558,55 +1682,78 @@ impl SettingsApp {
             }
             SettingsUiMsg::SetBootDefault { entry_id } => {
                 let trimmed = entry_id.trim();
-                if trimmed.is_empty()
-                    || trimmed.starts_with('-')
-                    || !abi::boot::valid_bls_entry_id(trimmed)
-                {
-                    self.core.notice = None;
-                    self.core.error = Some(format!("Invalid boot entry ID: {entry_id}"));
+                let local_id = if trimmed.is_empty() || trimmed.starts_with('-') {
+                    Err(format!("Invalid boot entry ID: {entry_id}"))
                 } else {
-                    match run_bootctl_cmd(
+                    match abi::boot::parse_local_or_qualified_bls_id(trimmed) {
+                        Ok((abi::boot::BlsEntrySource::Local, id)) => Ok(id),
+                        Ok((abi::boot::BlsEntrySource::Cloud { .. }, _)) => Err(
+                            "Cloud ESP entries cannot be pinned directly into local /boot/loader/loader.conf; select them from Stage 0 or save a local entry."
+                                .into(),
+                        ),
+                        Err(_) => Err(format!("Invalid boot entry ID: {entry_id}")),
+                    }
+                };
+                match local_id {
+                    Err(msg) => {
+                        self.core.notice = None;
+                        self.core.error = Some(msg);
+                    }
+                    Ok(id) => match run_bootctl_cmd(
                         self.uid,
-                        &["set-default".into(), "--".into(), trimmed.to_string()],
+                        &["set-default".into(), "--".into(), id.clone()],
                     ) {
                         Ok(()) => {
                             self.core.error = None;
                             self.core.notice =
-                                Some(format!("Default boot entry set to {trimmed}"));
+                                Some(format!("Default boot entry set to local:{id}"));
                         }
                         Err(e) => {
                             self.core.notice = None;
                             self.core.error = Some(e);
                         }
-                    }
+                    },
                 }
                 self.push_snapshot()?;
             }
             SettingsUiMsg::SetBootOneshot { entry_id } => {
                 let trimmed = entry_id.trim();
-                if !trimmed.is_empty()
-                    && (trimmed.starts_with('-') || !abi::boot::valid_bls_entry_id(trimmed))
-                {
-                    self.core.notice = None;
-                    self.core.error = Some(format!("Invalid one-shot boot entry ID: {entry_id}"));
+                let parsed = if trimmed.is_empty() {
+                    Ok(None)
+                } else if trimmed.starts_with('-') {
+                    Err(format!("Invalid one-shot boot entry ID: {entry_id}"))
                 } else {
-                    let args = if trimmed.is_empty() {
-                        vec!["set-oneshot".into()]
-                    } else {
-                        vec!["set-oneshot".into(), "--".into(), trimmed.to_string()]
-                    };
-                    match run_bootctl_cmd(self.uid, &args) {
-                        Ok(()) => {
-                            self.core.error = None;
-                            self.core.notice = Some(if trimmed.is_empty() {
-                                "Cleared one-shot boot entry".into()
-                            } else {
-                                format!("Scheduled one-shot boot into {trimmed}")
-                            });
-                        }
-                        Err(e) => {
-                            self.core.notice = None;
-                            self.core.error = Some(e);
+                    match abi::boot::parse_local_or_qualified_bls_id(trimmed) {
+                        Ok((abi::boot::BlsEntrySource::Local, id)) => Ok(Some(id)),
+                        Ok((abi::boot::BlsEntrySource::Cloud { .. }, _)) => Err(
+                            "Cloud ESP entries cannot be written as local /boot oneshot targets."
+                                .into(),
+                        ),
+                        Err(_) => Err(format!("Invalid one-shot boot entry ID: {entry_id}")),
+                    }
+                };
+                match parsed {
+                    Err(msg) => {
+                        self.core.notice = None;
+                        self.core.error = Some(msg);
+                    }
+                    Ok(maybe_id) => {
+                        let args = match maybe_id.as_ref() {
+                            None => vec!["set-oneshot".into()],
+                            Some(id) => vec!["set-oneshot".into(), "--".into(), id.clone()],
+                        };
+                        match run_bootctl_cmd(self.uid, &args) {
+                            Ok(()) => {
+                                self.core.error = None;
+                                self.core.notice = Some(match maybe_id {
+                                    None => "Cleared one-shot boot entry".into(),
+                                    Some(id) => format!("Scheduled one-shot boot into local:{id}"),
+                                });
+                            }
+                            Err(e) => {
+                                self.core.notice = None;
+                                self.core.error = Some(e);
+                            }
                         }
                     }
                 }
@@ -1642,6 +1789,359 @@ impl SettingsApp {
                     }
                 }
                 self.push_snapshot()?;
+            }
+            SettingsUiMsg::AddBootEntry {
+                entry_id,
+                title,
+                version,
+                options,
+                linux,
+                initrd,
+                sort_key,
+                set_default,
+            } => {
+                let raw_id = entry_id.trim();
+                let bare_id = if raw_id.starts_with('-') || raw_id.is_empty() {
+                    Err("Valid BLS entry filename (e.g. os-ddi-app.conf) is required.".to_owned())
+                } else {
+                    let normalized = if raw_id.ends_with(".conf") {
+                        raw_id.to_owned()
+                    } else {
+                        format!("{raw_id}.conf")
+                    };
+                    match abi::boot::parse_local_or_qualified_bls_id(&normalized) {
+                        Ok((abi::boot::BlsEntrySource::Local, id)) => Ok(id),
+                        _ => Err(format!("Invalid local BLS entry ID: {entry_id}")),
+                    }
+                };
+                let title_clean = title.trim().to_owned();
+                let version_clean = version
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("3.0.0-os")
+                    .to_owned();
+                let linux_clean = linux
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/vmlinuz-os-wasm")
+                    .to_owned();
+                let initrd_clean = initrd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/initramfs-os.img")
+                    .to_owned();
+                let sort_key_clean = sort_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("os-catalog")
+                    .to_owned();
+                let opts_clean = options.trim().to_owned();
+
+                let validation: Result<String, String> = bare_id.and_then(|id| {
+                    if title_clean.is_empty()
+                        || title_clean.len() > 128
+                        || title_clean.chars().any(char::is_control)
+                    {
+                        return Err(
+                            "Boot entry title must be 1..=128 printable characters.".into()
+                        );
+                    }
+                    if version_clean.len() > 128
+                        || version_clean.chars().any(char::is_control)
+                        || version_clean.starts_with('-')
+                    {
+                        return Err("Invalid boot entry version.".into());
+                    }
+                    if !valid_boot_artifact_rel_path(&linux_clean)
+                        || !valid_boot_artifact_rel_path(&initrd_clean)
+                    {
+                        return Err("Kernel/UKI and initrd paths must be safe absolute paths.".into());
+                    }
+                    if !valid_sa_path_segment(&sort_key_clean) || sort_key_clean.starts_with('-') {
+                        return Err("Invalid BLS sort-key.".into());
+                    }
+                    if opts_clean.is_empty()
+                        || !abi::boot::valid_boot_cmdline(&opts_clean)
+                        || !opts_clean.split_whitespace().any(|t| t.starts_with("root="))
+                    {
+                        return Err(
+                            "Boot entry options must be a valid cmdline containing root=...".into(),
+                        );
+                    }
+                    Ok(id)
+                });
+                match validation {
+                    Err(msg) => {
+                        self.core.notice = None;
+                        self.core.error = Some(msg);
+                    }
+                    Ok(id) => {
+                        let cmd_res = run_bootctl_cmd(
+                            self.uid,
+                            &[
+                                "add".into(),
+                                id.clone(),
+                                "--title".into(),
+                                title_clean.clone(),
+                                "--linux".into(),
+                                linux_clean,
+                                "--initrd".into(),
+                                initrd_clean,
+                                "--version".into(),
+                                version_clean,
+                                "--sort-key".into(),
+                                sort_key_clean,
+                                "--options".into(),
+                                opts_clean,
+                            ],
+                        )
+                        .and_then(|()| {
+                            if set_default {
+                                run_bootctl_cmd(
+                                    self.uid,
+                                    &["set-default".into(), "--".into(), id.clone()],
+                                )
+                            } else {
+                                Ok(())
+                            }
+                        });
+                        match cmd_res {
+                            Ok(()) => {
+                                self.core.error = None;
+                                self.core.notice = Some(if set_default {
+                                    format!(
+                                        "Added boot entry local:{id} (\"{title_clean}\") and set as default."
+                                    )
+                                } else {
+                                    format!("Added boot entry local:{id} (\"{title_clean}\").")
+                                });
+                            }
+                            Err(e) => {
+                                self.core.notice = None;
+                                self.core.error = Some(format!("Failed adding boot entry: {e}"));
+                            }
+                        }
+                    }
+                }
+                self.push_snapshot()?;
+            }
+            SettingsUiMsg::VerifyCatalog {
+                req_id,
+                scope,
+                kind,
+                org,
+                include_revoked,
+            } => {
+                let scope_clean = scope
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let kind_clean = kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let org_clean = org
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if scope_clean
+                    .as_deref()
+                    .is_some_and(|s| !matches!(s, "official_public" | "private" | "org"))
+                {
+                    return self.complete_cloud_api(
+                        CloudApiTarget::Ui { req_id },
+                        400,
+                        json!({ "error": "Invalid catalog scope filter (allowed: official_public, private, org)." }),
+                    );
+                }
+                if kind_clean
+                    .as_deref()
+                    .is_some_and(|k| !matches!(k, "rootfs" | "boot" | "sysext" | "confext" | "home"))
+                {
+                    return self.complete_cloud_api(
+                        CloudApiTarget::Ui { req_id },
+                        400,
+                        json!({ "error": "Invalid DDI kind filter." }),
+                    );
+                }
+                if org_clean
+                    .as_deref()
+                    .is_some_and(|o| !valid_sa_path_segment(o))
+                {
+                    return self.complete_cloud_api(
+                        CloudApiTarget::Ui { req_id },
+                        400,
+                        json!({ "error": "Invalid organization filter slug." }),
+                    );
+                }
+                if self.cloud_api_get_queue.len() >= 64 {
+                    return self.complete_cloud_api(
+                        CloudApiTarget::Ui { req_id },
+                        429,
+                        json!({ "error": "too many queued Cloud API requests" }),
+                    );
+                }
+                let expected_uid = self
+                    .core
+                    .cloud
+                    .context
+                    .as_ref()
+                    .filter(|c| c.signed_in)
+                    .map(|c| c.uid);
+                let portal_req_id = self.alloc_cloud_api_id();
+                self.cloud_api_get_queue.push_back(QueuedCloudApi {
+                    portal_req_id,
+                    method: "GET".into(),
+                    path: "/api/cloud/catalog".into(),
+                    body_json: None,
+                    verify_catalog: Some(VerifyCatalogParams {
+                        scope: scope_clean,
+                        kind: kind_clean,
+                        org: org_clean,
+                        include_revoked,
+                    }),
+                    expected_uid,
+                    target: CloudApiTarget::Ui { req_id },
+                });
+                self.pump_account_non_mutating()?;
+            }
+            SettingsUiMsg::PublishCatalogDdi {
+                org_slug,
+                publisher_key_id,
+                scope,
+                kind,
+                slug,
+                version,
+                root_digest_sha384,
+                tenant,
+                volume_id,
+                oci_ref,
+                delegation_id,
+                description,
+                architecture,
+                size_bytes,
+            } => {
+                let org_slug = org_slug.trim().to_owned();
+                let publisher_key_id = publisher_key_id.trim().to_owned();
+                let scope = scope.trim().to_owned();
+                let kind = kind.trim().to_owned();
+                let slug = slug.trim().to_owned();
+                let version = version.trim().to_owned();
+                let root_digest_sha384 = root_digest_sha384.trim().to_ascii_lowercase();
+                let tenant = tenant
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let volume_id = volume_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let oci_ref = oci_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let delegation_id = delegation_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let description = description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let architecture = architecture
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+
+                let err_msg: Option<&'static str> = if !matches!(
+                    scope.as_str(),
+                    "official_public" | "private" | "org"
+                ) {
+                    Some("Only official_public, private, and org catalog scopes are allowed (3rd-party public images are disabled).")
+                } else if !matches!(
+                    kind.as_str(),
+                    "rootfs" | "boot" | "sysext" | "confext" | "home"
+                ) {
+                    Some("DDI kind must be rootfs, boot, sysext, confext, or home.")
+                } else if !valid_sa_path_segment(&org_slug) || org_slug.len() > 64 {
+                    Some("Valid organization / workspace slug is required.")
+                } else if !valid_publisher_key_id(&publisher_key_id) {
+                    Some("Valid publisher key ID is required.")
+                } else if !valid_ddi_slug(&slug) {
+                    Some("DDI slug must be 1-64 lowercase letters, digits, and hyphens.")
+                } else if !valid_ddi_version(&version) {
+                    Some("Invalid DDI version string.")
+                } else if !valid_lower_hex_96(&root_digest_sha384) {
+                    Some("root_digest_sha384 must be 96 lowercase hex characters (SHA-384).")
+                } else if tenant.is_some() != volume_id.is_some() {
+                    Some("tenant and volume_id must both be specified or both omitted.")
+                } else if tenant.as_deref().is_some_and(|t| {
+                    t.len() > 64
+                        || !t
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                }) {
+                    Some("Invalid tenant identifier.")
+                } else if volume_id.as_deref().is_some_and(|v| !valid_sa_path_segment(v)) {
+                    Some("Invalid volume_id.")
+                } else if oci_ref.as_deref().is_some_and(|r| !valid_oci_ref(r)) {
+                    Some("Invalid oci_ref.")
+                } else if delegation_id.is_some() && scope != "official_public" {
+                    Some("Cold-root delegation_id is restricted strictly to official_public scope.")
+                } else if delegation_id
+                    .as_deref()
+                    .is_some_and(|d| !valid_sa_path_segment(d))
+                {
+                    Some("Invalid delegation_id.")
+                } else if description
+                    .as_deref()
+                    .is_some_and(|d| d.len() > 512 || d.chars().any(char::is_control))
+                {
+                    Some("Description must be at most 512 printable characters.")
+                } else if architecture
+                    .as_deref()
+                    .is_some_and(|a| !valid_sa_path_segment(a) || a.len() > 64)
+                {
+                    Some("Invalid architecture string.")
+                } else {
+                    None
+                };
+                if let Some(msg) = err_msg {
+                    self.core.notice = None;
+                    self.core.error = Some(msg.into());
+                    return self.push_snapshot();
+                }
+                self.send_mutating_portal(PortalRequest::Account {
+                    action: AccountPortalAction::PublishCatalogDdi {
+                        org_slug,
+                        publisher_key_id,
+                        scope,
+                        kind,
+                        slug,
+                        version,
+                        root_digest_sha384,
+                        tenant,
+                        volume_id,
+                        oci_ref,
+                        delegation_id,
+                        description,
+                        architecture,
+                        size_bytes,
+                    },
+                })?;
             }
         }
         Ok(())
@@ -2251,18 +2751,17 @@ fn attach_sysroot_via_cloud_ctl(
                 .into(),
         );
     }
-    if matches!(backing, abi::sysroot::SysrootBacking::Oci) {
-        return Err(
-            "OCI image-backed sysroot attach is deferred to Phase 3 (dual-signature verification required)."
-                .into(),
-        );
-    }
     if matches!(backing, abi::sysroot::SysrootBacking::Cloudfs) && claim_generation == 0 {
         return Err(
             "CloudFS claim generation is unavailable; refresh claims before attaching (requires claim_generation >= 1)."
                 .into(),
         );
     }
+    let effective_read_only = if matches!(backing, abi::sysroot::SysrootBacking::Oci) {
+        true
+    } else {
+        read_only
+    };
     invoke_cloud_attach(
         &abi::sysroot::CloudAttachSysrootReq {
             sysroot_id: sysroot_id.to_owned(),
@@ -2272,7 +2771,7 @@ fn attach_sysroot_via_cloud_ctl(
             backing,
             tenant,
             volume_id,
-            read_only,
+            read_only: effective_read_only,
             mountpoint: None,
             claim_generation,
         },

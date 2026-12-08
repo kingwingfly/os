@@ -4617,3 +4617,80 @@ test('H1 (standalone console-window.js): reboot_with_boot_entry reloads latest c
   );
   assert.equal(bootCalls.length, 1, 'OfflineBootRuntime.boot MUST NOT be invoked for retired release');
 });
+
+// Note: existing v3 `web/release.js` unit assertions above remain aligned to current `web/release.js`
+// until `@p3-boot-kernel`'s v4 `DualSignatureV4` `web/release.js` update lands in the integration merge.
+test('Phase 3 (#134): client.js Stage 0/1 source-qualified BLS IDs, stage0_load_cloud_esp RO scope, stage0_status bootOptsCached, and crypttab RPC contracts', async () => {
+  const clientSrc = await readFile(join(ROOT, 'web/kernel/client.js'), 'utf8');
+  const protoSrc = await readFile(join(ROOT, 'web/kernel/protocol.js'), 'utf8');
+
+  // 1. STAGE0_RPCS includes stage0_load_cloud_esp and stage1_crypttab_reply.
+  assert.ok(clientSrc.includes("'stage0_load_cloud_esp'"), 'missing stage0_load_cloud_esp in STAGE0_RPCS');
+  assert.ok(clientSrc.includes("'stage1_crypttab_reply'"), 'missing stage1_crypttab_reply in STAGE0_RPCS');
+  assert.ok(clientSrc.includes('self.stage1_prompt_crypttab ='), 'missing Worker-local self.stage1_prompt_crypttab callback');
+
+  // 2. stage0_load_cloud_esp enforces explicit read-only RemoteScope and zero offline RPCs.
+  const cloudEspBlock = clientSrc.slice(clientSrc.indexOf("message.type === 'stage0_load_cloud_esp'"));
+  assert.ok(cloudEspBlock.includes('volumes: true'), 'stage0_load_cloud_esp must set volumes: true');
+  assert.ok(cloudEspBlock.includes('volume_ids: [volumeId]'), 'stage0_load_cloud_esp must scope volume_ids to [volumeId]');
+  assert.ok(cloudEspBlock.includes('volumes_ro: true'), 'stage0_load_cloud_esp must enforce volumes_ro: true');
+  assert.ok(cloudEspBlock.includes('sysroot_ro: true'), 'stage0_load_cloud_esp must enforce sysroot_ro: true');
+  assert.ok(cloudEspBlock.includes('validStage0Scope(roScope)'), 'stage0_load_cloud_esp must validate via validStage0Scope');
+  assert.ok(cloudEspBlock.includes('navigator?.onLine === false'), 'stage0_load_cloud_esp must fail offline with 0 network RPCs');
+  assert.ok(cloudEspBlock.includes('kernel.stage0_inspect_cloud_esp('), 'stage0_load_cloud_esp must invoke kernel.stage0_inspect_cloud_esp');
+  assert.ok(cloudEspBlock.includes("portalCloudMint.getSessionGen() !== espSessionGen"), 'stage0_load_cloud_esp must fence mid-flight session changes');
+
+  // 3. stage0_status forwards bootOptsCached to kernel.stage0_inspect.
+  const statusIdx = clientSrc.indexOf("if (message.type === 'stage0_status')");
+  const statusBlock = clientSrc.slice(statusIdx, statusIdx + 650);
+  assert.ok(
+    statusBlock.includes('bootOptsCached ? JSON.stringify(bootOptsCached) : undefined'),
+    'stage0_status must pass bootOptsCached to kernel.stage0_inspect',
+  );
+
+  // 4. Source-qualified BLS ID isolation in client.js & protocol.js (bare resolves strictly to Local).
+  assert.ok(clientSrc.includes("rawId.startsWith('cloud:')"), 'extractEntryCmdline must handle cloud: qualified IDs');
+  assert.ok(clientSrc.includes("rawId.startsWith('local:')"), 'extractEntryCmdline must handle local: qualified IDs');
+  assert.ok(clientSrc.includes("e?.source?.kind !== 'cloud' && e?.id === rawId"), 'bare BLS ID must resolve strictly to Local');
+  assert.ok(protoSrc.includes("raw.startsWith('local:')") && protoSrc.includes("raw.startsWith('cloud:')"), 'protocol.js bootOverride must accept local: and cloud: qualified IDs');
+  assert.ok(clientSrc.includes("'cloudEspExpectedPublicRoot'"), 'ALLOWED_CALLER_BOOT_OPT_KEYS must forward cloudEspExpectedPublicRoot');
+
+  // 5. Phase 2 R8 (#1094) 2-line hardening checks in client.js.
+  assert.ok(clientSrc.includes("case 'detach_instance': {"), 'detach_instance must reset portal cloud session state');
+
+  // 6. Behavioral dual-sig v4 catalog + cold-root transcript check against real pqc-verify.
+  const { pqcVerifyCatalogDdiItem, pqcCatalogDdiV4Transcript, CATALOG_DDI_V4_DOMAIN } = await import('../web/pqc-auth-client.js');
+  const { loadPqcVerify } = await import('../web/release.js');
+  const pqc = await loadPqcVerify();
+  const manifest = {
+    schema_version: 4,
+    publisher: 'org:acme',
+    scope: 'org',
+    kind: 'boot',
+    slug: 'cloud-esp',
+    version: '4.0.0',
+    publisher_key_id: 'pk:acme:esp',
+    key_epoch: 1,
+    root_digest_sha384: '1'.repeat(96),
+    encryption_mode: 'encrypted',
+  };
+  const mJson = JSON.stringify(manifest);
+  const mShaRaw = new Uint8Array(createHash('sha384').update(mJson, 'utf8').digest());
+  const transcript = pqcCatalogDdiV4Transcript(manifest, mShaRaw);
+  const v4Item = {
+    id: 'ddi:acme:cloud-esp:4.0.0',
+    ...manifest,
+    publisher_org_id: 'org:acme',
+    manifest_json: mJson,
+    manifest_sha384: Buffer.from(mShaRaw).toString('hex'),
+    mldsa_sig_b64: Buffer.alloc(4627, 0x11).toString('base64url'),
+    slh_sig_b64: Buffer.alloc(29792, 0x22).toString('base64url'),
+    revoked: false,
+    revoked_at: null,
+  };
+  assert.equal(transcript.byteLength > 150, true);
+  assert.equal(CATALOG_DDI_V4_DOMAIN, 'os.catalog.ddi.v4');
+  // Unpinned returns unpinned; single-sig (missing SLH) returns invalid immediately.
+  assert.equal((await pqcVerifyCatalogDdiItem(v4Item, { pins: [], pqcVerify: pqc })).status, 'unpinned');
+  assert.equal((await pqcVerifyCatalogDdiItem({ ...v4Item, slh_sig_b64: '' }, { pins: [], pqcVerify: pqc })).status, 'invalid');
+});

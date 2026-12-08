@@ -1327,7 +1327,9 @@ impl CompositorCore {
                         };
                         let cloud_api_req_id = match &request {
                             PortalRequest::Account {
-                                action: AccountPortalAction::CloudApi { request_id, .. },
+                                action:
+                                    AccountPortalAction::CloudApi { request_id, .. }
+                                    | AccountPortalAction::VerifyCatalog { request_id, .. },
                             } => Some(*request_id),
                             _ => None,
                         };
@@ -2772,6 +2774,48 @@ fn valid_identifier(s: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
+fn valid_publisher_key_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && s != "."
+        && s != ".."
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn valid_ddi_slug(s: &str) -> bool {
+    let b = s.as_bytes();
+    let is_alnum = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    !b.is_empty()
+        && b.len() <= 64
+        && is_alnum(b[0])
+        && is_alnum(b[b.len() - 1])
+        && b.iter().all(|&c| is_alnum(c) || c == b'-')
+}
+
+fn valid_ddi_version(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+}
+
+fn valid_lower_hex_96(s: &str) -> bool {
+    s.len() == 96
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn valid_catalog_scope(s: &str) -> bool {
+    matches!(s, "official_public" | "private" | "org")
+}
+
+fn valid_ddi_kind(s: &str) -> bool {
+    matches!(s, "rootfs" | "boot" | "sysext" | "confext" | "home")
+}
+
 enum DocMutationGate {
     /// Read-only message or Portal-backed message whose own `ClientReq::Portal` consumes activation.
     Allow,
@@ -2800,6 +2844,7 @@ fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
         | "set_boot_default"
         | "set_boot_oneshot"
         | "set_boot_timeout"
+        | "add_boot_entry"
         | "attach_sysroot" => DocMutationGate::RequiresActivation {
             grant_tag_value_path: None,
             match_tag_value_path: None,
@@ -2820,10 +2865,15 @@ fn classify_doc_message_mutation(payload: &str) -> DocMutationGate {
                 if valid_cloud_api_path(&post_path) {
                     grants.push(("POST".into(), post_path, 15_000));
                 }
-                if obj
-                    .get("bootable")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false)
+                let is_oci = obj
+                    .get("backing")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|b| b.eq_ignore_ascii_case("oci"));
+                if !is_oci
+                    && obj
+                        .get("bootable")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false)
                 {
                     let patch_path =
                         format!("/api/cloud/orgs/{org}/namespaces/{ns}/sysroots/{slug}");
@@ -3044,7 +3094,112 @@ fn validate_portal_request(request: &PortalRequest) -> Result<()> {
             } => {
                 validate_portal_str(org_slug, 64, false)?;
                 validate_portal_str(publisher_key_id, 128, false)?;
-                if !valid_identifier(org_slug, 64) || !valid_identifier(publisher_key_id, 128) {
+                if !valid_identifier(org_slug, 64) || !valid_publisher_key_id(publisher_key_id) {
+                    return Err(Errno::EINVAL);
+                }
+                Ok(())
+            }
+            AccountPortalAction::PublishCatalogDdi {
+                org_slug,
+                publisher_key_id,
+                scope,
+                kind,
+                slug,
+                version,
+                root_digest_sha384,
+                tenant,
+                volume_id,
+                oci_ref,
+                delegation_id,
+                description,
+                architecture,
+                ..
+            } => {
+                validate_portal_str(org_slug, 64, false)?;
+                validate_portal_str(publisher_key_id, 128, false)?;
+                validate_portal_str(slug, 64, false)?;
+                validate_portal_str(version, 128, false)?;
+                validate_portal_str(root_digest_sha384, 96, false)?;
+                if !valid_identifier(org_slug, 64)
+                    || org_slug == "."
+                    || org_slug == ".."
+                    || !valid_publisher_key_id(publisher_key_id)
+                    || !valid_catalog_scope(scope)
+                    || !valid_ddi_kind(kind)
+                    || !valid_ddi_slug(slug)
+                    || !valid_ddi_version(version)
+                    || !valid_lower_hex_96(root_digest_sha384)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                if tenant.is_some() != volume_id.is_some() {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(t) = tenant {
+                    validate_portal_str(t, 64, false)?;
+                    if !t
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if let Some(v) = volume_id {
+                    validate_portal_str(v, 128, false)?;
+                    if !valid_identifier(v, 128) || v == "." || v == ".." {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if let Some(r) = oci_ref {
+                    validate_portal_str(r, 256, false)?;
+                    if r.contains("..")
+                        || !r.bytes().all(|b| b.is_ascii_graphic() && b != b'\\')
+                    {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if let Some(d) = delegation_id {
+                    if scope != "official_public" {
+                        return Err(Errno::EINVAL);
+                    }
+                    validate_portal_str(d, 128, false)?;
+                    if !valid_identifier(d, 128) || d == "." || d == ".." {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if let Some(desc) = description {
+                    validate_portal_str(desc, 512, true)?;
+                    if desc.chars().any(char::is_control) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                if let Some(arch) = architecture {
+                    validate_portal_str(arch, 64, false)?;
+                    if !valid_identifier(arch, 64) {
+                        return Err(Errno::EINVAL);
+                    }
+                }
+                Ok(())
+            }
+            AccountPortalAction::VerifyCatalog {
+                scope, kind, org, ..
+            } => {
+                if let Some(sc) = scope
+                    && !sc.is_empty()
+                    && !valid_catalog_scope(sc)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(k) = kind
+                    && !k.is_empty()
+                    && !valid_ddi_kind(k)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                if let Some(o) = org
+                    && !o.is_empty()
+                    && (!valid_identifier(o, 64) || o == "." || o == "..")
+                {
                     return Err(Errno::EINVAL);
                 }
                 Ok(())
@@ -5849,6 +6004,78 @@ mod tests {
                 requester_kem_kid_hex: "not-hex!".into(),
                 requester_kem_pk_b64: "AAAA".into(),
             },
+            AccountPortalAction::PublishCatalogDdi {
+                org_slug: "acme".into(),
+                publisher_key_id: "pk:acme:main".into(),
+                scope: "public".into(),
+                kind: "rootfs".into(),
+                slug: "app".into(),
+                version: "1.0.0".into(),
+                root_digest_sha384: "a".repeat(96),
+                tenant: None,
+                volume_id: None,
+                oci_ref: None,
+                delegation_id: None,
+                description: None,
+                architecture: None,
+                size_bytes: None,
+            },
+            AccountPortalAction::PublishCatalogDdi {
+                org_slug: "acme".into(),
+                publisher_key_id: "pk:acme:main".into(),
+                scope: "org".into(),
+                kind: "rootfs".into(),
+                slug: "app".into(),
+                version: "1.0.0".into(),
+                root_digest_sha384: "not-96-hex".into(),
+                tenant: None,
+                volume_id: None,
+                oci_ref: None,
+                delegation_id: None,
+                description: None,
+                architecture: None,
+                size_bytes: None,
+            },
+            AccountPortalAction::PublishCatalogDdi {
+                org_slug: "acme".into(),
+                publisher_key_id: "pk:acme:main".into(),
+                scope: "org".into(),
+                kind: "rootfs".into(),
+                slug: "app".into(),
+                version: "1.0.0".into(),
+                root_digest_sha384: "a".repeat(96),
+                tenant: None,
+                volume_id: None,
+                oci_ref: None,
+                delegation_id: Some("del-1".into()),
+                description: None,
+                architecture: None,
+                size_bytes: None,
+            },
+            AccountPortalAction::PublishCatalogDdi {
+                org_slug: "acme".into(),
+                publisher_key_id: "pk:acme:main".into(),
+                scope: "org".into(),
+                kind: "rootfs".into(),
+                slug: "app".into(),
+                version: "1.0.0".into(),
+                root_digest_sha384: "a".repeat(96),
+                tenant: Some("org-acme".into()),
+                volume_id: None,
+                oci_ref: None,
+                delegation_id: None,
+                description: None,
+                architecture: None,
+                size_bytes: None,
+            },
+            AccountPortalAction::VerifyCatalog {
+                request_id: 7,
+                scope: Some("public".into()),
+                kind: None,
+                org: None,
+                include_revoked: false,
+                expected_uid: None,
+            },
         ] {
             assert_eq!(
                 s.req(
@@ -5983,6 +6210,72 @@ mod tests {
                         org_slug: "acme".into(),
                         label: Some("release".into()),
                         custody_mode: "offline_ci".into(),
+                    },
+                },
+            },
+        )
+        .unwrap();
+        let req_gen = *s.core.portals.keys().next().unwrap();
+        s.input(InputEvent::PortalResult {
+            request_id: req_gen,
+            surface_id: id,
+            response: PortalResponse::Account {
+                outcome: AccountPortalOutcome::ActionDone { notice: None },
+            },
+        })
+        .unwrap();
+
+        // 5. Phase 3 PublishCatalogDdi requires activation; VerifyCatalog is non-mutating.
+        let valid_pub = AccountPortalAction::PublishCatalogDdi {
+            org_slug: "acme".into(),
+            publisher_key_id: "pk:acme:main".into(),
+            scope: "org".into(),
+            kind: "rootfs".into(),
+            slug: "base-img".into(),
+            version: "1.0.0".into(),
+            root_digest_sha384: "a".repeat(96),
+            tenant: Some("org-acme".into()),
+            volume_id: Some("vol-1".into()),
+            oci_ref: None,
+            delegation_id: None,
+            description: Some("Verified image".into()),
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(4096),
+        };
+        assert_eq!(
+            s.req(
+                pid,
+                ClientReq::Portal {
+                    surface_id: id,
+                    request: PortalRequest::Account {
+                        action: valid_pub.clone(),
+                    },
+                }
+            ),
+            Err(Errno::EACCES)
+        );
+        s.down(id, HitRegion::Content);
+        s.req(
+            pid,
+            ClientReq::Portal {
+                surface_id: id,
+                request: PortalRequest::Account { action: valid_pub },
+            },
+        )
+        .unwrap();
+        // VerifyCatalog is non-mutating and succeeds without user activation.
+        s.req(
+            pid,
+            ClientReq::Portal {
+                surface_id: id,
+                request: PortalRequest::Account {
+                    action: AccountPortalAction::VerifyCatalog {
+                        request_id: 11,
+                        scope: Some("org".into()),
+                        kind: Some("rootfs".into()),
+                        org: Some("acme".into()),
+                        include_revoked: false,
+                        expected_uid: Some(1000),
                     },
                 },
             },

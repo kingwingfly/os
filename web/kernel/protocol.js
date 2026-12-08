@@ -135,11 +135,36 @@ export function kernelPort() {
           sessionOpenMenu = true;
         }
       } catch { /* ignore storage errors */ }
-      const bootEntry = qEntry || (typeof stored?.bootEntry === 'string' && stored.bootEntry.trim() ? stored.bootEntry.trim() : null);
+      const rawBootEntry = qEntry || (typeof stored?.bootEntry === 'string' && stored.bootEntry.trim() ? stored.bootEntry.trim() : null);
+      const validBootEntryId = raw => {
+        if (!raw || raw.length > 384 || /[\x00-\x1f\x7f\\]/.test(raw) || raw.includes('..')) return null;
+        if (raw.startsWith('local:')) {
+          const bare = raw.slice(6);
+          return /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.') ? raw : null;
+        }
+        if (raw.startsWith('cloud:')) {
+          const parts = raw.slice(6).split('/');
+          if (parts.length !== 3) return null;
+          const [tenant, vol, bare] = parts;
+          return /^[A-Za-z0-9._-]{1,128}$/.test(tenant) && tenant !== '.' && tenant !== '..'
+            && /^[A-Za-z0-9._-]{1,128}$/.test(vol) && vol !== '.' && vol !== '..'
+            && /^[A-Za-z0-9._@-]{1,128}\.conf$/.test(bare) && !bare.startsWith('.')
+            ? raw : null;
+        }
+        if (raw.includes(':')) return null;
+        return raw;
+      };
+      const bootEntry = validBootEntryId(rawBootEntry);
       const cmdlineOverride = qCmdline || (typeof stored?.cmdlineOverride === 'string' && stored.cmdlineOverride.trim() ? stored.cmdlineOverride.trim() : null);
       const bootEntryOverride = stored?.bootEntryOverride && typeof stored.bootEntryOverride === 'object' ? stored.bootEntryOverride : null;
       const cloudVolumeId = typeof stored?.cloudVolumeId === 'string' && stored.cloudVolumeId ? stored.cloudVolumeId : null;
       const cloudTenant = typeof stored?.cloudTenant === 'string' && stored.cloudTenant ? stored.cloudTenant : null;
+      const cloudEspTenant = typeof stored?.cloudEspTenant === 'string' && stored.cloudEspTenant ? stored.cloudEspTenant : null;
+      const cloudEspVolumeId = typeof stored?.cloudEspVolumeId === 'string' && stored.cloudEspVolumeId ? stored.cloudEspVolumeId : null;
+      const cloudEspExpectedPublicRoot = typeof stored?.cloudEspExpectedPublicRoot === 'string' && /^[a-f0-9]{96}$/.test(stored.cloudEspExpectedPublicRoot)
+        ? stored.cloudEspExpectedPublicRoot : null;
+      const cloudImageRef = typeof stored?.cloudImageRef === 'string' && stored.cloudImageRef ? stored.cloudImageRef : null;
+      const cloudCatalogId = typeof stored?.cloudCatalogId === 'string' && stored.cloudCatalogId ? stored.cloudCatalogId : null;
       const path = entryPath(globalThis.location.pathname || '/');
       const supportsStage0Menu = path === '' || path === '/' || path === '/index.html';
       const forceBootMenu = Boolean(qBootMenu || sessionOpenMenu || (supportsStage0Menu && earlyBootMenuHotkey));
@@ -150,6 +175,11 @@ export function kernelPort() {
           ...(cmdlineOverride ? { cmdlineOverride } : {}),
           ...(cloudVolumeId ? { cloudVolumeId } : {}),
           ...(cloudTenant ? { cloudTenant } : {}),
+          ...(cloudEspTenant ? { cloudEspTenant } : {}),
+          ...(cloudEspVolumeId ? { cloudEspVolumeId } : {}),
+          ...(cloudEspExpectedPublicRoot ? { cloudEspExpectedPublicRoot } : {}),
+          ...(cloudImageRef ? { cloudImageRef } : {}),
+          ...(cloudCatalogId ? { cloudCatalogId } : {}),
           ...(forceBootMenu ? { forceBootMenu: true } : {}),
           ...(supportsStage0Menu ? { supportsStage0Menu: true } : {}),
         };

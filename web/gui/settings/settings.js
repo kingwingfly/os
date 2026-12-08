@@ -144,6 +144,76 @@
   }
   let iamData = emptyIamData();
   let lastSignedInCloudKey = null;
+
+  // Phase 3 (#134): Catalog Browser UI state (monotonically fenced by `catalogLoadSeq`).
+  let catalogLoadSeq = 0;
+  let catalogPubKeysSeq = 0;
+  let catalogScopeFilter = ''; // '' | 'official_public' | 'private' | 'org'
+  let catalogKindFilter = ''; // '' | 'rootfs' | 'boot' | 'sysext' | 'confext' | 'home'
+  let catalogOrgFilter = '';
+  let catalogIncludeRevoked = false;
+  let catalogItems = [];
+  let catalogLoaded = false;
+  let catalogLoading = false;
+  let catalogError = null;
+  let catalogMeta = null;
+  let catalogPublishOpen = false;
+  let catalogPubKeysOrg = null;
+  let catalogPubKeys = [];
+  let catalogPubKeysLoading = false;
+  let catalogTarState = null; // { ok, name, entries, elfCount, totalBytes, sha384, message }
+  let activeClaimItemId = null;
+  let activePullItemId = null;
+  let activeBootItemId = null;
+  let pendingRevokeCatalogId = null;
+  let pendingPinConfirm = null; // { itemId, scopeOrg, subjectOrgId, publisherKeyId, label, ml_dsa_87_pk_b64, slh_dsa_sha2_256s_pk_b64, dsa_kid_hex, slh_kid_hex }
+  let showBootAddForm = false;
+
+  function clearCatalogTransientActions() {
+    activeClaimItemId = null;
+    activePullItemId = null;
+    activeBootItemId = null;
+    pendingRevokeCatalogId = null;
+    pendingPinConfirm = null;
+  }
+
+  function resetCatalogSessionState() {
+    catalogLoadSeq += 1;
+    catalogPubKeysSeq += 1;
+    catalogScopeFilter = '';
+    catalogKindFilter = '';
+    catalogOrgFilter = '';
+    catalogIncludeRevoked = false;
+    catalogItems = [];
+    catalogLoaded = false;
+    catalogLoading = false;
+    catalogError = null;
+    catalogMeta = null;
+    catalogPublishOpen = false;
+    catalogPubKeysOrg = null;
+    catalogPubKeys = [];
+    catalogPubKeysLoading = false;
+    catalogTarState = null;
+    clearCatalogTransientActions();
+    const tarInp = root.querySelector('[data-catalog-tar-input]');
+    if (tarInp) tarInp.value = '';
+    const digestInp = root.querySelector('[data-catalog-pub-digest]');
+    if (digestInp) digestInp.value = '';
+    const slugInp = root.querySelector('[data-catalog-pub-slug]');
+    if (slugInp) slugInp.value = '';
+    const verInp = root.querySelector('[data-catalog-pub-version]');
+    if (verInp) verInp.value = '';
+    const delInp = root.querySelector('[data-catalog-pub-delegation]');
+    if (delInp) delInp.value = '';
+    const descInp = root.querySelector('[data-catalog-pub-desc]');
+    if (descInp) descInp.value = '';
+    const tenInp = root.querySelector('[data-catalog-pub-tenant]');
+    if (tenInp) tenInp.value = '';
+    const volInp = root.querySelector('[data-catalog-pub-vol]');
+    if (volInp) volInp.value = '';
+    const ociInp = root.querySelector('[data-catalog-pub-oci]');
+    if (ociInp) ociInp.value = '';
+  }
   let inviteScopeEpoch = 0;
   function clearTransientInviteSecret() {
     inviteScopeEpoch += 1;
@@ -178,7 +248,16 @@
     });
     const sysroots = (Array.isArray(base.sysroots) ? base.sysroots : []).map(s => {
       const r = richSrById.get(s.id);
-      return r ? { ...s, storage_class: r.storage_class, zk_encrypted: r.zk_encrypted, claim_generation: r.claim_generation } : s;
+      return r
+        ? {
+            ...s,
+            storage_class: r.storage_class,
+            zk_encrypted: r.zk_encrypted,
+            claim_generation: r.claim_generation,
+            catalog_id: r.catalog_id ?? s.catalog_id ?? null,
+            expected_root_sha384: r.expected_root_sha384 ?? s.expected_root_sha384 ?? null,
+          }
+        : s;
     });
     return { ...base, orgs, sysroots };
   }
@@ -323,6 +402,28 @@
         reject: err => { clearTimeout(timer); reject(err); },
       });
       send({ t: 'cloud_api', req_id, method, path, body: body === undefined ? null : body });
+    });
+  }
+
+  function verifyCatalogCall({ scope = '', kind = '', org = '', include_revoked = false } = {}) {
+    return new Promise((resolve, reject) => {
+      const req_id = ++cloudApiReqSeq;
+      const timer = setTimeout(() => {
+        pendingCloudApi.delete(req_id);
+        reject(new Error('Catalog verification request timed out'));
+      }, 30000);
+      pendingCloudApi.set(req_id, {
+        resolve: resp => { clearTimeout(timer); resolve(resp); },
+        reject: err => { clearTimeout(timer); reject(err); },
+      });
+      send({
+        t: 'verify_catalog',
+        req_id,
+        scope: scope || null,
+        kind: kind || null,
+        org: org || null,
+        include_revoked: Boolean(include_revoked),
+      });
     });
   }
 
@@ -587,6 +688,7 @@
     }
 
     renderIamSection(cloud, signedIn);
+    renderCatalogSection(cloud, signedIn, busy);
   }
 
   function renderBootSection(boot, busy) {
@@ -606,6 +708,9 @@
       timeoutSel.disabled = busy;
     }
 
+    const addBootForm = root.querySelector('[data-boot-add-form]');
+    if (addBootForm) addBootForm.hidden = !showBootAddForm;
+
     const entriesList = root.querySelector('[data-boot-entries-list]');
     if (entriesList) {
       entriesList.replaceChildren();
@@ -613,31 +718,46 @@
       if (!entries.length) {
         entriesList.append(el('div', 'iam-empty', 'No BLS entries found in /boot/loader/entries/. Run sudo bootctl install.'));
       } else {
-        const activeId = boot.active_entry?.entry_id || null;
+        const activeQid = boot.active_entry?.qualified_id || null;
+        const activeIsLocal = boot.active_entry?.source?.kind !== 'cloud';
+        const activeBare = activeIsLocal ? (boot.active_entry?.entry_id || null) : null;
         for (const entry of entries) {
+          const isCloud = entry?.source?.kind === 'cloud';
+          const qid = entry.qualified_id || (isCloud
+            ? `cloud:${entry.source.tenant}/${entry.source.volume_id}/${entry.id}`
+            : `local:${entry.id}`);
+          const isDefault = !isCloud && (boot.loader_default === entry.id || boot.loader_default === qid);
+          const isOneshot = !isCloud && (boot.oneshot === entry.id || boot.oneshot === qid);
+          const isBooted = activeQid ? activeQid === qid : (!isCloud && entry.id === activeBare);
           const row = el('div', 'iam-row');
           const main = el('div', 'iam-row-main');
           const title = el('div', 'iam-row-title');
-          title.append(el('strong', null, entry.title || entry.id), el('code', null, entry.id));
-          if (entry.id === boot.loader_default) title.append(el('span', 'badge badge-accent', 'Default'));
-          if (entry.id === boot.oneshot) title.append(el('span', 'badge badge-online', 'One-Shot'));
-          if (entry.id === activeId) title.append(el('span', 'badge badge-online', 'Booted'));
+          title.append(
+            el('strong', null, entry.title || entry.id),
+            el('span', isCloud ? 'badge badge-accent' : 'badge', isCloud ? 'Cloud' : 'Local'),
+            el('code', null, qid),
+          );
+          if (isDefault) title.append(el('span', 'badge badge-accent', 'Default'));
+          if (isOneshot) title.append(el('span', 'badge badge-online', 'One-Shot'));
+          if (isBooted) title.append(el('span', 'badge badge-online', 'Booted'));
           main.append(title);
           const optsStr = Array.isArray(entry.options) ? entry.options.join(' ') : '';
           main.append(el('span', 'iam-row-sub', `linux=${entry.linux}${entry.version ? ` · ver=${entry.version}` : ''}${optsStr ? ` · ${optsStr}` : ''}`));
           const acts = el('div', 'iam-row-actions');
-          if (entry.id !== boot.loader_default) {
+          if (!isCloud && !isDefault) {
             const defBtn = el('button', 'btn-secondary', 'Set Default');
             defBtn.type = 'button';
             defBtn.disabled = busy;
-            defBtn.dataset.bootSetDefault = entry.id;
+            defBtn.dataset.bootSetDefault = qid;
             acts.append(defBtn);
           }
-          const oneBtn = el('button', 'btn-secondary', entry.id === boot.oneshot ? 'Clear One-Shot' : 'Boot Once');
-          oneBtn.type = 'button';
-          oneBtn.disabled = busy;
-          oneBtn.dataset.bootSetOneshot = entry.id === boot.oneshot ? '' : entry.id;
-          acts.append(oneBtn);
+          if (!isCloud) {
+            const oneBtn = el('button', 'btn-secondary', isOneshot ? 'Clear One-Shot' : 'Boot Once');
+            oneBtn.type = 'button';
+            oneBtn.disabled = busy;
+            oneBtn.dataset.bootSetOneshot = isOneshot ? '' : qid;
+            acts.append(oneBtn);
+          }
           row.append(main, acts);
           entriesList.append(row);
         }
@@ -933,6 +1053,1123 @@
       sec.append(chips);
       box.append(sec);
     }
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 3 (#134): Catalog Browser UI (independent client-side dual-sig
+  // verification via Worker `portal_verify_catalog` + `pqc_verify_bg.wasm`)
+  // -------------------------------------------------------------------------
+  const MAX_BROWSER_TAR_BYTES = 64 * 1024 * 1024;
+  const MAX_BROWSER_TAR_INODES = 8192;
+  const MAX_TAR_SYMLINK_LEN = 4096;
+
+  function formatCatalogBytes(n) {
+    const v = Number(n);
+    if (!Number.isFinite(v) || v < 0) return '—';
+    if (v < 1024) return `${v} B`;
+    if (v < 1024 * 1024) return `${(v / 1024).toFixed(1)} KiB`;
+    return `${(v / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function bytesToLowerHex(bytes) {
+    let out = '';
+    for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
+    return out;
+  }
+
+  function decodeTarCString(buf, offset, length) {
+    let end = offset;
+    const limit = offset + length;
+    while (end < limit && buf[end] !== 0) end += 1;
+    // Check for interior NUL after trimming trailing NUL padding? Standard tar stops at first NUL.
+    return new TextDecoder('utf-8', { fatal: true }).decode(buf.subarray(offset, end));
+  }
+
+  function parseTarOctal(buf, offset, length) {
+    let raw = '';
+    for (let i = offset; i < offset + length; i++) {
+      const b = buf[i];
+      if (b === 0) break;
+      raw += String.fromCharCode(b);
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) return 0;
+    if (!/^[0-7]+$/.test(trimmed)) return NaN;
+    const val = parseInt(trimmed, 8);
+    return Number.isSafeInteger(val) && val >= 0 ? val : NaN;
+  }
+
+  function validateTarPathSafety(rawPath, label) {
+    if (rawPath.includes('\0')) throw new Error(`${label} contains a NUL byte.`);
+    if (rawPath.includes('\\')) throw new Error(`${label} contains an invalid backslash.`);
+    const clean = rawPath.replace(/^(?:\.\/)+/, '').replace(/^\/+/, '');
+    const parts = clean.split('/');
+    for (const seg of parts) {
+      if (seg === '..') throw new Error(`${label} contains forbidden '..' path traversal: ${rawPath}`);
+    }
+    return clean;
+  }
+
+  /**
+   * Linux-faithful `.tar` / `.tar.gz` safety validator:
+   * - Hard-rejects ONLY archive safety issues (malformed/truncated tar headers, bad checksums,
+   *   `..` path traversal, NUL bytes, oversized symlinks, byte/inode quotas).
+   * - NEVER rejects ELF binaries (`\x7fELF`), `.so`/`.a` libs, scripts, or arbitrary files!
+   */
+  async function inspectTarArchiveFile(file) {
+    if (!file) return null;
+    const name = String(file.name || 'archive.tar');
+    const lower = name.toLowerCase();
+    const isGzip = lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || file.type === 'application/gzip';
+    if (file.size === 0) throw new Error('Archive file is empty.');
+    if (!isGzip && file.size > MAX_BROWSER_TAR_BYTES) {
+      throw new Error(`Archive exceeds browser byte quota (${formatCatalogBytes(MAX_BROWSER_TAR_BYTES)}). Use importctl import-tar for larger images.`);
+    }
+    let tarBytes;
+    if (isGzip) {
+      if (typeof DecompressionStream !== 'function') {
+        throw new Error('Browser DecompressionStream("gzip") is unavailable; upload an uncompressed .tar or use importctl.');
+      }
+      const stream = file.stream().pipeThrough(new DecompressionStream('gzip'));
+      const reader = stream.getReader();
+      const chunks = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value && value.byteLength) {
+            total += value.byteLength;
+            if (total > MAX_BROWSER_TAR_BYTES) {
+              await reader.cancel().catch(() => {});
+              throw new Error(`Decompressed archive exceeds byte quota (${formatCatalogBytes(MAX_BROWSER_TAR_BYTES)} — zip-bomb defense).`);
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      tarBytes = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { tarBytes.set(c, off); off += c.byteLength; }
+    } else {
+      tarBytes = new Uint8Array(await file.arrayBuffer());
+    }
+    if (tarBytes.byteLength < 512 || (tarBytes.byteLength % 512) !== 0) {
+      throw new Error('Truncated or unaligned tar archive (size must be a non-zero multiple of 512 bytes).');
+    }
+    let pos = 0;
+    let entries = 0;
+    let totalFileBytes = 0;
+    let elfCount = 0;
+    let zeroBlocks = 0;
+    let pendingLongName = null;
+    let pendingLongLink = null;
+    while (pos + 512 <= tarBytes.byteLength) {
+      const hdr = tarBytes.subarray(pos, pos + 512);
+      let allZero = true;
+      for (let i = 0; i < 512; i++) {
+        if (hdr[i] !== 0) { allZero = false; break; }
+      }
+      if (allZero) {
+        zeroBlocks += 1;
+        pos += 512;
+        if (zeroBlocks >= 2) break;
+        continue;
+      }
+      zeroBlocks = 0;
+      const declaredSum = parseTarOctal(hdr, 148, 8);
+      if (!Number.isFinite(declaredSum)) throw new Error(`Malformed tar header checksum at offset ${pos}.`);
+      let unsignedSum = 0;
+      for (let i = 0; i < 512; i++) {
+        unsignedSum += (i >= 148 && i < 156) ? 0x20 : hdr[i];
+      }
+      if (unsignedSum !== declaredSum) {
+        throw new Error(`Invalid tar header checksum at offset ${pos}.`);
+      }
+      const typeFlag = hdr[156];
+      const size = (hdr[124] & 0x80) !== 0 ? NaN : parseTarOctal(hdr, 124, 12);
+      if (!Number.isFinite(size)) throw new Error(`Invalid or unsupported tar entry size at offset ${pos}.`);
+      const dataStart = pos + 512;
+      const paddedSize = Math.ceil(size / 512) * 512;
+      if (dataStart + size > tarBytes.byteLength || dataStart + paddedSize > tarBytes.byteLength) {
+        throw new Error(`Truncated tar entry payload at offset ${pos}.`);
+      }
+      let entryName;
+      let linkName;
+      try {
+        const baseName = decodeTarCString(hdr, 0, 100);
+        const prefix = decodeTarCString(hdr, 345, 155);
+        entryName = pendingLongName !== null ? pendingLongName : (prefix ? `${prefix}/${baseName}` : baseName);
+        linkName = pendingLongLink !== null ? pendingLongLink : decodeTarCString(hdr, 157, 100);
+      } catch {
+        throw new Error(`Non-UTF-8 path or linkname in tar header at offset ${pos}.`);
+      }
+      pendingLongName = null;
+      pendingLongLink = null;
+      if (typeFlag === 0x4c /* 'L' GNU longname */) {
+        if (size > MAX_TAR_SYMLINK_LEN) throw new Error('GNU LongLink path exceeds length quota.');
+        pendingLongName = decodeTarCString(tarBytes, dataStart, size);
+        pos = dataStart + paddedSize;
+        continue;
+      }
+      if (typeFlag === 0x4b /* 'K' GNU longlink */) {
+        if (size > MAX_TAR_SYMLINK_LEN) throw new Error('GNU LongLink target exceeds length quota.');
+        pendingLongLink = decodeTarCString(tarBytes, dataStart, size);
+        pos = dataStart + paddedSize;
+        continue;
+      }
+      if (typeFlag === 0x78 /* 'x' */ || typeFlag === 0x67 /* 'g' */) {
+        pos = dataStart + paddedSize;
+        continue;
+      }
+      entries += 1;
+      if (entries > MAX_BROWSER_TAR_INODES) {
+        throw new Error(`Archive exceeds inode quota (${MAX_BROWSER_TAR_INODES} entries).`);
+      }
+      totalFileBytes += size;
+      if (totalFileBytes > MAX_BROWSER_TAR_BYTES) {
+        throw new Error(`Archive total file size exceeds byte quota (${formatCatalogBytes(MAX_BROWSER_TAR_BYTES)}).`);
+      }
+      validateTarPathSafety(entryName, 'Archive entry path');
+      if (typeFlag === 0x31 /* '1' hardlink */ || typeFlag === 0x32 /* '2' symlink */) {
+        if (linkName.includes('\0')) throw new Error('Symlink/hardlink target contains NUL byte.');
+        if (linkName.length === 0 || linkName.length > MAX_TAR_SYMLINK_LEN) {
+          throw new Error(`Invalid symlink/hardlink target length (${linkName.length}).`);
+        }
+        if (typeFlag === 0x31) validateTarPathSafety(linkName, 'Hardlink target');
+      }
+      // Explicitly preserve ELF binaries (\x7fELF) & arbitrary data blobs without rejecting!
+      if ((typeFlag === 0 || typeFlag === 0x30 /* '0' */) && size >= 4) {
+        if (
+          tarBytes[dataStart] === 0x7f
+          && tarBytes[dataStart + 1] === 0x45
+          && tarBytes[dataStart + 2] === 0x4c
+          && tarBytes[dataStart + 3] === 0x46
+        ) {
+          elfCount += 1;
+        }
+      }
+      pos = dataStart + paddedSize;
+    }
+    if (entries === 0) throw new Error('Archive contains zero entries.');
+    const digestBuf = await crypto.subtle.digest('SHA-384', tarBytes);
+    const sha384 = bytesToLowerHex(new Uint8Array(digestBuf));
+    return {
+      ok: true,
+      name,
+      entries,
+      elfCount,
+      totalBytes: totalFileBytes,
+      archiveBytes: tarBytes.byteLength,
+      sha384,
+    };
+  }
+
+  async function handleCatalogTarSelected(file) {
+    const statusEl = root.querySelector('[data-catalog-tar-status]');
+    const digestInp = root.querySelector('[data-catalog-pub-digest]');
+    const slugInp = root.querySelector('[data-catalog-pub-slug]');
+    if (!file) {
+      catalogTarState = null;
+      if (statusEl) {
+        statusEl.className = 'catalog-tar-status card-sub';
+        statusEl.textContent = 'No archive selected. Preserves ELF binaries & arbitrary files; enforces archive safety & quotas only.';
+      }
+      return;
+    }
+    const startSeq = catalogLoadSeq;
+    if (statusEl) {
+      statusEl.className = 'catalog-tar-status card-sub';
+      statusEl.textContent = `Checking archive safety & computing SHA-384 for ${file.name}…`;
+    }
+    try {
+      const info = await inspectTarArchiveFile(file);
+      if (catalogLoadSeq !== startSeq) return;
+      catalogTarState = info;
+      if (digestInp) digestInp.value = info.sha384;
+      if (slugInp && !slugInp.value.trim()) {
+        const guessed = info.name
+          .replace(/\.(?:tar\.gz|tgz|tar)$/i, '')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 64);
+        if (guessed) slugInp.value = guessed;
+      }
+      if (statusEl) {
+        statusEl.className = 'catalog-tar-status card-sub is-ok';
+        const elfNote = info.elfCount > 0 ? ` (${info.elfCount} ELF binary file(s) preserved faithfully)` : '';
+        statusEl.textContent = `Archive safety passed: ${info.entries} entry(s)${elfNote}, ${formatCatalogBytes(info.totalBytes)} · SHA-384 ${info.sha384.slice(0, 20)}…`;
+      }
+    } catch (err) {
+      if (catalogLoadSeq !== startSeq) return;
+      catalogTarState = { ok: false, name: file.name, message: String(err?.message ?? err) };
+      if (statusEl) {
+        statusEl.className = 'catalog-tar-status card-sub is-err';
+        statusEl.textContent = `Rejected unsafe archive: ${catalogTarState.message}`;
+      }
+    }
+  }
+
+  function populateSrCatalogSelect() {
+    const sel = root.querySelector('[data-sr-catalog-select]');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.replaceChildren();
+    const blank = document.createElement('option');
+    blank.value = '';
+    const verified = catalogItems.filter(it => it?.verification?.status === 'verified' && !it.revoked);
+    blank.textContent = catalogLoading
+      ? 'Verifying catalog DDIs…'
+      : (verified.length > 0
+          ? 'Select a verified dual-signed DDI or enter manually below…'
+          : (catalogLoaded
+              ? 'No pinned verified DDIs yet — pin a publisher key in Image Catalog or enter catalog_id below'
+              : 'Open Image Catalog or select oci to load verified DDIs…'));
+    sel.append(blank);
+    for (const it of verified) {
+      const opt = document.createElement('option');
+      opt.value = it.id;
+      opt.textContent = `${it.id} [${it.kind} · ${it.scope} · Verified]`;
+      sel.append(opt);
+    }
+    if (prev && [...sel.options].some(o => o.value === prev)) sel.value = prev;
+  }
+
+  async function loadCatalogData() {
+    if (!state?.cloud?.signed_in) return;
+    const reqSeq = ++catalogLoadSeq;
+    const reqAcctKey = currentCloudAccountKey();
+    catalogLoading = true;
+    catalogError = null;
+    renderCatalogList();
+    try {
+      const resp = await verifyCatalogCall({
+        scope: catalogScopeFilter,
+        kind: catalogKindFilter,
+        org: catalogOrgFilter,
+        include_revoked: catalogIncludeRevoked,
+      });
+      if (catalogLoadSeq !== reqSeq || !state?.cloud?.signed_in || currentCloudAccountKey() !== reqAcctKey) {
+        return;
+      }
+      if (resp.status >= 200 && resp.status < 300) {
+        catalogItems = Array.isArray(resp.body?.items) ? resp.body.items : [];
+        catalogMeta = {
+          pins_count: Number(resp.body?.pins_count || 0),
+          local_trust_sha384: resp.body?.local_trust_sha384 || null,
+          pinned_trust_sha384: resp.body?.pinned_trust_sha384 || null,
+          min_delegation_revocation_seq: Number(resp.body?.min_delegation_revocation_seq || 0),
+        };
+        catalogLoaded = true;
+        catalogError = null;
+      } else {
+        catalogError = resp.body?.error || `Failed to load & verify catalog (HTTP ${resp.status}).`;
+      }
+    } catch (err) {
+      if (catalogLoadSeq !== reqSeq) return;
+      catalogError = String(err?.message ?? err ?? 'Catalog verification failed.');
+    } finally {
+      if (catalogLoadSeq === reqSeq) {
+        catalogLoading = false;
+        renderCatalogList();
+        populateSrCatalogSelect();
+      }
+    }
+  }
+
+  async function loadCatalogPublisherKeys(orgSlug) {
+    if (!orgSlug || !state?.cloud?.signed_in) {
+      catalogPubKeys = [];
+      catalogPubKeysOrg = null;
+      renderCatalogPublishKeySelect();
+      return;
+    }
+    const reqSeq = ++catalogPubKeysSeq;
+    const reqAcctKey = currentCloudAccountKey();
+    catalogPubKeysOrg = orgSlug;
+    catalogPubKeysLoading = true;
+    renderCatalogPublishKeySelect();
+    try {
+      const resp = await cloudApiCall('GET', `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
+      if (catalogPubKeysSeq !== reqSeq || !state?.cloud?.signed_in || currentCloudAccountKey() !== reqAcctKey) {
+        return;
+      }
+      catalogPubKeys = resp.status >= 200 && resp.status < 300 && Array.isArray(resp.body?.publisher_keys)
+        ? resp.body.publisher_keys
+        : [];
+    } catch {
+      if (catalogPubKeysSeq === reqSeq) catalogPubKeys = [];
+    } finally {
+      if (catalogPubKeysSeq === reqSeq) {
+        catalogPubKeysLoading = false;
+        renderCatalogPublishKeySelect();
+      }
+    }
+  }
+
+  function renderCatalogPublishKeySelect() {
+    const keySel = root.querySelector('[data-catalog-pub-key]');
+    if (!keySel) return;
+    const prev = keySel.value;
+    keySel.replaceChildren();
+    if (catalogPubKeysLoading) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = 'Loading publisher keys…';
+      keySel.append(o);
+      return;
+    }
+    const active = catalogPubKeys.filter(k => k && k.status === 'active' && !k.revoked_at);
+    const wrapped = active.filter(k => k.custody_mode === 'wrapped');
+    if (wrapped.length === 0) {
+      const o = document.createElement('option');
+      o.value = '';
+      o.textContent = active.length > 0
+        ? 'No wrapped keys (offline_ci keys sign via importctl --sign-key)'
+        : 'No active publisher keys in this org (create one in Cloud IAM)';
+      keySel.append(o);
+      return;
+    }
+    for (const k of wrapped) {
+      const o = document.createElement('option');
+      o.value = k.id;
+      const rotTag = k.rotation_required ? ' · ROTATION REQUIRED' : '';
+      o.textContent = `${k.slug || k.id} (${k.id} · v${k.key_version}${rotTag})`;
+      if (k.rotation_required) o.disabled = true;
+      keySel.append(o);
+    }
+    if (prev && [...keySel.options].some(o => o.value === prev && !o.disabled)) {
+      keySel.value = prev;
+    }
+  }
+
+  function syncCatalogPublishScopeFields() {
+    const ctx = state?.cloud?.signed_in ? effectiveCloudContext(state.cloud) : null;
+    const scopeSel = root.querySelector('[data-catalog-pub-scope]');
+    const orgSel = root.querySelector('[data-catalog-pub-org]');
+    const delWrap = root.querySelector('[data-catalog-pub-delegation-wrap]');
+    const optOfficial = root.querySelector('[data-catalog-opt-official]');
+    const isRoot = Number(ctx?.uid) === 0;
+    if (optOfficial) {
+      optOfficial.hidden = !isRoot;
+      optOfficial.disabled = !isRoot;
+    }
+    if (scopeSel && !isRoot && scopeSel.value === 'official_public') {
+      scopeSel.value = 'private';
+    }
+    const scope = scopeSel?.value || 'private';
+    if (delWrap) delWrap.hidden = scope !== 'official_public';
+    if (orgSel && ctx) {
+      const orgs = Array.isArray(ctx.orgs) ? ctx.orgs : [];
+      const candidates = scope === 'official_public'
+        ? orgs.filter(o => o.slug === 'personal-0' || isPersonalOrg(o))
+        : (scope === 'private'
+            ? orgs.filter(o => isPersonalOrg(o))
+            : orgs.filter(o => !isPersonalOrg(o)));
+      const prev = orgSel.value;
+      orgSel.replaceChildren();
+      if (candidates.length === 0) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = scope === 'org' ? 'No organizations available' : 'Personal workspace unavailable';
+        orgSel.append(o);
+      } else {
+        for (const org of candidates) {
+          const o = document.createElement('option');
+          o.value = org.slug;
+          o.textContent = org.display_name ? `${org.display_name} (${org.slug})` : org.slug;
+          orgSel.append(o);
+        }
+        if (prev && candidates.some(o => o.slug === prev)) orgSel.value = prev;
+      }
+      const chosenOrg = orgSel.value || '';
+      if (chosenOrg && chosenOrg !== catalogPubKeysOrg && !catalogPubKeysLoading) {
+        void loadCatalogPublisherKeys(chosenOrg);
+      } else if (!chosenOrg) {
+        catalogPubKeys = [];
+        catalogPubKeysOrg = null;
+        renderCatalogPublishKeySelect();
+      }
+    }
+  }
+
+  function syncCatalogClaimNamespaces(itemId, orgSlug) {
+    const nsSel = root.querySelector(`[data-catalog-claim-ns="${CSS.escape(itemId)}"]`);
+    if (!nsSel) return;
+    const ctx = state?.cloud?.signed_in ? effectiveCloudContext(state.cloud) : null;
+    const org = (ctx?.orgs || []).find(o => o.slug === orgSlug);
+    const nss = (ctx?.namespaces || []).filter(n => n.org_slug === orgSlug || (org && n.org_id === org.id));
+    nsSel.replaceChildren();
+    if (nss.length === 0) {
+      const o = document.createElement('option');
+      o.value = 'default';
+      o.textContent = 'default';
+      nsSel.append(o);
+      return;
+    }
+    for (const ns of nss) {
+      const o = document.createElement('option');
+      o.value = ns.slug;
+      o.textContent = ns.slug;
+      nsSel.append(o);
+    }
+  }
+
+  function renderCatalogSection(cloud, signedIn, busy) {
+    const outCard = root.querySelector('[data-catalog-signedout]');
+    const inWrap = root.querySelector('[data-catalog-signedin]');
+    const togglePubBtn = root.querySelector('[data-catalog-toggle-publish]');
+    const refreshBtn = root.querySelector('[data-catalog-refresh]');
+    if (!outCard || !inWrap) return;
+    outCard.hidden = signedIn;
+    inWrap.hidden = !signedIn;
+    if (togglePubBtn) {
+      togglePubBtn.hidden = !signedIn;
+      togglePubBtn.disabled = busy;
+      togglePubBtn.textContent = catalogPublishOpen ? 'Hide Import & Publish' : 'Import & Publish DDI';
+    }
+    if (refreshBtn) refreshBtn.disabled = busy || !signedIn || catalogLoading;
+    if (!signedIn) return;
+
+    const drawer = root.querySelector('[data-catalog-publish-drawer]');
+    if (drawer) drawer.hidden = !catalogPublishOpen;
+
+    const vaultNote = root.querySelector('[data-catalog-pub-vault-note]');
+    if (vaultNote) {
+      if (!cloud.vault_unlocked) {
+        vaultNote.hidden = false;
+        vaultNote.textContent = 'Vault is currently locked — unlock your PQC vault in Security before dual-signing a catalog DDI.';
+      } else {
+        vaultNote.hidden = true;
+        vaultNote.textContent = '';
+      }
+    }
+    const pubSubmitBtn = root.querySelector('[data-catalog-pub-submit]');
+    if (pubSubmitBtn) pubSubmitBtn.disabled = busy || !cloud.vault_unlocked;
+
+    for (const pill of root.querySelectorAll('[data-catalog-scope]')) {
+      pill.classList.toggle('active', (pill.dataset.catalogScope || '') === catalogScopeFilter);
+    }
+    for (const pill of root.querySelectorAll('[data-catalog-kind]')) {
+      pill.classList.toggle('active', (pill.dataset.catalogKind || '') === catalogKindFilter);
+    }
+    const ctx = effectiveCloudContext(cloud);
+    const orgFilterSel = root.querySelector('[data-catalog-org-filter]');
+    if (orgFilterSel && ctx) {
+      const orgs = Array.isArray(ctx.orgs) ? ctx.orgs : [];
+      const prev = catalogOrgFilter;
+      orgFilterSel.replaceChildren();
+      const allOpt = document.createElement('option');
+      allOpt.value = '';
+      allOpt.textContent = 'All accessible organizations';
+      orgFilterSel.append(allOpt);
+      for (const o of orgs) {
+        const opt = document.createElement('option');
+        opt.value = o.slug;
+        opt.textContent = isPersonalOrg(o) ? `My Workspace (${o.slug})` : (o.display_name ? `${o.display_name} (${o.slug})` : o.slug);
+        orgFilterSel.append(opt);
+      }
+      orgFilterSel.value = [...orgFilterSel.options].some(o => o.value === prev) ? prev : '';
+    }
+    const incRevChk = root.querySelector('[data-catalog-include-revoked]');
+    if (incRevChk) incRevChk.checked = catalogIncludeRevoked;
+
+    if (catalogPublishOpen) {
+      syncCatalogPublishScopeFields();
+    }
+
+    const activeSec = localSection || state?.section || 'accounts';
+    if (activeSec === 'catalog' && !catalogLoaded && !catalogLoading) {
+      void loadCatalogData();
+    }
+    renderCatalogList();
+  }
+
+  function renderCatalogList() {
+    const listEl = root.querySelector('[data-catalog-list]');
+    const countBadge = root.querySelector('[data-catalog-count-badge]');
+    const summaryEl = root.querySelector('[data-catalog-trust-summary]');
+    if (!listEl) return;
+    const busy = Boolean(state?.busy);
+    const ctx = state?.cloud?.signed_in ? effectiveCloudContext(state.cloud) : null;
+    if (countBadge) {
+      const vCount = catalogItems.filter(it => it?.verification?.status === 'verified' && !it.revoked).length;
+      countBadge.textContent = catalogLoading
+        ? 'Verifying…'
+        : `${catalogItems.length} DDI${catalogItems.length === 1 ? '' : 's'} (${vCount} verified)`;
+    }
+    if (summaryEl && catalogMeta) {
+      const trustTag = catalogMeta.local_trust_sha384
+        ? `local trust pin ${catalogMeta.local_trust_sha384.slice(0, 12)}…`
+        : 'no local OS_IMAGE_TRUST_SHA384 pin loaded';
+      summaryEl.textContent = `Independent client-side verification (ML-DSA-87 + SLH-DSA-SHA2-256s): ${catalogMeta.pins_count} active publisher pin(s) loaded · ${trustTag}. Raw metadata pubkeys are never trusted.`;
+    }
+    listEl.replaceChildren();
+    if (catalogLoading) {
+      listEl.append(el('div', 'iam-empty', 'Loading catalog and verifying dual ML-DSA-87 + SLH-DSA-SHA2-256s signatures via pqc_verify_bg.wasm…'));
+      return;
+    }
+    if (catalogError) {
+      listEl.append(el('div', 'iam-empty', catalogError));
+      return;
+    }
+    if (!catalogItems.length) {
+      listEl.append(el('div', 'iam-empty', 'No catalog DDIs match the current Scope / Kind filters.'));
+      return;
+    }
+    for (const item of catalogItems) {
+      const v = item.verification || { status: 'invalid', badge: 'Invalid Signature / Tampered', reason: 'Missing verification status.' };
+      const isVerified = v.status === 'verified' && !item.revoked;
+      const isUnpinned = v.status === 'unpinned' && !item.revoked;
+      const isBootableKind = item.kind === 'rootfs' || item.kind === 'boot';
+      const card = el('div', 'catalog-item');
+      card.dataset.catalogItemId = item.id;
+
+      const head = el('div', 'catalog-item-head');
+      const titleBox = el('div', 'catalog-item-title');
+      titleBox.append(el('strong', null, `${item.slug}:${item.version}`));
+      titleBox.append(el('span', 'badge', item.kind));
+      const scopeLabel = item.scope === 'official_public'
+        ? 'Official · Public'
+        : (item.scope === 'private' ? 'Private · ZK' : 'Org · ZK');
+      titleBox.append(el('span', item.scope === 'official_public' ? 'badge badge-accent' : 'badge', scopeLabel));
+
+      const vBadgeClass = v.status === 'verified'
+        ? 'badge badge-verified'
+        : (v.status === 'unpinned' ? 'badge badge-unpinned' : 'badge badge-tampered');
+      const vBadge = el('span', vBadgeClass, v.badge || 'Invalid Signature / Tampered');
+      vBadge.title = v.reason || '';
+      vBadge.dataset.catalogVerifyStatus = v.status;
+      titleBox.append(vBadge);
+
+      const acts = el('div', 'catalog-item-actions');
+      if (isVerified) {
+        const claimBtn = el('button', 'btn-primary', activeClaimItemId === item.id ? 'Close Claim' : 'Claim volume');
+        claimBtn.type = 'button';
+        claimBtn.disabled = busy;
+        claimBtn.dataset.catalogOpenClaim = item.id;
+        acts.append(claimBtn);
+
+        const pullBtn = el('button', 'btn-secondary', 'Pull DDI');
+        pullBtn.type = 'button';
+        pullBtn.disabled = busy;
+        pullBtn.dataset.catalogOpenPull = item.id;
+        acts.append(pullBtn);
+
+        if (isBootableKind) {
+          const bootBtn = el('button', 'btn-secondary', 'Add boot entry');
+          bootBtn.type = 'button';
+          bootBtn.disabled = busy;
+          bootBtn.dataset.catalogOpenBoot = item.id;
+          acts.append(bootBtn);
+        }
+      }
+      if (isUnpinned && (item.scope === 'org' || item.scope === 'private')) {
+        const isConfirming = pendingPinConfirm?.itemId === item.id;
+        const pinBtn = el('button', isConfirming ? 'btn-primary' : 'btn-secondary', isConfirming ? 'Confirm Pin Key' : 'Pin org publisher key');
+        pinBtn.type = 'button';
+        pinBtn.disabled = busy;
+        pinBtn.dataset.catalogPinKey = item.id;
+        acts.append(pinBtn);
+        if (isConfirming) {
+          const cancelPin = el('button', 'btn-secondary', 'Cancel');
+          cancelPin.type = 'button';
+          cancelPin.dataset.catalogPinCancel = item.id;
+          acts.append(cancelPin);
+        }
+      }
+      if (!item.revoked && (item.scope !== 'official_public' || Number(ctx?.uid) === 0)) {
+        const revBtn = el('button', 'btn-secondary', pendingRevokeCatalogId === item.id ? 'Confirm Revoke' : 'Revoke');
+        revBtn.type = 'button';
+        revBtn.disabled = busy;
+        revBtn.dataset.catalogRevoke = item.id;
+        acts.append(revBtn);
+      }
+      head.append(titleBox, acts);
+      card.append(head);
+
+      const meta = el('div', 'catalog-item-meta');
+      meta.append(el('code', null, item.id));
+      meta.append(el('span', null, `publisher=${item.publisher || item.publisher_org_id}`));
+      meta.append(el('span', null, `key=${item.publisher_key_id} (v${item.key_epoch})`));
+      meta.append(el('span', null, `sha384=${String(item.root_digest_sha384 || '').slice(0, 16)}…`));
+      if (item.delegation_id) meta.append(el('span', null, `delegation=${item.delegation_id}`));
+      if (item.architecture) meta.append(el('span', null, `arch=${item.architecture}`));
+      if (item.size_bytes != null) meta.append(el('span', null, formatCatalogBytes(item.size_bytes)));
+      card.append(meta);
+
+      if (item.description) {
+        card.append(el('div', 'card-sub', item.description));
+      }
+      if (v.reason && v.status !== 'verified') {
+        card.append(el('div', 'card-sub', v.reason));
+      }
+
+      if (pendingPinConfirm?.itemId === item.id) {
+        const box = el('div', 'catalog-inline-drawer');
+        box.append(el('strong', null, 'Verify dual public key fingerprints before pinning independently:'));
+        box.append(el('div', 'catalog-pin-fp', `Subject: ${pendingPinConfirm.subjectOrgId} · Key: ${pendingPinConfirm.publisherKeyId}`));
+        box.append(el('div', 'catalog-pin-fp', `ML-DSA-87 KID: ${pendingPinConfirm.dsa_kid_hex}`));
+        box.append(el('div', 'catalog-pin-fp', `SLH-DSA-256s KID: ${pendingPinConfirm.slh_kid_hex}`));
+        box.append(el('div', 'card-sub', 'Click "Confirm Pin Key" above to store this key in /api/cloud/trust/publisher-pins and re-verify dual signatures.'));
+        card.append(box);
+      }
+
+      if (activeClaimItemId === item.id && isVerified) {
+        const box = el('div', 'catalog-inline-drawer');
+        box.append(el('strong', null, `Claim image-backed os-cowfs volume from ${item.slug}:${item.version}`));
+        const grid = el('div', 'iam-form-grid-3');
+        const orgLbl = el('label', 'field-stack');
+        orgLbl.append(el('span', null, 'Target org'));
+        const orgSel = document.createElement('select');
+        orgSel.dataset.catalogClaimOrg = item.id;
+        const orgs = Array.isArray(ctx?.orgs) ? ctx.orgs : [];
+        for (const o of orgs) {
+          const opt = document.createElement('option');
+          opt.value = o.slug;
+          opt.textContent = isPersonalOrg(o) ? `My Workspace (${o.slug})` : o.slug;
+          orgSel.append(opt);
+        }
+        orgLbl.append(orgSel);
+
+        const nsLbl = el('label', 'field-stack');
+        nsLbl.append(el('span', null, 'Namespace'));
+        const nsSel = document.createElement('select');
+        nsSel.dataset.catalogClaimNs = item.id;
+        const defaultOrgSlug = orgSel.value || '';
+        const nss = (ctx?.namespaces || []).filter(n => n.org_slug === defaultOrgSlug);
+        if (nss.length === 0) {
+          const o = document.createElement('option');
+          o.value = 'default';
+          o.textContent = 'default';
+          nsSel.append(o);
+        } else {
+          for (const ns of nss) {
+            const o = document.createElement('option');
+            o.value = ns.slug;
+            o.textContent = ns.slug;
+            nsSel.append(o);
+          }
+        }
+        nsLbl.append(nsSel);
+
+        const slugLbl = el('label', 'field-stack');
+        slugLbl.append(el('span', null, 'Claim slug'));
+        const slugInp = document.createElement('input');
+        slugInp.type = 'text';
+        slugInp.maxLength = 32;
+        slugInp.value = String(item.slug || 'ddi').slice(0, 32);
+        slugInp.dataset.catalogClaimSlug = item.id;
+        slugLbl.append(slugInp);
+        grid.append(orgLbl, nsLbl, slugLbl);
+        box.append(grid);
+
+        const bootLbl = el('label', 'check-row');
+        const bootChk = document.createElement('input');
+        bootChk.type = 'checkbox';
+        bootChk.checked = item.kind === 'rootfs';
+        bootChk.dataset.catalogClaimBootable = item.id;
+        bootLbl.append(bootChk, el('span', null, 'Mark claim bootable (os.bootable=true)'));
+        box.append(bootLbl);
+
+        const cActs = el('div', 'card-actions');
+        const subBtn = el('button', 'btn-primary', 'Create Claim');
+        subBtn.type = 'button';
+        subBtn.dataset.catalogClaimSubmit = item.id;
+        const canBtn = el('button', 'btn-secondary', 'Cancel');
+        canBtn.type = 'button';
+        canBtn.dataset.catalogDrawerClose = item.id;
+        cActs.append(subBtn, canBtn);
+        box.append(cActs);
+        card.append(box);
+      }
+
+      if (activePullItemId === item.id && isVerified) {
+        const box = el('div', 'catalog-inline-drawer');
+        const cmd = `importctl pull-oci ${item.id} --verify-pins`;
+        box.append(el('strong', null, 'Pull verified DDI via CLI or attach an existing claim'));
+        const cmdRow = el('div', 'catalog-cmd-box');
+        cmdRow.append(el('code', null, cmd));
+        const copyBtn = el('button', 'btn-secondary', 'Copy');
+        copyBtn.type = 'button';
+        copyBtn.dataset.catalogCopyCmd = cmd;
+        cmdRow.append(copyBtn);
+        box.append(cmdRow);
+        const matchingSr = (ctx?.sysroots || []).find(s => s.catalog_id === item.id);
+        if (matchingSr) {
+          const attRow = el('div', 'card-actions');
+          const attBtn = el('button', 'btn-primary', `Attach Claim (${matchingSr.org_slug}/${matchingSr.namespace_slug}/${matchingSr.slug} · RO)`);
+          attBtn.type = 'button';
+          attBtn.dataset.catalogAttachSr = matchingSr.id;
+          attRow.append(attBtn);
+          box.append(attRow);
+        }
+        card.append(box);
+      }
+
+      if (activeBootItemId === item.id && isVerified && isBootableKind) {
+        const matchingSr = (ctx?.sysroots || []).find(s => s.catalog_id === item.id);
+        const defaultRoot = matchingSr
+          ? `root=oci:sr:${matchingSr.org_slug}:${matchingSr.namespace_slug}:${matchingSr.slug} ro init=/usr/bin/init`
+          : (item.tenant && item.volume_id
+              ? `root=cowfs:remote:${item.tenant}/${item.volume_id} ro init=/usr/bin/init`
+              : `root=oci:catalog:${item.id} ro init=/usr/bin/init`);
+        const box = el('div', 'catalog-inline-drawer');
+        box.append(el('strong', null, `Add local /boot BLS entry for ${item.slug}:${item.version}`));
+        const grid = el('div', 'iam-form-grid-3');
+        const idLbl = el('label', 'field-stack');
+        idLbl.append(el('span', null, 'Entry filename'));
+        const idInp = document.createElement('input');
+        idInp.type = 'text';
+        idInp.maxLength = 128;
+        idInp.value = `os-ddi-${String(item.slug || 'img').replace(/[^a-z0-9-]/g, '')}.conf`;
+        idInp.dataset.catalogBootId = item.id;
+        idLbl.append(idInp);
+
+        const tLbl = el('label', 'field-stack');
+        tLbl.append(el('span', null, 'Title'));
+        const tInp = document.createElement('input');
+        tInp.type = 'text';
+        tInp.maxLength = 128;
+        tInp.value = `OS DDI ${item.slug} (${item.version})`;
+        tInp.dataset.catalogBootTitle = item.id;
+        tLbl.append(tInp);
+
+        const vLbl = el('label', 'field-stack');
+        vLbl.append(el('span', null, 'Version'));
+        const vInp = document.createElement('input');
+        vInp.type = 'text';
+        vInp.maxLength = 128;
+        vInp.value = item.version || '3.0.0-os';
+        vInp.dataset.catalogBootVersion = item.id;
+        vLbl.append(vInp);
+        grid.append(idLbl, tLbl, vLbl);
+        box.append(grid);
+
+        const oLbl = el('label', 'field-stack');
+        oLbl.append(el('span', null, 'Kernel options'));
+        const oInp = document.createElement('input');
+        oInp.type = 'text';
+        oInp.maxLength = 1024;
+        oInp.value = defaultRoot;
+        oInp.dataset.catalogBootOpts = item.id;
+        oLbl.append(oInp);
+        box.append(oLbl);
+
+        const dLbl = el('label', 'check-row');
+        const dChk = document.createElement('input');
+        dChk.type = 'checkbox';
+        dChk.dataset.catalogBootDefault = item.id;
+        dLbl.append(dChk, el('span', null, 'Set as default boot entry'));
+        box.append(dLbl);
+
+        const bActs = el('div', 'card-actions');
+        const saveBtn = el('button', 'btn-primary', 'Write BLS Entry');
+        saveBtn.type = 'button';
+        saveBtn.dataset.catalogBootSubmit = item.id;
+        const canBtn = el('button', 'btn-secondary', 'Cancel');
+        canBtn.type = 'button';
+        canBtn.dataset.catalogDrawerClose = item.id;
+        bActs.append(saveBtn, canBtn);
+        box.append(bActs);
+        card.append(box);
+      }
+
+      listEl.append(card);
+    }
+  }
+
+  async function handleCatalogClick(e) {
+    if (e.target.closest('[data-catalog-refresh]')) {
+      clearCatalogTransientActions();
+      void loadCatalogData();
+      return true;
+    }
+    if (e.target.closest('[data-catalog-toggle-publish]')) {
+      catalogPublishOpen = !catalogPublishOpen;
+      renderCatalogSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in), Boolean(state?.busy));
+      return true;
+    }
+    if (e.target.closest('[data-catalog-close-publish]')) {
+      catalogPublishOpen = false;
+      renderCatalogSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in), Boolean(state?.busy));
+      return true;
+    }
+    if (e.target.closest('[data-catalog-pub-reset]')) {
+      catalogTarState = null;
+      const tarInp = root.querySelector('[data-catalog-tar-input]');
+      if (tarInp) tarInp.value = '';
+      for (const sel of ['[data-catalog-pub-slug]', '[data-catalog-pub-version]', '[data-catalog-pub-digest]', '[data-catalog-pub-tenant]', '[data-catalog-pub-vol]', '[data-catalog-pub-oci]', '[data-catalog-pub-delegation]', '[data-catalog-pub-desc]']) {
+        const inp = root.querySelector(sel);
+        if (inp) inp.value = '';
+      }
+      const statusEl = root.querySelector('[data-catalog-tar-status]');
+      if (statusEl) {
+        statusEl.className = 'catalog-tar-status card-sub';
+        statusEl.textContent = 'No archive selected. Preserves ELF binaries & arbitrary files; enforces archive safety & quotas only.';
+      }
+      return true;
+    }
+    if (e.target.closest('[data-catalog-pub-submit]')) {
+      const scope = (root.querySelector('[data-catalog-pub-scope]')?.value || '').trim();
+      const kind = (root.querySelector('[data-catalog-pub-kind]')?.value || '').trim();
+      const org_slug = (root.querySelector('[data-catalog-pub-org]')?.value || '').trim();
+      const slug = (root.querySelector('[data-catalog-pub-slug]')?.value || '').trim();
+      const version = (root.querySelector('[data-catalog-pub-version]')?.value || '').trim();
+      const publisher_key_id = (root.querySelector('[data-catalog-pub-key]')?.value || '').trim();
+      const root_digest_sha384 = (root.querySelector('[data-catalog-pub-digest]')?.value || '').trim().toLowerCase();
+      const tenant = (root.querySelector('[data-catalog-pub-tenant]')?.value || '').trim() || null;
+      const volume_id = (root.querySelector('[data-catalog-pub-vol]')?.value || '').trim() || null;
+      const oci_ref = (root.querySelector('[data-catalog-pub-oci]')?.value || '').trim() || null;
+      const delegation_id = scope === 'official_public'
+        ? ((root.querySelector('[data-catalog-pub-delegation]')?.value || '').trim() || null)
+        : null;
+      const architecture = (root.querySelector('[data-catalog-pub-arch]')?.value || '').trim() || null;
+      const description = (root.querySelector('[data-catalog-pub-desc]')?.value || '').trim() || null;
+      if (catalogTarState && catalogTarState.ok === false) {
+        showToast('error', `Fix or clear rejected archive before publishing: ${catalogTarState.message}`);
+        return true;
+      }
+      if (!org_slug || !publisher_key_id || !slug || !version || !/^[a-f0-9]{96}$/.test(root_digest_sha384)) {
+        showToast('error', 'Select an org and wrapped publisher key, and enter slug, version, and 96-hex SHA-384 root digest.');
+        return true;
+      }
+      if (Boolean(tenant) !== Boolean(volume_id)) {
+        showToast('error', 'Specify both tenant and volume ID, or leave both blank.');
+        return true;
+      }
+      pendingVaultRefresh = 'catalog';
+      send({
+        t: 'publish_catalog_ddi',
+        org_slug,
+        publisher_key_id,
+        scope,
+        kind,
+        slug,
+        version,
+        root_digest_sha384,
+        tenant,
+        volume_id,
+        oci_ref,
+        delegation_id,
+        description,
+        architecture,
+        size_bytes: catalogTarState?.ok ? catalogTarState.totalBytes : null,
+      });
+      return true;
+    }
+    const scopeBtn = e.target.closest('[data-catalog-scope]');
+    if (scopeBtn) {
+      catalogScopeFilter = scopeBtn.dataset.catalogScope || '';
+      clearCatalogTransientActions();
+      renderCatalogSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in), Boolean(state?.busy));
+      void loadCatalogData();
+      return true;
+    }
+    const kindBtn = e.target.closest('[data-catalog-kind]');
+    if (kindBtn) {
+      catalogKindFilter = kindBtn.dataset.catalogKind || '';
+      clearCatalogTransientActions();
+      renderCatalogSection(state?.cloud || {}, Boolean(state?.cloud?.signed_in), Boolean(state?.busy));
+      void loadCatalogData();
+      return true;
+    }
+    if (e.target.closest('[data-catalog-drawer-close]')) {
+      clearCatalogTransientActions();
+      renderCatalogList();
+      return true;
+    }
+    const openClaim = e.target.closest('[data-catalog-open-claim]');
+    if (openClaim) {
+      const id = openClaim.dataset.catalogOpenClaim;
+      activeClaimItemId = activeClaimItemId === id ? null : id;
+      activePullItemId = null;
+      activeBootItemId = null;
+      renderCatalogList();
+      return true;
+    }
+    const openPull = e.target.closest('[data-catalog-open-pull]');
+    if (openPull) {
+      const id = openPull.dataset.catalogOpenPull;
+      activePullItemId = activePullItemId === id ? null : id;
+      activeClaimItemId = null;
+      activeBootItemId = null;
+      renderCatalogList();
+      return true;
+    }
+    const openBoot = e.target.closest('[data-catalog-open-boot]');
+    if (openBoot) {
+      const id = openBoot.dataset.catalogOpenBoot;
+      activeBootItemId = activeBootItemId === id ? null : id;
+      activeClaimItemId = null;
+      activePullItemId = null;
+      renderCatalogList();
+      return true;
+    }
+    const copyCmd = e.target.closest('[data-catalog-copy-cmd]');
+    if (copyCmd) {
+      send({ t: 'copy_text', text: copyCmd.dataset.catalogCopyCmd || '' });
+      showToast('notice', 'Copied importctl command.');
+      return true;
+    }
+    const attSr = e.target.closest('[data-catalog-attach-sr]');
+    if (attSr) {
+      const ctx = state?.cloud?.signed_in ? effectiveCloudContext(state.cloud) : null;
+      const sr = (ctx?.sysroots || []).find(s => s.id === attSr.dataset.catalogAttachSr);
+      if (!sr) return true;
+      send({
+        t: 'attach_sysroot',
+        org_slug: sr.org_slug,
+        namespace_slug: sr.namespace_slug,
+        slug: sr.slug,
+        sysroot_id: sr.id,
+        backing: sr.backing,
+        tenant: sr.tenant ?? null,
+        volume_id: sr.volume_id ?? null,
+        read_only: true,
+        claim_generation: Number(sr.claim_generation || 0),
+      });
+      return true;
+    }
+    const claimSub = e.target.closest('[data-catalog-claim-submit]');
+    if (claimSub) {
+      const itemId = claimSub.dataset.catalogClaimSubmit;
+      const esc = CSS.escape(itemId);
+      const org = (root.querySelector(`[data-catalog-claim-org="${esc}"]`)?.value || '').trim();
+      const namespace = (root.querySelector(`[data-catalog-claim-ns="${esc}"]`)?.value || '').trim();
+      const slug = (root.querySelector(`[data-catalog-claim-slug="${esc}"]`)?.value || '').trim();
+      const bootable = Boolean(root.querySelector(`[data-catalog-claim-bootable="${esc}"]`)?.checked);
+      if (!org || !namespace || !slug) {
+        showToast('error', 'Select org, namespace, and claim slug.');
+        return true;
+      }
+      const reqSeq = catalogLoadSeq;
+      const resp = await cloudApiCall('POST', `/api/cloud/catalog/${encodeURIComponent(itemId)}/claim`, {
+        org,
+        namespace,
+        slug,
+        bootable,
+      });
+      if (catalogLoadSeq !== reqSeq) return true;
+      if (resp.status >= 200 && resp.status < 300) {
+        activeClaimItemId = null;
+        showToast('notice', `Claimed image-backed volume "${org}/${namespace}/${slug}" from ${itemId}.`);
+        send({ t: 'refresh' });
+        void refreshRichContext();
+        renderCatalogList();
+      } else {
+        showToast('error', resp.body?.error || `Claim failed (HTTP ${resp.status}).`);
+      }
+      return true;
+    }
+    const bootSub = e.target.closest('[data-catalog-boot-submit]');
+    if (bootSub) {
+      const itemId = bootSub.dataset.catalogBootSubmit;
+      const esc = CSS.escape(itemId);
+      const entry_id = (root.querySelector(`[data-catalog-boot-id="${esc}"]`)?.value || '').trim();
+      const title = (root.querySelector(`[data-catalog-boot-title="${esc}"]`)?.value || '').trim();
+      const version = (root.querySelector(`[data-catalog-boot-version="${esc}"]`)?.value || '').trim() || '3.0.0-os';
+      const options = (root.querySelector(`[data-catalog-boot-opts="${esc}"]`)?.value || '').trim();
+      const set_default = Boolean(root.querySelector(`[data-catalog-boot-default="${esc}"]`)?.checked);
+      if (!entry_id || !title || !options) {
+        showToast('error', 'Enter entry filename, title, and kernel options.');
+        return true;
+      }
+      activeBootItemId = null;
+      send({ t: 'add_boot_entry', entry_id, title, version, options, set_default });
+      renderCatalogList();
+      return true;
+    }
+    if (e.target.closest('[data-catalog-pin-cancel]')) {
+      pendingPinConfirm = null;
+      renderCatalogList();
+      return true;
+    }
+    const pinBtn = e.target.closest('[data-catalog-pin-key]');
+    if (pinBtn) {
+      const itemId = pinBtn.dataset.catalogPinKey;
+      const item = catalogItems.find(it => it.id === itemId);
+      if (!item) return true;
+      const reqSeq = catalogLoadSeq;
+      if (pendingPinConfirm?.itemId === itemId) {
+        const p = pendingPinConfirm;
+        pendingPinConfirm = null;
+        const resp = await cloudApiCall('POST', '/api/cloud/trust/publisher-pins', {
+          scope_org: p.scopeOrg,
+          subject_org_id: p.subjectOrgId,
+          publisher_key_id: p.publisherKeyId,
+          label: p.label,
+          ml_dsa_87_pk_b64: p.ml_dsa_87_pk_b64,
+          slh_dsa_sha2_256s_pk_b64: p.slh_dsa_sha2_256s_pk_b64,
+          dsa_kid_hex: p.dsa_kid_hex,
+          slh_kid_hex: p.slh_kid_hex,
+        });
+        if (catalogLoadSeq !== reqSeq) return true;
+        if (resp.status >= 200 && resp.status < 300) {
+          showToast('notice', `Pinned publisher key "${p.publisherKeyId}" independently; re-verifying dual signatures.`);
+          void loadCatalogData();
+        } else {
+          showToast('error', resp.body?.error || `Failed to pin publisher key (HTTP ${resp.status}).`);
+          renderCatalogList();
+        }
+        return true;
+      }
+      const orgSlug = String(item.publisher_org_id || '').startsWith('org:')
+        ? String(item.publisher_org_id).slice(4)
+        : '';
+      if (!orgSlug) {
+        showToast('error', 'Cannot resolve owning org slug to inspect publisher key.');
+        return true;
+      }
+      const kResp = await cloudApiCall('GET', `/api/cloud/orgs/${encodeURIComponent(orgSlug)}/publisher-keys`);
+      if (catalogLoadSeq !== reqSeq) return true;
+      const keys = kResp.status >= 200 && kResp.status < 300 && Array.isArray(kResp.body?.publisher_keys)
+        ? kResp.body.publisher_keys
+        : [];
+      const found = keys.find(k => k?.id === item.publisher_key_id && k.status === 'active' && !k.revoked_at);
+      if (!found) {
+        showToast('error', `Could not load active publisher key "${item.publisher_key_id}" from ${orgSlug}. Pin manually in Cloud IAM.`);
+        return true;
+      }
+      pendingPinConfirm = {
+        itemId,
+        scopeOrg: orgSlug,
+        subjectOrgId: found.owner_id || item.publisher_org_id,
+        publisherKeyId: found.id,
+        label: found.slug || found.id,
+        ml_dsa_87_pk_b64: found.ml_dsa_87_pk_b64,
+        slh_dsa_sha2_256s_pk_b64: found.slh_dsa_sha2_256s_pk_b64,
+        dsa_kid_hex: found.dsa_kid_hex,
+        slh_kid_hex: found.slh_kid_hex,
+      };
+      renderCatalogList();
+      return true;
+    }
+    const revBtn = e.target.closest('[data-catalog-revoke]');
+    if (revBtn) {
+      const itemId = revBtn.dataset.catalogRevoke;
+      if (pendingRevokeCatalogId !== itemId) {
+        pendingRevokeCatalogId = itemId;
+        renderCatalogList();
+        return true;
+      }
+      pendingRevokeCatalogId = null;
+      const reqSeq = catalogLoadSeq;
+      const resp = await cloudApiCall('DELETE', `/api/cloud/catalog/${encodeURIComponent(itemId)}`);
+      if (catalogLoadSeq !== reqSeq) return true;
+      if (resp.status >= 200 && resp.status < 300) {
+        showToast('notice', `Revoked catalog DDI "${itemId}".`);
+        void loadCatalogData();
+      } else {
+        showToast('error', resp.body?.error || `Revoke failed (HTTP ${resp.status}).`);
+        renderCatalogList();
+      }
+      return true;
+    }
+    return false;
   }
 
   function renderIamSection(cloud, signedIn) {
@@ -2591,6 +3828,9 @@
         } else if (sr.backing === 'cloudfs') {
           metaChips.append(el('span', claimGen > 0 ? 'chip chip-gen' : 'chip chip-warn', claimGen > 0 ? `gen #${claimGen}` : 'gen unavailable'));
           metaChips.append(el('span', 'chip chip-warn', 'Non-ZK server-mediated concurrent RWX'));
+        } else if (sr.backing === 'oci') {
+          const pub = sr.storage_class === 'os-cowfs-ddi-public' || sr.zk_encrypted === false;
+          metaChips.append(el('span', 'chip chip-ok', pub ? 'os-cowfs DDI · Official Public · RO' : 'os-cowfs DDI · ZK Encrypted · RO'));
         } else {
           metaChips.append(el('span', 'chip', `engine: ${sr.backing}`));
         }
@@ -2598,6 +3838,8 @@
         const mp = `/mnt/sysroots/${sr.org_slug}/${sr.namespace_slug}/${sr.slug}`;
         metaChips.append(el('span', 'chip', `attach: ${mp}`));
         if (sr.volume_id) metaChips.append(el('span', 'chip', `volume: ${sr.volume_id}`));
+        if (sr.catalog_id) metaChips.append(el('span', 'chip chip-ok', `catalog: ${sr.catalog_id}`));
+        if (sr.expected_root_sha384) metaChips.append(el('span', 'chip', `sha384: ${String(sr.expected_root_sha384).slice(0, 16)}…`));
         if (sr.image_ref) metaChips.append(el('span', 'chip', `image: ${sr.image_ref}`));
         if (sr.labels && typeof sr.labels === 'object') {
           for (const [k, v] of Object.entries(sr.labels)) {
@@ -2630,10 +3872,10 @@
     const selectedIsOci = sel?.sr?.backing === 'oci';
     const selectedCloudfsMissingGen = sel?.sr?.backing === 'cloudfs' && !(Number(sel.sr.claim_generation) >= 1);
     if (attachBtn) {
-      attachBtn.disabled = busy || !sel?.sr || selectedIsOci || selectedCloudfsMissingGen;
+      attachBtn.disabled = busy || !sel?.sr || selectedCloudfsMissingGen;
     }
     if (forkToggleBtn) {
-      forkToggleBtn.hidden = !sel?.sr || !canWrite || sel.sr.backing !== 'cowfs';
+      forkToggleBtn.hidden = !sel?.sr || !canWrite || (sel.sr.backing !== 'cowfs' && sel.sr.backing !== 'oci');
       forkToggleBtn.disabled = busy || !sel?.sr;
     }
     if (deleteBtn) {
@@ -2660,10 +3902,13 @@
     const createForm = root.querySelector('[data-sr-create-form]');
     if (createForm) createForm.hidden = !showCreateForm;
     const forkForm = root.querySelector('[data-sr-fork-form]');
-    if (forkForm) forkForm.hidden = !showForkForm || !sel?.sr || sel.sr.backing !== 'cowfs';
+    if (forkForm) forkForm.hidden = !showForkForm || !sel?.sr || (sel.sr.backing !== 'cowfs' && sel.sr.backing !== 'oci');
     const backingSel = root.querySelector('#cloud-sr-new-backing');
     const cfsWarn = root.querySelector('[data-sr-cloudfs-warn]');
     if (cfsWarn && backingSel) cfsWarn.hidden = backingSel.value !== 'cloudfs';
+    const imgWrap = root.querySelector('[data-sr-image-wrap]');
+    if (imgWrap && backingSel) imgWrap.hidden = backingSel.value !== 'oci';
+    populateSrCatalogSelect();
 
     const bgRow = root.querySelector('[data-break-glass-row]');
     if (bgRow) {
@@ -2784,6 +4029,10 @@
         send({ t: 'refresh' });
         if (state?.cloud?.signed_in) void refreshRichContext();
       }
+      else if (action === 'go-accounts') {
+        localSection = null;
+        send({ t: 'select_section', section: 'accounts' });
+      }
       else if (action === 'switch-user') send({ t: 'switch_local_user' });
       else if (action === 'open-mounts') send({ t: 'open_mounts', tab: 'mounted' });
       return;
@@ -2812,6 +4061,7 @@
       showForkForm = false;
       pendingDeleteClaimId = null;
       resetIamSessionState();
+      resetCatalogSessionState();
       clearTransientInviteSecret();
       richContext = null;
       richContextKey = null;
@@ -2845,11 +4095,15 @@
       const slugInput = root.querySelector('#cloud-sr-new-slug');
       const backingSel = root.querySelector('#cloud-sr-new-backing');
       const imgInput = root.querySelector('#cloud-sr-new-image');
+      const catSel = root.querySelector('[data-sr-catalog-select]');
+      const catManual = root.querySelector('[data-sr-catalog-manual]');
       const bootableChk = root.querySelector('#cloud-sr-new-bootable');
       const slug = (slugInput?.value || '').trim();
       const backing = backingSel?.value || 'cowfs';
-      if (backing === 'oci') {
-        showToast('error', 'Image-backed (oci) claims are coming in Phase 3 after dual-signature verification.');
+      const catalogId = ((catManual?.value || '').trim() || (catSel?.value || '').trim()) || null;
+      const imageRef = (imgInput?.value || '').trim() || null;
+      if (backing === 'oci' && !catalogId && !imageRef) {
+        showToast('error', 'Select a verified catalog_id or enter an image_ref for an image-backed (oci) claim.');
         return;
       }
       const bootable = Boolean(bootableChk?.checked);
@@ -2858,6 +4112,8 @@
       showCreateForm = false;
       if (slugInput) slugInput.value = '';
       if (imgInput) imgInput.value = '';
+      if (catSel) catSel.value = '';
+      if (catManual) catManual.value = '';
       if (bootableChk) bootableChk.checked = false;
       send({
         t: 'create_sysroot',
@@ -2865,6 +4121,8 @@
         namespace_slug: sel.ns.slug,
         slug,
         backing,
+        ...(backing === 'oci' && catalogId ? { catalog_id: catalogId } : {}),
+        ...(backing === 'oci' && imageRef ? { image_ref: imageRef } : {}),
         bootable,
       });
       return;
@@ -2872,16 +4130,12 @@
     if (e.target.closest('[data-sr-attach]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
-      if (sel.sr.backing === 'oci') {
-        showToast('error', 'OCI image-backed sysroots are deferred to Phase 3 (dual-signature verification required).');
-        return;
-      }
       const claimGen = Number(sel.sr.claim_generation || 0);
       if (sel.sr.backing === 'cloudfs' && (!Number.isInteger(claimGen) || claimGen < 1)) {
         showToast('error', 'CloudFS claim generation is unavailable; refresh claims before attaching.');
         return;
       }
-      const ro = Boolean(root.querySelector('[data-sr-ro]')?.checked);
+      const ro = sel.sr.backing === 'oci' ? true : Boolean(root.querySelector('[data-sr-ro]')?.checked);
       send({
         t: 'attach_sysroot',
         org_slug: sel.sr.org_slug,
@@ -2900,7 +4154,7 @@
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
       if (sel.sr.backing === 'oci') {
-        showToast('error', 'OCI image-backed sysroots are deferred to Phase 3 (dual-signature verification required).');
+        showToast('error', 'Cannot run os-strap on an immutable OCI sysroot.');
         return;
       }
       const claimGen = Number(sel.sr.claim_generation || 0);
@@ -2985,6 +4239,37 @@
     if (e.target.closest('[data-boot-timeout-apply]')) {
       const val = root.querySelector('[data-boot-timeout-select]')?.value || '0';
       send({ t: 'set_boot_timeout', timeout: val });
+      return;
+    }
+    if (e.target.closest('[data-boot-toggle-add]')) {
+      showBootAddForm = !showBootAddForm;
+      renderBootSection(state?.boot || {}, Boolean(state?.busy));
+      return;
+    }
+    if (e.target.closest('[data-boot-add-cancel]')) {
+      showBootAddForm = false;
+      renderBootSection(state?.boot || {}, Boolean(state?.busy));
+      return;
+    }
+    if (e.target.closest('[data-boot-add-submit]')) {
+      const entryId = (root.querySelector('[data-boot-add-id]')?.value || '').trim();
+      const title = (root.querySelector('[data-boot-add-title]')?.value || '').trim();
+      const version = (root.querySelector('[data-boot-add-version]')?.value || '').trim() || '3.0.0-os';
+      const options = (root.querySelector('[data-boot-add-options]')?.value || '').trim();
+      const setDefault = Boolean(root.querySelector('[data-boot-add-default]')?.checked);
+      if (!entryId || !title || !options) {
+        showToast('error', 'Enter BLS entry filename, title, and kernel options (including root=...).');
+        return;
+      }
+      showBootAddForm = false;
+      send({
+        t: 'add_boot_entry',
+        entry_id: entryId,
+        title,
+        version,
+        options,
+        set_default: setDefault,
+      });
       return;
     }
     if (e.target.closest('[data-vault-enroll-btn]')) {
@@ -3162,6 +4447,31 @@
       if (wrap) wrap.hidden = e.target.value !== 'oci';
       const warn = root.querySelector('[data-sr-cloudfs-warn]');
       if (warn) warn.hidden = e.target.value !== 'cloudfs';
+      if (e.target.value === 'oci' && state?.cloud?.signed_in && !catalogLoaded && !catalogLoading) {
+        void loadCatalogData();
+      }
+    } else if (e.target.matches('[data-sr-catalog-select]')) {
+      const manual = root.querySelector('[data-sr-catalog-manual]');
+      if (manual && e.target.value) manual.value = e.target.value;
+    } else if (e.target.matches('[data-catalog-org-filter]')) {
+      catalogOrgFilter = e.target.value || '';
+      clearCatalogTransientActions();
+      void loadCatalogData();
+    } else if (e.target.matches('[data-catalog-include-revoked]')) {
+      catalogIncludeRevoked = Boolean(e.target.checked);
+      clearCatalogTransientActions();
+      void loadCatalogData();
+    } else if (e.target.matches('[data-catalog-pub-scope]')) {
+      syncCatalogPublishScopeFields();
+    } else if (e.target.matches('[data-catalog-pub-org]')) {
+      const orgSlug = e.target.value || '';
+      if (orgSlug) void loadCatalogPublisherKeys(orgSlug);
+    } else if (e.target.matches('[data-catalog-tar-input]')) {
+      const file = e.target.files?.[0] || null;
+      void handleCatalogTarSelected(file);
+    } else if (e.target.matches('[data-catalog-claim-org]')) {
+      const itemId = e.target.dataset.catalogClaimOrg || '';
+      syncCatalogClaimNamespaces(itemId, e.target.value || '');
     } else if (e.target.matches('[data-iam-dek-vol-select]')) {
       const opt = e.target.selectedOptions?.[0];
       const vol = e.target.value || '';
@@ -3234,6 +4544,9 @@
   });
 
   root.addEventListener('click', async e => {
+    if (await handleCatalogClick(e)) {
+      return;
+    }
     if (e.target.closest('[data-sr-fork-btn]') && state?.cloud?.context) {
       const sel = getSelectedSysrootRecord(effectiveCloudContext(state.cloud));
       if (!sel?.sr) return;
@@ -4146,6 +5459,7 @@
         pendingDeleteOrgSlug = null;
         pendingRevokePkId = null;
         resetIamSessionState();
+        resetCatalogSessionState();
         clearTransientInviteSecret();
         richContext = null;
         richContextKey = null;
@@ -4157,6 +5471,7 @@
           pendingDeleteOrgSlug = null;
           pendingRevokePkId = null;
           resetIamSessionState();
+          resetCatalogSessionState();
           clearTransientInviteSecret();
           richContext = null;
           richContextKey = null;
@@ -4175,6 +5490,13 @@
           if (!msg.error) {
             if (which === 'pubkeys' && iamOrgSlug) void loadIamOrgData(iamOrgSlug);
             else if (which === 'dek' && dekState.volumeId) void loadDekRequests(dekState.volumeId, dekState.tenant);
+            else if (which === 'catalog') {
+              catalogPublishOpen = false;
+              catalogTarState = null;
+              const tarInp = root.querySelector('[data-catalog-tar-input]');
+              if (tarInp) tarInp.value = '';
+              void loadCatalogData();
+            }
           }
         }
       }

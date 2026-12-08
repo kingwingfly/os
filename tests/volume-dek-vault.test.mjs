@@ -2558,3 +2558,274 @@ test('Wave E vault-host.js DekWrapV2: real WASM wrap/unwrap, fail-closed checks,
 
   dek1.fill(0);
 });
+
+test('Phase 3 (#134) vault_sign_publisher_dual: real pqc-auth + pqc-verify dual-sig transcript parity, bound grants, lock-epoch race, zeroization', async t => {
+  const realAuth = await loadRealPqcAuth();
+  const [verifyWasmBytes, realVerify] = await Promise.all([
+    readFile(join(DIST_DIR, 'pqc_verify_bg.wasm')),
+    import(pathToFileURL(join(DIST_DIR, 'pqc-verify.js')).href),
+  ]);
+  await realVerify.default({ module_or_path: verifyWasmBytes });
+
+  const { buildCatalogDdiV4Transcript, CATALOG_DDI_V4_DOMAIN } = await import('../web/kernel/vault-host.js');
+
+  // Generate an authoritative wrapped publisher key via real WASM + capture an offline dual-sig
+  // pair for environments where dist/pqc_auth_bg.wasm predates rebuilding `wasm_sign_wrapped_publisher_dual`.
+  const hasNativeWrappedSign = typeof realAuth.wasm_sign_wrapped_publisher_dual === 'function';
+  const offlineKey = JSON.parse(realAuth.wasm_generate_publisher_key_offline());
+  const offlineBundle = new Uint8Array(Buffer.from(offlineKey.offline_bundle_b64, 'base64url'));
+
+  let storedKeyRecord = null;
+  let capturedPublish = null;
+  const seenHeaders = [];
+  let lockDuringMint = false;
+  let releaseMint = null;
+  let mintReachedResolve = null;
+
+  const mockWasm = hasNativeWrappedSign
+    ? realAuth
+    : {
+        ...realAuth,
+        wasm_sign_wrapped_publisher_dual: (
+          wrapJson,
+          expectedPkId,
+          expectedOwnerId,
+          expectedKeyVersion,
+          kemSeed,
+          recipientEk,
+          expectedGranterVk,
+          transcript,
+          domain,
+        ) => {
+          // Verify the wrap's ML-DSA-87 signature with real WASM, then produce real dual
+          // ML-DSA-87 + SLH-DSA-SHA2-256s signatures via real `wasm_sign_publisher_dual`!
+          assert.equal(realAuth.wasm_verify_publisher_key_wrap(wrapJson, expectedGranterVk), true);
+          const wrap = JSON.parse(wrapJson);
+          assert.equal(wrap.publisher_key_id, expectedPkId);
+          assert.equal(wrap.owner_id, expectedOwnerId);
+          assert.equal(wrap.key_version, expectedKeyVersion);
+          assert.equal(kemSeed.byteLength, 64);
+          assert.equal(recipientEk.byteLength, 1568);
+          return realAuth.wasm_sign_publisher_dual(offlineBundle.slice(), transcript, domain);
+        },
+      };
+
+  let alicePub = null;
+  const host = createVaultHost({
+    distDir: DIST_DIR,
+    wasmModule: mockWasm,
+    cryptoApi,
+    requirePortalGrant: true,
+    origin: 'https://vault.test',
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 }),
+    getCloudAuthHeaders: async ({ expectedUid }) => {
+      if (lockDuringMint) {
+        mintReachedResolve?.();
+        await new Promise(r => { releaseMint = r; });
+      }
+      return {
+        headers: {
+          'X-Process-Token': 'pt-catalog-1',
+          'X-OS-Instance': 'inst-catalog-1',
+          'X-OS-Expected-Uid': String(expectedUid ?? 1000),
+        },
+      };
+    },
+    fetchFn: async (url, init = {}) => {
+      assert.equal(init.redirect, 'error', 'vault_sign_publisher_dual MUST enforce redirect: error');
+      const u = new URL(url, 'https://vault.test');
+      seenHeaders.push({ method: init.method, path: u.pathname, headers: init.headers });
+      if (init.method === 'GET' && u.pathname === '/api/cloud/orgs/acme/publisher-keys') {
+        const aliceVolId = host.getPublicVolumeIdentity();
+        const aliceDsaKid = realVerify.key_id_hex(
+          'ml-dsa-87',
+          new Uint8Array(Buffer.from(alicePub.ml_dsa_87_pk_b64, 'base64url')),
+        );
+        const ownerEntry = {
+          uid: 1000,
+          username: 'alice',
+          kem_kid_hex: aliceVolId.recipient_kid_hex,
+          kem_pk_b64: alicePub.ml_kem_1024_pk_b64,
+          dsa_kid_hex: aliceDsaKid,
+          ml_dsa_87_pk_b64: alicePub.ml_dsa_87_pk_b64,
+        };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            publisher_keys: storedKeyRecord ? [storedKeyRecord] : [],
+            owners: [ownerEntry],
+            granters: [ownerEntry],
+          }),
+        };
+      }
+      if (init.method === 'POST' && u.pathname === '/api/cloud/orgs/acme/publisher-keys') {
+        const body = JSON.parse(init.body);
+        const recId = body.publisher_key_id ?? body.id;
+        const recOwner = body.owner_id ?? 'org:acme';
+        storedKeyRecord = {
+          id: recId,
+          owner_id: recOwner,
+          slug: body.slug,
+          custody_mode: 'wrapped',
+          status: 'active',
+          key_version: 1,
+          rotation_required: false,
+          revoked_at: null,
+          ml_dsa_87_pk_b64: hasNativeWrappedSign ? body.ml_dsa_87_pk_b64 : offlineKey.ml_dsa_87_pk_b64,
+          dsa_kid_hex: hasNativeWrappedSign ? body.dsa_kid_hex : offlineKey.dsa_kid_hex,
+          slh_dsa_sha2_256s_pk_b64: hasNativeWrappedSign ? body.slh_dsa_sha2_256s_pk_b64 : offlineKey.slh_dsa_sha2_256s_pk_b64,
+          slh_kid_hex: hasNativeWrappedSign ? body.slh_kid_hex : offlineKey.slh_kid_hex,
+          my_wrap: body.wraps[0],
+        };
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            publisher_key: {
+              id: recId,
+              owner_id: recOwner,
+              slug: body.slug,
+              custody_mode: 'wrapped',
+              status: 'active',
+              key_version: 1,
+              dsa_kid_hex: body.dsa_kid_hex,
+              slh_kid_hex: body.slh_kid_hex,
+              ml_dsa_87_pk_b64: body.ml_dsa_87_pk_b64,
+              slh_dsa_sha2_256s_pk_b64: body.slh_dsa_sha2_256s_pk_b64,
+            },
+          }),
+        };
+      }
+      if (init.method === 'POST' && u.pathname === '/api/cloud/catalog') {
+        capturedPublish = JSON.parse(init.body);
+        const mSha = Buffer.from(await cryptoApi.subtle.digest('SHA-384', Buffer.from(capturedPublish.manifest_json, 'utf8'))).toString('hex');
+        return {
+          ok: true,
+          status: 201,
+          json: async () => ({
+            item: {
+              id: `ddi:acme:${capturedPublish.slug}:${capturedPublish.version}`,
+              slug: capturedPublish.slug,
+              version: capturedPublish.version,
+              kind: capturedPublish.kind,
+              scope: capturedPublish.scope,
+              publisher: capturedPublish.publisher,
+              publisher_org_id: 'org:acme',
+              publisher_key_id: capturedPublish.publisher_key_id,
+              key_epoch: capturedPublish.key_epoch,
+              root_digest_sha384: capturedPublish.root_digest_sha384,
+              manifest_sha384: mSha,
+              encryption_mode: 'encrypted',
+              tenant: capturedPublish.tenant ?? null,
+              volume_id: capturedPublish.volume_id ?? null,
+              oci_ref: capturedPublish.oci_ref ?? null,
+              delegation_id: null,
+              created_at: 1760000000,
+              revoked: false,
+            },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: 'not found' }) };
+    },
+  });
+  t.after(() => {
+    offlineBundle.fill(0);
+    host.close();
+  });
+
+  const enrolled = await enrollAndUnlock(host, 'u-alice-cat', 'CorrectHorseBatteryStaple#3');
+  alicePub = enrolled.pub;
+
+  // Step 1: Create wrapped publisher key inside vault host using a single-use bound grant.
+  const genTok = host.issuePortalVaultGrant(
+    { action: 'generate_publisher_key', org_slug: 'acme', label: 'release', custody_mode: 'wrapped' },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 5 },
+  );
+  const genRes = await host.handleRpc(
+    'vault_generate_publisher_key',
+    { orgSlug: 'acme', custodyMode: 'wrapped' },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 5, portalGrantToken: genTok },
+  );
+  const pkId = genRes.publisher_key.id;
+
+  const rootDigest = 'c'.repeat(96);
+  const pubAction = {
+    action: 'publish_catalog_ddi',
+    org_slug: 'acme',
+    publisher_key_id: pkId,
+    scope: 'org',
+    kind: 'rootfs',
+    slug: 'worker-base',
+    version: '3.1.0',
+    root_digest_sha384: rootDigest,
+    tenant: 'org-acme',
+    volume_id: 'vol-77',
+    oci_ref: 'oci://reg.local/acme/worker-base:3.1.0',
+    description: 'Linux-faithful DDI with ELF sysroot',
+    architecture: 'wasm32',
+    size_bytes: 8192,
+  };
+
+  // Step 2: rotation_required blocks signing with 409 ESTALE before POST.
+  storedKeyRecord.rotation_required = true;
+  const rotTok = host.issuePortalVaultGrant(pubAction, { pid: 42, expectedUid: 1000, cloudSessionGen: 5 });
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', {}, { pid: 42, expectedUid: 1000, cloudSessionGen: 5, portalGrantToken: rotTok }),
+    err => err?.code === 'publisher_key_rotation_required' && err?.status === 409,
+  );
+  storedKeyRecord.rotation_required = false;
+
+  // Step 3: Successful dual-sign & POST /api/cloud/catalog inside vault-host.js!
+  const pubTok = host.issuePortalVaultGrant(pubAction, { pid: 42, expectedUid: 1000, cloudSessionGen: 5 });
+  const pubRes = await host.handleRpc(
+    'vault_sign_publisher_dual',
+    { orgSlug: 'acme', publisherKeyId: pkId, scope: 'org', kind: 'rootfs', slug: 'worker-base', version: '3.1.0', rootDigestSha384: rootDigest },
+    { pid: 42, expectedUid: 1000, cloudSessionGen: 5, portalGrantToken: pubTok },
+  );
+  assert.equal(pubRes.workerAck, true);
+  assert.equal(pubRes.committed, true);
+  assert.equal(pubRes.item.id, 'ddi:acme:worker-base:3.1.0');
+  assert.equal(pubRes.item.encryption_mode, 'encrypted');
+  assert.equal(pubRes.my_wrap, undefined, 'must NEVER leak my_wrap');
+  assert.equal(pubRes.offline_bundle_b64, undefined, 'must NEVER leak private seeds');
+
+  // Verify scoped headers were attached on POST /api/cloud/catalog.
+  const postReq = seenHeaders.find(h => h.method === 'POST' && h.path === '/api/cloud/catalog');
+  assert.equal(postReq.headers['X-Process-Token'], 'pt-catalog-1');
+  assert.equal(postReq.headers['X-OS-Instance'], 'inst-catalog-1');
+  assert.equal(postReq.headers['X-OS-Expected-Uid'], '1000');
+
+  // Step 4: Cryptographically verify BOTH ML-DSA-87 (4627B) and SLH-DSA-SHA2-256s (29792B)
+  // over the exact 11-field catalog_ddi_v4_transcript using REAL dist/pqc_verify_bg.wasm!
+  const manifest = JSON.parse(capturedPublish.manifest_json);
+  assert.equal(manifest.schema_version, 4);
+  assert.equal(manifest.publisher, 'org:acme');
+  assert.equal(manifest.encryption_mode, 'encrypted');
+  assert.equal(manifest.key_epoch, 1);
+  const mShaRaw = new Uint8Array(await cryptoApi.subtle.digest('SHA-384', Buffer.from(capturedPublish.manifest_json, 'utf8')));
+  const transcript = buildCatalogDdiV4Transcript(manifest, mShaRaw);
+  const mlPk = new Uint8Array(Buffer.from(storedKeyRecord.ml_dsa_87_pk_b64, 'base64url'));
+  const slhPk = new Uint8Array(Buffer.from(storedKeyRecord.slh_dsa_sha2_256s_pk_b64, 'base64url'));
+  const mlSig = new Uint8Array(Buffer.from(capturedPublish.mldsa_sig_b64, 'base64url'));
+  const slhSig = new Uint8Array(Buffer.from(capturedPublish.slh_sig_b64, 'base64url'));
+  assert.equal(mlSig.byteLength, 4627);
+  assert.equal(slhSig.byteLength, 29792);
+  assert.equal(realVerify.verify_ml_dsa_87(CATALOG_DDI_V4_DOMAIN, transcript, mlPk, mlSig), true);
+  assert.equal(realVerify.verify_slh_dsa_sha2_256s(CATALOG_DDI_V4_DOMAIN, transcript, slhPk, slhSig), true);
+  assert.equal(realVerify.verify_ml_dsa_87('os.release.v4', transcript, mlPk, mlSig), false);
+
+  // Step 5: Mid-mint lockEpoch race aborts with vault_locked before any network call!
+  const beforeFetches = seenHeaders.length;
+  lockDuringMint = true;
+  const reached = new Promise(r => { mintReachedResolve = r; });
+  const raceTok = host.issuePortalVaultGrant(pubAction, { pid: 42, expectedUid: 1000, cloudSessionGen: 5 });
+  const racePromise = host.handleRpc('vault_sign_publisher_dual', {}, { pid: 42, expectedUid: 1000, cloudSessionGen: 5, portalGrantToken: raceTok });
+  await reached;
+  host.zeroizeCustody({ bumpLockEpoch: true });
+  releaseMint();
+  await assert.rejects(() => racePromise, err => err?.code === 'vault_locked' && err?.errno === 'EACCES');
+  assert.equal(seenHeaders.length, beforeFetches, 'mid-mint vault lock must abort before GET/POST');
+  assert.equal(host._debugActiveTransientBufferCountForTests(), 0, 'all transient buffers zeroized');
+});

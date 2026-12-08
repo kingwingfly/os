@@ -1370,8 +1370,16 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
   assert.ok(!settingsHtml.includes('org:default'), 'Settings HTML must not hardcode org:default');
   // cloud_fs remains unchecked by default.
   assert.match(settingsHtml, /<input type="checkbox" name="cloud_fs">/);
-  // OCI disabled with Phase 3 dual-signature verification label.
-  assert.match(settingsHtml, /<option value="oci" disabled>[^<]*coming in Phase 3 after dual-signature verification/i);
+  // Phase 3 (#134): OCI image-backed DDI option is unlocked with dual-signature verification label.
+  assert.match(settingsHtml, /<option value="oci">[^<]*Image-backed DDI[^<]*Dual-Sig Verified/i);
+  assert.ok(!/<option value="oci" disabled>/i.test(settingsHtml), 'Phase 3 must unlock oci backing option');
+  assert.ok(settingsHtml.includes('id="settings-tab-catalog"'), 'missing #settings-tab-catalog');
+  assert.ok(settingsHtml.includes('id="settings-pane-catalog"'), 'missing #settings-pane-catalog');
+  assert.match(settingsHtml, /3rd-party public community images are disabled/i);
+  assert.match(settingsHtml, /Preserves ELF binaries &amp; arbitrary files; enforces archive safety &amp; quotas only/i);
+  assert.ok(settingsJs.includes('let catalogLoadSeq = 0;'), 'missing monotonic catalogLoadSeq');
+  assert.ok(settingsJs.includes('resetCatalogSessionState()'), 'missing resetCatalogSessionState()');
+  assert.ok(!/\binnerHTML\b|\bouterHTML\b|window\.confirm\(/.test(settingsJs), 'Settings JS must never use innerHTML or window.confirm');
   // All existing + new IAM subtabs present.
   for (const tab of ['members', 'invites', 'pubkeys', 'dek', 'policies', 'sa', 'audit']) {
     assert.ok(settingsHtml.includes(`data-iam-tab="${tab}"`), `missing IAM tab ${tab}`);
@@ -1389,7 +1397,7 @@ test('Phase 2 (#133): AccountPortal CloudApi allowlist, vault actions, #987 nits
   assert.ok(mountsJs.includes('gen #${'));
 
   // Rust portal contract matches wire tags.
-  for (const variant of ['CloudApi {', 'CloudSudo {', 'GeneratePublisherKey {', 'RewrapPublisherKey {', 'ApproveDekRequest {', 'RotateVolumeDek {', 'CloudApiResult {']) {
+  for (const variant of ['CloudApi {', 'CloudSudo {', 'GeneratePublisherKey {', 'RewrapPublisherKey {', 'PublishCatalogDdi {', 'VerifyCatalog {', 'ApproveDekRequest {', 'RotateVolumeDek {', 'CloudApiResult {']) {
     assert.ok(portalRs.includes(variant), `missing portal.rs variant ${variant}`);
   }
 });
@@ -1810,6 +1818,14 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
       false,
       'R7 H3: omitted expectedSessionGen must still require live binding.cloudAccess',
     );
+    assert.equal(
+      livePortalCloudAccess(
+        { kind: 'account', surface: 1, action: { action: 'cloud_sign_out' }, cloudSessionGen: 7, selfSignOutGen: null },
+        { requireSameSessionGen: true, expectedSessionGen: 7 },
+      ),
+      false,
+      'R8 L1: unstamped portal (selfSignOutGen: null) must be rejected when binding.cloudAccess is false',
+    );
     bindingCloudAccess = true;
     assert.equal(
       livePortalCloudAccess({ ...signOutPortal, cloudSessionGen: 7 }, { requireSameSessionGen: true }),
@@ -1826,4 +1842,220 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
     if (origNav === undefined) delete globalThis.navigator;
     else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: origNav });
   }
+});
+
+test('Phase 3 (#134): PublishCatalogDdi portalVaultGrants binding/swap/replay rejection & Stage 1 crypttab zeroization', async t => {
+  const {
+    createVaultHost,
+    createStage1CrypttabBroker,
+    PORTAL_BOUND_VAULT_RPCS,
+  } = await import('../web/kernel/vault-host.js');
+  const { webcrypto } = await import('node:crypto');
+
+  assert.ok(PORTAL_BOUND_VAULT_RPCS.has('vault_sign_publisher_dual'));
+
+  const host = createVaultHost({
+    cryptoApi: webcrypto,
+    requirePortalGrant: true,
+    getKernelCloudIdentity: () => ({ signed_in: true, cloud_user: 'alice', cloud_uid: 1000 }),
+  });
+  t.after(() => host.close());
+
+  const digestA = 'a'.repeat(96);
+  const digestB = 'b'.repeat(96);
+  const baseAction = {
+    action: 'publish_catalog_ddi',
+    org_slug: 'acme',
+    publisher_key_id: 'pk:acme:main',
+    scope: 'org',
+    kind: 'rootfs',
+    slug: 'app-base',
+    version: '1.0.0',
+    root_digest_sha384: digestA,
+    tenant: 'org-acme',
+    volume_id: 'vol-42',
+    oci_ref: 'oci://reg.local/acme/app-base:1.0.0',
+  };
+  const baseRpcArgs = {
+    orgSlug: 'acme',
+    publisherKeyId: 'pk:acme:main',
+    scope: 'org',
+    kind: 'rootfs',
+    slug: 'app-base',
+    version: '1.0.0',
+    rootDigestSha384: digestA,
+    tenant: 'org-acme',
+    volumeId: 'vol-42',
+    ociRef: 'oci://reg.local/acme/app-base:1.0.0',
+  };
+
+  // Reject 3rd-party public scope and non-official delegation_id at grant issuance.
+  assert.throws(
+    () => host.issuePortalVaultGrant({ ...baseAction, scope: 'public' }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.code === 'forbidden_scope' && err?.status === 403,
+  );
+  assert.throws(
+    () => host.issuePortalVaultGrant({ ...baseAction, delegation_id: 'del-1' }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.errno === 'EACCES',
+  );
+  assert.throws(
+    () => host.issuePortalVaultGrant({ ...baseAction, volume_id: null }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.errno === 'EINVAL',
+  );
+
+  // Missing grant token fails closed.
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', baseRpcArgs, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 }),
+    err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+  );
+
+  // Field-swap on every single canonical field must fail closed AND consume the single-use grant!
+  for (const [field, badVal] of [
+    ['orgSlug', 'evil-org'],
+    ['publisherKeyId', 'pk:acme:other'],
+    ['scope', 'private'],
+    ['kind', 'boot'],
+    ['slug', 'other-slug'],
+    ['version', '2.0.0'],
+    ['rootDigestSha384', digestB],
+    ['tenant', 'org-evil'],
+    ['volumeId', 'vol-99'],
+    ['ociRef', 'oci://evil.local/x:1'],
+  ]) {
+    const tok = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+    await assert.rejects(
+      () => host.handleRpc(
+        'vault_sign_publisher_dual',
+        { ...baseRpcArgs, [field]: badVal },
+        { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tok },
+      ),
+      err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+      `swapping '${field}' must fail closed`,
+    );
+    // Replay of the exact same token with valid args MUST ALSO fail (consumed synchronously).
+    await assert.rejects(
+      () => host.handleRpc(
+        'vault_sign_publisher_dual',
+        baseRpcArgs,
+        { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tok },
+      ),
+      err => err?.code === 'unauthorized_portal' && err?.errno === 'EACCES',
+      `replaying consumed token after '${field}' swap must fail`,
+    );
+  }
+
+  // Wrong RPC type, wrong PID, wrong cloudSessionGen, wrong UID, and vault lock all fail closed.
+  const tokWrongRpc = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+  await assert.rejects(
+    () => host.handleRpc('vault_rewrap_publisher_key', { orgSlug: 'acme', publisherKeyId: 'pk:acme:main' }, { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tokWrongRpc }),
+    err => err?.code === 'unauthorized_portal',
+  );
+  const tokWrongGen = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', baseRpcArgs, { pid: 10, expectedUid: 1000, cloudSessionGen: 2, portalGrantToken: tokWrongGen }),
+    err => err?.code === 'cloud_session_changed' && err?.errno === 'ESTALE',
+  );
+  const tokLocked = host.issuePortalVaultGrant(baseAction, { pid: 10, expectedUid: 1000, cloudSessionGen: 1 });
+  host.zeroizeCustody({ bumpLockEpoch: true });
+  await assert.rejects(
+    () => host.handleRpc('vault_sign_publisher_dual', baseRpcArgs, { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tokLocked }),
+    err => err?.code === 'vault_locked' || err?.code === 'unauthorized_portal',
+  );
+
+  // Valid grant for delegationId on official_public succeeds through grant check (then fails vault_locked since locked).
+  const tokOfficial = host.issuePortalVaultGrant(
+    {
+      action: 'publish_catalog_ddi',
+      org_slug: 'personal-0',
+      publisher_key_id: 'pk:root:official',
+      scope: 'official_public',
+      kind: 'rootfs',
+      slug: 'os-base',
+      version: '3.0.0',
+      root_digest_sha384: digestA,
+      delegation_id: 'del-root-1',
+    },
+    { pid: 10, expectedUid: 1000, cloudSessionGen: 1 },
+  );
+  await assert.rejects(
+    () => host.handleRpc(
+      'vault_sign_publisher_dual',
+      {
+        orgSlug: 'personal-0',
+        publisherKeyId: 'pk:root:official',
+        scope: 'official_public',
+        kind: 'rootfs',
+        slug: 'os-base',
+        version: '3.0.0',
+        rootDigestSha384: digestA,
+        delegationId: 'del-root-2',
+      },
+      { pid: 10, expectedUid: 1000, cloudSessionGen: 1, portalGrantToken: tokOfficial },
+    ),
+    err => err?.code === 'unauthorized_portal',
+  );
+
+  // --- Stage 1 interactive crypttab passphrase broker zeroization tests ---
+  const events = [];
+  let seqId = 0;
+  const timers = new Map();
+  let nextTimer = 1;
+  const broker = createStage1CrypttabBroker({
+    broadcast: (event, value) => events.push({ event, value }),
+    randomId: () => `req-${++seqId}`,
+    timeoutMs: 60_000,
+    setTimer: (fn) => { const id = nextTimer++; timers.set(id, fn); return id; },
+    clearTimer: (id) => { timers.delete(id); },
+  });
+
+  // 1. Valid reply hands off bytes AND zeroizes incoming transferred Uint8Array synchronously.
+  const p1 = broker.prompt(JSON.stringify({
+    qualifiedEntryId: 'cloud:org-acme/vol-boot/os-prod.conf',
+    mapperName: 'var_crypt',
+    device: '/var/crypt/var.img',
+    attempt: 1,
+    maxTries: 3,
+    readonly: false,
+    error: null,
+  }));
+  assert.equal(events[0].event, 'stage1-crypttab-prompt');
+  assert.equal(events[0].value.qualifiedEntryId, 'cloud:org-acme/vol-boot/os-prod.conf');
+  assert.equal(events[0].value.requestId, 'req-1');
+  const incoming = new TextEncoder().encode('super-secret-passphrase');
+  const r1 = broker.reply({ requestId: 'req-1', cancelled: false, passphrase: incoming });
+  assert.deepEqual(r1, { ok: true, accepted: true, cancelled: false });
+  assert.ok(incoming.every(b => b === 0), 'incoming passphrase Uint8Array MUST be zeroized in finally');
+  const got1 = await p1;
+  assert.equal(new TextDecoder().decode(got1), 'super-secret-passphrase');
+  got1.fill(0);
+  assert.equal(broker.pendingCount(), 0);
+
+  // 2. Stale/replayed requestId still zeroizes incoming buffer!
+  const staleBuf = new TextEncoder().encode('late-secret');
+  const rStale = broker.reply({ requestId: 'req-1', passphrase: staleBuf });
+  assert.deepEqual(rStale, { ok: true, accepted: false, cancelled: true });
+  assert.ok(staleBuf.every(b => b === 0), 'stale reply passphrase buffer MUST be zeroized');
+
+  // 3. Explicit cancel with stray buffer resolves null AND zeroizes buffer.
+  const p2 = broker.prompt({ qualifiedEntryId: 'local:os-local.conf', mapperName: 'home', device: '/var/h.img', attempt: 2, maxTries: 3 });
+  const cancelBuf = new TextEncoder().encode('should-wipe');
+  const r2 = broker.reply({ requestId: 'req-2', cancelled: true, passphrase: cancelBuf });
+  assert.deepEqual(r2, { ok: true, accepted: true, cancelled: true });
+  assert.ok(cancelBuf.every(b => b === 0), 'canceled passphrase buffer MUST be zeroized');
+  assert.equal(await p2, null);
+
+  // 4. Timeout resolves null & emits closed event.
+  const p3 = broker.prompt({ qualifiedEntryId: 'local:os-local.conf', mapperName: 'data', device: '/var/d.img', attempt: 1, maxTries: 1 });
+  const [tid, tfn] = [...timers.entries()][0];
+  timers.delete(tid);
+  tfn();
+  assert.equal(await p3, null);
+  assert.equal(events.at(-1).event, 'stage1-crypttab-prompt-closed');
+  assert.equal(events.at(-1).value.reason, 'timeout');
+
+  // 5. cancelAll on vault lock resolves null immediately.
+  const p4 = broker.prompt({ qualifiedEntryId: 'local:os-local.conf', mapperName: 'logs', device: '/var/l.img', attempt: 1, maxTries: 2 });
+  broker.cancelAll('vault_locked');
+  assert.equal(await p4, null);
+  assert.equal(broker.pendingCount(), 0);
 });

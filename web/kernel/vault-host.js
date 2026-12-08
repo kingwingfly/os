@@ -21,8 +21,12 @@ export const ML_KEM_1024_SEED_BYTES = 64;
 export const ML_DSA_87_SEED_BYTES = 32;
 export const ML_KEM_1024_PK_BYTES = 1568;
 export const ML_DSA_87_PK_BYTES = 2592;
+export const ML_DSA_87_SIG_BYTES = 4627;
 export const SLH_DSA_SHA2_256S_PK_BYTES = 64;
+export const SLH_DSA_SHA2_256S_SIG_BYTES = 29792;
 export const PUBLISHER_BUNDLE_BYTES = 128;
+export const CATALOG_DDI_V4_DOMAIN = 'os.catalog.ddi.v4';
+export const CATALOG_DDI_V4_SCHEMA_VERSION = 4;
 export const MAX_DEK_WRAP_JSON_BYTES = 16 * 1024;
 export const MAX_PUBLISHER_WRAP_JSON_BYTES = 32 * 1024;
 export const MAX_PUBLISHER_WRAP_RECIPIENTS = 256;
@@ -64,6 +68,7 @@ export const VAULT_HOST_RPCS = new Set([
   'vault_rebind_reload',
   'vault_generate_publisher_key',
   'vault_rewrap_publisher_key',
+  'vault_sign_publisher_dual',
   'vault_approve_dek_request',
   'vault_rotate_volume_dek',
 ]);
@@ -616,7 +621,7 @@ function u32Be(n) {
   return b;
 }
 
-function encodeFields(fields) {
+export function encodeFields(fields) {
   const chunks = fields.map(f => (f instanceof Uint8Array ? f : utf8.encode(String(f))));
   let total = 4;
   for (const c of chunks) total += 4 + c.byteLength;
@@ -636,6 +641,174 @@ function encodeFields(fields) {
 function reloadWrapAad(userId, sessionId, keyVersion) {
   return encodeFields([RELOAD_WRAP_DOMAIN, userId, sessionId, u32Be(keyVersion)]);
 }
+
+/**
+ * Canonical 11-field `CatalogDdiManifestV4` dual-signature transcript (`#1101` §1 / `#1105` §2):
+ * `encode_fields(&[b"os.catalog.ddi.v4", b"4", publisher, scope, kind, slug, version,
+ *   publisher_key_id, &key_epoch.to_be_bytes(), root_digest_sha384, &sha384_raw_48(manifest_json)])`.
+ */
+export function buildCatalogDdiV4Transcript(manifest, manifestSha384Raw) {
+  if (!(manifestSha384Raw instanceof Uint8Array) || manifestSha384Raw.byteLength !== 48) {
+    throw new TypeError('manifestSha384Raw must be a 48-byte Uint8Array SHA-384 digest.');
+  }
+  const keyEpoch = Number(manifest?.key_epoch);
+  if (!Number.isInteger(keyEpoch) || keyEpoch < 1 || keyEpoch > 0xffffffff) {
+    throw new TypeError('manifest.key_epoch must be a positive u32 integer.');
+  }
+  return encodeFields([
+    CATALOG_DDI_V4_DOMAIN,
+    String(CATALOG_DDI_V4_SCHEMA_VERSION),
+    String(manifest.publisher),
+    String(manifest.scope),
+    String(manifest.kind),
+    String(manifest.slug),
+    String(manifest.version),
+    String(manifest.publisher_key_id),
+    u32Be(keyEpoch),
+    String(manifest.root_digest_sha384),
+    manifestSha384Raw,
+  ]);
+}
+
+/**
+ * Pure Worker-side Stage 1 interactive `crypttab` passphrase prompt broker (`#134` §5).
+ * Never logs or stringifies passphrases; always zeroizes (`fill(0)`) incoming `Uint8Array`
+ * buffers in `finally` (including on cancel, timeout, lock, disconnect, or stale requestId).
+ */
+export function createStage1CrypttabBroker({
+  broadcast = () => {},
+  randomId = () => `crypttab-${globalThis.crypto?.randomUUID?.() ?? Math.random().toString(36).slice(2)}`,
+  timeoutMs = 5 * 60 * 1000,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = id => clearTimeout(id),
+} = {}) {
+  const pending = new Map();
+
+  function toRawBytes(val) {
+    if (val instanceof Uint8Array) return val;
+    if (val instanceof ArrayBuffer) return new Uint8Array(val);
+    if (ArrayBuffer.isView(val)) return new Uint8Array(val.buffer, val.byteOffset, val.byteLength);
+    return null;
+  }
+
+  function closeEvent(requestId, reason) {
+    try {
+      broadcast('stage1-crypttab-prompt-closed', { requestId, reason });
+    } catch { /* ignore listener errors */ }
+  }
+
+  function prompt(reqJson) {
+    let parsed = {};
+    try {
+      parsed = typeof reqJson === 'string' ? JSON.parse(reqJson) : (reqJson && typeof reqJson === 'object' ? reqJson : {});
+    } catch {
+      parsed = {};
+    }
+    const requestId = String(randomId());
+    const payload = {
+      requestId,
+      qualifiedEntryId: String(parsed?.qualifiedEntryId ?? parsed?.qualified_entry_id ?? ''),
+      mapperName: String(parsed?.mapperName ?? parsed?.mapper_name ?? ''),
+      device: String(parsed?.device ?? ''),
+      attempt: Number.isInteger(Number(parsed?.attempt)) && Number(parsed.attempt) >= 1 ? Number(parsed.attempt) : 1,
+      maxTries: Number.isInteger(Number(parsed?.maxTries ?? parsed?.max_tries)) && Number(parsed?.maxTries ?? parsed?.max_tries) >= 1
+        ? Number(parsed?.maxTries ?? parsed?.max_tries)
+        : 1,
+      readonly: Boolean(parsed?.readonly),
+      error: typeof parsed?.error === 'string' && parsed.error ? parsed.error : null,
+    };
+    return new Promise(resolve => {
+      const boundedTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 5 * 60 * 1000;
+      const timer = setTimer(() => {
+        if (!pending.has(requestId)) return;
+        pending.delete(requestId);
+        closeEvent(requestId, 'timeout');
+        resolve(null);
+      }, boundedTimeout);
+      pending.set(requestId, { resolve, timer });
+      try {
+        broadcast('stage1-crypttab-prompt', payload);
+      } catch {
+        clearTimer(timer);
+        pending.delete(requestId);
+        resolve(null);
+      }
+    });
+  }
+
+  function reply(args = {}) {
+    const rawBuf = toRawBytes(args?.passphrase);
+    try {
+      const requestId = typeof args?.requestId === 'string' ? args.requestId : '';
+      const entry = requestId ? pending.get(requestId) : null;
+      if (requestId) pending.delete(requestId);
+      const isCancelled = args?.cancelled === true || rawBuf === null;
+      if (!entry) {
+        return { ok: true, accepted: false, cancelled: true };
+      }
+      clearTimer(entry.timer);
+      if (isCancelled) {
+        closeEvent(requestId, 'cancelled');
+        entry.resolve(null);
+        return { ok: true, accepted: true, cancelled: true };
+      }
+      const handoff = new Uint8Array(rawBuf.byteLength);
+      handoff.set(rawBuf);
+      closeEvent(requestId, 'replied');
+      try {
+        entry.resolve(handoff);
+      } catch {
+        try { handoff.fill(0); } catch {}
+      }
+      return { ok: true, accepted: true, cancelled: false };
+    } finally {
+      if (rawBuf) {
+        try { rawBuf.fill(0); } catch {}
+      }
+    }
+  }
+
+  function cancelAll(reason = 'cancelled') {
+    for (const [requestId, entry] of [...pending.entries()]) {
+      pending.delete(requestId);
+      clearTimer(entry.timer);
+      closeEvent(requestId, reason);
+      try { entry.resolve(null); } catch {}
+    }
+  }
+
+  return {
+    prompt,
+    reply,
+    cancelAll,
+    pendingCount: () => pending.size,
+  };
+}
+
+const CATALOG_SCOPES = new Set(['official_public', 'private', 'org']);
+const DDI_KINDS = new Set(['rootfs', 'boot', 'sysext', 'confext', 'home']);
+const DDI_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const DDI_VERSION_RE = /^[A-Za-z0-9_+-][A-Za-z0-9._+-]{0,127}$/;
+const CATALOG_PUBLISHER_KEY_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const CATALOG_TENANT_RE = /^[a-z0-9-]{1,64}$/;
+const CATALOG_OCI_REF_RE = /^[\x21-\x5b\x5d-\x7e]{1,256}$/;
+const CATALOG_SIMPLE_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
+const CATALOG_PUBLISH_RPC_KEYS = new Set([
+  'orgSlug',
+  'publisherKeyId',
+  'scope',
+  'kind',
+  'slug',
+  'version',
+  'rootDigestSha384',
+  'tenant',
+  'volumeId',
+  'ociRef',
+  'delegationId',
+  'description',
+  'architecture',
+  'sizeBytes',
+]);
 
 function wrappedSlotsEqual(a, b) {
   if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
@@ -768,6 +941,7 @@ async function deriveReloadWrappingKey(localShareKey, unlockShareBytes, userId, 
 export const PORTAL_BOUND_VAULT_RPCS = new Set([
   'vault_generate_publisher_key',
   'vault_rewrap_publisher_key',
+  'vault_sign_publisher_dual',
   'vault_approve_dek_request',
   'vault_rotate_volume_dek',
 ]);
@@ -1737,6 +1911,7 @@ export function createVaultHost(options = {}) {
     if (
       actionName !== 'generate_publisher_key'
       && actionName !== 'rewrap_publisher_key'
+      && actionName !== 'publish_catalog_ddi'
       && actionName !== 'approve_dek_request'
       && actionName !== 'rotate_volume_dek'
     ) {
@@ -1771,6 +1946,27 @@ export function createVaultHost(options = {}) {
         action: actionName,
         orgSlug,
         publisherKeyId,
+      };
+    } else if (actionName === 'publish_catalog_ddi') {
+      const normalized = validateCatalogPublishArgs({
+        orgSlug: typeof action.org_slug === 'string' ? action.org_slug.trim() : action.org_slug,
+        publisherKeyId: typeof action.publisher_key_id === 'string' ? action.publisher_key_id.trim() : action.publisher_key_id,
+        scope: typeof action.scope === 'string' ? action.scope.trim() : action.scope,
+        kind: typeof action.kind === 'string' ? action.kind.trim() : action.kind,
+        slug: typeof action.slug === 'string' ? action.slug.trim() : action.slug,
+        version: typeof action.version === 'string' ? action.version.trim() : action.version,
+        rootDigestSha384: typeof action.root_digest_sha384 === 'string' ? action.root_digest_sha384.trim().toLowerCase() : action.root_digest_sha384,
+        tenant: typeof action.tenant === 'string' && action.tenant.trim() ? action.tenant.trim() : null,
+        volumeId: typeof action.volume_id === 'string' && action.volume_id.trim() ? action.volume_id.trim() : null,
+        ociRef: typeof action.oci_ref === 'string' && action.oci_ref.trim() ? action.oci_ref.trim() : null,
+        delegationId: typeof action.delegation_id === 'string' && action.delegation_id.trim() ? action.delegation_id.trim() : null,
+        description: typeof action.description === 'string' && action.description.trim() ? action.description.trim() : null,
+        architecture: typeof action.architecture === 'string' && action.architecture.trim() ? action.architecture.trim() : null,
+        sizeBytes: action.size_bytes ?? null,
+      });
+      canonical = {
+        action: actionName,
+        ...normalized,
       };
     } else if (actionName === 'approve_dek_request') {
       const volumeId = validateSafePathSegment(String(action.volume_id ?? '').trim(), 'volumeId', 128);
@@ -1912,6 +2108,42 @@ export function createVaultHost(options = {}) {
       } else {
         throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
       }
+    } else if (grant.action === 'publish_catalog_ddi') {
+      if (rpcType !== 'vault_sign_publisher_dual') {
+        throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
+      }
+      assertKeysSubset(CATALOG_PUBLISH_RPC_KEYS);
+      const normOptStr = v => (v === null || v === '' ? null : v);
+      assertOptionalEq('orgSlug', grant.orgSlug);
+      assertOptionalEq('publisherKeyId', grant.publisherKeyId);
+      assertOptionalEq('scope', grant.scope);
+      assertOptionalEq('kind', grant.kind);
+      assertOptionalEq('slug', grant.slug);
+      assertOptionalEq('version', grant.version);
+      assertOptionalEq('rootDigestSha384', grant.rootDigestSha384, v => (typeof v === 'string' ? v.toLowerCase() : v));
+      assertOptionalEq('tenant', grant.tenant, normOptStr);
+      assertOptionalEq('volumeId', grant.volumeId, normOptStr);
+      assertOptionalEq('ociRef', grant.ociRef, normOptStr);
+      assertOptionalEq('delegationId', grant.delegationId, normOptStr);
+      assertOptionalEq('description', grant.description, normOptStr);
+      assertOptionalEq('architecture', grant.architecture, normOptStr);
+      assertOptionalEq('sizeBytes', grant.sizeBytes, v => (v === null ? null : v));
+      boundArgs = {
+        orgSlug: grant.orgSlug,
+        publisherKeyId: grant.publisherKeyId,
+        scope: grant.scope,
+        kind: grant.kind,
+        slug: grant.slug,
+        version: grant.version,
+        rootDigestSha384: grant.rootDigestSha384,
+        ...(grant.tenant !== null ? { tenant: grant.tenant } : {}),
+        ...(grant.volumeId !== null ? { volumeId: grant.volumeId } : {}),
+        ...(grant.ociRef !== null ? { ociRef: grant.ociRef } : {}),
+        ...(grant.delegationId !== null ? { delegationId: grant.delegationId } : {}),
+        ...(grant.description !== null ? { description: grant.description } : {}),
+        ...(grant.architecture !== null ? { architecture: grant.architecture } : {}),
+        ...(grant.sizeBytes !== null ? { sizeBytes: grant.sizeBytes } : {}),
+      };
     } else if (grant.action === 'approve_dek_request') {
       if (rpcType !== 'vault_approve_dek_request') {
         throw makeVaultError('unauthorized_portal', 'Portal vault action does not authorize this RPC.', { errno: 'EACCES' });
@@ -4435,6 +4667,254 @@ export function createVaultHost(options = {}) {
       }
     }
 
+    if (type === 'vault_sign_publisher_dual') {
+      // Phase 3 (#134): Capture lock & custody epochs synchronously at RPC entry BEFORE any `await`,
+      // mirroring `vault_generate_publisher_key` (H15).
+      const startLockEpoch = lockEpoch;
+      const startEpoch = custodyEpoch;
+      assertAllowedRpcKeys(args, CATALOG_PUBLISH_RPC_KEYS, 'vault_sign_publisher_dual');
+      const params = validateCatalogPublishArgs(args);
+      if (
+        !custody
+        || !(custody.bundleBytes instanceof Uint8Array)
+        || custody.bundleBytes.byteLength !== VAULT_BUNDLE_BYTES
+      ) {
+        throw makeVaultError('vault_locked', 'Vault is locked; cannot dual-sign catalog DDI.', { errno: 'EACCES' });
+      }
+      const api = getCryptoApi();
+      const authCtx = await resolveScopedAuthHeaders({
+        kind: 'cloud_control',
+        internalCtx,
+        requireProcessToken: Number.isInteger(internalCtx?.pid),
+      });
+      try {
+        assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+        const listPath = `/api/cloud/orgs/${encodeURIComponent(params.orgSlug)}/publisher-keys`;
+        const listData = await authoritativeJsonFetch(listPath, {
+          method: 'GET',
+          headers: authCtx.headers,
+          refreshHeaders: authCtx.refreshHeaders,
+          errorCode: 'publisher_keys_fetch_failed',
+          label: 'publisher keys listing',
+        });
+        assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+        const keys = Array.isArray(listData?.publisher_keys) ? listData.publisher_keys : null;
+        if (!keys) {
+          throw makeVaultError('publisher_keys_invalid', 'Authoritative publisher keys response is missing publisher_keys[].', { errno: 'EIO' });
+        }
+        const target = keys.find(k => k?.id === params.publisherKeyId);
+        if (!target || typeof target !== 'object') {
+          throw makeVaultError('publisher_key_not_found', 'Publisher key not found in this organization.', { errno: 'ENOENT', status: 404 });
+        }
+        if (target.status !== 'active' || target.revoked_at) {
+          throw makeVaultError('publisher_key_revoked', 'Cannot sign with a revoked or inactive publisher key.', { errno: 'EACCES', status: 403 });
+        }
+        if (target.rotation_required) {
+          throw makeVaultError('publisher_key_rotation_required', 'Publisher key requires rotation before publishing new artifacts.', { errno: 'ESTALE', status: 409 });
+        }
+        if (target.custody_mode !== 'wrapped') {
+          throw makeVaultError('invalid_argument', 'Browser vault signing only supports wrapped publisher keys; use importctl --sign-key for offline_ci keys.', { errno: 'EINVAL' });
+        }
+        const ownerId = validatePublisherId(target.owner_id, 'owner_id');
+        const keyEpoch = Number(target.key_version);
+        if (!Number.isInteger(keyEpoch) || keyEpoch < 1 || keyEpoch > 0xffffffff) {
+          throw makeVaultError('publisher_keys_invalid', 'Authoritative publisher key has invalid key_version.', { errno: 'EIO' });
+        }
+        if (typeof target.dsa_kid_hex !== 'string' || !HEX96.test(target.dsa_kid_hex) || typeof target.slh_kid_hex !== 'string' || !HEX96.test(target.slh_kid_hex)) {
+          throw makeVaultError('publisher_keys_invalid', 'Authoritative publisher key is missing valid dual key IDs.', { errno: 'EIO' });
+        }
+        if (params.scope === 'private' && !ownerId.startsWith('org:personal-')) {
+          throw makeVaultError('invalid_argument', 'Private DDIs must be signed by a publisher key belonging to your personal workspace.', { errno: 'EACCES', status: 403 });
+        }
+        if (params.scope === 'org' && (ownerId.startsWith('org:personal-') || ownerId !== `org:${params.orgSlug}`)) {
+          throw makeVaultError('invalid_argument', 'Organization DDIs must be signed by an active publisher key belonging to that organization.', { errno: 'EACCES', status: 403 });
+        }
+        if (!target.my_wrap) {
+          throw makeVaultError('missing_publisher_wrap', 'You do not hold an active owner wrap for this publisher key.', { errno: 'EACCES', status: 403 });
+        }
+        const { wrapJson: currentWrapJson, parsed: currentWrap } = normalizePublisherWrapArg(target.my_wrap);
+        if (currentWrap.recipient_kem_kid_hex && currentWrap.recipient_kem_kid_hex !== custody.recipientKidHex) {
+          throw makeVaultError('missing_publisher_wrap', 'Publisher key wrap does not match active unlocked ML-KEM-1024 key.', { errno: 'EACCES', status: 403 });
+        }
+        const expectedGranterVk = await resolveAuthoritativePublisherGranterVk(
+          currentWrap.granter_dsa_kid_hex,
+          listData.granters,
+          listData.owners,
+          api,
+        );
+        assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+
+        const publisher = params.scope === 'official_public' ? 'root' : ownerId;
+        const encryptionMode = params.scope === 'official_public' ? 'public_unencrypted' : 'encrypted';
+        const manifest = {
+          schema_version: CATALOG_DDI_V4_SCHEMA_VERSION,
+          publisher,
+          scope: params.scope,
+          kind: params.kind,
+          slug: params.slug,
+          version: params.version,
+          publisher_key_id: params.publisherKeyId,
+          key_epoch: keyEpoch,
+          root_digest_sha384: params.rootDigestSha384,
+          encryption_mode: encryptionMode,
+          ...(params.ociRef !== null ? { oci_ref: params.ociRef } : {}),
+          ...(params.volumeId !== null ? { volume_id: params.volumeId } : {}),
+          ...(params.tenant !== null ? { tenant: params.tenant } : {}),
+          ...(params.description !== null ? { description: params.description } : {}),
+          ...(params.architecture !== null ? { architecture: params.architecture } : {}),
+          ...(params.sizeBytes !== null ? { size_bytes: params.sizeBytes } : {}),
+          created_at: Math.floor(getNow() / 1000),
+        };
+        const manifestJson = JSON.stringify(manifest);
+        const manifestBytes = trackTransientBuffer(utf8.encode(manifestJson));
+        let manifestDigest = null;
+        let transcript = null;
+        let kemSeed = null;
+        let recipientEk = null;
+        try {
+          const digestBuf = await api.subtle.digest('SHA-384', manifestBytes);
+          manifestDigest = trackTransientBuffer(new Uint8Array(digestBuf));
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+          transcript = trackTransientBuffer(buildCatalogDdiV4Transcript(manifest, manifestDigest));
+
+          const mod = await loadPqcAuth();
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+          if (typeof mod?.wasm_sign_wrapped_publisher_dual !== 'function') {
+            throw makeVaultError('wasm_export_missing', 'Loaded pqc-auth WASM does not export wasm_sign_wrapped_publisher_dual.', { errno: 'ENOSYS' });
+          }
+          try {
+            recipientEk = trackTransientBuffer(decodeBase64Url(custody.mlKem1024PkB64));
+          } catch {
+            throw makeVaultError('vault_locked', 'Active vault custody lacks a valid ML-KEM-1024 public key.', { errno: 'EACCES' });
+          }
+          if (recipientEk.byteLength !== ML_KEM_1024_PK_BYTES) {
+            throw makeVaultError('vault_locked', 'Active vault custody ML-KEM-1024 public key has invalid length.', { errno: 'EACCES' });
+          }
+          kemSeed = trackTransientBuffer(new Uint8Array(ML_KEM_1024_SEED_BYTES));
+          kemSeed.set(custody.bundleBytes.subarray(0, ML_KEM_1024_SEED_BYTES));
+
+          let rawSigOut;
+          try {
+            rawSigOut = mod.wasm_sign_wrapped_publisher_dual(
+              currentWrapJson,
+              params.publisherKeyId,
+              ownerId,
+              keyEpoch,
+              kemSeed,
+              recipientEk,
+              expectedGranterVk,
+              transcript,
+              CATALOG_DDI_V4_DOMAIN,
+            );
+          } catch (err) {
+            assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+            throw makeVaultError('catalog_sign_failed', `Dual-signature catalog signing failed: ${String(err?.message ?? err)}`, { errno: 'EACCES' });
+          }
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+          let sigOut;
+          try {
+            sigOut = typeof rawSigOut === 'string' ? JSON.parse(rawSigOut) : rawSigOut;
+          } catch {
+            throw makeVaultError('catalog_sign_failed', 'wasm_sign_wrapped_publisher_dual returned invalid JSON.', { errno: 'EIO' });
+          }
+          if (
+            !sigOut || typeof sigOut !== 'object'
+            || sigOut.dsa_kid_hex !== target.dsa_kid_hex
+            || sigOut.slh_kid_hex !== target.slh_kid_hex
+            || typeof sigOut.ml_dsa_87_sig_b64 !== 'string'
+            || typeof sigOut.slh_dsa_sha2_256s_sig_b64 !== 'string'
+          ) {
+            throw makeVaultError('catalog_sign_failed', 'Dual-signature output failed publisher key ID parity check.', { errno: 'EIO' });
+          }
+          const mlSigRaw = decodeBase64Url(sigOut.ml_dsa_87_sig_b64);
+          const slhSigRaw = decodeBase64Url(sigOut.slh_dsa_sha2_256s_sig_b64);
+          if (mlSigRaw.byteLength !== ML_DSA_87_SIG_BYTES || slhSigRaw.byteLength !== SLH_DSA_SHA2_256S_SIG_BYTES) {
+            throw makeVaultError('catalog_sign_failed', 'Dual-signature output has invalid ML-DSA-87 or SLH-DSA-SHA2-256s length.', { errno: 'EIO' });
+          }
+
+          const postBody = {
+            publisher,
+            scope: params.scope,
+            kind: params.kind,
+            slug: params.slug,
+            version: params.version,
+            publisher_key_id: params.publisherKeyId,
+            key_epoch: keyEpoch,
+            root_digest_sha384: params.rootDigestSha384,
+            manifest_json: manifestJson,
+            mldsa_sig_b64: sigOut.ml_dsa_87_sig_b64,
+            slh_sig_b64: sigOut.slh_dsa_sha2_256s_sig_b64,
+            ...(params.scope !== 'official_public' ? { org: params.orgSlug } : {}),
+            ...(params.tenant !== null ? { tenant: params.tenant } : {}),
+            ...(params.volumeId !== null ? { volume_id: params.volumeId } : {}),
+            ...(params.ociRef !== null ? { oci_ref: params.ociRef } : {}),
+            ...(params.delegationId !== null ? { delegation_id: params.delegationId } : {}),
+            encryption_mode: encryptionMode,
+          };
+          const pubResp = await authoritativeJsonFetch('/api/cloud/catalog', {
+            method: 'POST',
+            headers: authCtx.headers,
+            refreshHeaders: authCtx.refreshHeaders,
+            body: postBody,
+            errorCode: 'catalog_publish_failed',
+            label: 'catalog DDI publish',
+          });
+          assertUnlockedSameEpoch(startEpoch, startLockEpoch, 'catalog DDI dual-sign');
+          const rawItem = pubResp?.item;
+          if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+            throw makeVaultError('catalog_publish_failed', 'Authoritative catalog publish response is missing item.', { errno: 'EIO' });
+          }
+          if (
+            rawItem.slug !== params.slug
+            || rawItem.version !== params.version
+            || rawItem.kind !== params.kind
+            || rawItem.scope !== params.scope
+            || rawItem.publisher_key_id !== params.publisherKeyId
+            || Number(rawItem.key_epoch) !== keyEpoch
+            || rawItem.root_digest_sha384 !== params.rootDigestSha384
+            || rawItem.encryption_mode !== encryptionMode
+          ) {
+            throw makeVaultError('catalog_publish_failed', 'Catalog publish response failed server-echo binding verification.', { errno: 'EIO' });
+          }
+          // Return ONLY non-secret public metadata (NEVER raw private keys, seeds, or wraps).
+          return {
+            workerAck: true,
+            committed: true,
+            item: {
+              id: typeof rawItem.id === 'string' ? rawItem.id : '',
+              slug: rawItem.slug,
+              version: rawItem.version,
+              kind: rawItem.kind,
+              scope: rawItem.scope,
+              publisher: typeof rawItem.publisher === 'string' ? rawItem.publisher : publisher,
+              publisher_org_id: typeof rawItem.publisher_org_id === 'string' ? rawItem.publisher_org_id : ownerId,
+              publisher_key_id: rawItem.publisher_key_id,
+              key_epoch: keyEpoch,
+              root_digest_sha384: rawItem.root_digest_sha384,
+              manifest_sha384: typeof rawItem.manifest_sha384 === 'string' ? rawItem.manifest_sha384 : '',
+              encryption_mode: encryptionMode,
+              tenant: typeof rawItem.tenant === 'string' ? rawItem.tenant : params.tenant,
+              volume_id: typeof rawItem.volume_id === 'string' ? rawItem.volume_id : params.volumeId,
+              oci_ref: typeof rawItem.oci_ref === 'string' ? rawItem.oci_ref : params.ociRef,
+              delegation_id: typeof rawItem.delegation_id === 'string' ? rawItem.delegation_id : params.delegationId,
+              created_at: Number.isFinite(Number(rawItem.created_at)) ? Number(rawItem.created_at) : null,
+              revoked: Boolean(rawItem.revoked),
+              dsa_kid_hex: target.dsa_kid_hex,
+              slh_kid_hex: target.slh_kid_hex,
+            },
+          };
+        } finally {
+          releaseTransientBuffer(kemSeed);
+          releaseTransientBuffer(recipientEk);
+          releaseTransientBuffer(transcript);
+          releaseTransientBuffer(manifestDigest);
+          releaseTransientBuffer(manifestBytes);
+        }
+      } finally {
+        await authCtx.release();
+      }
+    }
+
     if (type === 'vault_approve_dek_request') {
       if (
         !custody
@@ -5236,6 +5716,99 @@ export function createVaultHost(options = {}) {
     ) {
       throw makeVaultError('vault_locked', `Vault locked or custody epoch changed during ${label}.`, { errno: 'EACCES' });
     }
+  }
+
+  function validateCatalogPublishArgs(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw makeVaultError('invalid_argument', 'Catalog publish arguments must be an object.', { errno: 'EINVAL' });
+    }
+    const orgSlug = validateSafePathSegment(raw.orgSlug, 'orgSlug', 64);
+    const publisherKeyId = typeof raw.publisherKeyId === 'string' ? raw.publisherKeyId : '';
+    if (!CATALOG_PUBLISHER_KEY_ID_RE.test(publisherKeyId) || publisherKeyId === '.' || publisherKeyId === '..') {
+      throw makeVaultError('invalid_argument', 'Invalid publisherKeyId for catalog dual-sign.', { errno: 'EINVAL' });
+    }
+    const scope = typeof raw.scope === 'string' ? raw.scope : '';
+    if (!CATALOG_SCOPES.has(scope)) {
+      throw makeVaultError('forbidden_scope', 'Only official_public, private, and org scopes are allowed (3rd-party public images are disabled).', { errno: 'EACCES', status: 403 });
+    }
+    const kind = typeof raw.kind === 'string' ? raw.kind : '';
+    if (!DDI_KINDS.has(kind)) {
+      throw makeVaultError('invalid_argument', 'kind must be one of rootfs, boot, sysext, confext, home.', { errno: 'EINVAL' });
+    }
+    const slug = typeof raw.slug === 'string' ? raw.slug : '';
+    if (!DDI_SLUG_RE.test(slug)) {
+      throw makeVaultError('invalid_argument', 'slug must be 1..=64 lowercase ASCII letters, digits, and hyphens.', { errno: 'EINVAL' });
+    }
+    const version = typeof raw.version === 'string' ? raw.version : '';
+    if (!DDI_VERSION_RE.test(version) || version.includes('..')) {
+      throw makeVaultError('invalid_argument', 'Invalid DDI version string.', { errno: 'EINVAL' });
+    }
+    const rootDigestSha384 = typeof raw.rootDigestSha384 === 'string' ? raw.rootDigestSha384.toLowerCase() : '';
+    if (!HEX96.test(rootDigestSha384)) {
+      throw makeVaultError('invalid_argument', 'rootDigestSha384 must be 96 lowercase hex characters.', { errno: 'EINVAL' });
+    }
+    const optStr = (val, label) => {
+      if (val === undefined || val === null || val === '') return null;
+      if (typeof val !== 'string') {
+        throw makeVaultError('invalid_argument', `${label} must be a string.`, { errno: 'EINVAL' });
+      }
+      return val;
+    };
+    const tenant = optStr(raw.tenant, 'tenant');
+    const volumeId = optStr(raw.volumeId, 'volumeId');
+    if ((tenant === null) !== (volumeId === null)) {
+      throw makeVaultError('invalid_argument', 'tenant and volumeId must both be specified or both omitted.', { errno: 'EINVAL' });
+    }
+    if (tenant !== null && !CATALOG_TENANT_RE.test(tenant)) {
+      throw makeVaultError('invalid_argument', 'Invalid tenant identifier.', { errno: 'EINVAL' });
+    }
+    if (volumeId !== null && (!CATALOG_SIMPLE_ID_RE.test(volumeId) || volumeId === '.' || volumeId === '..')) {
+      throw makeVaultError('invalid_argument', 'Invalid volumeId.', { errno: 'EINVAL' });
+    }
+    const ociRef = optStr(raw.ociRef, 'ociRef');
+    if (ociRef !== null && (!CATALOG_OCI_REF_RE.test(ociRef) || ociRef.includes('..'))) {
+      throw makeVaultError('invalid_argument', 'Invalid ociRef.', { errno: 'EINVAL' });
+    }
+    const delegationId = optStr(raw.delegationId, 'delegationId');
+    if (delegationId !== null) {
+      if (scope !== 'official_public') {
+        throw makeVaultError('invalid_argument', 'delegationId is restricted strictly to official_public scope.', { errno: 'EACCES', status: 403 });
+      }
+      if (!CATALOG_SIMPLE_ID_RE.test(delegationId) || delegationId === '.' || delegationId === '..') {
+        throw makeVaultError('invalid_argument', 'Invalid delegationId.', { errno: 'EINVAL' });
+      }
+    }
+    const description = optStr(raw.description, 'description');
+    if (description !== null && (description.length > 512 || /[\x00-\x1f\x7f]/.test(description))) {
+      throw makeVaultError('invalid_argument', 'description must be at most 512 printable characters.', { errno: 'EINVAL' });
+    }
+    const architecture = optStr(raw.architecture, 'architecture');
+    if (architecture !== null && (!CATALOG_SIMPLE_ID_RE.test(architecture) || architecture.length > 64)) {
+      throw makeVaultError('invalid_argument', 'Invalid architecture.', { errno: 'EINVAL' });
+    }
+    let sizeBytes = null;
+    if (raw.sizeBytes !== undefined && raw.sizeBytes !== null) {
+      if (typeof raw.sizeBytes !== 'number' || !Number.isSafeInteger(raw.sizeBytes) || raw.sizeBytes < 0) {
+        throw makeVaultError('invalid_argument', 'sizeBytes must be a non-negative integer.', { errno: 'EINVAL' });
+      }
+      sizeBytes = raw.sizeBytes;
+    }
+    return {
+      orgSlug,
+      publisherKeyId,
+      scope,
+      kind,
+      slug,
+      version,
+      rootDigestSha384,
+      tenant,
+      volumeId,
+      ociRef,
+      delegationId,
+      description,
+      architecture,
+      sizeBytes,
+    };
   }
 
   function validatePublisherId(raw, label) {

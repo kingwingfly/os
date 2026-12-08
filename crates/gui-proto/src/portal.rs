@@ -257,6 +257,42 @@ pub enum AccountPortalAction {
         org_slug: String,
         publisher_key_id: String,
     },
+    PublishCatalogDdi {
+        org_slug: String,
+        publisher_key_id: String,
+        scope: String,
+        kind: String,
+        slug: String,
+        version: String,
+        root_digest_sha384: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oci_ref: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delegation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        architecture: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size_bytes: Option<u64>,
+    },
+    VerifyCatalog {
+        request_id: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        org: Option<String>,
+        #[serde(default)]
+        include_revoked: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_uid: Option<u32>,
+    },
     ApproveDekRequest {
         volume_id: String,
         request_id: String,
@@ -375,7 +411,10 @@ impl PortalRequest {
                 action: MountConsentAction::Capabilities {},
             }
             | Self::Account {
-                action: AccountPortalAction::Status {} | AccountPortalAction::FinalizeSaKey { .. },
+                action:
+                    AccountPortalAction::Status {}
+                    | AccountPortalAction::FinalizeSaKey { .. }
+                    | AccountPortalAction::VerifyCatalog { .. },
             }
             | Self::Desktop {
                 action: DesktopPortalAction::GetPreferences {},
