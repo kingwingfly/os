@@ -271,6 +271,9 @@ fn initramfs(assets: &Path, out: &Path, name: &str) -> Result<Image> {
 /// Stage 1 first-boot `RootTemplate` image: deterministic `/etc`, `/var`, `/root`, `/home`
 /// defaults (including default local user `uid 1000` in `wheel` with passwordless `sudo`,
 /// Contract §2.1 & §2.15). Never overwrites an existing root volume.
+const RECOVERY_UKI_DEFAULT_CMDLINE: &str =
+    "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+
 #[cfg(test)]
 fn root_template(out: &Path, name: &str) -> Result<Image> {
     root_template_with_digests(
@@ -278,6 +281,7 @@ fn root_template(out: &Path, name: &str) -> Result<Image> {
         name,
         abi::boot::EMPTY_SHA384,
         abi::boot::EMPTY_SHA384,
+        None,
     )
 }
 
@@ -286,6 +290,7 @@ fn root_template_with_digests(
     name: &str,
     kernel_sha384: &str,
     initramfs_sha384: &str,
+    recovery_default_cmdline: Option<&str>,
 ) -> Result<Image> {
     let mut entries = vec![
         directory("/"),
@@ -320,7 +325,14 @@ fn root_template_with_digests(
         directory_mode("/var/tmp", 0, 0, 0o1777),
     ];
     let loader_conf = abi::boot::default_loader_conf_text();
-    let local_bls = abi::boot::format_bls_entry(&abi::boot::default_local_bls_entry(None, "3.0.0-os"));
+    let mut local_bls_entry = abi::boot::default_local_bls_entry(None, "3.0.0-os");
+    if let Some(rec_cmd) = recovery_default_cmdline {
+        // R3-H10 (#134): Seed `--recovery` default BLS entry with `ro` matching the recovery
+        // UKI's `default_cmdline` so fresh recovery bundles never hit `EPERM`.
+        local_bls_entry.title = "OS Recovery (CowFS)".into();
+        local_bls_entry.options = vec![rec_cmd.into()];
+    }
+    let local_bls = abi::boot::format_bls_entry(&local_bls_entry);
     let kernel_desc = serde_json::to_string_pretty(&abi::boot::default_kernel_descriptor_with_digests(
         "3.0.0-os",
         kernel_sha384,
@@ -795,20 +807,23 @@ pub fn boot_with_options(
         return Err("initramfs image missing required /init".into());
     }
     let initramfs_id = write_image(out, &initramfs_img)?;
-    let mut root_template_img =
-        root_template_with_digests(out, name, &client_kernel_sha384, &initramfs_id)?;
+    let mut root_template_img = root_template_with_digests(
+        out,
+        name,
+        &client_kernel_sha384,
+        &initramfs_id,
+        recovery.then_some(RECOVERY_UKI_DEFAULT_CMDLINE),
+    )?;
     root_template_img.provenance = p.clone();
     let root_template_id = write_image(out, &root_template_img)?;
     let mut base = installed(assets, out, name)?;
     base.provenance = p.clone();
     let kernel_desc = if recovery {
-        let default_cmdline =
-            "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
         let mut uki = abi::boot::default_uki_descriptor(
             "3.0.0-os",
             &client_kernel_sha384,
             &initramfs_id,
-            Some(default_cmdline),
+            Some(RECOVERY_UKI_DEFAULT_CMDLINE),
             Some(&root_template_id),
         );
         uki.expected_root_kind = Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE.into());

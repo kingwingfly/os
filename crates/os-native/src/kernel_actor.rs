@@ -1010,12 +1010,26 @@ async fn open_or_create_native_esp(
             }
             let uuid =
                 default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+            let mut default_bls = abi::boot::default_local_bls_entry(uuid, version);
+            if let Some((kernel_raw, _)) = signed_kernel
+                && let Ok(desc) = abi::boot::parse_kernel_descriptor(kernel_raw)
+                && desc.is_uki()
+                && let Some(def) = desc
+                    .default_cmdline
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                default_bls.options = vec![def.to_string()];
+                if def.split_whitespace().any(|t| t == "os.recovery=1") {
+                    default_bls.title = "OS Recovery (CowFS)".into();
+                }
+            }
             native_cowfs_write_file(
                 &fs,
                 &["loader", "entries"],
                 abi::boot::BOOT_DEFAULT_ENTRY_ID,
-                abi::boot::format_bls_entry(&abi::boot::default_local_bls_entry(uuid, version))
-                    .as_bytes(),
+                abi::boot::format_bls_entry(&default_bls).as_bytes(),
                 0o644,
             )
             .await?;
@@ -1710,6 +1724,63 @@ async fn resolve_native_stage1_esp_with_policy(
     }
 }
 
+/// Resolve and parse a signed UKI's `os.cowfs.root.sha384` head pin on native boot (`#134` R3-H11).
+fn resolve_native_uki_cowtree_root_pin(
+    uki_expected_root: Option<&str>,
+    uki_expected_root_kind: Option<&str>,
+    release_root_template_sha384: Option<&str>,
+) -> Result<Option<cowtree::Digest>, String> {
+    let raw_pin = match (uki_expected_root, uki_expected_root_kind) {
+        (None, Some(_)) => {
+            return Err("UKI expected_root_kind set without expected_root_sha384".into());
+        }
+        (None, None) => return Ok(None),
+        (Some(uki), Some(abi::boot::EXPECTED_ROOT_KIND_COWFS_ROOT)) => uki,
+        (Some(uki), Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE)) => {
+            if let Some(tpl) = release_root_template_sha384
+                && uki != tpl
+            {
+                return Err(
+                    "UKI expected_root_sha384 conflicts with authenticated release.root_template"
+                        .into(),
+                );
+            }
+            return Ok(None);
+        }
+        (Some(_), Some(_)) => return Err("unsupported UKI expected_root_kind".into()),
+        (Some(uki), None) => match release_root_template_sha384 {
+            Some(tpl) if uki == tpl => return Ok(None),
+            Some(_) => {
+                return Err(
+                    "UKI expected_root_sha384 conflicts with authenticated release.root_template"
+                        .into(),
+                );
+            }
+            None => uki,
+        },
+    };
+    let parsed = cowtree::Digest::from_hex(raw_pin.trim())
+        .map_err(|_| "invalid 96-hex SHA-384 in UKI expected_root_sha384".to_string())?;
+    if parsed == cowtree::Digest::ZERO {
+        return Err("UKI expected_root_sha384 cannot be all-zero".into());
+    }
+    Ok(Some(parsed))
+}
+
+/// Verify an opened native `os-cowfs` root head matches the signed UKI `os.cowfs.root.sha384` pin
+/// (`Errno::EACCES` on mismatch, `#134` R3-H11).
+fn verify_native_cowfs_root_pin(
+    actual_root: &cowtree::Digest,
+    expected_pin: Option<cowtree::Digest>,
+) -> vfs::Result<()> {
+    if let Some(expected) = expected_pin
+        && *actual_root != expected
+    {
+        return Err(Errno::EACCES);
+    }
+    Ok(())
+}
+
 async fn write_file_on_vfs(vfs: &Vfs, path: &str, bytes: &[u8], mode: u16) -> vfs::Result<()> {
     let _ = vfs.unlinkat(1, StartAnchor::Root, path, false).await;
     let fd = vfs
@@ -1884,6 +1955,8 @@ impl KernelActor {
         let root_cowfs: RootCowFsCell = Rc::new(RefCell::new(None));
         let esp_cowfs_cell: RootCowFsCell = Rc::new(RefCell::new(None));
         let root_volume_uuid: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let expected_cowfs_root_pin: Rc<RefCell<Option<cowtree::Digest>>> =
+            Rc::new(RefCell::new(None));
 
         let dev_backend = build_native_dev_backend_with_vblk_and_dm(
             loop_reg.clone(),
@@ -2013,6 +2086,7 @@ impl KernelActor {
             let root_cf_m = Rc::clone(&root_cowfs);
             let esp_cf_m = Rc::clone(&esp_cowfs_cell);
             let root_uuid_m = Rc::clone(&root_volume_uuid);
+            let root_pin_m = Rc::clone(&expected_cowfs_root_pin);
             let state_dir_m = state_dir.clone();
             let profile_m = boot_profile.clone();
 
@@ -2033,6 +2107,7 @@ impl KernelActor {
                     let root_cf_m = Rc::clone(&root_cf_m);
                     let esp_cf_m = Rc::clone(&esp_cf_m);
                     let root_uuid_m = Rc::clone(&root_uuid_m);
+                    let root_pin_m = Rc::clone(&root_pin_m);
                     let state_dir_m = state_dir_m.clone();
                     let mut profile_m = profile_m.clone();
 
@@ -2131,6 +2206,15 @@ impl KernelActor {
                                 )
                                 .await?,
                             );
+                            if root_cf_m.borrow().is_none()
+                                && let Err(e) = verify_native_cowfs_root_pin(
+                                    &fs.current_head().root,
+                                    *root_pin_m.borrow(),
+                                )
+                            {
+                                let _ = fs.close_clean().await;
+                                return Err(e);
+                            }
                             let root = fs.root();
                             let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
                             let backing = Rc::new(
@@ -2259,6 +2343,15 @@ impl KernelActor {
                                     let _ = fs.close_clean().await;
                                     return Err(e);
                                 }
+                                if (source == "/dev/vd0" || root_cf_m.borrow().is_none())
+                                    && let Err(e) = verify_native_cowfs_root_pin(
+                                        &fs.current_head().root,
+                                        *root_pin_m.borrow(),
+                                    )
+                                {
+                                    let _ = fs.close_clean().await;
+                                    return Err(e);
+                                }
                                 if let NativeRootSpec::CowFs {
                                     ref mut volume_uuid,
                                     ..
@@ -2287,6 +2380,15 @@ impl KernelActor {
                                         .await?,
                                 );
                                 let mounted_head = fs.current_head();
+                                if (source == "/dev/vd0" || root_cf_m.borrow().is_none())
+                                    && let Err(e) = verify_native_cowfs_root_pin(
+                                        &mounted_head.root,
+                                        *root_pin_m.borrow(),
+                                    )
+                                {
+                                    let _ = fs.close_clean().await;
+                                    return Err(e);
+                                }
                                 match os_cowfs::fsck::verify_head(&*hs, &*ps, &mounted_head).await {
                                     Ok(rep) if rep.ok => {}
                                     Ok(_) => {
@@ -2894,6 +2996,31 @@ impl KernelActor {
                     Some(release_binding),
                 )
                 .await?;
+            let uki_cowtree_pin = match active_entry.kernel.as_ref() {
+                Some(kdesc) => resolve_native_uki_cowtree_root_pin(
+                    kdesc.expected_root_sha384.as_deref(),
+                    kdesc.expected_root_kind.as_deref(),
+                    Some(&release.release.root_template),
+                ),
+                None => Ok(None),
+            };
+            let uki_cowtree_pin = match uki_cowtree_pin {
+                Ok(pin) => pin,
+                Err(msg) => {
+                    let _ = esp_fs.close_clean().await;
+                    return Err(format!("UKI root pin rejected (EACCES): {msg}"));
+                }
+            };
+            if uki_cowtree_pin.is_some()
+                && matches!(locked_policy.root_target, abi::boot::RootTarget::Ephemeral)
+            {
+                let _ = esp_fs.close_clean().await;
+                return Err(
+                    "UKI root pin rejected (EACCES): os.cowfs.root.sha384 cannot be satisfied by ephemeral tmpfs root"
+                        .into(),
+                );
+            }
+            *expected_cowfs_root_pin.borrow_mut() = uki_cowtree_pin;
             let esp_backing = Rc::new(
                 MountBacking::new(Rc::clone(&esp_fs) as Rc<dyn Filesystem>, FsType::Cowfs)
                     .with_ceilings(esp_ro, false)
@@ -7985,5 +8112,45 @@ fn native_cgroup_bridge_reports_subtree_control_separately_from_controllers() {
     assert_eq!(
         bridge.stat_cgroup("/user/native-grp").unwrap().controllers,
         "cpu io memory pids devices"
+    );
+}
+
+#[test]
+fn r3_h11_native_uki_cowtree_root_pin_enforces_exact_head() {
+    let head_a = "1a".repeat(48);
+    let head_b = "2b".repeat(48);
+    let tpl = "3c".repeat(48);
+    let dig_a = cowtree::Digest::from_hex(&head_a).unwrap();
+    let dig_b = cowtree::Digest::from_hex(&head_b).unwrap();
+
+    let resolved = resolve_native_uki_cowtree_root_pin(
+        Some(&head_a),
+        Some(abi::boot::EXPECTED_ROOT_KIND_COWFS_ROOT),
+        Some(&tpl),
+    )
+    .unwrap();
+    assert_eq!(resolved, Some(dig_a));
+    assert_eq!(
+        resolve_native_uki_cowtree_root_pin(
+            Some(&tpl),
+            Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE),
+            Some(&tpl),
+        )
+        .unwrap(),
+        None
+    );
+    assert!(
+        resolve_native_uki_cowtree_root_pin(
+            Some(&"00".repeat(48)),
+            Some(abi::boot::EXPECTED_ROOT_KIND_COWFS_ROOT),
+            Some(&tpl),
+        )
+        .is_err()
+    );
+    assert_eq!(verify_native_cowfs_root_pin(&dig_a, Some(dig_a)), Ok(()));
+    assert_eq!(verify_native_cowfs_root_pin(&dig_b, None), Ok(()));
+    assert_eq!(
+        verify_native_cowfs_root_pin(&dig_b, Some(dig_a)),
+        Err(Errno::EACCES)
     );
 }

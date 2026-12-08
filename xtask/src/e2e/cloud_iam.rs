@@ -6277,72 +6277,37 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("public_unencrypted on org scope must fail 400/403, got {st}: {txt}"),
     )?;
 
-    let (st, priv_pub, txt) =
+    // R3-H6 (#134): Unmaterialized backing coordinates MUST fail closed at publish time with
+    // 409 `catalog_backing_not_materialized` WITHOUT reserving version `1.0.0`!
+    let (st, priv_unmat, txt) =
         api_json(&mut alice_cli, "POST", "/api/cloud/catalog", Some(&priv_req), &[])?;
-    ensure_eq(st, 201, &format!("publish private DDI: {txt}"))?;
-    let priv_ddi_id = priv_pub["item"]["id"]
-        .as_str()
-        .unwrap_or("")
-        .to_owned();
     ensure_eq(
-        priv_ddi_id.as_str(),
-        format!("ddi:{personal_slug}:my-root:1.0.0").as_str(),
-        "private canonical id",
+        st,
+        409,
+        &format!("unmaterialized private DDI publish must return 409: {txt}"),
     )?;
     ensure_eq(
-        priv_pub["item"]["encryption_mode"].as_str(),
-        Some("encrypted"),
-        "private encryption_mode",
+        priv_unmat["error"].as_str(),
+        Some("catalog_backing_not_materialized"),
+        &format!("unexpected unmaterialized private publish error: {priv_unmat}"),
     )?;
 
-    let (st, org_pub, txt) = api_json(
+    let (st, org_unmat, txt) = api_json(
         &mut alice_cli,
         "POST",
         &format!("/api/cloud/orgs/{org_slug}/catalog"),
         Some(&org_req),
         &[],
     )?;
-    ensure_eq(st, 201, &format!("publish org DDI: {txt}"))?;
-    let org_ddi_id = org_pub["item"]["id"].as_str().unwrap_or("").to_owned();
     ensure_eq(
-        org_ddi_id.as_str(),
-        format!("ddi:{org_slug}:devtools:1.0.0").as_str(),
-        "org canonical id",
+        st,
+        409,
+        &format!("unmaterialized org DDI publish must return 409: {txt}"),
     )?;
     ensure_eq(
-        org_pub["item"]["encryption_mode"].as_str(),
-        Some("encrypted"),
-        "org encryption_mode",
-    )?;
-
-    // Immutable version: duplicate publish -> 409.
-    let (dup_st, _, _) = api_json(
-        &mut alice_cli,
-        "POST",
-        &format!("/api/cloud/orgs/{org_slug}/catalog"),
-        Some(&org_req),
-        &[],
-    )?;
-    ensure_eq(dup_st, 409, "duplicate catalog DDI version must return 409")?;
-
-    // Cross-tenant isolation: Bob receives 404 on both private and org DDIs and sees neither in list.
-    for hidden_id in [&priv_ddi_id, &org_ddi_id] {
-        let (gst, _, gtxt) = api_json(
-            &mut bob_cli,
-            "GET",
-            &format!("/api/cloud/catalog/{}", url_encode(hidden_id)),
-            None,
-            &[],
-        )?;
-        ensure_eq(gst, 404, &format!("cross-tenant GET {hidden_id} must be 404: {gtxt}"))?;
-    }
-    let (lst, bob_list, _) = api_json(&mut bob_cli, "GET", "/api/cloud/catalog", None, &[])?;
-    ensure_eq(lst, 200, "bob list catalog")?;
-    ensure(
-        !bob_list["items"]
-            .as_array()
-            .is_some_and(|arr| arr.iter().any(|it| it["id"] == org_ddi_id || it["id"] == priv_ddi_id)),
-        format!("bob catalog list leaked alice entries: {bob_list}"),
+        org_unmat["error"].as_str(),
+        Some("catalog_backing_not_materialized"),
+        &format!("unexpected unmaterialized org publish error: {org_unmat}"),
     )?;
 
     // 3. Cold-root delegation rejection (expired / wrong-scope / non-root / unpinned fail-closed).
@@ -6473,6 +6438,291 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         format!("root official_public without active pinned delegation expected 403/503, got {off_st}: {off_txt}"),
     )?;
 
+    // Create ZK-encrypted remote `cowfs` volumes for Alice's Cloud `/boot` ESP (`espboot`),
+    // materialized org & personal catalog sources (`src-dt`, `priv-root`), and a temporary source
+    // (`gone-dt`) deleted after publish to exercise `/claim` 409 `catalog_backing_not_materialized`.
+    let (st, esp_sr, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "espboot", "backing": "cowfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create espboot cowfs claim: {txt}"))?;
+    let esp_vol_id = esp_sr["sysroot"]["volume_id"]
+        .as_str()
+        .ok_or_else(|| fail("missing espboot volume_id"))?
+        .to_owned();
+    let (st, src_sr, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "src-dt", "backing": "cowfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create src-dt cowfs claim: {txt}"))?;
+    let src_vol_id = src_sr["sysroot"]["volume_id"]
+        .as_str()
+        .ok_or_else(|| fail("missing src-dt volume_id"))?
+        .to_owned();
+    let (st, gone_sr, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "gone-dt", "backing": "cowfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create gone-dt cowfs claim: {txt}"))?;
+    let gone_vol_id = gone_sr["sysroot"]["volume_id"]
+        .as_str()
+        .ok_or_else(|| fail("missing gone-dt volume_id"))?
+        .to_owned();
+    let (st, priv_sr, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{personal_slug}/namespaces/default/sysroots"),
+        Some(&json!({ "slug": "priv-root", "backing": "cowfs" })),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("create priv-root cowfs claim: {txt}"))?;
+    let priv_vol_id = priv_sr["sysroot"]["volume_id"]
+        .as_str()
+        .ok_or_else(|| fail("missing priv-root volume_id"))?
+        .to_owned();
+    let claimed_vol_id = format!("sr_{org_slug}_default_claimed-dt");
+
+    let page = ctx.page;
+    page.navigate(&format!("{}/", ctx.base_url))?;
+    wait_for_desktop_ready(page)?;
+    cloud_sign_in(
+        page,
+        &alice_name,
+        &pass,
+        Some(json!({
+            "cloud_fs": true,
+            "devices": ["archive", "media", "snd"],
+            "containers": true,
+            "relay": false,
+            "volumes": true,
+            "volume_ids": [esp_vol_id, src_vol_id, gone_vol_id, priv_vol_id, claimed_vol_id],
+            "volumes_ro": false,
+            "registry_pull": true,
+            "registry_push": true,
+            "registry_repos": [
+                format!("{org_slug}/devtools"),
+                format!("{personal_slug}/my-root"),
+            ],
+        })),
+    )?;
+    let sudo = ExecOpts {
+        sudo: true,
+        ..ExecOpts::default()
+    };
+    let materialize_cowfs_head = |ws_slug: &str, sr_slug: &str, marker: &str| -> Result<String> {
+        let att = exec_cmd_ok(
+            page,
+            &["sysrootctl", "attach", ws_slug, "default", sr_slug, "--json"],
+            sudo.clone(),
+        )?;
+        let mp = serde_json::from_str::<Value>(&att.stdout)
+            .map_err(|e| fail(format!("parse attach {sr_slug}: {e}")))?["mountpoint"]
+            .as_str()
+            .ok_or_else(|| fail(format!("missing {sr_slug} mountpoint")))?
+            .to_owned();
+        let w = exec_sh(
+            page,
+            &format!("printf '{marker}\\n' > {mp}/marker.txt && cowfs snapshot create {mp} v1"),
+            sudo.clone(),
+        )?;
+        ensure_eq(w.status, 0, &format!("seed {sr_slug} snapshot: {w:?}"))?;
+        let info = exec_cmd_ok(page, &["cowfs", "info", &mp, "--json"], sudo.clone())?;
+        let root_hex = serde_json::from_str::<Value>(&info.stdout)
+            .map_err(|e| fail(format!("parse cowfs info {sr_slug}: {e}")))?["root"]
+            .as_str()
+            .filter(|s| s.len() == 96)
+            .ok_or_else(|| fail(format!("missing 96-hex {sr_slug} root in {}", info.stdout)))?
+            .to_owned();
+        exec_cmd_ok(page, &["umount", &mp], sudo.clone())?;
+        Ok(root_hex)
+    };
+    let priv_root_sha384 = materialize_cowfs_head(&personal_slug, "priv-root", "phase3-private-ddi")?;
+    let src_root_sha384 = materialize_cowfs_head(&org_slug, "src-dt", "phase3-materialized-ddi")?;
+    let gone_root_sha384 = materialize_cowfs_head(&org_slug, "gone-dt", "phase3-gone-ddi")?;
+
+    // R3-H6 (#134): Prior 409 publish rejections must NOT have reserved `1.0.0`; wrong head returns
+    // 409 `catalog_root_digest_mismatch` (also without reserving `1.0.0`); authentic materialized
+    // heads publish with 201!
+    let priv_mat_req = build_signed_catalog_ddi_req(
+        &priv_pub_bundle,
+        &personal_org_id,
+        os_image::CatalogScope::Private,
+        os_image::DdiKind::Rootfs,
+        "my-root",
+        "1.0.0",
+        &priv_key_id,
+        1,
+        &priv_root_sha384,
+        "encrypted",
+        None,
+        Some(&personal_tenant),
+        Some(&priv_vol_id),
+        None,
+        None,
+        Some("Alice private rootfs DDI"),
+    )?;
+    let (st, priv_pub, txt) =
+        api_json(&mut alice_cli, "POST", "/api/cloud/catalog", Some(&priv_mat_req), &[])?;
+    ensure_eq(st, 201, &format!("publish materialized private DDI: {txt}"))?;
+    let priv_ddi_id = priv_pub["item"]["id"].as_str().unwrap_or("").to_owned();
+    ensure_eq(
+        priv_ddi_id.as_str(),
+        format!("ddi:{personal_slug}:my-root:1.0.0").as_str(),
+        "private canonical id",
+    )?;
+    ensure_eq(
+        priv_pub["item"]["encryption_mode"].as_str(),
+        Some("encrypted"),
+        "private encryption_mode",
+    )?;
+
+    let wrong_root_req = build_signed_catalog_ddi_req(
+        &org_pub_bundle,
+        &org_id,
+        os_image::CatalogScope::Org,
+        os_image::DdiKind::Sysext,
+        "devtools",
+        "1.0.0",
+        &org_key_id,
+        1,
+        &digest_a,
+        "encrypted",
+        Some(&org_slug),
+        Some(&tenant),
+        Some(&src_vol_id),
+        None,
+        None,
+        Some("Wrong head digest"),
+    )?;
+    let (st, wr_body, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/catalog"),
+        Some(&wrong_root_req),
+        &[],
+    )?;
+    ensure_eq(st, 409, &format!("mismatched root publish must return 409: {txt}"))?;
+    ensure_eq(
+        wr_body["error"].as_str(),
+        Some("catalog_root_digest_mismatch"),
+        &format!("unexpected wrong-root publish error: {wr_body}"),
+    )?;
+
+    let org_mat_req = build_signed_catalog_ddi_req(
+        &org_pub_bundle,
+        &org_id,
+        os_image::CatalogScope::Org,
+        os_image::DdiKind::Sysext,
+        "devtools",
+        "1.0.0",
+        &org_key_id,
+        1,
+        &src_root_sha384,
+        "encrypted",
+        Some(&org_slug),
+        Some(&tenant),
+        Some(&src_vol_id),
+        None,
+        None,
+        Some("Verified Official Root [spoofed label]"),
+    )?;
+    let (st, org_pub, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/catalog"),
+        Some(&org_mat_req),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("publish materialized org DDI: {txt}"))?;
+    let org_ddi_id = org_pub["item"]["id"].as_str().unwrap_or("").to_owned();
+    ensure_eq(
+        org_ddi_id.as_str(),
+        format!("ddi:{org_slug}:devtools:1.0.0").as_str(),
+        "org canonical id",
+    )?;
+    ensure_eq(
+        org_pub["item"]["encryption_mode"].as_str(),
+        Some("encrypted"),
+        "org encryption_mode",
+    )?;
+
+    // Immutable version: duplicate publish -> 409.
+    let (dup_st, _, _) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/catalog"),
+        Some(&org_mat_req),
+        &[],
+    )?;
+    ensure_eq(dup_st, 409, "duplicate catalog DDI version must return 409")?;
+
+    // Publish a second org DDI backed by `gone-dt`, then delete `gone-dt` so `/claim` still
+    // exercises 409 `catalog_backing_not_materialized` when a backing volume disappears later.
+    let gone_req = build_signed_catalog_ddi_req(
+        &org_pub_bundle,
+        &org_id,
+        os_image::CatalogScope::Org,
+        os_image::DdiKind::Sysext,
+        "devtools-gone",
+        "1.0.0",
+        &org_key_id,
+        1,
+        &gone_root_sha384,
+        "encrypted",
+        Some(&org_slug),
+        Some(&tenant),
+        Some(&gone_vol_id),
+        None,
+        None,
+        Some("Deleted backing volume test DDI"),
+    )?;
+    let (st, gone_pub, txt) = api_json(
+        &mut alice_cli,
+        "POST",
+        &format!("/api/cloud/orgs/{org_slug}/catalog"),
+        Some(&gone_req),
+        &[],
+    )?;
+    ensure_eq(st, 201, &format!("publish gone-dt org DDI: {txt}"))?;
+    let gone_ddi_id = gone_pub["item"]["id"].as_str().unwrap_or("").to_owned();
+    let (dst, _, dtxt) = api_json(
+        &mut alice_cli,
+        "DELETE",
+        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots/gone-dt"),
+        None,
+        &[],
+    )?;
+    ensure_eq(dst, 200, &format!("delete gone-dt backing sysroot: {dtxt}"))?;
+
+    // Cross-tenant isolation: Bob receives 404 on both private and org DDIs and sees neither in list.
+    for hidden_id in [&priv_ddi_id, &org_ddi_id] {
+        let (gst, _, gtxt) = api_json(
+            &mut bob_cli,
+            "GET",
+            &format!("/api/cloud/catalog/{}", url_encode(hidden_id)),
+            None,
+            &[],
+        )?;
+        ensure_eq(gst, 404, &format!("cross-tenant GET {hidden_id} must be 404: {gtxt}"))?;
+    }
+    let (lst, bob_list, _) = api_json(&mut bob_cli, "GET", "/api/cloud/catalog", None, &[])?;
+    ensure_eq(lst, 200, "bob list catalog")?;
+    ensure(
+        !bob_list["items"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|it| it["id"] == org_ddi_id || it["id"] == priv_ddi_id)),
+        format!("bob catalog list leaked alice entries: {bob_list}"),
+    )?;
+
     // 4. H3 independent consumer publisher-pin enforcement + B1 unmaterialized backing guard.
     //    Unpinned direct `/claim` and `POST .../sysroots` (`backing: "oci"`) MUST return 403!
     let (unpin_st, unpin_body, unpin_txt) = api_json(
@@ -6519,8 +6769,8 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
         &format!("unexpected unpinned direct oci error: {unpin_dir_body}"),
     )?;
 
-    // Pin Alice's authentic org publisher key in consumer org `org_slug` -> unmaterialized backing
-    // `vol_{org_slug}_devtools` must return 409 `catalog_backing_not_materialized` (B1)!
+    // Pin Alice's authentic org publisher key in consumer org `org_slug` -> claiming `gone_ddi_id`
+    // (whose backing volume was deleted after publish) must return 409 `catalog_backing_not_materialized` (B1)!
     let (tp_st, tp_body, tp_txt) = api_json(
         &mut alice_cli,
         "POST",
@@ -6544,7 +6794,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     let (unmat_st, unmat_body, unmat_txt) = api_json(
         &mut alice_cli,
         "POST",
-        &format!("/api/cloud/catalog/{}/claim", url_encode(&org_ddi_id)),
+        &format!("/api/cloud/catalog/{}/claim", url_encode(&gone_ddi_id)),
         Some(&json!({
             "org": org_slug,
             "namespace": "default",
@@ -6593,59 +6843,7 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     )?;
     ensure_eq(bob_claim_st, 404, "cross-tenant catalog claim must return 404")?;
 
-    // Create ZK-encrypted remote `cowfs` volumes for Alice's Cloud `/boot` ESP (`espboot`) and
-    // a materialized catalog source snapshot (`src-dt`) verified in Step 6 below.
-    let (st, esp_sr, txt) = api_json(
-        &mut alice_cli,
-        "POST",
-        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
-        Some(&json!({ "slug": "espboot", "backing": "cowfs" })),
-        &[],
-    )?;
-    ensure_eq(st, 201, &format!("create espboot cowfs claim: {txt}"))?;
-    let esp_vol_id = esp_sr["sysroot"]["volume_id"]
-        .as_str()
-        .ok_or_else(|| fail("missing espboot volume_id"))?
-        .to_owned();
-    let (st, src_sr, txt) = api_json(
-        &mut alice_cli,
-        "POST",
-        &format!("/api/cloud/orgs/{org_slug}/namespaces/default/sysroots"),
-        Some(&json!({ "slug": "src-dt", "backing": "cowfs" })),
-        &[],
-    )?;
-    ensure_eq(st, 201, &format!("create src-dt cowfs claim: {txt}"))?;
-    let src_vol_id = src_sr["sysroot"]["volume_id"]
-        .as_str()
-        .ok_or_else(|| fail("missing src-dt volume_id"))?
-        .to_owned();
-    let claimed_vol_id = format!("sr_{org_slug}_default_claimed-dt");
-
     // 5. Independent `publisher-pins` verification in Settings Catalog Browser (`#settings-tab-catalog`).
-    let page = ctx.page;
-    page.navigate(&format!("{}/", ctx.base_url))?;
-    wait_for_desktop_ready(page)?;
-    cloud_sign_in(
-        page,
-        &alice_name,
-        &pass,
-        Some(json!({
-            "cloud_fs": true,
-            "devices": ["archive", "media", "snd"],
-            "containers": true,
-            "relay": false,
-            "volumes": true,
-            "volume_ids": [esp_vol_id, src_vol_id, claimed_vol_id],
-            "volumes_ro": false,
-            "registry_pull": true,
-            "registry_push": true,
-            "registry_repos": [
-                format!("{org_slug}/devtools"),
-                format!("{personal_slug}/my-root"),
-            ],
-        })),
-    )?;
-
     open_app(page, "settings")?;
     let sframe = settings_frame(page)?;
     sframe.wait_for(
@@ -6746,10 +6944,6 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
 
     // 6. Linux-faithful `.tar` import via `importctl` (`..` & quota rejected; raw `\x7fELF` preserved)
     //    + seed Cloud `/boot` ESP with duplicate `os-local.conf` filename + verify ELF `/usr/bin/init` ENOEXEC.
-    let sudo = ExecOpts {
-        sudo: true,
-        ..ExecOpts::default()
-    };
     let mut elf_init = vec![0u8; 64];
     elf_init[0..8].copy_from_slice(b"\x7fELF\x02\x01\x01\0");
     let trav_tar_b64 = base64::engine::general_purpose::STANDARD
@@ -6855,36 +7049,9 @@ fn phase3_catalog_and_boot(ctx: &SuiteContext<'_>) -> Result<()> {
     ensure_eq(r_esp.status, 0, &format!("seed cloud ESP duplicate os-local.conf: {r_esp:?}"))?;
     exec_cmd_ok(page, &["umount", &esp_mp], sudo.clone())?;
 
-    // Materialize `src-dt` cowfs head, publish dual-signed `devtools-mat:1.0.0`, claim via both
+    // Publish dual-signed `devtools-mat:1.0.0` referencing materialized `src-dt`, claim via both
     // `/claim` and `POST .../sysroots` (`backing: "oci"`) using the pinned org key from Step 5,
     // and attach `claimed-dt` read-only to verify end-to-end B1 + H3 pinned-root read!
-    let att_src = exec_cmd_ok(
-        page,
-        &["sysrootctl", "attach", &org_slug, "default", "src-dt", "--json"],
-        sudo.clone(),
-    )?;
-    let src_mp = serde_json::from_str::<Value>(&att_src.stdout)
-        .map_err(|e| fail(format!("parse attach src-dt: {e}")))?["mountpoint"]
-        .as_str()
-        .ok_or_else(|| fail("missing src-dt mountpoint"))?
-        .to_owned();
-    let r_src_write = exec_sh(
-        page,
-        &format!(
-            "printf 'phase3-materialized-ddi\\n' > {src_mp}/marker.txt && cowfs snapshot create {src_mp} v1"
-        ),
-        sudo.clone(),
-    )?;
-    ensure_eq(r_src_write.status, 0, &format!("seed src-dt snapshot: {r_src_write:?}"))?;
-    let src_info = exec_cmd_ok(page, &["cowfs", "info", &src_mp, "--json"], sudo.clone())?;
-    let src_root_sha384 = serde_json::from_str::<Value>(&src_info.stdout)
-        .map_err(|e| fail(format!("parse cowfs info src-dt: {e}")))?["root"]
-        .as_str()
-        .filter(|s| s.len() == 96)
-        .ok_or_else(|| fail(format!("missing 96-hex src-dt root in {}", src_info.stdout)))?
-        .to_owned();
-    exec_cmd_ok(page, &["umount", &src_mp], sudo.clone())?;
-
     let mat_req = build_signed_catalog_ddi_req(
         &org_pub_bundle,
         &org_id,

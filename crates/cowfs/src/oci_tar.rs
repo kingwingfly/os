@@ -1545,7 +1545,51 @@ pub async fn export_and_push_oci_image<
     os: &str,
     runtime_config: Option<OciRuntimeConfig>,
 ) -> Result<CowfsOciPushResp> {
+    export_and_push_oci_image_checked(
+        fs,
+        client,
+        repo,
+        reference,
+        export_opts,
+        architecture,
+        os,
+        runtime_config,
+        None,
+    )
+    .await
+}
+
+/// Export a pinned `cowfs` root as a standard runnable OCI tar+gzip image and push it to an OCI
+/// Distribution v1.1 registry, enforcing an optional `expected_root_digest` (`Errno::ESTALE` on
+/// mismatch or concurrent commit during export) and returning the exact root head captured BEFORE
+/// export/upload (`#134` R3-H16).
+#[allow(clippy::too_many_arguments)]
+pub async fn export_and_push_oci_image_checked<
+    H: HeadStore + 'static,
+    P: PackStore + 'static,
+    T: OciTransport,
+>(
+    fs: &CowFs<H, P>,
+    client: &OciClient<T>,
+    repo: &str,
+    reference: &str,
+    export_opts: &OciTarExportOptions,
+    architecture: &str,
+    os: &str,
+    runtime_config: Option<OciRuntimeConfig>,
+    expected_root_digest: Option<cowtree::Digest>,
+) -> Result<CowfsOciPushResp> {
+    let export_head = fs.current_head();
+    if let Some(expected) = expected_root_digest
+        && export_head.root != expected
+    {
+        return Err(Errno::ESTALE);
+    }
     let layer = export_cowfs_oci_tar_layer(fs, export_opts).await?;
+    let post_export_head = fs.current_head();
+    if post_export_head.root != export_head.root || post_export_head.epoch != export_head.epoch {
+        return Err(Errno::ESTALE);
+    }
     let (_cfg, cfg_bytes, cfg_desc) = build_oci_image_config(
         vec![layer.diff_id.clone()],
         architecture,
@@ -1587,7 +1631,6 @@ pub async fn export_and_push_oci_image<
         )
         .await?;
     use base64::Engine as _;
-    let cur_head = fs.current_head();
     let manifest_bytes_b64 = (manifest_bytes.len() <= 2 * 1024 * 1024)
         .then(|| base64::engine::general_purpose::STANDARD.encode(&manifest_bytes));
     Ok(CowfsOciPushResp {
@@ -1598,8 +1641,8 @@ pub async fn export_and_push_oci_image<
         shards: 1,
         packs_pushed: 1,
         bytes_pushed,
-        volume: Some(cur_head.volume.0),
-        root_sha384: Some(cur_head.root.to_hex()),
+        volume: Some(export_head.volume.0),
+        root_sha384: Some(export_head.root.to_hex()),
         manifest_size: Some(manifest_bytes.len() as u64),
         manifest_bytes_b64,
     })

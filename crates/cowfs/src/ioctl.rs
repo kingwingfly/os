@@ -8,7 +8,7 @@ use crate::oci_snapshot::{
 };
 use crate::oci_tar::{
     OciTarExportOptions, OciTarImportOptions, OciTarLayerInput, SetuidPolicy,
-    export_and_push_oci_image, export_cowfs_oci_tar_layer, import_oci_tar_layers,
+    export_cowfs_oci_tar_layer, import_oci_tar_layers,
 };
 use crate::send_recv::{ReceiveTarget, StreamSink, StreamSource, receive_snapshot, send_snapshot};
 use abi::Errno;
@@ -955,19 +955,58 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         req.allow_public_unencrypted,
                     )
                     .await?;
-                    if !fs.is_read_only() {
+                    let committed_head = if !fs.is_read_only() {
                         fs.commit_tx_group().await?;
-                        let committed_head = fs.current_head();
+                        let ch = fs.current_head();
                         enforce_oci_tar_push_policy(
                             &*self.head_store,
-                            &committed_head,
+                            &ch,
                             fs.crypto().is_some_and(|c| c.is_encrypted()),
                             fs.crypto_is_locked(),
                             req.allow_public_unencrypted,
                         )
                         .await?;
+                        ch
+                    } else {
+                        cur_head
+                    };
+                    if let Some(exp) = expected_root_digest
+                        && committed_head.root != exp
+                    {
+                        return Err(Errno::ESTALE);
                     }
-                    return export_and_push_oci_image(
+                    if !fs.is_read_only() {
+                        // R3-H16 (#134): Export from an immutable ReadOnly view matching the exact
+                        // committed head so concurrent writes cannot mutate the exported tar or
+                        // post-upload receipt head.
+                        let mut ro_cfg = CowFsConfig::local_browser(Rc::clone(&self.clock));
+                        if let Some(ctx) = fs.crypto() {
+                            ro_cfg = ro_cfg.with_crypto(ctx.clone());
+                        }
+                        let ro_fs = CowFs::open(
+                            Rc::clone(&self.head_store),
+                            Rc::clone(&self.pack_store),
+                            self.volume.clone(),
+                            CowFsOpenMode::ReadOnly,
+                            ro_cfg,
+                        )
+                        .await?;
+                        let res = crate::oci_tar::export_and_push_oci_image_checked(
+                            &ro_fs,
+                            &client,
+                            &oci_ref.repo,
+                            &oci_ref.reference,
+                            &OciTarExportOptions::default(),
+                            "wasm32",
+                            "wasi",
+                            None,
+                            Some(committed_head.root),
+                        )
+                        .await;
+                        let _ = ro_fs.close_clean().await;
+                        return res;
+                    }
+                    return crate::oci_tar::export_and_push_oci_image_checked(
                         fs,
                         &client,
                         &oci_ref.repo,
@@ -976,6 +1015,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         "wasm32",
                         "wasi",
                         None,
+                        Some(committed_head.root),
                     )
                     .await;
                 }
@@ -993,10 +1033,18 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                         req.allow_public_unencrypted,
                     )
                     .await;
+                    let root_res = if let Some(exp) = expected_root_digest
+                        && pinned_head.root != exp
+                    {
+                        Err(Errno::ESTALE)
+                    } else {
+                        Ok(())
+                    };
                     if let Some(p) = pin {
                         let _ = self.head_store.unpin_ro_root(p).await;
                     }
                     policy_res?;
+                    root_res?;
                 }
                 let mode = match req.snapshot.as_deref() {
                     Some(snap) => CowFsOpenMode::Snapshot(snap.to_string()),
@@ -1024,7 +1072,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     let _ = ro_fs.close_clean().await;
                     return Err(e);
                 }
-                let res = export_and_push_oci_image(
+                let res = crate::oci_tar::export_and_push_oci_image_checked(
                     &ro_fs,
                     &client,
                     &oci_ref.repo,
@@ -1033,6 +1081,7 @@ impl<H: HeadStore + 'static, P: PackStore + 'static> VolumeDevice for CowFsVolum
                     "wasm32",
                     "wasi",
                     None,
+                    expected_root_digest,
                 )
                 .await;
                 let _ = ro_fs.close_clean().await;
@@ -1570,6 +1619,189 @@ mod tests {
             assert_eq!(resp.volume, "h6-pub");
             assert!(!pub_sink.0.is_empty());
             assert!(resp.entries_exported >= 1);
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn r3_h16_tar_push_checks_expected_root_and_returns_pre_upload_head() {
+        use std::cell::Cell;
+        use vfs::vblk::OciHttpReply;
+
+        struct MutatingRegistryTransport {
+            fs: Rc<CowFs<MemoryHeadStore, MemoryPackStore>>,
+            mutated: Cell<bool>,
+        }
+        impl OciTransport for MutatingRegistryTransport {
+            fn request<'a>(
+                &'a self,
+                method: &'a str,
+                url: &'a str,
+                _headers: &'a [(String, String)],
+                body: &'a [u8],
+            ) -> BoxFuture<'a, OciHttpReply> {
+                Box::pin(async move {
+                    if method == "HEAD" && url.contains("/blobs/") {
+                        return Ok(OciHttpReply {
+                            status: 404,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        });
+                    }
+                    if method == "POST" && url.contains("/blobs/uploads/") {
+                        return Ok(OciHttpReply {
+                            status: 202,
+                            headers: vec![("location".into(), url.to_string())],
+                            body: Vec::new(),
+                        });
+                    }
+                    if method == "PUT" && url.contains("/blobs/uploads/") {
+                        let dig = crate::oci_sha256(body).to_prefixed();
+                        return Ok(OciHttpReply {
+                            status: 201,
+                            headers: vec![("docker-content-digest".into(), dig)],
+                            body: Vec::new(),
+                        });
+                    }
+                    if method == "PUT" && url.contains("/manifests/") {
+                        // Simulate a concurrent write + commit on the live RW mount mid-upload.
+                        if !self.mutated.replace(true) {
+                            let mut wopts = OpenOptions::new();
+                            wopts.write(true);
+                            wopts.create(true);
+                            let (_, fh) = self
+                                .fs
+                                .create(&Cred::root(), &self.fs.root(), "after.txt", 0o644, &wopts)
+                                .await
+                                .unwrap();
+                            self.fs
+                                .write_at(&fh, b"concurrent-write", WriteAt::Offset(0))
+                                .await
+                                .unwrap();
+                            self.fs.release(&fh).await.unwrap();
+                            self.fs.commit_tx_group().await.unwrap();
+                        }
+                        let dig = crate::oci_sha256(body).to_prefixed();
+                        return Ok(OciHttpReply {
+                            status: 201,
+                            headers: vec![("docker-content-digest".into(), dig)],
+                            body: Vec::new(),
+                        });
+                    }
+                    Ok(OciHttpReply {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    })
+                })
+            }
+        }
+
+        vfs::now_or_never(async {
+            let hs = Rc::new(MemoryHeadStore::new());
+            let ps = Rc::new(MemoryPackStore::new());
+            let vol = VolumeId("r3-h16-tar".into());
+            let now = (test_clock())();
+            let pub_ctx = VolumeCryptoContext::public_unencrypted();
+            CowFs::format_volume_with_crypto(
+                &*hs,
+                &*ps,
+                vol.clone(),
+                0,
+                0,
+                0o755,
+                now,
+                None,
+                Some(&pub_ctx),
+            )
+            .await
+            .unwrap();
+            let fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    vol.clone(),
+                    CowFsOpenMode::ReadWrite(WriterMode::Exclusive),
+                    CowFsConfig::local_browser(test_clock()).with_crypto(pub_ctx),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut wopts = OpenOptions::new();
+            wopts.write(true);
+            wopts.create(true);
+            let (_, fh) = fs
+                .create(&Cred::root(), &fs.root(), "before.txt", 0o644, &wopts)
+                .await
+                .unwrap();
+            fs.write_at(&fh, b"v1", WriteAt::Offset(0)).await.unwrap();
+            fs.release(&fh).await.unwrap();
+            fs.commit_tx_group().await.unwrap();
+            let head_before = fs.current_head().root.to_hex();
+
+            let dev = CowFsVolumeDevice::from_mounted(Rc::clone(&fs));
+            let transport = Rc::new(MutatingRegistryTransport {
+                fs: Rc::clone(&fs),
+                mutated: Cell::new(false),
+            });
+
+            // 1. Wrong `expected_root_sha384` fails closed with ESTALE before touching registry.
+            let wrong_req = CowfsOciPushReq {
+                reference: "official/app:1.0.0".into(),
+                volume: Some(vol.0.clone()),
+                snapshot: None,
+                tar: true,
+                max_layers_per_shard: None,
+                allow_public_unencrypted: true,
+                expected_root_sha384: Some("ff".repeat(48)),
+                attach_signature: None,
+            };
+            assert_eq!(
+                dev.cowfs_oci_push(&wrong_req, Rc::clone(&transport) as Rc<dyn OciTransport>)
+                    .await
+                    .unwrap_err(),
+                Errno::ESTALE
+            );
+            assert!(!transport.mutated.get());
+
+            // 2. Matching `expected_root_sha384` succeeds and returns the exact pre-upload head
+            //    even though a concurrent write committed during `PUT /manifests/...`!
+            let ok_req = CowfsOciPushReq {
+                expected_root_sha384: Some(head_before.clone()),
+                ..wrong_req
+            };
+            let resp = dev
+                .cowfs_oci_push(&ok_req, Rc::clone(&transport) as Rc<dyn OciTransport>)
+                .await
+                .unwrap();
+            assert!(transport.mutated.get());
+            let head_after = fs.current_head().root.to_hex();
+            assert_ne!(head_after, head_before);
+            assert_eq!(resp.root_sha384.as_deref(), Some(head_before.as_str()));
+            assert_eq!(resp.volume.as_deref(), Some(vol.0.as_str()));
+
+            // 3. Direct `export_and_push_oci_image_checked` on live RW `fs` also preserves pre-upload head!
+            let transport2 = Rc::new(MutatingRegistryTransport {
+                fs: Rc::clone(&fs),
+                mutated: Cell::new(false),
+            });
+            let head_v2 = fs.current_head().root;
+            let client = OciClient::new("https://registry.invalid", transport2);
+            let resp2 = crate::oci_tar::export_and_push_oci_image_checked(
+                &fs,
+                &client,
+                "official/app",
+                "1.0.1",
+                &OciTarExportOptions::default(),
+                "wasm32",
+                "wasi",
+                None,
+                Some(head_v2),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp2.root_sha384.as_deref(), Some(head_v2.to_hex().as_str()));
+            let _ = fs.close_clean().await;
         })
         .unwrap();
     }

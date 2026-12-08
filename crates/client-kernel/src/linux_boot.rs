@@ -1669,11 +1669,16 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
             }
             let uuid =
                 default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+            let seeded_bls = seeded_default_bls_entry(
+                uuid,
+                version,
+                signed_kernel.map(|(raw, _)| raw),
+            );
             esp_write_file(
                 &fs,
                 &["loader", "entries"],
                 BOOT_DEFAULT_ENTRY_ID,
-                format_bls_entry(&default_local_bls_entry(uuid, version)).as_bytes(),
+                format_bls_entry(&seeded_bls).as_bytes(),
             )
             .await?;
             esp_write_file(
@@ -1715,11 +1720,33 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
                 }
             }
         }
-        if needs_upgrade {
+        let refreshed_bls = match esp_read_file(&fs, &["loader", "entries", BOOT_DEFAULT_ENTRY_ID])
+            .await
+        {
+            Ok(existing_raw) => stock_default_bls_refresh_for_uki(
+                &existing_raw,
+                default_local_uuid,
+                version,
+                upg.kernel_raw,
+            ),
+            Err(_) => None,
+        };
+        if needs_upgrade || refreshed_bls.is_some() {
             let upgrade: vfs::Result<()> = async {
                 let _defer = fs.defer_auto_commit();
-                for (name, bytes) in defaults {
-                    esp_write_file(&fs, &[], name, bytes).await?;
+                if needs_upgrade {
+                    for (name, bytes) in defaults {
+                        esp_write_file(&fs, &[], name, bytes).await?;
+                    }
+                }
+                if let Some(ref bls_bytes) = refreshed_bls {
+                    esp_write_file(
+                        &fs,
+                        &["loader", "entries"],
+                        BOOT_DEFAULT_ENTRY_ID,
+                        bls_bytes,
+                    )
+                    .await?;
                 }
                 fs.commit_tx_group().await?;
                 Ok(())
@@ -1736,6 +1763,66 @@ pub async fn open_or_create_esp_with_seed<H: HeadStore + 'static, P: PackStore +
         fs,
         newly_created,
     })
+}
+
+/// Build the stock default local BLS entry (`os-local.conf`), deriving options from the signed
+/// `os.wasm.uki` descriptor's `default_cmdline` when present (e.g. `--recovery` UKI with `ro` and
+/// `systemd.volatile=yes`) so a fresh recovery ESP never conflicts with its own stock entry
+/// (`#134` R3-H10).
+pub(crate) fn seeded_default_bls_entry(
+    uuid: Option<&str>,
+    version: &str,
+    signed_kernel_raw: Option<&[u8]>,
+) -> BlsEntry {
+    let mut entry = default_local_bls_entry(uuid, version);
+    if let Some(raw) = signed_kernel_raw
+        && let Ok(desc) = parse_kernel_descriptor(raw)
+        && desc.is_uki()
+        && let Some(def) = desc
+            .default_cmdline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        entry.options = vec![def.to_string()];
+        if def.split_whitespace().any(|t| t == "os.recovery=1") {
+            entry.title = "OS Recovery (CowFS)".into();
+        }
+    }
+    entry
+}
+
+/// If `existing_raw` is an unmodified stock `default_local_bls_entry` (`rw`) and `kernel_raw` is a
+/// signed UKI whose `default_cmdline` differs (e.g. upgrading to `--recovery` `ro`), return the
+/// refreshed BLS entry text; user-customized entries are never overwritten (`#134` R3-H10).
+pub(crate) fn stock_default_bls_refresh_for_uki(
+    existing_raw: &[u8],
+    default_local_uuid: Option<&str>,
+    version: &str,
+    kernel_raw: &[u8],
+) -> Option<Vec<u8>> {
+    let existing_text = std::str::from_utf8(existing_raw).ok()?;
+    let existing_entry = abi::boot::parse_bls_entry(BOOT_DEFAULT_ENTRY_ID, existing_text).ok()?;
+    let desc = parse_kernel_descriptor(kernel_raw).ok()?;
+    if !desc.is_uki() {
+        return None;
+    }
+    let clean_uuid =
+        default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+    let stock_auto = default_local_bls_entry(None, version);
+    let stock_uuid = clean_uuid.map(|u| default_local_bls_entry(Some(u), version));
+    let is_stock_default = existing_entry.options == stock_auto.options
+        || stock_uuid
+            .as_ref()
+            .is_some_and(|s| existing_entry.options == s.options);
+    if !is_stock_default {
+        return None;
+    }
+    let refreshed = seeded_default_bls_entry(clean_uuid, version, Some(kernel_raw));
+    if refreshed.options == existing_entry.options {
+        return None;
+    }
+    Some(format_bls_entry(&refreshed).into_bytes())
 }
 
 /// Inspect any local or read-only Cloud `/boot` ESP filesystem, tagging every discovered BLS
@@ -2979,19 +3066,16 @@ pub async fn reject_symlink_ancestors_at_prefix(
     Ok(())
 }
 
-/// Validate and apply a Stage 1 / desktop boot-option `bind_mounts` entry against the immutable
-/// [`LockedBootPolicy`] (`#134` R2-H8 / R2-H9): rejects locked system paths (`/`, `/boot`, `/usr`,
-/// `/etc`, `/proc`, `/dev`, `/sys`, `/run`), rejects any symlink component along the target path,
-/// rejects writable binds under volatile `/var` or `/etc`, and enforces read-only binds via
-/// `MS_BIND | MS_REMOUNT | MS_RDONLY` (unmounting on failure).
-pub async fn validate_and_apply_boot_bind_mount(
+/// Validate a Stage 1 / desktop boot-option `bind_mounts` entry target against the immutable
+/// [`LockedBootPolicy`] without modifying mounts, returning the normalized guest target path
+/// (`#134` R2-H8 / R3-H14).
+pub async fn validate_boot_bind_mount(
     vfs: &Vfs,
     prefix: &str,
-    source: &str,
     target: &str,
     read_only: bool,
     policy: &LockedBootPolicy,
-) -> Result<(), Error> {
+) -> Result<String, Error> {
     let raw_target = if target.starts_with('/') {
         target.to_string()
     } else {
@@ -3013,6 +3097,23 @@ pub async fn validate_and_apply_boot_bind_mount(
     {
         return Err(boot_error(target, Errno::EPERM));
     }
+    Ok(norm_target)
+}
+
+/// Validate and apply a Stage 1 / desktop boot-option `bind_mounts` entry against the immutable
+/// [`LockedBootPolicy`] (`#134` R2-H8 / R2-H9): rejects locked system paths (`/`, `/boot`, `/usr`,
+/// `/etc`, `/proc`, `/dev`, `/sys`, `/run`), rejects any symlink component along the target path,
+/// rejects writable binds under volatile `/var` or `/etc`, and enforces read-only binds via
+/// `MS_BIND | MS_REMOUNT | MS_RDONLY` (unmounting on failure).
+pub async fn validate_and_apply_boot_bind_mount(
+    vfs: &Vfs,
+    prefix: &str,
+    source: &str,
+    target: &str,
+    read_only: bool,
+    policy: &LockedBootPolicy,
+) -> Result<(), Error> {
+    let norm_target = validate_boot_bind_mount(vfs, prefix, target, read_only, policy).await?;
     let dst = if prefix.trim_end_matches('/').is_empty() {
         norm_target.clone()
     } else {
@@ -6424,5 +6525,181 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             .unwrap_err(),
             Errno::EROFS
         );
+    }
+
+    #[test]
+    fn r3_h10_recovery_uki_seeds_ro_default_bls_and_refreshes_stock_entry() {
+        let rec_cmd =
+            "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+        let tpl = "ab".repeat(48);
+        let uki = abi::boot::default_uki_descriptor(
+            "3.0.0-os",
+            &"11".repeat(48),
+            &"22".repeat(48),
+            Some(rec_cmd),
+            Some(&tpl),
+        );
+        let uki_raw = serde_json::to_vec(&uki).unwrap();
+
+        let seeded = seeded_default_bls_entry(None, "3.0.0-os", Some(&uki_raw));
+        assert_eq!(seeded.options, vec![rec_cmd.to_string()]);
+        assert!(
+            abi::boot::check_uki_requested_root_conflict(&seeded, &uki, None, false).is_ok(),
+            "seeded recovery default BLS entry must match recovery UKI ro target"
+        );
+
+        // Stock `rw` default entry conflicts with recovery UKI and IS refreshed on upgrade.
+        let stock_rw = default_local_bls_entry(None, "3.0.0-os");
+        assert!(abi::boot::check_uki_requested_root_conflict(&stock_rw, &uki, None, false).is_err());
+        let refreshed_raw = stock_default_bls_refresh_for_uki(
+            format_bls_entry(&stock_rw).as_bytes(),
+            None,
+            "3.0.0-os",
+            &uki_raw,
+        )
+        .expect("stock rw default entry must refresh for recovery UKI");
+        let refreshed =
+            abi::boot::parse_bls_entry(BOOT_DEFAULT_ENTRY_ID, std::str::from_utf8(&refreshed_raw).unwrap())
+                .unwrap();
+        assert_eq!(refreshed.options, vec![rec_cmd.to_string()]);
+
+        // User-customized entry is NOT silently overwritten on upgrade.
+        let mut custom = stock_rw;
+        custom.options = vec!["root=cowfs:UUID=auto rw custom_opt=1".into()];
+        assert!(
+            stock_default_bls_refresh_for_uki(
+                format_bls_entry(&custom).as_bytes(),
+                None,
+                "3.0.0-os",
+                &uki_raw,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn r3_h14_upfront_bind_validation_and_carrier_restore_preserve_mounts() {
+        let (vfs, _dm) = block_on(boot_test_vfs());
+        let sys_ns = vfs.system_namespace();
+        let root_cred = Cred::root();
+        let carrier_backing = |tag: &str| {
+            Rc::new(vfs::MountBacking::new(
+                Rc::new(MemFs::new(
+                    vfs::FsId(format!("tmpfs:{tag}")),
+                    10,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (1_700_000_000, 0)),
+                )),
+                vfs::FsType::TmpFs,
+            ))
+        };
+        for dir in [
+            "/mnt",
+            "/mnt/local",
+            "/mnt/shared",
+            "/opt",
+            "/opt/private",
+            "/sysroot",
+            "/sysroot/mnt",
+            "/sysroot/mnt/local",
+            "/sysroot/mnt/shared",
+            "/sysroot/opt",
+            "/sysroot/opt/private",
+            "/sysroot/var",
+            "/sysroot/var/sub",
+            "/sysroot/usr",
+        ] {
+            block_on(ensure_dir(&vfs, dir, 0o755)).unwrap();
+        }
+        let _local_id = block_on(vfs.mount_on_namespace(
+            &sys_ns,
+            &root_cred,
+            carrier_backing("local"),
+            None,
+            "tmpfs:local",
+            "/mnt/local",
+            vfs::MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        let policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "11".repeat(48),
+            initrd_sha384: None,
+            default_cmdline: Some("root=cowfs:UUID=auto ro systemd.volatile=yes".into()),
+            expected_root_sha384: None,
+            extra_sidecars: Vec::new(),
+            effective_cmdline: "root=cowfs:UUID=auto ro systemd.volatile=yes".into(),
+            root_target: abi::boot::parse_root_target_from_cmdline("root=cowfs:UUID=auto ro")
+                .unwrap(),
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+
+        // Upfront validation catches locked paths and writable volatile targets before any MS_MOVE.
+        assert_eq!(
+            block_on(validate_boot_bind_mount(&vfs, "/sysroot", "/usr", true, &policy))
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert_eq!(
+            block_on(validate_boot_bind_mount(&vfs, "/sysroot", "/var/sub", false, &policy))
+                .unwrap_err()
+                .errno,
+            Errno::EPERM
+        );
+        assert!(block_on(validate_boot_bind_mount(&vfs, "/sysroot", "/var/sub", true, &policy)).is_ok());
+
+        // Moving carrier to `/sysroot/mnt/local` and rolling back on bind rejection restores `/mnt/local`.
+        block_on(vfs.mount(
+            INIT_PID,
+            "/mnt/local",
+            "/sysroot/mnt/local",
+            None,
+            abi::mount_flags::MS_MOVE,
+            None,
+        ))
+        .unwrap();
+        let fd = block_on(vfs.openat(
+            INIT_PID,
+            StartAnchor::Root,
+            "/sysroot/mnt/local/keep",
+            abi::O_WRONLY | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap();
+        block_on(vfs.close(INIT_PID, fd)).unwrap();
+        assert_eq!(
+            block_on(validate_and_apply_boot_bind_mount(
+                &vfs,
+                "/sysroot",
+                "/sysroot/mnt/local",
+                "/var/sub",
+                false,
+                &policy,
+            ))
+            .unwrap_err()
+            .errno,
+            Errno::EPERM
+        );
+        block_on(vfs.mount(
+            INIT_PID,
+            "/sysroot/mnt/local",
+            "/mnt/local",
+            None,
+            abi::mount_flags::MS_MOVE,
+            None,
+        ))
+        .unwrap();
+        assert!(block_on(vfs.statat(INIT_PID, StartAnchor::Root, "/mnt/local/keep", false)).is_ok());
     }
 }

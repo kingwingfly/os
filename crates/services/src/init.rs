@@ -1022,6 +1022,7 @@ mod helpers {
     /// (`only_netdev = true`). Strictly enforces [`abi::boot::LockedBootPolicy`], ancestor `lstat`
     /// symlink rejection, read-only bind remounting, and active `crypttab` mappers BEFORE honoring
     /// `nofail` or executing any mount (`#134` H8 / R2-H8 / R2-H9).
+    #[allow(dead_code)]
     pub fn apply_fstab_mounts_with_policy<F, E>(
         fstab_text: &str,
         mountinfo_text: &str,
@@ -2298,10 +2299,32 @@ mod runtime {
             |src, tgt, fstype, flags, data| {
                 let is_remount = (flags & abi::mount_flags::MS_REMOUNT) != 0;
                 if !is_remount {
+                    // R3-H13 (#134): Create missing directory prefixes without traversing
+                    // symlinks; `os_posix::mount` (`Vfs::mount`) also atomically rejects any
+                    // symlink component during mount target resolution (eliminating TOCTOU).
                     check_fstab_target_no_symlinks(tgt, &mut host_lstat_is_symlink).map_err(
                         |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg),
                     )?;
-                    let _ = fs::create_dir_all(tgt);
+                    let mut prefix = String::new();
+                    for seg in tgt.split('/').filter(|s| !s.is_empty()) {
+                        prefix.push('/');
+                        prefix.push_str(seg);
+                        match host_lstat_is_symlink(&prefix) {
+                            Ok(Some(true)) => {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!(
+                                        "refusing fstab mount target '{tgt}': component '{prefix}' is a symlink"
+                                    ),
+                                ));
+                            }
+                            Ok(Some(false)) => {}
+                            Ok(None) => {
+                                let _ = fs::create_dir(&prefix);
+                            }
+                            Err(err) => return Err(err),
+                        }
+                    }
                     check_fstab_target_no_symlinks(tgt, &mut host_lstat_is_symlink).map_err(
                         |msg| io::Error::new(io::ErrorKind::PermissionDenied, msg),
                     )?;

@@ -2113,6 +2113,33 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
         rec_kernel.expected_root_sha384.as_deref(),
         Some(rec_rel.root_template.as_str())
     );
+    // R3-H10 (#134): Seeded `--recovery` default BLS entry inside `root_template` carries `ro`
+    // matching the recovery UKI's `default_cmdline` (no `rw` conflict -> no `EPERM`).
+    let rec_tpl_img = os_image::Image::parse(
+        &fs::read(root.join(format!("rec-bundle/images/{}.json", rec_rel.root_template))).unwrap(),
+    )
+    .unwrap();
+    let rec_bls_entry_node = rec_tpl_img
+        .entries
+        .iter()
+        .find(|e| e.path == "/boot/loader/entries/os-local.conf")
+        .expect("recovery root_template missing /boot/loader/entries/os-local.conf");
+    let rec_bls_bytes = match &rec_bls_entry_node.node {
+        os_image::Node::File { sha384, .. } => {
+            fs::read(root.join(format!("rec-bundle/blobs/{sha384}"))).unwrap()
+        }
+        other => panic!("expected file node for os-local.conf, got {other:?}"),
+    };
+    let rec_bls_text = std::str::from_utf8(&rec_bls_bytes).unwrap();
+    let rec_bls = abi::boot::parse_bls_entry(abi::boot::BOOT_DEFAULT_ENTRY_ID, rec_bls_text).unwrap();
+    assert!(
+        rec_bls.cmdline().split_whitespace().any(|t| t == "ro")
+            && !rec_bls.cmdline().split_whitespace().any(|t| t == "rw"),
+        "recovery default BLS must be ro, got: {}",
+        rec_bls.cmdline()
+    );
+    abi::boot::check_uki_requested_root_conflict(&rec_bls, &rec_kernel, None, false)
+        .expect("fresh --recovery default BLS must not conflict with recovery UKI");
     assert_eq!(
         rec_kernel.expected_root_kind.as_deref(),
         Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE)

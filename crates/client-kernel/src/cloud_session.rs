@@ -1190,6 +1190,61 @@ fn parse_claim_generation_from_cmdline(cmdline: &str) -> std::result::Result<Opt
     Ok(found)
 }
 
+pub(crate) fn cloud_ctl_mint_kind(path: &str) -> crate::ServiceMintKind {
+    let route = path.split_once('?').map_or(path, |(r, _)| r);
+    if route.starts_with("/api/volumes/") {
+        crate::ServiceMintKind::Volumes
+    } else {
+        crate::ServiceMintKind::CloudControl
+    }
+}
+
+pub(crate) fn resolve_oci_registry_mount_crypto(
+    id: &str,
+    public_unencrypted: bool,
+) -> Result<cowtree::VolumeCryptoContext, Error> {
+    if public_unencrypted {
+        Ok(cowtree::VolumeCryptoContext::public_unencrypted())
+    } else {
+        Err(Error::because(
+            Errno::EOPNOTSUPP,
+            format!(
+                "encrypted registry-only OCI sysroot '{id}' is unsupported without a materialized backing volume Wave E DEK"
+            ),
+        ))
+    }
+}
+
+pub(crate) fn build_direct_vault_volume_scope(
+    session_scope: &RemoteScope,
+    volume_id: Option<String>,
+) -> RemoteScope {
+    let req_vol_ro = session_scope.volumes_ro
+        || volume_id
+            .as_deref()
+            .is_some_and(|v| session_scope.is_volume_read_only(v));
+    let volume_ids: Vec<String> = volume_id.into_iter().collect();
+    let mut ro_volume_ids = if req_vol_ro {
+        Vec::new()
+    } else {
+        session_scope.ro_volume_ids.clone()
+    };
+    if !volume_ids.is_empty() {
+        ro_volume_ids.retain(|v| volume_ids.contains(v));
+    }
+    auth_v2::RemoteScope {
+        volumes: true,
+        volume_ids,
+        volumes_ro: req_vol_ro,
+        ro_volume_ids,
+        org_id: session_scope.org_id.clone(),
+        namespace_id: session_scope.namespace_id.clone(),
+        sysroot_id: session_scope.sysroot_id.clone(),
+        sysroot_ro: session_scope.sysroot_ro,
+        ..Default::default()
+    }
+}
+
 async fn execute_cloud_ctl_request<F, Fut>(
     state: &Rc<RefCell<crate::State>>,
     pid: u32,
@@ -1220,8 +1275,8 @@ where
             Err(conflict) => return Ok(conflict),
         }
     };
-    let rem = match crate::mint_for_service(state, pid, crate::ServiceMintKind::CloudControl).await
-    {
+    let mint_kind = cloud_ctl_mint_kind(&req.path);
+    let rem = match crate::mint_for_service(state, pid, mint_kind).await {
         Ok(rem) => rem,
         Err(err) => {
             if expected.is_constrained() {
@@ -1506,11 +1561,7 @@ impl Kernel {
                     public_unencrypted,
                     ..vfs::vblk::CowfsMountOptions::parse(None)?
                 };
-                let crypto = if public_unencrypted {
-                    Some(cowtree::VolumeCryptoContext::public_unencrypted())
-                } else {
-                    None
-                };
+                let crypto = Some(resolve_oci_registry_mount_crypto(id, public_unencrypted)?);
                 let mut cred = Cred::root();
                 if pid.is_none() {
                     cred.token = Some(cs.page_token.clone());
@@ -1529,18 +1580,7 @@ impl Kernel {
                     devfs,
                 )
                 .await
-                .map_err(|errno| {
-                    if errno == Errno::EACCES && !public_unencrypted {
-                        Error::because(
-                            Errno::EACCES,
-                            format!(
-                                "encrypted registry-only OCI sysroot '{id}' requires a Wave E decryption key context (materialize the claim into a backing volume or provide an authorized VolumeCryptoContext)"
-                            ),
-                        )
-                    } else {
-                        Error::from(errno)
-                    }
-                })?;
+                .map_err(Error::from)?;
                 if self.state.borrow().cloud_session_gen != generation {
                     return Err(Errno::ESTALE.into());
                 }
@@ -3822,6 +3862,25 @@ impl Kernel {
                 chosen_bls_entry.id.clone(),
             ));
         }
+        let boot_uki_cowtree_pin = match parse_uki_cowtree_root_pin_digest(
+            kernel_desc.expected_root_sha384.as_deref(),
+            kernel_desc.expected_root_kind.as_deref(),
+            security
+                .binding
+                .as_ref()
+                .and_then(|b| b.root_template_sha384.as_deref()),
+        ) {
+            Ok(pin) => pin,
+            Err(msg) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    msg,
+                    Some("EACCES".into()),
+                    None,
+                    chosen_bls_entry.qualified_id.clone(),
+                ));
+            }
+        };
         let mut target_local_subvol = "@".to_string();
         let mut target_local_ro = false;
         let mut local_spec = RootSpec::CowFs {
@@ -3869,6 +3928,15 @@ impl Kernel {
             } => {
                 let sr_id = format!("sr:{org_slug}:{namespace_slug}:{slug}");
                 let root_spec_str = format!("cloudfs:{sr_id}");
+                if boot_uki_cowtree_pin.is_some() {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Signed UKI os.cowfs.root.sha384 head pin cannot be satisfied by a cloudfs root.".into(),
+                        Some("EACCES".into()),
+                        Some(root_spec_str),
+                        chosen_bls_entry.qualified_id.clone(),
+                    ));
+                }
                 let cs = match self
                     .state
                     .borrow()
@@ -4278,12 +4346,27 @@ impl Kernel {
                 } else {
                     None
                 };
+                let expected_remote_root =
+                    match merge_remote_cowfs_root_pin(expected_public_root, boot_uki_cowtree_pin) {
+                        Ok(pin) => pin,
+                        Err(detail) => {
+                            return Ok(fail_to_stage0(
+                                abi::boot::Stage1FailureKind::CloudAccessDenied,
+                                format!(
+                                    "Remote sysroot {org_slug}/{namespace_slug}/{slug} pinned root conflicts with signed UKI os.cowfs.root.sha384."
+                                ),
+                                Some(detail),
+                                Some(root_spec_str),
+                                chosen_bls_entry.qualified_id.clone(),
+                            ));
+                        }
+                    };
                 let remote_src = format!("remote:volume:{vol_id}");
                 match crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
                     (&remote_src, None),
                     &mount_opts,
                     mount_ro,
-                    expected_public_root,
+                    expected_remote_root,
                     (self.state.clone(), None, cred),
                     vblk,
                     devfs,
@@ -4329,6 +4412,15 @@ impl Kernel {
                 }
             }
             abi::boot::RootTarget::Ephemeral => {
+                if boot_uki_cowtree_pin.is_some() {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Signed UKI os.cowfs.root.sha384 head pin cannot be satisfied by an ephemeral tmpfs root.".into(),
+                        Some("EACCES".into()),
+                        Some("tmpfs:ephemeral".into()),
+                        chosen_bls_entry.qualified_id.clone(),
+                    ));
+                }
                 let eph_fs = Rc::new(MemFs::new(
                     FsId("tmpfs:ephemeral-root".to_string()),
                     4,
@@ -4382,6 +4474,15 @@ impl Kernel {
                 ));
                 }
                 RootSpec::Ephemeral => {
+                    if boot_uki_cowtree_pin.is_some() {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            "Signed UKI os.cowfs.root.sha384 head pin cannot be satisfied by an ephemeral tmpfs root.".into(),
+                            Some("EACCES".into()),
+                            Some("tmpfs:ephemeral".into()),
+                            chosen_bls_entry.qualified_id.clone(),
+                        ));
+                    }
                     let eph_fs = Rc::new(MemFs::new(
                         FsId("tmpfs:ephemeral-root".to_string()),
                         4,
@@ -4512,6 +4613,19 @@ impl Kernel {
                             ));
                         }
                     };
+                    if let Err(e) = verify_opened_cowfs_head_pin(
+                        &snap_fs.current_head().root,
+                        boot_uki_cowtree_pin,
+                    ) {
+                        let _ = snap_fs.close_clean().await;
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            e.to_string(),
+                            Some("EACCES".into()),
+                            Some(format!("snapshot:{volume_uuid}@{snapshot}")),
+                            chosen_bls_entry.qualified_id.clone(),
+                        ));
+                    }
                     if let Ok(raw_root) = js_store.get_node(&snap_rec.root).await
                         && let Ok(root_obj) = RootObject::decode_verified(&snap_rec.root, &raw_root)
                         && root_obj.subvols.contains_key("@home")
@@ -4909,16 +5023,34 @@ impl Kernel {
                         opened.base_epoch = opened.fs.current_head().epoch;
                     }
 
-                    // Persist first-boot minted volume UUID into profile & `/run/os/boot-profile.json`.
-                    if let RootSpec::CowFs {
-                        volume_uuid: ref mut vu,
-                        ..
-                    } = profile.root
-                        && vu.is_none()
-                        && may_provision
-                    {
-                        *vu = Some(opened.volume_uuid.clone());
+                    // R3-H11 (#134): Enforce signed UKI `os.cowfs.root.sha384` head pin on local
+                    // CowFS roots before persisting profile bindings or exposing `/dev/vd0`.
+                    if let Err(e) = verify_opened_cowfs_head_pin(
+                        &opened.fs.current_head().root,
+                        boot_uki_cowtree_pin,
+                    ) {
+                        attempt.root_dirty = None;
+                        attempt.root = None;
+                        let _ = opened.fs.close_clean().await;
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            e.to_string(),
+                            Some("EACCES".into()),
+                            Some(format!("cowfs:{}", opened.volume_uuid)),
+                            chosen_bls_entry.qualified_id.clone(),
+                        ));
                     }
+
+                    // Persist first-boot minted volume UUID into profile & `/run/os/boot-profile.json`
+                    // (including when a locked writable `UUID=auto` UKI overrides a non-`CowFs` profile,
+                    // R3-H12 `#134`).
+                    persist_provisioned_cowfs_profile_root(
+                        &mut profile,
+                        &opened.volume_uuid,
+                        writer_mode,
+                        may_provision,
+                        explicit_alt_uuid,
+                    );
 
                     if may_provision {
                         profile.pending_provision = false;
@@ -5910,6 +6042,39 @@ impl Kernel {
                         ));
                     }
                 };
+                // R3-H14 (#134): Validate ALL desktop `bind_mounts` upfront BEFORE moving carrier
+                // mounts (`/mnt/local`, `/mnt/shared`, `/opt/private`) under `/sysroot`, and
+                // restore any moved carriers in reverse order if applying a bind mount later fails.
+                let mut validated_bind_targets: Vec<String> = Vec::new();
+                if let Some(o) = opts.as_ref() {
+                    for bm in &o.bind_mounts {
+                        match self
+                            .with_page_scope(
+                                false,
+                                crate::linux_boot::validate_boot_bind_mount(
+                                    &vfs,
+                                    "/sysroot",
+                                    &bm.target,
+                                    bm.read_only,
+                                    &locked_policy,
+                                ),
+                            )
+                            .await
+                        {
+                            Ok(norm) => validated_bind_targets.push(norm),
+                            Err(e) => {
+                                let detail = e.to_string();
+                                return Ok(abort_before_pivot(
+                                    RecoveryReason::IoError {
+                                        errno: format!("{:?}", e.errno),
+                                        detail: detail.clone(),
+                                    },
+                                    format!("Refusing desktop bind mount outside locked boot policy: {detail}"),
+                                ));
+                            }
+                        }
+                    }
+                }
                 // Move desktop tmpfs carriers (`/mnt/local`, `/mnt/shared`, `/opt/private`) onto
                 // `/sysroot` while leaving `/proc`, `/sys`, `/dev`, and `/run` on Stage 1 `/` for
                 // the real packaged `/init` -> `/bin/switch_root` -> `/usr/bin/init` pivot
@@ -5952,11 +6117,12 @@ impl Kernel {
                     ));
                 }
                 if let Some(o) = opts.as_ref() {
-                    for bm in &o.bind_mounts {
-                        // R2-H8 / R2-H9 (#134): Validate desktop `bind_mounts` against the
+                    let mut applied_binds: Vec<String> = Vec::new();
+                    for (bm, norm) in o.bind_mounts.iter().zip(validated_bind_targets.iter()) {
+                        // R2-H8 / R2-H9 / R3-H14 (#134): Validate desktop `bind_mounts` against the
                         // locked boot policy (rejecting locked system paths, symlink ancestors,
                         // and writable binds over volatile `/var`/`/etc`, and remounting RO binds).
-                        if let Err(e) = self
+                        match self
                             .with_page_scope(
                                 false,
                                 crate::linux_boot::validate_and_apply_boot_bind_mount(
@@ -5969,16 +6135,39 @@ impl Kernel {
                                 ),
                             )
                             .await
-                            && matches!(e.errno, Errno::EPERM | Errno::EINVAL)
                         {
-                            let detail = e.to_string();
-                            return Ok(abort_before_pivot(
-                                RecoveryReason::IoError {
-                                    errno: format!("{:?}", e.errno),
-                                    detail: detail.clone(),
-                                },
-                                format!("Refusing desktop bind mount outside locked boot policy: {detail}"),
-                            ));
+                            Ok(()) => applied_binds.push(format!("/sysroot{norm}")),
+                            Err(e)
+                                if matches!(
+                                    e.errno,
+                                    Errno::EPERM | Errno::EINVAL | Errno::ELOOP
+                                ) =>
+                            {
+                                for bound_dst in applied_binds.into_iter().rev() {
+                                    let _ = self
+                                        .with_page_scope(
+                                            false,
+                                            vfs.umount2(
+                                                INIT,
+                                                &bound_dst,
+                                                abi::umount_flags::MNT_DETACH,
+                                            ),
+                                        )
+                                        .await;
+                                }
+                                for (_sub, id, attachment) in moved_carriers.into_iter().rev() {
+                                    let _ = sys_ns.borrow_mut().move_mount(id, attachment);
+                                }
+                                let detail = e.to_string();
+                                return Ok(abort_before_pivot(
+                                    RecoveryReason::IoError {
+                                        errno: format!("{:?}", e.errno),
+                                        detail: detail.clone(),
+                                    },
+                                    format!("Refusing desktop bind mount outside locked boot policy: {detail}"),
+                                ));
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
@@ -6058,7 +6247,10 @@ impl Kernel {
                                                 &locked_policy,
                                             )
                                             .await
-                                            && matches!(e.errno, Errno::EPERM | Errno::EINVAL)
+                                            && matches!(
+                                                e.errno,
+                                                Errno::EPERM | Errno::EINVAL | Errno::ELOOP
+                                            )
                                         {
                                             return Err(e);
                                         }
@@ -6920,25 +7112,7 @@ impl Kernel {
                 .to_string());
             }
         };
-        let req_vol_ro = cs.scope.volumes_ro
-            || volume_id
-                .as_deref()
-                .is_some_and(|v| cs.scope.is_volume_read_only(v));
-        let requested_scope = auth_v2::RemoteScope {
-            volumes: true,
-            volume_ids: volume_id.into_iter().collect(),
-            volumes_ro: req_vol_ro,
-            ro_volume_ids: if req_vol_ro {
-                Vec::new()
-            } else {
-                cs.scope.ro_volume_ids.clone()
-            },
-            org_id: cs.scope.org_id.clone(),
-            namespace_id: cs.scope.namespace_id.clone(),
-            sysroot_id: cs.scope.sysroot_id.clone(),
-            sysroot_ro: cs.scope.sysroot_ro,
-            ..Default::default()
-        };
+        let requested_scope = build_direct_vault_volume_scope(&cs.scope, volume_id);
         let mint_req = auth_v2::Request::MintServiceCred(auth_v2::MintServiceCred {
             instance_id: instance_id.clone(),
             host_proof,
@@ -7479,6 +7653,29 @@ impl Kernel {
                 ));
             }
         };
+        let standalone_uki_cowtree_pin = match parse_uki_cowtree_root_pin_digest(
+            kernel_desc.expected_root_sha384.as_deref(),
+            kernel_desc.expected_root_kind.as_deref(),
+            security
+                .binding
+                .as_ref()
+                .and_then(|b| b.root_template_sha384.as_deref()),
+        ) {
+            Ok(pin) => pin,
+            Err(msg) => {
+                return Ok(enter_recovery(
+                    &profile,
+                    RecoveryReason::IoError {
+                        errno: "EACCES".into(),
+                        detail: msg.clone(),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    msg,
+                    None,
+                ));
+            }
+        };
         let mut effective_cmdline = match crate::linux_boot::resolve_boot_cmdline_strict(
             &chosen_bls_entry,
             Some(&kernel_desc),
@@ -7883,6 +8080,23 @@ impl Kernel {
                         ));
                     }
                 };
+                if let Err(e) = verify_opened_cowfs_head_pin(
+                    &snap_fs.current_head().root,
+                    standalone_uki_cowtree_pin,
+                ) {
+                    let _ = snap_fs.close_clean().await;
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::IoError {
+                            errno: "EACCES".into(),
+                            detail: e.to_string(),
+                        },
+                        Some(volume_uuid),
+                        vec![snapshot],
+                        e.to_string(),
+                        None,
+                    ));
+                }
                 if let Ok(raw_root) = js_store.get_node(&snap_rec.root).await
                     && let Ok(root_obj) = RootObject::decode_verified(&snap_rec.root, &raw_root)
                     && root_obj.subvols.contains_key("@home")
@@ -8132,18 +8346,34 @@ impl Kernel {
                 if opened.fsck_report.is_some() {
                     fsck_report = opened.fsck_report;
                 }
+                if let Err(e) = verify_opened_cowfs_head_pin(
+                    &opened.fs.current_head().root,
+                    standalone_uki_cowtree_pin,
+                ) {
+                    let _ = opened.fs.close_clean().await;
+                    return Ok(enter_recovery(
+                        &profile,
+                        RecoveryReason::IoError {
+                            errno: "EACCES".into(),
+                            detail: e.to_string(),
+                        },
+                        Some(opened.volume_uuid),
+                        Vec::new(),
+                        e.to_string(),
+                        fsck_report,
+                    ));
+                }
                 if !target_ro {
                     attempt.root_dirty = Some(dirty_binder.attach(&opened.fs));
                 }
                 profile.pending_provision = false;
-                if opened.first_boot_seeded
-                    && let RootSpec::CowFs {
-                        volume_uuid: ref mut vu,
-                        ..
-                    } = profile.root
-                {
-                    *vu = Some(opened.volume_uuid.clone());
-                }
+                persist_provisioned_cowfs_profile_root(
+                    &mut profile,
+                    &opened.volume_uuid,
+                    writer_mode,
+                    opened.first_boot_seeded,
+                    false,
+                );
                 if let Some(ref parent) = opened.forked_from {
                     banners.push(format!(
                         "ForkOnBusy: booted on O(1) copy-on-write fork {} (parent {}); unmodified forks are pruned automatically on clean exit.",
@@ -9377,6 +9607,100 @@ pub(crate) fn resolve_uki_cowtree_root_pin<'a>(
             None => Ok(Some(uki)),
         },
     }
+}
+
+/// Persist newly provisioned `os-cowfs` `volume_uuid` into `profile.root`, including when a
+/// locked writable `UUID=auto` UKI overrides a non-`CowFs` profile (`#134` R3-H12).
+pub(crate) fn persist_provisioned_cowfs_profile_root(
+    profile: &mut BootProfile,
+    opened_volume_uuid: &str,
+    writer_mode: BootWriterMode,
+    may_provision: bool,
+    explicit_alt_uuid: bool,
+) {
+    if !may_provision || opened_volume_uuid.is_empty() {
+        return;
+    }
+    match profile.root {
+        RootSpec::CowFs {
+            volume_uuid: ref mut vu,
+            ..
+        } if vu.is_none() => {
+            *vu = Some(opened_volume_uuid.to_string());
+        }
+        RootSpec::Ephemeral | RootSpec::Snapshot { .. } | RootSpec::CloudOptIn { .. }
+            if !explicit_alt_uuid =>
+        {
+            profile.root = RootSpec::CowFs {
+                volume_uuid: Some(opened_volume_uuid.to_string()),
+                writer_mode,
+            };
+        }
+        _ => {}
+    }
+}
+
+/// Resolve and parse a signed UKI's `os.cowfs.root.sha384` head pin as a non-zero `CasDigest`
+/// (`#134` R3-H11).
+pub(crate) fn parse_uki_cowtree_root_pin_digest(
+    uki_expected_root: Option<&str>,
+    uki_expected_root_kind: Option<&str>,
+    release_root_template_sha384: Option<&str>,
+) -> std::result::Result<Option<cowtree::CasDigest>, String> {
+    let Some(hex) = resolve_uki_cowtree_root_pin(
+        uki_expected_root,
+        uki_expected_root_kind,
+        release_root_template_sha384,
+    )
+    .map_err(str::to_owned)?
+    else {
+        return Ok(None);
+    };
+    let digest = parse_pinned_root_sha384(hex, "uki.expected_root_sha384")?;
+    if digest == cowtree::CasDigest::ZERO {
+        return Err("uki.expected_root_sha384 cannot be all-zero".into());
+    }
+    Ok(Some(digest))
+}
+
+/// Combine an optional `public_unencrypted` pinned root with a signed UKI `os.cowfs.root.sha384`
+/// pin for `RemoteCowfs` mounts (including encrypted volumes where `public_pin` is `None`, `#134`
+/// R3-H11).
+pub(crate) fn merge_remote_cowfs_root_pin(
+    public_pin: Option<cowtree::CasDigest>,
+    uki_pin: Option<cowtree::CasDigest>,
+) -> std::result::Result<Option<cowtree::CasDigest>, String> {
+    match (public_pin, uki_pin) {
+        (Some(p), Some(u)) if p != u => Err(format!(
+            "UKI expected_root_sha384 ({}) conflicts with public_unencrypted pinned root ({})",
+            u.to_hex(),
+            p.to_hex()
+        )),
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(u)) => Ok(Some(u)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Enforce that an opened local `os-cowfs` root/snapshot head matches `uki_pin` (`EACCES` on
+/// mismatch, `#134` R3-H11).
+pub(crate) fn verify_opened_cowfs_head_pin(
+    actual_root: &cowtree::CasDigest,
+    uki_pin: Option<cowtree::CasDigest>,
+) -> Result<(), Error> {
+    if let Some(expected) = uki_pin
+        && *actual_root != expected
+    {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!(
+                "opened os-cowfs root head ({}) does not match signed UKI os.cowfs.root.sha384 pin ({})",
+                actual_root.to_hex(),
+                expected.to_hex()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Merge and cross-check all authoritative `os-cowfs` cowtree Merkle-head SHA-384 pins for an
@@ -11446,8 +11770,10 @@ mod stage1_validation_tests {
         assert!(!stripped.volumes);
         assert!(stripped.volume_ids.is_empty());
         assert!(stripped.ro_volume_ids.is_empty());
-        assert!(!stripped.registry_pull && !stripped.registry_push);
-        assert!(stripped.registry_repos.is_empty());
+        // Live #1161: keep `registry_pull`, `registry_push`, and `registry_repos` intact so
+        // `/api/cloud/catalog` read/publish work (`has_narrow_resource_pin()` ignores `registry_*`).
+        assert!(stripped.registry_pull);
+        assert_eq!(stripped.registry_repos, vec!["acme/devtools".to_string()]);
         assert_eq!(desktop_scope.attenuate_without_net(&stripped), stripped);
 
         // Interactive desktop session with `cloud_fs: false` (Phase 1 default) plus another
@@ -11496,5 +11822,279 @@ mod stage1_validation_tests {
             &desktop_scope,
             Some(&cap)
         ));
+    }
+
+    #[test]
+    fn r3_h18_h19_live_1161_cloud_control_strip_cache_transitions_and_local_root() {
+        let base_no_cfs = RemoteScope {
+            cloud_fs: false,
+            containers: true,
+            volumes: true,
+            volume_ids: vec!["vol_root".into(), "vol_esp".into()],
+            ro_volume_ids: vec!["vol_esp".into()],
+            registry_pull: true,
+            registry_push: true,
+            registry_repos: vec!["acme/devtools".into()],
+            ..Default::default()
+        };
+        let stripped = crate::strip_volume_pin_for_cloud_control(&base_no_cfs);
+        assert!(!stripped.volumes);
+        assert!(stripped.volume_ids.is_empty());
+        assert!(stripped.ro_volume_ids.is_empty());
+        // Live #1161: keep registry permissions intact on stripped CloudControl tokens.
+        assert!(stripped.registry_pull);
+        assert!(stripped.registry_push);
+        assert_eq!(stripped.registry_repos, vec!["acme/devtools".to_string()]);
+
+        // R3-H18: cache transitions succeed when `cloud_fs == false` in both directions.
+        assert!(crate::can_transition_control_strip_cache(
+            &base_no_cfs,
+            &base_no_cfs,
+            None,
+            crate::ServiceMintKind::CloudControl,
+        ));
+        assert!(crate::can_transition_control_strip_cache(
+            &stripped,
+            &base_no_cfs,
+            None,
+            crate::ServiceMintKind::Volumes,
+        ));
+        // R3-H18: `ro_volume_ids`-only pin also triggers `want_strip`.
+        let ro_only_pin = RemoteScope {
+            volume_ids: Vec::new(),
+            ro_volume_ids: vec!["vol_esp".into()],
+            ..base_no_cfs.clone()
+        };
+        assert!(crate::can_transition_control_strip_cache(
+            &ro_only_pin,
+            &ro_only_pin,
+            None,
+            crate::ServiceMintKind::CloudControl,
+        ));
+        // Non-empty `ro_volume_ids` on cached token is NOT treated as already stripped.
+        assert!(!crate::can_transition_control_strip_cache(
+            &RemoteScope {
+                volumes: false,
+                volume_ids: Vec::new(),
+                ro_volume_ids: vec!["vol_esp".into()],
+                ..base_no_cfs.clone()
+            },
+            &base_no_cfs,
+            None,
+            crate::ServiceMintKind::Volumes,
+        ));
+        // Strictly volume-only session (no desktop cap) never transitions.
+        let vol_only = RemoteScope {
+            containers: false,
+            ..base_no_cfs.clone()
+        };
+        assert!(!crate::can_transition_control_strip_cache(
+            &vol_only,
+            &vol_only,
+            None,
+            crate::ServiceMintKind::CloudControl,
+        ));
+
+        // R3-H19: `/api/volumes/...` endpoints on `/dev/cloud-ctl` mint `ServiceMintKind::Volumes`.
+        assert!(matches!(
+            cloud_ctl_mint_kind("/api/volumes/vol-1/dek-requests?status=pending"),
+            crate::ServiceMintKind::Volumes
+        ));
+        assert!(matches!(
+            cloud_ctl_mint_kind("/api/volumes/vol-1/dek-requests/req-1/approve"),
+            crate::ServiceMintKind::Volumes
+        ));
+        assert!(matches!(
+            cloud_ctl_mint_kind("/api/volumes/members-keys?volume=vol-1"),
+            crate::ServiceMintKind::Volumes
+        ));
+        assert!(matches!(
+            cloud_ctl_mint_kind("/api/cloud/catalog"),
+            crate::ServiceMintKind::CloudControl
+        ));
+
+        // R3-H19 / #1161: local `uid == 0` (`sudo sysrootctl attach` / `sudo iamctl dek`) allowed
+        // for `Volumes` & `CloudControl` ONLY in active `login_generation` with `cloud_allowed`.
+        assert!(crate::local_root_mint_allowed(
+            crate::ServiceMintKind::Volumes,
+            0,
+            Some(7),
+            7,
+            true,
+            false
+        ));
+        assert!(crate::local_root_mint_allowed(
+            crate::ServiceMintKind::CloudControl,
+            0,
+            Some(7),
+            7,
+            true,
+            false
+        ));
+        assert!(!crate::local_root_mint_allowed(
+            crate::ServiceMintKind::Volumes,
+            0,
+            Some(6),
+            7,
+            true,
+            false
+        ));
+        assert!(!crate::local_root_mint_allowed(
+            crate::ServiceMintKind::Volumes,
+            0,
+            Some(7),
+            7,
+            false,
+            false
+        ));
+        assert!(!crate::local_root_mint_allowed(
+            crate::ServiceMintKind::Volumes,
+            1000,
+            Some(7),
+            7,
+            true,
+            false
+        ));
+    }
+
+    #[test]
+    fn r3_b1_encrypted_registry_only_mount_fails_closed_with_eopnotsupp() {
+        let err = resolve_oci_registry_mount_crypto("sr:acme:default:priv", false).unwrap_err();
+        assert_eq!(err.errno, Errno::EOPNOTSUPP);
+        let pub_ctx = resolve_oci_registry_mount_crypto("sr:official:default:base", true).unwrap();
+        assert!(!pub_ctx.is_encrypted());
+    }
+
+    #[test]
+    fn r3_h11_uki_cowtree_root_pin_enforced_for_local_and_encrypted_remote_cowfs() {
+        let head_a = "aa".repeat(48);
+        let head_b = "bb".repeat(48);
+        let tpl = "cc".repeat(48);
+        let dig_a = cowtree::CasDigest::from_hex(&head_a).unwrap();
+        let dig_b = cowtree::CasDigest::from_hex(&head_b).unwrap();
+
+        let pin = parse_uki_cowtree_root_pin_digest(
+            Some(&head_a),
+            Some(abi::boot::EXPECTED_ROOT_KIND_COWFS_ROOT),
+            Some(&tpl),
+        )
+        .unwrap();
+        assert_eq!(pin, Some(dig_a));
+        assert!(parse_uki_cowtree_root_pin_digest(
+            Some(&"00".repeat(48)),
+            Some(abi::boot::EXPECTED_ROOT_KIND_COWFS_ROOT),
+            Some(&tpl),
+        )
+        .is_err());
+        assert_eq!(
+            parse_uki_cowtree_root_pin_digest(
+                Some(&tpl),
+                Some(abi::boot::EXPECTED_ROOT_KIND_ROOT_TEMPLATE),
+                Some(&tpl),
+            )
+            .unwrap(),
+            None
+        );
+
+        // Encrypted remote CowFS (`public_pin = None`) still carries the UKI cowtree pin.
+        assert_eq!(merge_remote_cowfs_root_pin(None, Some(dig_a)).unwrap(), Some(dig_a));
+        assert_eq!(
+            merge_remote_cowfs_root_pin(Some(dig_a), Some(dig_a)).unwrap(),
+            Some(dig_a)
+        );
+        assert!(merge_remote_cowfs_root_pin(Some(dig_a), Some(dig_b)).is_err());
+
+        // Local CowFS opened head verification fails closed with `EACCES` on mismatch.
+        assert!(verify_opened_cowfs_head_pin(&dig_a, Some(dig_a)).is_ok());
+        assert!(verify_opened_cowfs_head_pin(&dig_a, None).is_ok());
+        assert_eq!(
+            verify_opened_cowfs_head_pin(&dig_b, Some(dig_a))
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+    }
+
+    #[test]
+    fn r3_h12_locked_writable_uuid_auto_persists_minted_volume_over_non_cowfs_profile() {
+        for initial in [
+            RootSpec::Ephemeral,
+            RootSpec::Snapshot {
+                volume_uuid: "vol-old".into(),
+                snapshot: "snap1".into(),
+            },
+            RootSpec::CloudOptIn {
+                subpath: Some("/".into()),
+            },
+        ] {
+            let mut profile = BootProfile {
+                root: initial.clone(),
+                ..BootProfile::default()
+            };
+            persist_provisioned_cowfs_profile_root(
+                &mut profile,
+                "vol-minted-1",
+                BootWriterMode::Exclusive,
+                true,
+                false,
+            );
+            assert_eq!(
+                profile.root,
+                RootSpec::CowFs {
+                    volume_uuid: Some("vol-minted-1".into()),
+                    writer_mode: BootWriterMode::Exclusive,
+                }
+            );
+
+            // Explicit alternate UUID or read-only (`may_provision = false`) leaves profile alone.
+            let mut untouched = BootProfile {
+                root: initial.clone(),
+                ..BootProfile::default()
+            };
+            persist_provisioned_cowfs_profile_root(
+                &mut untouched,
+                "vol-alt",
+                BootWriterMode::Exclusive,
+                true,
+                true,
+            );
+            assert_eq!(untouched.root, initial);
+            persist_provisioned_cowfs_profile_root(
+                &mut untouched,
+                "vol-ro",
+                BootWriterMode::Exclusive,
+                false,
+                false,
+            );
+            assert_eq!(untouched.root, initial);
+        }
+    }
+
+    #[test]
+    fn r3_h17_direct_vault_volume_scope_intersects_ro_volume_ids() {
+        let unioned = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["vol_root".into(), "vol_esp".into()],
+            ro_volume_ids: vec!["vol_esp".into()],
+            ..Default::default()
+        };
+        let rot_root = build_direct_vault_volume_scope(&unioned, Some("vol_root".into()));
+        assert!(rot_root.volumes);
+        assert!(!rot_root.volumes_ro);
+        assert_eq!(rot_root.volume_ids, vec!["vol_root".to_string()]);
+        assert!(
+            rot_root.ro_volume_ids.is_empty(),
+            "sibling RO esp must not leak into single-volume root rotation scope"
+        );
+
+        let rot_esp = build_direct_vault_volume_scope(&unioned, Some("vol_esp".into()));
+        assert!(rot_esp.volumes);
+        assert!(rot_esp.volumes_ro);
+        assert_eq!(rot_esp.volume_ids, vec!["vol_esp".to_string()]);
+        assert!(rot_esp.ro_volume_ids.is_empty());
+
+        let all_vols = build_direct_vault_volume_scope(&unioned, None);
+        assert!(all_vols.volume_ids.is_empty());
+        assert_eq!(all_vols.ro_volume_ids, vec!["vol_esp".to_string()]);
     }
 }

@@ -1102,6 +1102,147 @@ impl Vfs {
         Ok(PathAnchor { pin, handle, open })
     }
 
+    /// Resolve a mount target path component-by-component without following any symlink (neither
+    /// intermediate nor final, `#134` R3-H13), holding each pinned directory `PathAnchor` across
+    /// steps so concurrent userspace renames cannot race between a pre-check and `Vfs::mount`.
+    #[allow(clippy::too_many_arguments)]
+    async fn walk_mount_target_no_symlinks(
+        &self,
+        cred: &Cred,
+        ns: &Rc<RefCell<MountNamespace>>,
+        ctx: &crate::context::FsContext,
+        fds: &impl crate::walk::FdLookup,
+        start: &StartAnchor,
+        target: &str,
+        must_be_dir: bool,
+        symlink_as_enotdir: bool,
+    ) -> Result<(MountPin, Entry, Option<(MountPin, Handle, String)>)> {
+        if target.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+        if target.contains('\0') {
+            return Err(Errno::EINVAL);
+        }
+        let bridge: &dyn ProcBridge = &*self.inner;
+        let trailing_slash = target.ends_with('/');
+        let comps: Vec<&str> = target.split('/').filter(|s| !s.is_empty()).collect();
+        let start_from_root = target.starts_with('/') || matches!(start, StartAnchor::Root);
+        if comps.is_empty() {
+            let root_res = walk(
+                cred,
+                ns,
+                ctx,
+                fds,
+                Some(bridge),
+                &StartAnchor::Root,
+                "/",
+                WalkFlags::EMPTY,
+            )
+            .await?;
+            let WalkResult::Found {
+                pin,
+                entry,
+                magic,
+                last_step,
+            } = root_res
+            else {
+                return Err(Errno::ENOENT);
+            };
+            if magic.is_some() || entry.metadata.is_symlink() {
+                return Err(if symlink_as_enotdir {
+                    Errno::ENOTDIR
+                } else {
+                    Errno::ELOOP
+                });
+            }
+            if (must_be_dir || trailing_slash) && !entry.metadata.is_dir() {
+                return Err(Errno::ENOTDIR);
+            }
+            return Ok((pin, entry, last_step));
+        }
+        let mut owned_anchor: Option<PathAnchor> = None;
+        for (idx, seg) in comps.iter().enumerate() {
+            let is_last = idx + 1 == comps.len();
+            let step_anchor = if let Some(ref a) = owned_anchor {
+                StartAnchor::Anchor(a.clone())
+            } else if start_from_root {
+                StartAnchor::Root
+            } else {
+                start.clone()
+            };
+            let step_res = walk(
+                cred,
+                ns,
+                ctx,
+                fds,
+                Some(bridge),
+                &step_anchor,
+                seg,
+                WalkFlags::EMPTY,
+            )
+            .await;
+            let resolved = match step_res {
+                Ok(r) => r,
+                Err(e) => {
+                    if let Some(prev) = owned_anchor.take() {
+                        let _ = prev.open.close().await;
+                    }
+                    return Err(e);
+                }
+            };
+            let WalkResult::Found {
+                pin,
+                entry,
+                magic,
+                last_step,
+            } = resolved
+            else {
+                if let Some(prev) = owned_anchor.take() {
+                    let _ = prev.open.close().await;
+                }
+                return Err(Errno::ENOENT);
+            };
+            if magic.is_some() || entry.metadata.is_symlink() {
+                if let Some(prev) = owned_anchor.take() {
+                    let _ = prev.open.close().await;
+                }
+                return Err(if is_last && symlink_as_enotdir {
+                    Errno::ENOTDIR
+                } else {
+                    Errno::ELOOP
+                });
+            }
+            if is_last {
+                if let Some(prev) = owned_anchor.take() {
+                    let _ = prev.open.close().await;
+                }
+                if (must_be_dir || trailing_slash) && !entry.metadata.is_dir() {
+                    return Err(Errno::ENOTDIR);
+                }
+                return Ok((pin, entry, last_step));
+            }
+            if !entry.metadata.is_dir() {
+                if let Some(prev) = owned_anchor.take() {
+                    let _ = prev.open.close().await;
+                }
+                return Err(Errno::ENOTDIR);
+            }
+            let next_anchor = match self.make_anchor(cred, pin, entry.handle).await {
+                Ok(a) => a,
+                Err(e) => {
+                    if let Some(prev) = owned_anchor.take() {
+                        let _ = prev.open.close().await;
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(prev) = owned_anchor.replace(next_anchor) {
+                let _ = prev.open.close().await;
+            }
+        }
+        unreachable!("comps is non-empty")
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn resolve_fallback_last_step(
         &self,
@@ -1229,38 +1370,18 @@ impl Vfs {
             umask: cred.umask,
         };
         let empty_fds = crate::FdTable::new();
-        let bridge: &dyn ProcBridge = &*self.inner;
-        let (walk_target, walk_flags) = if owner_uid.is_some() {
-            let trimmed = if target_path.len() > 1 {
-                let t = target_path.trim_end_matches('/');
-                if t.is_empty() { "/" } else { t }
-            } else {
-                target_path
-            };
-            (trimmed, WalkFlags::MUST_BE_DIR)
-        } else {
-            (target_path, WalkFlags::FOLLOW_LAST)
-        };
-        let resolved = walk(
-            cred,
-            ns,
-            &temp_ctx,
-            &empty_fds,
-            Some(bridge),
-            &StartAnchor::Root,
-            walk_target,
-            walk_flags,
-        )
-        .await?;
-        let WalkResult::Found {
-            pin: dst_pin,
-            entry: dst_entry,
-            last_step,
-            ..
-        } = resolved
-        else {
-            return Err(Errno::ENOENT);
-        };
+        let (dst_pin, dst_entry, last_step) = self
+            .walk_mount_target_no_symlinks(
+                cred,
+                ns,
+                &temp_ctx,
+                &empty_fds,
+                &StartAnchor::Root,
+                target_path,
+                owner_uid.is_some(),
+                owner_uid.is_some(),
+            )
+            .await?;
 
         if let Some(uid) = owner_uid
             && (!dst_entry.metadata.is_dir() || dst_entry.metadata.uid != uid)
@@ -1282,7 +1403,7 @@ impl Vfs {
                 &temp_ctx,
                 &empty_fds,
                 &StartAnchor::Root,
-                walk_target,
+                target_path,
                 &dst_pin,
                 &dst_entry,
                 last_step,
@@ -1862,20 +1983,18 @@ impl Vfs {
                 && (non_priv == 0 || non_priv == mount_flags::MS_REC)
                 && fstype.is_none_or(str::is_empty)
             {
-                let resolved = walk(
-                    &cred,
-                    &ns,
-                    &ctx_snap,
-                    &fds,
-                    Some(bridge),
-                    &StartAnchor::AtFdCwd,
-                    target,
-                    WalkFlags::FOLLOW_LAST,
-                )
-                .await?;
-                let WalkResult::Found { pin, entry, .. } = resolved else {
-                    return Err(Errno::ENOENT);
-                };
+                let (pin, entry, _) = self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &ctx_snap,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        target,
+                        false,
+                        false,
+                    )
+                    .await?;
                 if entry.handle.node != pin.root_node() {
                     return Err(Errno::EINVAL);
                 }
@@ -1887,25 +2006,23 @@ impl Vfs {
 
             let clean = non_priv;
 
-            // 1. `MS_REMOUNT` (including `MS_REMOUNT | MS_BIND`)
+            // 1. `MS_REMOUNT` (including `MS_REMOUNT | MS_BIND` and recursive `MS_REC`)
             if clean & mount_flags::MS_REMOUNT != 0 {
                 if clean & mount_flags::MS_MOVE != 0 {
                     return Err(Errno::EINVAL);
                 }
-                let resolved = walk(
-                    &cred,
-                    &ns,
-                    &ctx_snap,
-                    &fds,
-                    Some(bridge),
-                    &StartAnchor::AtFdCwd,
-                    target,
-                    WalkFlags::FOLLOW_LAST,
-                )
-                .await?;
-                let WalkResult::Found { pin, entry, .. } = resolved else {
-                    return Err(Errno::ENOENT);
-                };
+                let (pin, entry, _) = self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &ctx_snap,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        target,
+                        false,
+                        false,
+                    )
+                    .await?;
                 if entry.handle.node != pin.root_node() {
                     return Err(Errno::EINVAL);
                 }
@@ -1929,11 +2046,51 @@ impl Vfs {
                 }
 
                 let new_flags = MountFlags::from_accepted(clean);
+                let is_rec_bind_remount = (clean & mount_flags::MS_BIND != 0)
+                    && (clean & mount_flags::MS_REC != 0);
+                let descendant_pins: Vec<MountPin> = if is_rec_bind_remount {
+                    let ns_ref = ns.borrow();
+                    ns_ref
+                        .collect_subtree_postorder(pin.id())
+                        .into_iter()
+                        .filter(|&id| id != pin.id())
+                        .filter_map(|id| ns_ref.entry(id).map(|e| e.slot.pin()))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 if new_flags.rdonly
                     && !pin.effective_rdonly()
                     && (pin.writable_opens() > 0 || pin.in_flight_writes() > 0)
                 {
                     return Err(Errno::EBUSY);
+                }
+                for child in &descendant_pins {
+                    if let Some(owner) = child.owner_uid() {
+                        if cred.identity.id != owner
+                            && !(cred.identity.id == 0 && (new_flags.rdonly || child.allow_other()))
+                        {
+                            return Err(Errno::EACCES);
+                        }
+                        if !new_flags.rdonly
+                            && owner != 0
+                            && ((clean & mount_flags::MS_NOSUID == 0)
+                                || (clean & mount_flags::MS_NODEV == 0))
+                        {
+                            return Err(Errno::EPERM);
+                        }
+                    } else if cred.identity.id != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    if !new_flags.rdonly && (!clean) & child.locked_flags() != 0 {
+                        return Err(Errno::EPERM);
+                    }
+                    if new_flags.rdonly
+                        && !child.effective_rdonly()
+                        && (child.writable_opens() > 0 || child.in_flight_writes() > 0)
+                    {
+                        return Err(Errno::EBUSY);
+                    }
                 }
                 if pin.fstype() == FsType::Cowfs
                     && data.is_some_and(|opts| opts.split(',').any(|opt| opt == "refresh"))
@@ -1945,6 +2102,23 @@ impl Vfs {
                         .await?;
                 }
                 pin.slot().set_flags(new_flags);
+                for child in &descendant_pins {
+                    let child_flags = if new_flags.rdonly {
+                        // R3-H15 (#134): Propagate `MS_RDONLY` (and strictly tighter flags)
+                        // recursively across every cloned child submount without weakening any
+                        // existing or locked restrictions on the child.
+                        let mut cf = child.flags();
+                        cf.rdonly = true;
+                        cf.nosuid |= new_flags.nosuid;
+                        cf.nodev |= new_flags.nodev;
+                        cf.noexec |= new_flags.noexec;
+                        cf.nosymfollow |= new_flags.nosymfollow;
+                        cf
+                    } else {
+                        new_flags
+                    };
+                    child.slot().set_flags(child_flags);
+                }
                 ns.borrow_mut().bump_generation();
                 return Ok(());
             }
@@ -1979,26 +2153,18 @@ impl Vfs {
                     return Err(Errno::ENOENT);
                 };
 
-                let dst_res = walk(
-                    &cred,
-                    &ns,
-                    &ctx_snap,
-                    &fds,
-                    Some(bridge),
-                    &StartAnchor::AtFdCwd,
-                    target,
-                    WalkFlags::FOLLOW_LAST,
-                )
-                .await?;
-                let WalkResult::Found {
-                    pin: dst_pin,
-                    entry: dst_entry,
-                    last_step: dst_last_step,
-                    ..
-                } = dst_res
-                else {
-                    return Err(Errno::ENOENT);
-                };
+                let (dst_pin, dst_entry, dst_last_step) = self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &ctx_snap,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        target,
+                        false,
+                        false,
+                    )
+                    .await?;
 
                 if src_entry.metadata.is_dir() != dst_entry.metadata.is_dir() {
                     return Err(Errno::ENOTDIR);
@@ -2057,12 +2223,19 @@ impl Vfs {
 
                 let ns_id = ns.borrow().id();
                 let bind_id = self.inner.alloc_mount_id();
+                let bind_rdonly = clean & mount_flags::MS_RDONLY != 0;
+                let mut root_bind_flags = src_pin.flags();
+                if bind_rdonly {
+                    // R3-H15 (#134): Apply `MS_RDONLY` atomically to the bind root (and every
+                    // cloned child submount below) before attaching so there is no writable gap.
+                    root_bind_flags.rdonly = true;
+                }
                 let bind_slot = MountSlot::new(
                     bind_id,
                     ns_id,
                     src_entry.handle.node,
                     Rc::clone(src_pin.backing()),
-                    src_pin.flags(),
+                    root_bind_flags,
                     src_pin.locked_flags(),
                     src_pin.owner_uid(),
                 );
@@ -2097,12 +2270,16 @@ impl Vfs {
                             mp_parent_node: sub.mp_parent_node,
                             mp_name: sub.mp_name,
                         };
+                        let mut sub_flags = sub.flags;
+                        if bind_rdonly {
+                            sub_flags.rdonly = true;
+                        }
                         let slot = MountSlot::new(
                             self.inner.alloc_mount_id(),
                             ns_id,
                             sub.root.node,
                             sub.backing,
-                            sub.flags,
+                            sub_flags,
                             sub.locked_flags,
                             sub.owner_uid,
                         );
@@ -2186,26 +2363,18 @@ impl Vfs {
                     return Err(Errno::EINVAL);
                 }
 
-                let dst_res = walk(
-                    &cred,
-                    &ns,
-                    &ctx_snap,
-                    &fds,
-                    Some(bridge),
-                    &StartAnchor::AtFdCwd,
-                    target,
-                    WalkFlags::FOLLOW_LAST,
-                )
-                .await?;
-                let WalkResult::Found {
-                    pin: dst_pin,
-                    entry: dst_entry,
-                    last_step: dst_last_step,
-                    ..
-                } = dst_res
-                else {
-                    return Err(Errno::ENOENT);
-                };
+                let (dst_pin, dst_entry, dst_last_step) = self
+                    .walk_mount_target_no_symlinks(
+                        &cred,
+                        &ns,
+                        &ctx_snap,
+                        &fds,
+                        &StartAnchor::AtFdCwd,
+                        target,
+                        false,
+                        false,
+                    )
+                    .await?;
 
                 if src_entry.metadata.is_dir() != dst_entry.metadata.is_dir() {
                     return Err(Errno::ENOTDIR);
@@ -2271,37 +2440,18 @@ impl Vfs {
             let fstype_str = fstype.filter(|s| !s.is_empty()).ok_or(Errno::EINVAL)?;
             let kind = FsType::parse(fstype_str)?;
             let is_unpriv = cred.identity.id != 0;
-            let (walk_target, dst_wflags) = if is_unpriv {
-                let trimmed = if target.len() > 1 {
-                    let t = target.trim_end_matches('/');
-                    if t.is_empty() { "/" } else { t }
-                } else {
-                    target
-                };
-                (trimmed, WalkFlags::MUST_BE_DIR)
-            } else {
-                (target, WalkFlags::FOLLOW_LAST | WalkFlags::MUST_BE_DIR)
-            };
-            let dst_res = walk(
-                &cred,
-                &ns,
-                &ctx_snap,
-                &fds,
-                Some(bridge),
-                &StartAnchor::AtFdCwd,
-                walk_target,
-                dst_wflags,
-            )
-            .await?;
-            let WalkResult::Found {
-                pin: dst_pin,
-                entry: dst_entry,
-                last_step: dst_last_step,
-                ..
-            } = dst_res
-            else {
-                return Err(Errno::ENOENT);
-            };
+            let (dst_pin, dst_entry, dst_last_step) = self
+                .walk_mount_target_no_symlinks(
+                    &cred,
+                    &ns,
+                    &ctx_snap,
+                    &fds,
+                    &StartAnchor::AtFdCwd,
+                    target,
+                    true,
+                    is_unpriv,
+                )
+                .await?;
 
             let mut mnt_flags = MountFlags::from_accepted(clean);
             let mut locked_flags = 0u64;
@@ -4911,4 +5061,214 @@ fn trim_shebang_ws(s: &[u8]) -> &[u8] {
         }
     }
     s
+}
+
+#[cfg(test)]
+mod r3_mount_tests {
+    use super::*;
+    use crate::{DefaultFilesystemFactory, FsId, FsType};
+
+    fn run<F: std::future::Future>(f: F) -> F::Output {
+        crate::now_or_never(f).expect("in-memory future should complete immediately")
+    }
+
+    fn new_tmpfs_vfs() -> Vfs {
+        let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+        let root_fs = Rc::new(MemFs::new(
+            FsId("tmpfs:root".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (1_700_000_000, 0)),
+        ));
+        let factory = Rc::new(DefaultFilesystemFactory::new(clock));
+        let backing = Rc::new(MountBacking::new(root_fs, FsType::TmpFs));
+        run(Vfs::boot("inst-r3", backing, "tmpfs", factory)).unwrap()
+    }
+
+    #[test]
+    fn r3_h13_mount_rejects_intermediate_and_terminal_symlink_targets() {
+        let vfs = new_tmpfs_vfs();
+        for d in ["/real", "/real/sub", "/src", "/move_src"] {
+            run(vfs.mkdirat(1, StartAnchor::Root, d, 0o755)).unwrap();
+        }
+        run(vfs.mount(1, "tmpfs", "/move_src", Some("tmpfs"), 0, None)).unwrap();
+        run(vfs.symlinkat(1, "/real", StartAnchor::Root, "/link_dir")).unwrap();
+
+        // New filesystem mount rejects both final symlink and intermediate symlink with ELOOP.
+        assert_eq!(
+            run(vfs.mount(1, "tmpfs", "/link_dir", Some("tmpfs"), 0, None)),
+            Err(Errno::ELOOP)
+        );
+        assert_eq!(
+            run(vfs.mount(1, "tmpfs", "/link_dir/sub", Some("tmpfs"), 0, None)),
+            Err(Errno::ELOOP)
+        );
+        // MS_BIND rejects both final and intermediate symlink targets with ELOOP.
+        assert_eq!(
+            run(vfs.mount(
+                1,
+                "/src",
+                "/link_dir",
+                None,
+                mount_flags::MS_BIND,
+                None
+            )),
+            Err(Errno::ELOOP)
+        );
+        assert_eq!(
+            run(vfs.mount(
+                1,
+                "/src",
+                "/link_dir/sub",
+                None,
+                mount_flags::MS_BIND,
+                None
+            )),
+            Err(Errno::ELOOP)
+        );
+        // MS_MOVE rejects both final and intermediate symlink targets with ELOOP.
+        assert_eq!(
+            run(vfs.mount(
+                1,
+                "/move_src",
+                "/link_dir",
+                None,
+                mount_flags::MS_MOVE,
+                None
+            )),
+            Err(Errno::ELOOP)
+        );
+        assert_eq!(
+            run(vfs.mount(
+                1,
+                "/move_src",
+                "/link_dir/sub",
+                None,
+                mount_flags::MS_MOVE,
+                None
+            )),
+            Err(Errno::ELOOP)
+        );
+        // MS_REMOUNT through symlink rejects with ELOOP.
+        run(vfs.mount(1, "tmpfs", "/real/sub", Some("tmpfs"), 0, None)).unwrap();
+        assert_eq!(
+            run(vfs.mount(
+                1,
+                "",
+                "/link_dir/sub",
+                None,
+                mount_flags::MS_REMOUNT | mount_flags::MS_RDONLY,
+                None
+            )),
+            Err(Errno::ELOOP)
+        );
+    }
+
+    #[test]
+    fn r3_h15_rbind_ro_propagates_rdonly_recursively_to_child_submounts() {
+        let vfs = new_tmpfs_vfs();
+        for d in [
+            "/src",
+            "/src/child",
+            "/dst_atomic",
+            "/dst_remount",
+        ] {
+            run(vfs.mkdirat(1, StartAnchor::Root, d, 0o755)).unwrap();
+        }
+        // Mount writable parent + writable child submount with `nosuid,nodev` under `/src`.
+        run(vfs.mount(1, "tmpfs", "/src", Some("tmpfs"), 0, None)).unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/src/child", 0o755)).unwrap();
+        run(vfs.mount(
+            1,
+            "tmpfs",
+            "/src/child",
+            Some("tmpfs"),
+            mount_flags::MS_NOSUID | mount_flags::MS_NODEV,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mkdirat(1, StartAnchor::Root, "/src/child/grand", 0o755)).unwrap();
+        run(vfs.mount(1, "tmpfs", "/src/child/grand", Some("tmpfs"), 0, None)).unwrap();
+
+        // 1. Atomic `MS_BIND | MS_REC | MS_RDONLY` makes root, child, and grandchild read-only.
+        run(vfs.mount(
+            1,
+            "/src",
+            "/dst_atomic",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC | mount_flags::MS_RDONLY,
+            None,
+        ))
+        .unwrap();
+        for p in [
+            "/dst_atomic/w",
+            "/dst_atomic/child/w",
+            "/dst_atomic/child/grand/w",
+        ] {
+            assert_eq!(
+                run(vfs.openat(
+                    1,
+                    StartAnchor::Root,
+                    p,
+                    abi::O_WRONLY | abi::O_CREAT,
+                    0o644,
+                )),
+                Err(Errno::EROFS),
+                "expected EROFS at {p}"
+            );
+        }
+
+        // 2. Writable `MS_BIND | MS_REC` followed by `MS_BIND | MS_REC | MS_REMOUNT | MS_RDONLY`
+        //    recursively transitions all descendants read-only while leaving `/src` writable.
+        run(vfs.mount(
+            1,
+            "/src",
+            "/dst_remount",
+            None,
+            mount_flags::MS_BIND | mount_flags::MS_REC,
+            None,
+        ))
+        .unwrap();
+        run(vfs.mount(
+            1,
+            "",
+            "/dst_remount",
+            None,
+            mount_flags::MS_BIND
+                | mount_flags::MS_REC
+                | mount_flags::MS_REMOUNT
+                | mount_flags::MS_RDONLY,
+            None,
+        ))
+        .unwrap();
+        for p in [
+            "/dst_remount/w",
+            "/dst_remount/child/w",
+            "/dst_remount/child/grand/w",
+        ] {
+            assert_eq!(
+                run(vfs.openat(
+                    1,
+                    StartAnchor::Root,
+                    p,
+                    abi::O_WRONLY | abi::O_CREAT,
+                    0o644,
+                )),
+                Err(Errno::EROFS),
+                "expected EROFS at {p}"
+            );
+        }
+        // Source child remains writable.
+        let fd = run(vfs.openat(
+            1,
+            StartAnchor::Root,
+            "/src/child/grand/ok",
+            abi::O_WRONLY | abi::O_CREAT,
+            0o644,
+        ))
+        .unwrap();
+        run(vfs.close(1, fd)).unwrap();
+    }
 }

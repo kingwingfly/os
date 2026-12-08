@@ -445,22 +445,23 @@ fn issued_scope_fits(
     allowed.as_ref().unwrap_or(session).attenuate(issued) == *issued
 }
 
+fn has_desktop_cap(scope: &RemoteScope) -> bool {
+    scope.cloud_fs || scope.containers || scope.relay || !scope.devices.is_empty()
+}
+
 /// Returns `true` when an interactive desktop `ServiceMintKind::CloudControl` token should drop
-/// explicit `volumes`/`volume_ids`/`ro_volume_ids` (and registry repo lists) so control-plane
-/// APIs guarded by `has_narrow_resource_pin()` (e.g. `POST /api/cloud/trust/publisher-pins`)
-/// succeed for unpinned interactive desktop sessions (`org_id`/`namespace_id`/`sysroot_id` all
-/// `None` and at least one non-volume desktop capability such as `cloud_fs`, `containers`,
-/// `relay`, or `devices` so the stripped token stays non-empty even when `cloud_fs: false`),
-/// while volume-only or resource-pinned credentials stay strictly blocked (`#134` live `#1143`).
+/// explicit `volumes`/`volume_ids`/`ro_volume_ids` (while keeping `registry_*` intact, since
+/// `has_narrow_resource_pin()` does not inspect registry permissions) so control-plane APIs
+/// guarded by `has_narrow_resource_pin()` (e.g. `POST /api/cloud/trust/publisher-pins`) and
+/// catalog APIs (`GET/POST /api/cloud/catalog`) succeed for unpinned interactive desktop sessions
+/// (`org_id`/`namespace_id`/`sysroot_id` all `None` and at least one non-volume desktop
+/// capability such as `cloud_fs`, `containers`, `relay`, or `devices`), while volume-only or
+/// resource-pinned credentials stay strictly blocked (`#134` live `#1143`, `#1161`).
 pub(crate) fn should_strip_volume_pin_for_cloud_control(
     effective_scope: &RemoteScope,
     scope_cap: Option<&RemoteScope>,
 ) -> bool {
-    let has_desktop_cap = effective_scope.cloud_fs
-        || effective_scope.containers
-        || effective_scope.relay
-        || !effective_scope.devices.is_empty();
-    has_desktop_cap
+    has_desktop_cap(effective_scope)
         && effective_scope.org_id.is_none()
         && effective_scope.namespace_id.is_none()
         && effective_scope.sysroot_id.is_none()
@@ -473,10 +474,53 @@ pub(crate) fn strip_volume_pin_for_cloud_control(scope: &RemoteScope) -> RemoteS
     out.volumes = false;
     out.volume_ids.clear();
     out.ro_volume_ids.clear();
-    out.registry_pull = false;
-    out.registry_push = false;
-    out.registry_repos.clear();
     out
+}
+
+pub(crate) fn can_transition_control_strip_cache(
+    cached_scope: &RemoteScope,
+    effective_scope: &RemoteScope,
+    scope_cap: Option<&RemoteScope>,
+    kind: ServiceMintKind,
+) -> bool {
+    let should_strip = should_strip_volume_pin_for_cloud_control(effective_scope, scope_cap);
+    let want_strip = matches!(kind, ServiceMintKind::CloudControl)
+        && should_strip
+        && has_desktop_cap(cached_scope)
+        && (!cached_scope.volume_ids.is_empty() || !cached_scope.ro_volume_ids.is_empty());
+    let was_stripped = should_strip
+        && has_desktop_cap(cached_scope)
+        && !cached_scope.volumes
+        && cached_scope.volume_ids.is_empty()
+        && cached_scope.ro_volume_ids.is_empty()
+        && match kind {
+            ServiceMintKind::Volumes => effective_scope.volumes,
+            ServiceMintKind::Registry { write: true } => {
+                !cached_scope.registry_push && effective_scope.registry_push
+            }
+            ServiceMintKind::Registry { write: false } => {
+                !cached_scope.registry_pull && effective_scope.registry_pull
+            }
+            _ => false,
+        };
+    want_strip || was_stripped
+}
+
+pub(crate) fn local_root_mint_allowed(
+    kind: ServiceMintKind,
+    proc_uid: u32,
+    proc_epoch: Option<u64>,
+    session_login_generation: u64,
+    cloud_allowed: bool,
+    explicit_overlay_cap: bool,
+) -> bool {
+    proc_uid == 0
+        && proc_epoch == Some(session_login_generation)
+        && match kind {
+            ServiceMintKind::Overlay => cloud_allowed || explicit_overlay_cap,
+            ServiceMintKind::CloudControl | ServiceMintKind::Volumes => cloud_allowed,
+            _ => false,
+        }
 }
 
 pub(crate) async fn mint_for_service(
@@ -555,21 +599,7 @@ pub(crate) async fn mint_for_service(
         // within `cs.scope ∩ scope_cap` (which `issued_scope_fits` re-verifies post-await).
         let is_control_strip_upgrade = cap_ok
             && session_effective_scope.as_ref().is_some_and(|eff| {
-                let want_strip =
-                    strip_for_control && !rem.scope.volume_ids.is_empty() && rem.scope.cloud_fs;
-                let was_stripped = should_strip_volume_pin_for_cloud_control(eff, scope_cap.as_ref())
-                    && rem.scope.cloud_fs
-                    && !rem.scope.volumes
-                    && rem.scope.volume_ids.is_empty()
-                    && !rem.scope.registry_pull
-                    && !rem.scope.registry_push
-                    && match kind {
-                        ServiceMintKind::Volumes => eff.volumes,
-                        ServiceMintKind::Registry { write: true } => eff.registry_push,
-                        ServiceMintKind::Registry { write: false } => eff.registry_pull,
-                        _ => false,
-                    };
-                want_strip || was_stripped
+                can_transition_control_strip_cache(&rem.scope, eff, scope_cap.as_ref(), kind)
             });
         if !is_control_strip_upgrade {
             return Err(Errno::EACCES.into());
@@ -620,21 +650,19 @@ pub(crate) async fn mint_for_service(
             "service scope does not permit this remote operation",
         ));
     }
-    // `/dev/net/tun` is `0600` local root; local `sudo` / `uid 0` invoking `ServiceMintKind::Overlay`
+    // `/dev/net/tun` and `/dev/cloud-ctl` are `0600` local root; local `sudo` / `uid 0` invoking
+    // `Overlay`, `CloudControl`, or `Volumes` (e.g. `sudo sysrootctl attach` / `sudo iamctl dek`)
     // is permitted ONLY when spawned within the active signed-in session's login generation and
-    // carrying live cloud access or an explicit overlay scope cap (`sudo: false`, non-elevated).
-    let overlay_local_root_ok = matches!(kind, ServiceMintKind::Overlay)
-        && proc_uid == 0
-        && proc_epoch == Some(cs.login_generation)
-        && (cloud_allowed || explicit_overlay_cap);
-    // `/dev/cloud-ctl` is `0600` local root; local `sudo iamctl` / `sudo sysrootctl` (`uid 0`)
-    // invoking `ServiceMintKind::CloudControl` is permitted ONLY when spawned within the active
-    // signed-in session's login generation and carrying live cloud access (`sudo: false`,
-    // non-elevated, bound to the signed-in Cloud owner `cs.cloud_uid`).
-    let cloud_ctl_local_root_ok = matches!(kind, ServiceMintKind::CloudControl)
-        && proc_uid == 0
-        && proc_epoch == Some(cs.login_generation)
-        && cloud_allowed;
+    // carrying live cloud access (or explicit overlay cap for `Overlay`), always non-elevated
+    // (`sudo: false`, bound to the signed-in Cloud owner `cs.cloud_uid`; `#134` R3-H19 / `#1161`).
+    let service_local_root_ok = local_root_mint_allowed(
+        kind,
+        proc_uid,
+        proc_epoch,
+        cs.login_generation,
+        cloud_allowed,
+        explicit_overlay_cap,
+    );
     // On a `cloudfs` `/` root, PID 1 (`init`) and system daemons running as local `uid 0` must
     // traverse `/` (`CloudFs`) to reach `/usr`, `/etc`, `/run`, etc. They ALWAYS mint a
     // non-elevated (`sudo: false`) token strictly bound to the signed-in Cloud user (`cs.cloud_uid`).
@@ -644,10 +672,7 @@ pub(crate) async fn mint_for_service(
         && cloud_allowed
         && (pid == INIT || proc_epoch == Some(cs.login_generation));
     if proc_uid == os_core::permissions::GUEST
-        || (proc_uid != cs.local_uid
-            && !overlay_local_root_ok
-            && !cloud_ctl_local_root_ok
-            && !cloud_root_system_ok)
+        || (proc_uid != cs.local_uid && !service_local_root_ok && !cloud_root_system_ok)
     {
         return Err(Error::because(
             Errno::EACCES,
@@ -812,7 +837,9 @@ pub(crate) async fn mint_for_service(
                         || (cur_id.id != cs.local_uid
                             && !(matches!(
                                 kind,
-                                ServiceMintKind::Overlay | ServiceMintKind::CloudControl
+                                ServiceMintKind::Overlay
+                                    | ServiceMintKind::CloudControl
+                                    | ServiceMintKind::Volumes
                             ) && cur_id.id == 0
                                 && cur_epoch == Some(cs.login_generation))
                             && !(matches!(kind, ServiceMintKind::CloudFs)
