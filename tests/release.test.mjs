@@ -6482,7 +6482,7 @@ self.__r5Test = {
   );
 });
 
-test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates converted profile, preserves entry/cmdline on CAS-loss retry, and enforces 64-entry ro_volume_ids cap', async () => {
+test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates converted profile, preserves entry/cmdline on CAS-loss retry, and enforces 64-entry ro_volume_ids cap', async t => {
   const vm = await import('node:vm');
   const { webcrypto } = await import('node:crypto');
   const esbuild = await import('esbuild');
@@ -6633,16 +6633,26 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       },
     };
     const volumes = new Map();
+    const activeLeases = new Set();
     let volSeq = 0;
+    let handleSeq = 0;
     let espOneshot = null;
+    let flushCount = 0;
+    let dataCallCount = 0;
+    let terminateCount = 0;
+    const events = [];
     const bootLog = [];
     const rpcLog = [];
     const closeLog = [];
+    const windowListeners = new Map();
+    const directWaiters = new Map();
+    let directSeq = 1;
 
     const openOrProvision = prof => {
       const existingUuid = prof?.root?.cow_fs?.volume_uuid ?? null;
       const uuid = existingUuid ?? `vol-prov-${++volSeq}`;
       if (!volumes.has(uuid)) volumes.set(uuid, new Map());
+      activeLeases.add(uuid);
       return {
         uuid,
         writerMode: prof?.root?.cow_fs?.writer_mode ?? 'exclusive',
@@ -6653,15 +6663,24 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     const mockWasmBindgen = async () => {};
     mockWasmBindgen.Kernel = class MockStandaloneKernel {
       constructor() {
+        this.handleId = ++handleSeq;
         this.opened = null;
         this.closed = false;
       }
       set_trust() {}
+      standalone_status() {
+        dataCallCount += 1;
+        return JSON.stringify({
+          stage: 'stage2',
+          mounted_root: { volume_uuid: this.opened?.uuid ?? null, writer_mode: this.opened?.writerMode ?? 'exclusive' },
+          console_proc: { home: '/home/user', user: 'user' },
+        });
+      }
       async boot_stage1_standalone(_store, profJson, _i, _r, _b, _e, optsJson) {
         const prof = JSON.parse(profJson);
         const opts = optsJson ? JSON.parse(optsJson) : null;
         this.opened = openOrProvision(prof);
-        bootLog.push({ mode: 'isolated', profile: prof, opts, uuid: this.opened.uuid });
+        bootLog.push({ mode: 'isolated', profile: prof, opts, uuid: this.opened.uuid, handleId: this.handleId });
         // Returning stage2 directly exercises stage1->stage2 result without spawning PID 1 timers.
         return JSON.stringify({
           stage: 'stage2',
@@ -6675,19 +6694,39 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         return JSON.stringify({ entries: [{ id: 'os-local.conf', qualified_id: 'local:os-local.conf', title: 'Local', options: ['root=cowfs:UUID=auto', 'rw'] }], loader: { timeout: { seconds: 0 } } });
       }
       async standalone_write_file(path, bytes) {
+        dataCallCount += 1;
         this.opened.files.set(path, new Uint8Array(bytes));
         return bytes.length;
       }
       async standalone_read_file(path) {
+        dataCallCount += 1;
         const v = this.opened.files.get(path);
         if (!v) throw new Error(`ENOENT: ${path}`);
         return v;
       }
+      async standalone_mkdir() { dataCallCount += 1; }
+      async standalone_unlink() { dataCallCount += 1; }
+      async standalone_stat() { dataCallCount += 1; return JSON.stringify({ mode: 0o644 }); }
+      async standalone_statfs() { dataCallCount += 1; return JSON.stringify({ blocks: 1 }); }
+      async standalone_readdir() { dataCallCount += 1; return JSON.stringify([]); }
+      async standalone_sync_fs() { dataCallCount += 1; return JSON.stringify({ ok: true }); }
+      async standalone_snapshot() { dataCallCount += 1; return JSON.stringify({ ok: true }); }
+      async standalone_run_cowfsck() { dataCallCount += 1; return JSON.stringify({ ok: true }); }
+      async standalone_rollback_fork() { dataCallCount += 1; return this.opened.uuid; }
+      async standalone_switch_root_attempt() { dataCallCount += 1; }
+      async flush_root() { flushCount += 1; return JSON.stringify({ flushed: true }); }
       async close_clean_root() {
-        this.closed = true;
-        closeLog.push({ mode: 'isolated', uuid: this.opened?.uuid ?? null });
-        if (onCloseHook) await onCloseHook('isolated', this.opened?.uuid ?? null);
-        return JSON.stringify({ ok: true });
+        const uuid = this.opened?.uuid ?? null;
+        closeLog.push({ mode: 'isolated', uuid, handleId: this.handleId });
+        events.push(`close-start:${this.handleId}`);
+        const override = onCloseHook ? await onCloseHook('isolated', uuid, this.handleId) : undefined;
+        const outcome = override !== undefined ? override : { closed: true, pruned: false };
+        if (outcome?.closed !== false) {
+          this.closed = true;
+          if (uuid) activeLeases.delete(uuid);
+        }
+        events.push(`close-finish:${this.handleId}:${outcome?.closed !== false}`);
+        return JSON.stringify(outcome);
       }
     };
     mockWasmBindgen.OfflineBootRuntime = {
@@ -6695,9 +6734,10 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         const prof = JSON.parse(profJson);
         const consumedOneshot = espOneshot;
         espOneshot = null;
+        const handleId = ++handleSeq;
         const opened = openOrProvision(prof);
         let closed = false;
-        bootLog.push({ mode: 'non-isolated', profile: prof, oneshot: consumedOneshot, uuid: opened.uuid });
+        bootLog.push({ mode: 'non-isolated', profile: prof, oneshot: consumedOneshot, uuid: opened.uuid, handleId });
         return {
           status: () => ({
             stage: 'stage2',
@@ -6709,26 +6749,47 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
           async boot_menu_inspect() {
             return { entries: [{ id: 'os-local.conf', qualified_id: 'local:os-local.conf', title: 'Local', options: ['root=cowfs:UUID=auto', 'rw'] }], loader: { timeout: { seconds: 0 } } };
           },
+          async exec_command() { dataCallCount += 1; return { code: 0, output: '' }; },
           async write_file(path, bytes) {
             if (closed) throw new Error('EBADF: runtime already closed');
             if (path === '/boot/loader/oneshot') {
               espOneshot = new TextDecoder().decode(bytes).trim();
               return bytes.length;
             }
+            dataCallCount += 1;
             opened.files.set(path, new Uint8Array(bytes));
             return bytes.length;
           },
           async read_file(path) {
             if (closed) throw new Error('EBADF: runtime already closed');
+            dataCallCount += 1;
             const v = opened.files.get(path);
             if (!v) throw new Error(`ENOENT: ${path}`);
             return v;
           },
+          async mkdir() { dataCallCount += 1; },
+          async unlink() { dataCallCount += 1; },
+          async stat() { dataCallCount += 1; return { mode: 0o644 }; },
+          async statfs() { dataCallCount += 1; return { blocks: 1 }; },
+          async readdir() { dataCallCount += 1; return []; },
+          async sync_fs() { dataCallCount += 1; return { ok: true }; },
+          async snapshot() { dataCallCount += 1; return { ok: true }; },
+          async run_cowfsck() { dataCallCount += 1; return { ok: true }; },
+          async rollback_snapshot() { dataCallCount += 1; return this.status(); },
+          async fork_from_recovery() { dataCallCount += 1; return this.status(); },
+          async switch_root_attempt() { dataCallCount += 1; },
+          async flush_for_suspend() { flushCount += 1; return { flushed: true }; },
           async close_clean_with_prune() {
-            closed = true;
-            closeLog.push({ mode: 'non-isolated', uuid: opened.uuid });
-            if (onCloseHook) await onCloseHook('non-isolated', opened.uuid);
-            return { ok: true };
+            closeLog.push({ mode: 'non-isolated', uuid: opened.uuid, handleId });
+            events.push(`close-start:${handleId}`);
+            const override = onCloseHook ? await onCloseHook('non-isolated', opened.uuid, handleId) : undefined;
+            const outcome = override !== undefined ? override : { closed: true, pruned: false };
+            if (outcome?.closed !== false) {
+              closed = true;
+              activeLeases.delete(opened.uuid);
+            }
+            events.push(`close-finish:${handleId}:${outcome?.closed !== false}`);
+            return outcome;
           },
         };
       },
@@ -6790,7 +6851,18 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       console: consoleObj, setTimeout, clearTimeout,
       addEventListener() {},
       removeEventListener() {},
-      postMessage(msg) { queueMicrotask(() => hostOnMsg?.({ data: msg })); },
+      postMessage(msg) {
+        queueMicrotask(() => {
+          const direct = directWaiters.get(msg?.id);
+          if (direct) {
+            directWaiters.delete(msg.id);
+            if (msg.ok) direct.resolve(msg.result);
+            else direct.reject(Object.assign(new Error(msg.message), { errno: msg.errno }));
+            return;
+          }
+          hostOnMsg?.({ data: msg });
+        });
+      },
       onmessage: null,
       __vmCreateOfflineInstaller: () => mockInstaller,
       __vmCreateBootProfileStore: () => profileStore,
@@ -6800,17 +6872,27 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     workerSb.self = workerSb;
     workerSb.globalThis = workerSb;
 
+    let standaloneWorkerCreated = false;
     class LinkedWorker {
       constructor() {
-        vm.runInNewContext(baseBundle, workerSb, { filename: `console-worker-${isolated ? 'coi' : 'nocoi'}.js` });
+        this._isStandalone = !standaloneWorkerCreated;
+        if (this._isStandalone) {
+          standaloneWorkerCreated = true;
+          vm.runInNewContext(baseBundle, workerSb, { filename: `console-worker-${isolated ? 'coi' : 'nocoi'}.js` });
+        }
       }
-      set onmessage(fn) { hostOnMsg = fn; }
-      get onmessage() { return hostOnMsg; }
+      set onmessage(fn) { if (this._isStandalone) hostOnMsg = fn; }
+      get onmessage() { return this._isStandalone ? hostOnMsg : null; }
       postMessage(msg) {
+        if (!this._isStandalone) return;
         rpcLog.push({ cmd: msg.cmd, args: msg.args ? structuredClone({ ...msg.args, clientKernelJsBytes: undefined, clientKernelWasmBytes: undefined }) : {} });
         queueMicrotask(() => workerSb.onmessage?.({ data: msg }));
       }
-      terminate() {}
+      terminate() {
+        if (!this._isStandalone) return;
+        terminateCount += 1;
+        events.push('worker-terminate');
+      }
     }
 
     const body = makeDomNode();
@@ -6834,8 +6916,11 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
         querySelector: () => makeDomNode(),
         addEventListener() {},
       },
-      addEventListener() {},
-      removeEventListener() {},
+      addEventListener(type, fn) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+        windowListeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) { windowListeners.get(type)?.delete(fn); },
       console: consoleObj, setTimeout, clearTimeout,
       __vmCreateOfflineInstaller: () => mockInstaller,
       __vmCreateBootProfileStore: () => profileStore,
@@ -6853,20 +6938,19 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       rpcLog,
       closeLog,
       volumes,
+      activeLeases,
+      events,
+      getFlushCount: () => flushCount,
+      getDataCallCount: () => dataCallCount,
+      getTerminateCount: () => terminateCount,
+      dispatchWindowEvent: (type, ev = {}) => {
+        for (const fn of windowListeners.get(type) ?? []) fn(ev);
+      },
       workerSb,
       callWorkerDirect: (cmd, args = {}) => new Promise((resolve, reject) => {
-        const id = 99000 + rpcLog.length;
-        const prev = hostOnMsg;
-        hostOnMsg = ({ data }) => {
-          if (data?.id === id) {
-            hostOnMsg = prev;
-            if (data.ok) resolve(data.result);
-            else reject(Object.assign(new Error(data.message), { errno: data.errno }));
-            return;
-          }
-          prev?.({ data });
-        };
-        workerSb.onmessage({ data: { id, cmd, args } });
+        const id = 99000 + directSeq++;
+        directWaiters.set(id, { resolve, reject });
+        queueMicrotask(() => workerSb.onmessage?.({ data: { id, cmd, args } }));
       }),
     };
   };
@@ -7061,4 +7145,297 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       assert.equal(await menuEnv.api.readText('/etc/recovered'), 'ok');
     }
   }
+
+  const deferred = () => {
+    let resolve;
+    let reject;
+    const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+    return { promise, resolve, reject };
+  };
+
+  const assertAllDataRpcsBusy = async (env, label) => {
+    const startCalls = env.getDataCallCount();
+    const startFlushes = env.getFlushCount();
+    const ops = [
+      ['writeFile', () => env.api.writeFile('/etc/mid-claim', 'unclaimed')],
+      ['exec', () => env.api.exec('echo unclaimed')],
+      ['mkdir', () => env.api.mkdir('/tmp/mid-claim')],
+      ['unlink', () => env.api.unlink('/etc/mid-claim')],
+      ['readFile', () => env.api.readFile('/etc/mid-claim')],
+      ['stat', () => env.api.stat('/')],
+      ['statfs', () => env.api.statfs('/')],
+      ['readdir', () => env.api.readdir('/')],
+      ['syncFs', () => env.api.syncFs()],
+      ['snapshot', () => env.api.snapshot('snap-mid')],
+      ['runCowfsck', () => env.api.runCowfsck()],
+      ['rollbackSnapshot', () => env.api.rollbackSnapshot('snap-mid')],
+      ['forkFromRecovery', () => env.api.forkFromRecovery()],
+      ['switchRootAttempt', () => env.api.switchRootAttempt(1, '/sysroot', '/usr/bin/init')],
+      ['direct write_file', () => env.callWorkerDirect('write_file', { path: '/etc/direct-mid', bytes: [7] })],
+    ];
+    for (const [name, fn] of ops) {
+      await assert.rejects(
+        fn,
+        err => err?.errno === 'EBUSY',
+        `${label}: ${name} must reject with EBUSY while claimVolumeUuid is pending`,
+      );
+    }
+    assert.equal(await env.api.flushForSuspend(), null, `${label}: flushForSuspend must return null mid-claim`);
+    assert.equal(env.getDataCallCount(), startCalls, `${label}: no underlying runtime data calls may execute mid-claim`);
+    assert.equal(env.getFlushCount(), startFlushes, `${label}: no flush may execute mid-claim`);
+  };
+
+  // (d) R7-H24: Public standalone data/mutation RPCs MUST reject with EBUSY while
+  //     `claimVolumeUuid` awaits IndexedDB (cold boot + menu reboot, win + reject + CAS loss),
+  //     acknowledging zero writes against the unclaimed candidate UUID.
+  await t.test('R7-H24: gates standalone data RPCs while claimVolumeUuid awaits IDB', async () => {
+    for (const isolated of [true, false]) {
+      // (d1) Cold boot: claim paused -> EBUSY -> stale confirm rejected -> claim wins -> writes succeed
+      const winGate = deferred();
+      const winEntered = deferred();
+      const winEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onClaimHook: async uuid => {
+          winEntered.resolve(uuid);
+          await winGate.promise;
+          return null;
+        },
+      });
+      const candidateUuid = await winEntered.promise;
+      await assertAllDataRpcsBusy(winEnv, `R7-H24 cold-win (${isolated})`);
+      // Wrong/stale confirmVolumeUuid MUST NOT unlock the pending candidate latch.
+      await winEnv.callWorkerDirect('sync_boot_profile', { confirmVolumeUuid: 'vol-stale-other' });
+      await assert.rejects(
+        () => winEnv.api.writeFile('/etc/after-stale-confirm', 'nope'),
+        err => err?.errno === 'EBUSY',
+      );
+      assert.equal(winEnv.volumes.get(candidateUuid).size, 0, '0 writes may land on unclaimed candidate before win');
+      winGate.resolve();
+      const coldOk = await winEnv.api.ready;
+      assert.equal(coldOk.error, undefined);
+      await winEnv.api.writeFile('/etc/after-win', 'claimed');
+      assert.equal(await winEnv.api.readText('/etc/after-win'), 'claimed');
+
+      // (d2) Cold boot: claim paused -> EBUSY -> claim rejects -> ENODEV (0 stranded writes)
+      const failGate = deferred();
+      const failEntered = deferred();
+      const failEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onClaimHook: async uuid => {
+          failEntered.resolve(uuid);
+          await failGate.promise;
+          throw new Error('IDB AbortError mid-claim');
+        },
+      });
+      const failedUuid = await failEntered.promise;
+      await assertAllDataRpcsBusy(failEnv, `R7-H24 cold-fail (${isolated})`);
+      assert.equal(failEnv.volumes.get(failedUuid).size, 0);
+      failGate.resolve();
+      const coldFail = await failEnv.api.ready;
+      assert.equal(coldFail.error, 'IDB AbortError mid-claim');
+      await assert.rejects(() => failEnv.api.writeFile('/etc/post-fail', 'nope'), err => err?.errno === 'ENODEV');
+      await assert.rejects(() => failEnv.api.exec('echo post-fail'), err => err?.errno === 'ENODEV');
+      assert.equal(failEnv.volumes.get(failedUuid).size, 0);
+
+      // (d3) Menu reboot: claim paused -> EBUSY -> CAS loss -> 0 writes on loser, writes succeed on winner
+      let coldDone = false;
+      const menuGate = deferred();
+      const menuEntered = deferred();
+      const winnerProfile = {
+        version: 1,
+        root: { cow_fs: { volume_uuid: 'vol-r8-winner', writer_mode: 'exclusive' } },
+        default_user: 'user',
+        generation: null,
+        recovery: false,
+      };
+      const menuEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onClaimHook: async (uuid, _opts, rawStore) => {
+          if (!coldDone) return null;
+          menuEntered.resolve(uuid);
+          await menuGate.promise;
+          await rawStore.claimVolumeUuid('vol-r8-winner', { locked: true, writerMode: 'exclusive' });
+          return { won: false, volumeUuid: 'vol-r8-winner', profile: winnerProfile };
+        },
+      });
+      await menuEnv.api.ready;
+      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+      coldDone = true;
+
+      const rebootPromise = menuEnv.api.rebootWithBootEntry('local:os-local.conf');
+      const losingUuid = await menuEntered.promise;
+      await assertAllDataRpcsBusy(menuEnv, `R7-H24 menu-cas-loss (${isolated})`);
+      assert.equal(menuEnv.volumes.get(losingUuid).size, 0, 'losing candidate must have 0 writes');
+      menuGate.resolve();
+      const rb = await rebootPromise;
+      assert.equal(rb.status.mounted_root.volume_uuid, 'vol-r8-winner');
+      assert.equal(menuEnv.volumes.get(losingUuid).size, 0, 'losing candidate must remain empty after CAS-loss retry');
+      await menuEnv.api.writeFile('/etc/winner-ok', 'yes');
+      assert.equal(await menuEnv.api.readText('/etc/winner-ok'), 'yes');
+    }
+  });
+
+  // (e) R7-H25: `close_clean_with_prune` keeps handles/leases available for retry on flush error
+  //     or `{ closed: false }` while keeping data RPCs blocked with ENODEV, and overlapping
+  //     `api.closeClean()` awaits the in-flight close promise BEFORE calling `worker.terminate()`.
+  await t.test('R7-H25: preserves handles for retry on failed/deferred close and orders overlapping closeClean', async () => {
+    const flushMicrotasks = async (n = 8) => {
+      for (let i = 0; i < n; i++) await Promise.resolve();
+    };
+
+    for (const isolated of [true, false]) {
+      // (e1) Flush throws -> handle & lease preserved, data RPCs ENODEV, retry succeeds on same handle then terminates
+      let attempt = 0;
+      const errEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onCloseHook: async () => {
+          attempt += 1;
+          if (attempt === 1) throw Object.assign(new Error('transient flush EIO'), { errno: 'EIO' });
+          return { closed: true, pruned: false };
+        },
+      });
+      await errEnv.api.ready;
+      const firstHandleId = errEnv.bootLog[0].handleId;
+      const firstUuid = errEnv.bootLog[0].uuid;
+      await assert.rejects(() => errEnv.api.closeClean(), err => err?.errno === 'EIO');
+      assert.equal(errEnv.getTerminateCount(), 0, `R7-H25 err (${isolated}): must NOT terminate worker on failed close`);
+      assert.ok(errEnv.activeLeases.has(firstUuid), `R7-H25 err (${isolated}): writer lease still held before retry`);
+      if (isolated) assert.ok(errEnv.workerSb.kernel !== null, 'R7-H25 err: self.kernel must remain retained for retry');
+      await assert.rejects(() => errEnv.api.writeFile('/etc/during-retry', 'nope'), err => err?.errno === 'ENODEV');
+      await assert.rejects(() => errEnv.api.exec('echo during-retry'), err => err?.errno === 'ENODEV');
+      assert.equal(await errEnv.api.flushForSuspend(), null);
+
+      const retried = await errEnv.api.closeClean();
+      assert.deepEqual({ ...retried }, { closed: true, pruned: false });
+      assert.equal(errEnv.closeLog.length, 2);
+      assert.equal(errEnv.closeLog[0].handleId, firstHandleId);
+      assert.equal(errEnv.closeLog[1].handleId, firstHandleId, `R7-H25 err (${isolated}): retry must reuse same handle`);
+      assert.equal(errEnv.activeLeases.has(firstUuid), false, 'writer lease released after retry succeeds');
+      if (isolated) assert.equal(errEnv.workerSb.kernel, null, 'self.kernel cleared once durable close succeeds');
+      assert.equal(errEnv.getTerminateCount(), 1, 'worker terminated once durable close succeeds');
+      assert.equal(await errEnv.api.closeClean(), null, 'subsequent closeClean after termination returns null');
+
+      // (e2) `{ closed: false }` -> handle & lease preserved, no terminate, data RPCs ENODEV, retry closes & terminates
+      let deferAttempt = 0;
+      const deferEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onCloseHook: async () => {
+          deferAttempt += 1;
+          return deferAttempt === 1 ? { closed: false, pruned: false } : { closed: true, pruned: false };
+        },
+      });
+      await deferEnv.api.ready;
+      const deferHandleId = deferEnv.bootLog[0].handleId;
+      const deferUuid = deferEnv.bootLog[0].uuid;
+      const firstOutcome = await deferEnv.api.closeClean();
+      assert.deepEqual({ ...firstOutcome }, { closed: false, pruned: false });
+      assert.equal(deferEnv.getTerminateCount(), 0, `R7-H25 closed:false (${isolated}): must NOT terminate worker`);
+      assert.ok(deferEnv.activeLeases.has(deferUuid), 'writer lease retained when closed:false');
+      if (isolated) assert.ok(deferEnv.workerSb.kernel !== null, 'self.kernel retained when closed:false');
+      await assert.rejects(() => deferEnv.api.writeFile('/etc/after-false', 'nope'), err => err?.errno === 'ENODEV');
+
+      const secondOutcome = await deferEnv.api.closeClean();
+      assert.deepEqual({ ...secondOutcome }, { closed: true, pruned: false });
+      assert.equal(deferEnv.closeLog.length, 2);
+      assert.equal(deferEnv.closeLog[1].handleId, deferHandleId, 'retry must invoke same handle');
+      assert.equal(deferEnv.activeLeases.has(deferUuid), false);
+      if (isolated) assert.equal(deferEnv.workerSb.kernel, null);
+      assert.equal(deferEnv.getTerminateCount(), 1);
+
+      // (e3a) Overlapping direct worker `close_clean_with_prune` + two concurrent `api.closeClean()` calls
+      const closeGate = deferred();
+      const closeStarted = deferred();
+      const overlapEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onCloseHook: async () => {
+          closeStarted.resolve();
+          await closeGate.promise;
+          return { closed: true, pruned: false };
+        },
+      });
+      await overlapEnv.api.ready;
+      const hId = overlapEnv.bootLog[0].handleId;
+      const directCloseP = overlapEnv.callWorkerDirect('close_clean_with_prune');
+      await closeStarted.promise;
+      const apiCloseP1 = overlapEnv.api.closeClean();
+      const apiCloseP2 = overlapEnv.api.closeClean();
+      await flushMicrotasks();
+      assert.equal(overlapEnv.getTerminateCount(), 0, `R7-H25 overlap (${isolated}): terminate MUST wait for in-flight close`);
+      assert.equal(overlapEnv.closeLog.length, 1, `R7-H25 overlap (${isolated}): in-flight close MUST be shared, not duplicated`);
+      await assert.rejects(() => overlapEnv.api.writeFile('/etc/mid-close', 'nope'), err => err?.errno === 'ENODEV');
+      closeGate.resolve();
+      const [rDirect, rApi1, rApi2] = await Promise.all([directCloseP, apiCloseP1, apiCloseP2]);
+      assert.deepEqual({ ...rDirect }, { closed: true, pruned: false });
+      assert.deepEqual({ ...rApi1 }, { closed: true, pruned: false });
+      assert.deepEqual({ ...rApi2 }, { closed: true, pruned: false });
+      assert.equal(overlapEnv.getTerminateCount(), 1);
+      assert.deepEqual(overlapEnv.events, [
+        `close-start:${hId}`,
+        `close-finish:${hId}:true`,
+        'worker-terminate',
+      ]);
+
+      // (e3b) Overlapping `pagehide` (persisted: false) + `api.closeClean()` shares in-flight close before terminate
+      const phGate = deferred();
+      const phStarted = deferred();
+      const phEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        onCloseHook: async () => {
+          phStarted.resolve();
+          await phGate.promise;
+          return { closed: true, pruned: false };
+        },
+      });
+      await phEnv.api.ready;
+      const phHandleId = phEnv.bootLog[0].handleId;
+      phEnv.dispatchWindowEvent('pagehide', { persisted: false });
+      await phStarted.promise;
+      const phCloseP = phEnv.api.closeClean();
+      await flushMicrotasks();
+      assert.equal(phEnv.getTerminateCount(), 0, `R7-H25 pagehide (${isolated}): must NOT terminate mid-flush`);
+      assert.equal(phEnv.closeLog.length, 1, `R7-H25 pagehide (${isolated}): pagehide + closeClean must share close RPC`);
+      phGate.resolve();
+      assert.deepEqual({ ...(await phCloseP) }, { closed: true, pruned: false });
+      assert.deepEqual(phEnv.events, [
+        `close-start:${phHandleId}`,
+        `close-finish:${phHandleId}:true`,
+        'worker-terminate',
+      ]);
+
+      // (e4) Failed cold-boot claim whose initial close throws still preserves handle for retry via api.closeClean()
+      const warns = [];
+      let failClaimClose = true;
+      const claimRetryEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        consoleObj: { ...console, warn: (...a) => warns.push(a.join(' ')) },
+        onClaimHook: async () => { throw new Error('IDB quota failure'); },
+        onCloseHook: async () => {
+          if (failClaimClose) throw Object.assign(new Error('flush failed'), { errno: 'ENOSPC' });
+          return { closed: true, pruned: true };
+        },
+      });
+      const failedBoot = await claimRetryEnv.api.ready;
+      assert.equal(failedBoot.error, 'IDB quota failure');
+      assert.ok(warns.some(w => w.includes('failed to close unclaimed root')));
+      const leakedUuid = claimRetryEnv.bootLog[0].uuid;
+      const leakedHandle = claimRetryEnv.bootLog[0].handleId;
+      assert.ok(claimRetryEnv.activeLeases.has(leakedUuid));
+      await assert.rejects(() => claimRetryEnv.api.writeFile('/etc/still-blocked', 'no'), err => err?.errno === 'ENODEV');
+      failClaimClose = false;
+      const retryClaimClose = await claimRetryEnv.api.closeClean();
+      assert.deepEqual({ ...retryClaimClose }, { closed: true, pruned: true });
+      assert.equal(claimRetryEnv.closeLog.length, 2);
+      assert.equal(claimRetryEnv.closeLog[1].handleId, leakedHandle);
+      assert.equal(claimRetryEnv.activeLeases.has(leakedUuid), false);
+      assert.equal(claimRetryEnv.getTerminateCount(), 1);
+    }
+  });
 });

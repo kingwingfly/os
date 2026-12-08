@@ -102,7 +102,10 @@ function zeroizeBufferSafe(buf) {
 if (IS_WORKER) {
   let runtime = null;
   let kernel = null;
-  let closingKernel = false;
+  let closingRuntime = false;
+  let inFlightClosePromise = null;
+  const CLAIM_PENDING_BOOT = Symbol('pending-volume-claim');
+  let pendingVolumeClaimUuid = null;
   let wasmBindgenCached = null;
   let executorMod = null;
   let store = null;
@@ -406,18 +409,86 @@ if (IS_WORKER) {
     pid1Owner = null;
   }
 
-  async function bootStandaloneOnKernel(bootProfile, bootArgs) {
-    cancelPendingCrypttabPrompts('reboot');
-    await stopStandalonePid1();
-    if (executorMod) {
-      if (standaloneSessionId) {
-        await executorMod.endWorkspace(standaloneSessionId).catch(() => {});
-      }
-      await executorMod.resetMountHost();
-      await executorMod.reconcile().catch(() => {});
+  // Phase 3 R7-H25: Retain active kernel/runtime handles and share one in-flight close
+  // promise until durable close completes (`outcome?.closed !== false`), so flush failures or
+  // retryable `{ closed: false }` outcomes preserve handles for retry while keeping data RPCs blocked.
+  async function closeActiveRuntime() {
+    cancelPendingCrypttabPrompts('shutdown');
+    if (inFlightClosePromise) {
+      return await inFlightClosePromise;
     }
-    if (kernel) {
-      try { await kernel.close_clean_root(); } catch {}
+    if (!kernel && !runtime) {
+      closingRuntime = false;
+      pendingVolumeClaimUuid = null;
+      return null;
+    }
+    closingRuntime = true;
+    const closePromise = (async () => {
+      if (kernel) {
+        const activeKernel = kernel;
+        await stopStandalonePid1();
+        if (executorMod) {
+          if (standaloneSessionId) {
+            await Promise.resolve(executorMod.endWorkspace?.(standaloneSessionId)).catch(() => {});
+          }
+          await Promise.resolve(executorMod.resetMountHost?.()).catch(() => {});
+          await Promise.resolve(executorMod.reconcile?.()).catch(() => {});
+        }
+        const outcome = JSON.parse(await activeKernel.close_clean_root());
+        if (outcome?.closed !== false && kernel === activeKernel) {
+          kernel = null;
+          self.kernel = null;
+          standaloneSessionId = '';
+          closingRuntime = false;
+          pendingVolumeClaimUuid = null;
+        }
+        return outcome;
+      }
+      const activeRuntime = runtime;
+      const outcome = await activeRuntime.close_clean_with_prune();
+      if (outcome?.closed !== false && runtime === activeRuntime) {
+        runtime = null;
+        closingRuntime = false;
+        pendingVolumeClaimUuid = null;
+      }
+      return outcome;
+    })();
+    inFlightClosePromise = closePromise;
+    try {
+      return await closePromise;
+    } finally {
+      if (inFlightClosePromise === closePromise) {
+        inFlightClosePromise = null;
+      }
+    }
+  }
+
+  async function ensureClosedForReboot() {
+    if (inFlightClosePromise || kernel || runtime) {
+      const outcome = await closeActiveRuntime();
+      if (outcome?.closed === false) {
+        throw Object.assign(
+          new Error('Standalone root close did not complete; retry close before reboot.'),
+          { errno: 'EBUSY' },
+        );
+      }
+    }
+  }
+
+  function updatePendingVolumeClaim(baseProfile, status) {
+    if (!kernel && !runtime) {
+      pendingVolumeClaimUuid = null;
+      return;
+    }
+    const transition = provisionedCowfsTransition(baseProfile, status);
+    pendingVolumeClaimUuid = transition ? transition.volumeUuid : null;
+  }
+
+  async function bootStandaloneOnKernel(bootProfile, bootArgs, { expectVolumeClaim = false } = {}) {
+    cancelPendingCrypttabPrompts('reboot');
+    await ensureClosedForReboot();
+    if (expectVolumeClaim) {
+      pendingVolumeClaimUuid = CLAIM_PENDING_BOOT;
     }
     kernel = new wasmBindgenCached.Kernel('', kernelId);
     if (bootArgs.trustText && typeof kernel.set_trust === 'function') {
@@ -623,8 +694,12 @@ if (IS_WORKER) {
   }
 
   function requireActiveRuntime() {
-    if (closingKernel || (!kernel && !runtime)) {
+    if (closingRuntime || (!kernel && !runtime)) {
       throw Object.assign(new Error('Standalone runtime is not mounted.'), { errno: 'ENODEV' });
+    }
+    if (pendingVolumeClaimUuid) {
+      const label = typeof pendingVolumeClaimUuid === 'string' ? ` ${pendingVolumeClaimUuid}` : '';
+      throw Object.assign(new Error(`Standalone volume${label} claim is pending.`), { errno: 'EBUSY' });
     }
   }
 
@@ -686,11 +761,13 @@ if (IS_WORKER) {
           if (!lastBootArgs.bootOptsJson) {
             lastBootArgs.bootOptsJson = buildStandaloneBootOptsJson(lastBootArgs);
           }
+          const priorProfile = structuredClone(args.bootProfile);
+          const expectVolumeClaim = !priorProfile?.root?.cow_fs?.volume_uuid;
           if (globalThis.crossOriginIsolated) {
-            runtime = null;
-            result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs);
+            result = await bootStandaloneOnKernel(args.bootProfile, lastBootArgs, { expectVolumeClaim });
           } else {
-            kernel = null;
+            await ensureClosedForReboot();
+            pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
               JSON.stringify(args.bootProfile),
@@ -714,6 +791,7 @@ if (IS_WORKER) {
               pagerStats: pager.stats(),
             };
           }
+          updatePendingVolumeClaim(priorProfile, result?.status);
           // Phase 3 R5-H20: Keep cached worker bootProfile aligned with first-boot CowFS conversion
           // in both isolated and non-isolated modes until authoritative claim sync arrives.
           lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
@@ -723,21 +801,26 @@ if (IS_WORKER) {
           if (lastBootArgs && args.bootProfile && typeof args.bootProfile === 'object') {
             lastBootArgs.bootProfile = structuredClone(args.bootProfile);
           }
+          if (
+            typeof args.confirmVolumeUuid === 'string'
+            && args.confirmVolumeUuid
+            && pendingVolumeClaimUuid === args.confirmVolumeUuid
+          ) {
+            pendingVolumeClaimUuid = null;
+          }
           result = true;
           break;
         }
         case 'reboot_with_profile': {
           await refreshStandaloneTrustForReboot();
-          lastBootArgs.bootProfile = structuredClone(args.bootProfile);
+          const priorProfile = structuredClone(args.bootProfile);
+          const expectVolumeClaim = !priorProfile?.root?.cow_fs?.volume_uuid;
+          lastBootArgs.bootProfile = structuredClone(priorProfile);
           if (globalThis.crossOriginIsolated) {
-            result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, lastBootArgs);
+            result = await bootStandaloneOnKernel(lastBootArgs.bootProfile, lastBootArgs, { expectVolumeClaim });
           } else {
-            if (runtime) {
-              try {
-                await runtime.close_clean_with_prune();
-                runtime = null;
-              } catch {}
-            }
+            await ensureClosedForReboot();
+            pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
               JSON.stringify(lastBootArgs.bootProfile),
@@ -760,6 +843,7 @@ if (IS_WORKER) {
               pagerStats: pager.stats(),
             };
           }
+          updatePendingVolumeClaim(priorProfile, result?.status);
           lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
           break;
         }
@@ -784,6 +868,7 @@ if (IS_WORKER) {
             bootEntry: args.bootEntry,
             cmdlineOverride: args.cmdlineOverride,
           });
+          const expectVolumeClaim = !activeProfile?.root?.cow_fs?.volume_uuid;
           if (globalThis.crossOriginIsolated) {
             const nextArgs = {
               ...lastBootArgs,
@@ -791,7 +876,7 @@ if (IS_WORKER) {
               bootEntry: typeof args.bootEntry === 'string' && args.bootEntry.trim() ? args.bootEntry.trim() : null,
               bootOptsJson,
             };
-            result = await bootStandaloneOnKernel(activeProfile, nextArgs);
+            result = await bootStandaloneOnKernel(activeProfile, nextArgs, { expectVolumeClaim });
           } else {
             if (typeof args.cmdlineOverride === 'string' && args.cmdlineOverride.trim()) {
               throw Object.assign(
@@ -799,14 +884,14 @@ if (IS_WORKER) {
                 { errno: 'EOPNOTSUPP' },
               );
             }
-            if (runtime && typeof args.bootEntry === 'string' && args.bootEntry.trim()) {
-              const rawEntry = args.bootEntry.trim();
-              if (rawEntry.startsWith('cloud:')) {
-                throw Object.assign(
-                  new Error('Cloud ESP boot entries cannot be written to local /boot/loader/oneshot.'),
-                  { errno: 'EOPNOTSUPP' },
-                );
-              }
+            const rawEntry = typeof args.bootEntry === 'string' ? args.bootEntry.trim() : '';
+            if (rawEntry.startsWith('cloud:')) {
+              throw Object.assign(
+                new Error('Cloud ESP boot entries cannot be written to local /boot/loader/oneshot.'),
+                { errno: 'EOPNOTSUPP' },
+              );
+            }
+            if (runtime && !closingRuntime && rawEntry) {
               await runtime.write_file(
                 '/boot/loader/oneshot',
                 new TextEncoder().encode(`${stripLocalPrefix(rawEntry)}\n`),
@@ -814,10 +899,8 @@ if (IS_WORKER) {
                 true,
               );
             }
-            if (runtime) {
-              await runtime.close_clean_with_prune();
-              runtime = null;
-            }
+            await ensureClosedForReboot();
+            pendingVolumeClaimUuid = expectVolumeClaim ? CLAIM_PENDING_BOOT : null;
             runtime = await wasmBindgenCached.OfflineBootRuntime.boot(
               store,
               JSON.stringify(activeProfile),
@@ -840,6 +923,7 @@ if (IS_WORKER) {
               pagerStats: pager.stats(),
             };
           }
+          updatePendingVolumeClaim(activeProfile, result?.status);
           lastBootArgs.bootProfile = mergeProvisionedBootProfile(lastBootArgs.bootProfile, result?.status);
           break;
         }
@@ -924,6 +1008,7 @@ if (IS_WORKER) {
         case 'rollback_snapshot':
           requireActiveRuntime();
           await refreshStandaloneTrustForReboot();
+          requireActiveRuntime();
           if (kernel) {
             const rolledUuid = await kernel.standalone_rollback_fork(store, args.snapshotName);
             const nextProfile = structuredClone(lastBootArgs.bootProfile);
@@ -939,6 +1024,7 @@ if (IS_WORKER) {
         case 'fork_from_recovery':
           requireActiveRuntime();
           await refreshStandaloneTrustForReboot();
+          requireActiveRuntime();
           if (kernel) {
             const nextProfile = structuredClone(lastBootArgs.bootProfile);
             nextProfile.recovery = false;
@@ -960,43 +1046,14 @@ if (IS_WORKER) {
           result = await store.listVolumes({ probeLocks: args.probeLocks ?? true });
           break;
         case 'flush_for_suspend':
-          result = closingKernel
+          result = (closingRuntime || pendingVolumeClaimUuid)
             ? null
             : kernel
               ? JSON.parse(await kernel.flush_root())
               : (runtime ? await runtime.flush_for_suspend() : null);
           break;
         case 'close_clean_with_prune':
-          cancelPendingCrypttabPrompts('shutdown');
-          if (kernel && !closingKernel) {
-            const activeKernel = kernel;
-            closingKernel = true;
-            try {
-              await stopStandalonePid1();
-              if (executorMod) {
-                if (standaloneSessionId) {
-                  await Promise.resolve(executorMod.endWorkspace?.(standaloneSessionId)).catch(() => {});
-                }
-                await Promise.resolve(executorMod.resetMountHost?.()).catch(() => {});
-                await Promise.resolve(executorMod.reconcile?.()).catch(() => {});
-              }
-              kernel = null;
-              self.kernel = null;
-              standaloneSessionId = '';
-              result = JSON.parse(await activeKernel.close_clean_root());
-            } finally {
-              closingKernel = false;
-              kernel = null;
-              self.kernel = null;
-              standaloneSessionId = '';
-            }
-          } else if (runtime) {
-            const activeRuntime = runtime;
-            runtime = null;
-            result = await activeRuntime.close_clean_with_prune();
-          } else {
-            result = null;
-          }
+          result = await closeActiveRuntime();
           break;
         default:
           throw new Error(`Unknown standalone worker command: ${cmd}`);
@@ -1193,6 +1250,19 @@ async function runStandaloneOfflineBoot(params) {
   let crypttabSubmitting = false;
   let crypttabOverlayEl = null;
   let closed = false;
+  let inFlightCloseRpc = null;
+  let inFlightCloseClean = null;
+
+  function requestCloseClean() {
+    if (inFlightCloseRpc) return inFlightCloseRpc;
+    const pending = rpc.call('close_clean_with_prune');
+    inFlightCloseRpc = pending;
+    pending.then(
+      () => { if (inFlightCloseRpc === pending) inFlightCloseRpc = null; },
+      () => { if (inFlightCloseRpc === pending) inFlightCloseRpc = null; },
+    );
+    return pending;
+  }
 
   const transcriptLines = [];
 
@@ -1811,7 +1881,7 @@ async function runStandaloneOfflineBoot(params) {
     await rpc.call('sync_boot_profile', { bootProfile: fallbackProfile }).catch(syncErr => {
       console.warn('[console-window] failed to restore boot profile after claim error:', syncErr);
     });
-    await rpc.call('close_clean_with_prune').catch(closeErr => {
+    await requestCloseClean().catch(closeErr => {
       console.warn('[console-window] failed to close unclaimed root after claim error:', closeErr);
     });
   }
@@ -1933,7 +2003,7 @@ async function runStandaloneOfflineBoot(params) {
             await cleanupFailedVolumeClaim(freshProfile);
             throw err;
           }
-          if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
+          if (!claim?.won && claim?.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
             const winnerProfile = structuredClone(claim.profile);
             if (overrideRecovery) winnerProfile.recovery = true;
             const retryCmdline = globalThis.crossOriginIsolated ? qCmdline : null;
@@ -1946,18 +2016,25 @@ async function runStandaloneOfflineBoot(params) {
                 });
               } catch (err) {
                 await rpc.call('sync_boot_profile', { bootProfile: winnerProfile }).catch(() => {});
-                await rpc.call('close_clean_with_prune').catch(() => {});
+                await requestCloseClean().catch(() => {});
                 throw err;
               }
             }
-            await rpc.call('close_clean_with_prune').catch(() => {});
+            await requestCloseClean().catch(() => {});
             return rpc.call('reboot_with_profile', { bootProfile: winnerProfile });
           }
-          if (claim.profile) {
-            const syncedProfile = structuredClone(claim.profile);
-            if (overrideRecovery) syncedProfile.recovery = true;
-            await rpc.call('sync_boot_profile', { bootProfile: syncedProfile });
+          const confirmedSelf = (claim?.won === true && (!claim.volumeUuid || claim.volumeUuid === transition.volumeUuid))
+            || claim?.volumeUuid === transition.volumeUuid;
+          if (!confirmedSelf) {
+            await cleanupFailedVolumeClaim(freshProfile);
+            throw new Error('Boot profile volume UUID claim did not confirm a winning volume.');
           }
+          const syncedProfile = claim.profile ? structuredClone(claim.profile) : null;
+          if (syncedProfile && overrideRecovery) syncedProfile.recovery = true;
+          await rpc.call('sync_boot_profile', {
+            ...(syncedProfile ? { bootProfile: syncedProfile } : {}),
+            confirmVolumeUuid: transition.volumeUuid,
+          });
         }
         return firstRes;
       });
@@ -2047,7 +2124,7 @@ async function runStandaloneOfflineBoot(params) {
               await cleanupFailedVolumeClaim(freshProfile);
               throw err;
             }
-            if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
+            if (!claim?.won && claim?.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
               const winnerProfile = structuredClone(claim.profile);
               // Phase 3 R5-H20: Retain selected `bootEntry` and `cmdlineOverride` across winning-tab
               // CAS-loss retry; `reboot_with_boot_entry` writes local `/boot/loader/oneshot` (when
@@ -2060,13 +2137,21 @@ async function runStandaloneOfflineBoot(params) {
                 });
               } catch (err) {
                 await rpc.call('sync_boot_profile', { bootProfile: winnerProfile }).catch(() => {});
-                await rpc.call('close_clean_with_prune').catch(() => {});
+                await requestCloseClean().catch(() => {});
                 throw err;
               }
             }
-            if (claim.profile) {
-              await rpc.call('sync_boot_profile', { bootProfile: structuredClone(claim.profile) });
+            const confirmedSelf = (claim?.won === true && (!claim.volumeUuid || claim.volumeUuid === transition.volumeUuid))
+              || claim?.volumeUuid === transition.volumeUuid;
+            if (!confirmedSelf) {
+              await cleanupFailedVolumeClaim(freshProfile);
+              throw new Error('Boot profile volume UUID claim did not confirm a winning volume.');
             }
+            const syncedProfile = claim.profile ? structuredClone(claim.profile) : null;
+            await rpc.call('sync_boot_profile', {
+              ...(syncedProfile ? { bootProfile: syncedProfile } : {}),
+              confirmVolumeUuid: transition.volumeUuid,
+            });
           }
           return attempt;
         });
@@ -2132,12 +2217,24 @@ async function runStandaloneOfflineBoot(params) {
     listVolumes: (probeLocks = true) => rpc.call('list_volumes', { probeLocks }),
     closeClean: async () => {
       if (closed) return null;
-      closed = true;
+      if (inFlightCloseClean) return inFlightCloseClean;
       activeCrypttabPrompt = null;
       unmountCrypttabModal();
-      const outcome = await rpc.call('close_clean_with_prune');
-      rpc.worker.terminate();
-      return outcome;
+      const pending = (async () => {
+        const outcome = await requestCloseClean();
+        if (outcome?.closed === false) {
+          return outcome;
+        }
+        closed = true;
+        rpc.worker.terminate();
+        return outcome;
+      })();
+      inFlightCloseClean = pending;
+      try {
+        return await pending;
+      } finally {
+        if (inFlightCloseClean === pending) inFlightCloseClean = null;
+      }
     },
   };
 
@@ -2202,7 +2299,7 @@ async function runStandaloneOfflineBoot(params) {
       if (event.persisted) {
         void rpc.call('flush_for_suspend').catch(() => {});
       } else {
-        void rpc.call('close_clean_with_prune').catch(() => {});
+        void requestCloseClean().catch(() => {});
       }
     }
   });
