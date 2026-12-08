@@ -2669,11 +2669,10 @@ const portalCloudMint = createPortalCloudMintCoalescer({
 function resetPortalCloudSessionState({ retireAccountPortals = false } = {}) {
   portalCloudMint.invalidate();
   vaultHost.clearPortalVaultGrants();
-  if (retireAccountPortals) {
-    for (const portal of [...guiPortals.values()]) {
-      if (portal.kind === 'account' && accountActionRequiresCloudAccess(portal.action)) {
-        retirePortal(portal, true, true);
-      }
+  for (const portal of [...guiPortals.values()]) {
+    portal.selfSignOutGen = null;
+    if (retireAccountPortals && portal.kind === 'account' && accountActionRequiresCloudAccess(portal.action)) {
+      retirePortal(portal, true, true);
     }
   }
 }
@@ -2713,14 +2712,22 @@ function portalMatchesLive(portal) {
 }
 function livePortalCloudAccess(portal, { requireSameSessionGen = true, expectedSessionGen = null } = {}) {
   if (!portal || !currentPortal(portal)) return false;
+  const curGen = portalCloudMint.getSessionGen();
+  if (Number.isInteger(expectedSessionGen)) {
+    // R7 H3 (#1087/#1088): `selfSignOutGen` is stamped only on a live `cloud_sign_out` portal
+    // whose `binding.cloudAccess` was verified `true` right before `kernel.cloud_sign_out()`.
+    // That call clears `p.cred.cloud_access = false` on Settings's own PID via
+    // `drop_revoked_remote_token()` whenever Settings held a cached remote credential; allow the
+    // matching `expectedSessionGen` while `currentPortal(portal)` and `curGen` still match.
+    return portal.kind === 'account'
+      && portal.action?.action === 'cloud_sign_out'
+      && portal.selfSignOutGen === expectedSessionGen
+      && curGen === expectedSessionGen;
+  }
   try {
     if (!Boolean(bindingFor(portal.surface).cloudAccess)) return false;
   } catch {
     return false;
-  }
-  const curGen = portalCloudMint.getSessionGen();
-  if (Number.isInteger(expectedSessionGen)) {
-    return portal.selfSignOutGen === expectedSessionGen && curGen === expectedSessionGen;
   }
   if (requireSameSessionGen && portal.cloudSessionGen !== curGen) {
     return false;
@@ -4850,9 +4857,9 @@ async function dispatch(message, host, tab, internal = false) {
     }
     case 'cloud_sign_out': {
       // H17 + B1 + R5 H6: Capture any currently authorized `cloud_sign_out` account portal before
-      // bumping `cloud_session_gen`, so `POST /api/cloud-auth/logout` can re-verify live
-      // `binding.cloudAccess` and confirm no newer sign-in/switch occurred during PID 1 teardown.
-      const eligibleSignOutPortals = [];
+      // bumping `cloud_session_gen`, so `POST /api/cloud-auth/logout` can confirm live authorization
+      // right before `kernel.cloud_sign_out()` and verify no newer sign-in/switch occurred.
+      let eligibleSignOutPortals = [];
       for (const p of guiPortals.values()) {
         if (
           p.kind === 'account'
@@ -4864,34 +4871,46 @@ async function dispatch(message, host, tab, internal = false) {
       }
       resetPortalCloudSessionState({ retireAccountPortals: true });
       const signOutSessionGen = portalCloudMint.getSessionGen();
-      for (const p of eligibleSignOutPortals) {
-        p.selfSignOutGen = signOutSessionGen;
-      }
       // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5),
       // EXCEPT when invoked for a remote BroadcastChannel invalidation (Codex New High 1: no feedback loop).
-      // R6 H3 (#1081): Advance `portalCloudMint` once on completion and stamp `selfSignOutGen` to
-      // that exact post-`invalidate()` generation only if no concurrent sign-in/switch occurred
-      // during `executeKernelCloudSignOut(...)`.
+      // R6 H3 (#1081) + R7 H3 (#1087/#1088): Skip teardown stages if a newer sign-in already bumped
+      // `portalCloudMint`'s generation; otherwise re-verify `binding.cloudAccess` right before
+      // `kernel.cloud_sign_out()`, advance `portalCloudMint` once on completion, and stamp
+      // `selfSignOutGen` to that exact post-`invalidate()` generation.
       let invalidated = false;
+      let ranKernelSignOut = false;
       try {
         const res = await executeKernelCloudSignOut({
           args,
           zeroizeVaultCustody,
           getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
-          driveCloudOnlineTarget,
-          cloudSignOut: async () => JSON.parse(await kernel.cloud_sign_out()),
+          driveCloudOnlineTarget: async (action) => {
+            if (portalCloudMint.getSessionGen() !== signOutSessionGen) return;
+            return await driveCloudOnlineTarget(action);
+          },
+          cloudSignOut: async () => {
+            if (portalCloudMint.getSessionGen() !== signOutSessionGen) {
+              eligibleSignOutPortals = [];
+              return kernel ? JSON.parse(kernel.cloud_status()) : null;
+            }
+            eligibleSignOutPortals = eligibleSignOutPortals.filter(
+              p => livePortalCloudAccess(p, { requireSameSessionGen: false }),
+            );
+            ranKernelSignOut = true;
+            return JSON.parse(await kernel.cloud_sign_out());
+          },
         });
         const unchanged = portalCloudMint.getSessionGen() === signOutSessionGen;
-        const postGen = portalCloudMint.invalidate();
+        const postGen = (unchanged || ranKernelSignOut) ? portalCloudMint.invalidate() : null;
         invalidated = true;
-        if (unchanged) {
+        if (unchanged && ranKernelSignOut) {
           for (const p of eligibleSignOutPortals) {
             p.selfSignOutGen = postGen;
           }
         }
         return {
           ...(res && typeof res === 'object' ? res : {}),
-          cloud_session_gen: unchanged ? postGen : null,
+          cloud_session_gen: unchanged && ranKernelSignOut ? postGen : null,
         };
       } finally {
         if (!invalidated) portalCloudMint.invalidate();

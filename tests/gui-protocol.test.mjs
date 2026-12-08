@@ -1742,11 +1742,85 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
     assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(expectedUid)"));
     assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(pendingCloudLogoutUid)"));
     assert.ok(clientSrc.includes('portal.selfSignOutGen === expectedSessionGen'));
+    assert.ok(clientSrc.includes('portal.selfSignOutGen = null;'), 'R7 H3: resetPortalCloudSessionState must clear stale selfSignOutGen');
+    assert.ok(clientSrc.includes('if (portalCloudMint.getSessionGen() !== signOutSessionGen) return;'), 'R7 H3: superseded sign-out must skip driveCloudOnlineTarget(stop)');
     assert.ok(clientSrc.includes('if (!invalidated) portalCloudMint.invalidate();'), 'R6 H3: single invalidate on normal sign-out return');
     assert.ok(clientSrc.includes('const isSignInOrRegister ='), 'R6 M5: vault_action must enforce cloudSessionGen check');
     assert.ok(clientSrc.includes('canceledPortalResponse(portal.kind, sessionChanged)'), 'R6 M6: stale portal during guiInput backoff must deliver sanitized cancel');
     assert.ok(clientSrc.includes('response: redactAccountPortalResponse(portal, response)'));
     assert.ok(clientSrc.includes('keyless: _kl'));
+
+    // R7 H3 (#1087/#1088): Behavioral test of production `livePortalCloudAccess` from `web/kernel/client.js`.
+    const fnMatch = clientSrc.match(/function livePortalCloudAccess\([^)]*\)\s*\{[\s\S]*?\n\}/);
+    assert.ok(fnMatch, 'livePortalCloudAccess definition must exist in web/kernel/client.js');
+    let portalAlive = true;
+    let bindingCloudAccess = false;
+    let curSessionGen = 7;
+    const livePortalCloudAccess = new Function(
+      'currentPortal',
+      'bindingFor',
+      'portalCloudMint',
+      `${fnMatch[0]}\nreturn livePortalCloudAccess;`,
+    )(
+      () => portalAlive,
+      () => ({ cloudAccess: bindingCloudAccess }),
+      { getSessionGen: () => curSessionGen },
+    );
+    const signOutPortal = {
+      kind: 'account',
+      surface: 1,
+      action: { action: 'cloud_sign_out' },
+      cloudSessionGen: 5,
+      selfSignOutGen: 7,
+    };
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 7 }),
+      true,
+      'R7 H3: completing cloud_sign_out portal must pass after kernel.cloud_sign_out clears binding.cloudAccess',
+    );
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 6 }),
+      false,
+      'R7 H3: mismatched expectedSessionGen must be rejected',
+    );
+    curSessionGen = 8;
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 7 }),
+      false,
+      'R7 H3: advanced curGen (concurrent sign-in) must invalidate selfSignOutGen',
+    );
+    curSessionGen = 7;
+    portalAlive = false;
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: true, expectedSessionGen: 7 }),
+      false,
+      'R7 H3: dead/rebound portal must be rejected even with matching selfSignOutGen',
+    );
+    portalAlive = true;
+    assert.equal(
+      livePortalCloudAccess(
+        { kind: 'account', surface: 1, action: { action: 'vault_action' }, cloudSessionGen: 7, selfSignOutGen: 7 },
+        { requireSameSessionGen: true, expectedSessionGen: 7 },
+      ),
+      false,
+      'R7 H3: non-sign-out account portal must be rejected even with matching selfSignOutGen',
+    );
+    assert.equal(
+      livePortalCloudAccess(signOutPortal, { requireSameSessionGen: false }),
+      false,
+      'R7 H3: omitted expectedSessionGen must still require live binding.cloudAccess',
+    );
+    bindingCloudAccess = true;
+    assert.equal(
+      livePortalCloudAccess({ ...signOutPortal, cloudSessionGen: 7 }, { requireSameSessionGen: true }),
+      true,
+      'live binding.cloudAccess with matching cloudSessionGen succeeds without expectedSessionGen',
+    );
+    assert.equal(
+      livePortalCloudAccess({ ...signOutPortal, cloudSessionGen: 6 }, { requireSameSessionGen: true }),
+      false,
+      'stale cloudSessionGen fails when requireSameSessionGen is true',
+    );
   } finally {
     globalThis.fetch = origFetch;
     if (origNav === undefined) delete globalThis.navigator;
