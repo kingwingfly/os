@@ -811,8 +811,10 @@ pub async fn internal(
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
             let pinned_trust_sha384 = crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             crate::api::run(state, move |db| {
-                let resolved_cred = resolve_service_cred(db, &token, has_cookie, &cookie_ns);
-                let grant = resolved_cred.and_then(|cred| {
+                let Some(cred) = resolve_service_cred(db, &token, has_cookie, &cookie_ns) else {
+                    return Reply::error("unauthorized", 401);
+                };
+                let grant = (|| {
                     let mut scope = cred.scope()?;
                     if (!scope.registry_pull && !scope.registry_push)
                         || cred.job().is_some()
@@ -866,7 +868,7 @@ pub async fn internal(
                         "scope": scope,
                         "admin": tg.admin,
                     }))
-                });
+                })();
                 match grant {
                     Some(g) => Reply::ok(g),
                     None => crate::api::errno_reply(&Errno::EACCES.into()),
@@ -919,11 +921,23 @@ pub async fn internal(
                 #[serde(default)]
                 digest: Option<String>,
                 #[serde(default)]
-                claim_sysroot_ids: Vec<String>,
+                claim_holders: Vec<crate::storage_do::ClaimPinHolder>,
+                #[serde(default)]
+                require_pinned_membership: bool,
+                #[serde(default)]
+                used_by_unpinned: bool,
                 #[serde(default)]
                 backfill_mode: Option<String>,
                 #[serde(default)]
+                after: Option<String>,
+                #[serde(default)]
+                limit: Option<usize>,
+                #[serde(default)]
+                include_verified: bool,
+                #[serde(default)]
                 mark_pinned: Vec<(String, String)>,
+                #[serde(default)]
+                mark_unresolved: Vec<(String, String, String)>,
             }
             let Ok(asked) = req.json::<BearerAsked>().await else {
                 return Ok(Some(Reply::error("Invalid bearer verify request", 400)));
@@ -931,19 +945,50 @@ pub async fn internal(
             let pinned_trust_sha384 = crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             match asked.backfill_mode.as_deref() {
                 Some("list") => transact(state, move |db| {
-                    let claims =
-                        crate::tenancy::catalog::list_unpinned_digest_claims_for_tenant(
+                    let limit = asked.limit.unwrap_or(32).clamp(1, 128);
+                    let (claims, has_more, next_cursor) =
+                        crate::tenancy::catalog::list_digest_claims_for_backfill_batch(
                             db,
                             &asked.tenant,
+                            asked.after.as_deref(),
+                            limit,
+                            asked.include_verified,
                         );
-                    (Reply::ok(json!({ "backfill": claims })), false)
+                    let release_trust_json = if claims.iter().any(|c| c.allow_public_unencrypted) {
+                        crate::tenancy::catalog::active_release_trust_json_for_verify(
+                            db,
+                            pinned_trust_sha384.as_deref(),
+                            true,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    (
+                        Reply::ok(json!({
+                            "backfill": claims,
+                            "has_more": has_more,
+                            "next_cursor": next_cursor,
+                            "release_trust_json": release_trust_json,
+                        })),
+                        false,
+                    )
                 })?,
                 Some("mark_pinned") => transact(state, move |db| {
-                    crate::tenancy::catalog::mark_digest_claims_pinned_for_tenant(
-                        db,
-                        &asked.tenant,
-                        &asked.mark_pinned,
-                    );
+                    if !asked.mark_pinned.is_empty() {
+                        crate::tenancy::catalog::mark_digest_claims_pinned_for_tenant(
+                            db,
+                            &asked.tenant,
+                            &asked.mark_pinned,
+                        );
+                    }
+                    if !asked.mark_unresolved.is_empty() {
+                        crate::tenancy::catalog::mark_digest_claims_unresolved_for_tenant(
+                            db,
+                            &asked.tenant,
+                            &asked.mark_unresolved,
+                        );
+                    }
                     (Reply::ok(json!({ "ok": true })), true)
                 })?,
                 Some("check_digest") => transact(state, move |db| {
@@ -956,7 +1001,9 @@ pub async fn internal(
                             asked.cred_hash.as_deref(),
                             asked.repo.as_deref(),
                             asked.digest.as_deref(),
-                            &asked.claim_sysroot_ids,
+                            &asked.claim_holders,
+                            asked.require_pinned_membership,
+                            asked.used_by_unpinned,
                             pinned_trust_sha384.as_deref(),
                         ),
                         false,
@@ -2724,15 +2771,22 @@ fn derive_service_cred_in_db_with_sync(
     (reply, true, enqueued)
 }
 
-fn valid_scope_ro_volume_ids(scope: &RemoteScope) -> bool {
-    scope.ro_volume_ids.iter().all(|r| abi::auth_v2::valid_id(r))
+/// Maximum volume IDs permitted in `RemoteScope.ro_volume_ids`.
+const MAX_SCOPE_RO_VOLUME_IDS: usize = 64;
+
+/// Phase 3 R5 (R4-H11): Allow standalone `ro_volume_ids` write-denial lists even when
+/// `volumes == false && volume_ids.is_empty()` while preserving the strict subset rule whenever
+/// `volume_ids` is non-empty (and bounding length + syntax).
+pub(crate) fn valid_scope_ro_volume_ids(scope: &RemoteScope) -> bool {
+    scope.ro_volume_ids.len() <= MAX_SCOPE_RO_VOLUME_IDS
+        && scope.ro_volume_ids.iter().all(|r| abi::auth_v2::valid_id(r))
         && (scope.ro_volume_ids.is_empty()
+            || scope.volume_ids.is_empty()
             || (scope.volumes
-                && (scope.volume_ids.is_empty()
-                    || scope
-                        .ro_volume_ids
-                        .iter()
-                        .all(|r| scope.volume_ids.iter().any(|v| v == r)))))
+                && scope
+                    .ro_volume_ids
+                    .iter()
+                    .all(|r| scope.volume_ids.iter().any(|v| v == r))))
 }
 
 fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Reply, bool) {
@@ -3408,7 +3462,9 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
     cred_hash: Option<&str>,
     repo: Option<&str>,
     digest: Option<&str>,
-    claim_sysroot_ids: &[String],
+    claim_holders: &[crate::storage_do::ClaimPinHolder],
+    require_pinned_membership: bool,
+    used_by_unpinned: bool,
     pinned_trust_sha384: Option<&str>,
 ) -> Reply {
     let now = auth::now();
@@ -3456,7 +3512,9 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
                     &scope,
                     repo,
                     digest,
-                    claim_sysroot_ids,
+                    claim_holders,
+                    require_pinned_membership,
+                    used_by_unpinned,
                     u.id,
                     false,
                     None,
@@ -3464,7 +3522,21 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
                     pinned_trust_sha384,
                     now,
                 );
-            Reply::ok(json!({ "allowed": allowed, "backfill": backfill }))
+            let release_trust_json = if backfill.iter().any(|c| c.allow_public_unencrypted) {
+                crate::tenancy::catalog::active_release_trust_json_for_verify(
+                    db,
+                    pinned_trust_sha384,
+                    true,
+                )
+                .ok()
+            } else {
+                None
+            };
+            Reply::ok(json!({
+                "allowed": allowed,
+                "backfill": backfill,
+                "release_trust_json": release_trust_json,
+            }))
         }
         (Some(ns), Some(cred_hash)) => {
             if !cred_ns_alive(db, ns, now) {
@@ -3509,7 +3581,9 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
                     &scope,
                     repo,
                     digest,
-                    claim_sysroot_ids,
+                    claim_holders,
+                    require_pinned_membership,
+                    used_by_unpinned,
                     cred.uid,
                     cred.is_node(),
                     sa_p.as_deref(),
@@ -3517,7 +3591,21 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
                     pinned_trust_sha384,
                     now,
                 );
-            Reply::ok(json!({ "allowed": allowed, "backfill": backfill }))
+            let release_trust_json = if backfill.iter().any(|c| c.allow_public_unencrypted) {
+                crate::tenancy::catalog::active_release_trust_json_for_verify(
+                    db,
+                    pinned_trust_sha384,
+                    true,
+                )
+                .ok()
+            } else {
+                None
+            };
+            Reply::ok(json!({
+                "allowed": allowed,
+                "backfill": backfill,
+                "release_trust_json": release_trust_json,
+            }))
         }
         _ => Reply::error("unauthorized", 401),
     }
@@ -4451,5 +4539,54 @@ mod persisted_tests {
         let err = check_expected_uid_match(Some(1001), 1002).unwrap_err();
         assert_eq!(err.0, 409);
         assert_eq!(err.1, "cloud_session_changed");
+    }
+
+    #[test]
+    fn r5_h11_valid_scope_ro_volume_ids_allows_standalone_and_enforces_subset() {
+        // Standalone write-denial list when `volumes == false && volume_ids.is_empty()`.
+        assert!(valid_scope_ro_volume_ids(&RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        }));
+        // Global `volumes == true` with empty `volume_ids`.
+        assert!(valid_scope_ro_volume_ids(&RemoteScope {
+            volumes: true,
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        }));
+        // Subset of explicit `volume_ids` passes.
+        assert!(valid_scope_ro_volume_ids(&RemoteScope {
+            volumes: true,
+            volume_ids: vec!["sr_acme_default_root".into(), "sr_acme_default_esp".into()],
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        }));
+        // Out-of-subset rejected (preserves R3-H17).
+        assert!(!valid_scope_ro_volume_ids(&RemoteScope {
+            volumes: true,
+            volume_ids: vec!["sr_acme_default_root".into()],
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        }));
+        // Non-empty `volume_ids` with `volumes == false` rejected.
+        assert!(!valid_scope_ro_volume_ids(&RemoteScope {
+            volumes: false,
+            volume_ids: vec!["sr_acme_default_esp".into()],
+            ro_volume_ids: vec!["sr_acme_default_esp".into()],
+            ..Default::default()
+        }));
+        // Invalid syntax and over-limit rejected.
+        assert!(!valid_scope_ro_volume_ids(&RemoteScope {
+            ro_volume_ids: vec!["../escape".into()],
+            ..Default::default()
+        }));
+        assert!(!valid_scope_ro_volume_ids(&RemoteScope {
+            ro_volume_ids: (0..=MAX_SCOPE_RO_VOLUME_IDS)
+                .map(|i| format!("vol_{i}"))
+                .collect(),
+            ..Default::default()
+        }));
     }
 }

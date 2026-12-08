@@ -117,7 +117,7 @@ pub(crate) const SCHEMA: &[&str] = &[
     RETIRED_ORG_SLUGS_TABLE,
     "CREATE TABLE IF NOT EXISTS namespaces(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, created_at INTEGER NOT NULL, UNIQUE(org_id, slug))",
     "CREATE INDEX IF NOT EXISTS namespaces_org ON namespaces(org_id)",
-    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, catalog_id TEXT, expected_root_sha384 TEXT, oci_pin_verified INTEGER NOT NULL DEFAULT 0, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
+    "CREATE TABLE IF NOT EXISTS sysroots(id TEXT PRIMARY KEY, org_id TEXT NOT NULL, namespace_id TEXT NOT NULL, slug TEXT NOT NULL, display_name TEXT NOT NULL, backing TEXT NOT NULL, tenant TEXT, volume_id TEXT, image_ref TEXT, do_name TEXT, labels_json TEXT NOT NULL DEFAULT '{}', created_by INTEGER NOT NULL, created_at INTEGER NOT NULL, state TEXT NOT NULL DEFAULT 'ready', fork_op TEXT UNIQUE, source_id TEXT, source_revision TEXT, generation TEXT NOT NULL DEFAULT (lower(hex(randomblob(16)))), delete_actor TEXT, source_generation TEXT, catalog_id TEXT, expected_root_sha384 TEXT, oci_pin_verified INTEGER NOT NULL DEFAULT 0, oci_pin_error TEXT, UNIQUE(namespace_id, slug), UNIQUE(tenant, volume_id))",
     "CREATE INDEX IF NOT EXISTS sysroots_org ON sysroots(org_id, namespace_id)",
     "CREATE TABLE IF NOT EXISTS org_members(org_id TEXT NOT NULL, uid INTEGER NOT NULL, role TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY(org_id, uid))",
     "CREATE INDEX IF NOT EXISTS org_members_uid ON org_members(uid)",
@@ -168,6 +168,10 @@ pub fn schema(sql: &SqlStorage) -> Result<()> {
         (
             "oci_pin_verified",
             "ALTER TABLE sysroots ADD COLUMN oci_pin_verified INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "oci_pin_error",
+            "ALTER TABLE sysroots ADD COLUMN oci_pin_error TEXT",
         ),
     ] {
         if !cols.iter().any(|c| c.name == column) {
@@ -486,6 +490,65 @@ fn remaining_active_owners(db: &Db, org_id: &str, excluding_uid: u32) -> usize {
         .count()
 }
 
+pub(crate) fn is_digest_oci_claim(sr: &SysrootRecord) -> bool {
+    sr.backing == SysrootBacking::Oci
+        && sr.tenant.is_none()
+        && sr.volume_id.is_none()
+        && sr
+            .image_ref
+            .as_deref()
+            .and_then(catalog::split_digest_pinned_oci_ref)
+            .is_some()
+}
+
+/// Phase 3 R5 (R4-H12): Admit a `volume_id = None` digest-only OCI sysroot claim when
+/// `scope.registry_pull` matches explicit `scope.sysroot_id` or an allowed repository even when
+/// `scope.volume_ids` is non-empty (e.g. merged Cloud ESP boot scope) and `scope.cloud_fs == false`.
+pub(crate) fn scope_matches_sysroot(scope: &RemoteScope, sr: &SysrootRecord) -> bool {
+    let oci_pull_ok = sr.volume_id.is_none()
+        && scope.registry_pull
+        && is_digest_oci_claim(sr)
+        && (scope.sysroot_id.as_deref() == Some(sr.id.as_str())
+            || sr
+                .image_ref
+                .as_deref()
+                .and_then(catalog::split_digest_pinned_oci_ref)
+                .is_some_and(|(_, repo, _)| scope.allows_registry(&repo, false)));
+    let volume_ok = match sr.volume_id.as_deref() {
+        Some(id) => scope.volume_ids.is_empty() || scope.volume_ids.iter().any(|pin| pin == id),
+        None => scope.volume_ids.is_empty() || scope.cloud_fs || oci_pull_ok,
+    };
+    scope.org_id.as_deref().is_none_or(|id| id == sr.org_id)
+        && scope
+            .namespace_id
+            .as_deref()
+            .is_none_or(|id| id == sr.namespace_id)
+        && scope.sysroot_id.as_deref().is_none_or(|id| id == sr.id)
+        && volume_ok
+}
+
+/// Phase 3 R5 (R4-B1 + R4-H12): When a boot scope pins `scope.sysroot_id` to a same-org
+/// digest-only OCI sysroot (`volume_id = None`) alongside an explicit read-only companion volume
+/// (Cloud ESP in `scope.volume_ids`), allow read-only `TenantService::Volume` and `/api/cloud/context`
+/// resolution for that explicit companion volume without weakening `hierarchy_pinned` for other targets.
+fn is_companion_ro_volume_for_digest_oci_claim(
+    db: &Db,
+    scope: &RemoteScope,
+    org_id: &str,
+    volume_id: &str,
+) -> bool {
+    scope.volumes
+        && scope.registry_pull
+        && scope.namespace_id.is_none()
+        && scope.volume_ids.iter().any(|v| v == volume_id)
+        && scope.is_volume_read_only(volume_id)
+        && scope
+            .sysroot_id
+            .as_deref()
+            .and_then(|id| get_sysroot_by_id(db, id))
+            .is_some_and(|claim_sr| claim_sr.org_id == org_id && is_digest_oci_claim(&claim_sr))
+}
+
 /// Authorize a `StorageVolume`, `ClusterState`, or `Registry` tenant shard (`u<uid>` or `org-<slug>`),
 /// enforcing hybrid `policy_epoch` checks and live GCP-style IAM (including per-sysroot Governed Tags
 /// and Explicit Deny when `volume_id` matches a registered `cowfs` sysroot).
@@ -556,12 +619,23 @@ pub(crate) fn authorize_tenant_at(
     if !crate::iam::check_scope_policy_epoch(db, scope) {
         return None;
     }
+    let asked_tenant = match asked_tenant {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     let tenant = if let Some(pinned_org) = scope.org_id.as_deref() {
         let slug = pinned_org.strip_prefix("org:")?;
         if !valid_slug(slug) {
             return None;
         }
-        let pinned_tenant = org_tenant_name(slug);
+        let org = get_org_by_slug(db, slug)?;
+        let pinned_tenant = org_tenant_name(&org.slug);
         if let Some(asked) = asked_tenant
             && asked != pinned_tenant
         {
@@ -631,17 +705,15 @@ pub(crate) fn authorize_tenant_at(
                 }),
             None => None,
         };
+        let companion_ro_esp = volume
+            .is_some_and(|v| is_companion_ro_volume_for_digest_oci_claim(db, scope, &org.id, v));
         if let Some(sr) = sr.as_ref() {
-            if !scope_matches_resource(
-                scope,
-                &org.id,
-                Some(&sr.namespace_id),
-                Some(&sr.id),
-                sr.volume_id.as_deref(),
-            ) {
+            if !scope_matches_sysroot(scope, sr) && !companion_ro_esp {
                 return None;
             }
-        } else if hierarchy_pinned || volume.is_some_and(|v| v.starts_with("sr_")) {
+        } else if volume.is_some_and(|v| v.starts_with("sr_"))
+            || (hierarchy_pinned && !companion_ro_esp)
+        {
             return None;
         }
         let res = sr.as_ref().map_or(org.id.as_str(), |s| s.id.as_str());
@@ -2987,7 +3059,12 @@ fn list_user_sysroots(db: &Db, caller: &ApiCaller) -> Vec<SysrootRecord> {
                 continue;
             }
             for sr in list_namespace_sysroots(db, &ns.id) {
-                if !caller.includes_sysroot(&sr) {
+                let companion_esp = caller.scope.as_ref().is_some_and(|sc| {
+                    sr.volume_id.as_deref().is_some_and(|v| {
+                        is_companion_ro_volume_for_digest_oci_claim(db, sc, &sr.org_id, v)
+                    })
+                });
+                if !caller.includes_sysroot(&sr) && !companion_esp {
                     continue;
                 }
                 if crate::iam::check_permission_actor(
@@ -3089,15 +3166,9 @@ impl ApiCaller {
         self.scope.as_ref().and_then(|s| s.sysroot_id.as_deref())
     }
     fn includes_sysroot(&self, sr: &SysrootRecord) -> bool {
-        self.scope.as_ref().is_none_or(|scope| {
-            scope_matches_resource(
-                scope,
-                &sr.org_id,
-                Some(&sr.namespace_id),
-                Some(&sr.id),
-                sr.volume_id.as_deref(),
-            )
-        })
+        self.scope
+            .as_ref()
+            .is_none_or(|scope| scope_matches_sysroot(scope, sr))
     }
     pub(crate) fn forced_ro(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.sysroot_ro)
@@ -3120,13 +3191,17 @@ impl ApiCaller {
     }
     /// True when the credential is restricted to a narrower sub-org resource (namespace, sysroot,
     /// or explicit volume list) and therefore must NOT execute org-wide account/membership mutations.
+    ///
+    /// Phase 3 R5 (R4-H11): Standalone `ro_volume_ids` is a write-denial list only and MUST NOT
+    /// classify a credential as narrowly pinned (so catalog/context reads and control-plane calls
+    /// continue working while `sysroot_forced_ro` + `require_iam` block writes to listed volumes).
     pub(crate) fn has_narrow_resource_pin(&self) -> bool {
         self.pinned_ns().is_some()
             || self.pinned_sr().is_some()
             || self
                 .scope
                 .as_ref()
-                .is_some_and(|s| !s.volume_ids.is_empty() || !s.ro_volume_ids.is_empty())
+                .is_some_and(|s| !s.volume_ids.is_empty())
     }
     pub(crate) fn allows_org(&self, db: &Db, org_id: &str) -> bool {
         self.pinned_org().is_none_or(|p| p == org_id)
@@ -4859,6 +4934,39 @@ fn err_catalog_root_digest_mismatch(msg: &str) -> Reply {
     }
 }
 
+fn is_unmaterialized_claim_fork_err(
+    err: Errno,
+    source_generation: &str,
+    source_is_catalog_volume: bool,
+) -> bool {
+    err == Errno::ENOENT
+        || (err == Errno::ESTALE && source_is_catalog_volume && source_generation.is_empty())
+}
+
+fn err_catalog_signature_referrer_required(msg: &str) -> Reply {
+    Reply {
+        status: 409,
+        body: json!({
+            "error": "catalog_signature_referrer_required",
+            "message": msg,
+        }),
+        cookie: None,
+        commit: false,
+    }
+}
+
+fn err_catalog_graph_limit_exceeded(msg: &str) -> Reply {
+    Reply {
+        status: 409,
+        body: json!({
+            "error": "catalog_backing_graph_limit_exceeded",
+            "message": msg,
+        }),
+        cookie: None,
+        commit: false,
+    }
+}
+
 /// Phase 3 R4 B1: Fail closed on unbacked encrypted (`private`/`org`) digest-only OCI registry
 /// claims until Wave E encrypted OCI snapshot key wrapping is supported.
 fn err_encrypted_registry_only_claim_unsupported() -> Reply {
@@ -5479,9 +5587,14 @@ async fn claim_fork_error(
 }
 
 enum OciPinOutcome {
-    Pinned,
+    Pinned {
+        verified_mldsa_kid: Option<String>,
+        verified_slh_kid: Option<String>,
+    },
     NotFound(String),
     RootMismatch(String),
+    SignatureRequired(String),
+    GraphLimit(String),
 }
 
 async fn storage_oci_claim_pin(
@@ -5515,12 +5628,24 @@ async fn storage_oci_claim_pin(
     )
     .map_err(|_| Errno::EIO)?;
     match parsed.status.as_str() {
-        "pinned" => Ok(OciPinOutcome::Pinned),
+        "pinned" => Ok(OciPinOutcome::Pinned {
+            verified_mldsa_kid: parsed.verified_mldsa_kid,
+            verified_slh_kid: parsed.verified_slh_kid,
+        }),
         "not_found" => Ok(OciPinOutcome::NotFound(parsed.message.unwrap_or_else(
             || "Digest-pinned OCI manifest is not materialized in target workspace registry".into(),
         ))),
         "root_mismatch" => Ok(OciPinOutcome::RootMismatch(parsed.message.unwrap_or_else(
             || "OCI manifest snapshot config does not match signed root_digest_sha384".into(),
+        ))),
+        "signature_required" => Ok(OciPinOutcome::SignatureRequired(
+            parsed.message.unwrap_or_else(|| {
+                "Public registry-only OCI claim requires a verified release-authorized os.oci.artifact.v4 signature referrer"
+                    .into()
+            }),
+        )),
+        "graph_limit" => Ok(OciPinOutcome::GraphLimit(parsed.message.unwrap_or_else(
+            || "OCI manifest graph exceeds admission limits".into(),
         ))),
         _ => Err(Errno::EIO),
     }
@@ -5605,6 +5730,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
             catalog_id: String,
             expected_root_sha384: String,
             allow_public_unencrypted: bool,
+            release_trust_json: Option<String>,
         },
     }
 
@@ -5856,6 +5982,14 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         false,
                     );
                 }
+                let release_trust_json = if verified.is_public_unencrypted_artifact {
+                    match catalog::active_release_trust_json_for_verify(db, pin.as_deref(), true) {
+                        Ok(tj) => Some(tj),
+                        Err(r) => return (Err(r), false),
+                    }
+                } else {
+                    None
+                };
                 let labels_json =
                     serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
                 let fork_op = auth::random_token();
@@ -5912,6 +6046,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         catalog_id: verified.catalog_id,
                         expected_root_sha384: verified.root_digest_sha384,
                         allow_public_unencrypted: verified.is_public_unencrypted_artifact,
+                        release_trust_json,
                     }),
                     true,
                 );
@@ -5944,11 +6079,13 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
             catalog_id: resolved_cid,
             expected_root_sha384,
             allow_public_unencrypted,
+            release_trust_json,
         } => {
-            // Phase 3 R3 B4: Verify exact `(repo, digest)` membership inside `STORAGE` DO's
-            // `registry_manifests` table, verify snapshot config binds `expected_root_sha384`,
-            // and acquire durable GC retention pin (`oci_claim_pins`) keyed by `(sr_id, gen)`.
-            match storage_oci_claim_pin(
+            // Phase 3 R3 B4 + R5 (R4-H2): Verify exact `(repo, digest)` membership inside
+            // `STORAGE` DO's `registry_manifests`, verify snapshot config & all NodePack entries
+            // bind `expected_root_sha384`, verify release-authorized `os.oci.artifact.v4` dual
+            // signature referrer for public claims, and acquire durable GC retention pins.
+            let (verified_mldsa_kid, verified_slh_kid) = match storage_oci_claim_pin(
                 env,
                 crate::storage_do::OciClaimPinRequest {
                     tenant: target_tenant,
@@ -5958,11 +6095,15 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                     digest: digest_hex,
                     expected_root_sha384: Some(expected_root_sha384.clone()),
                     allow_public_unencrypted,
+                    release_trust_json,
                 },
             )
             .await
             {
-                Ok(OciPinOutcome::Pinned) => {}
+                Ok(OciPinOutcome::Pinned {
+                    verified_mldsa_kid,
+                    verified_slh_kid,
+                }) => (verified_mldsa_kid, verified_slh_kid),
                 Ok(OciPinOutcome::NotFound(msg)) => {
                     let _ = crate::db::transact(state, move |db| {
                         let deleted = delete_uncommitted_creating_reservation(
@@ -5987,6 +6128,30 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                     })?;
                     return Ok(err_catalog_root_digest_mismatch(&msg));
                 }
+                Ok(OciPinOutcome::SignatureRequired(msg)) => {
+                    let _ = crate::db::transact(state, move |db| {
+                        let deleted = delete_uncommitted_creating_reservation(
+                            db,
+                            &sr_id,
+                            &fork_op,
+                            &target_generation,
+                        );
+                        (deleted, deleted)
+                    })?;
+                    return Ok(err_catalog_signature_referrer_required(&msg));
+                }
+                Ok(OciPinOutcome::GraphLimit(msg)) => {
+                    let _ = crate::db::transact(state, move |db| {
+                        let deleted = delete_uncommitted_creating_reservation(
+                            db,
+                            &sr_id,
+                            &fork_op,
+                            &target_generation,
+                        );
+                        (deleted, deleted)
+                    })?;
+                    return Ok(err_catalog_graph_limit_exceeded(&msg));
+                }
                 Err(_) => {
                     // Ambiguous DO failure: pin may have landed before transport error, so
                     // transition `creating -> deleting`, unpin, and propagate 503 if pending.
@@ -6007,7 +6172,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         502,
                     ));
                 }
-            }
+            };
             let (final_reply, abort_plan) = crate::db::transact(state, move |db| {
                 let abort = |db: &mut Db, reply: Reply| {
                     let cleanup =
@@ -6050,14 +6215,40 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         ),
                     );
                 }
-                if allow_public_unencrypted && !verified.is_public_unencrypted_artifact {
-                    return abort(
+                if allow_public_unencrypted {
+                    if !verified.is_public_unencrypted_artifact {
+                        return abort(
+                            db,
+                            Reply::error(
+                                "PublicUnencrypted catalog authorization is no longer valid",
+                                403,
+                            ),
+                        );
+                    }
+                    let (Some(dsa_kid), Some(slh_kid)) =
+                        (verified_mldsa_kid.as_deref(), verified_slh_kid.as_deref())
+                    else {
+                        return abort(
+                            db,
+                            err_catalog_signature_referrer_required(
+                                "Public registry-only OCI claim missing verified release signer IDs",
+                            ),
+                        );
+                    };
+                    if !catalog::release_signer_pair_active_in_trust(
                         db,
-                        Reply::error(
-                            "PublicUnencrypted catalog authorization is no longer valid",
-                            403,
-                        ),
-                    );
+                        pin.as_deref(),
+                        true,
+                        dsa_kid,
+                        slh_kid,
+                    ) {
+                        return abort(
+                            db,
+                            err_catalog_signature_referrer_required(
+                                "OCI release signature signer pair is no longer active or was revoked during claim",
+                            ),
+                        );
+                    }
                 }
                 let create_eval = crate::iam::check_permission_actor(
                     db,
@@ -6138,6 +6329,26 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                     })?;
                     return Ok(err_catalog_backing_not_materialized(
                         "Catalog source volume is not materialized in storage",
+                    ));
+                }
+                Err(e)
+                    if is_unmaterialized_claim_fork_err(
+                        e,
+                        &source_generation,
+                        source_is_catalog_volume,
+                    ) =>
+                {
+                    let _ = crate::db::transact(state, move |db| {
+                        let deleted = delete_uncommitted_creating_reservation(
+                            db,
+                            &sr_id,
+                            &fork_op,
+                            &target_generation,
+                        );
+                        (deleted, deleted)
+                    })?;
+                    return Ok(err_catalog_backing_not_materialized(
+                        "Catalog source volume generation has been retired in storage",
                     ));
                 }
                 Err(e) => {
@@ -11656,7 +11867,9 @@ mod security_tests {
             );
         }
 
-        // `ro_volume_ids` alone counts as a narrow resource pin.
+        // Phase 3 R5 (R4-H11): Standalone `ro_volume_ids` (even with `volumes = false` and
+        // `volume_ids = []`) does NOT count as a narrow resource pin, yet still denies writes via
+        // `sysroot_forced_ro` and `require_iam(..., write = true)` (R4-H5).
         let scoped_caller = |scope: RemoteScope| ApiCaller {
             uid: 603,
             username: "h13user".into(),
@@ -11666,11 +11879,17 @@ mod security_tests {
             cred: None,
         };
         let ro_only_caller = scoped_caller(RemoteScope {
-            volumes: true,
+            cloud_fs: true,
+            volumes: false,
             ro_volume_ids: vec!["sr_h13org_default_esp".into()],
             ..Default::default()
         });
-        assert!(ro_only_caller.has_narrow_resource_pin());
+        assert!(!ro_only_caller.has_narrow_resource_pin());
+        assert_eq!(
+            prepare_sysroot_delete_db(&mut db, &ro_only_caller, "h13org", "default", "esp").status,
+            403,
+            "standalone ro_volume_ids must still deny DELETE of listed ESP sysroot"
+        );
 
         // Phase 3 R4 H5: Mixed-scope credential with ESP in `ro_volume_ids` (and `sysroot_ro = false`)
         // MUST be blocked with 403 from deleting or mutating the ESP sysroot, while the writable
@@ -11701,5 +11920,302 @@ mod security_tests {
             prepare_sysroot_delete_db(&mut db, &mixed_caller, "h13org", "default", "root").status,
             200
         );
+    }
+
+    #[test]
+    fn r5_m20_b1_h12_claim_fork_estale_tenant_pin_and_esp_oci_union() {
+        // R4-M20: retired backing volume (`source_is_catalog_volume = true`, `source_generation = ""`)
+        // maps `ESTALE` to `409 catalog_backing_not_materialized`, while explicit generation stays `412`.
+        assert!(is_unmaterialized_claim_fork_err(Errno::ENOENT, "", false));
+        assert!(is_unmaterialized_claim_fork_err(Errno::ENOENT, "gen-1", false));
+        assert!(is_unmaterialized_claim_fork_err(Errno::ESTALE, "", true));
+        assert!(!is_unmaterialized_claim_fork_err(Errno::ESTALE, "gen-1", true));
+        assert!(!is_unmaterialized_claim_fork_err(Errno::ESTALE, "gen-1", false));
+        assert!(!is_unmaterialized_claim_fork_err(Errno::ESTALE, "", false));
+        assert!(!is_unmaterialized_claim_fork_err(Errno::EBUSY, "", true));
+
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 701, "r5alice");
+        crate::test_sql::user(&mut db, 702, "r5outsider");
+        let mk_alice = |scope: Option<RemoteScope>| ApiCaller {
+            uid: 701,
+            username: "r5alice".into(),
+            sa_principal: None,
+            session_key: None,
+            scope,
+            cred: None,
+        };
+        let alice = mk_alice(None);
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &alice,
+                CreateOrgReq {
+                    slug: "r5org".into(),
+                    display_name: "R5 Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice,
+                "r5org",
+                "default",
+                CreateSysrootReq {
+                    slug: "esp".into(),
+                    display_name: "ESP".into(),
+                    backing: SysrootBacking::Cowfs,
+                    image_ref: None,
+                    bootable: false,
+                    labels: BTreeMap::new(),
+                },
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice,
+                "r5org",
+                "default",
+                CreateSysrootReq {
+                    slug: "other".into(),
+                    display_name: "Other".into(),
+                    backing: SysrootBacking::Cowfs,
+                    image_ref: None,
+                    bootable: false,
+                    labels: BTreeMap::new(),
+                },
+            )
+            .status,
+            201
+        );
+        assert_eq!(
+            create_sysroot_db(
+                &mut db,
+                &alice,
+                "r5org",
+                "default",
+                CreateSysrootReq {
+                    slug: "cfs".into(),
+                    display_name: "CloudFS".into(),
+                    backing: SysrootBacking::Cloudfs,
+                    image_ref: None,
+                    bootable: false,
+                    labels: BTreeMap::new(),
+                },
+            )
+            .status,
+            201
+        );
+        let dig = "ab".repeat(32);
+        let root_hex = "cd".repeat(48);
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, labels_json, created_by, created_at, state, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
+             VALUES('sr:r5org:default:oci-root', 'org:r5org', 'ns:r5org:default', 'oci-root', 'OCI Root', 'oci', NULL, NULL, ?, '{}', 701, ?, 'ready', 'g-oci-1', NULL, ?, 1)",
+            vec![text(&format!("official/base@sha256:{dig}")), int(now), text(&root_hex)],
+        );
+
+        // R4-B1: Pinned `scope.org_id` routes omitted `asked_tenant` to `org-r5org`, accepts exact
+        // `org-r5org`, and fails closed on cross-tenant / empty / outsider spoofing.
+        let mut pinned_reg = RemoteScope {
+            org_id: Some("org:r5org".into()),
+            registry_pull: true,
+            registry_repos: vec!["official/base".into()],
+            ..Default::default()
+        };
+        crate::iam::stamp_epoch(&db, &mut pinned_reg).unwrap();
+        let r5_epoch = pinned_reg.policy_epoch;
+        assert!(r5_epoch.is_some());
+        let mut s1 = pinned_reg.clone();
+        let g1 = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut s1,
+            None,
+            None,
+            false,
+            TenantService::Registry,
+            now,
+        )
+        .expect("pinned org_id defaults to org-r5org");
+        assert_eq!(g1.tenant, "org-r5org");
+        for spoof in ["org-other", "u701", "", "   "] {
+            let mut s_bad = pinned_reg.clone();
+            assert!(
+                authorize_tenant_at(
+                    &db,
+                    701,
+                    false,
+                    None,
+                    &mut s_bad,
+                    None,
+                    Some(spoof),
+                    false,
+                    TenantService::Registry,
+                    now,
+                )
+                .is_none(),
+                "spoofed tenant {spoof:?} must be denied"
+            );
+        }
+        let mut s_out = RemoteScope {
+            registry_pull: true,
+            ..Default::default()
+        };
+        assert!(
+            authorize_tenant_at(
+                &db,
+                702,
+                false,
+                None,
+                &mut s_out,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Registry,
+                now,
+            )
+            .is_none(),
+            "non-member X-OS-Tenant spoofing must be denied"
+        );
+
+        // R4-H12 + #1187: Cloud ESP + digest-only OCI merged boot scope (`cloud_fs = false`).
+        let merged_scope = RemoteScope {
+            org_id: Some("org:r5org".into()),
+            policy_epoch: r5_epoch,
+            sysroot_id: Some("sr:r5org:default:oci-root".into()),
+            cloud_fs: false,
+            volumes: true,
+            volume_ids: vec!["sr_r5org_default_esp".into()],
+            volumes_ro: true,
+            registry_pull: true,
+            registry_repos: vec!["official/base".into()],
+            sysroot_ro: true,
+            ..Default::default()
+        };
+        let merged_caller = mk_alice(Some(merged_scope.clone()));
+        let visible_ids: Vec<String> = list_user_sysroots(&db, &merged_caller)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(visible_ids.contains(&"sr:r5org:default:oci-root".to_owned()), "{visible_ids:?}");
+        assert!(visible_ids.contains(&"sr:r5org:default:esp".to_owned()), "{visible_ids:?}");
+        assert!(!visible_ids.contains(&"sr:r5org:default:other".to_owned()), "{visible_ids:?}");
+        assert!(!visible_ids.contains(&"sr:r5org:default:cfs".to_owned()), "{visible_ids:?}");
+
+        // Companion RO Cloud ESP volume mount succeeds strictly read-only alongside pinned OCI sysroot_id.
+        let mut s_esp = merged_scope.clone();
+        let g_esp = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut s_esp,
+            None,
+            Some("org-r5org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("sr_r5org_default_esp"),
+            },
+            now,
+        )
+        .expect("same-org RO Cloud ESP companion must pass");
+        assert!(g_esp.volume_read && !g_esp.volume_write && g_esp.force_ro);
+
+        // Raw non-sysroot org ESP volume also passes strictly RO when explicitly listed in volume_ids.
+        let mut raw_esp_scope = RemoteScope {
+            volume_ids: vec!["os-esp-boot-v1".into()],
+            ..merged_scope.clone()
+        };
+        let g_raw = authorize_tenant_at(
+            &db,
+            701,
+            false,
+            None,
+            &mut raw_esp_scope,
+            None,
+            Some("org-r5org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("os-esp-boot-v1"),
+            },
+            now,
+        )
+        .expect("raw same-org RO ESP must pass");
+        assert!(g_raw.volume_read && !g_raw.volume_write && g_raw.force_ro);
+
+        // Unregistered `sr_*` volume stays rejected, and writable companion volume is rejected.
+        let mut missing_sr = RemoteScope {
+            volume_ids: vec!["sr_r5org_default_missing".into()],
+            ..merged_scope.clone()
+        };
+        assert!(
+            authorize_tenant_at(
+                &db,
+                701,
+                false,
+                None,
+                &mut missing_sr,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("sr_r5org_default_missing"),
+                },
+                now,
+            )
+            .is_none()
+        );
+        let mut rw_companion = RemoteScope {
+            volumes_ro: false,
+            sysroot_ro: false,
+            ..merged_scope
+        };
+        assert!(
+            authorize_tenant_at(
+                &db,
+                701,
+                false,
+                None,
+                &mut rw_companion,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("sr_r5org_default_esp"),
+                },
+                now,
+            )
+            .is_none()
+        );
+
+        // Unpinned `sysroot_id: None` with `registry_pull` + repo match also admits OCI claim.
+        let repo_caller = mk_alice(Some(RemoteScope {
+            org_id: Some("org:r5org".into()),
+            policy_epoch: r5_epoch,
+            cloud_fs: false,
+            volumes: true,
+            volume_ids: vec!["sr_r5org_default_esp".into()],
+            volumes_ro: true,
+            registry_pull: true,
+            registry_repos: vec!["official/base".into()],
+            sysroot_ro: true,
+            ..Default::default()
+        }));
+        let repo_ids: Vec<String> = list_user_sysroots(&db, &repo_caller)
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert!(repo_ids.contains(&"sr:r5org:default:oci-root".to_owned()), "{repo_ids:?}");
+        assert!(!repo_ids.contains(&"sr:r5org:default:cfs".to_owned()), "{repo_ids:?}");
     }
 }

@@ -278,6 +278,24 @@ impl RemoteScope {
         fn retains<T: Eq>(parent: &Option<T>, child: &Option<T>) -> bool {
             parent.is_none() || parent == child
         }
+        let has_any_cap = *cloud_fs
+            || !devices.is_empty()
+            || *containers
+            || *relay
+            || *volumes
+            || *registry_pull
+            || *registry_push
+            || child.has_cluster()
+            || net.is_some()
+            || overlay.is_some();
+        let ro_volumes_ok = ro_volume_ids.iter().all(|id| valid_id(id))
+            && (!has_any_cap
+                || *volumes_ro
+                || (!*volumes && *sysroot_ro)
+                || self.ro_volume_ids.iter().all(|ro_id| {
+                    (*volumes && !volume_ids.is_empty() && !volume_ids.iter().any(|c| c == ro_id))
+                        || ro_volume_ids.iter().any(|c| c == ro_id)
+                }));
         (!cloud_fs || self.cloud_fs)
             && devices.iter().all(|d| self.allows_device(d))
             && (!containers || self.containers)
@@ -285,12 +303,8 @@ impl RemoteScope {
             && (!volumes
                 || (self.volumes
                     && (!self.volumes_ro || *volumes_ro)
-                    && covers_list(&self.volume_ids, volume_ids, |a, b| a == b)
-                    && (*volumes_ro
-                        || self.ro_volume_ids.iter().all(|ro_id| {
-                            (!volume_ids.is_empty() && !volume_ids.iter().any(|c| c == ro_id))
-                                || ro_volume_ids.iter().any(|c| c == ro_id)
-                        }))))
+                    && covers_list(&self.volume_ids, volume_ids, |a, b| a == b)))
+            && ro_volumes_ok
             && (!registry_pull || self.registry_pull)
             && (!registry_push || self.registry_push)
             && (!(*registry_pull || *registry_push)
@@ -669,14 +683,16 @@ impl RemoteScope {
                 || requested.volume_ids.is_empty()
                 || !volume_ids.is_empty());
         let volume_ids = if volumes { volume_ids } else { Vec::new() };
+        // Phase 3 R5 (R4-H11): Always preserve `ro_volume_ids` as a monotonic write-denial list,
+        // including standalone denial lists when `volumes == false && volume_ids.is_empty()`, so
+        // control-plane stripping (`CloudControl`) can never erase read-only ESP protection.
         let mut ro_volume_ids = Vec::new();
-        if volumes {
-            for id in self.ro_volume_ids.iter().chain(requested.ro_volume_ids.iter()) {
-                if (volume_ids.is_empty() || volume_ids.iter().any(|v| v == id))
-                    && !ro_volume_ids.contains(id)
-                {
-                    ro_volume_ids.push(id.clone());
-                }
+        for id in self.ro_volume_ids.iter().chain(requested.ro_volume_ids.iter()) {
+            if valid_id(id)
+                && (!volumes || volume_ids.is_empty() || volume_ids.iter().any(|v| v == id))
+                && !ro_volume_ids.contains(id)
+            {
+                ro_volume_ids.push(id.clone());
             }
         }
         let registry_pull = self.registry_pull && requested.registry_pull && has_repo;
@@ -1699,7 +1715,8 @@ mod tests {
         assert!(unioned.contains(&esp_derived));
         assert!(unioned.contains(&root_derived));
 
-        // Dropping `volumes: false` clears `volume_ids` and `ro_volume_ids` monotonically.
+        // Phase 3 R5 (R4-H11): Dropping `volumes: false` clears `volume_ids` while monotonically
+        // preserving `ro_volume_ids` as a standalone write-denial list for sysroot/IAM mutations.
         let ctrl = RemoteScope {
             cloud_fs: true,
             ..Default::default()
@@ -1711,7 +1728,26 @@ mod tests {
         let stripped = parent_full.attenuate_without_net(&ctrl);
         assert!(!stripped.volumes);
         assert!(stripped.volume_ids.is_empty());
-        assert!(stripped.ro_volume_ids.is_empty());
+        assert_eq!(stripped.ro_volume_ids, vec!["sr_acme_default_esp"]);
+        assert!(parent_full.contains(&stripped));
+        assert!(
+            !parent_full.contains(&ctrl),
+            "dropping ro_volume_ids on volumes=false cloud_fs scope must fail contains()"
+        );
         assert_eq!(parent_full.attenuate_without_net(&stripped), stripped);
+        assert!(parent_full.contains(&RemoteScope::default()));
+        // Standalone `ro_volume_ids` merges monotonically across further attenuation.
+        let extra_ro = RemoteScope {
+            cloud_fs: true,
+            ro_volume_ids: vec!["sr_acme_default_esp2".into()],
+            ..Default::default()
+        };
+        let merged = stripped.attenuate_without_net(&extra_ro);
+        assert_eq!(
+            merged.ro_volume_ids,
+            vec!["sr_acme_default_esp", "sr_acme_default_esp2"]
+        );
+        assert!(stripped.contains(&merged));
+        assert!(!merged.contains(&stripped));
     }
 }

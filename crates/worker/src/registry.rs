@@ -99,7 +99,7 @@ enum RegErr {
 
 type RResult<T> = std::result::Result<T, RegErr>;
 
-const MAX_V4_SIGNATURE_BLOB_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_V4_SIGNATURE_BLOB_BYTES: usize = 256 * 1024;
 
 /// Enforce v4 dual-signature referrer policy (`#134` Phase 3): reject legacy single-signature v3
 /// referrers (`application/vnd.os.signature.v3+json`) and require v4 signature referrers
@@ -304,6 +304,14 @@ async fn verify_bearer_live(
     let claims = verify_jwt(env, &tok).map_err(|_| RegErr::Unauthorized {
         scope: scope_hint.clone(),
     })?;
+    // Phase 3 R5 (R4-B1): When a caller sends `X-OS-Tenant` on `/v2/...`, verify it matches the
+    // bearer JWT's sealed tenant (`claims.sub`) and reject empty/cross-tenant spoofing with 403.
+    if let Some(raw_tenant) = header(req, "X-OS-Tenant")? {
+        let asked = raw_tenant.trim();
+        if asked.is_empty() || asked != claims.sub {
+            return Err(RegErr::Denied);
+        }
+    }
     let body = json!({
         "uid": claims.uid,
         "tenant": claims.sub,
@@ -418,6 +426,9 @@ async fn storage_call(
         .map_err(io_err)?;
     if let Some(auth_hdr) = header(req, "Authorization")? {
         headers.set("Authorization", &auth_hdr).map_err(io_err)?;
+    }
+    if let Some(tenant_hdr) = header(req, "X-OS-Tenant")? {
+        headers.set("X-OS-Tenant", &tenant_hdr).map_err(io_err)?;
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
@@ -772,7 +783,16 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
                 ));
             }
         }
-        let asked_tenant = header(req, "X-OS-Tenant")?;
+        let asked_tenant = match header(req, "X-OS-Tenant")? {
+            Some(raw) => {
+                let t = raw.trim();
+                if t.is_empty() {
+                    return Err(RegErr::Denied);
+                }
+                Some(t.to_owned())
+            }
+            None => None,
+        };
         let body = json!({
             "username": username,
             "password": password,
@@ -806,10 +826,17 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
         }
     } else if let Some(raw_token) = proc_tok.filter(|s| !s.is_empty()) {
         let headers = Headers::new();
-        for name in ["Cookie", "X-Process-Token", "X-OS-Instance", "X-OS-Tenant"] {
+        for name in ["Cookie", "X-Process-Token", "X-OS-Instance"] {
             if let Some(v) = header(req, name)? {
                 headers.set(name, &v).map_err(io_err)?;
             }
+        }
+        if let Some(raw_tenant) = header(req, "X-OS-Tenant")? {
+            let t = raw_tenant.trim();
+            if t.is_empty() {
+                return Err(RegErr::Denied);
+            }
+            headers.set("X-OS-Tenant", t).map_err(io_err)?;
         }
         headers
             .set("Content-Type", "application/json")
@@ -829,8 +856,10 @@ async fn handle_token(req: &Request, url: &Url, env: &Env) -> RResult<Response> 
             .fetch_with_request(sub)
             .await
             .map_err(io_err)?;
-        if resp.status_code() != 200 {
-            return Err(RegErr::Unauthorized { scope: None });
+        match resp.status_code() {
+            200 => {}
+            403 => return Err(RegErr::Denied),
+            _ => return Err(RegErr::Unauthorized { scope: None }),
         }
         let g: AuthGrantReply = resp.json().await.map_err(io_err)?;
         let ns = g.ns.clone().ok_or(RegErr::Unauthorized { scope: None })?;

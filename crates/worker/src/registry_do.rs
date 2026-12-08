@@ -1062,6 +1062,13 @@ pub(crate) fn dispatch(
                 artifact_type.as_deref(),
                 &refs,
                 now,
+            )?;
+            crate::storage_do::note_manifest_uploaded_for_unresolved_claims_db(
+                db,
+                &repo,
+                &digest,
+                subject_digest.as_deref(),
+                artifact_type.as_deref(),
             );
             if let Some(tag_name) = tag {
                 db.run(
@@ -1160,6 +1167,11 @@ pub(crate) fn dispatch(
             Ok(RegistryReply::Done)
         }
         RegistryAction::ListTags { repo, n, last } => {
+            // Phase 3 R5 (R4-H6): Claim-scoped bearers (`scope.sysroot_id`) are pinned to a
+            // specific digest-only OCI claim and must not enumerate all repository tags.
+            if g.scope.sysroot_id.is_some() {
+                return Err(Errno::EACCES);
+            }
             let cap = n.min(REGISTRY_TAGS_MAX_N);
             let fetch = cap.saturating_add(1);
             let mut tags = if let Some(last_tag) = last {
@@ -1704,6 +1716,67 @@ mod security_tests {
                 vec![text(&d_fin)]
             ),
             Some(0)
+        );
+    }
+
+    #[test]
+    fn r5_h6_list_tags_denied_for_claim_scoped_bearer() {
+        let mut db = Db::testing(&[SCHEMA]);
+        let d = "ab".repeat(32);
+        db.run(
+            "INSERT INTO registry_tags(repo, tag, digest, updated_at) VALUES('repo-t', 'v1', ?, 1)",
+            vec![text(&d)],
+        );
+        let RegistryReply::Tags { tags, has_more } = run(
+            &mut db,
+            RegistryAction::ListTags {
+                repo: "repo-t".into(),
+                n: 10,
+                last: None,
+            },
+        )
+        .unwrap() else {
+            panic!("expected Tags");
+        };
+        assert_eq!(tags, vec!["v1".to_owned()]);
+        assert!(!has_more);
+
+        let mut scoped = RemoteScope::full();
+        scoped.sysroot_id = Some("sr:acme:default:app".into());
+        let grant = Grant {
+            tenant: "org-acme".into(),
+            ns: "session.s".into(),
+            owner: "owner".into(),
+            scope: scoped,
+            admin: false,
+            tenant_admin: false,
+            can_read: false,
+            can_write: false,
+            volume_generation: None,
+            fork_generation: None,
+            fork_destination: None,
+            kem_kid_hex: None,
+            dsa_kid_hex: None,
+            ml_dsa_87_pk_b64: None,
+            caller_keys: Vec::new(),
+            allow_public_unencrypted: false,
+        };
+        assert_eq!(
+            dispatch(
+                &mut db,
+                RegistryCommand {
+                    grant,
+                    action: RegistryAction::ListTags {
+                        repo: "repo-t".into(),
+                        n: 10,
+                        last: None,
+                    },
+                },
+                1_000_000,
+                60,
+            )
+            .unwrap_err(),
+            Errno::EACCES
         );
     }
 }

@@ -1096,14 +1096,15 @@ fn scoped_resource(
     caller
         .scope
         .as_ref()
-        .is_none_or(|scope| {
-            crate::tenancy::scope_matches_resource(
+        .is_none_or(|scope| match sr {
+            Some(s) => crate::tenancy::scope_matches_sysroot(scope, s),
+            None => crate::tenancy::scope_matches_resource(
                 scope,
                 org_id,
                 resource.namespace.as_deref(),
-                sr.map(|s| s.id.as_str()),
-                sr.and_then(|s| s.volume_id.as_deref()),
-            )
+                None,
+                None,
+            ),
         })
         .then_some(resource)
 }
@@ -1137,7 +1138,13 @@ pub(crate) fn require_iam(
             401,
         ));
     }
-    if write && caller.forced_ro() {
+    if write
+        && (caller.forced_ro()
+            || resource
+                .sysroot
+                .as_ref()
+                .is_some_and(|sr| caller.sysroot_forced_ro(sr)))
+    {
         return Err(Reply::error("Read-only credential cannot modify IAM state", 403));
     }
     crate::identity::check_org_sso_policy(db, org_id, org_slug, caller, caller.session_key.as_deref())?;
@@ -3275,6 +3282,100 @@ mod profile_tests {
         assert_eq!(
             take_revoked(&mut db),
             vec![(Some("sr_default_default_tagged".into()), vec![alice_kem])]
+        );
+    }
+
+    #[test]
+    fn r5_h5_h11_require_iam_blocks_writes_on_ro_volume_ids_esp() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 4101, "espowner");
+        let mk_owner = |scope: Option<abi::auth_v2::RemoteScope>| ApiCaller {
+            uid: 4101,
+            username: "espowner".into(),
+            sa_principal: None,
+            session_key: None,
+            scope,
+            cred: None,
+        };
+        let owner = mk_owner(None);
+        assert_eq!(
+            crate::tenancy::create_org_db(
+                &mut db,
+                &owner,
+                os_cloud_iam::tenancy::CreateOrgReq {
+                    slug: "h5org".into(),
+                    display_name: "H5 Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        for slug in ["esp", "root"] {
+            assert_eq!(
+                crate::tenancy::create_sysroot_db(
+                    &mut db,
+                    &owner,
+                    "h5org",
+                    "default",
+                    os_cloud_iam::tenancy::CreateSysrootReq {
+                        slug: slug.into(),
+                        display_name: slug.into(),
+                        backing: abi::sysroot::SysrootBacking::Cowfs,
+                        image_ref: None,
+                        bootable: false,
+                        labels: std::collections::BTreeMap::new(),
+                    },
+                )
+                .status,
+                201
+            );
+        }
+        // Mixed-scope credential (`sysroot_ro = false`, `volumes_ro = false`, ESP in `ro_volume_ids`).
+        let mixed = mk_owner(Some(abi::auth_v2::RemoteScope {
+            cloud_fs: true,
+            volumes: true,
+            volume_ids: vec!["sr_h5org_default_esp".into(), "sr_h5org_default_root".into()],
+            ro_volume_ids: vec!["sr_h5org_default_esp".into()],
+            ..Default::default()
+        }));
+        assert_eq!(
+            require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:esp", &mixed, "sysroot.roots.posix_root", true)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:esp", &mixed, "iam.oslogin.manage", true)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(
+            require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:esp", &mixed, "sysroot.roots.list", false)
+                .is_ok()
+        );
+        assert!(
+            require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:root", &mixed, "sysroot.roots.posix_root", true)
+                .is_ok()
+        );
+        // Standalone `ro_volume_ids` (`volumes = false`, `volume_ids = []`) also blocks POSIX writes.
+        let standalone = mk_owner(Some(abi::auth_v2::RemoteScope {
+            cloud_fs: true,
+            volumes: false,
+            ro_volume_ids: vec!["sr_h5org_default_esp".into()],
+            ..Default::default()
+        }));
+        assert!(!standalone.has_narrow_resource_pin());
+        assert_eq!(
+            require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:esp", &standalone, "sysroot.roots.posix_root", true)
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert!(
+            require_iam(&db, "org:h5org", "h5org", "sr:h5org:default:root", &standalone, "sysroot.roots.posix_root", true)
+                .is_ok()
         );
     }
 }

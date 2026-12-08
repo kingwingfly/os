@@ -146,6 +146,17 @@ pub(crate) const SCHEMA: &[&str] = &[
         revoked_keys_json TEXT NOT NULL DEFAULT '[]', \
         updated_at INTEGER NOT NULL\
     )",
+    "CREATE TABLE IF NOT EXISTS catalog_official_staging(\
+        tenant TEXT NOT NULL, \
+        volume_id TEXT NOT NULL, \
+        publisher_uid INTEGER NOT NULL, \
+        delegation_id TEXT NOT NULL, \
+        expected_root_sha384 TEXT, \
+        created_at_ms INTEGER NOT NULL, \
+        expires_at_ms INTEGER NOT NULL, \
+        PRIMARY KEY(tenant, volume_id)\
+    )",
+    "CREATE INDEX IF NOT EXISTS catalog_official_staging_expires ON catalog_official_staging(expires_at_ms)",
 ];
 
 pub fn schema(sql: &SqlStorage) -> Result<()> {
@@ -1159,6 +1170,48 @@ fn load_verified_active_trust(
     })
 }
 
+/// Phase 3 R5 (R4-H2): Export the live verified active `os.trust` bundle (with monotonic floor
+/// key revocations merged into `revoked`) for `STORAGE` DO cryptographic verification of
+/// `os.oci.artifact.v4` dual-signature referrers on public registry-only OCI claims.
+pub(crate) fn active_release_trust_json_for_verify(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    require_env_pin: bool,
+) -> std::result::Result<String, Reply> {
+    let active = load_verified_active_trust(db, pinned_trust_sha384, require_env_pin)?;
+    if active.trust.release_keys.is_empty() || active.trust.release_slh_keys.is_empty() {
+        return Err(Reply {
+            status: 409,
+            body: json!({
+                "error": "catalog_signature_referrer_required",
+                "message": "Active cold-root trust bundle has no configured dual release signing keys for os.oci.artifact.v4 verification",
+            }),
+            cookie: None,
+            commit: false,
+        });
+    }
+    serde_json::to_string(&active.trust)
+        .map_err(|_| Reply::error("Failed to serialize active release trust bundle", 500))
+}
+
+/// Phase 3 R5 (R4-H2): Post-await TOCTOU guard verifying that the `(mldsa_kid, slh_kid)` release
+/// signing pair verified by `STORAGE` DO is still active and non-revoked in live trust state.
+pub(crate) fn release_signer_pair_active_in_trust(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    require_env_pin: bool,
+    mldsa_kid: &str,
+    slh_kid: &str,
+) -> bool {
+    let Ok(active) = load_verified_active_trust(db, pinned_trust_sha384, require_env_pin) else {
+        return false;
+    };
+    active.trust.release_keys.contains_key(mldsa_kid)
+        && active.trust.release_slh_keys.contains_key(slh_kid)
+        && !active.trust.revoked.contains(mldsa_kid)
+        && !active.trust.revoked.contains(slh_kid)
+}
+
 fn decode_rotation_step(
     step: &TrustRotationStepReq,
 ) -> std::result::Result<(Vec<u8>, Vec<u8>, os_image::TrustRotationRecord), Reply> {
@@ -2069,6 +2122,61 @@ fn resolve_verified_official_delegation_inner(
         now,
     )?;
     Ok((row, dsa_pk, slh_pk))
+}
+
+/// Resolve and live-verify a stored `ColdRootDelegationV4` by explicit `delegation_id`,
+/// optionally asserting caller-supplied `publisher_key_id` and `key_epoch` match.
+fn resolve_verified_official_delegation_by_id(
+    db: &Db,
+    pinned_trust_sha384: Option<&str>,
+    require_env_pin: bool,
+    delegation_id: &str,
+    expected_publisher_key_id: Option<&str>,
+    expected_key_epoch: Option<u32>,
+    now: u64,
+) -> std::result::Result<(DelegationRow, Vec<u8>, Vec<u8>), Reply> {
+    if !valid_delegation_id(delegation_id) {
+        return Err(Reply::error("Invalid delegation_id", 400));
+    }
+    #[derive(Deserialize)]
+    struct DelKeyMeta {
+        publisher_key_id: String,
+        key_epoch: u32,
+    }
+    let Some(meta) = db
+        .rows::<DelKeyMeta>(
+            "SELECT publisher_key_id, key_epoch FROM cold_root_delegations WHERE delegation_id = ? LIMIT 1",
+            vec![text(delegation_id)],
+        )
+        .pop()
+    else {
+        return Err(Reply::error("Cold-root delegation not found", 403));
+    };
+    if let Some(exp_pk) = expected_publisher_key_id
+        && meta.publisher_key_id != exp_pk
+    {
+        return Err(Reply::error(
+            "Cold-root delegation does not match publisher_key_id",
+            403,
+        ));
+    }
+    if let Some(exp_ep) = expected_key_epoch
+        && meta.key_epoch != exp_ep
+    {
+        return Err(Reply::error(
+            "Cold-root delegation does not match key_epoch",
+            403,
+        ));
+    }
+    resolve_verified_official_delegation_inner(
+        db,
+        pinned_trust_sha384,
+        require_env_pin,
+        Some(delegation_id),
+        &meta.publisher_key_id,
+        meta.key_epoch,
+        now,
+    )
 }
 
 fn hydrate_delegation(row: &DelegationRow, active: bool) -> Value {
@@ -3503,6 +3611,20 @@ fn publish_catalog_ddi_impl(
         }
     };
 
+    // Phase 3 R5 (R4-M4): When publishing an OCI locator with a scoped credential, enforce that
+    // `scope.registry_repos` explicitly permits pushing to the parsed repository (not just the
+    // coarse `registry_push` boolean).
+    if let Some(ref raw_oci) = oci_ref
+        && let Some((_, oci_repo, _)) = split_digest_pinned_oci_ref(raw_oci)
+        && let Some(sc) = caller.scope.as_ref()
+        && !sc.allows_registry(&oci_repo, true)
+    {
+        return Reply::error(
+            "Credential registry_repos scope does not permit publishing this OCI repository",
+            403,
+        );
+    }
+
     // Prevent cross-tenant or private-sysroot volume hijacking.
     if let (Some(t), Some(v)) = (tenant.as_deref(), volume_id.as_deref()) {
         if t != expected_tenant {
@@ -3519,10 +3641,15 @@ fn publish_catalog_ddi_impl(
                 )
                 .is_empty();
             if collides_non_official_sr {
-                return Reply::error(
-                    "official_public volume_id must not alias an existing sysroot volume",
-                    409,
-                );
+                return Reply {
+                    status: 409,
+                    body: json!({
+                        "error": "catalog_backing_volume_aliased",
+                        "message": "official_public volume_id must not alias an existing sysroot volume",
+                    }),
+                    cookie: None,
+                    commit: false,
+                };
             }
             let collides_private_cat = !db
                 .rows::<Value>(
@@ -3532,10 +3659,42 @@ fn publish_catalog_ddi_impl(
                 )
                 .is_empty();
             if collides_private_cat {
-                return Reply::error(
-                    "official_public volume_id conflicts with a private/org catalog entry",
-                    409,
-                );
+                return Reply {
+                    status: 409,
+                    body: json!({
+                        "error": "catalog_backing_volume_aliased",
+                        "message": "official_public volume_id conflicts with a private/org catalog entry",
+                    }),
+                    cookie: None,
+                    commit: false,
+                };
+            }
+            if has_sqlite_table(db, "catalog_official_staging") {
+                #[derive(Deserialize)]
+                struct StagedRootRow {
+                    expected_root_sha384: Option<String>,
+                }
+                let now_ms = now.saturating_mul(1000);
+                if let Some(staged) = db
+                    .rows::<StagedRootRow>(
+                        "SELECT expected_root_sha384 FROM catalog_official_staging \
+                         WHERE tenant = ? AND volume_id = ? AND expires_at_ms > ? LIMIT 1",
+                        vec![text(t), text(v), int(now_ms)],
+                    )
+                    .pop()
+                    && let Some(exp_root) = staged.expected_root_sha384.as_deref()
+                    && !ct_eq_bytes(exp_root.as_bytes(), body.root_digest_sha384.as_bytes())
+                {
+                    return Reply {
+                        status: 409,
+                        body: json!({
+                            "error": "catalog_root_digest_mismatch",
+                            "message": "Catalog root_digest_sha384 does not match staged official_public expected_root_sha384",
+                        }),
+                        cookie: None,
+                        commit: false,
+                    };
+                }
             }
         } else {
             let collides_official_cat = !db
@@ -3546,10 +3705,15 @@ fn publish_catalog_ddi_impl(
                 )
                 .is_empty();
             if collides_official_cat {
-                return Reply::error(
-                    "Private/org volume_id conflicts with an official_public catalog entry",
-                    409,
-                );
+                return Reply {
+                    status: 409,
+                    body: json!({
+                        "error": "catalog_backing_volume_aliased",
+                        "message": "Private/org volume_id conflicts with an official_public catalog entry",
+                    }),
+                    cookie: None,
+                    commit: false,
+                };
             }
         }
     }
@@ -3636,6 +3800,18 @@ fn publish_catalog_ddi_impl(
             int(now),
         ],
     );
+
+    // Phase 3 R5 (R4-H10): Consume any temporary official_public staging authorization once the
+    // immutable `catalog_ddis` row is durably inserted.
+    if scope == CatalogScope::OfficialPublic
+        && let (Some(t), Some(v)) = (tenant.as_deref(), volume_id.as_deref())
+        && has_sqlite_table(db, "catalog_official_staging")
+    {
+        db.run(
+            "DELETE FROM catalog_official_staging WHERE tenant = ? AND volume_id = ?",
+            vec![text(t), text(v)],
+        );
+    }
 
     audit_event(
         db,
@@ -3743,9 +3919,15 @@ async fn storage_verify_catalog_backing(
             }),
         )),
         "encryption_mismatch" => Err(conflict(
-            "catalog_encryption_mode_mismatch",
+            "catalog_backing_encryption_mismatch",
             parsed.message.unwrap_or_else(|| {
                 "Catalog backing encryption mode does not match scope encryption_mode".into()
+            }),
+        )),
+        "graph_limit" => Err(conflict(
+            "catalog_backing_graph_limit_exceeded",
+            parsed.message.unwrap_or_else(|| {
+                "Catalog OCI manifest graph exceeds admission limits".into()
             }),
         )),
         _ => Err(Reply::error(
@@ -4632,6 +4814,8 @@ pub(crate) struct UnpinnedDigestClaim {
     pub digest: String,
     pub expected_root_sha384: String,
     pub allow_public_unencrypted: bool,
+    #[serde(default)]
+    pub already_verified: bool,
 }
 
 #[derive(Deserialize)]
@@ -4645,8 +4829,12 @@ struct DigestClaimBackfillRow {
     oci_pin_verified: u64,
 }
 
-fn to_unpinned_claim(db: &Db, row: &DigestClaimBackfillRow) -> Option<UnpinnedDigestClaim> {
-    if row.oci_pin_verified != 0 {
+fn to_backfill_claim(
+    db: &Db,
+    row: &DigestClaimBackfillRow,
+    include_verified: bool,
+) -> Option<UnpinnedDigestClaim> {
+    if !include_verified && row.oci_pin_verified != 0 {
         return None;
     }
     let (_, repo, digest) = split_digest_pinned_oci_ref(&row.image_ref)?;
@@ -4672,36 +4860,91 @@ fn to_unpinned_claim(db: &Db, row: &DigestClaimBackfillRow) -> Option<UnpinnedDi
         digest,
         expected_root_sha384: expected_root,
         allow_public_unencrypted,
+        already_verified: row.oci_pin_verified != 0,
     })
+}
+
+fn to_unpinned_claim(db: &Db, row: &DigestClaimBackfillRow) -> Option<UnpinnedDigestClaim> {
+    to_backfill_claim(db, row, false)
+}
+
+/// Phase 3 R5 (R4-H3 + R4-H9): List a bounded, cursor-resumable batch of `ready` digest-only OCI
+/// claims in `tenant` ordered by `id ASC`. When `include_verified == true` (used after a `STORAGE`
+/// DO restore/checkpoint rotation), includes `oci_pin_verified = 1` rows so local pins are
+/// reconciled against AUTHORITY without drift.
+pub(crate) fn list_digest_claims_for_backfill_batch(
+    db: &Db,
+    tenant: &str,
+    after_sysroot_id: Option<&str>,
+    limit: usize,
+    include_verified: bool,
+) -> (Vec<UnpinnedDigestClaim>, bool, Option<String>) {
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return (Vec::new(), false, None);
+    };
+    if !has_sqlite_table(db, "sysroots") {
+        return (Vec::new(), false, None);
+    }
+    let cap = limit.clamp(1, 128);
+    let fetch = cap.saturating_add(1);
+    let org_id = os_cloud_iam::tenancy::org_id_for(slug);
+    let cursor = after_sysroot_id.unwrap_or("");
+    let rows = if include_verified {
+        db.rows::<DigestClaimBackfillRow>(
+            "SELECT id, generation, image_ref, catalog_id, expected_root_sha384, oci_pin_verified \
+             FROM sysroots \
+             WHERE org_id = ? AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
+               AND state = 'ready' AND image_ref IS NOT NULL AND id > ? \
+             ORDER BY id ASC LIMIT ?",
+            vec![text(&org_id), text(cursor), int(fetch)],
+        )
+    } else {
+        db.rows::<DigestClaimBackfillRow>(
+            "SELECT id, generation, image_ref, catalog_id, expected_root_sha384, oci_pin_verified \
+             FROM sysroots \
+             WHERE org_id = ? AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
+               AND state = 'ready' AND oci_pin_verified = 0 AND image_ref IS NOT NULL AND id > ? \
+             ORDER BY id ASC LIMIT ?",
+            vec![text(&org_id), text(cursor), int(fetch)],
+        )
+    };
+    let has_more = rows.len() > cap;
+    let slice = if has_more { &rows[..cap] } else { &rows[..] };
+    let next_cursor = if has_more {
+        slice.last().map(|r| r.id.clone())
+    } else {
+        None
+    };
+    let claims = slice
+        .iter()
+        .filter_map(|r| to_backfill_claim(db, r, include_verified))
+        .collect();
+    (claims, has_more, next_cursor)
 }
 
 /// Phase 3 R4 H3: List all `ready` digest-only OCI claims in `tenant` that still need initial
 /// retention pin verification/backfill (`oci_pin_verified = 0`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn list_unpinned_digest_claims_for_tenant(
     db: &Db,
     tenant: &str,
 ) -> Vec<UnpinnedDigestClaim> {
-    let Some(slug) = tenant.strip_prefix("org-") else {
-        return Vec::new();
-    };
-    if !has_sqlite_table(db, "sysroots") {
-        return Vec::new();
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    loop {
+        let (batch, has_more, next) =
+            list_digest_claims_for_backfill_batch(db, tenant, cursor.as_deref(), 128, false);
+        out.extend(batch);
+        if !has_more || next.is_none() {
+            break;
+        }
+        cursor = next;
     }
-    let org_id = os_cloud_iam::tenancy::org_id_for(slug);
-    let rows = db.rows::<DigestClaimBackfillRow>(
-        "SELECT id, generation, image_ref, catalog_id, expected_root_sha384, oci_pin_verified \
-         FROM sysroots \
-         WHERE org_id = ? AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
-           AND state = 'ready' AND oci_pin_verified = 0 AND image_ref IS NOT NULL",
-        vec![text(&org_id)],
-    );
-    rows.iter()
-        .filter_map(|r| to_unpinned_claim(db, r))
-        .collect()
+    out
 }
 
-/// Phase 3 R4 H3: Record that pre-upgrade `ready` digest-only OCI claims have been verified and
-/// pinned inside `tenant`'s `STORAGE` DO.
+/// Phase 3 R4 H3 + R5 (R4-H3): Record that `ready` digest-only OCI claims have been verified and
+/// pinned inside `tenant`'s `STORAGE` DO, clearing any prior `oci_pin_error`.
 pub(crate) fn mark_digest_claims_pinned_for_tenant(
     db: &mut Db,
     tenant: &str,
@@ -4719,7 +4962,7 @@ pub(crate) fn mark_digest_claims_pinned_for_tenant(
             continue;
         }
         db.run(
-            "UPDATE sysroots SET oci_pin_verified = 1 \
+            "UPDATE sysroots SET oci_pin_verified = 1, oci_pin_error = NULL \
              WHERE id = ? AND org_id = ? AND generation = ? \
                AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL AND state = 'ready'",
             vec![text(sr_id), text(&org_id), text(generation)],
@@ -4727,16 +4970,55 @@ pub(crate) fn mark_digest_claims_pinned_for_tenant(
     }
 }
 
-/// Phase 3 R4 H4 + H3: Scoped revocation check for digest-only OCI sysroot claims.
+/// Phase 3 R5 (R4-H3 + R4-H9): Record explicit per-claim unresolved/quarantined state keyed by
+/// `(sysroot_id, generation)` and keep/reset `oci_pin_verified = 0` (including after a `STORAGE`
+/// DO restore where local pins were lost so AUTHORITY never drifts).
+pub(crate) fn mark_digest_claims_unresolved_for_tenant(
+    db: &mut Db,
+    tenant: &str,
+    items: &[(String, String, String)],
+) {
+    let Some(slug) = tenant.strip_prefix("org-") else {
+        return;
+    };
+    if !has_sqlite_table(db, "sysroots") {
+        return;
+    }
+    let org_id = os_cloud_iam::tenancy::org_id_for(slug);
+    for (sr_id, generation, reason) in items {
+        if sr_id.is_empty() || generation.is_empty() {
+            continue;
+        }
+        let clean_reason: String = reason
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(64)
+            .collect();
+        let stored = if clean_reason.is_empty() {
+            "unresolved"
+        } else {
+            clean_reason.as_str()
+        };
+        db.run(
+            "UPDATE sysroots SET oci_pin_verified = 0, oci_pin_error = ? \
+             WHERE id = ? AND org_id = ? AND generation = ? \
+               AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL AND state = 'ready'",
+            vec![text(stored), text(sr_id), text(&org_id), text(generation)],
+        );
+    }
+}
+
+/// Phase 3 R4 H4 + R5 (R4-H4 + R4-H6 + R4-H7): Scoped revocation and pinned-graph membership check
+/// for digest-only OCI sysroot claims.
 ///
-/// - When `scope.sysroot_id` is pinned, evaluates ONLY that specific claim (`id = sysroot_id`).
-/// - When `target_digest` is provided, evaluates ONLY claims matching `(repo, target_digest)`.
-/// - When `target_digest` matched no root claim and `claim_sysroot_ids` is non-empty (e.g. a
-///   child shard manifest, signature referrer, or blob held exclusively by claim pins), requires
-///   at least one still-`ready` holding claim to remain active.
-/// - When neither `scope.sysroot_id`, `target_digest`, nor `claim_sysroot_ids` narrows the check,
-///   returns `(true, [])` so a single revoked claim NEVER disables healthy sibling claims,
-///   ordinary pulls in the same repository, or unrelated repositories in the same credential.
+/// - When `scope.sysroot_id` is pinned, evaluates ONLY that exact `(id, generation, repo)` claim
+///   and fails closed when `claim` is missing/inactive OR when reading a manifest/blob outside its
+///   pinned graph (`require_pinned_membership` enforces membership even if `claim_holders` is empty!).
+/// - For unpinned callers, exact-digest matches succeed when **at least one** matching claim is
+///   active (never vetoing a healthy sibling on the first revoked match), OR when `used_by_unpinned`
+///   confirms the target is reachable from an ordinary unpinned repository index.
+/// - Holder checks verify exact `(repo, sysroot_id, generation)` tuples so authorization never
+///   crosses repository or recreated-sysroot generation boundaries.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_registry_pull_digest_claims_with_backfill(
     db: &Db,
@@ -4744,7 +5026,9 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
     scope: &abi::auth_v2::RemoteScope,
     target_repo: Option<&str>,
     target_digest: Option<&str>,
-    claim_sysroot_ids: &[String],
+    claim_holders: &[crate::storage_do::ClaimPinHolder],
+    require_pinned_membership: bool,
+    used_by_unpinned: bool,
     cred_uid: u32,
     is_node: bool,
     sa_principal: Option<&str>,
@@ -4783,21 +5067,12 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
             )
             .pop()
         else {
-            return (true, Vec::new());
+            // If `sysroot_id` does not resolve to an active digest-only OCI claim in `org_id`,
+            // fail closed on scoped object reads (and grant checks).
+            return (false, Vec::new());
         };
         let Some((_, claim_repo, claim_dig)) = split_digest_pinned_oci_ref(&claim.image_ref) else {
-            let trimmed = claim.image_ref.trim();
-            let no_prefix = trimmed.strip_prefix("oci:").unwrap_or(trimmed).trim();
-            let raw_repo = no_prefix
-                .split_once('@')
-                .map(|(r, _)| r)
-                .or_else(|| no_prefix.rsplit_once(':').map(|(r, _)| r))
-                .unwrap_or(no_prefix);
-            let matches = match target_repo {
-                Some(r) => raw_repo == r,
-                None => !raw_repo.is_empty() && scope.allows_registry(raw_repo, false),
-            };
-            return (!matches, Vec::new());
+            return (false, Vec::new());
         };
         let repo_matches = match target_repo {
             Some(r) => claim_repo == r,
@@ -4806,26 +5081,46 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
         if !repo_matches {
             return (false, Vec::new());
         }
+        if !check_one(&claim.id) {
+            return (false, Vec::new());
+        }
+        let unpinned = to_unpinned_claim(db, &claim);
+        let holder_matches = claim_holders.iter().any(|h| {
+            h.repo == claim_repo && h.sysroot_id == claim.id && h.generation == claim.generation
+        });
         let norm_digest = target_digest
             .map(str::trim)
             .map(|d| d.strip_prefix("sha256:").unwrap_or(d))
             .filter(|d| !d.is_empty());
-        if let Some(req_dig) = norm_digest
-            && !ct_eq_bytes(claim_dig.as_bytes(), req_dig.as_bytes())
-            && !claim_sysroot_ids.iter().any(|id| id == pinned_sr)
-        {
+        if let Some(req_dig) = norm_digest {
+            if ct_eq_bytes(claim_dig.as_bytes(), req_dig.as_bytes()) || holder_matches {
+                if let Some(u) = unpinned {
+                    backfill.push(u);
+                }
+                return (true, backfill);
+            }
+            if let Some(u) = unpinned {
+                // Trigger one-shot on-demand backfill in STORAGE, then re-verify pin membership.
+                backfill.push(u);
+            }
+            return (false, backfill);
+        }
+        if require_pinned_membership {
+            if holder_matches {
+                if let Some(u) = unpinned {
+                    backfill.push(u);
+                }
+                return (true, backfill);
+            }
+            if let Some(u) = unpinned {
+                backfill.push(u);
+            }
+            return (false, backfill);
+        }
+        if !claim_holders.is_empty() && !holder_matches {
             return (false, Vec::new());
         }
-        if norm_digest.is_none()
-            && !claim_sysroot_ids.is_empty()
-            && !claim_sysroot_ids.iter().any(|id| id == pinned_sr)
-        {
-            return (false, Vec::new());
-        }
-        if !check_one(&claim.id) {
-            return (false, Vec::new());
-        }
-        if let Some(u) = to_unpinned_claim(db, &claim) {
+        if let Some(u) = unpinned {
             backfill.push(u);
         }
         return (true, backfill);
@@ -4835,7 +5130,7 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
         .map(str::trim)
         .map(|d| d.strip_prefix("sha256:").unwrap_or(d))
         .filter(|d| !d.is_empty());
-    if norm_digest.is_none() && claim_sysroot_ids.is_empty() {
+    if norm_digest.is_none() && claim_holders.is_empty() {
         return (true, Vec::new());
     }
 
@@ -4848,6 +5143,7 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
             vec![text(org_id)],
         );
         let mut matched_any = false;
+        let mut any_active = false;
         for claim in claims {
             let Some((_, claim_repo, claim_dig)) = split_digest_pinned_oci_ref(&claim.image_ref)
             else {
@@ -4859,35 +5155,51 @@ pub(crate) fn check_registry_pull_digest_claims_with_backfill(
             };
             if repo_matches && ct_eq_bytes(claim_dig.as_bytes(), req_dig.as_bytes()) {
                 matched_any = true;
-                if !check_one(&claim.id) {
-                    return (false, Vec::new());
-                }
-                if let Some(u) = to_unpinned_claim(db, &claim) {
-                    backfill.push(u);
+                if check_one(&claim.id) {
+                    any_active = true;
+                    if let Some(u) = to_unpinned_claim(db, &claim) {
+                        backfill.push(u);
+                    }
                 }
             }
         }
         if matched_any {
-            return (true, backfill);
+            if any_active {
+                return (true, backfill);
+            }
+            return (used_by_unpinned, Vec::new());
         }
     }
 
-    if !claim_sysroot_ids.is_empty() {
+    if !claim_holders.is_empty() {
+        if used_by_unpinned {
+            return (true, Vec::new());
+        }
         let mut saw_ready_holder = false;
         let mut any_holder_active = false;
-        for sr_id in claim_sysroot_ids {
+        for h in claim_holders {
+            if target_repo.is_some_and(|r| h.repo != r) {
+                continue;
+            }
             let Some(claim) = db
                 .rows::<DigestClaimBackfillRow>(
                     "SELECT id, generation, image_ref, catalog_id, expected_root_sha384, oci_pin_verified \
                      FROM sysroots \
-                     WHERE id = ? AND org_id = ? AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
+                     WHERE id = ? AND org_id = ? AND generation = ? \
+                       AND backing = 'oci' AND tenant IS NULL AND volume_id IS NULL \
                        AND state = 'ready' AND image_ref IS NOT NULL LIMIT 1",
-                    vec![text(sr_id), text(org_id)],
+                    vec![text(&h.sysroot_id), text(org_id), text(&h.generation)],
                 )
                 .pop()
             else {
                 continue;
             };
+            let Some((_, claim_repo, _)) = split_digest_pinned_oci_ref(&claim.image_ref) else {
+                continue;
+            };
+            if claim_repo != h.repo {
+                continue;
+            }
             saw_ready_holder = true;
             if check_one(&claim.id) {
                 any_holder_active = true;
@@ -4912,7 +5224,7 @@ pub(crate) fn verify_registry_pull_digest_claims_active(
     scope: &abi::auth_v2::RemoteScope,
     target_repo: Option<&str>,
     target_digest: Option<&str>,
-    claim_sysroot_ids: &[String],
+    claim_holders: &[crate::storage_do::ClaimPinHolder],
     cred_uid: u32,
     is_node: bool,
     sa_principal: Option<&str>,
@@ -4927,7 +5239,9 @@ pub(crate) fn verify_registry_pull_digest_claims_active(
         scope,
         target_repo,
         target_digest,
-        claim_sysroot_ids,
+        claim_holders,
+        false,
+        false,
         cred_uid,
         is_node,
         sa_principal,
@@ -4948,7 +5262,7 @@ pub(crate) fn verify_registry_pull_digest_claims_for_tenant(
     scope: &abi::auth_v2::RemoteScope,
     target_repo: Option<&str>,
     target_digest: Option<&str>,
-    claim_sysroot_ids: &[String],
+    claim_holders: &[crate::storage_do::ClaimPinHolder],
     cred_uid: u32,
     is_node: bool,
     sa_principal: Option<&str>,
@@ -4966,7 +5280,7 @@ pub(crate) fn verify_registry_pull_digest_claims_for_tenant(
         scope,
         target_repo,
         target_digest,
-        claim_sysroot_ids,
+        claim_holders,
         cred_uid,
         is_node,
         sa_principal,
@@ -4986,7 +5300,9 @@ pub(crate) fn check_registry_pull_digest_claims_for_tenant_with_backfill(
     scope: &abi::auth_v2::RemoteScope,
     target_repo: Option<&str>,
     target_digest: Option<&str>,
-    claim_sysroot_ids: &[String],
+    claim_holders: &[crate::storage_do::ClaimPinHolder],
+    require_pinned_membership: bool,
+    used_by_unpinned: bool,
     cred_uid: u32,
     is_node: bool,
     sa_principal: Option<&str>,
@@ -5004,7 +5320,9 @@ pub(crate) fn check_registry_pull_digest_claims_for_tenant_with_backfill(
         scope,
         target_repo,
         target_digest,
-        claim_sysroot_ids,
+        claim_holders,
+        require_pinned_membership,
+        used_by_unpinned,
         cred_uid,
         is_node,
         sa_principal,
@@ -5224,7 +5542,52 @@ pub(crate) fn volume_allows_public_unencrypted(
     };
 
     let Some(cat) = catalog_row else {
-        return false;
+        // Phase 3 R5 (R4-H10): Break the fresh `official_public` volume bootstrap deadlock via
+        // an unexpired, delegation-verified `catalog_official_staging` row (direct non-sysroot
+        // volume in `org-personal-0` only; never aliases any sysroot or private/org catalog row).
+        if sysroot_id.is_some()
+            || tenant != org_tenant_name(&personal_org_slug(0))
+            || vol_id.starts_with("sr_")
+            || !has_sqlite_table(db, "catalog_official_staging")
+        {
+            return false;
+        }
+        if !db
+            .rows::<Value>(
+                "SELECT 1 FROM catalog_ddis \
+                 WHERE tenant = ? AND volume_id = ? AND scope != 'official_public' LIMIT 1",
+                vec![text(tenant), text(vol_id)],
+            )
+            .is_empty()
+        {
+            return false;
+        }
+        #[derive(Deserialize)]
+        struct StagingRow {
+            delegation_id: String,
+        }
+        let now_ms = now.saturating_mul(1000);
+        let Some(staged) = db
+            .rows::<StagingRow>(
+                "SELECT delegation_id FROM catalog_official_staging \
+                 WHERE tenant = ? AND volume_id = ? AND publisher_uid = 0 AND expires_at_ms > ? \
+                 LIMIT 1",
+                vec![text(tenant), text(vol_id), int(now_ms)],
+            )
+            .pop()
+        else {
+            return false;
+        };
+        return resolve_verified_official_delegation_by_id(
+            db,
+            pinned_trust_sha384,
+            pinned_trust_sha384.is_some(),
+            &staged.delegation_id,
+            None,
+            None,
+            now,
+        )
+        .is_ok();
     };
     if cat.scope != CatalogScope::OfficialPublic.as_str()
         || cat.encryption_mode != ENCRYPTION_PUBLIC_UNENCRYPTED
@@ -5247,6 +5610,620 @@ pub(crate) fn volume_allows_public_unencrypted(
         now,
     )
     .is_ok()
+}
+
+/// Phase 3 R5 (R4-H10): Wire request for `POST /api/cloud/catalog/stage-official-volume`.
+const MAX_CATALOG_PREFLIGHT_REQ_BYTES: usize = 16 * 1024;
+const OFFICIAL_STAGING_MIN_TTL_SECS: u64 = 60;
+const OFFICIAL_STAGING_MAX_TTL_SECS: u64 = 3600;
+const OFFICIAL_STAGING_DEFAULT_TTL_SECS: u64 = 900;
+const OFFICIAL_STAGING_MAX_ACTIVE_ROWS: usize = 256;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StageOfficialVolumeReq {
+    pub volume_id: String,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
+    pub publisher_key_id: Option<String>,
+    #[serde(default)]
+    pub key_epoch: Option<u32>,
+    #[serde(default)]
+    pub expected_root_sha384: Option<String>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Phase 3 R5 (R4-H10 + R4-H13): Authorize a bounded-TTL staging row allowing unlocked human
+/// `uid == 0` with an active verified `ColdRootDelegationV4` to write the initial
+/// `PublicUnencrypted` head of a fresh non-sysroot `official_public` catalog volume prior to
+/// immutable `POST /api/cloud/catalog` publication.
+pub(crate) fn stage_official_volume_db(
+    db: &mut Db,
+    caller: &ApiCaller,
+    body: StageOfficialVolumeReq,
+    pinned_trust_sha384: Option<&str>,
+    now: u64,
+) -> Reply {
+    if caller.uid != 0
+        || caller.sa_principal.is_some()
+        || caller.machine_credential()
+        || is_guest_id(caller.uid)
+        || crate::tenancy::break_glass_disabled(db)
+        || !db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
+    {
+        return Reply::error(
+            "Only unlocked human root (uid 0) may stage official_public volumes",
+            403,
+        );
+    }
+    if caller.forced_ro() || caller.has_narrow_resource_pin() {
+        return Reply::error(
+            "Credential scope does not permit staging official_public volumes",
+            403,
+        );
+    }
+    if caller.pinned_org().is_some() {
+        return Reply::error("Permission denied", 403);
+    }
+    if !abi::auth_v2::valid_id(&body.volume_id) || body.volume_id.is_empty() {
+        return Reply::error("Invalid volume_id", 400);
+    }
+    if let Some(sc) = caller.scope.as_ref()
+        && ((!sc.registry_push && !sc.volumes)
+            || sc.volumes_ro
+            || sc.is_volume_read_only(&body.volume_id))
+    {
+        return Reply::error(
+            "Credential lacks writable publish scope for staging official_public volume",
+            403,
+        );
+    }
+    let expected_tenant = org_tenant_name(&personal_org_slug(0));
+    if let Some(ref asked_t) = body.tenant
+        && asked_t != &expected_tenant
+    {
+        return Reply::error(
+            "official_public staging tenant must be org-personal-0",
+            403,
+        );
+    }
+    if let Some(ref exp_root) = body.expected_root_sha384
+        && (!is_lower_hex_96(exp_root) || exp_root.bytes().all(|b| b == b'0'))
+    {
+        return Reply::error(
+            "expected_root_sha384 must be a non-zero lowercase 96-hex SHA-384 digest",
+            400,
+        );
+    }
+    let ttl_secs = body.ttl_secs.unwrap_or(OFFICIAL_STAGING_DEFAULT_TTL_SECS);
+    if !(OFFICIAL_STAGING_MIN_TTL_SECS..=OFFICIAL_STAGING_MAX_TTL_SECS).contains(&ttl_secs) {
+        return Reply::error("ttl_secs must be between 60 and 3600", 400);
+    }
+    let conflict_aliased = |msg: &str| Reply {
+        status: 409,
+        body: json!({
+            "error": "catalog_backing_volume_aliased",
+            "message": msg,
+        }),
+        cookie: None,
+        commit: false,
+    };
+    if body.volume_id.starts_with("sr_") {
+        return conflict_aliased(
+            "official_public volume_id must not use the reserved sysroot 'sr_' prefix",
+        );
+    }
+    if !db
+        .rows::<Value>(
+            "SELECT 1 FROM sysroots WHERE tenant = ? AND volume_id = ? LIMIT 1",
+            vec![text(&expected_tenant), text(&body.volume_id)],
+        )
+        .is_empty()
+    {
+        return conflict_aliased(
+            "official_public volume_id must not alias an existing sysroot volume",
+        );
+    }
+    if !db
+        .rows::<Value>(
+            "SELECT 1 FROM catalog_ddis \
+             WHERE tenant = ? AND volume_id = ? AND scope != 'official_public' LIMIT 1",
+            vec![text(&expected_tenant), text(&body.volume_id)],
+        )
+        .is_empty()
+    {
+        return conflict_aliased(
+            "official_public volume_id conflicts with a private/org catalog entry",
+        );
+    }
+    let del_row = match (
+        body.delegation_id.as_deref(),
+        body.publisher_key_id.as_deref(),
+        body.key_epoch,
+    ) {
+        (Some(did), pk_opt, ep_opt) => {
+            match resolve_verified_official_delegation_by_id(
+                db,
+                pinned_trust_sha384,
+                true,
+                did,
+                pk_opt,
+                ep_opt,
+                now,
+            ) {
+                Ok((row, _, _)) => row,
+                Err(r) => return r,
+            }
+        }
+        (None, Some(pk_id), Some(epoch)) => {
+            match resolve_verified_official_delegation(
+                db,
+                pinned_trust_sha384,
+                None,
+                pk_id,
+                epoch,
+                now,
+            ) {
+                Ok((row, _, _)) => row,
+                Err(r) => return r,
+            }
+        }
+        _ => {
+            return Reply::error(
+                "Specify delegation_id or both publisher_key_id and key_epoch",
+                400,
+            );
+        }
+    };
+    let expires_at_secs = now.saturating_add(ttl_secs).min(del_row.expires_at);
+    if expires_at_secs <= now {
+        return Reply::error("Cold-root delegation is expired", 403);
+    }
+    let now_ms = now.saturating_mul(1000);
+    let expires_at_ms = expires_at_secs.saturating_mul(1000);
+    db.run(
+        "DELETE FROM catalog_official_staging WHERE expires_at_ms <= ?",
+        vec![int(now_ms)],
+    );
+    let already_exists = !db
+        .rows::<Value>(
+            "SELECT 1 FROM catalog_official_staging WHERE tenant = ? AND volume_id = ? LIMIT 1",
+            vec![text(&expected_tenant), text(&body.volume_id)],
+        )
+        .is_empty();
+    if !already_exists {
+        #[derive(Deserialize)]
+        struct CountRow {
+            n: i64,
+        }
+        let active_count = db
+            .rows::<CountRow>("SELECT COUNT(*) n FROM catalog_official_staging", vec![])
+            .pop()
+            .map_or(0, |r| r.n as usize);
+        if active_count >= OFFICIAL_STAGING_MAX_ACTIVE_ROWS {
+            return Reply::error("Too many active official_public volume staging grants", 429);
+        }
+    }
+    db.run(
+        "INSERT INTO catalog_official_staging(\
+            tenant, volume_id, publisher_uid, delegation_id, expected_root_sha384, \
+            created_at_ms, expires_at_ms\
+         ) VALUES(?, ?, 0, ?, ?, ?, ?) \
+         ON CONFLICT(tenant, volume_id) DO UPDATE SET \
+            publisher_uid = 0, \
+            delegation_id = excluded.delegation_id, \
+            expected_root_sha384 = excluded.expected_root_sha384, \
+            created_at_ms = excluded.created_at_ms, \
+            expires_at_ms = excluded.expires_at_ms",
+        vec![
+            text(&expected_tenant),
+            text(&body.volume_id),
+            text(&del_row.delegation_id),
+            body.expected_root_sha384.as_deref().into(),
+            int(now_ms),
+            int(expires_at_ms),
+        ],
+    );
+    audit_event(
+        db,
+        OFFICIAL_PUBLISHER_ORG_ID,
+        caller,
+        "catalog.official_volume.stage",
+        &body.volume_id,
+        "allow",
+        &format!(
+            "delegation={} expires_at_ms={expires_at_ms}",
+            del_row.delegation_id
+        ),
+    );
+    Reply::ok(json!({
+        "ok": true,
+        "tenant": expected_tenant,
+        "volume_id": body.volume_id,
+        "delegation_id": del_row.delegation_id,
+        "expected_root_sha384": body.expected_root_sha384,
+        "expires_at_ms": expires_at_ms,
+    }))
+}
+
+/// Phase 3 R5 (R4-H10 + R4-H13): Wire request for read-only preflight
+/// `POST /api/cloud/catalog/verify-backing`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VerifyCatalogBackingReq {
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub org_id: Option<String>,
+    #[serde(default)]
+    pub org: Option<String>,
+    #[serde(default)]
+    pub tenant: Option<String>,
+    #[serde(default)]
+    pub volume_id: Option<String>,
+    #[serde(default)]
+    pub oci_ref: Option<String>,
+    pub expected_root_sha384: String,
+    #[serde(default)]
+    pub zk_encrypted: Option<bool>,
+}
+
+fn parse_scope_str(raw: &str) -> Option<CatalogScope> {
+    match raw {
+        "official_public" => Some(CatalogScope::OfficialPublic),
+        "private" => Some(CatalogScope::Private),
+        "org" => Some(CatalogScope::Org),
+        _ => None,
+    }
+}
+
+/// Authorize caller and normalize a read-only `POST /api/cloud/catalog/verify-backing` preflight
+/// request into a `CatalogVerifyBackingRequest` for `STORAGE` DO.
+pub(crate) fn prepare_verify_backing_preflight_db(
+    db: &Db,
+    caller: &ApiCaller,
+    body: VerifyCatalogBackingReq,
+) -> std::result::Result<(crate::storage_do::CatalogVerifyBackingRequest, &'static str, bool), Reply>
+{
+    if is_guest_id(caller.uid)
+        || caller.machine_credential()
+        || caller.forced_ro()
+        || caller.has_narrow_resource_pin()
+    {
+        return Err(Reply::error(
+            "Credential scope does not permit catalog backing verification",
+            403,
+        ));
+    }
+    let scope_str = match (body.visibility.as_deref(), body.scope.as_deref()) {
+        (Some(v), Some(s)) if v != s => {
+            return Err(Reply::error("visibility and scope fields disagree", 400));
+        }
+        (Some(v), _) => v,
+        (None, Some(s)) => s,
+        (None, None) => {
+            return Err(Reply::error("Specify visibility or scope", 400));
+        }
+    };
+    let Some(scope) = parse_scope_str(scope_str) else {
+        return Err(Reply::error(
+            "Invalid visibility/scope (expected private, org, or official_public)",
+            400,
+        ));
+    };
+    if !is_lower_hex_96(&body.expected_root_sha384)
+        || body.expected_root_sha384.bytes().all(|b| b == b'0')
+    {
+        return Err(Reply::error(
+            "expected_root_sha384 must be a non-zero lowercase 96-hex SHA-384 digest",
+            400,
+        ));
+    }
+    let volume_id = match body.volume_id {
+        Some(v) => {
+            if v.is_empty() || !abi::auth_v2::valid_id(&v) {
+                return Err(Reply::error("Invalid volume_id", 400));
+            }
+            Some(v)
+        }
+        None => None,
+    };
+    let (oci_repo, oci_digest) = match body.oci_ref.as_deref() {
+        Some(raw) => {
+            let Some((_, repo, dig)) = split_digest_pinned_oci_ref(raw) else {
+                return Err(Reply::error(
+                    "oci_ref must be a canonical digest-pinned <repo>@sha256:<64hex> reference",
+                    400,
+                ));
+            };
+            (Some(repo), Some(dig))
+        }
+        None => (None, None),
+    };
+    if volume_id.is_none() && oci_repo.is_none() {
+        return Err(Reply::error(
+            "Specify at least one of volume_id or oci_ref",
+            400,
+        ));
+    }
+    let allow_public_unencrypted = scope == CatalogScope::OfficialPublic;
+    let want_zk = !allow_public_unencrypted;
+    let enc_mode = if allow_public_unencrypted {
+        ENCRYPTION_PUBLIC_UNENCRYPTED
+    } else {
+        "encrypted"
+    };
+    let expected_tenant = match scope {
+        CatalogScope::OfficialPublic => {
+            if caller.uid != 0
+                || caller.sa_principal.is_some()
+                || crate::tenancy::break_glass_disabled(db)
+                || !db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
+            {
+                return Err(Reply::error(
+                    "Only unlocked human root (uid 0) may verify official_public backing",
+                    403,
+                ));
+            }
+            if caller.pinned_org().is_some() {
+                return Err(Reply::error("Permission denied", 403));
+            }
+            if let Some(sc) = caller.scope.as_ref()
+                && !sc.registry_push
+                && !(oci_repo.is_none() && sc.volumes)
+            {
+                return Err(Reply::error(
+                    "Credential lacks publish scope for official_public backing verification",
+                    403,
+                ));
+            }
+            let p_slug = personal_org_slug(0);
+            let p_tenant = org_tenant_name(&p_slug);
+            if body.org.as_deref().is_some_and(|s| s != p_slug)
+                || body
+                    .org_id
+                    .as_deref()
+                    .is_some_and(|id| id != OFFICIAL_PUBLISHER_ORG_ID)
+                || body.tenant.as_deref().is_some_and(|t| t != p_tenant)
+            {
+                return Err(Reply::error(
+                    "official_public backing tenant must be org-personal-0",
+                    403,
+                ));
+            }
+            p_tenant
+        }
+        CatalogScope::Private => {
+            if caller.sa_principal.is_some() {
+                return Err(Reply::error(
+                    "Service accounts cannot publish to a human personal workspace",
+                    403,
+                ));
+            }
+            let p_slug = personal_org_slug(caller.uid);
+            let p_org_id = personal_org_id(caller.uid);
+            let p_tenant = org_tenant_name(&p_slug);
+            if body.org.as_deref().is_some_and(|s| s != p_slug)
+                || body.org_id.as_deref().is_some_and(|id| id != p_org_id)
+                || body.tenant.as_deref().is_some_and(|t| t != p_tenant)
+            {
+                return Err(Reply::error(
+                    "Private backing must belong to caller's own personal workspace",
+                    403,
+                ));
+            }
+            let Some(org_view) = get_org_view_by_id(db, &p_org_id) else {
+                return Err(Reply::error("Personal workspace not found", 404));
+            };
+            if !org_view.is_personal || org_view.owner_uid != Some(caller.uid) {
+                return Err(Reply::error("Permission denied", 403));
+            }
+            if is_org_deleting(db, &p_org_id) {
+                return Err(Reply::error("Personal workspace is being deleted", 409));
+            }
+            if !caller.allows_org(db, &p_org_id) {
+                return Err(Reply::error("Permission denied", 403));
+            }
+            if let Some(sc) = caller.scope.as_ref()
+                && !sc.registry_push
+            {
+                return Err(Reply::error(
+                    "Credential lacks registry.push scope for catalog publishing",
+                    403,
+                ));
+            }
+            p_tenant
+        }
+        CatalogScope::Org => {
+            let from_org = body.org.as_deref();
+            let from_org_id = match body.org_id.as_deref() {
+                Some(raw) => Some(raw.strip_prefix("org:").ok_or_else(|| {
+                    Reply::error("org_id must use canonical 'org:<slug>' format", 400)
+                })?),
+                None => None,
+            };
+            let from_tenant = match body.tenant.as_deref() {
+                Some(raw) => Some(raw.strip_prefix("org-").ok_or_else(|| {
+                    Reply::error("tenant must use canonical 'org-<slug>' format", 400)
+                })?),
+                None => None,
+            };
+            let mut resolved_slug: Option<&str> = None;
+            for cand in [from_org, from_org_id, from_tenant].into_iter().flatten() {
+                if let Some(prev) = resolved_slug
+                    && prev != cand
+                {
+                    return Err(Reply::error(
+                        "org, org_id, and tenant fields disagree",
+                        400,
+                    ));
+                }
+                resolved_slug = Some(cand);
+            }
+            let Some(slug) = resolved_slug else {
+                return Err(Reply::error(
+                    "Specify org, org_id, or tenant for org visibility",
+                    400,
+                ));
+            };
+            if !valid_slug(slug) {
+                return Err(Reply::error("Invalid organization slug", 400));
+            }
+            let Some(org_view) = get_org_view_by_slug(db, slug) else {
+                return Err(Reply::error("Organization not found", 404));
+            };
+            if org_view.is_personal {
+                return Err(Reply::error(
+                    "Use scope 'private' for a personal workspace",
+                    400,
+                ));
+            }
+            if is_org_deleting(db, &org_view.org.id) {
+                return Err(Reply::error("Organization is being deleted", 409));
+            }
+            require_org_publish_iam(db, caller, &org_view.org.id, &org_view.org.slug)?;
+            org_tenant_name(&org_view.org.slug)
+        }
+    };
+    if let Some(ref repo) = oci_repo
+        && let Some(sc) = caller.scope.as_ref()
+        && !sc.allows_registry(repo, true)
+    {
+        return Err(Reply::error(
+            "Credential registry_repos scope does not permit publishing this OCI repository",
+            403,
+        ));
+    }
+    if let Some(zk) = body.zk_encrypted
+        && zk != want_zk
+    {
+        return Err(Reply {
+            status: 409,
+            body: json!({
+                "error": "catalog_backing_encryption_mismatch",
+                "message": format!(
+                    "Requested zk_encrypted={zk} conflicts with scope '{}' (requires {enc_mode})",
+                    scope.as_str()
+                ),
+            }),
+            cookie: None,
+            commit: false,
+        });
+    }
+    if let Some(ref v) = volume_id {
+        let conflict_aliased = |msg: &str| Reply {
+            status: 409,
+            body: json!({
+                "error": "catalog_backing_volume_aliased",
+                "message": msg,
+            }),
+            cookie: None,
+            commit: false,
+        };
+        if scope == CatalogScope::OfficialPublic {
+            if v.starts_with("sr_") {
+                return Err(conflict_aliased(
+                    "official_public volume_id must not use the reserved sysroot 'sr_' prefix",
+                ));
+            }
+            if !db
+                .rows::<Value>(
+                    "SELECT 1 FROM sysroots WHERE tenant = ? AND volume_id = ? LIMIT 1",
+                    vec![text(&expected_tenant), text(v)],
+                )
+                .is_empty()
+            {
+                return Err(conflict_aliased(
+                    "official_public volume_id must not alias an existing sysroot volume",
+                ));
+            }
+            if !db
+                .rows::<Value>(
+                    "SELECT 1 FROM catalog_ddis \
+                     WHERE tenant = ? AND volume_id = ? AND scope != 'official_public' LIMIT 1",
+                    vec![text(&expected_tenant), text(v)],
+                )
+                .is_empty()
+            {
+                return Err(conflict_aliased(
+                    "official_public volume_id conflicts with a private/org catalog entry",
+                ));
+            }
+        } else if !db
+            .rows::<Value>(
+                "SELECT 1 FROM catalog_ddis \
+                 WHERE tenant = ? AND volume_id = ? AND scope = 'official_public' LIMIT 1",
+                vec![text(&expected_tenant), text(v)],
+            )
+            .is_empty()
+        {
+            return Err(conflict_aliased(
+                "Private/org volume_id conflicts with an official_public catalog entry",
+            ));
+        }
+    }
+    Ok((
+        crate::storage_do::CatalogVerifyBackingRequest {
+            tenant: expected_tenant,
+            volume_id,
+            repo: oci_repo,
+            digest: oci_digest,
+            expected_root_sha384: body.expected_root_sha384,
+            allow_public_unencrypted,
+        },
+        enc_mode,
+        want_zk,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn verify_backing_preflight_http(
+    env: &Env,
+    state: &State,
+    body: VerifyCatalogBackingReq,
+    proc_token: Option<String>,
+    instance_id: Option<String>,
+    key: Option<String>,
+    guest: Option<String>,
+    expected_uid: Option<u32>,
+) -> Result<Reply> {
+    let prep = crate::db::transact(state, move |db| {
+        let res = match resolve_api_caller_checked(
+            db,
+            proc_token.as_deref(),
+            instance_id.as_deref(),
+            key.as_deref(),
+            guest.as_deref(),
+            expected_uid,
+        ) {
+            Ok(Some(c)) => prepare_verify_backing_preflight_db(db, &c, body),
+            Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+            Err(r) => Err(r),
+        };
+        (res, false)
+    })?;
+    let (check_req, enc_mode, zk_encrypted) = match prep {
+        Ok(v) => v,
+        Err(reply) => return Ok(reply),
+    };
+    let tenant = check_req.tenant.clone();
+    let root_digest = check_req.expected_root_sha384.clone();
+    if let Err(reply) = storage_verify_catalog_backing(env, check_req).await {
+        return Ok(reply);
+    }
+    Ok(Reply::ok(json!({
+        "ok": true,
+        "tenant": tenant,
+        "root_digest": root_digest,
+        "encryption_mode": enc_mode,
+        "zk_encrypted": zk_encrypted,
+    })))
 }
 
 // ---------------------------------------------------------------------------
@@ -5542,6 +6519,138 @@ pub(crate) async fn handle_top_route(
             Ok(Some(reply))
         }
         (_, ["catalog"]) => Ok(Some(Reply::error("Method not allowed", 405))),
+
+        // POST /api/cloud/catalog/stage-official-volume (Phase 3 R5 R4-H10)
+        (Method::Post, ["catalog", "stage-official-volume"]) => {
+            let pin = pinned_trust_sha384_from_env(env);
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => {
+                        if c.uid != 0
+                            || c.sa_principal.is_some()
+                            || c.machine_credential()
+                            || is_guest_id(c.uid)
+                            || c.forced_ro()
+                            || c.has_narrow_resource_pin()
+                            || crate::tenancy::break_glass_disabled(db)
+                            || !db.user_by_id(0).is_some_and(|(_, u)| !u.locked)
+                        {
+                            Err(Reply::error(
+                                "Only unlocked human root (uid 0) may stage official_public volumes",
+                                403,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_CATALOG_PREFLIGHT_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = os_image::parse::<StageOfficialVolumeReq>(&raw) else {
+                return Ok(Some(Reply::error(
+                    "Invalid stage-official-volume request",
+                    400,
+                )));
+            };
+            let reply = api::run(state, move |db| {
+                let caller = match resolve_api_caller_checked(
+                    db,
+                    proc_token.as_deref(),
+                    instance_id.as_deref(),
+                    key.as_deref(),
+                    guest.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => c,
+                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
+                    Err(r) => return r,
+                };
+                stage_official_volume_db(db, &caller, body, pin.as_deref(), auth::now())
+            })?;
+            Ok(Some(reply))
+        }
+        (_, ["catalog", "stage-official-volume"]) => {
+            Ok(Some(Reply::error("Method not allowed", 405)))
+        }
+
+        // POST /api/cloud/catalog/verify-backing (Phase 3 R5 R4-H10 + R4-H13)
+        (Method::Post, ["catalog", "verify-backing"]) => {
+            let pt_pre = proc_token.clone();
+            let iid_pre = instance_id.clone();
+            let key_pre = key.clone();
+            let guest_pre = guest.clone();
+            let auth_check = crate::db::transact(state, move |db| {
+                let res = match resolve_api_caller_checked(
+                    db,
+                    pt_pre.as_deref(),
+                    iid_pre.as_deref(),
+                    key_pre.as_deref(),
+                    guest_pre.as_deref(),
+                    expected_uid,
+                ) {
+                    Ok(Some(c)) => {
+                        if is_guest_id(c.uid)
+                            || c.machine_credential()
+                            || c.forced_ro()
+                            || c.has_narrow_resource_pin()
+                        {
+                            Err(Reply::error(
+                                "Credential scope does not permit catalog backing verification",
+                                403,
+                            ))
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    Ok(None) => Err(Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => Err(r),
+                };
+                (res, false)
+            })?;
+            if let Err(reply) = auth_check {
+                return Ok(Some(reply));
+            }
+            let raw = match read_bounded_body_bytes(req, MAX_CATALOG_PREFLIGHT_REQ_BYTES).await? {
+                Ok(b) => b,
+                Err(r) => return Ok(Some(r)),
+            };
+            let Ok(body) = os_image::parse::<VerifyCatalogBackingReq>(&raw) else {
+                return Ok(Some(Reply::error("Invalid verify-backing request", 400)));
+            };
+            let reply = verify_backing_preflight_http(
+                env,
+                state,
+                body,
+                proc_token,
+                instance_id,
+                key,
+                guest,
+                expected_uid,
+            )
+            .await?;
+            Ok(Some(reply))
+        }
+        (_, ["catalog", "verify-backing"]) => Ok(Some(Reply::error("Method not allowed", 405))),
 
         // GET / DELETE /api/cloud/catalog/:id
         (Method::Get, ["catalog", catalog_id]) => {
@@ -9683,6 +10792,8 @@ mod tests {
             Some("official/base"),
             Some(&dig2),
             &[],
+            false,
+            false,
             alice.uid,
             false,
             None,
@@ -9747,13 +10858,39 @@ mod tests {
             NOW,
         ));
         // Exclusive shard/blob held only by revoked v1 is denied; shared blob with active v2 allowed.
+        let v1_gen = db
+            .rows::<serde_json::Value>(
+                "SELECT generation FROM sysroots WHERE id = 'sr:acme:default:v1'",
+                vec![],
+            )[0]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let v2_gen = db
+            .rows::<serde_json::Value>(
+                "SELECT generation FROM sysroots WHERE id = 'sr:acme:default:v2'",
+                vec![],
+            )[0]["generation"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let h_v1 = crate::storage_do::ClaimPinHolder {
+            repo: "official/base".into(),
+            sysroot_id: "sr:acme:default:v1".into(),
+            generation: v1_gen,
+        };
+        let h_v2 = crate::storage_do::ClaimPinHolder {
+            repo: "official/base".into(),
+            sysroot_id: "sr:acme:default:v2".into(),
+            generation: v2_gen,
+        };
         assert!(!verify_registry_pull_digest_claims_for_tenant(
             &db,
             "org-acme",
             &wild,
             Some("official/base"),
             None,
-            &["sr:acme:default:v1".into()],
+            std::slice::from_ref(&h_v1),
             alice.uid,
             false,
             None,
@@ -9767,7 +10904,7 @@ mod tests {
             &wild,
             Some("official/base"),
             None,
-            &["sr:acme:default:v1".into(), "sr:acme:default:v2".into()],
+            &[h_v1, h_v2],
             alice.uid,
             false,
             None,
@@ -10076,5 +11213,664 @@ mod tests {
         assert_eq!(floor.max_min_delegation_revocation_seq, 5);
         assert!(floor.revoked_keys_json.contains(&revoked_dummy_kid));
         assert!(floor.revoked_delegations_json.contains("del-revoked-dummy"));
+    }
+
+    #[test]
+    fn r5_h2_h3_h4_h6_h7_h9_h10_m4_closure_suite() {
+        let fx = fixtures();
+        let (mut db, root, alice, _bob) = setup_db();
+
+        // 1. R4-H2: Trust without release keys fails closed with 409 `catalog_signature_referrer_required`.
+        assert_eq!(
+            register_delegation_db(
+                &mut db,
+                &root,
+                RegisterDelegationReq {
+                    rotations: Vec::new(),
+                    trust_json: Some(fx.trust_json.clone()),
+                    delegation_json: Some(fx.valid_del_json.clone()),
+                    delegation: None,
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            201
+        );
+        let no_rel_err = active_release_trust_json_for_verify(&db, Some(&fx.trust_sha384), true)
+            .unwrap_err();
+        assert_eq!(no_rel_err.status, 409);
+        assert_eq!(
+            no_rel_err.body["error"],
+            json!("catalog_signature_referrer_required")
+        );
+
+        // Register a trust bundle carrying dedicated non-revoked release ML-DSA-87 + SLH-DSA keys.
+        let release_key = KeyFixture::from_tag(0x91);
+        let mut trust_with_rel = parse_trust_bundle_wire(&fx.trust_json).unwrap();
+        trust_with_rel.release_keys.insert(
+            release_key.dsa_kid.clone(),
+            TrustKeyEntryWire {
+                alg: ALG_ML_DSA_87.to_owned(),
+                public_key: release_key.dsa_pk_b64.clone(),
+            },
+        );
+        trust_with_rel.release_slh_keys.insert(
+            release_key.slh_kid.clone(),
+            TrustKeyEntryWire {
+                alg: ALG_SLH_DSA_SHA2_256S.to_owned(),
+                public_key: release_key.slh_pk_b64.clone(),
+            },
+        );
+        let rel_trust_json = serde_json::to_string(&trust_with_rel).unwrap();
+        let rel_trust_sha = sha384_hex(rel_trust_json.as_bytes());
+        let (mut rel_db, rel_root, _, _) = setup_db();
+        let rel_reg = register_delegation_db(
+            &mut rel_db,
+            &rel_root,
+            RegisterDelegationReq {
+                rotations: Vec::new(),
+                trust_json: Some(rel_trust_json),
+                delegation_json: Some(fx.valid_del_json.clone()),
+                delegation: None,
+            },
+            Some(&rel_trust_sha),
+            NOW,
+        );
+        assert_eq!(rel_reg.status, 201, "{:?}", rel_reg.body);
+        let exported = active_release_trust_json_for_verify(&rel_db, Some(&rel_trust_sha), true)
+            .expect("release trust exported");
+        let parsed_trust = os_image::Trust::parse(exported.as_bytes()).expect("valid os_image::Trust");
+        let top_bytes = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}"#;
+        let top_hex = cowtree::oci_sha256(top_bytes).to_hex();
+        let make_ref_and_sig = |signer: &KeyFixture, payload: &[u8], subj_hex: &str, at: &str| {
+            let (ml_sig, slh_sig) =
+                signer.sign_dual(os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4, payload);
+            let dual = DualSignatureV4 {
+                version: SCHEMA_VERSION_V4,
+                domain: os_image::SIGNING_DOMAIN_OCI_ARTIFACT_V4.to_owned(),
+                mldsa: DetachedSigV4 {
+                    format: DETACHED_FORMAT.to_owned(),
+                    version: SCHEMA_VERSION_V4,
+                    alg: ALG_ML_DSA_87.to_owned(),
+                    key: signer.dsa_kid.clone(),
+                    signature: ml_sig,
+                },
+                slh: DetachedSigV4 {
+                    format: DETACHED_FORMAT.to_owned(),
+                    version: SCHEMA_VERSION_V4,
+                    alg: ALG_SLH_DSA_SHA2_256S.to_owned(),
+                    key: signer.slh_kid.clone(),
+                    signature: slh_sig,
+                },
+            };
+            let sig_bytes = serde_json::to_vec(&dual).unwrap();
+            let sig_hex = cowtree::oci_sha256(&sig_bytes).to_hex();
+            let ref_manifest = os_oci::OciImageManifest {
+                schema_version: 2,
+                media_type: Some(os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into()),
+                artifact_type: Some(at.to_owned()),
+                config: os_oci::OciDescriptor {
+                    media_type: "application/vnd.oci.empty.v1+json".into(),
+                    digest: format!("sha256:{}", cowtree::oci_sha256(b"{}").to_hex()),
+                    size: 2,
+                    urls: None,
+                    annotations: None,
+                    data: None,
+                    artifact_type: None,
+                    platform: None,
+                },
+                layers: vec![os_oci::OciDescriptor {
+                    media_type: os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4.into(),
+                    digest: format!("sha256:{sig_hex}"),
+                    size: sig_bytes.len() as u64,
+                    urls: None,
+                    annotations: None,
+                    data: None,
+                    artifact_type: None,
+                    platform: None,
+                }],
+                subject: Some(os_oci::OciDescriptor {
+                    media_type: os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into(),
+                    digest: format!("sha256:{subj_hex}"),
+                    size: top_bytes.len() as u64,
+                    urls: None,
+                    annotations: None,
+                    data: None,
+                    artifact_type: None,
+                    platform: None,
+                }),
+                annotations: None,
+            };
+            let ref_bytes = serde_json::to_vec(&ref_manifest).unwrap();
+            let ref_hex = cowtree::oci_sha256(&ref_bytes).to_hex();
+            (ref_hex, ref_bytes, sig_hex, sig_bytes)
+        };
+        let (good_rh, good_rb, good_sh, good_sb) = make_ref_and_sig(
+            &release_key,
+            top_bytes,
+            &top_hex,
+            os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4,
+        );
+        let good_blobs: std::collections::HashSet<String> = [good_sh.clone()].into();
+        let verified = crate::storage_do::verify_oci_release_signature_referrer_bytes(
+            &parsed_trust,
+            &top_hex,
+            top_bytes,
+            &good_rh,
+            &good_rb,
+            &good_blobs,
+            |h| Ok((h == good_sh).then(|| good_sb.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            verified,
+            Some((good_sh.clone(), release_key.dsa_kid.clone(), release_key.slh_kid.clone()))
+        );
+        // Tampered manifest bytes rejected.
+        assert!(
+            crate::storage_do::verify_oci_release_signature_referrer_bytes(
+                &parsed_trust,
+                &top_hex,
+                b"tampered",
+                &good_rh,
+                &good_rb,
+                &good_blobs,
+                |h| Ok((h == good_sh).then(|| good_sb.clone())),
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Unsealed signature blob not in `allowed_blobs` rejected.
+        assert!(
+            crate::storage_do::verify_oci_release_signature_referrer_bytes(
+                &parsed_trust,
+                &top_hex,
+                top_bytes,
+                &good_rh,
+                &good_rb,
+                &std::collections::HashSet::new(),
+                |_| Ok(Some(good_sb.clone())),
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Wrong subject digest rejected.
+        let (ws_rh, ws_rb, ws_sh, ws_sb) = make_ref_and_sig(
+            &release_key,
+            top_bytes,
+            &"00".repeat(32),
+            os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4,
+        );
+        assert!(
+            crate::storage_do::verify_oci_release_signature_referrer_bytes(
+                &parsed_trust,
+                &top_hex,
+                top_bytes,
+                &ws_rh,
+                &ws_rb,
+                &[ws_sh.clone()].into(),
+                |_| Ok(Some(ws_sb.clone())),
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Catalog-only delegation key MUST NOT verify `os.oci.artifact.v4` referrers.
+        let (del_rh, del_rb, del_sh, del_sb) = make_ref_and_sig(
+            &fx.official_delegate,
+            top_bytes,
+            &top_hex,
+            os_oci::OS_SIGNATURE_ARTIFACT_TYPE_V4,
+        );
+        assert!(
+            crate::storage_do::verify_oci_release_signature_referrer_bytes(
+                &parsed_trust,
+                &top_hex,
+                top_bytes,
+                &del_rh,
+                &del_rb,
+                &[del_sh.clone()].into(),
+                |_| Ok(Some(del_sb.clone())),
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(release_signer_pair_active_in_trust(
+            &rel_db,
+            Some(&rel_trust_sha),
+            true,
+            &release_key.dsa_kid,
+            &release_key.slh_kid,
+        ));
+        // Revoking the release key rejects both post-await active check and referrer verify.
+        rel_db.run(
+            "UPDATE cold_root_trust_floor SET revoked_keys_json = ? WHERE id = 1",
+            vec![text(&serde_json::to_string(&vec![&release_key.dsa_kid]).unwrap())],
+        );
+        assert!(!release_signer_pair_active_in_trust(
+            &rel_db,
+            Some(&rel_trust_sha),
+            true,
+            &release_key.dsa_kid,
+            &release_key.slh_kid,
+        ));
+
+        // 2. R4-H4 + R4-H6 + R4-H7: Shared digest sibling isolation, claim-scoped blob check,
+        // and cross-repo / cross-generation holder isolation.
+        let shared_dig = "55".repeat(32);
+        let shared_ref = format!("official/shared@sha256:{shared_dig}");
+        let other_repo_ref = format!("official/other@sha256:{}", "66".repeat(32));
+        for (ver, r) in [("1.0.0", &shared_ref), ("1.1.0", &shared_ref), ("2.0.0", &other_repo_ref)] {
+            let req = sign_catalog_req(
+                &fx.official_delegate,
+                "root",
+                "official_public",
+                DdiKind::Rootfs,
+                "shared-img",
+                ver,
+                "pk:official:release",
+                1,
+                ROOT_DIGEST_A,
+                ENCRYPTION_PUBLIC_UNENCRYPTED,
+                None,
+                None,
+                Some(r),
+                Some("del-official-2026-01"),
+            );
+            assert_eq!(
+                publish_catalog_ddi_db(&mut db, &root, None, req, Some(&fx.trust_sha384), NOW).status,
+                201
+            );
+        }
+        for (id, slug, iref, cid, gen_id) in [
+            ("sr:acme:default:sa", "sa", &shared_ref, "ddi:official_public:shared-img:1.0.0", "gen-a"),
+            ("sr:acme:default:sb", "sb", &shared_ref, "ddi:official_public:shared-img:1.1.0", "gen-b"),
+            ("sr:acme:default:sc", "sc", &other_repo_ref, "ddi:official_public:shared-img:2.0.0", "gen-c"),
+        ] {
+            db.run(
+                "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, labels_json, created_by, created_at, state, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
+                 VALUES(?, 'org:acme', 'ns:acme:default', ?, ?, 'oci', NULL, NULL, ?, '{}', 501, ?, 'ready', ?, ?, ?, 1)",
+                vec![text(id), text(slug), text(slug), text(iref), int(NOW), text(gen_id), text(cid), text(ROOT_DIGEST_A)],
+            );
+        }
+        // Revoke `1.0.0` (sa), keep `1.1.0` (sb) active -> unpinned pull of shared_dig MUST succeed!
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &root, "ddi:official_public:shared-img:1.0.0", NOW).status,
+            200
+        );
+        let wild = RemoteScope::full();
+        assert!(
+            check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &wild, Some("official/shared"), Some(&shared_dig),
+                &[], false, false, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0,
+            "R4-H4: healthy sibling sb must not be vetoed by revoked sa sharing same digest"
+        );
+        // R4-H6: Claim-scoped bearer pinned to active `sb` CANNOT read unrelated blob (`holders = []`)
+        // or blob only held by another claim/generation, even when `used_by_unpinned = true`!
+        let mut pin_sb = RemoteScope::full();
+        pin_sb.sysroot_id = Some("sr:acme:default:sb".into());
+        assert!(
+            !check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &pin_sb, Some("official/shared"), None,
+                &[], true, true, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0,
+            "R4-H6: claim-scoped bearer must fail closed on empty blob holders"
+        );
+        let stale_gen_holder = crate::storage_do::ClaimPinHolder {
+            repo: "official/shared".into(),
+            sysroot_id: "sr:acme:default:sb".into(),
+            generation: "gen-old".into(),
+        };
+        assert!(
+            !check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &pin_sb, Some("official/shared"), None,
+                &[stale_gen_holder], true, false, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0,
+            "R4-H7: stale generation holder must not authorize recreated sysroot generation"
+        );
+        let valid_sb_holder = crate::storage_do::ClaimPinHolder {
+            repo: "official/shared".into(),
+            sysroot_id: "sr:acme:default:sb".into(),
+            generation: "gen-b".into(),
+        };
+        assert!(
+            check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &pin_sb, Some("official/shared"), None,
+                &[valid_sb_holder], true, false, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0
+        );
+        // Now revoke `1.1.0` (sb) too: standalone pull denied, unpinned index child allowed!
+        assert_eq!(
+            revoke_catalog_ddi_db(&mut db, &root, "ddi:official_public:shared-img:1.1.0", NOW).status,
+            200
+        );
+        assert!(
+            !check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &wild, Some("official/shared"), Some(&shared_dig),
+                &[], false, false, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0
+        );
+        assert!(
+            check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &wild, Some("official/shared"), Some(&shared_dig),
+                &[], false, true, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0,
+            "R4-H4: child manifest reachable from ordinary unpinned index must pass for unpinned caller"
+        );
+        // R4-H7: Active holder in `official/other` MUST NOT authorize revoked blob in `official/shared`.
+        let revoked_shared_h = crate::storage_do::ClaimPinHolder {
+            repo: "official/shared".into(),
+            sysroot_id: "sr:acme:default:sa".into(),
+            generation: "gen-a".into(),
+        };
+        let active_other_repo_h = crate::storage_do::ClaimPinHolder {
+            repo: "official/other".into(),
+            sysroot_id: "sr:acme:default:sc".into(),
+            generation: "gen-c".into(),
+        };
+        assert!(
+            !check_registry_pull_digest_claims_for_tenant_with_backfill(
+                &db, "org-acme", &wild, Some("official/shared"), None,
+                &[revoked_shared_h, active_other_repo_h], true, false, alice.uid, false, None, None, Some(&fx.trust_sha384), NOW
+            ).0,
+            "R4-H7: cross-repo active holder must not authorize revoked blob in target repo"
+        );
+
+        // 3. R4-H3 + R4-H9: Bounded resumable backfill pagination + restore reconcile + unresolved reset.
+        let (p1, more1, cur1) =
+            list_digest_claims_for_backfill_batch(&db, "org-acme", None, 2, true);
+        assert_eq!(p1.len(), 2);
+        assert!(more1);
+        assert!(p1.iter().all(|c| c.already_verified));
+        let (p2, more2, _cur2) =
+            list_digest_claims_for_backfill_batch(&db, "org-acme", cur1.as_deref(), 2, true);
+        assert_eq!(p2.len(), 1);
+        assert!(!more2);
+        mark_digest_claims_unresolved_for_tenant(
+            &mut db,
+            "org-acme",
+            &[("sr:acme:default:sc".into(), "gen-c".into(), "graph_limit_exceeded".into())],
+        );
+        let unres_row = &db.rows::<Value>(
+            "SELECT oci_pin_verified, oci_pin_error FROM sysroots WHERE id = 'sr:acme:default:sc'",
+            vec![],
+        )[0];
+        assert_eq!(unres_row["oci_pin_verified"], json!(0));
+        assert_eq!(unres_row["oci_pin_error"], json!("graph_limit_exceeded"));
+
+        // 4. R4-H10: Official public volume staging breaks bootstrap deadlock + strict auth + consume.
+        let fresh_vol = "official-fresh-vol-1";
+        assert!(!volume_allows_public_unencrypted(
+            &db, "org-personal-0", Some(fresh_vol), None, 0, None, false, Some(&fx.trust_sha384), NOW
+        ));
+        // Non-root caller rejected with 403.
+        assert_eq!(
+            stage_official_volume_db(
+                &mut db,
+                &alice,
+                StageOfficialVolumeReq {
+                    volume_id: fresh_vol.into(),
+                    tenant: None,
+                    delegation_id: Some("del-official-2026-01".into()),
+                    publisher_key_id: None,
+                    key_epoch: None,
+                    expected_root_sha384: Some(ROOT_DIGEST_A.into()),
+                    ttl_secs: Some(300),
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403
+        );
+        // Reserved `sr_*` prefix rejected with 409 `catalog_backing_volume_aliased`.
+        let sr_alias = stage_official_volume_db(
+            &mut db,
+            &root,
+            StageOfficialVolumeReq {
+                volume_id: "sr_personal_0_default_x".into(),
+                tenant: None,
+                delegation_id: Some("del-official-2026-01".into()),
+                publisher_key_id: None,
+                key_epoch: None,
+                expected_root_sha384: None,
+                ttl_secs: Some(300),
+            },
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(sr_alias.status, 409);
+        assert_eq!(sr_alias.body["error"], json!("catalog_backing_volume_aliased"));
+        // Duplicate JSON keys / unknown fields rejected by `os_image::parse`.
+        assert!(os_image::parse::<StageOfficialVolumeReq>(
+            br#"{"volume_id":"a","volume_id":"b"}"#
+        ).is_err());
+        assert!(os_image::parse::<StageOfficialVolumeReq>(
+            br#"{"volume_id":"a","extra":1}"#
+        ).is_err());
+        assert!(os_image::parse::<VerifyCatalogBackingReq>(
+            br#"{"scope":"org","expected_root_sha384":"aa","extra":1}"#
+        ).is_err());
+        // Valid root staging succeeds and unlocks `volume_allows_public_unencrypted` until expiry.
+        let staged_ok = stage_official_volume_db(
+            &mut db,
+            &root,
+            StageOfficialVolumeReq {
+                volume_id: fresh_vol.into(),
+                tenant: Some("org-personal-0".into()),
+                delegation_id: Some("del-official-2026-01".into()),
+                publisher_key_id: None,
+                key_epoch: None,
+                expected_root_sha384: Some(ROOT_DIGEST_A.into()),
+                ttl_secs: Some(300),
+            },
+            Some(&fx.trust_sha384),
+            NOW,
+        );
+        assert_eq!(staged_ok.status, 200, "{:?}", staged_ok.body);
+        assert_eq!(staged_ok.body["expires_at_ms"], json!((NOW + 300) * 1000));
+        assert!(volume_allows_public_unencrypted(
+            &db, "org-personal-0", Some(fresh_vol), None, 0, None, false, Some(&fx.trust_sha384), NOW
+        ));
+        assert!(!volume_allows_public_unencrypted(
+            &db, "org-personal-0", Some(fresh_vol), None, 0, None, false, Some(&fx.trust_sha384), NOW + 301
+        ));
+        // Publishing with mismatched root against staged row returns 409 `catalog_root_digest_mismatch`.
+        let wrong_root = "99".repeat(48);
+        let bad_pub = sign_catalog_req(
+            &fx.official_delegate,
+            "root",
+            "official_public",
+            DdiKind::Rootfs,
+            "staged-os",
+            "1.0.0",
+            "pk:official:release",
+            1,
+            &wrong_root,
+            ENCRYPTION_PUBLIC_UNENCRYPTED,
+            Some("org-personal-0"),
+            Some(fresh_vol),
+            None,
+            Some("del-official-2026-01"),
+        );
+        let bad_res = publish_catalog_ddi_db(&mut db, &root, None, bad_pub, Some(&fx.trust_sha384), NOW);
+        assert_eq!(bad_res.status, 409);
+        assert_eq!(bad_res.body["error"], json!("catalog_root_digest_mismatch"));
+        // Publishing with matching root succeeds (201) and consumes the staging row!
+        let good_pub = sign_catalog_req(
+            &fx.official_delegate,
+            "root",
+            "official_public",
+            DdiKind::Rootfs,
+            "staged-os",
+            "1.0.0",
+            "pk:official:release",
+            1,
+            ROOT_DIGEST_A,
+            ENCRYPTION_PUBLIC_UNENCRYPTED,
+            Some("org-personal-0"),
+            Some(fresh_vol),
+            None,
+            Some("del-official-2026-01"),
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &root, None, good_pub, Some(&fx.trust_sha384), NOW).status,
+            201
+        );
+        assert!(
+            db.rows::<Value>(
+                "SELECT 1 FROM catalog_official_staging WHERE volume_id = ?",
+                vec![text(fresh_vol)],
+            )
+            .is_empty(),
+            "successful publish must consume staging row"
+        );
+
+        // 5. R4-H10 (`verify-backing`) + R4-M4 (`scope.allows_registry(repo, true)`).
+        let (vb_req, enc_mode, want_zk) = prepare_verify_backing_preflight_db(
+            &db,
+            &alice,
+            VerifyCatalogBackingReq {
+                visibility: Some("org".into()),
+                scope: None,
+                org_id: Some("org:acme".into()),
+                org: None,
+                tenant: None,
+                volume_id: Some("sr_acme_default_unlabelled".into()),
+                oci_ref: None,
+                expected_root_sha384: ROOT_DIGEST_A.into(),
+                zk_encrypted: Some(true),
+            },
+        )
+        .expect("ordinary unlabelled org volume preflight passes auth");
+        assert_eq!(vb_req.tenant, "org-acme");
+        assert_eq!(enc_mode, "encrypted");
+        assert!(want_zk);
+
+        let enc_err = prepare_verify_backing_preflight_db(
+            &db,
+            &alice,
+            VerifyCatalogBackingReq {
+                visibility: None,
+                scope: Some("org".into()),
+                org_id: None,
+                org: Some("acme".into()),
+                tenant: None,
+                volume_id: Some("sr_acme_default_unlabelled".into()),
+                oci_ref: None,
+                expected_root_sha384: ROOT_DIGEST_A.into(),
+                zk_encrypted: Some(false),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(enc_err.status, 409);
+        assert_eq!(enc_err.body["error"], json!("catalog_backing_encryption_mismatch"));
+
+        let narrow_repo_root = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(RemoteScope {
+                registry_push: true,
+                registry_repos: vec!["official/allowed".into()],
+                ..Default::default()
+            }),
+            cred: None,
+        };
+        assert!(
+            prepare_verify_backing_preflight_db(
+                &db,
+                &narrow_repo_root,
+                VerifyCatalogBackingReq {
+                    visibility: Some("official_public".into()),
+                    scope: None,
+                    org_id: None,
+                    org: None,
+                    tenant: None,
+                    volume_id: None,
+                    oci_ref: Some(format!("official/allowed@sha256:{}", "77".repeat(32))),
+                    expected_root_sha384: ROOT_DIGEST_A.into(),
+                    zk_encrypted: Some(false),
+                },
+            )
+            .is_ok(),
+            "allowed official_public repo must pass preflight auth"
+        );
+        let pinned_org_root = ApiCaller {
+            uid: 0,
+            username: "root".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(RemoteScope {
+                org_id: Some("org:acme".into()),
+                registry_push: true,
+                volumes: true,
+                ..Default::default()
+            }),
+            cred: None,
+        };
+        assert_eq!(
+            stage_official_volume_db(
+                &mut db,
+                &pinned_org_root,
+                StageOfficialVolumeReq {
+                    volume_id: "official-org-pinned-denied".into(),
+                    tenant: None,
+                    delegation_id: Some("del-official-2026-01".into()),
+                    publisher_key_id: None,
+                    key_epoch: None,
+                    expected_root_sha384: None,
+                    ttl_secs: Some(300),
+                },
+                Some(&fx.trust_sha384),
+                NOW,
+            )
+            .status,
+            403,
+            "org-pinned root credential must not stage official_public volumes"
+        );
+        assert_eq!(
+            prepare_verify_backing_preflight_db(
+                &db,
+                &narrow_repo_root,
+                VerifyCatalogBackingReq {
+                    visibility: Some("official_public".into()),
+                    scope: None,
+                    org_id: None,
+                    org: None,
+                    tenant: None,
+                    volume_id: None,
+                    oci_ref: Some(format!("official/denied@sha256:{}", "77".repeat(32))),
+                    expected_root_sha384: ROOT_DIGEST_A.into(),
+                    zk_encrypted: Some(false),
+                },
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        let denied_repo_pub = sign_catalog_req(
+            &fx.official_delegate,
+            "root",
+            "official_public",
+            DdiKind::Rootfs,
+            "denied-repo",
+            "1.0.0",
+            "pk:official:release",
+            1,
+            ROOT_DIGEST_A,
+            ENCRYPTION_PUBLIC_UNENCRYPTED,
+            None,
+            None,
+            Some(&format!("official/denied@sha256:{}", "77".repeat(32))),
+            Some("del-official-2026-01"),
+        );
+        assert_eq!(
+            publish_catalog_ddi_db(&mut db, &narrow_repo_root, None, denied_repo_pub, Some(&fx.trust_sha384), NOW).status,
+            403,
+            "R4-M4: publish must enforce scope.allows_registry(repo, true)"
+        );
     }
 }
