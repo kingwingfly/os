@@ -295,7 +295,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
         // Boot without `?boot_menu=1` so the configured Stage 0 countdown bar activates.
         page.navigate(&format!("{url}/"))?;
         visible(page, "[data-stage0-menu]")?;
-        visible(page, r#"[data-stage0-entry-id="os-local.conf"].selected"#)?;
+        visible(page, r#"[data-stage0-entry-id="local:os-local.conf"].selected"#)?;
         visible(
             page,
             r#"[data-stage0-countdown][data-stage0-countdown-state="active"]"#,
@@ -350,11 +350,11 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
             page.wait_for(
                 READY,
                 POLL,
-                r#"document.querySelector('[data-stage0-entry-id="os-local.conf"].selected')?.matches(':hover') === false"#,
+                r#"document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected')?.matches(':hover') === false"#,
             )?;
             let before = page.evaluate(
                 r#"(() => {
-                    const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                    const sel = document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected');
                     const card = document.querySelector('.stage0-card');
                     const r = sel.getBoundingClientRect();
                     const cs = getComputedStyle(sel);
@@ -379,7 +379,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
                 Duration::from_millis(50),
                 &format!(
                     r#"(() => {{
-                        const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                        const sel = document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected');
                         if (!sel || !sel.matches(':hover')) return false;
                         const cs = getComputedStyle(sel);
                         return cs.backgroundColor !== {} || cs.borderTopColor !== {};
@@ -408,7 +408,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
                         };
                         return 0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2]);
                     };
-                    const sel = document.querySelector('[data-stage0-entry-id="os-local.conf"].selected');
+                    const sel = document.querySelector('[data-stage0-entry-id="local:os-local.conf"].selected');
                     const card = document.querySelector('.stage0-card');
                     const cs = getComputedStyle(sel);
                     const base = parseRgba(getComputedStyle(card).backgroundColor) || [15, 23, 42, 1];
@@ -469,7 +469,7 @@ fn stage0_menu(ctx: &SuiteContext<'_>) -> Result<()> {
         page.click_selector("[data-stage0-theme-toggle]")?;
         page.evaluate("try { localStorage.removeItem('os-theme'); } catch {}")?;
 
-        let alternate = format!(r#"[data-stage0-entry-id="{ALT}"]"#);
+        let alternate = format!(r#"[data-stage0-entry-id="local:{ALT}"]"#);
         page.click_selector(&alternate)?;
         visible(page, &format!("{alternate}.selected"))?;
         page.click_selector("[data-stage0-boot-btn]")?;

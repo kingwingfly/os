@@ -1299,31 +1299,31 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         READY,
         POLL,
         r#"(() => {
-            const e = document.querySelector('[data-boot-set-default="os-custom.conf"]');
+            const e = document.querySelector('[data-boot-set-default="local:os-custom.conf"]');
             if (!e) return false;
             const r = e.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         })()"#,
     )?;
 
-    sframe.click_selector(r#"[data-boot-set-default="os-custom.conf"]"#)?;
+    sframe.click_selector(r#"[data-boot-set-default="local:os-custom.conf"]"#)?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], "default os-custom.conf")?;
 
     sframe.wait_for(
         READY,
         POLL,
         r#"(() => {
-            const e = document.querySelector('[data-boot-set-default="os-local.conf"]');
+            const e = document.querySelector('[data-boot-set-default="local:os-local.conf"]');
             if (!e) return false;
             const r = e.getBoundingClientRect();
             return r.width > 0 && r.height > 0;
         })()"#,
     )?;
-    sframe.click_selector(r#"[data-boot-set-default="os-local.conf"]"#)?;
+    sframe.click_selector(r#"[data-boot-set-default="local:os-local.conf"]"#)?;
     sframe.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-boot-set-default="os-local.conf"]') === null && document.querySelector('[data-boot-timeout-apply]')?.disabled === false"#,
+        r#"document.querySelector('[data-boot-set-default="local:os-local.conf"]') === null && document.querySelector('[data-boot-timeout-apply]')?.disabled === false"#,
     )?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], "default os-local.conf")?;
 
@@ -1343,7 +1343,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         wait_cmd_stdout_contains(page, &["cat", "/boot/loader/loader.conf"], conf_line)?;
     }
 
-    sframe.click_selector(r#"[data-boot-set-oneshot="os-custom.conf"]"#)?;
+    sframe.click_selector(r#"[data-boot-set-oneshot="local:os-custom.conf"]"#)?;
     wait_frame_contains(&sframe, "[data-boot-entries-list]", "One-Shot")?;
     wait_cmd_stdout_contains(page, &["cat", "/boot/loader/oneshot"], "os-custom.conf")?;
     sframe.click_selector(r#"[data-boot-set-oneshot=""]"#)?;
@@ -1498,7 +1498,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         READY,
         POLL,
         r#"document.querySelector('[data-active-bls-entry]')?.getAttribute('data-active-bls-entry') === 'os-local.conf'
-           && document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+           && document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
 
     // ArrowDown -> os-alt.conf, ArrowUp -> os-local.conf, ArrowDown -> os-alt.conf.
@@ -1506,20 +1506,20 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'
-           && document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '0'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'
+           && document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '0'"#,
     )?;
     kbd_page.press_key("ArrowUp", "ArrowUp", 38)?;
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
     kbd_page.press_key("ArrowDown", "ArrowDown", 40)?;
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
 
     // `d` sets selected entry as default in /boot/loader/loader.conf.
@@ -1542,13 +1542,13 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-local.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
     kbd_page.press_key("ArrowDown", "ArrowDown", 40)?;
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"document.querySelector('[data-bls-entry-id="os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
+        r#"document.querySelector('[data-bls-entry-id="local:os-alt.conf"]')?.getAttribute('data-bls-selected') === '1'"#,
     )?;
     kbd_page.press_key("e", "KeyE", 69)?;
     kbd_page.wait_for(
