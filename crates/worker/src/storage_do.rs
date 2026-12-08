@@ -72,6 +72,16 @@ const VOLUME_PENDING_ROTATION_HANDOFFS_TABLE: &str = "CREATE TABLE IF NOT EXISTS
 const VOLUME_STAGED_ROTATION_HANDOFFS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_staged_rotation_handoffs(volume_id TEXT NOT NULL,old_recipient_kid_hex TEXT NOT NULL,update_json TEXT NOT NULL,granter_dsa_pks_json TEXT NOT NULL,staged_at INTEGER NOT NULL,raw_tenant TEXT NOT NULL DEFAULT '',handoff_sha384_hex TEXT NOT NULL DEFAULT '',PRIMARY KEY(volume_id,old_recipient_kid_hex))";
 const NODE_ENCRYPTION_TABLE: &str = "CREATE TABLE IF NOT EXISTS node_encryption(digest TEXT PRIMARY KEY,encrypted INTEGER NOT NULL,origin_lineage_id TEXT NOT NULL,key_epoch INTEGER NOT NULL)";
 const PACK_EPOCHS_TABLE: &str = "CREATE TABLE IF NOT EXISTS pack_epochs(pack_id TEXT PRIMARY KEY,key_epoch INTEGER NOT NULL,origin_lineage_id TEXT)";
+const OCI_CLAIM_PINS_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_pins(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,repo TEXT NOT NULL,digest TEXT NOT NULL,created_at INTEGER NOT NULL,PRIMARY KEY(sysroot_id,generation,repo,digest))";
+const OCI_CLAIM_PINS_INDEX: &str = "CREATE INDEX IF NOT EXISTS oci_claim_pins_manifest ON oci_claim_pins(repo,digest)";
+const OCI_CLAIM_PIN_BLOBS_TABLE: &str = "CREATE TABLE IF NOT EXISTS oci_claim_pin_blobs(sysroot_id TEXT NOT NULL,generation TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(sysroot_id,generation,digest))";
+const OCI_CLAIM_PIN_BLOBS_INDEX: &str = "CREATE INDEX IF NOT EXISTS oci_claim_pin_blobs_digest ON oci_claim_pin_blobs(digest)";
+const OCI_CLAIM_SCHEMA: &[&str] = &[
+    OCI_CLAIM_PINS_TABLE,
+    OCI_CLAIM_PINS_INDEX,
+    OCI_CLAIM_PIN_BLOBS_TABLE,
+    OCI_CLAIM_PIN_BLOBS_INDEX,
+];
 const ENCRYPTION_SCHEMA: &[&str] = &[
     VOLUME_ENCRYPTION_TABLE,
     VOLUME_DEK_WRAPS_TABLE,
@@ -137,6 +147,10 @@ pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE registry_uploads(upload_id TEXT PRIMARY KEY,repo TEXT NOT NULL,owner TEXT NOT NULL,received_bytes INTEGER NOT NULL,part_count INTEGER NOT NULL,sha_state_b64 TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'open',revision INTEGER NOT NULL DEFAULT 0,digest TEXT,ordered_parts TEXT,final_chunk_offset INTEGER,final_chunk_len INTEGER,final_chunk_sha256 TEXT,created_at INTEGER NOT NULL,expires INTEGER NOT NULL)",
     "CREATE TABLE registry_upload_chunks(upload_id TEXT NOT NULL,part_idx INTEGER NOT NULL,offset INTEGER NOT NULL,len INTEGER NOT NULL,r2_key TEXT NOT NULL,PRIMARY KEY(upload_id,part_idx))",
     "CREATE TABLE registry_pending_deletes(r2_key TEXT PRIMARY KEY,in_flight INTEGER NOT NULL,delete_after INTEGER NOT NULL DEFAULT 0)",
+    OCI_CLAIM_PINS_TABLE,
+    OCI_CLAIM_PINS_INDEX,
+    OCI_CLAIM_PIN_BLOBS_TABLE,
+    OCI_CLAIM_PIN_BLOBS_INDEX,
 ];
 /// Authenticated active ML-KEM-1024 / ML-DSA-87 public key identity bound to a caller's `Grant`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -549,6 +563,366 @@ pub(crate) struct CatalogForkRequest {
     /// volume (not a `sysroots` row), verified to have no `volume_generations` fence row.
     #[serde(default)]
     pub source_is_catalog_volume: bool,
+}
+
+/// Phase 3 R3 B4: Internal `/internal/oci-claim-pin` request sent to a tenant's `STORAGE` DO
+/// to verify exact `(repo, digest)` membership in `registry_manifests`, verify snapshot config
+/// binds `expected_root_sha384`, and record durable GC retention pins in `oci_claim_pins`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OciClaimPinRequest {
+    pub tenant: String,
+    pub sysroot_id: String,
+    pub generation: String,
+    pub repo: String,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_root_sha384: Option<String>,
+    #[serde(default)]
+    pub allow_public_unencrypted: bool,
+}
+
+/// Wire reply for `/internal/oci-claim-pin`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct OciClaimPinReply {
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Phase 3 R3 B4/H1: Internal `/internal/oci-claim-unpin` request sent during `purge_sysroot`
+/// to release GC retention pins held by a digest-only OCI sysroot claim.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct OciClaimUnpinRequest {
+    pub tenant: String,
+    pub sysroot_id: String,
+    pub generation: String,
+}
+
+const OCI_CLAIM_MAX_MANIFESTS: usize = 512;
+const OCI_CLAIM_MAX_BLOBS: usize = 65_536;
+const OCI_SNAPSHOT_CONFIG_MAX_BYTES: usize = 1024 * 1024;
+const OCI_COWFS_ROOT_ANNOTATION: &str = "org.os.cowfs.root";
+const OCI_COWFS_ENCRYPTION_ANNOTATION: &str = "org.os.cowfs.encryption";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OciSnapshotRootCheck {
+    Matched,
+    NotFound(String),
+    Mismatch(String),
+}
+
+fn ct_eq_hex(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn parse_sha256_prefixed_hex(raw: &str) -> Option<&str> {
+    let hex_part = raw.strip_prefix("sha256:")?;
+    oci_sha256_from_hex(hex_part).ok()?;
+    Some(hex_part)
+}
+
+fn check_snapshot_encryption_annotation(
+    ann: Option<&std::collections::BTreeMap<String, String>>,
+    allow_public_unencrypted: bool,
+) -> std::result::Result<(), String> {
+    let Some(mode) = ann.and_then(|a| a.get(OCI_COWFS_ENCRYPTION_ANNOTATION)) else {
+        return Ok(());
+    };
+    match mode.as_str() {
+        "public_unencrypted" if allow_public_unencrypted => Ok(()),
+        "encrypted" if !allow_public_unencrypted => Ok(()),
+        "public_unencrypted" => Err(
+            "OCI snapshot manifest is marked public_unencrypted but claim requires encrypted backing"
+                .into(),
+        ),
+        "encrypted" => Err(
+            "OCI snapshot manifest is marked encrypted but claim requires public_unencrypted backing"
+                .into(),
+        ),
+        _ => Err("OCI snapshot manifest has invalid org.os.cowfs.encryption annotation".into()),
+    }
+}
+
+fn check_snapshot_root_annotation(
+    ann: Option<&std::collections::BTreeMap<String, String>>,
+    expected_root_sha384: &str,
+) -> std::result::Result<(), String> {
+    if let Some(root_ann) = ann.and_then(|a| a.get(OCI_COWFS_ROOT_ANNOTATION))
+        && (digest_from_hex(root_ann).is_err() || !ct_eq_hex(root_ann, expected_root_sha384))
+    {
+        return Err(
+            "OCI snapshot org.os.cowfs.root annotation does not match signed root_digest_sha384"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Verify that a single OCI snapshot manifest's content hash, annotations, and
+/// `application/vnd.os.cowfs.snapshot.config.v1+json` config blob bind `expected_root_sha384`.
+pub(crate) fn verify_oci_snapshot_single_manifest_root<F>(
+    manifest_bytes: &[u8],
+    expected_manifest_digest: &str,
+    expected_root_sha384: &str,
+    allow_public_unencrypted: bool,
+    allowed_blobs: &HashSet<String>,
+    mut read_blob: F,
+) -> OciSnapshotRootCheck
+where
+    F: FnMut(&str) -> std::result::Result<Option<Vec<u8>>, String>,
+{
+    let Ok(expected_dig) = oci_sha256_from_hex(expected_manifest_digest) else {
+        return OciSnapshotRootCheck::Mismatch("Invalid manifest SHA-256 digest".into());
+    };
+    if cowtree::oci_sha256(manifest_bytes) != expected_dig {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI manifest bytes SHA-256 mismatch against pinned digest".into(),
+        );
+    }
+    let Ok(manifest) = serde_json::from_slice::<os_oci::OciImageManifest>(manifest_bytes) else {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI manifest is not a valid image manifest v1 JSON document".into(),
+        );
+    };
+    if let Err(msg) =
+        check_snapshot_encryption_annotation(manifest.annotations.as_ref(), allow_public_unencrypted)
+    {
+        return OciSnapshotRootCheck::Mismatch(msg);
+    }
+    if let Err(msg) =
+        check_snapshot_root_annotation(manifest.annotations.as_ref(), expected_root_sha384)
+    {
+        return OciSnapshotRootCheck::Mismatch(msg);
+    }
+    if manifest.config.media_type != os_oci::COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI manifest config mediaType is not a cowfs snapshot config".into(),
+        );
+    }
+    let Some(cfg_hex) = parse_sha256_prefixed_hex(&manifest.config.digest) else {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI snapshot config descriptor has invalid sha256 digest".into(),
+        );
+    };
+    if !allowed_blobs.contains(cfg_hex) {
+        return OciSnapshotRootCheck::NotFound(
+            "OCI snapshot config blob is not referenced and sealed in target repository".into(),
+        );
+    }
+    let cfg_bytes = match read_blob(cfg_hex) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return OciSnapshotRootCheck::NotFound(
+                "OCI snapshot config blob is missing from storage".into(),
+            );
+        }
+        Err(msg) => return OciSnapshotRootCheck::Mismatch(msg),
+    };
+    let Ok(expected_cfg_dig) = oci_sha256_from_hex(cfg_hex) else {
+        return OciSnapshotRootCheck::Mismatch("Invalid config blob SHA-256 digest".into());
+    };
+    if cowtree::oci_sha256(&cfg_bytes) != expected_cfg_dig {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI snapshot config blob SHA-256 mismatch against manifest descriptor".into(),
+        );
+    }
+    #[derive(Deserialize)]
+    struct SnapshotConfigRoot {
+        root_digest: String,
+    }
+    let Ok(cfg) = serde_json::from_slice::<SnapshotConfigRoot>(&cfg_bytes) else {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI snapshot config blob does not contain a valid root_digest field".into(),
+        );
+    };
+    if digest_from_hex(&cfg.root_digest).is_err()
+        || !ct_eq_hex(&cfg.root_digest, expected_root_sha384)
+    {
+        return OciSnapshotRootCheck::Mismatch(
+            "OCI snapshot config root_digest does not match signed root_digest_sha384".into(),
+        );
+    }
+    OciSnapshotRootCheck::Matched
+}
+
+/// Returns `true` if `(repo, digest)` is currently pinned by any active digest-only OCI claim.
+pub(crate) fn is_oci_manifest_pinned(db: &Db, repo: &str, digest: &str) -> bool {
+    number(
+        db,
+        "SELECT 1 n FROM oci_claim_pins WHERE repo=? AND digest=? LIMIT 1",
+        vec![text(repo), text(digest)],
+    )
+    .is_some()
+}
+
+/// Verify exact `(repo, root_digest)` membership inside `registry_manifests`, ensure no manifest
+/// or referenced blob in the DAG is missing or pending GC, and return `(manifests, blobs)`.
+pub(crate) fn collect_oci_manifest_graph_db(
+    db: &Db,
+    tenant: &str,
+    repo: &str,
+    root_digest: &str,
+) -> VResult<(Vec<String>, Vec<String>, String)> {
+    if !os_oci::valid_repo_name(repo) {
+        return Err(Errno::EINVAL);
+    }
+    oci_sha256_from_hex(root_digest)?;
+    let root_media_type = string(
+        db,
+        "SELECT media_type v FROM registry_manifests WHERE repo=? AND digest=?",
+        vec![text(repo), text(root_digest)],
+    )
+    .ok_or(Errno::ENOENT)?;
+    let mut queue = std::collections::VecDeque::new();
+    let mut seen_manifests = HashSet::new();
+    let mut manifests = Vec::new();
+    let mut seen_blobs = HashSet::new();
+    let mut blobs = Vec::new();
+    queue.push_back(root_digest.to_owned());
+    seen_manifests.insert(root_digest.to_owned());
+
+    #[derive(Deserialize)]
+    struct RefRow {
+        ref_kind: String,
+        ref_digest: String,
+    }
+    while let Some(md) = queue.pop_front() {
+        if manifests.len() >= OCI_CLAIM_MAX_MANIFESTS {
+            return Err(Errno::EINVAL);
+        }
+        if number(
+            db,
+            "SELECT 1 n FROM registry_manifests WHERE repo=? AND digest=?",
+            vec![text(repo), text(&md)],
+        )
+        .is_none()
+        {
+            return Err(Errno::ENOENT);
+        }
+        let mkey = manifest_key(tenant, &md);
+        if number(
+            db,
+            "SELECT 1 n FROM registry_pending_deletes WHERE r2_key=? LIMIT 1",
+            vec![text(&mkey)],
+        )
+        .is_some()
+        {
+            return Err(Errno::ENOENT);
+        }
+        manifests.push(md.clone());
+        let refs = db.rows::<RefRow>(
+            "SELECT ref_kind, ref_digest FROM registry_manifest_refs WHERE repo=? AND manifest_digest=?",
+            vec![text(repo), text(&md)],
+        );
+        for r in refs {
+            oci_sha256_from_hex(&r.ref_digest)?;
+            match r.ref_kind.as_str() {
+                "manifest" => {
+                    if seen_manifests.insert(r.ref_digest.clone()) {
+                        queue.push_back(r.ref_digest);
+                    }
+                }
+                "blob" => {
+                    if seen_blobs.insert(r.ref_digest.clone()) {
+                        if blobs.len() >= OCI_CLAIM_MAX_BLOBS {
+                            return Err(Errno::EINVAL);
+                        }
+                        blobs.push(r.ref_digest);
+                    }
+                }
+                _ => return Err(Errno::EINVAL),
+            }
+        }
+    }
+    for bd in &blobs {
+        if number(
+            db,
+            "SELECT 1 n FROM registry_blobs WHERE digest=? AND status='sealed' LIMIT 1",
+            vec![text(bd)],
+        )
+        .is_none()
+        {
+            return Err(Errno::ENOENT);
+        }
+        if number(
+            db,
+            "SELECT 1 n FROM gc_pending_deletes WHERE namespace='oci' AND pack_id=? LIMIT 1",
+            vec![text(bd)],
+        )
+        .is_some()
+        {
+            return Err(Errno::ENOENT);
+        }
+    }
+    Ok((manifests, blobs, root_media_type))
+}
+
+/// Record durable GC retention pins for a verified digest-only OCI sysroot claim in
+/// `oci_claim_pins` and `oci_claim_pin_blobs` (idempotent on `(sysroot_id, generation)`).
+pub(crate) fn pin_oci_claim_db(
+    db: &mut Db,
+    tenant: &str,
+    sysroot_id: &str,
+    generation: &str,
+    repo: &str,
+    root_digest: &str,
+    now: u64,
+) -> VResult<()> {
+    if sysroot_id.is_empty() || generation.is_empty() {
+        return Err(Errno::EINVAL);
+    }
+    let (manifests, blobs, _) = collect_oci_manifest_graph_db(db, tenant, repo, root_digest)?;
+    db.run(
+        "DELETE FROM oci_claim_pins WHERE sysroot_id=? AND generation=?",
+        vec![text(sysroot_id), text(generation)],
+    );
+    db.run(
+        "DELETE FROM oci_claim_pin_blobs WHERE sysroot_id=? AND generation=?",
+        vec![text(sysroot_id), text(generation)],
+    );
+    for md in manifests {
+        db.run(
+            "INSERT OR REPLACE INTO oci_claim_pins(sysroot_id, generation, repo, digest, created_at) VALUES(?,?,?,?,?)",
+            vec![
+                text(sysroot_id),
+                text(generation),
+                text(repo),
+                text(&md),
+                int(now),
+            ],
+        );
+    }
+    for bd in blobs {
+        db.run(
+            "INSERT OR IGNORE INTO oci_claim_pin_blobs(sysroot_id, generation, digest) VALUES(?,?,?)",
+            vec![text(sysroot_id), text(generation), text(&bd)],
+        );
+    }
+    Ok(())
+}
+
+/// Release all GC retention pins held by `(sysroot_id, generation)`. Returns `true` if any pin
+/// row was removed.
+pub(crate) fn unpin_oci_claim_db(db: &mut Db, sysroot_id: &str, generation: &str) -> bool {
+    let had_manifest = number(
+        db,
+        "DELETE FROM oci_claim_pins WHERE sysroot_id=? AND generation=? RETURNING 1 n",
+        vec![text(sysroot_id), text(generation)],
+    )
+    .is_some();
+    let had_blob = number(
+        db,
+        "DELETE FROM oci_claim_pin_blobs WHERE sysroot_id=? AND generation=? RETURNING 1 n",
+        vec![text(sysroot_id), text(generation)],
+    )
+    .is_some();
+    had_manifest || had_blob
 }
 
 /// Wire wrapper for `/internal/rotation-handoffs` allowing optional per-volume IAM-allowed
@@ -1071,6 +1445,12 @@ impl DurableObject for StorageVolume {
         if req.path() == "/internal/catalog-fork" {
             return self.catalog_fork(&mut req).await;
         }
+        if req.path() == "/internal/oci-claim-pin" {
+            return self.oci_claim_pin(&mut req).await;
+        }
+        if req.path() == "/internal/oci-claim-unpin" {
+            return self.oci_claim_unpin(&mut req).await;
+        }
         if req.path() == "/internal/revoke-member-keys" {
             return self.revoke_member_keys(&mut req).await;
         }
@@ -1428,6 +1808,15 @@ impl StorageVolume {
             }
         }
         let result = tx(&self.state, move |db| {
+            if let crate::registry_do::RegistryAction::DeleteManifest {
+                ref repo,
+                ref reference,
+                is_digest: true,
+            } = cmd.action
+                && is_oci_manifest_pinned(db, repo, reference)
+            {
+                return Err(Errno::EBUSY);
+            }
             let previous = checkpoint_write.then(|| checkpoint(db)).transpose()?;
             let reply = crate::registry_do::dispatch(db, cmd, quota, retain)?;
             if let Some(previous) = previous {
@@ -1495,6 +1884,338 @@ impl StorageVolume {
             return error(e);
         }
         self.ready.set(true);
+        Response::ok("")
+    }
+
+    async fn read_r2_capped(
+        bucket: &Bucket,
+        key: String,
+        max_bytes: usize,
+    ) -> std::result::Result<Option<Vec<u8>>, Errno> {
+        let Some(obj) = bucket.get(key).execute().await.map_err(|_| Errno::EIO)? else {
+            return Ok(None);
+        };
+        if obj.size() as usize > max_bytes {
+            return Err(Errno::EFBIG);
+        }
+        let bytes = obj
+            .body()
+            .ok_or(Errno::EIO)?
+            .bytes()
+            .await
+            .map_err(|_| Errno::EIO)?;
+        if bytes.len() > max_bytes {
+            return Err(Errno::EFBIG);
+        }
+        Ok(Some(bytes))
+    }
+
+    async fn oci_claim_pin(&self, req: &mut Request) -> Result<Response> {
+        let cmd: OciClaimPinRequest = match serde_json::from_str(&req.text().await?) {
+            Ok(c) => c,
+            Err(_) => return error(Errno::EINVAL),
+        };
+        if !os_oci::valid_repo_name(&cmd.repo)
+            || oci_sha256_from_hex(&cmd.digest).is_err()
+            || cmd.sysroot_id.is_empty()
+            || cmd.generation.is_empty()
+        {
+            return error(Errno::EINVAL);
+        }
+        if let Some(ref exp_root) = cmd.expected_root_sha384
+            && digest_from_hex(exp_root).is_err()
+        {
+            return error(Errno::EINVAL);
+        }
+        let tenant = cmd.tenant.clone();
+        if self
+            .env
+            .durable_object("STORAGE")?
+            .id_from_name(&format!("tenant:{tenant}"))?
+            != self.state.id()
+        {
+            return error(Errno::EACCES);
+        }
+        let _guard = self.gate.lock().await;
+        if let Err(e) = self.ensure_ready(&tenant).await {
+            return error(e);
+        }
+        let graph_res = {
+            let t = tenant.clone();
+            let repo = cmd.repo.clone();
+            let digest = cmd.digest.clone();
+            tx(&self.state, move |db| {
+                collect_oci_manifest_graph_db(db, &t, &repo, &digest)
+            })
+        };
+        let (manifests, blobs, root_media_type) = match graph_res {
+            Ok(g) => g,
+            Err(Errno::ENOENT) => {
+                return Response::from_json(&OciClaimPinReply {
+                    status: "not_found".into(),
+                    message: Some(
+                        "Digest-pinned OCI manifest or referenced blobs are not present in target repository"
+                            .into(),
+                    ),
+                });
+            }
+            Err(e) => return error(e),
+        };
+        if let Some(exp_root) = cmd.expected_root_sha384.as_deref() {
+            let bucket = match self.env.bucket("FILES") {
+                Ok(b) => b,
+                Err(_) => return error(Errno::EIO),
+            };
+            let manifest_set: HashSet<String> = manifests.into_iter().collect();
+            let blob_set: HashSet<String> = blobs.into_iter().collect();
+            let top_bytes = match Self::read_r2_capped(
+                &bucket,
+                manifest_key(&tenant, &cmd.digest),
+                os_oci::REGISTRY_MANIFEST_MAX_BYTES,
+            )
+            .await
+            {
+                Ok(Some(b)) => b,
+                Ok(None) => {
+                    return Response::from_json(&OciClaimPinReply {
+                        status: "not_found".into(),
+                        message: Some("OCI manifest object missing in bucket".into()),
+                    });
+                }
+                Err(Errno::EFBIG) => {
+                    return Response::from_json(&OciClaimPinReply {
+                        status: "root_mismatch".into(),
+                        message: Some("OCI manifest exceeds maximum size".into()),
+                    });
+                }
+                Err(e) => return error(e),
+            };
+            let is_index = matches!(
+                root_media_type.as_str(),
+                os_oci::OCI_IMAGE_INDEX_MEDIA_TYPE | os_oci::DOCKER_MANIFEST_LIST_V2_MEDIA_TYPE
+            );
+            let mut shard_payloads: Vec<(String, Vec<u8>)> = Vec::new();
+            if is_index {
+                let Ok(exp_dig) = oci_sha256_from_hex(&cmd.digest) else {
+                    return error(Errno::EINVAL);
+                };
+                if cowtree::oci_sha256(&top_bytes) != exp_dig {
+                    return Response::from_json(&OciClaimPinReply {
+                        status: "root_mismatch".into(),
+                        message: Some("OCI index bytes SHA-256 mismatch".into()),
+                    });
+                }
+                let Ok(index) = serde_json::from_slice::<os_oci::OciImageIndex>(&top_bytes) else {
+                    return Response::from_json(&OciClaimPinReply {
+                        status: "root_mismatch".into(),
+                        message: Some("Invalid OCI image index JSON".into()),
+                    });
+                };
+                if let Err(msg) = check_snapshot_encryption_annotation(
+                    index.annotations.as_ref(),
+                    cmd.allow_public_unencrypted,
+                )
+                .and_then(|()| {
+                    check_snapshot_root_annotation(index.annotations.as_ref(), exp_root)
+                }) {
+                    return Response::from_json(&OciClaimPinReply {
+                        status: "root_mismatch".into(),
+                        message: Some(msg),
+                    });
+                }
+                if index.manifests.is_empty() || index.manifests.len() > 256 {
+                    return Response::from_json(&OciClaimPinReply {
+                        status: "root_mismatch".into(),
+                        message: Some("OCI snapshot index has invalid shard count".into()),
+                    });
+                }
+                for desc in &index.manifests {
+                    let Some(shard_hex) = parse_sha256_prefixed_hex(&desc.digest) else {
+                        return Response::from_json(&OciClaimPinReply {
+                            status: "root_mismatch".into(),
+                            message: Some("OCI snapshot index shard has invalid digest".into()),
+                        });
+                    };
+                    if !manifest_set.contains(shard_hex) {
+                        return Response::from_json(&OciClaimPinReply {
+                            status: "not_found".into(),
+                            message: Some(
+                                "OCI snapshot shard manifest is not present in target repository"
+                                    .into(),
+                            ),
+                        });
+                    }
+                    let sb = match Self::read_r2_capped(
+                        &bucket,
+                        manifest_key(&tenant, shard_hex),
+                        os_oci::REGISTRY_MANIFEST_MAX_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(Some(b)) => b,
+                        Ok(None) => {
+                            return Response::from_json(&OciClaimPinReply {
+                                status: "not_found".into(),
+                                message: Some("OCI snapshot shard manifest missing in bucket".into()),
+                            });
+                        }
+                        Err(Errno::EFBIG) => {
+                            return Response::from_json(&OciClaimPinReply {
+                                status: "root_mismatch".into(),
+                                message: Some("OCI snapshot shard manifest exceeds size limit".into()),
+                            });
+                        }
+                        Err(e) => return error(e),
+                    };
+                    shard_payloads.push((shard_hex.to_owned(), sb));
+                }
+            } else {
+                shard_payloads.push((cmd.digest.clone(), top_bytes));
+            }
+            for (shard_hex, shard_bytes) in shard_payloads {
+                let parsed_cfg_hex = serde_json::from_slice::<os_oci::OciImageManifest>(&shard_bytes)
+                    .ok()
+                    .and_then(|m| parse_sha256_prefixed_hex(&m.config.digest).map(str::to_owned));
+                let prefetched_cfg = if let Some(ref cfg_hex) = parsed_cfg_hex
+                    && blob_set.contains(cfg_hex)
+                {
+                    match Self::read_r2_capped(
+                        &bucket,
+                        oci_blob_key_hex(&tenant, cfg_hex),
+                        OCI_SNAPSHOT_CONFIG_MAX_BYTES,
+                    )
+                    .await
+                    {
+                        Ok(opt) => Ok(opt),
+                        Err(Errno::EFBIG) => Err("OCI snapshot config blob exceeds size limit".into()),
+                        Err(e) => return error(e),
+                    }
+                } else {
+                    Ok(None)
+                };
+                match verify_oci_snapshot_single_manifest_root(
+                    &shard_bytes,
+                    &shard_hex,
+                    exp_root,
+                    cmd.allow_public_unencrypted,
+                    &blob_set,
+                    |_| prefetched_cfg.clone(),
+                ) {
+                    OciSnapshotRootCheck::Matched => {}
+                    OciSnapshotRootCheck::NotFound(msg) => {
+                        return Response::from_json(&OciClaimPinReply {
+                            status: "not_found".into(),
+                            message: Some(msg),
+                        });
+                    }
+                    OciSnapshotRootCheck::Mismatch(msg) => {
+                        return Response::from_json(&OciClaimPinReply {
+                            status: "root_mismatch".into(),
+                            message: Some(msg),
+                        });
+                    }
+                }
+            }
+        }
+        let now = auth::now();
+        let t_pin = tenant.clone();
+        let pin_res = tx(&self.state, move |db| {
+            let before = checkpoint(db)?;
+            pin_oci_claim_db(
+                db,
+                &t_pin,
+                &cmd.sysroot_id,
+                &cmd.generation,
+                &cmd.repo,
+                &cmd.digest,
+                now,
+            )?;
+            advance(db, &before)?;
+            Ok(())
+        });
+        match pin_res {
+            Ok(()) => {}
+            Err(Errno::ENOENT) => {
+                return Response::from_json(&OciClaimPinReply {
+                    status: "not_found".into(),
+                    message: Some("OCI manifest disappeared before pin completed".into()),
+                });
+            }
+            Err(e) => return error(e),
+        }
+        self.ready.set(false);
+        if let Err(e) = self.finish_checkpoint(&tenant).await {
+            return error(e);
+        }
+        self.ready.set(true);
+        Response::from_json(&OciClaimPinReply {
+            status: "pinned".into(),
+            message: None,
+        })
+    }
+
+    async fn oci_claim_unpin(&self, req: &mut Request) -> Result<Response> {
+        let cmd: OciClaimUnpinRequest = match serde_json::from_str(&req.text().await?) {
+            Ok(c) => c,
+            Err(_) => return error(Errno::EINVAL),
+        };
+        if cmd.sysroot_id.is_empty() || cmd.generation.is_empty() {
+            return error(Errno::EINVAL);
+        }
+        let tenant = cmd.tenant.clone();
+        if self
+            .env
+            .durable_object("STORAGE")?
+            .id_from_name(&format!("tenant:{tenant}"))?
+            != self.state.id()
+        {
+            return error(Errno::EACCES);
+        }
+        let _guard = self.gate.lock().await;
+        // Fast path: if this tenant DO has never been initialized (e.g. deleting a legacy
+        // digest-only OCI claim with no storage state), there are no pins to release.
+        let uninitialized = tx(&self.state, |db| {
+            Ok(strings(
+                db,
+                "SELECT name v FROM sqlite_master WHERE type='table' AND name='schema_meta'",
+                vec![],
+            )
+            .is_empty())
+        })
+        .unwrap_or(false);
+        if uninitialized {
+            let has_checkpoint = match self.env.bucket("FILES") {
+                Ok(b) => match b.head(format!("t/{tenant}/meta/checkpoint.json")).await {
+                    Ok(opt) => opt.is_some(),
+                    Err(_) => return error(Errno::EIO),
+                },
+                Err(_) => return error(Errno::EIO),
+            };
+            if !has_checkpoint {
+                return Response::ok("");
+            }
+        }
+        if let Err(e) = self.ensure_ready(&tenant).await {
+            return error(e);
+        }
+        let changed = match tx(&self.state, move |db| {
+            let before = checkpoint(db)?;
+            let removed = unpin_oci_claim_db(db, &cmd.sysroot_id, &cmd.generation);
+            if removed {
+                advance(db, &before)?;
+            }
+            Ok(removed)
+        }) {
+            Ok(v) => v,
+            Err(e) => return error(e),
+        };
+        if changed {
+            self.ready.set(false);
+            if let Err(e) = self.finish_checkpoint(&tenant).await {
+                return error(e);
+            }
+            self.ready.set(true);
+        }
         Response::ok("")
     }
 
@@ -2033,6 +2754,9 @@ impl StorageVolume {
             for sql in ENCRYPTION_SCHEMA {
                 db.run(sql, vec![]);
             }
+            for sql in OCI_CLAIM_SCHEMA {
+                db.run(sql, vec![]);
+            }
             migrate_wave_e_columns(db);
             if string(db, "SELECT tenant v FROM schema_meta", vec![]).as_ref() != Some(&t) {
                 return Err(Errno::EACCES);
@@ -2281,7 +3005,8 @@ impl StorageVolume {
                         "INSERT OR IGNORE INTO gc_pending_deletes(namespace, pack_id, in_flight, delete_after)
                          SELECT 'oci', ?1, 0, ?2
                          WHERE NOT EXISTS(SELECT 1 FROM registry_blobs WHERE digest=?1)
-                           AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE volume='__registry__' AND pack_id=?1 AND expires>?3)",
+                           AND NOT EXISTS(SELECT 1 FROM staging_pins WHERE volume='__registry__' AND pack_id=?1 AND expires>?3)
+                           AND NOT EXISTS(SELECT 1 FROM oci_claim_pin_blobs WHERE digest=?1)",
                         vec![text(&id), int(delete_at), int(now)],
                     );
                 }
@@ -2290,7 +3015,8 @@ impl StorageVolume {
                 if oci_sha256_from_hex(&dig).is_ok() {
                     db.run(
                         "INSERT OR IGNORE INTO registry_pending_deletes(r2_key, in_flight, delete_after)
-                         SELECT ?1, 0, ?2 WHERE NOT EXISTS(SELECT 1 FROM registry_manifests WHERE digest=?3)",
+                         SELECT ?1, 0, ?2 WHERE NOT EXISTS(SELECT 1 FROM registry_manifests WHERE digest=?3)
+                           AND NOT EXISTS(SELECT 1 FROM oci_claim_pins WHERE digest=?3)",
                         vec![text(&key), int(delete_at), text(&dig)],
                     );
                 }
@@ -2328,7 +3054,8 @@ impl StorageVolume {
                              OR
                              (d.namespace='oci'
                                AND NOT EXISTS(SELECT 1 FROM staging_pins s WHERE s.volume='__registry__' AND s.pack_id=d.pack_id AND s.expires>?1)
-                               AND NOT EXISTS(SELECT 1 FROM registry_blobs rb WHERE rb.digest=d.pack_id AND rb.status!='deleting'))
+                               AND NOT EXISTS(SELECT 1 FROM registry_blobs rb WHERE rb.digest=d.pack_id AND rb.status!='deleting')
+                               AND NOT EXISTS(SELECT 1 FROM oci_claim_pin_blobs pb WHERE pb.digest=d.pack_id))
                            )
                          ORDER BY d.namespace, d.pack_id LIMIT 100",
                         vec![int(auth::now())],
@@ -2395,6 +3122,7 @@ impl StorageVolume {
                          WHERE delete_after<=?1
                            AND NOT EXISTS(SELECT 1 FROM registry_upload_chunks c WHERE c.r2_key=registry_pending_deletes.r2_key)
                            AND NOT EXISTS(SELECT 1 FROM registry_manifests rm WHERE ('t/' || ?2 || '/manifests/' || rm.digest) = registry_pending_deletes.r2_key)
+                           AND NOT EXISTS(SELECT 1 FROM oci_claim_pins cp WHERE ('t/' || ?2 || '/manifests/' || cp.digest) = registry_pending_deletes.r2_key)
                          ORDER BY r2_key LIMIT 100",
                         vec![int(auth::now()), text(&tenant_owned)],
                     );
@@ -9382,6 +10110,7 @@ pub(crate) fn collect(db: &mut Db, retain: u64) -> VResult<CowfsGcResp> {
     let reg_live_blobs: HashSet<String> = strings(
         db,
         "SELECT ref_digest v FROM registry_manifest_refs WHERE ref_kind='blob'
+         UNION SELECT digest v FROM oci_claim_pin_blobs
          UNION SELECT digest v FROM registry_repo_blobs WHERE created_at>?1
          UNION SELECT digest v FROM registry_blobs WHERE status!='deleting' AND created_at>?1
          UNION SELECT pack_id v FROM staging_pins WHERE volume='__registry__'",
@@ -19610,6 +20339,183 @@ mod security_tests {
             )
             .unwrap_err(),
             VolErr::new(Errno::EROFS)
+        );
+    }
+
+    #[test]
+    fn r3_b4_oci_claim_pin_repo_membership_root_binding_and_gc_retention() {
+        let mut db = init_test_db("org-acme");
+        let root_sha = "a".repeat(96);
+        let wrong_root = "b".repeat(96);
+        let cfg_bytes = format!(r#"{{"root_digest":"{root_sha}"}}"#).into_bytes();
+        let cfg_hex = cowtree::oci_sha256(&cfg_bytes).to_hex();
+        let layer_bytes = b"cowfs-nodepack-bytes".to_vec();
+        let layer_hex = cowtree::oci_sha256(&layer_bytes).to_hex();
+        let mut ann = std::collections::BTreeMap::new();
+        ann.insert(OCI_COWFS_ROOT_ANNOTATION.into(), root_sha.clone());
+        ann.insert(OCI_COWFS_ENCRYPTION_ANNOTATION.into(), "encrypted".into());
+        let manifest = os_oci::OciImageManifest {
+            schema_version: 2,
+            media_type: Some(os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE.into()),
+            artifact_type: Some(os_oci::COWFS_SNAPSHOT_ARTIFACT_TYPE.into()),
+            config: os_oci::OciDescriptor {
+                media_type: os_oci::COWFS_SNAPSHOT_CONFIG_MEDIA_TYPE.into(),
+                digest: format!("sha256:{cfg_hex}"),
+                size: cfg_bytes.len() as u64,
+                urls: None,
+                annotations: None,
+                artifact_type: None,
+                platform: None,
+                data: None,
+            },
+            layers: vec![os_oci::OciDescriptor {
+                media_type: os_oci::COWFS_NODEPACK_LAYER_MEDIA_TYPE.into(),
+                digest: format!("sha256:{layer_hex}"),
+                size: layer_bytes.len() as u64,
+                urls: None,
+                annotations: None,
+                artifact_type: None,
+                platform: None,
+                data: None,
+            }],
+            subject: None,
+            annotations: Some(ann),
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let m_hex = cowtree::oci_sha256(&manifest_bytes).to_hex();
+
+        // Seed old sealed blobs and `(acme/app, m_hex)` manifest membership.
+        for (dig, sz) in [(&cfg_hex, cfg_bytes.len()), (&layer_hex, layer_bytes.len())] {
+            db.run(
+                "INSERT INTO registry_blobs(digest,size,etag,status,created_at,retain_until) VALUES(?,?,'e','sealed',0,0)",
+                vec![text(dig), int(sz)],
+            );
+            db.run(
+                "INSERT INTO registry_manifest_refs(repo,manifest_digest,ref_kind,ref_digest) VALUES('acme/app',?,'blob',?)",
+                vec![text(&m_hex), text(dig)],
+            );
+        }
+        db.run(
+            "INSERT INTO registry_manifests(repo,digest,media_type,size,annotations_json,created_at) VALUES('acme/app',?,?,?,'{}',0)",
+            vec![
+                text(&m_hex),
+                text(os_oci::OCI_IMAGE_MANIFEST_MEDIA_TYPE),
+                int(manifest_bytes.len()),
+            ],
+        );
+
+        // Wrong repository MUST fail with ENOENT even though the tenant holds `m_hex` in `acme/app`.
+        assert_eq!(
+            collect_oci_manifest_graph_db(&db, "org-acme", "other/repo", &m_hex).unwrap_err(),
+            Errno::ENOENT
+        );
+        let (manifests, blobs, _) =
+            collect_oci_manifest_graph_db(&db, "org-acme", "acme/app", &m_hex).unwrap();
+        assert_eq!(manifests, vec![m_hex.clone()]);
+        let blob_set: HashSet<String> = blobs.into_iter().collect();
+
+        // Snapshot root binding helper accepts exact match and rejects mismatches.
+        assert_eq!(
+            verify_oci_snapshot_single_manifest_root(
+                &manifest_bytes,
+                &m_hex,
+                &root_sha,
+                false,
+                &blob_set,
+                |_| Ok(Some(cfg_bytes.clone())),
+            ),
+            OciSnapshotRootCheck::Matched
+        );
+        assert!(matches!(
+            verify_oci_snapshot_single_manifest_root(
+                &manifest_bytes,
+                &m_hex,
+                &wrong_root,
+                false,
+                &blob_set,
+                |_| Ok(Some(cfg_bytes.clone())),
+            ),
+            OciSnapshotRootCheck::Mismatch(_)
+        ));
+        assert!(matches!(
+            verify_oci_snapshot_single_manifest_root(
+                &manifest_bytes,
+                &m_hex,
+                &root_sha,
+                true,
+                &blob_set,
+                |_| Ok(Some(cfg_bytes.clone())),
+            ),
+            OciSnapshotRootCheck::Mismatch(_)
+        ));
+        assert!(matches!(
+            verify_oci_snapshot_single_manifest_root(
+                &manifest_bytes,
+                &m_hex,
+                &root_sha,
+                false,
+                &HashSet::new(),
+                |_| Ok(Some(cfg_bytes.clone())),
+            ),
+            OciSnapshotRootCheck::NotFound(_)
+        ));
+
+        // Manifest pending deletion cannot be pinned.
+        let mkey = manifest_key("org-acme", &m_hex);
+        db.run(
+            "INSERT INTO registry_pending_deletes(r2_key,in_flight,delete_after) VALUES(?,0,9999999999)",
+            vec![text(&mkey)],
+        );
+        assert_eq!(
+            pin_oci_claim_db(&mut db, "org-acme", "sr:acme:default:app", "gen1", "acme/app", &m_hex, 1)
+                .unwrap_err(),
+            Errno::ENOENT
+        );
+        db.run(
+            "DELETE FROM registry_pending_deletes WHERE r2_key=?",
+            vec![text(&mkey)],
+        );
+
+        // Pin succeeds and keeps both manifest & blobs protected from registry GC.
+        pin_oci_claim_db(
+            &mut db,
+            "org-acme",
+            "sr:acme:default:app",
+            "gen1",
+            "acme/app",
+            &m_hex,
+            1,
+        )
+        .unwrap();
+        assert!(is_oci_manifest_pinned(&db, "acme/app", &m_hex));
+        assert!(!is_oci_manifest_pinned(&db, "other/repo", &m_hex));
+
+        // Even if manifest refs are cleared, `oci_claim_pin_blobs` keeps blobs alive across `collect`.
+        db.run("DELETE FROM registry_manifest_refs", vec![]);
+        let _ = collect(&mut db, 60).unwrap();
+        assert_eq!(
+            string(
+                &db,
+                "SELECT status v FROM registry_blobs WHERE digest=?",
+                vec![text(&layer_hex)],
+            )
+            .as_deref(),
+            Some("sealed")
+        );
+
+        // Unpin releases retention idempotently so subsequent `collect` sweeps the blobs.
+        assert!(unpin_oci_claim_db(&mut db, "sr:acme:default:app", "gen1"));
+        assert!(!unpin_oci_claim_db(&mut db, "sr:acme:default:app", "gen1"));
+        assert!(!is_oci_manifest_pinned(&db, "acme/app", &m_hex));
+        let _ = collect(&mut db, 60).unwrap();
+        assert_eq!(
+            string(
+                &db,
+                "SELECT status v FROM registry_blobs WHERE digest=?",
+                vec![text(&layer_hex)],
+            )
+            .as_deref(),
+            Some("deleting")
         );
     }
 }

@@ -809,6 +809,7 @@ pub async fn internal(
             let asked_tenant = req.headers().get("X-OS-Tenant")?;
             let has_cookie = key.is_some() || guest.is_some();
             let cookie_ns = Db::namespace(key.as_deref(), guest.as_deref());
+            let pinned_trust_sha384 = crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             crate::api::run(state, move |db| {
                 let resolved_cred = resolve_service_cred(db, &token, has_cookie, &cookie_ns);
                 let grant = resolved_cred.and_then(|cred| {
@@ -833,11 +834,27 @@ pub async fn internal(
                         false,
                         crate::tenancy::TenantService::Registry,
                     )?;
+                    if scope.registry_pull
+                        && !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                            db,
+                            &tg.tenant,
+                            &scope,
+                            None,
+                            cred.uid,
+                            cred.is_node(),
+                            sa_p.as_deref(),
+                            cred.ns.strip_prefix("session."),
+                            pinned_trust_sha384.as_deref(),
+                            auth::now(),
+                        )
+                    {
+                        scope.registry_pull = false;
+                    }
                     if tg.force_ro {
                         scope.registry_push = false;
-                        if !scope.registry_pull {
-                            return None;
-                        }
+                    }
+                    if !scope.registry_pull && !scope.registry_push {
+                        return None;
                     }
                     Some(json!({
                         "tenant": tg.tenant,
@@ -868,9 +885,16 @@ pub async fn internal(
             let username = asked.username;
             let secret = asked.password;
             let asked_tenant = asked.tenant;
+            let pinned_trust_sha384 = crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             transact(state, move |db| {
                 (
-                    verify_registry_basic_db(db, &username, &secret, asked_tenant.as_deref()),
+                    verify_registry_basic_db_with_pin(
+                        db,
+                        &username,
+                        &secret,
+                        asked_tenant.as_deref(),
+                        pinned_trust_sha384.as_deref(),
+                    ),
                     false,
                 )
             })?
@@ -894,9 +918,10 @@ pub async fn internal(
             let Ok(asked) = req.json::<BearerAsked>().await else {
                 return Ok(Some(Reply::error("Invalid bearer verify request", 400)));
             };
+            let pinned_trust_sha384 = crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             transact(state, move |db| {
                 (
-                    verify_registry_bearer_db(
+                    verify_registry_bearer_db_with_pin(
                         db,
                         asked.uid,
                         &asked.tenant,
@@ -905,6 +930,7 @@ pub async fn internal(
                         asked.repo.as_deref(),
                         asked.push,
                         asked.from_repo.as_deref(),
+                        pinned_trust_sha384.as_deref(),
                     ),
                     false,
                 )
@@ -1040,6 +1066,7 @@ pub async fn internal(
                             cred.is_node(),
                             sa_p.as_deref(),
                             cred.ns.strip_prefix("session."),
+                            scope.org_id.as_deref(),
                             pinned_trust_sha384.as_deref(),
                             auth::now(),
                         ) {
@@ -1176,6 +1203,7 @@ pub async fn internal(
                                         cred.is_node(),
                                         sa_p.as_deref(),
                                         cred.ns.strip_prefix("session."),
+                                        scope.org_id.as_deref(),
                                         pinned_trust_recheck.as_deref(),
                                         auth::now(),
                                     );
@@ -1294,6 +1322,7 @@ pub async fn internal(
                             cred.is_node(),
                             sa_p.as_deref(),
                             cred.ns.strip_prefix("session."),
+                            scope.org_id.as_deref(),
                             pinned_trust_members.as_deref(),
                             auth::now(),
                         ) {
@@ -2893,11 +2922,22 @@ fn default_umask() -> u16 {
     0o022
 }
 
+#[cfg(test)]
 pub(crate) fn verify_registry_basic_db(
     db: &Db,
     username: &str,
     secret: &str,
     asked_tenant: Option<&str>,
+) -> Reply {
+    verify_registry_basic_db_with_pin(db, username, secret, asked_tenant, None)
+}
+
+pub(crate) fn verify_registry_basic_db_with_pin(
+    db: &Db,
+    username: &str,
+    secret: &str,
+    asked_tenant: Option<&str>,
+    pinned_trust_sha384: Option<&str>,
 ) -> Reply {
     let now = auth::now();
     if secret.starts_with("os_pat_") {
@@ -2939,11 +2979,27 @@ pub(crate) fn verify_registry_basic_db(
         ) else {
             return Reply::error("denied", 403);
         };
+        if scope.registry_pull
+            && !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                db,
+                &tg.tenant,
+                &scope,
+                None,
+                u.id,
+                false,
+                None,
+                None,
+                pinned_trust_sha384,
+                now,
+            )
+        {
+            scope.registry_pull = false;
+        }
         if tg.force_ro {
             scope.registry_push = false;
-            if !scope.registry_pull {
-                return Reply::error("denied", 403);
-            }
+        }
+        if !scope.registry_pull && !scope.registry_push {
+            return Reply::error("denied", 403);
         }
         return Reply::ok(json!({
             "tenant": tg.tenant,
@@ -2997,11 +3053,27 @@ pub(crate) fn verify_registry_basic_db(
         ) else {
             return Reply::error("denied", 403);
         };
+        if scope.registry_pull
+            && !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                db,
+                &tg.tenant,
+                &scope,
+                None,
+                cred.uid,
+                false,
+                sa_principal.as_deref(),
+                None,
+                pinned_trust_sha384,
+                now,
+            )
+        {
+            scope.registry_pull = false;
+        }
         if tg.force_ro {
             scope.registry_push = false;
-            if !scope.registry_pull {
-                return Reply::error("denied", 403);
-            }
+        }
+        if !scope.registry_pull && !scope.registry_push {
+            return Reply::error("denied", 403);
         }
         return Reply::ok(json!({
             "tenant": tg.tenant,
@@ -3019,6 +3091,7 @@ pub(crate) fn verify_registry_basic_db(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_registry_bearer_db(
     db: &Db,
@@ -3029,6 +3102,21 @@ pub(crate) fn verify_registry_bearer_db(
     repo: Option<&str>,
     push: bool,
     from_repo: Option<&str>,
+) -> Reply {
+    verify_registry_bearer_db_with_pin(db, uid, tenant, ns, cred_hash, repo, push, from_repo, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_registry_bearer_db_with_pin(
+    db: &Db,
+    uid: u32,
+    tenant: &str,
+    ns: Option<&str>,
+    cred_hash: Option<&str>,
+    repo: Option<&str>,
+    push: bool,
+    from_repo: Option<&str>,
+    pinned_trust_sha384: Option<&str>,
 ) -> Reply {
     let now = auth::now();
     match (ns, cred_hash) {
@@ -3075,8 +3163,39 @@ pub(crate) fn verify_registry_bearer_db(
             if !allowed {
                 return Reply::error("denied", 403);
             }
+            // Phase 3 R3 H2: Enforce live catalog revocation, active delegation, consumer pin,
+            // and source visibility on registry pulls (including cross-repo mounts) covering
+            // digest-only OCI sysroot claims.
+            if !push
+                && !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                    db,
+                    &tg.tenant,
+                    &scope,
+                    repo,
+                    u.id,
+                    false,
+                    None,
+                    None,
+                    pinned_trust_sha384,
+                    now,
+                )
+            {
+                return Reply::error("denied", 403);
+            }
             if let Some(src_repo) = from_repo
-                && !scope.allows_registry(src_repo, false)
+                && (!scope.allows_registry(src_repo, false)
+                    || !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                        db,
+                        &tg.tenant,
+                        &scope,
+                        Some(src_repo),
+                        u.id,
+                        false,
+                        None,
+                        None,
+                        pinned_trust_sha384,
+                        now,
+                    ))
             {
                 return Reply::error("denied", 403);
             }
@@ -3142,8 +3261,36 @@ pub(crate) fn verify_registry_bearer_db(
             if !allowed {
                 return Reply::error("denied", 403);
             }
+            if !push
+                && !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                    db,
+                    &tg.tenant,
+                    &scope,
+                    repo,
+                    cred.uid,
+                    cred.is_node(),
+                    sa_p.as_deref(),
+                    cred.ns.strip_prefix("session."),
+                    pinned_trust_sha384,
+                    now,
+                )
+            {
+                return Reply::error("denied", 403);
+            }
             if let Some(src_repo) = from_repo
-                && !scope.allows_registry(src_repo, false)
+                && (!scope.allows_registry(src_repo, false)
+                    || !crate::tenancy::catalog::verify_registry_pull_digest_claims_for_tenant(
+                        db,
+                        &tg.tenant,
+                        &scope,
+                        Some(src_repo),
+                        cred.uid,
+                        cred.is_node(),
+                        sa_p.as_deref(),
+                        cred.ns.strip_prefix("session."),
+                        pinned_trust_sha384,
+                        now,
+                    ))
             {
                 return Reply::error("denied", 403);
             }

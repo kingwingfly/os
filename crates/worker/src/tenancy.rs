@@ -671,6 +671,7 @@ pub(crate) fn authorize_tenant_at(
                             is_node,
                             sa_principal,
                             session_key,
+                            scope.org_id.as_deref(),
                             None,
                             false,
                             now,
@@ -709,6 +710,25 @@ pub(crate) fn authorize_tenant_at(
             }
             TenantService::Registry => {
                 scope.registry_pull &= check("registry.pull").allowed;
+                // Phase 3 R3 H2: Re-verify active catalog/delegation/pin/visibility state for
+                // digest-only OCI sysroot claims matched by `scope.registry_repos`.
+                if scope.registry_pull
+                    && !catalog::verify_registry_pull_digest_claims_active(
+                        db,
+                        &org.id,
+                        scope,
+                        None,
+                        cred_uid,
+                        is_node,
+                        sa_principal,
+                        session_key,
+                        None,
+                        false,
+                        now,
+                    )
+                {
+                    scope.registry_pull = false;
+                }
                 scope.registry_push &= check("registry.push").allowed;
                 admin = !is_node && check("registry.admin").allowed;
             }
@@ -3611,6 +3631,46 @@ pub(crate) struct CatalogDelete {
     pub do_name: Option<String>,
     #[serde(default)]
     pub claim_generation: Option<u64>,
+    /// Tenant DO shard (`org-<slug>`) holding `oci_claim_pins` for a digest-only OCI sysroot
+    /// claim (`tenant = None, volume_id = None`, Phase 3 R3 B4/H1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oci_pin_tenant: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SysrootPurgeTarget {
+    Authority { do_name: String },
+    StorageVolume { tenant: String },
+    DigestOciUnpin { tenant: String },
+    Noop,
+}
+
+fn oci_pin_tenant_from_sysroot_id(id: &str) -> Option<String> {
+    let rest = id.strip_prefix("sr:")?;
+    let org_slug = rest.split(':').next()?;
+    valid_slug(org_slug).then(|| org_tenant_name(org_slug))
+}
+
+fn classify_sysroot_purge(plan: &CatalogDelete) -> SysrootPurgeTarget {
+    if let Some(name) = &plan.do_name {
+        return SysrootPurgeTarget::Authority {
+            do_name: name.clone(),
+        };
+    }
+    if let (Some(tenant), Some(_)) = (&plan.tenant, &plan.volume_id) {
+        return SysrootPurgeTarget::StorageVolume {
+            tenant: tenant.clone(),
+        };
+    }
+    if let Some(pin_tenant) = plan
+        .oci_pin_tenant
+        .clone()
+        .or_else(|| plan.tenant.clone())
+        .or_else(|| oci_pin_tenant_from_sysroot_id(&plan.id))
+    {
+        return SysrootPurgeTarget::DigestOciUnpin { tenant: pin_tenant };
+    }
+    SysrootPurgeTarget::Noop
 }
 
 fn clear_sysroot_policy(db: &mut Db, id: &str) {
@@ -3645,6 +3705,15 @@ fn begin_sysroot_delete(
     let claim_generation = sr.do_name.as_ref().and_then(|_| {
         crate::cloudfs_claims::lookup_active_claim(db, &sr.id).map(|c| c.generation)
     });
+    let oci_pin_tenant = if sr.backing == SysrootBacking::Oci
+        && sr.tenant.is_none()
+        && sr.volume_id.is_none()
+        && sr.do_name.is_none()
+    {
+        Some(org_tenant_name(&sr.org_slug))
+    } else {
+        None
+    };
     Ok(CatalogDelete {
         id: sr.id.clone(),
         generation,
@@ -3652,6 +3721,7 @@ fn begin_sysroot_delete(
         volume_id: sr.volume_id.clone(),
         do_name: sr.do_name.clone(),
         claim_generation,
+        oci_pin_tenant,
     })
 }
 
@@ -4692,8 +4762,11 @@ pub(crate) enum OciClaimBacking {
     /// `STORAGE` DO observe + commit); this variant exists strictly for pure-SQLite unit tests.
     #[cfg(all(test, unix))]
     MaterializedVolume,
-    /// Digest-pinned OCI registry manifest (`<repo>@sha256:<64hex>`) was verified present in target
-    /// tenant R2 storage (`tenant = None, volume_id = None`).
+    /// Digest-pinned OCI registry manifest (`<repo>@sha256:<64hex>`) was verified and pinned in
+    /// target tenant `STORAGE` DO (`tenant = None, volume_id = None`).
+    /// Production HTTP handlers reserve, verify, and pin via `materialize_oci_catalog_claim_http`;
+    /// this variant exists strictly for pure-SQLite unit tests.
+    #[cfg(all(test, unix))]
     MaterializedDigestOci { image_ref: String },
     /// No verified backing materialization — always rejected with HTTP `409`.
     Unmaterialized,
@@ -4912,26 +4985,34 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
                     403,
                 );
             };
-            let coords = match oci_backing {
+            match oci_backing {
                 #[cfg(all(test, unix))]
                 OciClaimBacking::MaterializedVolume => {
-                    if vc.source_tenant.as_deref() != Some(target_tenant.as_str())
-                        || vc
-                            .source_volume_id
-                            .as_deref()
-                            .is_none_or(str::is_empty)
-                    {
+                    if vc.source_tenant.as_deref() != Some(target_tenant.as_str()) {
                         return err_catalog_backing_not_materialized(
                             "Catalog source volume is missing or belongs to another tenant shard",
                         );
                     }
+                    let Some(src_vol) = vc.source_volume_id.as_deref().filter(|v| !v.is_empty())
+                    else {
+                        return err_catalog_backing_not_materialized(
+                            "Catalog source volume is missing or belongs to another tenant shard",
+                        );
+                    };
+                    if let Err(r) = require_same_tenant_claim_fork_auth(db, &org, caller, src_vol) {
+                        return r;
+                    }
                     body.image_ref = Some(vc.effective_image_ref);
                     (
-                        Some(target_tenant),
-                        Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
-                        None,
+                        (Some(vc.catalog_id), Some(vc.root_digest_sha384)),
+                        (
+                            Some(target_tenant),
+                            Some(cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug)),
+                            None,
+                        ),
                     )
                 }
+                #[cfg(all(test, unix))]
                 OciClaimBacking::MaterializedDigestOci { image_ref } => {
                     let Some((canonical_ref, _)) = catalog::parse_digest_pinned_oci_ref(&image_ref)
                     else {
@@ -4940,15 +5021,18 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
                         );
                     };
                     body.image_ref = Some(canonical_ref);
-                    (None, None, None)
+                    (
+                        (Some(vc.catalog_id), Some(vc.root_digest_sha384)),
+                        (None, None, None),
+                    )
                 }
                 OciClaimBacking::Unmaterialized => {
+                    let _ = vc;
                     return err_catalog_backing_not_materialized(
                         "Catalog entry backing is not materialized in target workspace storage",
                     );
                 }
-            };
-            ((Some(vc.catalog_id), Some(vc.root_digest_sha384)), coords)
+            }
         } else {
             if body.image_ref.is_some() || verified_catalog.is_some() {
                 return Reply::error(
@@ -4965,7 +5049,7 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
                 SysrootBacking::Cloudfs => (None, None, Some(cloudfs_do_name(&sr_id))),
                 SysrootBacking::Oci => unreachable!(),
             };
-            ((None, None), coords)
+            ((None::<String>, None::<String>), coords)
         };
     if caller.scope.as_ref().is_some_and(|scope| {
         !scope_matches_resource(
@@ -5067,6 +5151,123 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
     reply
 }
 
+/// Phase 3 R3 H2: Enforce explicit `sysroot.roots.fork` IAM permission and source credential
+/// resource scope when cloning a same-tenant physical volume for a catalog claim or `oci` create.
+fn require_same_tenant_claim_fork_auth(
+    db: &Db,
+    org: &OrgRecord,
+    caller: &ApiCaller,
+    src_vol: &str,
+) -> std::result::Result<(Option<String>, String, bool), Reply> {
+    match get_sysroot_by_volume(db, &org.id, src_vol) {
+        Ok(Some(src_sr)) => {
+            let fork_eval = crate::iam::check_permission_actor(
+                db,
+                &org.id,
+                &org.slug,
+                &src_sr.id,
+                Some("sysroot"),
+                Some(src_sr.backing.as_str()),
+                caller,
+                "sysroot.roots.fork",
+            );
+            if !fork_eval.allowed {
+                return Err(Reply::error(
+                    &format!("Permission denied: {}", fork_eval.reason),
+                    403,
+                ));
+            }
+            if caller.pinned_ns().is_some_and(|p| p != src_sr.namespace_id)
+                || caller.scope.as_ref().is_some_and(|s| {
+                    !scope_matches_resource(
+                        s,
+                        &org.id,
+                        Some(&src_sr.namespace_id),
+                        Some(&src_sr.id),
+                        Some(src_vol),
+                    )
+                })
+            {
+                return Err(Reply::error(
+                    "Catalog claim exceeds credential source resource scope",
+                    403,
+                ));
+            }
+            let Some(src_gen) = sysroot_generation(db, &src_sr.id) else {
+                return Err(Reply::error("Missing source volume generation", 409));
+            };
+            Ok((Some(src_sr.id), src_gen, false))
+        }
+        Ok(None) => {
+            let fork_eval = crate::iam::check_permission_actor(
+                db,
+                &org.id,
+                &org.slug,
+                &org.id,
+                Some("sysroot"),
+                Some(SysrootBacking::Oci.as_str()),
+                caller,
+                "sysroot.roots.fork",
+            );
+            if !fork_eval.allowed {
+                return Err(Reply::error(
+                    &format!("Permission denied: {}", fork_eval.reason),
+                    403,
+                ));
+            }
+            if caller.scope.as_ref().is_some_and(|s| {
+                !s.volume_ids.is_empty() && !s.volume_ids.iter().any(|v| v == src_vol)
+            }) {
+                return Err(Reply::error(
+                    "Catalog claim exceeds credential source resource scope",
+                    403,
+                ));
+            }
+            Ok((None, String::new(), true))
+        }
+        Err(Errno::EBUSY) => Err(Reply::error(
+            "Catalog source volume is currently being created or deleted",
+            409,
+        )),
+        Err(_) => Err(Reply::error("Failed to inspect source catalog volume", 500)),
+    }
+}
+
+/// Remove a `state = 'creating'` reservation cleanly when NO commit/pin mutation was sent to
+/// `STORAGE` DO yet (`source_revision IS NULL`, Phase 3 R3 H4).
+fn delete_uncommitted_creating_reservation(
+    db: &mut Db,
+    id: &str,
+    op: &str,
+    generation: &str,
+) -> bool {
+    !db.rows::<ConfigVal>(
+        "DELETE FROM sysroots WHERE id=? AND fork_op=? AND generation=? \
+         AND state='creating' AND source_revision IS NULL RETURNING id AS v",
+        vec![text(id), text(op), text(generation)],
+    )
+    .is_empty()
+}
+
+fn finish_digest_oci_claim(
+    db: &mut Db,
+    id: &str,
+    op: &str,
+    generation: &str,
+) -> Option<SysrootRecord> {
+    let updated = !db
+        .rows::<ConfigVal>(
+            "UPDATE sysroots SET state='ready' WHERE id=? AND fork_op=? AND generation=? \
+             AND state='creating' RETURNING id AS v",
+            vec![text(id), text(op), text(generation)],
+        )
+        .is_empty();
+    updated.then(|| lookup_sysroot(db, id, false)).flatten()
+}
+
+/// Transition a `creating` reservation to `deleting` and invoke `purge_and_finish`.
+/// Returns `Ok(Some(reply))` when the backing-store purge is still pending (`status != 200`)
+/// so callers propagate `503` instead of silently discarding purge failures (Phase 3 R3 H4).
 async fn abort_and_purge_creating(
     env: &Env,
     state: &State,
@@ -5074,13 +5275,86 @@ async fn abort_and_purge_creating(
     op: String,
     target_generation: String,
     actor: String,
-) {
-    if let Ok(Some(cleanup)) = crate::db::transact(state, move |db| {
+) -> Result<Option<Reply>> {
+    let cleanup = crate::db::transact(state, move |db| {
         let plan = abort_creating_fork(db, &sr_id, &op, &target_generation, &actor);
         let commit = plan.is_some();
         (plan, commit)
-    }) {
-        let _ = purge_and_finish(env, state, cleanup).await;
+    })?;
+    if let Some(plan) = cleanup {
+        let reply = purge_and_finish(env, state, plan).await?;
+        if reply.status != 200 {
+            return Ok(Some(reply));
+        }
+    }
+    Ok(None)
+}
+
+/// Clean up a failed claim materialization commit on ANY error (including transient `EBUSY`/`EIO`)
+/// by transitioning `creating -> deleting`, attempting DO purge/fence, and propagating `503` if
+/// purge remains pending so reservations are never permanently stranded in `creating` (R2-H4).
+async fn claim_fork_error(
+    env: &Env,
+    state: &State,
+    sr_id: String,
+    op: String,
+    target_generation: String,
+    actor: String,
+    error: Errno,
+) -> Result<Reply> {
+    if let Some(pending) =
+        abort_and_purge_creating(env, state, sr_id, op, target_generation, actor).await?
+    {
+        return Ok(pending);
+    }
+    Ok(api::errno_reply(&error.into()))
+}
+
+enum OciPinOutcome {
+    Pinned,
+    NotFound(String),
+    RootMismatch(String),
+}
+
+async fn storage_oci_claim_pin(
+    env: &Env,
+    cmd: crate::storage_do::OciClaimPinRequest,
+) -> std::result::Result<OciPinOutcome, Errno> {
+    let headers = Headers::new();
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(|_| Errno::EIO)?;
+    let body = serde_json::to_string(&cmd).map_err(|_| Errno::EINVAL)?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(body.into()));
+    let req = Request::new_with_init("https://storage/internal/oci-claim-pin", &init)
+        .map_err(|_| Errno::EIO)?;
+    let mut resp = env
+        .durable_object("STORAGE")
+        .map_err(|_| Errno::EIO)?
+        .get_by_name(&format!("tenant:{}", cmd.tenant))
+        .map_err(|_| Errno::EIO)?
+        .fetch_with_request(req)
+        .await
+        .map_err(|_| Errno::EIO)?;
+    if resp.status_code() != 200 {
+        return Err(Errno::EIO);
+    }
+    let parsed: crate::storage_do::OciClaimPinReply = serde_json::from_str(
+        &resp.text().await.map_err(|_| Errno::EIO)?,
+    )
+    .map_err(|_| Errno::EIO)?;
+    match parsed.status.as_str() {
+        "pinned" => Ok(OciPinOutcome::Pinned),
+        "not_found" => Ok(OciPinOutcome::NotFound(parsed.message.unwrap_or_else(
+            || "Digest-pinned OCI manifest is not materialized in target workspace registry".into(),
+        ))),
+        "root_mismatch" => Ok(OciPinOutcome::RootMismatch(parsed.message.unwrap_or_else(
+            || "OCI manifest snapshot config does not match signed root_digest_sha384".into(),
+        ))),
+        _ => Err(Errno::EIO),
     }
 }
 
@@ -5152,10 +5426,17 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
             dst_allow_public_unencrypted: bool,
         },
         DigestOci {
+            sr_id: String,
+            org_id: String,
             target_tenant: String,
-            canonical_ref: String,
+            repo: String,
             digest_hex: String,
+            target_generation: String,
+            fork_op: String,
+            actor: String,
             catalog_id: String,
+            expected_root_sha384: String,
+            allow_public_unencrypted: bool,
         },
     }
 
@@ -5286,32 +5567,9 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                     );
                 }
                 let (source_sr_id, source_generation, source_is_catalog_volume) =
-                    match get_sysroot_by_volume(db, &org.id, &src_vol) {
-                        Ok(Some(src_sr)) => {
-                            let Some(src_gen) = sysroot_generation(db, &src_sr.id) else {
-                                return (
-                                    Err(Reply::error("Missing source volume generation", 409)),
-                                    false,
-                                );
-                            };
-                            (Some(src_sr.id), src_gen, false)
-                        }
-                        Ok(None) => (None, String::new(), true),
-                        Err(Errno::EBUSY) => {
-                            return (
-                                Err(Reply::error(
-                                    "Catalog source volume is currently being created or deleted",
-                                    409,
-                                )),
-                                false,
-                            );
-                        }
-                        Err(_) => {
-                            return (
-                                Err(Reply::error("Failed to inspect source catalog volume", 500)),
-                                false,
-                            );
-                        }
+                    match require_same_tenant_claim_fork_auth(db, &org, &caller, &src_vol) {
+                        Ok(v) => v,
+                        Err(r) => return (Err(r), false),
                     };
                 let labels_json =
                     serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
@@ -5381,10 +5639,10 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
             }
 
             // No same-tenant volume: allow digest-pinned OCI registry backing if present.
-            if let Some((canonical_ref, digest_hex)) = verified
+            if let Some((canonical_ref, repo, digest_hex)) = verified
                 .source_oci_ref
                 .as_deref()
-                .and_then(catalog::parse_digest_pinned_oci_ref)
+                .and_then(catalog::split_digest_pinned_oci_ref)
             {
                 if caller.scope.as_ref().is_some_and(|scope| {
                     !scope_matches_resource(scope, &org.id, Some(&ns.id), Some(&sr_id), None)
@@ -5403,6 +5661,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         false,
                     );
                 }
+                clear_sysroot_policy(db, &sr_id);
                 let create_eval = crate::iam::check_permission_actor(
                     db,
                     &org.id,
@@ -5422,14 +5681,64 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         false,
                     );
                 }
+                let labels_json =
+                    serde_json::to_string(&body.labels).unwrap_or_else(|_| "{}".into());
+                let fork_op = auth::random_token();
+                db.run(
+                    "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, \
+                     tenant, volume_id, image_ref, labels_json, created_by, created_at, state, \
+                     source_id, fork_op, source_generation, generation, catalog_id, expected_root_sha384) \
+                     VALUES(?, ?, ?, ?, ?, 'oci', NULL, NULL, ?, ?, ?, ?, 'creating', ?, ?, '', \
+                     lower(hex(randomblob(16))), ?, ?) ON CONFLICT(id) DO NOTHING",
+                    vec![
+                        text(&sr_id),
+                        text(&org.id),
+                        text(&ns.id),
+                        text(&body.slug),
+                        text(&display_name),
+                        text(&canonical_ref),
+                        text(&labels_json),
+                        int(caller.uid),
+                        int(now),
+                        text(&verified.catalog_id),
+                        text(&fork_op),
+                        text(&verified.catalog_id),
+                        text(&verified.root_digest_sha384),
+                    ],
+                );
+                let Some(target_generation) = db
+                    .rows::<ConfigVal>(
+                        "SELECT generation v FROM sysroots WHERE id=? AND fork_op=? AND state='creating'",
+                        vec![text(&sr_id), text(&fork_op)],
+                    )
+                    .pop()
+                    .map(|r| r.v)
+                else {
+                    return (
+                        Err(Reply::error("Sysroot already exists in this namespace", 409)),
+                        false,
+                    );
+                };
+                let actor = format!(
+                    "{}:{}",
+                    caller.sa_principal.as_deref().unwrap_or("user"),
+                    caller.uid
+                );
                 return (
                     Ok(ClaimPlan::DigestOci {
+                        sr_id,
+                        org_id: org.id,
                         target_tenant,
-                        canonical_ref,
+                        repo,
                         digest_hex,
+                        target_generation,
+                        fork_op,
+                        actor,
                         catalog_id: verified.catalog_id,
+                        expected_root_sha384: verified.root_digest_sha384,
+                        allow_public_unencrypted: verified.allow_public_unencrypted,
                     }),
-                    false,
+                    true,
                 );
             }
 
@@ -5449,31 +5758,88 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
 
     match plan {
         ClaimPlan::DigestOci {
+            sr_id,
+            org_id,
             target_tenant,
-            canonical_ref,
+            repo,
             digest_hex,
+            target_generation,
+            fork_op,
+            actor,
             catalog_id: resolved_cid,
+            expected_root_sha384,
+            allow_public_unencrypted,
         } => {
-            let bucket = match env.bucket("FILES") {
-                Ok(b) => b,
-                Err(_) => return Ok(Reply::error("Storage bucket unavailable", 503)),
-            };
-            let key_path = crate::storage_do::manifest_key(&target_tenant, &digest_hex);
-            match bucket.head(key_path).await {
-                Ok(Some(_)) => {}
-                Ok(None) => {
-                    return Ok(err_catalog_backing_not_materialized(
-                        "Digest-pinned OCI manifest is not materialized in target workspace registry",
-                    ));
+            // Phase 3 R3 B4: Verify exact `(repo, digest)` membership inside `STORAGE` DO's
+            // `registry_manifests` table, verify snapshot config binds `expected_root_sha384`,
+            // and acquire durable GC retention pin (`oci_claim_pins`) keyed by `(sr_id, gen)`.
+            match storage_oci_claim_pin(
+                env,
+                crate::storage_do::OciClaimPinRequest {
+                    tenant: target_tenant,
+                    sysroot_id: sr_id.clone(),
+                    generation: target_generation.clone(),
+                    repo,
+                    digest: digest_hex,
+                    expected_root_sha384: Some(expected_root_sha384.clone()),
+                    allow_public_unencrypted,
+                },
+            )
+            .await
+            {
+                Ok(OciPinOutcome::Pinned) => {}
+                Ok(OciPinOutcome::NotFound(msg)) => {
+                    let _ = crate::db::transact(state, move |db| {
+                        let deleted = delete_uncommitted_creating_reservation(
+                            db,
+                            &sr_id,
+                            &fork_op,
+                            &target_generation,
+                        );
+                        (deleted, deleted)
+                    })?;
+                    return Ok(err_catalog_backing_not_materialized(&msg));
+                }
+                Ok(OciPinOutcome::RootMismatch(msg)) => {
+                    let _ = crate::db::transact(state, move |db| {
+                        let deleted = delete_uncommitted_creating_reservation(
+                            db,
+                            &sr_id,
+                            &fork_op,
+                            &target_generation,
+                        );
+                        (deleted, deleted)
+                    })?;
+                    return Ok(err_catalog_root_digest_mismatch(&msg));
                 }
                 Err(_) => {
+                    // Ambiguous DO failure: pin may have landed before transport error, so
+                    // transition `creating -> deleting`, unpin, and propagate 503 if pending.
+                    if let Some(pending) = abort_and_purge_creating(
+                        env,
+                        state,
+                        sr_id,
+                        fork_op,
+                        target_generation,
+                        actor,
+                    )
+                    .await?
+                    {
+                        return Ok(pending);
+                    }
                     return Ok(Reply::error(
-                        "Failed to verify OCI manifest availability in storage",
+                        "Failed to verify and pin OCI manifest in storage",
                         502,
                     ));
                 }
             }
-            let reply = api::run(state, move |db| {
+            let (final_reply, abort_plan) = crate::db::transact(state, move |db| {
+                let abort = |db: &mut Db, reply: Reply| {
+                    let cleanup =
+                        abort_creating_fork(db, &sr_id, &fork_op, &target_generation, &actor);
+                    let commit = cleanup.is_some();
+                    ((reply, cleanup), commit)
+                };
                 let caller = match resolve_api_caller_checked(
                     db,
                     proc_token.as_deref(),
@@ -5483,24 +5849,74 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                     expected_uid,
                 ) {
                     Ok(Some(c)) => c,
-                    Ok(None) => return Reply::error("Sign in to Cloud first", 401),
-                    Err(r) => return r,
+                    Ok(None) => return abort(db, Reply::error("Sign in to Cloud first", 401)),
+                    Err(r) => return abort(db, r),
                 };
-                create_sysroot_with_catalog_and_backing_db(
+                if is_org_deleting(db, &org_id) {
+                    return abort(db, Reply::error("Organization is being deleted", 409));
+                }
+                let now = auth::now();
+                let verified = match catalog::verify_catalog_entry_for_claim(
                     db,
                     &caller,
-                    &org_slug,
-                    &ns_slug,
-                    body,
-                    Some(resolved_cid),
+                    &resolved_cid,
+                    &org_id,
                     pin.as_deref(),
-                    auth::now(),
-                    OciClaimBacking::MaterializedDigestOci {
-                        image_ref: canonical_ref,
-                    },
-                )
+                    now,
+                ) {
+                    Ok(v) => v,
+                    Err(r) => return abort(db, r),
+                };
+                if !ct_eq_str(&verified.root_digest_sha384, &expected_root_sha384) {
+                    return abort(
+                        db,
+                        err_catalog_root_digest_mismatch(
+                            "Catalog root_digest_sha384 changed during claim",
+                        ),
+                    );
+                }
+                if allow_public_unencrypted && !verified.allow_public_unencrypted {
+                    return abort(
+                        db,
+                        Reply::error(
+                            "PublicUnencrypted catalog authorization is no longer valid",
+                            403,
+                        ),
+                    );
+                }
+                let create_eval = crate::iam::check_permission_actor(
+                    db,
+                    &org_id,
+                    &org_slug,
+                    &sr_id,
+                    Some("sysroot"),
+                    Some(SysrootBacking::Oci.as_str()),
+                    &caller,
+                    "sysroot.roots.create",
+                );
+                if !create_eval.allowed {
+                    return abort(
+                        db,
+                        Reply::error(&format!("Permission denied: {}", create_eval.reason), 403),
+                    );
+                }
+                let Some(record) =
+                    finish_digest_oci_claim(db, &sr_id, &fork_op, &target_generation)
+                else {
+                    return abort(db, Reply::error("Catalog claim reservation lost", 409));
+                };
+                let view = sysroot_claim_view_for_caller_at(db, &caller, record, now);
+                let mut reply = Reply::ok(json!({ "sysroot": view }));
+                reply.status = 201;
+                ((reply, None), true)
             })?;
-            Ok(reply)
+            if let Some(cleanup) = abort_plan {
+                let purge_reply = purge_and_finish(env, state, cleanup).await?;
+                if purge_reply.status != 200 {
+                    return Ok(purge_reply);
+                }
+            }
+            Ok(final_reply)
         }
         ClaimPlan::ForkVolume {
             sr_id,
@@ -5536,19 +5952,63 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
             {
                 Ok(Some(head)) => head,
                 Ok(None) | Err(Errno::ENOENT) => {
-                    abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
-                        .await;
+                    let _ = crate::db::transact(state, move |db| {
+                        let deleted = delete_uncommitted_creating_reservation(
+                            db,
+                            &sr_id,
+                            &fork_op,
+                            &target_generation,
+                        );
+                        (deleted, deleted)
+                    })?;
                     return Ok(err_catalog_backing_not_materialized(
                         "Catalog source volume is not materialized in storage",
                     ));
                 }
-                Err(e) => return fork_error(env, state, fork_op, actor, e).await,
+                Err(e) => {
+                    // Pre-commit observation failed (`commit: None`): delete uncommitted
+                    // reservation immediately so transient `EBUSY`/`EIO` never strands it (R2-H4).
+                    let deleted = crate::db::transact(state, {
+                        let sr_id = sr_id.clone();
+                        let fork_op = fork_op.clone();
+                        let target_generation = target_generation.clone();
+                        move |db| {
+                            let d = delete_uncommitted_creating_reservation(
+                                db,
+                                &sr_id,
+                                &fork_op,
+                                &target_generation,
+                            );
+                            (d, d)
+                        }
+                    })?;
+                    if !deleted {
+                        return claim_fork_error(
+                            env,
+                            state,
+                            sr_id,
+                            fork_op,
+                            target_generation,
+                            actor,
+                            e,
+                        )
+                        .await;
+                    }
+                    return Ok(api::errno_reply(&e.into()));
+                }
             };
 
             let observed_root_hex = cowtree::digest_to_hex(&observed.root);
             if !ct_eq_str(&observed_root_hex, &expected_root_sha384) {
-                abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
-                    .await;
+                let _ = crate::db::transact(state, move |db| {
+                    let deleted = delete_uncommitted_creating_reservation(
+                        db,
+                        &sr_id,
+                        &fork_op,
+                        &target_generation,
+                    );
+                    (deleted, deleted)
+                })?;
                 return Ok(err_catalog_root_digest_mismatch(
                     "Catalog source volume head root does not match signed root_digest_sha384",
                 ));
@@ -5569,11 +6029,22 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                 (row, true)
             })?;
             if saved.is_none() {
-                abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
-                    .await;
+                if let Some(pending) = abort_and_purge_creating(
+                    env,
+                    state,
+                    sr_id,
+                    fork_op,
+                    target_generation,
+                    actor,
+                )
+                .await?
+                {
+                    return Ok(pending);
+                }
                 return Ok(Reply::error("Catalog claim reservation changed", 409));
             }
 
+            let source_vol_for_recheck = source.0.clone();
             let commit_cmd = crate::storage_do::CatalogForkRequest {
                 fork: crate::storage_do::CatalogFork {
                     tenant,
@@ -5593,11 +6064,32 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
             match storage_fork(env, commit_cmd).await {
                 Ok(confirmed) if confirmed == revision => {}
                 Ok(_) => {
-                    abort_and_purge_creating(env, state, sr_id, fork_op, target_generation, actor)
-                        .await;
+                    if let Some(pending) = abort_and_purge_creating(
+                        env,
+                        state,
+                        sr_id,
+                        fork_op,
+                        target_generation,
+                        actor,
+                    )
+                    .await?
+                    {
+                        return Ok(pending);
+                    }
                     return Ok(Reply::error("Storage fork revision mismatch", 502));
                 }
-                Err(e) => return fork_error(env, state, fork_op, actor, e).await,
+                Err(e) => {
+                    return claim_fork_error(
+                        env,
+                        state,
+                        sr_id,
+                        fork_op,
+                        target_generation,
+                        actor,
+                        e,
+                    )
+                    .await;
+                }
             }
 
             let (final_reply, abort_plan) = crate::db::transact(state, move |db| {
@@ -5664,6 +6156,17 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                         Reply::error(&format!("Permission denied: {}", create_eval.reason), 403),
                     );
                 }
+                let Some(org_recheck) = get_org_by_slug(db, &org_slug) else {
+                    return abort(db, Reply::error("Organization not found", 404));
+                };
+                if let Err(r) = require_same_tenant_claim_fork_auth(
+                    db,
+                    &org_recheck,
+                    &caller,
+                    &source_vol_for_recheck,
+                ) {
+                    return abort(db, r);
+                }
                 if let Some(ref src_sr) = source_sr_id
                     && sysroot_generation(db, src_sr).as_ref() != Some(&source_generation)
                 {
@@ -5678,7 +6181,10 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                 ((reply, None), true)
             })?;
             if let Some(cleanup) = abort_plan {
-                let _ = purge_and_finish(env, state, cleanup).await;
+                let purge_reply = purge_and_finish(env, state, cleanup).await?;
+                if purge_reply.status != 200 {
+                    return Ok(purge_reply);
+                }
             }
             Ok(final_reply)
         }
@@ -5687,34 +6193,46 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
 
 async fn purge_sysroot(env: &Env, plan: &CatalogDelete) -> Result<Response> {
     let headers = Headers::new();
-    let (binding, name, url) = if let Some(name) = &plan.do_name {
-        headers.set(HDR_INTERNAL_SYSROOT, &plan.id)?;
-        if let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) {
-            headers.set(
-                crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
-                &cg.to_string(),
-            )?;
+    let (binding, name, url, payload) = match classify_sysroot_purge(plan) {
+        SysrootPurgeTarget::Authority { do_name } => {
+            headers.set(HDR_INTERNAL_SYSROOT, &plan.id)?;
+            if let Some(cg) = plan.claim_generation.filter(|&g| g >= 1) {
+                headers.set(
+                    crate::cloudfs_claims::HDR_INTERNAL_CLAIM_GEN,
+                    &cg.to_string(),
+                )?;
+            }
+            (
+                "AUTHORITY",
+                do_name,
+                "https://authority/internal/sysroot-purge",
+                serde_json::to_string(plan)?,
+            )
         }
-        (
-            "AUTHORITY",
-            name.clone(),
-            "https://authority/internal/sysroot-purge",
-        )
-    } else {
-        let tenant = plan
-            .tenant
-            .as_ref()
-            .ok_or_else(|| Error::RustError("Missing backing tenant".into()))?;
-        (
+        SysrootPurgeTarget::StorageVolume { tenant } => (
             "STORAGE",
             format!("tenant:{tenant}"),
             "https://storage/internal/catalog-delete",
-        )
+            serde_json::to_string(plan)?,
+        ),
+        // Phase 3 R3 H1/B4: Digest-only OCI claims (`tenant = None, volume_id = None`) release
+        // their `oci_claim_pins` without calling volume purge on a `None` tenant.
+        SysrootPurgeTarget::DigestOciUnpin { tenant } => (
+            "STORAGE",
+            format!("tenant:{tenant}"),
+            "https://storage/internal/oci-claim-unpin",
+            serde_json::to_string(&crate::storage_do::OciClaimUnpinRequest {
+                tenant,
+                sysroot_id: plan.id.clone(),
+                generation: plan.generation.clone(),
+            })?,
+        ),
+        SysrootPurgeTarget::Noop => return Response::ok(""),
     };
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
-        .with_body(Some(serde_json::to_string(plan)?.into()));
+        .with_body(Some(payload.into()));
     env.durable_object(binding)?
         .get_by_name(&name)?
         .fetch_with_request(Request::new_with_init(url, &init)?)
@@ -7410,7 +7928,7 @@ pub async fn handle(
             };
             if let Some(ref exp_root) = plan.expected_root_sha384 {
                 let Some(ref head) = revision else {
-                    abort_and_purge_creating(
+                    if let Some(pending) = abort_and_purge_creating(
                         env,
                         state,
                         plan.id,
@@ -7418,14 +7936,17 @@ pub async fn handle(
                         plan.target_generation,
                         plan.actor,
                     )
-                    .await;
+                    .await?
+                    {
+                        return Ok(pending);
+                    }
                     return Ok(err_catalog_backing_not_materialized(
                         "Source OCI sysroot volume is empty or not materialized in storage",
                     ));
                 };
                 let got_hex = cowtree::digest_to_hex(&head.root);
                 if !ct_eq_str(&got_hex, exp_root) {
-                    abort_and_purge_creating(
+                    if let Some(pending) = abort_and_purge_creating(
                         env,
                         state,
                         plan.id,
@@ -7433,7 +7954,10 @@ pub async fn handle(
                         plan.target_generation,
                         plan.actor,
                     )
-                    .await;
+                    .await?
+                    {
+                        return Ok(pending);
+                    }
                     return Ok(err_catalog_root_digest_mismatch(
                         "Source OCI sysroot head root does not match signed root_digest_sha384",
                     ));
@@ -7562,7 +8086,10 @@ pub async fn handle(
                 ((reply, None), true)
             })?;
             if let Some(cleanup) = abort_plan {
-                let _ = purge_and_finish(env, state, cleanup).await;
+                let purge_reply = purge_and_finish(env, state, cleanup).await?;
+                if purge_reply.status != 200 {
+                    return Ok(purge_reply);
+                }
             }
             Ok(final_reply)
         }
@@ -9523,6 +10050,7 @@ mod security_tests {
                 201
             );
             let root_sha = "c".repeat(96);
+            let pinned_ref = format!("registry/os@sha256:{}", "d".repeat(64));
             let manifest = catalog::CatalogDdiManifestV4 {
                 schema_version: catalog::SCHEMA_VERSION_V4,
                 publisher: "org:team-a".into(),
@@ -9534,7 +10062,7 @@ mod security_tests {
                 key_epoch: 1,
                 root_digest_sha384: root_sha.clone(),
                 encryption_mode: Some("encrypted".into()),
-                oci_ref: Some("registry/os:latest".into()),
+                oci_ref: Some(pinned_ref.clone()),
                 volume_id: None,
                 tenant: None,
                 description: None,
@@ -9569,7 +10097,7 @@ mod security_tests {
                     org: None,
                     tenant: None,
                     volume_id: None,
-                    oci_ref: Some("registry/os:latest".into()),
+                    oci_ref: Some(pinned_ref.clone()),
                     delegation_id: None,
                     encryption_mode: Some("encrypted".into()),
                 },
@@ -9587,7 +10115,7 @@ mod security_tests {
                     slug: "img".into(),
                     display_name: String::new(),
                     backing: SysrootBacking::Oci,
-                    image_ref: Some("registry/os:latest".into()),
+                    image_ref: Some(pinned_ref.clone()),
                     labels: BTreeMap::new(),
                     bootable: false,
                 },
@@ -9625,7 +10153,7 @@ mod security_tests {
                     slug: "img".into(),
                     display_name: String::new(),
                     backing: SysrootBacking::Oci,
-                    image_ref: Some("registry/os:latest".into()),
+                    image_ref: Some(pinned_ref.clone()),
                     labels: BTreeMap::new(),
                     bootable: false,
                 },
@@ -9636,7 +10164,6 @@ mod security_tests {
                 json!("catalog_backing_not_materialized")
             );
             // Materialized digest-pinned OCI claim succeeds (201) with NO empty volume_id.
-            let pinned_ref = format!("registry/os@sha256:{}", "d".repeat(64));
             let oci_ok = create_sysroot_with_catalog_and_backing_db(
                 &mut db,
                 &bob,
@@ -9646,7 +10173,7 @@ mod security_tests {
                     slug: "img".into(),
                     display_name: String::new(),
                     backing: SysrootBacking::Oci,
-                    image_ref: Some("registry/os:latest".into()),
+                    image_ref: Some(pinned_ref.clone()),
                     labels: BTreeMap::new(),
                     bootable: false,
                 },
@@ -10467,6 +10994,7 @@ mod security_tests {
                 volume_id: None,
                 do_name: Some(legacy_do),
                 claim_generation: None,
+                oci_pin_tenant: None,
             },
         );
         assert!(get_sysroot_by_id(&db, legacy_id).is_none());
@@ -10740,5 +11268,152 @@ mod security_tests {
             .unwrap_err(),
             Errno::EACCES
         );
+    }
+
+    #[test]
+    fn r3_h1_digest_only_oci_claim_delete_and_org_delete() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 601, "owner");
+        let owner = ApiCaller {
+            uid: 601,
+            username: "owner".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &owner,
+                CreateOrgReq {
+                    slug: "digorg".into(),
+                    display_name: "Digest Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        let sr_id = "sr:digorg:default:img1";
+        let gen1 = "0123456789abcdef0123456789abcdef";
+        let iref = format!("registry.internal/digorg/img@sha256:{}", "e".repeat(64));
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation, state) \
+             VALUES(?, 'org:digorg', 'ns:digorg:default', 'img1', 'Img 1', 'oci', NULL, NULL, ?, NULL, '{}', 601, 1, ?, 'ready')",
+            vec![text(sr_id), text(&iref), text(gen1)],
+        );
+        let sr = get_sysroot_by_id(&db, sr_id).expect("digest-only sysroot exists");
+        let plan = begin_sysroot_delete(&mut db, &sr, "user:601").expect("begin delete");
+        assert!(plan.tenant.is_none());
+        assert!(plan.volume_id.is_none());
+        assert_eq!(plan.oci_pin_tenant.as_deref(), Some("org-digorg"));
+        assert_eq!(
+            classify_sysroot_purge(&plan),
+            SysrootPurgeTarget::DigestOciUnpin {
+                tenant: "org-digorg".into()
+            }
+        );
+        // Legacy serialized plan without `oci_pin_tenant` still derives `org-digorg` from `id`.
+        let legacy_plan = CatalogDelete {
+            oci_pin_tenant: None,
+            ..plan
+        };
+        assert_eq!(
+            classify_sysroot_purge(&legacy_plan),
+            SysrootPurgeTarget::DigestOciUnpin {
+                tenant: "org-digorg".into()
+            }
+        );
+        finish_sysroot_delete(&mut db, &legacy_plan);
+        assert!(get_sysroot_by_id(&db, sr_id).is_none());
+
+        // Org deletion with a digest-only OCI claim prepares a `DigestOciUnpin` plan and completes cleanly.
+        let sr2_id = "sr:digorg:default:img2";
+        let gen2 = "fedcba9876543210fedcba9876543210";
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, do_name, labels_json, created_by, created_at, generation, state) \
+             VALUES(?, 'org:digorg', 'ns:digorg:default', 'img2', 'Img 2', 'oci', NULL, NULL, ?, NULL, '{}', 601, 2, ?, 'ready')",
+            vec![text(sr2_id), text(&iref), text(gen2)],
+        );
+        let (org_id, slug, created_at, pending) =
+            prepare_org_delete_db(&mut db, &owner, "digorg").expect("prepare org delete");
+        let plans = pending.expect("one pending digest-only plan");
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            classify_sysroot_purge(&plans[0]),
+            SysrootPurgeTarget::DigestOciUnpin {
+                tenant: "org-digorg".into()
+            }
+        );
+        finish_sysroot_delete(&mut db, &plans[0]);
+        let fin = finalize_org_delete_db(&mut db, &org_id, &slug, created_at);
+        assert_eq!(fin.status, 200, "{:?}", fin.body);
+        assert!(get_org_by_slug(&db, "digorg").is_none());
+    }
+
+    #[test]
+    fn r3_h4_creating_reservation_cleanup_and_deleting_transition() {
+        let mut db = Db::test_authority();
+        test_sql::user(&mut db, 602, "owner2");
+        let owner = ApiCaller {
+            uid: 602,
+            username: "owner2".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &owner,
+                CreateOrgReq {
+                    slug: "resorg".into(),
+                    display_name: "Res Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        let sr_id = "sr:resorg:default:claim1";
+        let gen1 = "11111111111111111111111111111111";
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, labels_json, created_by, created_at, state, fork_op, generation) \
+             VALUES(?, 'org:resorg', 'ns:resorg:default', 'claim1', 'Claim 1', 'oci', 'org-resorg', 'sr_resorg_default_claim1', '{}', 602, 1, 'creating', 'op-1', ?)",
+            vec![text(sr_id), text(gen1)],
+        );
+        // Wrong op or generation does not remove reservation.
+        assert!(!delete_uncommitted_creating_reservation(&mut db, sr_id, "op-other", gen1));
+        assert!(!delete_uncommitted_creating_reservation(&mut db, sr_id, "op-1", "bad-gen"));
+        // Pre-commit transient failure removes uncommitted reservation cleanly (no 409 stranding).
+        assert!(delete_uncommitted_creating_reservation(&mut db, sr_id, "op-1", gen1));
+        assert!(sysroot_generation(&db, sr_id).is_none());
+
+        // Post-observation reservation (with `source_revision` set) MUST NOT be deleted blindly;
+        // `abort_creating_fork` transitions `creating -> deleting` for DO fence/purge recovery.
+        let gen2 = "22222222222222222222222222222222";
+        db.run(
+            "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, labels_json, created_by, created_at, state, fork_op, source_revision, generation) \
+             VALUES(?, 'org:resorg', 'ns:resorg:default', 'claim1', 'Claim 1', 'oci', 'org-resorg', 'sr_resorg_default_claim1', '{}', 602, 2, 'creating', 'op-2', 'null', ?)",
+            vec![text(sr_id), text(gen2)],
+        );
+        assert!(!delete_uncommitted_creating_reservation(&mut db, sr_id, "op-2", gen2));
+        let plan = abort_creating_fork(&mut db, sr_id, "op-2", gen2, "user:602")
+            .expect("transitions creating -> deleting");
+        let state_after = db
+            .rows::<ConfigVal>("SELECT state AS v FROM sysroots WHERE id=?", vec![text(sr_id)])
+            .pop()
+            .map(|r| r.v);
+        assert_eq!(state_after.as_deref(), Some("deleting"));
+        assert_eq!(
+            classify_sysroot_purge(&plan),
+            SysrootPurgeTarget::StorageVolume {
+                tenant: "org-resorg".into()
+            }
+        );
+        finish_sysroot_delete(&mut db, &plan);
+        assert!(sysroot_generation(&db, sr_id).is_none());
     }
 }
