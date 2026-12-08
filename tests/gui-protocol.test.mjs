@@ -1669,11 +1669,65 @@ test('R4 H7/H8: closeOnLeaving routes secondary claims with keepalive fetch and 
       origin: 'https://os.example',
       clearServerShare: false,
       fetchFn: async (url, init) => {
-        wipeFetches.push({ url: String(url), method: init?.method });
+        wipeFetches.push({ url: String(url), method: init?.method, headers: init?.headers });
         return new Response('{}', { status: 200 });
       },
     });
     assert.equal(wipeFetches.length, 0, 'clearServerShare: false must not call DELETE /api/cloud-auth/unlock-share');
+
+    // R5 H6: mid-flight `shouldClearServerShare` returning false AFTER `vault_lock` skips DELETE.
+    let vaultLockedFirst = false;
+    await pqcWipeVaultOnLogout({
+      origin: 'https://os.example',
+      clearServerShare: true,
+      expectedUid: 1007,
+      kernelPort: {
+        request: async (op) => {
+          if (op === 'vault_lock') vaultLockedFirst = true;
+          return { workerAck: true, workerErased: true, idbWiped: true };
+        },
+      },
+      shouldClearServerShare: async () => {
+        assert.equal(vaultLockedFirst, true, 'shouldClearServerShare must run AFTER vault_lock await');
+        return false;
+      },
+      fetchFn: async (url, init) => {
+        wipeFetches.push({ url: String(url), method: init?.method, headers: init?.headers });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(wipeFetches.length, 0, 'R5 H6: revoked shouldClearServerShare must suppress DELETE unlock-share');
+
+    // R5 H6: authorized `shouldClearServerShare` attaches `X-OS-Expected-Uid`.
+    await pqcWipeVaultOnLogout({
+      origin: 'https://os.example',
+      clearServerShare: true,
+      expectedUid: 1007,
+      kernelPort: {
+        request: async () => ({ workerAck: true, workerErased: true, idbWiped: true }),
+      },
+      shouldClearServerShare: async () => true,
+      fetchFn: async (url, init) => {
+        wipeFetches.push({ url: String(url), method: init?.method, headers: init?.headers });
+        return new Response('{}', { status: 200 });
+      },
+    });
+    assert.equal(wipeFetches.length, 1);
+    assert.equal(wipeFetches[0].method, 'DELETE');
+    assert.equal(new Headers(wipeFetches[0].headers).get('X-OS-Expected-Uid'), '1007');
+
+    // R5 H6 / H8->M / L3 wiring checks across app.js & client.js.
+    const [appSrc, clientSrc] = await Promise.all([
+      readFile(new URL('../web/app.js', import.meta.url), 'utf8'),
+      readFile(new URL('../web/kernel/client.js', import.meta.url), 'utf8'),
+    ]);
+    assert.ok(appSrc.includes('shouldClearServerShare: () => canRunRemote()'));
+    assert.ok(appSrc.includes('pendingCloudLogoutUid'));
+    assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(expectedUid)"));
+    assert.ok(appSrc.includes("'X-OS-Expected-Uid': String(pendingCloudLogoutUid)"));
+    assert.ok(clientSrc.includes('portal.selfSignOutGen === expectedSessionGen'));
+    assert.ok(clientSrc.includes('response: redactAccountPortalResponse(portal, response)'));
+    assert.ok(clientSrc.includes('keyless: _kl'));
   } finally {
     globalThis.fetch = origFetch;
     if (origNav === undefined) delete globalThis.navigator;

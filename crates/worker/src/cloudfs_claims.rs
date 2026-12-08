@@ -1166,6 +1166,8 @@ pub(crate) async fn handle_internal_authorize_sysroot_job(
         #[serde(default)]
         sa_principal: Option<String>,
         #[serde(default)]
+        expected_sa_uid: Option<u32>,
+        #[serde(default)]
         ns: String,
         #[serde(default)]
         read_only: bool,
@@ -1188,32 +1190,37 @@ pub(crate) async fn handle_internal_authorize_sysroot_job(
         if db.meta("sysroot_id").is_some() {
             return (Err(JobAuthErr::Errno(Errno::EACCES)), false);
         }
-        let (read_only, live_hex) = match crate::tenancy::authorize_sysroot_for_job(
+        let job_auth = match crate::tenancy::authorize_sysroot_for_job(
             db,
             &asked.sysroot_id,
             asked.cloud_uid,
             asked.sa_principal.as_deref(),
+            asked.expected_sa_uid,
             &asked.ns,
             asked.read_only,
         ) {
             Ok(v) => v,
             Err(e) => return (Err(JobAuthErr::Errno(e)), false),
         };
-        if live_hex != asked.expected_hex_gen {
+        if job_auth.generation != asked.expected_hex_gen {
             return (Err(JobAuthErr::Errno(Errno::ESTALE)), false);
         }
         let expected = active_generation_for_authorized_sysroot(db, &asked.sysroot_id);
         match check_claim_generation(expected, asked.expected_generation) {
-            Ok(gen_val) => (Ok((read_only, gen_val, live_hex)), false),
+            Ok(gen_val) => (Ok((job_auth, gen_val)), false),
             Err(body) => (Err(JobAuthErr::Stale(body)), false),
         }
     })?;
     match outcome {
-        Ok((read_only, gen_val, generation)) => {
+        Ok((job_auth, gen_val)) => {
             let mut resp = Response::from_json(&json!({
-                "read_only": read_only,
+                "read_only": job_auth.read_only,
                 "claim_generation": gen_val,
-                "generation": generation,
+                "generation": job_auth.generation,
+                "uid": job_auth.uid,
+                "gid": job_auth.gid,
+                "groups": job_auth.groups,
+                "root_squashed": job_auth.root_squashed,
             }))?;
             resp.headers_mut()
                 .set(HDR_INTERNAL_CLAIM_GEN, &gen_val.to_string())?;

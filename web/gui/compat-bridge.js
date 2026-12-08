@@ -974,10 +974,13 @@ export function installDesktopCompatBridge({
       // H8 & R4 H9: Fail closed to local-only when the kernel did not assert live `cloud_access: true`,
       // and re-query live `binding.cloudAccess` + cloud session gen across async awaits.
       const allowRemoteCloud = cmd.cloud_access === true;
-      const checkLiveCloudAccess = async () => {
+      const checkLiveCloudAccess = async (expectedSessionGen = null) => {
         if (!allowRemoteCloud || sessionStale()) return false;
         try {
-          const res = await port.request('gui_portal_cloud_access', { request_id, surface_id });
+          const payload = Number.isInteger(expectedSessionGen)
+            ? { request_id, surface_id, expected_session_gen: expectedSessionGen }
+            : { request_id, surface_id };
+          const res = await port.request('gui_portal_cloud_access', payload);
           return res?.alive === true && res?.cloud_access === true;
         } catch {
           return false;
@@ -1076,6 +1079,9 @@ export function installDesktopCompatBridge({
           }
           const { local, cloud } = await gatherAccountPortalState(status, {
             cloudAccess: allowRemoteCloud && status?.local_only !== true,
+            checkCloudAccess: () => checkLiveCloudAccess(
+              Number.isInteger(status?.cloud_session_gen) ? status.cloud_session_gen : null,
+            ),
           });
           await sendOutcome({
             status: 'state',

@@ -1836,20 +1836,36 @@ export async function pqcLockVault(options = {}) {
   }
 
   // Step 4: Retryable server unlock-share cleanup (reported separately from Worker erasure).
+  // R5 H6: Re-verify optional live `shouldClearServerShare()` right before issuing the
+  // ambient-cookie DELETE (after `vault_lock` / `wipeVaultIdb` awaits) and attach
+  // `X-OS-Expected-Uid` when provided so a mid-flight drop or account swap cannot wipe another
+  // session's server share.
   let serverShareCleared = false;
   let serverShareError = null;
-  if (options.clearServerShare !== false) {
+  let doClearServerShare = options.clearServerShare !== false;
+  if (doClearServerShare && typeof options.shouldClearServerShare === 'function') {
+    try {
+      doClearServerShare = Boolean(await options.shouldClearServerShare());
+    } catch {
+      doClearServerShare = false;
+    }
+  }
+  if (doClearServerShare) {
+    const deleteHeaders = { ...(options.headers ?? {}) };
+    if (Number.isInteger(options.expectedUid) && options.expectedUid >= 0) {
+      deleteHeaders['X-OS-Expected-Uid'] = String(options.expectedUid);
+    }
     try {
       await fetchJson('/api/cloud-auth/unlock-share', {
         method: 'DELETE',
         origin: options.origin,
         fetchFn: options.fetchFn,
-        headers: options.headers,
+        headers: deleteHeaders,
       });
       serverShareCleared = true;
     } catch (err) {
-      if (err?.status === 404) {
-        serverShareCleared = true;
+      if (err?.status === 404 || err?.status === 409) {
+        serverShareCleared = err?.status === 404;
       } else {
         serverShareCleared = false;
         serverShareError = String(err?.message ?? err);

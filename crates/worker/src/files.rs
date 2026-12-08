@@ -200,6 +200,8 @@ struct Grant {
     chunks: Vec<(u64, String)>,
     #[serde(default)]
     extents: Vec<crate::cloud_data::Extent>,
+    #[serde(default)]
+    digest_pending: bool,
 }
 
 thread_local! {
@@ -676,7 +678,15 @@ pub async fn read(req: Request, env: &Env) -> Result<Response> {
     };
     let length = if size == 0 { 0 } else { end - start + 1 };
     headers.set("Content-Length", &length.to_string())?;
-    if req.method() == Method::Head || length == 0 {
+    if req.method() == Method::Head {
+        return Ok(Response::empty()?.with_status(status).with_headers(headers));
+    }
+    // R5 M5: Fail fast with 409 EBUSY on GET of an unfinished digest-verified upload instead of
+    // returning 200/206 headers and stalling 60s waiting on withheld unverified prefix chunks.
+    if grant.state != "complete" && grant.digest_pending {
+        return crate::api::errno_reply(&abi::Errno::EBUSY.into()).response();
+    }
+    if length == 0 {
         return Ok(Response::empty()?.with_status(status).with_headers(headers));
     }
     let reader = Reader {

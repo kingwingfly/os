@@ -118,6 +118,7 @@ async function api(url, options) {
 // and connects `/api/events` WebSocket via `mediaBroker`. NEVER mutates local `/etc/passwd`!
 let cloudSignedIn = false;
 let pendingCloudLogout = false;
+let pendingCloudLogoutUid = null;
 
 async function flushPendingCloudSignOut() {
   let revStatus = null;
@@ -126,8 +127,14 @@ async function flushPendingCloudSignOut() {
   } catch { /* retry later when online */ }
   if (pendingCloudLogout) {
     try {
-      const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
-      if (res.ok) pendingCloudLogout = false;
+      const headers = Number.isInteger(pendingCloudLogoutUid) && pendingCloudLogoutUid >= 0
+        ? { 'X-OS-Expected-Uid': String(pendingCloudLogoutUid) }
+        : {};
+      const res = await fetch('/api/cloud-auth/logout', { method: 'POST', headers });
+      if (res.ok || res.status === 409) {
+        pendingCloudLogout = false;
+        pendingCloudLogoutUid = null;
+      }
     } catch { /* stay pending until acknowledged */ }
   }
   return {
@@ -1000,6 +1007,7 @@ async function cloudSignIn(username, password, scope, extraOpts = {}) {
     scope: checkedScope,
   });
   pendingCloudLogout = false;
+  pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
   desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
@@ -1107,6 +1115,7 @@ async function cloudRegister(username, password, scope, extraOpts = {}) {
     scope: checkedScope,
   });
   pendingCloudLogout = false;
+  pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
   desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));
@@ -1118,14 +1127,19 @@ async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = 
   purgeAllPendingSaKeys();
   dismissOneTimeSecretDialogs();
   dismissMountSasDialogs();
-  // R4 H8 & H9: Re-check live portal `cloudAccess` + cloud-session generation across awaits so a
-  // cloud-attenuated or mid-flight-revoked portal cannot trigger ambient-cookie server calls
-  // (`DELETE /api/cloud-auth/unlock-share` or `POST /api/cloud-auth/logout`).
-  const canRunRemote = async () => {
+  // R4 H8 & H9 / R5 H6: Re-check live portal `cloudAccess` + cloud-session generation immediately
+  // before every ambient-cookie mutation (`DELETE /api/cloud-auth/unlock-share` and
+  // `POST /api/cloud-auth/logout`), and bind both immediate calls and `pendingCloudLogout` retries
+  // to the initiating session's `cloud_uid` via `X-OS-Expected-Uid`.
+  const canRunRemote = async (expectedSessionGen = null) => {
     if (!remoteLogout) return false;
     if (typeof checkRemoteLogout !== 'function') return true;
-    try { return Boolean(await checkRemoteLogout()); } catch { return false; }
+    try { return Boolean(await checkRemoteLogout(expectedSessionGen)); } catch { return false; }
   };
+  const beforeStatus = await cloudStatus().catch(() => null);
+  const expectedUid = (beforeStatus?.signed_in && Number.isInteger(beforeStatus?.cloud_uid) && beforeStatus.cloud_uid >= 0)
+    ? beforeStatus.cloud_uid
+    : null;
   let allowRemote = await canRunRemote();
   cloudSignedIn = false;
   desktopBridge.mediaBroker.setCloudSignedIn(false);
@@ -1133,18 +1147,30 @@ async function cloudSignOut({ remoteLogout = true, checkRemoteLogout = null } = 
     origin: location.origin,
     kernelPort: kernelPort(),
     clearServerShare: allowRemote,
+    shouldClearServerShare: () => canRunRemote(),
+    expectedUid,
   }).catch(err => ({
     workerErased: false,
     workerError: String(err?.message ?? err),
   }));
-  // Re-check live portal cloudAccess right before ending the local kernel session.
+  // Re-check live portal cloudAccess right before ending the local kernel session, then re-verify
+  // post-teardown against the exact `cloud_session_gen` stamped by this sign-out call right before
+  // `POST /api/cloud-auth/logout`.
   allowRemote = allowRemote && await canRunRemote();
   const status = await cloudSignOutKernel();
+  allowRemote = allowRemote && await canRunRemote(
+    Number.isInteger(status?.cloud_session_gen) ? status.cloud_session_gen : null,
+  );
   if (allowRemote) {
     pendingCloudLogout = true;
+    pendingCloudLogoutUid = expectedUid;
     try {
-      const res = await fetch('/api/cloud-auth/logout', { method: 'POST' });
-      if (res.ok) pendingCloudLogout = false;
+      const headers = expectedUid !== null ? { 'X-OS-Expected-Uid': String(expectedUid) } : {};
+      const res = await fetch('/api/cloud-auth/logout', { method: 'POST', headers });
+      if (res.ok || res.status === 409) {
+        pendingCloudLogout = false;
+        pendingCloudLogoutUid = null;
+      }
     } catch { /* remain pending until retried online */ }
   }
   const combined = {
@@ -1188,6 +1214,7 @@ async function attachPendingCloudFromGreeter() {
     scope: checkedScope,
   });
   pendingCloudLogout = false;
+  pendingCloudLogoutUid = null;
   cloudSignedIn = !!status?.signed_in;
   desktopBridge.mediaBroker.setCloudSignedIn(cloudSignedIn);
   window.dispatchEvent(new CustomEvent('os:cloud-changed', { detail: status }));

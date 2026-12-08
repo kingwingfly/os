@@ -309,6 +309,60 @@ pub async fn handle(
             });
             continue;
         }
+        // R5 H5: Stream-verify concatenated SHA-384 over R2 chunks before finalizing any fixed-size
+        // digest-bound upload (`size: Some, sha256: Some`) on `close(2)`.
+        let mut verified_fixed_digest: Option<crate::fds::VerifiedFixedDigest> = None;
+        if let Call::Close { fd } = &call {
+            let fd_num = fd.number();
+            let checking = session.clone();
+            let plan = transact(state, move |db| {
+                let p = checking
+                    .of(db)
+                    .ok()
+                    .and_then(|acting| {
+                        let probe = Call::Close {
+                            fd: abi::FdRef::Fd(fd_num),
+                        };
+                        check_access_and_page_target(db, &checking, &acting, &probe).ok()?;
+                        let sid = acting.sid.as_deref()?;
+                        let ro = is_read_only(&checking, &acting);
+                        crate::fds::fixed_digest_close_plan(
+                            db,
+                            sid,
+                            fd_num,
+                            acting.owner().as_deref(),
+                            ro,
+                        )
+                    });
+                (p, false)
+            })?;
+            if let Some(plan) = plan {
+                let verify_res = verify_fixed_digest_r2(env, &plan).await;
+                awaited = true;
+                if session.ext_auth.is_some() {
+                    match reauthorize_secondary_grant(env, &session, cookie.as_deref(), internal_ro)
+                        .await
+                    {
+                        Ok(refreshed) => {
+                            session = refreshed;
+                            awaited = false;
+                        }
+                        Err(error) => {
+                            results.push(Return::Err(error));
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(matched) = verify_res {
+                    verified_fixed_digest = Some(crate::fds::VerifiedFixedDigest {
+                        file_id: plan.file_id,
+                        expected_sha: plan.expected_sha,
+                        chunks: plan.chunks.into_iter().map(|(i, k, _)| (i, k)).collect(),
+                        matched,
+                    });
+                }
+            }
+        }
         // A remote task signalled: its runner wakes. A numeric pid is a registry process's,
         // which has no runner.
         let wakes = match &call {
@@ -324,9 +378,28 @@ pub async fn handle(
                 call,
                 Call::Open { .. } | Call::Close { .. } | Call::Discard { .. } | Call::Ioctl { .. }
             );
-            let result = asking
-                .of(db)
-                .and_then(|acting| run(db, &asking, &acting, call));
+            let result = asking.of(db).and_then(|acting| {
+                if let (Call::Close { fd }, Some(proof)) = (&call, verified_fixed_digest.as_ref()) {
+                    let sid = acting.sid.as_deref().ok_or(Errno::EBADF)?;
+                    check_access_and_page_target(db, &asking, &acting, &call)?;
+                    if let Some(credential) = &acting.credential {
+                        crate::executor::authorize(db, credential, &acting.process.cred, &call)?;
+                        authorize_process_v1(db, Some(sid), credential, &call)?;
+                    }
+                    let closed = crate::fds::close_with_verified_digest(
+                        db,
+                        sid,
+                        &acting.process.cred,
+                        fd.number(),
+                        acting.owner().as_deref(),
+                        is_read_only(&asking, &acting),
+                        Some(proof),
+                    )?;
+                    serde_json::to_value(closed).map_err(|e| Error::because(Errno::EIO, e.to_string()))
+                } else {
+                    run(db, &asking, &acting, call)
+                }
+            });
             let commit = result.is_ok() || descriptors;
             let result = match result {
                 Ok(value) => Return::Ok(value),
@@ -564,9 +637,10 @@ impl Session {
                         .filter(|c| c.job().is_some())
                     {
                         job_cred.check_instance(self.instance_id.as_deref())?;
+                        let cred = crate::tenancy::constrain_job_identity(&job_cred.identity(), ext)?;
                         (
                             Process {
-                                cred: job_cred.identity(),
+                                cred,
                                 umask: self.umask.unwrap_or(job_cred.umask),
                             },
                             Some(job_cred),
@@ -834,6 +908,53 @@ async fn reauthorize_secondary_grant(
             Err(secondary_reauth_error(status, body.as_deref()))
         }
     }
+}
+
+/// Stream-hash every committed R2 chunk `0..chunk_count` sequentially in bounded memory and
+/// verify total byte length + concatenated SHA-384 hex against `plan.expected_sha` (R5 H5).
+async fn verify_fixed_digest_r2(
+    env: &Env,
+    plan: &crate::fds::FixedDigestPlan,
+) -> std::result::Result<bool, Error> {
+    use futures_util::StreamExt as _;
+    use sha2::{Digest as _, Sha384};
+
+    let io = |e: worker::Error| Error::because(Errno::EIO, e.to_string());
+    let bucket = env.bucket("FILES").map_err(io)?;
+    let mut hasher = Sha384::new();
+    let mut total = 0u64;
+    for (_, key, expected_len) in &plan.chunks {
+        let Some(obj) = bucket.get(key).execute().await.map_err(io)? else {
+            return Ok(false);
+        };
+        if obj.size() != *expected_len {
+            return Ok(false);
+        }
+        let mut chunk_read = 0u64;
+        if *expected_len > 0 {
+            let Some(body) = obj.body() else {
+                return Ok(false);
+            };
+            let mut stream = body.stream().map_err(io)?;
+            while let Some(piece) = stream.next().await {
+                let piece = piece.map_err(io)?;
+                chunk_read = chunk_read.saturating_add(piece.len() as u64);
+                if chunk_read > *expected_len {
+                    return Ok(false);
+                }
+                hasher.update(&piece);
+            }
+        }
+        if chunk_read != *expected_len {
+            return Ok(false);
+        }
+        total = total.saturating_add(chunk_read);
+    }
+    if total != plan.expected_size {
+        return Ok(false);
+    }
+    let actual = os_image::hex(&hasher.finalize());
+    Ok(actual.eq_ignore_ascii_case(&plan.expected_sha))
 }
 
 async fn discard_uploaded_chunk(env: &Env, state: &State, object: &str) {
@@ -1350,7 +1471,7 @@ fn run(
     let (key, guest) = (session.key.as_deref(), session.guest.as_deref());
     let (process, sid, caller) = (&acting.process, acting.sid.as_deref(), &acting.credential);
     if let Some(credential) = caller {
-        crate::executor::authorize(db, credential, &call)?;
+        crate::executor::authorize(db, credential, &process.cred, &call)?;
         authorize_process_v1(db, sid, credential, &call)?;
         if let Some(driver) = device_probe(&call).driver(db, sid) {
             credential.check_device(driver)?;

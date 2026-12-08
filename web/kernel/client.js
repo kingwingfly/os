@@ -2569,14 +2569,16 @@ async function startOrRestartDesktop(restart) {
   }
   return task;
 }
-function guiInput(event) {
+function guiInput(eventOrBuilder) {
   const epoch = seatEpoch, session = guiSession();
+  const opHint = typeof eventOrBuilder === 'function' ? '' : eventOrBuilder.op;
   const sent = inputQueue.then(() => enqueueSeat(() => {
     if (epoch !== seatEpoch) throw { errno: 'ESTALE' };
+    const event = typeof eventOrBuilder === 'function' ? eventOrBuilder() : eventOrBuilder;
     kernel.gui_host_event(JSON.stringify(event));
     if (event.op === 'pointer_down' || event.op === 'key' || event.op === 'paste') guiActivation = { surface: event.surface_id, session };
     if (event.op === 'host_focus' || (event.op === 'seat_active' && !event.active)) guiActivation = null;
-  }, () => guiExecutor?.wakeGuiSeat(), event.op === 'document_message' ? 0 : 32));
+  }, () => guiExecutor?.wakeGuiSeat(), opHint === 'document_message' ? 0 : 32));
   inputQueue = sent.catch(() => {});
   return sent;
 }
@@ -2709,17 +2711,55 @@ function portalMatchesLive(portal) {
       (!job || job.session === portal.session);
   } catch { return false; }
 }
-function livePortalCloudAccess(portal, { requireSameSessionGen = true } = {}) {
+function livePortalCloudAccess(portal, { requireSameSessionGen = true, expectedSessionGen = null } = {}) {
   if (!portal || !currentPortal(portal)) return false;
   try {
     if (!Boolean(bindingFor(portal.surface).cloudAccess)) return false;
   } catch {
     return false;
   }
-  if (requireSameSessionGen && portal.cloudSessionGen !== portalCloudMint.getSessionGen()) {
+  const curGen = portalCloudMint.getSessionGen();
+  if (Number.isInteger(expectedSessionGen)) {
+    return portal.selfSignOutGen === expectedSessionGen && curGen === expectedSessionGen;
+  }
+  if (requireSameSessionGen && portal.cloudSessionGen !== curGen) {
     return false;
   }
   return true;
+}
+function redactAccountPortalResponse(portal, response) {
+  if (
+    portal.kind !== 'account'
+    || response?.outcome?.status !== 'state'
+    || !response.outcome.cloud
+    || typeof response.outcome.cloud !== 'object'
+  ) {
+    return response;
+  }
+  const requireSameGen = !accountActionRequiresCloudAccess(portal.action);
+  const liveBinding = livePortalCloudAccess(portal, { requireSameSessionGen: false });
+  const liveCloud = livePortalCloudAccess(portal, { requireSameSessionGen: requireSameGen });
+  if (!portal.cloudAccess || !liveCloud) {
+    const {
+      context: _ctx,
+      user_id: _uid,
+      key_version: _kv,
+      keyless: _kl,
+      recovery_key_verified_at: _rk,
+      vault_status_error: _vse,
+      vault_status_code: _vsc,
+      ...localCloud
+    } = response.outcome.cloud;
+    if (!portal.cloudAccess || !liveBinding) {
+      localCloud.registration_mode = 'closed';
+      localCloud.registration_enabled = false;
+    }
+    return {
+      ...response,
+      outcome: { ...response.outcome, cloud: localCloud },
+    };
+  }
+  return response;
 }
 function currentPortal(portal) {
   return Boolean(portal && guiPortals.get(portal.request) === portal && portalMatchesLive(portal));
@@ -3923,7 +3963,13 @@ async function guiRequest(type, args) {
     if (!portal || portal.surface !== args?.surface_id || !currentPortal(portal)) {
       return { alive: false, cloud_access: false, cloud_session_gen: portalCloudMint.getSessionGen() };
     }
-    const cloudAccess = livePortalCloudAccess(portal, { requireSameSessionGen: true });
+    const expectedSessionGen = Number.isInteger(args?.expected_session_gen)
+      ? args.expected_session_gen
+      : null;
+    const cloudAccess = livePortalCloudAccess(portal, {
+      requireSameSessionGen: true,
+      expectedSessionGen,
+    });
     return { alive: true, cloud_access: cloudAccess, cloud_session_gen: portalCloudMint.getSessionGen() };
   }
   if (type === 'gui_portal_result') {
@@ -3935,65 +3981,48 @@ async function guiRequest(type, args) {
       throw { errno: 'EACCES', detail: 'grant outcomes must commit atomically through gui_portal_commit' };
     }
     const portal = guiPortals.get(request_id);
-    if (!portal || portal.surface !== surface_id || response?.portal !== portal.kind || !currentPortal(portal)) {
-      if (portal) retirePortal(portal, true, Boolean(portal.session && portal.session !== guiSession()));
+    if (!portal || portal.delivering || portal.surface !== surface_id || response?.portal !== portal.kind || !currentPortal(portal)) {
+      if (portal && !portal.delivering) {
+        retirePortal(portal, true, Boolean(portal.session && portal.session !== guiSession()));
+      }
       throw { errno: 'ECANCELED' };
     }
-    // R4 H9: Evaluate live `binding.cloudAccess` (and session gen for non-session-mutating
-    // account actions) post-await rather than trusting the open-time snapshot `portal.cloudAccess`.
-    const requireSameGen = portal.kind === 'account' && !accountActionRequiresCloudAccess(portal.action);
-    const liveCloud = portal.kind === 'account'
-      ? livePortalCloudAccess(portal, { requireSameSessionGen: requireSameGen })
-      : Boolean(portal.cloudAccess);
-    guiPortals.delete(request_id);
+    portal.delivering = true;
     if (portal.vaultGrantToken) {
       vaultHost.revokePortalVaultGrant(portal.vaultGrantToken);
       portal.vaultGrantToken = null;
     }
-    let deliveredResponse = response;
-    // H8/H9 defense-in-depth: never deliver remote cloud context fields to a `!cloudAccess` surface.
-    if (
-      portal.kind === 'account'
-      && (!portal.cloudAccess || !liveCloud)
-      && response?.outcome?.status === 'state'
-      && response.outcome.cloud
-      && typeof response.outcome.cloud === 'object'
-    ) {
-      const {
-        context: _ctx,
-        user_id: _uid,
-        key_version: _kv,
-        recovery_key_verified_at: _rk,
-        vault_status_error: _vse,
-        vault_status_code: _vsc,
-        ...localCloud
-      } = response.outcome.cloud;
-      deliveredResponse = {
-        ...response,
-        outcome: { ...response.outcome, cloud: localCloud },
-      };
+    // R5 H8→M & L3: Retain `portal` until `enqueueSeat` actually admits the event so any backoff
+    // retry re-evaluates live `binding.cloudAccess` + cloud-session generation and strips remote
+    // fields (including `keyless`) immediately before `kernel.gui_host_event`.
+    try {
+      await guiInput(() => {
+        if (!currentPortal(portal)) throw { errno: 'ECANCELED' };
+        return {
+          op: 'portal_result',
+          request_id,
+          surface_id,
+          response: redactAccountPortalResponse(portal, response),
+        };
+      });
+      if (
+        portal.kind === 'account'
+        && portal.action?.action === 'create_sa_key'
+        && response?.outcome?.status === 'sa_key_generated'
+        && typeof portal.action.org_slug === 'string' && SAFE_GRANT_SEG_RE.test(portal.action.org_slug)
+        && typeof portal.action.sa_id === 'string' && SAFE_GRANT_SEG_RE.test(portal.action.sa_id)
+      ) {
+        addGuiCloudApiGrant(
+          portal.surface,
+          portal.session,
+          'POST',
+          `/api/cloud/orgs/${portal.action.org_slug}/service-accounts/${portal.action.sa_id}/keys`,
+          15_000,
+        );
+      }
+    } finally {
+      if (guiPortals.get(request_id) === portal) guiPortals.delete(request_id);
     }
-    if (
-      portal.kind === 'account'
-      && portal.action?.action === 'create_sa_key'
-      && response?.outcome?.status === 'sa_key_generated'
-      && typeof portal.action.org_slug === 'string' && SAFE_GRANT_SEG_RE.test(portal.action.org_slug)
-      && typeof portal.action.sa_id === 'string' && SAFE_GRANT_SEG_RE.test(portal.action.sa_id)
-    ) {
-      addGuiCloudApiGrant(
-        portal.surface,
-        portal.session,
-        'POST',
-        `/api/cloud/orgs/${portal.action.org_slug}/service-accounts/${portal.action.sa_id}/keys`,
-        15_000,
-      );
-    }
-    await guiInput({
-      op: 'portal_result',
-      request_id,
-      surface_id,
-      response: deliveredResponse,
-    });
     return null;
   }
   if (type === 'gui_portal_commit') {
@@ -4792,20 +4821,35 @@ async function dispatch(message, host, tab, internal = false) {
       return res;
     }
     case 'cloud_sign_out': {
-      // H17 + B1: Bump session generation, clear mint caches & vault grants, and retire in-flight
-      // cloud portals synchronously before awaiting sign-out teardown (local-only `cloud_sign_out`
-      // portal itself remains open to report completion).
+      // H17 + B1 + R5 H6: Capture any currently authorized `cloud_sign_out` account portal before
+      // bumping `cloud_session_gen`, so `POST /api/cloud-auth/logout` can re-verify live
+      // `binding.cloudAccess` and confirm no newer sign-in/switch occurred during PID 1 teardown.
+      const eligibleSignOutPortals = [];
+      for (const p of guiPortals.values()) {
+        if (
+          p.kind === 'account'
+          && p.action?.action === 'cloud_sign_out'
+          && livePortalCloudAccess(p, { requireSameSessionGen: true })
+        ) {
+          eligibleSignOutPortals.push(p);
+        }
+      }
       resetPortalCloudSessionState({ retireAccountPortals: true });
+      const signOutSessionGen = portalCloudMint.getSessionGen();
+      for (const p of eligibleSignOutPortals) {
+        p.selfSignOutGen = signOutSessionGen;
+      }
       // Zeroize any unlocked PQC secret bundle immediately on cloud logout and notify sibling tabs (H5),
       // EXCEPT when invoked for a remote BroadcastChannel invalidation (Codex New High 1: no feedback loop).
       try {
-        return await executeKernelCloudSignOut({
+        const res = await executeKernelCloudSignOut({
           args,
           zeroizeVaultCustody,
           getCloudStatus: () => (kernel ? JSON.parse(kernel.cloud_status()) : null),
           driveCloudOnlineTarget,
           cloudSignOut: async () => JSON.parse(await kernel.cloud_sign_out()),
         });
+        return { ...(res && typeof res === 'object' ? res : {}), cloud_session_gen: signOutSessionGen };
       } finally {
         portalCloudMint.invalidate();
       }

@@ -192,12 +192,14 @@ pub(crate) async fn authorize_sysroot_job_edge(
     }
     let headers = Headers::new();
     headers.set("Content-Type", "application/json")?;
+    let expected_sa_uid = ext.sa_principal.as_ref().map(|_| ext.uid);
     let body = serde_json::json!({
         "sysroot_id": ext.sysroot_id,
         "expected_generation": expected_generation,
         "expected_hex_gen": ext.generation,
         "cloud_uid": ext.cloud_uid,
         "sa_principal": ext.sa_principal,
+        "expected_sa_uid": expected_sa_uid,
         "ns": ext.ns,
         "read_only": ext.read_only || prior_read_only,
     })
@@ -227,23 +229,32 @@ pub(crate) async fn authorize_sysroot_job_edge(
             return Ok(Err(api::errno_reply(&abi::Errno::ESTALE.into()).response()?));
         }
     };
-    let val: serde_json::Value = resp.json().await?;
-    let Some(live_ro) = val.get("read_only").and_then(serde_json::Value::as_bool) else {
+    #[derive(serde::Deserialize)]
+    struct JobAuthReply {
+        read_only: bool,
+        claim_generation: u64,
+        generation: String,
+        uid: u32,
+        gid: u32,
+        groups: Vec<u32>,
+        root_squashed: bool,
+    }
+    let raw_reply = resp.text().await?;
+    let Ok(reply) = serde_json::from_str::<JobAuthReply>(&raw_reply) else {
         return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
     };
-    if val
-        .get("generation")
-        .and_then(serde_json::Value::as_str)
-        != Some(ext.generation.as_str())
-        || val
-            .get("claim_generation")
-            .and_then(serde_json::Value::as_u64)
-            != Some(verified_gen)
-    {
+    if reply.generation != ext.generation || reply.claim_generation != verified_gen {
         return Ok(Err(api::errno_reply(&abi::Errno::ESTALE.into()).response()?));
     }
+    if expected_sa_uid.is_some_and(|exp| reply.uid != exp) {
+        return Ok(Err(api::errno_reply(&abi::Errno::EACCES.into()).response()?));
+    }
     let mut merged = ext.clone();
-    merged.read_only = ext.read_only || prior_read_only || live_ro;
+    merged.read_only = ext.read_only || prior_read_only || reply.read_only;
+    merged.uid = reply.uid;
+    merged.gid = reply.gid;
+    merged.groups = reply.groups;
+    merged.root_squashed = reply.root_squashed;
     merged.credential = None;
     Ok(Ok(merged))
 }

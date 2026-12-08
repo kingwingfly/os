@@ -1681,7 +1681,8 @@ pub(crate) struct StagedCommit {
     pub(crate) tmp_name: String,
     pub(crate) target_name: String,
     pub(crate) tmp_node: vfs::NodeId,
-    pub(crate) target_node: vfs::NodeId,
+    /// `Some(ino)` for atomic overwrite of an existing target; `None` for exclusive staged create.
+    pub(crate) target_node: Option<vfs::NodeId>,
     pub(crate) target_mode: u16,
 }
 
@@ -11096,7 +11097,7 @@ impl Kernel {
                         tmp_name,
                         target_name: leaf_name.to_owned(),
                         tmp_node: tmp_entry.handle.node,
-                        target_node: existing.handle.node,
+                        target_node: Some(existing.handle.node),
                         target_mode,
                     };
                     let fref = FileRef::new_mounted_with_type(
@@ -11118,6 +11119,93 @@ impl Kernel {
                     | Errno::ENAMETOOLONG
                     | Errno::EOPNOTSUPP,
                 ) => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// R5 H4: Stage a newly created verified file (`size` or `sha256`) inside a private `0o600`
+    /// hidden sibling and atomically publish it with `RenameFlags::NOREPLACE` on `close()`, so
+    /// CloudFS/local readers never observe unchecked bytes at the final path before verification.
+    /// Skips `HostFs`/`HelperFs` mounts to preserve their zero-sidecar contract.
+    #[allow(clippy::too_many_arguments)]
+    async fn try_open_staged_create(
+        vfs: &Vfs,
+        parent_pin: &vfs::MountPin,
+        parent_handle: &Handle,
+        leaf_name: &str,
+        cred: &Cred,
+        req_flags: u32,
+        create_mode: u16,
+        umask: u16,
+    ) -> vfs::Result<Option<(FileRef, vfs::Entry, StagedCommit)>> {
+        if (req_flags & abi::O_PATH) != 0 || parent_pin.effective_rdonly() {
+            return Ok(None);
+        }
+        if !matches!(
+            parent_pin.fstype(),
+            vfs::FsType::Cloud | vfs::FsType::Cowfs | vfs::FsType::TmpFs | vfs::FsType::Opfs
+        ) {
+            return Ok(None);
+        }
+        let req_opts = vfs::OpenOptions::from_flags(req_flags)?;
+        let req_access = req_opts.access()?;
+        if req_access == vfs::Access::Path {
+            return Ok(None);
+        }
+        static CREATE_STAGE_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let mut prefix_end = leaf_name.len().min(180);
+        while prefix_end > 0 && !leaf_name.is_char_boundary(prefix_end) {
+            prefix_end -= 1;
+        }
+        let prefix = &leaf_name[..prefix_end];
+        let target_mode = (create_mode & !umask) & 0o777;
+        let mut tmp_opts = vfs::OpenOptions::new();
+        if req_access.reads() {
+            tmp_opts.read(true);
+        }
+        if req_access.writes() {
+            tmp_opts.write(true);
+        }
+        tmp_opts.create(true).create_new(true);
+        for _ in 0..8 {
+            let seq = CREATE_STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_name = format!(".{prefix}.os-create.{seq}");
+            match parent_pin
+                .guard_op(
+                    cred,
+                    true,
+                    true,
+                    parent_pin
+                        .fs()
+                        .create(cred, parent_handle, &tmp_name, 0o600, &tmp_opts),
+                )
+                .await
+            {
+                Ok((tmp_entry, tmp_open)) => {
+                    let staged = StagedCommit {
+                        parent: parent_handle.clone(),
+                        tmp_name,
+                        target_name: leaf_name.to_owned(),
+                        tmp_node: tmp_entry.handle.node,
+                        target_node: None,
+                        target_mode,
+                    };
+                    let fref = FileRef::new_mounted_with_type(
+                        parent_pin.clone(),
+                        tmp_open,
+                        tmp_entry.handle.clone(),
+                        Some(FileType::File),
+                        cred.clone(),
+                        &tmp_opts,
+                        vfs.releases(),
+                    );
+                    return Ok(Some((fref, tmp_entry, staged)));
+                }
+                Err(Errno::EEXIST) => continue,
+                Err(Errno::ENAMETOOLONG | Errno::EOPNOTSUPP) => return Ok(None),
                 Err(e) => return Err(e),
             }
         }
@@ -11661,48 +11749,57 @@ impl Kernel {
             return Err(Errno::ESTALE);
         }
 
-        let cur_dst = fs
-            .lookup(cred, &staged.parent, &staged.target_name)
-            .await
-            .map_err(|_| Errno::ESTALE)?;
-        let want_target_node = expected_version
-            .map(|(h, _)| h.node)
-            .unwrap_or(staged.target_node);
-        if cur_dst.handle.node != want_target_node {
-            return Err(Errno::ESTALE);
-        }
-        if let Some((_, expected_ver)) = expected_version {
-            let actual_ver =
-                Self::compute_local_file_version_on_fs(fs, cred, &cur_dst.handle).await?;
-            if actual_ver != *expected_ver {
-                return Err(Errno::ESTALE);
-            }
-            // Tight final revision check immediately prior to `rename` (zero extraneous I/O).
-            let re_tmp = fs
-                .lookup(cred, &staged.parent, &staged.tmp_name)
-                .await
-                .map_err(|_| Errno::ESTALE)?;
-            if re_tmp.handle.node != staged.tmp_node
-                || re_tmp.metadata.nlink != 1
-                || re_tmp.metadata.size != post_tmp.metadata.size
-                || re_tmp.metadata.mtime != post_tmp.metadata.mtime
-                || re_tmp.metadata.ctime != post_tmp.metadata.ctime
-                || (re_tmp.metadata.mode & 0o777) != staged.target_mode
-            {
-                return Err(Errno::ESTALE);
-            }
-            let re_dst = fs
+        let rename_flags = if let Some(target_node) = staged.target_node {
+            let cur_dst = fs
                 .lookup(cred, &staged.parent, &staged.target_name)
                 .await
                 .map_err(|_| Errno::ESTALE)?;
-            if re_dst.handle.node != want_target_node
-                || re_dst.metadata.size != cur_dst.metadata.size
-                || re_dst.metadata.mtime != cur_dst.metadata.mtime
-                || re_dst.metadata.ctime != cur_dst.metadata.ctime
-            {
+            let want_target_node = expected_version
+                .map(|(h, _)| h.node)
+                .unwrap_or(target_node);
+            if cur_dst.handle.node != want_target_node {
                 return Err(Errno::ESTALE);
             }
-        }
+            if let Some((_, expected_ver)) = expected_version {
+                let actual_ver =
+                    Self::compute_local_file_version_on_fs(fs, cred, &cur_dst.handle).await?;
+                if actual_ver != *expected_ver {
+                    return Err(Errno::ESTALE);
+                }
+                // Tight final revision check immediately prior to `rename` (zero extraneous I/O).
+                let re_tmp = fs
+                    .lookup(cred, &staged.parent, &staged.tmp_name)
+                    .await
+                    .map_err(|_| Errno::ESTALE)?;
+                if re_tmp.handle.node != staged.tmp_node
+                    || re_tmp.metadata.nlink != 1
+                    || re_tmp.metadata.size != post_tmp.metadata.size
+                    || re_tmp.metadata.mtime != post_tmp.metadata.mtime
+                    || re_tmp.metadata.ctime != post_tmp.metadata.ctime
+                    || (re_tmp.metadata.mode & 0o777) != staged.target_mode
+                {
+                    return Err(Errno::ESTALE);
+                }
+                let re_dst = fs
+                    .lookup(cred, &staged.parent, &staged.target_name)
+                    .await
+                    .map_err(|_| Errno::ESTALE)?;
+                if re_dst.handle.node != want_target_node
+                    || re_dst.metadata.size != cur_dst.metadata.size
+                    || re_dst.metadata.mtime != cur_dst.metadata.mtime
+                    || re_dst.metadata.ctime != cur_dst.metadata.ctime
+                {
+                    return Err(Errno::ESTALE);
+                }
+            }
+            abi::fs::RenameFlags::empty()
+        } else {
+            match fs.lookup(cred, &staged.parent, &staged.target_name).await {
+                Err(Errno::ENOENT) => abi::fs::RenameFlags::NOREPLACE,
+                Ok(_) => return Err(Errno::EEXIST),
+                Err(e) => return Err(e),
+            }
+        };
         if has_live_fd() {
             return Err(Errno::ESTALE);
         }
@@ -11716,7 +11813,7 @@ impl Kernel {
                 &staged.tmp_name,
                 &staged.parent,
                 &staged.target_name,
-                abi::fs::RenameFlags::empty(),
+                rename_flags,
             ),
         )
         .await?;
@@ -11892,6 +11989,11 @@ impl Kernel {
         let truncates = !is_path_open && (flags & abi::O_TRUNC) != 0;
         let writes_access = !is_path_open && (flags & abi::O_ACCMODE) != abi::O_RDONLY;
         let mutates_open = writes_access || truncates;
+        // R5 H4: Reject `O_APPEND` combined with `sha256` or `size` client-side before delegation
+        // or local open (matching server `fds.rs` `EINVAL`).
+        if !is_path_open && (flags & abi::O_APPEND) != 0 && (size.is_some() || sha256.is_some()) {
+            return Err(Errno::EINVAL.into());
+        }
         if page_sid.is_some()
             && !is_path_open
             && (size.is_some() || sha256.is_some() || version.is_some() || is_streaming_recording)
@@ -12073,6 +12175,38 @@ impl Kernel {
                 }
             }
         }
+        if page_sid.is_some()
+            && created
+            && !is_path_open
+            && (size.is_some() || sha256.is_some())
+            && let WalkResult::MissingLast {
+                parent_pin,
+                parent,
+                name,
+                ..
+            } = &resolved
+        {
+            let cred = vfs.process_cred(pid)?;
+            let umask = vfs.process_fs_context(pid)?.borrow().umask;
+            if let Some((fref, tmp_entry, staged)) = Self::try_open_staged_create(
+                vfs,
+                parent_pin,
+                &parent.handle,
+                name,
+                &cred,
+                flags,
+                mode,
+                umask,
+            )
+            .await?
+            {
+                creation = Some((parent.handle.clone(), staged.tmp_name.clone()));
+                commit_rename = Some(staged);
+                staged_open = Some((fref, tmp_entry));
+            } else if parent_pin.fstype() == vfs::FsType::Cloud && sha256.is_some() {
+                return Err(Errno::EIO.into());
+            }
+        }
         let wasi_versioned = page_sid.is_none()
             && !is_path_open
             && (size.is_some() || sha256.is_some() || version.is_some());
@@ -12154,6 +12288,36 @@ impl Kernel {
                     }
                     local_rollback_bytes = rb;
                     expected_version = Some((entry.handle.clone(), expected.clone()));
+                }
+            }
+            if created
+                && (size.is_some() || sha256.is_some())
+                && let WalkResult::MissingLast {
+                    parent_pin,
+                    parent,
+                    name,
+                    ..
+                } = &resolved
+            {
+                let cred = vfs.process_cred(pid)?;
+                let umask = vfs.process_fs_context(pid)?.borrow().umask;
+                if let Some((fref, tmp_entry, staged)) = Self::try_open_staged_create(
+                    vfs,
+                    parent_pin,
+                    &parent.handle,
+                    name,
+                    &cred,
+                    flags,
+                    mode,
+                    umask,
+                )
+                .await?
+                {
+                    creation = Some((parent.handle.clone(), staged.tmp_name.clone()));
+                    commit_rename = Some(staged);
+                    staged_open = Some((fref, tmp_entry));
+                } else if parent_pin.fstype() == vfs::FsType::Cloud && sha256.is_some() {
+                    return Err(Errno::EIO.into());
                 }
             }
             if mutates_open
@@ -12393,6 +12557,7 @@ impl Kernel {
         if let Some(meta) = self.vfs_rt.borrow_mut().proc_meta.get_mut(&pid) {
             meta.attenuated_kfds.remove(&fd);
             if wasi_versioned {
+                let mutates_file = mutates_open || created;
                 meta.versioned_kfds.insert(
                     fd,
                     LocalVersionedFd {
@@ -12401,9 +12566,9 @@ impl Kernel {
                         commit_rename,
                         expected_version,
                         created,
-                        mutates: mutates_open,
-                        expected_size: if mutates_open { size } else { None },
-                        expected_sha256: if mutates_open { sha256 } else { None },
+                        mutates: mutates_file,
+                        expected_size: if mutates_file { size } else { None },
+                        expected_sha256: if mutates_file { sha256 } else { None },
                         rollback_bytes: local_rollback_bytes,
                     },
                 );
@@ -14641,5 +14806,178 @@ mod l25c_ioctl_validation_tests {
             ),
             Ok(())
         );
+    }
+
+    #[test]
+    fn r6_h4_staged_create_hides_unverified_bytes_and_uses_noreplace() {
+        now_or_never(async {
+            let clock: Rc<dyn Fn() -> (u64, u32)> = Rc::new(|| (1_700_000_000, 0));
+            let mem = Rc::new(MemFs::new(
+                FsId("tmpfs:test-r6-h4".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (1_700_000_000, 0)),
+            ));
+            let root_handle = mem.root();
+            let fs: Rc<dyn Filesystem> = mem;
+            let backing = Rc::new(MountBacking::new(fs.clone(), vfs::FsType::TmpFs));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(clock));
+            let vfs = Vfs::boot("test-r6-h4", backing, "tmpfs", factory)
+                .await
+                .unwrap();
+            let pin = vfs.system_namespace().borrow().root_entry().slot.pin();
+            let cred = Cred::root();
+            let lock = Rc::new(Mutex::new(()));
+            let good_sha = image::hex(&Sha384::digest(b"verified-new"));
+            // 1. Staged create writes to a private `0o600` sibling; final name stays ENOENT.
+            let (fref, tmp_ent, staged) = Kernel::try_open_staged_create(
+                &vfs,
+                &pin,
+                &root_handle,
+                "fresh.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_CREAT,
+                0o666,
+                0o026,
+            )
+            .await
+            .unwrap()
+            .expect("staged create");
+            assert_eq!(tmp_ent.metadata.mode & 0o777, 0o600);
+            assert!(staged.target_node.is_none());
+            assert_eq!(staged.target_mode, 0o640);
+            fref.write_at_as(&cred, b"wrong-bytes", 0).await.unwrap();
+            assert_eq!(
+                fs.lookup(&cred, &root_handle, "fresh.txt").await.unwrap_err(),
+                Errno::ENOENT,
+                "unverified bytes must never appear at final path before close"
+            );
+            fref.close().await.unwrap();
+
+            // 2. Digest mismatch fails closed with EIO without publishing `fresh.txt`.
+            let err = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged,
+                None,
+                Some(&good_sha),
+                None,
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Errno::EIO);
+            assert_eq!(
+                fs.lookup(&cred, &root_handle, "fresh.txt").await.unwrap_err(),
+                Errno::ENOENT
+            );
+            Kernel::unlink_staged_sibling(
+                &fs,
+                &pin,
+                &cred,
+                &root_handle,
+                &staged.tmp_name,
+                staged.tmp_node,
+            )
+            .await
+            .unwrap();
+
+            // 3. Valid staged create rejects EEXIST if a concurrent creator materialized the target.
+            let (fref2, _, staged2) = Kernel::try_open_staged_create(
+                &vfs,
+                &pin,
+                &root_handle,
+                "raced.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_CREAT,
+                0o644,
+                0o022,
+            )
+            .await
+            .unwrap()
+            .expect("staged2");
+            fref2.write_at_as(&cred, b"verified-new", 0).await.unwrap();
+            fref2.close().await.unwrap();
+            let mut c_opts = vfs::OpenOptions::new();
+            c_opts.write(true).create(true).create_new(true);
+            let (winner, w_open) = fs
+                .create(&cred, &root_handle, "raced.txt", 0o600, &c_opts)
+                .await
+                .unwrap();
+            fs.release(&w_open).await.unwrap();
+            let err2 = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged2,
+                None,
+                Some(&good_sha),
+                None,
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err2, Errno::EEXIST);
+            assert_eq!(
+                fs.lookup(&cred, &root_handle, "raced.txt").await.unwrap().handle.node,
+                winner.handle.node
+            );
+            Kernel::unlink_staged_sibling(
+                &fs,
+                &pin,
+                &cred,
+                &root_handle,
+                &staged2.tmp_name,
+                staged2.tmp_node,
+            )
+            .await
+            .unwrap();
+
+            // 4. Valid staged create with missing target publishes atomically with `target_mode`.
+            let (fref3, _, staged3) = Kernel::try_open_staged_create(
+                &vfs,
+                &pin,
+                &root_handle,
+                "fresh.txt",
+                &cred,
+                abi::O_WRONLY | abi::O_CREAT,
+                0o666,
+                0o026,
+            )
+            .await
+            .unwrap()
+            .expect("staged3");
+            fref3.write_at_as(&cred, b"verified-new", 0).await.unwrap();
+            fref3.close().await.unwrap();
+            let pub_meta = Kernel::publish_staged_overwrite_inner(
+                &fs,
+                &pin,
+                &cred,
+                &staged3,
+                None,
+                Some(&good_sha),
+                None,
+                true,
+                Rc::clone(&lock),
+                || false,
+            )
+            .await
+            .unwrap();
+            assert_eq!(pub_meta.mode & 0o777, 0o640);
+            let final_ent = fs.lookup(&cred, &root_handle, "fresh.txt").await.unwrap();
+            assert_eq!(final_ent.handle.node, staged3.tmp_node);
+            assert_eq!(
+                fs.lookup(&cred, &root_handle, &staged3.tmp_name).await.unwrap_err(),
+                Errno::ENOENT
+            );
+        })
+        .expect("future ready");
     }
 }

@@ -3229,18 +3229,72 @@ pub(crate) fn authorize_sysroot(
     })
 }
 
-/// Re-evaluate live primary IAM authorization for a running secondary `JobRunner` task (R4 H1).
-/// Returns `(effective_read_only, live_hex_generation)` monotonically (`prior_read_only || !can_write`),
-/// failing closed (`EACCES`) when the submitting principal is absent, locked, disabled, removed from
-/// the org, blocked by SSO/deny policy, or lacks both `mount_rw` and `mount_ro`.
+/// Live primary IAM and POSIX authorization returned for a running secondary `JobRunner` task
+/// (R4 H1 / R5 H1–H2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct JobSysrootAuth {
+    pub read_only: bool,
+    pub generation: String,
+    pub uid: u32,
+    pub gid: u32,
+    pub groups: Vec<u32>,
+    pub root_squashed: bool,
+}
+
+/// Constrain a secondary `JobRunner` credential's launch-time POSIX identity by the freshly
+/// revalidated primary `AuthorizedSysroot` (R5 H1–H2):
+/// - Service accounts require an exact `uid` match (`EACCES` on slug delete+recreate).
+/// - Revoked `posix_root` / enabled `root_squash` / removed org groups take effect immediately.
+/// - Mid-run privilege grants (`posix_root` or newly added supplementary groups) never escalate a
+///   non-root job beyond its launch-time credential.
+pub(crate) fn constrain_job_identity(
+    base: &os_core::permissions::Identity,
+    ext: &AuthorizedSysroot,
+) -> std::result::Result<os_core::permissions::Identity, Errno> {
+    if ext.sa_principal.is_some() && base.id != ext.uid {
+        return Err(Errno::EACCES);
+    }
+    let id = if base.id != 0 && ext.uid == 0 {
+        base.id
+    } else {
+        ext.uid
+    };
+    let group = if base.group != 0 && ext.gid == 0 {
+        base.group
+    } else {
+        ext.gid
+    };
+    let groups = if base.id == 0 {
+        ext.groups
+            .iter()
+            .copied()
+            .filter(|&g| id == 0 || g != 0)
+            .collect()
+    } else {
+        base.groups
+            .iter()
+            .copied()
+            .filter(|g| ext.groups.contains(g))
+            .collect()
+    };
+    Ok(os_core::permissions::Identity { id, group, groups })
+}
+
+/// Re-evaluate live primary IAM and POSIX authorization for a running secondary `JobRunner` task
+/// (R4 H1 / R5 H1–H2). Enforces monotonic `read_only` (`prior_read_only || !can_write`), binds
+/// service-account principals to their non-reused `expected_sa_uid`, recomputes live POSIX
+/// `(uid, gid, groups, root_squashed)`, and fails closed (`EACCES`) when the submitting principal
+/// is absent, locked, disabled, replaced, removed from the org, blocked by SSO/deny policy, or
+/// lacks both `mount_rw` and `mount_ro`.
 pub(crate) fn authorize_sysroot_for_job(
     db: &Db,
     id: &str,
     cloud_uid: Option<u32>,
     sa_principal: Option<&str>,
+    expected_sa_uid: Option<u32>,
     ns: &str,
     prior_read_only: bool,
-) -> std::result::Result<(bool, String), Errno> {
+) -> std::result::Result<JobSysrootAuth, Errno> {
     if id == DEFAULT_SYSROOT_ID {
         return Err(Errno::EACCES);
     }
@@ -3250,6 +3304,7 @@ pub(crate) fn authorize_sysroot_for_job(
     }
     let generation = sysroot_generation(db, &sr.id).ok_or(Errno::ESTALE)?;
     let caller = if let Some(sp) = sa_principal.map(str::trim).filter(|s| !s.is_empty()) {
+        let exp_uid = expected_sa_uid.ok_or(Errno::EACCES)?;
         let rest = sp.strip_prefix("serviceAccount:").ok_or(Errno::EACCES)?;
         let (p_org, slug) = rest.split_once(':').ok_or(Errno::EACCES)?;
         if p_org != sr.org_slug || !has_table(db, "service_accounts") {
@@ -3266,7 +3321,7 @@ pub(crate) fn authorize_sysroot_for_job(
                 vec![text(&sr.org_id), text(slug)],
             )
             .pop()
-            .filter(|r| r.disabled == 0)
+            .filter(|r| r.disabled == 0 && r.posix_uid == exp_uid)
             .ok_or(Errno::EACCES)?;
         ApiCaller {
             uid: sa.posix_uid,
@@ -3315,7 +3370,38 @@ pub(crate) fn authorize_sysroot_for_job(
     if !can_write && !check("sysroot.roots.mount_ro") {
         return Err(Errno::EACCES);
     }
-    Ok((prior_read_only || !can_write, generation))
+    let read_only = prior_read_only || !can_write;
+    let posix_root = caller.sa_principal.is_none() && check("sysroot.roots.posix_root");
+    let config = crate::iam::get_sysroot_posix_config(db, &sr.id);
+    let (uid, gid, groups) = if caller.sa_principal.is_some() {
+        (caller.uid, caller.uid, vec![])
+    } else {
+        let profile =
+            crate::iam::get_or_default_oslogin_profile(db, caller.uid).ok_or(Errno::EACCES)?;
+        (
+            profile.posix_uid,
+            profile.posix_gid,
+            crate::iam::caller_org_group_gids(db, &sr.org_id, caller.uid),
+        )
+    };
+    let posix = resolve_posix_identity(
+        caller.uid,
+        uid,
+        gid,
+        &groups,
+        read_only,
+        posix_root,
+        config.root_squash,
+        config.fs_group,
+    );
+    Ok(JobSysrootAuth {
+        read_only,
+        generation,
+        uid: posix.uid,
+        gid: posix.gid,
+        groups: posix.groups,
+        root_squashed: posix.root_squashed,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -9023,18 +9109,16 @@ mod security_tests {
         let expected_hex = sysroot_generation(&db, sr_id).expect("hex gen");
 
         // Owner starts RW; monotonic `prior_read_only = true` stays RO even for owner.
-        assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, Some(711), None, "", false).unwrap(),
-            (false, expected_hex.clone())
-        );
-        assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, Some(711), None, "", true).unwrap(),
-            (true, expected_hex.clone())
-        );
+        let a_rw = authorize_sysroot_for_job(&db, sr_id, Some(711), None, None, "", false).unwrap();
+        assert!(!a_rw.read_only);
+        assert_eq!(a_rw.generation, expected_hex);
+        let a_ro = authorize_sysroot_for_job(&db, sr_id, Some(711), None, None, "", true).unwrap();
+        assert!(a_ro.read_only);
+        assert_eq!(a_ro.generation, expected_hex);
 
         // Missing principal fails closed.
         assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, None, None, "", false).unwrap_err(),
+            authorize_sysroot_for_job(&db, sr_id, None, None, None, "", false).unwrap_err(),
             Errno::EACCES
         );
 
@@ -9053,10 +9137,88 @@ mod security_tests {
             .status,
             200
         );
-        assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap(),
-            (false, expected_hex.clone())
+        let b_rw = authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap();
+        assert!(!b_rw.read_only);
+        assert_eq!(b_rw.generation, expected_hex);
+        // R5 H2: Live POSIX identity recomputation reflects group add/remove and `constrain_job_identity`
+        // drops revoked `uid = 0` & removed groups without ever escalating a non-root job.
+        db.run(
+            "INSERT INTO org_groups(id, org_id, slug, display_name, created_at, gid_seq) \
+             VALUES('grp:joborg:ops', 'org:joborg', 'ops', 'Ops', 1, 1)",
+            vec![],
         );
+        db.run(
+            "INSERT INTO org_group_members(group_id, uid) VALUES('grp:joborg:ops', 712)",
+            vec![],
+        );
+        let b_with_grp =
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap();
+        assert!(
+            b_with_grp.groups.len() > b_rw.groups.len(),
+            "org group membership must reflect in recomputed job groups"
+        );
+        let ops_gid = *b_with_grp
+            .groups
+            .iter()
+            .find(|g| !b_rw.groups.contains(g))
+            .expect("ops gid");
+        db.run(
+            "DELETE FROM org_group_members WHERE group_id = 'grp:joborg:ops' AND uid = 712",
+            vec![],
+        );
+        let b_no_grp =
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap();
+        assert!(!b_no_grp.groups.contains(&ops_gid));
+
+        let make_ext = |uid: u32, gid: u32, groups: Vec<u32>, sa: Option<&str>| AuthorizedSysroot {
+            sysroot_id: sr_id.into(),
+            do_name: os_cloud_iam::tenancy::cloudfs_do_name(sr_id),
+            generation: expected_hex.clone(),
+            read_only: false,
+            root_squashed: false,
+            credential: None,
+            uid,
+            gid,
+            groups,
+            ns: String::new(),
+            cloud_uid: sa.is_none().then_some(712),
+            sa_principal: sa.map(str::to_owned),
+        };
+        // Launch-time root (`posix_root`) drops immediately to non-root once revoked.
+        let root_base = os_core::permissions::Identity {
+            id: 0,
+            group: 0,
+            groups: [0].into_iter().collect(),
+        };
+        let dropped =
+            constrain_job_identity(&root_base, &make_ext(712, 712, vec![712, 3001], None)).unwrap();
+        assert_eq!((dropped.id, dropped.group), (712, 712));
+        assert!(!dropped.groups.contains(&0));
+        assert!(dropped.groups.contains(&3001));
+        // Non-root job drops removed group `ops_gid`, never escalates to newly granted `uid=0` or `9999`.
+        let nonroot_base = os_core::permissions::Identity {
+            id: 712,
+            group: 712,
+            groups: [712, ops_gid].into_iter().collect(),
+        };
+        let clamped =
+            constrain_job_identity(&nonroot_base, &make_ext(0, 0, vec![712, 9999], None)).unwrap();
+        assert_eq!((clamped.id, clamped.group), (712, 712));
+        assert_eq!(clamped.groups, [712].into_iter().collect());
+        // SA uid mismatch rejected with EACCES.
+        assert_eq!(
+            constrain_job_identity(
+                &os_core::permissions::Identity {
+                    id: 200001,
+                    group: 200001,
+                    groups: Default::default(),
+                },
+                &make_ext(200002, 200002, vec![], Some("serviceAccount:joborg:ci")),
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+
         assert_eq!(
             upsert_member_db(
                 &mut db,
@@ -9071,37 +9233,92 @@ mod security_tests {
             .status,
             200
         );
-        assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap(),
-            (true, expected_hex.clone())
+        assert!(
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false)
+                .unwrap()
+                .read_only
         );
         let mut bob_u = db.user("bob").unwrap();
         bob_u.locked = true;
         db.set_user("bob", &bob_u);
         assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap_err(),
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap_err(),
             Errno::EACCES
         );
         bob_u.locked = false;
         db.set_user("bob", &bob_u);
         db.run("DELETE FROM org_members WHERE org_id = 'org:joborg' AND uid = 712", vec![]);
         assert_eq!(
-            authorize_sysroot_for_job(&db, sr_id, Some(712), None, "", false).unwrap_err(),
+            authorize_sysroot_for_job(&db, sr_id, Some(712), None, None, "", false).unwrap_err(),
             Errno::EACCES
         );
 
-        // Disabled service account fails closed.
+        // R5 H1: Service account requires matching non-reused `expected_sa_uid` (rejects missing
+        // UID, disabled SA, and same-slug delete+recreate with a new monotonic `posix_uid`).
         db.run(
             "INSERT INTO service_accounts(id, org_id, slug, display_name, posix_uid, disabled, created_by, created_at) \
-             VALUES('sa:joborg:ci', 'org:joborg', 'ci', 'CI', 200001, 1, 711, 1)",
+             VALUES('sa:joborg:ci', 'org:joborg', 'ci', 'CI', 200001, 0, 711, 1)",
+            vec![],
+        );
+        db.run(
+            "INSERT INTO iam_bindings(id, org_id, resource_id, role, principal, created_by, created_at) \
+             VALUES('bnd:ci', 'org:joborg', ?, ?, 'serviceAccount:joborg:ci', 711, 1)",
+            vec![text(sr_id), text(os_cloud_iam::iam::ROLE_SYSROOT_WRITER)],
+        );
+        let sa_ok = authorize_sysroot_for_job(
+            &db,
+            sr_id,
+            None,
+            Some("serviceAccount:joborg:ci"),
+            Some(200001),
+            "",
+            false,
+        )
+        .unwrap();
+        assert!(!sa_ok.read_only && sa_ok.uid == 200001);
+        assert_eq!(
+            authorize_sysroot_for_job(
+                &db,
+                sr_id,
+                None,
+                Some("serviceAccount:joborg:ci"),
+                None,
+                "",
+                false,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        // Delete & recreate `ci` with new monotonic `posix_uid = 200002` -> old job (200001) rejected!
+        db.run(
+            "UPDATE service_accounts SET posix_uid = 200002 WHERE id = 'sa:joborg:ci'",
             vec![],
         );
         assert_eq!(
             authorize_sysroot_for_job(
                 &db,
                 sr_id,
-                Some(200001),
+                None,
                 Some("serviceAccount:joborg:ci"),
+                Some(200001),
+                "",
+                false,
+            )
+            .unwrap_err(),
+            Errno::EACCES
+        );
+        // Disabled SA rejected even when UID matches.
+        db.run(
+            "UPDATE service_accounts SET disabled = 1 WHERE id = 'sa:joborg:ci'",
+            vec![],
+        );
+        assert_eq!(
+            authorize_sysroot_for_job(
+                &db,
+                sr_id,
+                None,
+                Some("serviceAccount:joborg:ci"),
+                Some(200002),
                 "",
                 false,
             )

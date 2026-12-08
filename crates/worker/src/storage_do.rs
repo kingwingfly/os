@@ -67,7 +67,7 @@ const VOLUME_ENCRYPTION_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_encrypt
 const VOLUME_DEK_WRAPS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_dek_wraps(volume_id TEXT NOT NULL,origin_lineage_id TEXT NOT NULL,key_epoch INTEGER NOT NULL,recipient_kid_hex TEXT NOT NULL,granter_kid_hex TEXT NOT NULL,wrap_json TEXT NOT NULL,pending_rotation_handoff INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(volume_id,origin_lineage_id,key_epoch,recipient_kid_hex))";
 const VOLUME_DEK_REQUEST_RECEIPTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_dek_request_receipts(request_id TEXT PRIMARY KEY,volume_id TEXT NOT NULL,volume_incarnation INTEGER NOT NULL DEFAULT 0,origin_lineage_id TEXT NOT NULL,key_epoch INTEGER NOT NULL,recipient_kid_hex TEXT NOT NULL,granter_kid_hex TEXT NOT NULL,dek_commit_b64 TEXT NOT NULL,wrap_sha384_hex TEXT NOT NULL DEFAULT '',status TEXT NOT NULL DEFAULT 'installed',attempt_seq INTEGER NOT NULL DEFAULT 0,installed_at INTEGER NOT NULL)";
 const VOLUME_KEYRINGS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_keyrings(volume_id TEXT NOT NULL,origin_lineage_id TEXT NOT NULL,key_epoch INTEGER NOT NULL,sealed_keyring TEXT NOT NULL,PRIMARY KEY(volume_id,origin_lineage_id,key_epoch))";
-const VOLUME_REVOKED_KIDS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_revoked_kids(volume_id TEXT NOT NULL,recipient_kid_hex TEXT NOT NULL,revoked_at INTEGER NOT NULL,PRIMARY KEY(volume_id,recipient_kid_hex))";
+const VOLUME_REVOKED_KIDS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_revoked_kids(volume_id TEXT NOT NULL,recipient_kid_hex TEXT NOT NULL,revoked_at INTEGER NOT NULL,had_wrap INTEGER NOT NULL DEFAULT 1,PRIMARY KEY(volume_id,recipient_kid_hex))";
 const VOLUME_PENDING_ROTATION_HANDOFFS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_pending_rotation_handoffs(volume_id TEXT NOT NULL,old_recipient_kid_hex TEXT NOT NULL,replacement_recipient_kid_hex TEXT,flagged_at INTEGER NOT NULL,PRIMARY KEY(volume_id,old_recipient_kid_hex))";
 const VOLUME_STAGED_ROTATION_HANDOFFS_TABLE: &str = "CREATE TABLE IF NOT EXISTS volume_staged_rotation_handoffs(volume_id TEXT NOT NULL,old_recipient_kid_hex TEXT NOT NULL,update_json TEXT NOT NULL,granter_dsa_pks_json TEXT NOT NULL,staged_at INTEGER NOT NULL,raw_tenant TEXT NOT NULL DEFAULT '',handoff_sha384_hex TEXT NOT NULL DEFAULT '',PRIMARY KEY(volume_id,old_recipient_kid_hex))";
 const NODE_ENCRYPTION_TABLE: &str = "CREATE TABLE IF NOT EXISTS node_encryption(digest TEXT PRIMARY KEY,encrypted INTEGER NOT NULL,origin_lineage_id TEXT NOT NULL,key_epoch INTEGER NOT NULL)";
@@ -2611,20 +2611,36 @@ fn migrate_wave_e_columns(db: &mut Db) {
             vec![],
         );
     }
+    // R5 M1: Distinguish non-holder revocation tombstones (`had_wrap = 0`) on fresh never-wrapped
+    // volumes from revoked wrap holders (`had_wrap = 1`). Pre-upgrade rows default to `1`
+    // (fail-closed for R4 H4 / R5 H3).
+    if number(
+        db,
+        "SELECT 1 n FROM pragma_table_info('volume_revoked_kids') WHERE name='had_wrap'",
+        vec![],
+    )
+    .is_none()
+    {
+        db.run(
+            "ALTER TABLE volume_revoked_kids ADD COLUMN had_wrap INTEGER NOT NULL DEFAULT 1",
+            vec![],
+        );
+    }
     db.run(
         "UPDATE volume_encryption SET wraps_initialized = 1 \
          WHERE wraps_initialized = 0 AND (\
              volume_id IN (SELECT DISTINCT volume_id FROM volume_dek_wraps) \
              OR volume_id IN (SELECT DISTINCT volume_id FROM volume_keyrings) \
              OR volume_id IN (SELECT DISTINCT volume_id FROM volume_dek_request_receipts) \
-             OR volume_id IN (SELECT DISTINCT volume_id FROM volume_revoked_kids) \
+             OR volume_id IN (SELECT DISTINCT volume_id FROM volume_revoked_kids WHERE had_wrap != 0) \
              OR key_epoch > 1 \
              OR (rekey_required != 0 AND ancestor_lineages_json = '[]')\
          )",
         vec![],
     );
     // Backfill authoritative `(active_wrap_lineage, active_wrap_epoch)` for volumes whose own
-    // lineage has already been wrapped (never reverting to ancestor epochs after deletion).
+    // lineage has already been wrapped or carries own-lineage evidence (R5 H3: never reverting
+    // to ancestor epochs after deletion).
     db.run(
         "UPDATE volume_encryption \
          SET active_wrap_lineage = origin_lineage_id, active_wrap_epoch = key_epoch \
@@ -2633,6 +2649,11 @@ fn migrate_wave_e_columns(db: &mut Db) {
            AND (\
                EXISTS(SELECT 1 FROM volume_dek_wraps w WHERE w.volume_id = volume_encryption.volume_id AND w.origin_lineage_id = volume_encryption.origin_lineage_id) \
                OR EXISTS(SELECT 1 FROM volume_keyrings k WHERE k.volume_id = volume_encryption.volume_id AND k.origin_lineage_id = volume_encryption.origin_lineage_id) \
+               OR EXISTS(SELECT 1 FROM volume_dek_request_receipts r WHERE r.volume_id = volume_encryption.volume_id AND r.origin_lineage_id = volume_encryption.origin_lineage_id) \
+               OR EXISTS(SELECT 1 FROM node_encryption ne WHERE ne.origin_lineage_id = volume_encryption.origin_lineage_id \
+                   AND (ne.digest IN (SELECT root FROM volumes WHERE volume = volume_encryption.volume_id) \
+                     OR ne.digest IN (SELECT digest FROM volume_nodes WHERE volume = volume_encryption.volume_id) \
+                     OR ne.digest IN (SELECT root FROM snapshots WHERE volume = volume_encryption.volume_id))) \
                OR key_epoch > 1 \
                OR (wraps_initialized != 0 AND ancestor_lineages_json = '[]')\
            )",
@@ -3015,8 +3036,8 @@ fn copy_volume_encryption_for_fork(
             set_active_wrap_epoch(db, dst, lin, ep);
         }
         db.run(
-            "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) \
-             SELECT ?1, recipient_kid_hex, revoked_at FROM volume_revoked_kids WHERE volume_id = ?2",
+            "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at, had_wrap) \
+             SELECT ?1, recipient_kid_hex, revoked_at, had_wrap FROM volume_revoked_kids WHERE volume_id = ?2",
             vec![text(&dst.0), text(&src.0)],
         );
         db.run(
@@ -3107,6 +3128,29 @@ fn is_authorized_pending_rotation_handoff(
     !g.tenant.starts_with("org-") && (g.can_read || g.can_write)
 }
 
+fn record_revoked_kid(db: &mut Db, v: &VolumeId, kid: &str, ts: u64, had_wrap: bool) {
+    db.run(
+        "INSERT INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at, had_wrap) \
+         VALUES(?1, ?2, ?3, ?4) \
+         ON CONFLICT(volume_id, recipient_kid_hex) DO UPDATE SET \
+             revoked_at = excluded.revoked_at, \
+             had_wrap = MAX(volume_revoked_kids.had_wrap, excluded.had_wrap)",
+        vec![text(&v.0), text(kid), int(ts), int(u8::from(had_wrap))],
+    );
+}
+
+fn kid_has_wrap_or_handoff(db: &Db, v: &VolumeId, kid: &str) -> bool {
+    number(
+        db,
+        "SELECT 1 n WHERE \
+         EXISTS(SELECT 1 FROM volume_dek_wraps WHERE volume_id = ?1 AND recipient_kid_hex = ?2) \
+         OR EXISTS(SELECT 1 FROM volume_pending_rotation_handoffs WHERE volume_id = ?1 AND (old_recipient_kid_hex = ?2 OR replacement_recipient_kid_hex = ?2)) \
+         OR EXISTS(SELECT 1 FROM volume_staged_rotation_handoffs WHERE volume_id = ?1 AND old_recipient_kid_hex = ?2)",
+        vec![text(&v.0), text(kid)],
+    )
+    .is_some()
+}
+
 fn purge_pending_rotation_handoffs(db: &mut Db, v: &VolumeId) {
     let old_kids = strings(
         db,
@@ -3122,10 +3166,7 @@ fn purge_pending_rotation_handoffs(db: &mut Db, v: &VolumeId) {
             "DELETE FROM volume_dek_wraps WHERE volume_id = ? AND recipient_kid_hex = ?",
             vec![text(&v.0), text(&kid)],
         );
-        db.run(
-            "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, ?)",
-            vec![text(&v.0), text(&kid), int(ts)],
-        );
+        record_revoked_kid(db, v, &kid, ts, true);
     }
     db.run(
         "DELETE FROM volume_pending_rotation_handoffs WHERE volume_id = ?",
@@ -3208,12 +3249,41 @@ fn infer_inherited_active_wrap_epoch(
     v: &VolumeId,
     meta: &VolumeEncryptionMeta,
 ) -> InheritedWrapInference {
+    // R5 H3 & M1: Inspect the child's OWN lineage evidence and wrap-bearing revocation tombstones
+    // (`had_wrap != 0`) BEFORE considering any ancestor lineage. On pre-pin `dev` forks, a child
+    // could have seeded its own epoch-1 wrap via `fork_initial_seed` without a sealed keyring and
+    // later revoked its sole own-lineage holder while leaving an inherited parent wrap behind;
+    // failing closed to `Ambiguous` guarantees historical parent holders are never promoted.
     let has_revoked = number(
         db,
-        "SELECT 1 n FROM volume_revoked_kids WHERE volume_id = ? LIMIT 1",
+        "SELECT 1 n FROM volume_revoked_kids WHERE volume_id = ? AND had_wrap != 0 LIMIT 1",
         vec![text(&v.0)],
     )
     .is_some();
+    if has_revoked {
+        return InheritedWrapInference::Ambiguous;
+    }
+    let own_hex = lineage_id_to_hex(&meta.origin_lineage_id);
+    let has_own_evidence = number(
+        db,
+        "SELECT 1 n WHERE \
+         EXISTS(SELECT 1 FROM volume_dek_wraps WHERE volume_id = ?1 AND origin_lineage_id = ?2) \
+         OR EXISTS(SELECT 1 FROM volume_keyrings WHERE volume_id = ?1 AND origin_lineage_id = ?2) \
+         OR EXISTS(SELECT 1 FROM volume_dek_request_receipts WHERE volume_id = ?1 AND origin_lineage_id = ?2) \
+         OR EXISTS(SELECT 1 FROM node_encryption ne WHERE ne.origin_lineage_id = ?2 \
+             AND (ne.digest IN (SELECT root FROM volumes WHERE volume = ?1) \
+               OR ne.digest IN (SELECT digest FROM volume_nodes WHERE volume = ?1) \
+               OR ne.digest IN (SELECT root FROM snapshots WHERE volume = ?1))) \
+         OR EXISTS(SELECT 1 FROM pack_epochs pe \
+             JOIN blocks b ON b.pack_id = pe.pack_id \
+             JOIN volume_blocks vb ON vb.digest = b.digest \
+             WHERE vb.volume = ?1 AND pe.origin_lineage_id = ?2)",
+        vec![text(&v.0), text(&own_hex)],
+    )
+    .is_some();
+    if has_own_evidence {
+        return InheritedWrapInference::Ambiguous;
+    }
     for (idx, anc) in meta.ancestor_lineages.iter().enumerate() {
         let anc_hex = lineage_id_to_hex(anc);
         let wrap_best = number(
@@ -3274,7 +3344,7 @@ fn infer_inherited_active_wrap_epoch(
                       WHERE ve.origin_lineage_id = ?1 \
                         AND (ve.key_epoch != ?2 \
                              OR (ve.active_wrap_lineage IS NOT NULL AND ve.active_wrap_lineage != ?3) \
-                             OR EXISTS(SELECT 1 FROM volume_revoked_kids rk WHERE rk.volume_id = ve.volume_id) \
+                             OR EXISTS(SELECT 1 FROM volume_revoked_kids rk WHERE rk.volume_id = ve.volume_id AND rk.had_wrap != 0) \
                              OR (ve.wraps_initialized != 0 \
                                  AND (ve.active_wrap_lineage IS NULL \
                                       OR ve.active_wrap_lineage != ?3 \
@@ -3286,42 +3356,10 @@ fn infer_inherited_active_wrap_epoch(
             if skipped_dirty {
                 return InheritedWrapInference::Ambiguous;
             }
-            if has_revoked {
-                // Under revocation, additionally require a live matching clean ancestor row.
-                let skipped_row_present = number(
-                    db,
-                    "SELECT 1 n FROM volume_encryption \
-                     WHERE origin_lineage_id = ?1 AND mode = 'encrypted' AND key_epoch = ?2 \
-                     LIMIT 1",
-                    vec![text(&skipped_hex), int(KEY_EPOCH_INITIAL)],
-                )
-                .is_some();
-                if !skipped_row_present {
-                    return InheritedWrapInference::Ambiguous;
-                }
-            }
-        }
-        if non_wrap_best > wrap_best {
-            return InheritedWrapInference::Pinned(anc_hex, best_u32);
-        }
-        if has_revoked {
-            // Confirm `anc_hex` never advanced past `best` (otherwise a revoked recipient could
-            // have been the sole holder of a higher un-keyed epoch removed before upgrade).
-            let parent_ep = number(
-                db,
-                "SELECT key_epoch n FROM volume_encryption \
-                 WHERE origin_lineage_id = ?1 AND mode = 'encrypted' \
-                 ORDER BY key_epoch DESC LIMIT 1",
-                vec![text(&anc_hex)],
-            );
-            if parent_ep.is_some_and(|pe| pe <= best) {
-                return InheritedWrapInference::Pinned(anc_hex, best_u32);
-            }
-            return InheritedWrapInference::Ambiguous;
         }
         return InheritedWrapInference::Pinned(anc_hex, best_u32);
     }
-    if has_revoked || volume_ever_initialized_wraps(db, v) {
+    if volume_ever_initialized_wraps(db, v) {
         InheritedWrapInference::Ambiguous
     } else {
         InheritedWrapInference::None
@@ -3409,7 +3447,7 @@ fn volume_ever_initialized_wraps(db: &Db, v: &VolumeId) -> bool {
     }
     if number(
         db,
-        "SELECT 1 n FROM volume_revoked_kids WHERE volume_id = ? LIMIT 1",
+        "SELECT 1 n FROM volume_revoked_kids WHERE volume_id = ? AND had_wrap != 0 LIMIT 1",
         vec![text(&v.0)],
     )
     .is_some()
@@ -4396,10 +4434,8 @@ fn apply_revoke_on_volume_with_reason(
             mark_volume_wraps_initialized(db, v);
         }
         for kid in revoked_recipient_kids {
-            db.run(
-                "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, ?)",
-                vec![text(&v.0), text(kid), int(ts)],
-            );
+            let kid_had = kid_has_wrap_or_handoff(db, v, kid);
+            record_revoked_kid(db, v, kid, ts, kid_had);
             db.run(
                 "DELETE FROM volume_dek_wraps WHERE volume_id = ? AND recipient_kid_hex = ?",
                 vec![text(&v.0), text(kid)],
@@ -4564,10 +4600,8 @@ fn apply_revoke_on_volume_with_reason(
                 ],
             );
         } else {
-            db.run(
-                "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, ?)",
-                vec![text(&v.0), text(kid), int(ts)],
-            );
+            let kid_had = kid_has_wrap || kid_has_wrap_or_handoff(db, v, kid);
+            record_revoked_kid(db, v, kid, ts, kid_had);
             db.run(
                 "DELETE FROM volume_dek_wraps WHERE volume_id = ? AND recipient_kid_hex = ?",
                 vec![text(&v.0), text(kid)],
@@ -4841,10 +4875,7 @@ fn apply_rotation_handoff(
             "DELETE FROM volume_dek_wraps WHERE volume_id = ? AND recipient_kid_hex = ?",
             vec![text(&v.0), text(kid)],
         );
-        db.run(
-            "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, ?)",
-            vec![text(&v.0), text(kid), int(ts)],
-        );
+        record_revoked_kid(db, v, kid, ts, true);
         db.run(
             "DELETE FROM volume_pending_rotation_handoffs WHERE volume_id = ? AND old_recipient_kid_hex = ?",
             vec![text(&v.0), text(kid)],
@@ -5412,10 +5443,7 @@ fn apply_revoke_member_keys_cmd_with_iam(
             let mut any_new = false;
             for kid in &cmd.revoked_recipient_kids {
                 if !is_kid_revoked(db, &vol, kid) {
-                    db.run(
-                        "INSERT OR REPLACE INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, ?)",
-                        vec![text(&vol.0), text(kid), int(ts)],
-                    );
+                    record_revoked_kid(db, &vol, kid, ts, false);
                     any_new = true;
                 }
             }
@@ -18713,8 +18741,9 @@ mod security_tests {
             },
         )
         .unwrap();
+        // Non-holder revocation (`had_wrap = 0`) leaves surviving epoch-1 holder Alice pinned.
         db.run(
-            "INSERT INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, 1)",
+            "INSERT INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at, had_wrap) VALUES(?, ?, 1, 0)",
             vec![text(&child_d.0), text(&bob.kem_kid_hex)],
         );
         db.run(
@@ -19100,5 +19129,214 @@ mod security_tests {
         let mut fork_gen2 = alice_g.clone();
         fork_gen2.fork_generation = Some(gen2);
         fork_vol(&mut db, &vol_a, &vol_dst, &fork_gen2).unwrap();
+    }
+
+    #[test]
+    fn r6_h3_own_revoked_seed_and_m1_uninitialized_non_holder_revocation() {
+        let mut db = init_test_db("org-r6-h3m1");
+        let alice = TestIdentity::generate();
+        let bob = TestIdentity::generate();
+        let carol = TestIdentity::generate();
+        let alice_g = alice.grant("org-r6-h3m1", "tok-alice", true);
+
+        // R5 H3 (Codex H4): Legacy epoch-1 child `C` forked from parent `P` (`{Alice}`),
+        // seeded its own lineage with `Bob` (no keyring), and revoked `Bob` (`had_wrap = 1`
+        // legacy tombstone). On upgrade, `C` MUST fail closed (`Ambiguous` / pinned to `C`)
+        // instead of promoting parent holder `Alice` at `(P, 1)`.
+        let vol_p = VolumeId("vol-r6-parent".into());
+        let lin_p = generate_lineage_id().unwrap();
+        let dek_p = cowtree::VolumeDek::generate().unwrap();
+        let ctx_p = cowtree::PackEncryptionCtx::new(lin_p, 1, dek_p.clone()).unwrap();
+        let (rp, _, np) = make_encrypted_tree(&vol_p, &ctx_p, b"parent-p", None, false);
+        run_rpc_iam(
+            &mut db,
+            &alice_g,
+            &vol_p,
+            Op::CreateVolume {
+                head: empty_head(&vol_p, rp, 1),
+                nodes: np,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_p,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_p, 1, &dek_p)],
+                    sealed_keyring: vec![],
+                }),
+            },
+            std::slice::from_ref(&alice.kem_kid_hex),
+        )
+        .unwrap();
+        let vol_c = VolumeId("vol-r6-child".into());
+        let p_root = head(&db, &vol_p).unwrap().root;
+        let mut fg = alice_g.clone();
+        fg.fork_destination = Some(vol_c.0.clone());
+        run_rpc(
+            &mut db,
+            &fg,
+            &vol_p,
+            Op::Fork {
+                request: w::ForkRequest {
+                    source_volume: vol_p.clone(),
+                    new_volume: vol_c.clone(),
+                    source_snapshot: None,
+                    source_root: p_root,
+                    ephemeral_if_unmodified: false,
+                    created_at: now(),
+                },
+            },
+        )
+        .unwrap();
+        // Simulate legacy pre-pin state: `active_wrap_lineage = NULL`, inherited `(P, 1, Alice)`
+        // intact, and legacy revocation tombstone for `Bob` (default `had_wrap = 1`).
+        db.run(
+            "INSERT INTO volume_revoked_kids(volume_id, recipient_kid_hex, revoked_at) VALUES(?, ?, 1)",
+            vec![text(&vol_c.0), text(&bob.kem_kid_hex)],
+        );
+        db.run(
+            "UPDATE volume_encryption SET wraps_initialized = 0, active_wrap_lineage = NULL, active_wrap_epoch = NULL, rekey_required = 1, min_write_epoch = 2 WHERE volume_id = ?",
+            vec![text(&vol_c.0)],
+        );
+        let mc_before = load_encryption_meta(&db, &vol_c).unwrap().unwrap();
+        assert!(matches!(
+            infer_inherited_active_wrap_epoch(&db, &vol_c, &mc_before),
+            InheritedWrapInference::Ambiguous
+        ));
+        migrate_wave_e_columns(&mut db);
+        let mc_after = load_encryption_meta(&db, &vol_c).unwrap().unwrap();
+        assert_eq!(
+            resolve_active_wrap_epoch(&db, &vol_c, &mc_after),
+            None,
+            "superseded historical parent holder Alice must not become active on C"
+        );
+
+        // Also check own-lineage receipt with zero wraps/revocations pins directly to C.
+        let vol_c2 = VolumeId("vol-r6-child-receipt".into());
+        fg.fork_destination = Some(vol_c2.0.clone());
+        run_rpc(
+            &mut db,
+            &fg,
+            &vol_p,
+            Op::Fork {
+                request: w::ForkRequest {
+                    source_volume: vol_p.clone(),
+                    new_volume: vol_c2.clone(),
+                    source_snapshot: None,
+                    source_root: p_root,
+                    ephemeral_if_unmodified: false,
+                    created_at: now(),
+                },
+            },
+        )
+        .unwrap();
+        let c2_meta = load_encryption_meta(&db, &vol_c2).unwrap().unwrap();
+        let c2_hex = lineage_id_to_hex(&c2_meta.origin_lineage_id);
+        db.run(
+            "INSERT INTO volume_dek_request_receipts(request_id, volume_id, origin_lineage_id, key_epoch, recipient_kid_hex, granter_kid_hex, dek_commit_b64, installed_at) \
+             VALUES('req-r6-1', ?, ?, 1, ?, ?, 'commit', 1)",
+            vec![text(&vol_c2.0), text(&c2_hex), text(&bob.kem_kid_hex), text(&alice.kem_kid_hex)],
+        );
+        db.run(
+            "UPDATE volume_encryption SET wraps_initialized = 0, active_wrap_lineage = NULL, active_wrap_epoch = NULL WHERE volume_id = ?",
+            vec![text(&vol_c2.0)],
+        );
+        assert!(matches!(
+            infer_inherited_active_wrap_epoch(&db, &vol_c2, &c2_meta),
+            InheritedWrapInference::Ambiguous
+        ));
+        migrate_wave_e_columns(&mut db);
+        assert_eq!(resolve_active_wrap_epoch(&db, &vol_c2, &c2_meta), None);
+
+        // R5 M1: Revoking unrelated member Carol on a fresh never-wrapped encrypted volume records
+        // `had_wrap = 0` — excluding Carol from future wraps WITHOUT blocking Alice's genesis!
+        let vol_fresh = VolumeId("vol-r6-fresh".into());
+        run_rpc(
+            &mut db,
+            &alice_g,
+            &vol_fresh,
+            Op::InitVolumeMode {
+                mode: VolumeEncryptionMode::Encrypted,
+                initial_epoch: None,
+            },
+        )
+        .unwrap();
+        apply_tenant_key_revocation(&mut db, None, std::slice::from_ref(&carol.kem_kid_hex))
+            .unwrap();
+        assert!(is_kid_revoked(&db, &vol_fresh, &carol.kem_kid_hex));
+        assert_eq!(
+            number(
+                &db,
+                "SELECT had_wrap n FROM volume_revoked_kids WHERE volume_id = ? AND recipient_kid_hex = ?",
+                vec![text(&vol_fresh.0), text(&carol.kem_kid_hex)],
+            ),
+            Some(0)
+        );
+        assert!(!volume_ever_initialized_wraps(&db, &vol_fresh));
+        let lin_f = load_encryption_meta(&db, &vol_fresh)
+            .unwrap()
+            .unwrap()
+            .origin_lineage_id;
+        let dek_f = cowtree::VolumeDek::generate().unwrap();
+        let ctx_f = cowtree::PackEncryptionCtx::new(lin_f, 1, dek_f.clone()).unwrap();
+        let (rf, _, nf) = make_encrypted_tree(&vol_fresh, &ctx_f, b"fresh-genesis", None, false);
+        // Wrapping to revoked Carol is still rejected (EACCES).
+        assert_eq!(
+            run_rpc_iam(
+                &mut db,
+                &alice_g,
+                &vol_fresh,
+                Op::CreateVolume {
+                    head: empty_head(&vol_fresh, rf, 1),
+                    nodes: nf.clone(),
+                    encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                    initial_epoch: Some(w::KeyEpochUpdate {
+                        origin_lineage_id: lin_f,
+                        new_key_epoch: 1,
+                        wraps: vec![
+                            alice.wrap_for(&alice, lin_f, 1, &dek_f),
+                            alice.wrap_for(&carol, lin_f, 1, &dek_f),
+                        ],
+                        sealed_keyring: vec![],
+                    }),
+                },
+                &[alice.kem_kid_hex.clone(), carol.kem_kid_hex.clone()],
+            )
+            .unwrap_err(),
+            VolErr::new(Errno::EACCES)
+        );
+        // Alice's first-time epoch-1 genesis succeeds cleanly!
+        run_rpc_iam(
+            &mut db,
+            &alice_g,
+            &vol_fresh,
+            Op::CreateVolume {
+                head: empty_head(&vol_fresh, rf, 1),
+                nodes: nf,
+                encryption_mode: Some(VolumeEncryptionMode::Encrypted),
+                initial_epoch: Some(w::KeyEpochUpdate {
+                    origin_lineage_id: lin_f,
+                    new_key_epoch: 1,
+                    wraps: vec![alice.wrap_for(&alice, lin_f, 1, &dek_f)],
+                    sealed_keyring: vec![],
+                }),
+            },
+            std::slice::from_ref(&alice.kem_kid_hex),
+        )
+        .unwrap();
+        // Revoking wrap holder Alice records `had_wrap = 1` and cannot be downgraded to `0`.
+        apply_tenant_key_revocation(
+            &mut db,
+            Some(&vol_fresh),
+            std::slice::from_ref(&alice.kem_kid_hex),
+        )
+        .unwrap();
+        record_revoked_kid(&mut db, &vol_fresh, &alice.kem_kid_hex, auth::now(), false);
+        assert_eq!(
+            number(
+                &db,
+                "SELECT had_wrap n FROM volume_revoked_kids WHERE volume_id = ? AND recipient_kid_hex = ?",
+                vec![text(&vol_fresh.0), text(&alice.kem_kid_hex)],
+            ),
+            Some(1)
+        );
     }
 }

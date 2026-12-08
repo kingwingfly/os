@@ -699,6 +699,95 @@ fn discard(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>
     Ok(json!({ "path": found.path, "discarded": true }))
 }
 
+/// Whole-file SHA-384 verification plan for a completed-chunks fixed-size upload (`size: Some`,
+/// `sha256: Some`) executed over R2 outside the SQLite transaction before `close()` commits
+/// `state = 'complete'` (R5 H5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixedDigestPlan {
+    pub file_id: String,
+    pub expected_sha: String,
+    pub expected_size: u64,
+    /// Contiguous `(chunk_idx, r2_key, expected_byte_len)` ordered by `chunk_idx = 0..chunk_count`.
+    pub chunks: Vec<(u64, String, u64)>,
+}
+
+/// Result of verifying a `FixedDigestPlan` against R2 object bytes, bound to the exact `(idx, key)`
+/// chunk list hashed so concurrent replacement between verify and commit fails closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedFixedDigest {
+    pub file_id: String,
+    pub expected_sha: String,
+    pub chunks: Vec<(u64, String)>,
+    pub matched: bool,
+}
+
+/// Inspect `fd` before `close()` to determine whether async whole-file SHA-384 verification over
+/// R2 is required. Returns `None` when chunks are still missing (preserving resumable `EIO`), when
+/// `read_only` is set, when the file is already complete/growing/recording, or when `sha256` is
+/// absent.
+pub fn fixed_digest_close_plan(
+    db: &mut Db,
+    sid: &str,
+    fd: u32,
+    caller: Option<&str>,
+    read_only: bool,
+) -> Option<FixedDigestPlan> {
+    if read_only {
+        return None;
+    }
+    let found = db.fd(sid, fd)?;
+    owned(&found, caller).ok()?;
+    if !found.writes() {
+        return None;
+    }
+    let file_id = found.file.as_deref()?;
+    let file = db.file(file_id)?;
+    if file.complete() || file.growing() || file.recording() {
+        return None;
+    }
+    let expected_sha = file.sha256.clone()?;
+    let actor = acting(&found).ok()?;
+    writable(db, &actor, &file).ok()?;
+    let count = file.chunk_count();
+    let mut rows = db.chunks(&file.id);
+    if rows.len() as u64 != count {
+        return None;
+    }
+    rows.sort_by_key(|c| c.idx);
+    let mut chunks = Vec::with_capacity(rows.len());
+    for (pos, row) in rows.into_iter().enumerate() {
+        let idx = pos as u64;
+        if row.idx != idx {
+            return None;
+        }
+        let expected_len = if idx + 1 == count {
+            file.size.saturating_sub(idx.saturating_mul(file.chunk_size))
+        } else {
+            file.chunk_size
+        };
+        chunks.push((idx, row.key, expected_len));
+    }
+    Some(FixedDigestPlan {
+        file_id: file.id,
+        expected_sha,
+        expected_size: file.size,
+        chunks,
+    })
+}
+
+/// close(2) after async whole-file SHA-384 verification of a fixed-size digest-bound upload.
+pub fn close_with_verified_digest(
+    db: &mut Db,
+    sid: &str,
+    who: &Identity,
+    fd: u32,
+    caller: Option<&str>,
+    read_only: bool,
+    verified: Option<&VerifiedFixedDigest>,
+) -> Result<Closed> {
+    close_inner(db, sid, who, fd, caller, read_only, verified)
+}
+
 /// close(2). A writer's file is complete once every chunk is there; if one is missing, the
 /// descriptor goes all the same, with EIO, and the file waits for a writer to go on with it. A
 /// recording is complete with what arrived.
@@ -709,10 +798,22 @@ fn close(db: &mut Db, sid: &str, who: &Identity, fd: u32, caller: Option<&str>) 
 fn close_with_access(
     db: &mut Db,
     sid: &str,
+    who: &Identity,
+    fd: u32,
+    caller: Option<&str>,
+    read_only: bool,
+) -> Result<Closed> {
+    close_inner(db, sid, who, fd, caller, read_only, None)
+}
+
+fn close_inner(
+    db: &mut Db,
+    sid: &str,
     _who: &Identity,
     fd: u32,
     caller: Option<&str>,
     read_only: bool,
+    verified: Option<&VerifiedFixedDigest>,
 ) -> Result<Closed> {
     let found = db.fd(sid, fd).ok_or(Errno::EBADF)?;
     owned(&found, caller)?;
@@ -736,7 +837,7 @@ fn close_with_access(
     }
     // Resolve the close result while the descriptor still pins its immutable content.
     // Releasing an unlinked file's last descriptor may collect that content immediately.
-    let closed = closing(db, &acting(&found)?, &found, read_only);
+    let closed = closing(db, &acting(&found)?, &found, read_only, verified);
     release(db, sid, fd);
     // A new file removed while it was written goes with its last descriptor, as an unlinked
     // file does on Linux. Under a read-only grant (H2), skip mutating/dropping file rows.
@@ -760,7 +861,13 @@ pub fn release(db: &mut Db, sid: &str, fd: u32) {
     }
     db.close_fd(sid, fd);
 }
-fn closing(db: &mut Db, who: &Identity, found: &crate::db::Fd, read_only: bool) -> Result<Closed> {
+fn closing(
+    db: &mut Db,
+    who: &Identity,
+    found: &crate::db::Fd,
+    read_only: bool,
+    verified: Option<&VerifiedFixedDigest>,
+) -> Result<Closed> {
     let file = found
         .file
         .clone()
@@ -837,11 +944,57 @@ fn closing(db: &mut Db, who: &Identity, found: &crate::db::Fd, read_only: bool) 
         });
     }
     let (path, node) = writable(db, who, &file)?;
-    if db.chunks(&file.id).len() as u64 != file.chunk_count() {
+    let count = file.chunk_count();
+    let mut rows = db.chunks(&file.id);
+    if rows.len() as u64 != count {
         return Err(Error::because(
             Errno::EIO,
             "chunks are missing; open the file again to go on with it",
         ));
+    }
+    // R5 H5: Require whole-file SHA-384 verification across all committed (including resumed)
+    // chunks before publishing a fixed-size digest-bound upload as `complete`.
+    if let Some(expected) = file.sha256.as_deref() {
+        rows.sort_by_key(|c| c.idx);
+        let contiguous = rows
+            .iter()
+            .enumerate()
+            .all(|(pos, c)| c.idx == pos as u64);
+        if !contiguous {
+            cancel_scoped(db, &file);
+            return Err(Error::because(
+                Errno::EIO,
+                "uploaded chunk indices are non-contiguous",
+            ));
+        }
+        let actual_chunks: Vec<(u64, String)> = rows.into_iter().map(|c| (c.idx, c.key)).collect();
+        if file.size == 0 && actual_chunks.is_empty() {
+            if !expected.eq_ignore_ascii_case(&os_image::digest(b"")) {
+                cancel_scoped(db, &file);
+                return Err(Error::because(
+                    Errno::EIO,
+                    "uploaded content does not match declared sha256 digest",
+                ));
+            }
+        } else {
+            let Some(proof) = verified.filter(|v| {
+                v.file_id == file.id
+                    && v.expected_sha.eq_ignore_ascii_case(expected)
+                    && v.chunks == actual_chunks
+            }) else {
+                return Err(Error::because(
+                    Errno::EIO,
+                    "whole-file digest verification required before finalizing upload",
+                ));
+            };
+            if !proof.matched {
+                cancel_scoped(db, &file);
+                return Err(Error::because(
+                    Errno::EIO,
+                    "uploaded content does not match declared sha256 digest",
+                ));
+            }
+        }
     }
     if file.base.is_some() {
         db.set_node(
@@ -1901,5 +2054,191 @@ mod chunk_scope_tests {
             check_epoch_for_db(&db, Some(sid), &ep_primary).unwrap_err().errno,
             Errno::EBADF
         );
+    }
+
+    #[test]
+    fn r6_h5_fixed_size_digest_close_requires_whole_file_verification() {
+        let mut db = Db::test_authority();
+        db.set_node("/", &Node::directory(0, 0, 0o777));
+        let proc = test_process(1001);
+        let sid = "sess-r6-h5";
+        let expected_sha = os_image::digest(b"whole-file-payload");
+        let chunk_sz = CHUNK_SIZE;
+        let total_size = chunk_sz + 12;
+
+        // 1. Open fixed-size 2-chunk digest upload; commit only chunk 0 -> plan is None (resumable EIO).
+        let open_fixed = |db: &mut Db, path: &str, flags: u32| -> Opened {
+            serde_json::from_value(
+                call(
+                    db,
+                    Some(sid),
+                    &proc,
+                    None,
+                    Call::Open {
+                        path: path.into(),
+                        flags,
+                        mode: 0o644,
+                        size: Some(total_size),
+                        sha256: Some(expected_sha.clone()),
+                        version: None,
+                    },
+                )
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let o1 = open_fixed(&mut db, "/big.bin", abi::O_WRONLY | abi::O_CREAT);
+        let fid = db.fd(sid, o1.fd).unwrap().file.unwrap();
+        let (k0, _) = pwrite(&mut db, sid, &proc.cred, o1.fd, 0, chunk_sz, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, o1.fd, 0, &k0, None, chunk_sz, None).unwrap();
+        assert!(fixed_digest_close_plan(&mut db, sid, o1.fd, None, false).is_none());
+        assert_eq!(
+            close_with_verified_digest(&mut db, sid, &proc.cred, o1.fd, None, false, None)
+                .unwrap_err()
+                .errno,
+            Errno::EIO
+        );
+        // Partial upload remains resumable with chunk 0 intact.
+        let o2 = open_fixed(&mut db, "/big.bin", abi::O_WRONLY | abi::O_CREAT);
+        assert!(o2.resumed);
+        let (k1, _) = pwrite(&mut db, sid, &proc.cred, o2.fd, 1, 12, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, o2.fd, 1, &k1, None, 12, None).unwrap();
+
+        let plan = fixed_digest_close_plan(&mut db, sid, o2.fd, None, false).expect("plan ready");
+        assert_eq!(plan.file_id, fid);
+        assert_eq!(plan.expected_size, total_size);
+        assert_eq!(
+            plan.chunks,
+            vec![(0, k0.clone(), chunk_sz), (1, k1.clone(), 12)]
+        );
+        // Read-only grant yields None.
+        assert!(fixed_digest_close_plan(&mut db, sid, o2.fd, None, true).is_none());
+
+        // Closing WITHOUT R2 verification proof fails closed (EIO) and does NOT mark complete.
+        assert_eq!(
+            close_with_verified_digest(&mut db, sid, &proc.cred, o2.fd, None, false, None)
+                .unwrap_err()
+                .errno,
+            Errno::EIO
+        );
+        assert!(!db.file(&fid).unwrap().complete());
+
+        // Stale proof (different chunk key) fails closed without marking complete.
+        let o3 = open_fixed(&mut db, "/big.bin", abi::O_WRONLY | abi::O_CREAT);
+        let stale_proof = VerifiedFixedDigest {
+            file_id: fid.clone(),
+            expected_sha: expected_sha.clone(),
+            chunks: vec![(0, "wrong-key".into()), (1, k1.clone())],
+            matched: true,
+        };
+        assert_eq!(
+            close_with_verified_digest(
+                &mut db,
+                sid,
+                &proc.cred,
+                o3.fd,
+                None,
+                false,
+                Some(&stale_proof),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EIO
+        );
+        assert!(!db.file(&fid).unwrap().complete());
+
+        // Mismatched whole-file digest (`matched: false`) cancels file + unlinks node -> EIO.
+        let o4 = open_fixed(&mut db, "/big.bin", abi::O_WRONLY | abi::O_CREAT);
+        let bad_proof = VerifiedFixedDigest {
+            file_id: fid.clone(),
+            expected_sha: expected_sha.clone(),
+            chunks: vec![(0, k0.clone()), (1, k1.clone())],
+            matched: false,
+        };
+        assert_eq!(
+            close_with_verified_digest(
+                &mut db,
+                sid,
+                &proc.cred,
+                o4.fd,
+                None,
+                false,
+                Some(&bad_proof),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EIO
+        );
+        assert!(db.file(&fid).is_none());
+        assert!(db.node("/big.bin").is_none());
+
+        // Overwrite (`O_TRUNC` with `file.base`) failing verification preserves prior live file;
+        // passing verification (`matched: true`) publishes complete file.
+        let prior = seed_complete_file(&mut db, "/live.bin", 1001, 0o644, 7);
+        let rep_bad = open_fixed(&mut db, "/live.bin", abi::O_WRONLY | O_TRUNC);
+        let rep_bad_fid = db.fd(sid, rep_bad.fd).unwrap().file.unwrap();
+        let (rk0, _) = pwrite(&mut db, sid, &proc.cred, rep_bad.fd, 0, chunk_sz, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, rep_bad.fd, 0, &rk0, None, chunk_sz, None).unwrap();
+        let (rk1, _) = pwrite(&mut db, sid, &proc.cred, rep_bad.fd, 1, 12, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, rep_bad.fd, 1, &rk1, None, 12, None).unwrap();
+        let rep_bad_proof = VerifiedFixedDigest {
+            file_id: rep_bad_fid.clone(),
+            expected_sha: expected_sha.clone(),
+            chunks: vec![(0, rk0), (1, rk1)],
+            matched: false,
+        };
+        assert_eq!(
+            close_with_verified_digest(
+                &mut db,
+                sid,
+                &proc.cred,
+                rep_bad.fd,
+                None,
+                false,
+                Some(&rep_bad_proof),
+            )
+            .unwrap_err()
+            .errno,
+            Errno::EIO
+        );
+        assert_eq!(db.node("/live.bin").unwrap().file.as_deref(), Some(prior.as_str()));
+
+        let rep_ok = open_fixed(&mut db, "/live.bin", abi::O_WRONLY | O_TRUNC);
+        let rep_ok_fid = db.fd(sid, rep_ok.fd).unwrap().file.unwrap();
+        let (ok0, _) = pwrite(&mut db, sid, &proc.cred, rep_ok.fd, 0, chunk_sz, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, rep_ok.fd, 0, &ok0, None, chunk_sz, None).unwrap();
+        let (ok1, _) = pwrite(&mut db, sid, &proc.cred, rep_ok.fd, 1, 12, None)
+            .unwrap()
+            .unwrap();
+        written(&mut db, sid, &proc.cred, rep_ok.fd, 1, &ok1, None, 12, None).unwrap();
+        let ok_proof = VerifiedFixedDigest {
+            file_id: rep_ok_fid.clone(),
+            expected_sha,
+            chunks: vec![(0, ok0), (1, ok1)],
+            matched: true,
+        };
+        let done = close_with_verified_digest(
+            &mut db,
+            sid,
+            &proc.cred,
+            rep_ok.fd,
+            None,
+            false,
+            Some(&ok_proof),
+        )
+        .unwrap();
+        assert_eq!(done.size, total_size);
+        assert!(db.file(&rep_ok_fid).unwrap().complete());
+        assert_eq!(db.node("/live.bin").unwrap().file.as_deref(), Some(rep_ok_fid.as_str()));
     }
 }

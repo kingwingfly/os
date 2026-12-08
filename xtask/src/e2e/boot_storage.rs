@@ -3633,10 +3633,15 @@ fn wrangler_storage_uploads(ctx: &SuiteContext<'_>) -> Result<()> {
                     head_up.status, head_up.headers
                 ),
             )?;
+            // R4 H6 / R5 M5: Unverified prefix bytes of a digest-bound upload stay withheld until
+            // close verifies the whole-file SHA-384 (HEAD reports 200 uploading; GET fails fast with 409 EBUSY).
             let range0 = reader.get(&data_path_url, &[("Range", "bytes=0-15")])?;
             check(
-                range0.status == 206 && range0.body == bytes[..16],
-                "Range on committed chunk 0 mismatch",
+                range0.status == 409 && range0.json()?["errno"] == "EBUSY",
+                format!(
+                    "mid-upload Range GET on digest-bound file must return 409 EBUSY, got {}",
+                    range0.status
+                ),
             )?;
 
             // Concurrent writer refused EBUSY while admin session is active.

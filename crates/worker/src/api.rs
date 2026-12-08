@@ -232,7 +232,7 @@ fn resolve_pwrite_caller(
                     .filter(|c| c.job().is_some())
                 {
                     job_cred.check_instance(instance_id)?;
-                    let who = job_cred.identity();
+                    let who = crate::tenancy::constrain_job_identity(&job_cred.identity(), &ext)?;
                     (Some(job_cred), who)
                 } else {
                     return Err(abi::Error::because(
@@ -492,11 +492,12 @@ fn read_path_with_auth(
     let Some(file) = db.file(&id) else {
         return Reply::error("File content does not exist", 404);
     };
-    // R4 H6: Never expose unchecked prefix chunks for digest-verified unfinished creates.
-    if !file.complete() && file.sha256.is_some() && (file.growing() || file.recording()) {
+    // R4 H6 & R5 M5: Never expose unchecked prefix chunks for digest-verified unfinished creates.
+    let digest_pending = !file.complete() && file.sha256.is_some();
+    if digest_pending && (file.growing() || file.recording()) {
         return errno_reply(&abi::Errno::EBUSY.into());
     }
-    let chunks: Vec<_> = if !file.complete() && file.sha256.is_some() {
+    let chunks: Vec<_> = if digest_pending {
         Vec::new()
     } else {
         db.chunks(&id)
@@ -508,6 +509,7 @@ fn read_path_with_auth(
         "file": id, "size": file.size, "chunk_size": file.chunk_size,
         "state": file.state, "etag": file.etag(), "mime": mime(&real), "chunks": chunks,
         "readable": db.readable(&file), "extents": db.extents(&id),
+        "digest_pending": digest_pending,
     }))
 }
 
