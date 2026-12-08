@@ -999,8 +999,9 @@ pub async fn internal(
                         {
                             return None;
                         }
-                        let unrestricted_volume_scope =
-                            !scope.volumes_ro && scope.volume_ids.is_empty();
+                        let unrestricted_volume_scope = !scope.volumes_ro
+                            && scope.volume_ids.is_empty()
+                            && scope.ro_volume_ids.is_empty();
                         let sa_p = cred.sa_principal();
                         let tg = crate::tenancy::authorize_tenant(
                             db,
@@ -1795,6 +1796,9 @@ pub async fn internal(
             let Ok(mut asked) = req.json::<MintAsked>().await else {
                 return Ok(Some(Reply::error("Invalid mint request", 400)));
             };
+            if !valid_scope_ro_volume_ids(&asked.scope) {
+                return Ok(Some(Reply::error("Invalid ro_volume_ids in scope", 400)));
+            }
             if let Some(ref ov) = asked.scope.overlay {
                 match ov.clamped() {
                     Ok(clamped) => asked.scope.overlay = Some(clamped),
@@ -2676,7 +2680,27 @@ fn derive_service_cred_in_db_with_sync(
     (reply, true, enqueued)
 }
 
+fn valid_scope_ro_volume_ids(scope: &RemoteScope) -> bool {
+    scope.ro_volume_ids.iter().all(|r| abi::auth_v2::valid_id(r))
+        && (scope.ro_volume_ids.is_empty()
+            || (scope.volumes
+                && (scope.volume_ids.is_empty()
+                    || scope
+                        .ro_volume_ids
+                        .iter()
+                        .all(|r| scope.volume_ids.iter().any(|v| v == r)))))
+}
+
 fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Reply, bool) {
+    if !valid_scope_ro_volume_ids(&asked.scope) {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EINVAL,
+                "invalid ro_volume_ids in scope",
+            )),
+            false,
+        );
+    }
     if asked.requested_expires.is_some_and(|exp| exp <= now) {
         return (
             crate::api::errno_reply(&Error::because(

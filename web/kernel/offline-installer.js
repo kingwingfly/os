@@ -66,6 +66,8 @@ export const SIGNING_DOMAIN_DELEGATION_V4 = 'os.delegation.v4';
 export const KERNEL_KIND_KERNEL = 'os.wasm.kernel';
 export const KERNEL_KIND_INITRAMFS = 'os.wasm.initramfs';
 export const KERNEL_KIND_UKI = 'os.wasm.uki';
+export const EXPECTED_ROOT_KIND_ROOT_TEMPLATE = 'os.image.root_template.json.sha384';
+export const EXPECTED_ROOT_KIND_COWFS_ROOT = 'os.cowfs.root.sha384';
 
 export function isV4SigningDomain(domain) {
   return (
@@ -2184,7 +2186,7 @@ export function validateKernelDescriptorV4(desc, release = null, expectedRootSha
   assertPlainObjectWithKeys(
     desc,
     ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'capabilities'],
+    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'expected_root_kind', 'capabilities'],
     'WasmKernelDescriptor',
   );
   if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
@@ -2230,6 +2232,17 @@ export function validateKernelDescriptorV4(desc, release = null, expectedRootSha
       throw new Error('Kernel descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.');
     }
   }
+  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
+    if (
+      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
+      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
+    ) {
+      throw new Error(`Unsupported kernel descriptor expected_root_kind '${desc.expected_root_kind}'.`);
+    }
+    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
+      throw new Error('Kernel descriptor expected_root_kind requires expected_root_sha384.');
+    }
+  }
   if (desc.capabilities !== undefined) {
     if (!Array.isArray(desc.capabilities) || !desc.capabilities.every(c => typeof c === 'string')) {
       throw new Error('Invalid kernel descriptor capabilities.');
@@ -2243,7 +2256,11 @@ export function validateKernelDescriptorV4(desc, release = null, expectedRootSha
       throw new Error('Kernel descriptor initramfs_sha384 does not match release.initramfs.');
     }
     const targetRoot = expectedRootSha384 ?? release.root_template;
-    if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
+    if (
+      desc.expected_root_sha384 !== undefined
+      && desc.expected_root_sha384 !== null
+      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
+    ) {
       if (typeof targetRoot !== 'string' || !HEX96.test(targetRoot)) {
         throw new Error('Invalid expected root SHA-384 digest.');
       }
@@ -2263,7 +2280,7 @@ export function validateInitramfsDescriptorV4(desc, release = null) {
   assertPlainObjectWithKeys(
     desc,
     ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'capabilities'],
+    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'expected_root_kind', 'capabilities'],
     'InitramfsDescriptor',
   );
   if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
@@ -2303,6 +2320,17 @@ export function validateInitramfsDescriptorV4(desc, release = null) {
   if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
     if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
       throw new Error('Initramfs descriptor expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.');
+    }
+  }
+  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
+    if (
+      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
+      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
+    ) {
+      throw new Error(`Unsupported initramfs descriptor expected_root_kind '${desc.expected_root_kind}'.`);
+    }
+    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
+      throw new Error('Initramfs descriptor expected_root_kind requires expected_root_sha384.');
     }
   }
   if (desc.capabilities !== undefined) {

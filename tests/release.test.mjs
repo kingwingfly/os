@@ -5889,3 +5889,59 @@ self.__r2Test = {
     delBundle.fill(0);
   }
 });
+
+test('Phase 3 R3: WasmKernelDescriptor expected_root_kind accepts root_template/cowfs_root and rejects invalid or dangling values', async () => {
+  const kernelSha = '1'.repeat(96);
+  const initramfsSha = '2'.repeat(96);
+  const rootTplSha = '3'.repeat(96);
+  const cowfsRootSha = '4'.repeat(96);
+  const fakeRelease = {
+    loader: { client_kernel_sha384: kernelSha },
+    initramfs: initramfsSha,
+    root_template: rootTplSha,
+  };
+  const baseDesc = {
+    abi_version: 1,
+    kind: 'os.wasm.kernel',
+    name: 'os-wasm',
+    version: '3.0.0',
+    architecture: 'wasm32',
+    wasm_path: '/client_kernel_bg.wasm',
+    sha384: kernelSha,
+    initramfs: '/boot/initramfs-os.wasm',
+    initramfs_sha384: initramfsSha,
+    capabilities: ['bls-v1'],
+  };
+  validateKernelDescriptorV3(
+    { ...baseDesc, expected_root_sha384: rootTplSha, expected_root_kind: 'os.image.root_template.json.sha384' },
+    fakeRelease,
+  );
+  validateKernelDescriptorV3(
+    { ...baseDesc, expected_root_sha384: cowfsRootSha, expected_root_kind: 'os.cowfs.root.sha384' },
+    fakeRelease,
+  );
+  assert.throws(
+    () => validateKernelDescriptorV3(
+      { ...baseDesc, expected_root_sha384: cowfsRootSha, expected_root_kind: 'os.image.root_template.json.sha384' },
+      fakeRelease,
+    ),
+    /does not match release root image digest/,
+  );
+  assert.throws(
+    () => validateKernelDescriptorV3(
+      { ...baseDesc, expected_root_sha384: rootTplSha, expected_root_kind: 'os.bogus.root' },
+      fakeRelease,
+    ),
+    /expected_root_kind/,
+  );
+  assert.throws(
+    () => validateKernelDescriptorV3(
+      { ...baseDesc, expected_root_kind: 'os.image.root_template.json.sha384' },
+      fakeRelease,
+    ),
+    /requires expected_root_sha384/,
+  );
+  const releaseMod = await import(`../web/release.js?test=${sequence++}`);
+  assert.equal(releaseMod.EXPECTED_ROOT_KIND_ROOT_TEMPLATE, 'os.image.root_template.json.sha384');
+  assert.equal(releaseMod.EXPECTED_ROOT_KIND_COWFS_ROOT, 'os.cowfs.root.sha384');
+});

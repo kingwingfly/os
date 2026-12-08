@@ -583,11 +583,19 @@ pub(crate) fn authorize_tenant_at(
     // Phase 2 (#133): parameter kept as a conflict-free integration seam, always treated as `false`.
     let _ = allow_unrestricted_other_user;
     let hierarchy_pinned = scope.namespace_id.is_some() || scope.sysroot_id.is_some();
+    if scope
+        .ro_volume_ids
+        .iter()
+        .any(|r| !abi::auth_v2::valid_id(r))
+    {
+        return None;
+    }
+    let vol_pinned_ro = volume.is_some_and(|v| scope.ro_volume_ids.iter().any(|r| r == v));
     // Phase 2 (#133): `uid == 0` gets ZERO implicit admin bypass on personal or cross-user shards.
     let mut admin = false;
-    let mut force_ro = scope.sysroot_ro;
+    let mut force_ro = scope.sysroot_ro || vol_pinned_ro;
     let mut volume_read = volume.is_some();
-    let mut volume_write = volume_read && !scope.volumes_ro && !scope.sysroot_ro;
+    let mut volume_write = volume_read && !scope.volumes_ro && !scope.sysroot_ro && !vol_pinned_ro;
     let mut volume_generation = None;
     let mut is_sysroot = false;
     let mut sysroot_id: Option<String> = None;
@@ -759,6 +767,11 @@ pub(crate) fn authorize_tenant_at(
     }
     if let Some(id) = volume {
         scope.volume_ids = vec![id.to_owned()];
+        if vol_pinned_ro {
+            scope.ro_volume_ids = vec![id.to_owned()];
+        } else {
+            scope.ro_volume_ids.clear();
+        }
     }
     Some(TenantGrant {
         tenant,
@@ -3064,7 +3077,7 @@ impl ApiCaller {
             || self
                 .scope
                 .as_ref()
-                .is_some_and(|s| !s.volume_ids.is_empty())
+                .is_some_and(|s| !s.volume_ids.is_empty() || !s.ro_volume_ids.is_empty())
     }
     pub(crate) fn allows_org(&self, db: &Db, org_id: &str) -> bool {
         self.pinned_org().is_none_or(|p| p == org_id)
@@ -11415,5 +11428,140 @@ mod security_tests {
         );
         finish_sysroot_delete(&mut db, &plan);
         assert!(sysroot_generation(&db, sr_id).is_none());
+    }
+
+    #[test]
+    fn r3_h13_ro_volume_ids_pins_single_volume_ro_while_sibling_stays_rw() {
+        let mut db = Db::test_authority();
+        crate::test_sql::user(&mut db, 603, "h13user");
+        let caller = ApiCaller {
+            uid: 603,
+            username: "h13user".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            create_org_db(
+                &mut db,
+                &caller,
+                CreateOrgReq {
+                    slug: "h13org".into(),
+                    display_name: "H13 Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        for slug in ["root", "esp"] {
+            assert_eq!(
+                create_sysroot_db(
+                    &mut db,
+                    &caller,
+                    "h13org",
+                    "default",
+                    CreateSysrootReq {
+                        slug: slug.into(),
+                        display_name: slug.into(),
+                        backing: SysrootBacking::Cowfs,
+                        image_ref: None,
+                        labels: BTreeMap::new(),
+                        bootable: false,
+                    },
+                )
+                .status,
+                201
+            );
+        }
+        let base_scope = RemoteScope {
+            volumes: true,
+            volume_ids: vec!["sr_h13org_default_root".into(), "sr_h13org_default_esp".into()],
+            volumes_ro: false,
+            ro_volume_ids: vec!["sr_h13org_default_esp".into()],
+            ..Default::default()
+        };
+
+        // ESP volume listed in `ro_volume_ids` is forced strictly read-only (`admin == false`).
+        let mut esp_scope = base_scope.clone();
+        let esp_grant = authorize_tenant(
+            &db,
+            603,
+            false,
+            None,
+            &mut esp_scope,
+            None,
+            Some("org-h13org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("sr_h13org_default_esp"),
+            },
+        )
+        .expect("esp read grant");
+        assert!(esp_grant.volume_read);
+        assert!(!esp_grant.volume_write);
+        assert!(esp_grant.force_ro);
+        assert!(!esp_grant.admin);
+        assert!(esp_scope.volumes_ro);
+        assert_eq!(esp_scope.volume_ids, vec!["sr_h13org_default_esp"]);
+        assert_eq!(esp_scope.ro_volume_ids, vec!["sr_h13org_default_esp"]);
+
+        // Sibling root volume stays writable.
+        let mut root_scope = base_scope.clone();
+        let root_grant = authorize_tenant(
+            &db,
+            603,
+            false,
+            None,
+            &mut root_scope,
+            None,
+            Some("org-h13org"),
+            false,
+            TenantService::Volume {
+                volume_id: Some("sr_h13org_default_root"),
+            },
+        )
+        .expect("root rw grant");
+        assert!(root_grant.volume_read);
+        assert!(root_grant.volume_write);
+        assert!(!root_grant.force_ro);
+        assert!(!root_scope.volumes_ro);
+        assert_eq!(root_scope.volume_ids, vec!["sr_h13org_default_root"]);
+        assert!(root_scope.ro_volume_ids.is_empty());
+
+        // Wildcard or traversal entries in `ro_volume_ids` fail closed (`None`).
+        for bad in ["*", "../escape", "bad/id", ""] {
+            let mut bad_scope = base_scope.clone();
+            bad_scope.ro_volume_ids.push(bad.into());
+            assert!(
+                authorize_tenant(
+                    &db,
+                    603,
+                    false,
+                    None,
+                    &mut bad_scope,
+                    None,
+                    Some("org-h13org"),
+                    false,
+                    TenantService::Volume {
+                        volume_id: Some("sr_h13org_default_root"),
+                    },
+                )
+                .is_none(),
+                "expected rejection for invalid ro_volume_ids entry {bad:?}"
+            );
+        }
+
+        // `ro_volume_ids` alone counts as a narrow resource pin.
+        let ro_only_caller = ApiCaller {
+            scope: Some(RemoteScope {
+                volumes: true,
+                ro_volume_ids: vec!["sr_h13org_default_esp".into()],
+                ..Default::default()
+            }),
+            ..caller
+        };
+        assert!(ro_only_caller.has_narrow_resource_pin());
     }
 }

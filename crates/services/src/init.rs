@@ -979,7 +979,7 @@ mod helpers {
 
     /// Reject any symlink component along `norm_target` using an `lstat` probe BEFORE comparing
     /// against `LOCKED_SYSTEM_PATHS` or issuing any mount (`#134` R2-H8).
-    fn check_fstab_target_no_symlinks<L>(
+    pub(crate) fn check_fstab_target_no_symlinks<L>(
         norm_target: &str,
         lstat_is_symlink: &mut L,
     ) -> Result<(), &'static str>
@@ -1004,7 +1004,7 @@ mod helpers {
         Ok(())
     }
 
-    fn host_lstat_is_symlink(path: &str) -> io::Result<Option<bool>> {
+    pub(crate) fn host_lstat_is_symlink(path: &str) -> io::Result<Option<bool>> {
         match fs::symlink_metadata(path) {
             Ok(meta) => Ok(Some(meta.file_type().is_symlink())),
             Err(err)
@@ -1376,8 +1376,9 @@ mod runtime {
     use crate::helpers::{
         ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
         SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
-        build_graph, build_system_graph, dispatch_control, ensure_user_mode_runtime_dir,
-        exportd_identity, format_shutdown_record, load_and_apply_fstab_with_policy,
+        build_graph, build_system_graph, check_fstab_target_no_symlinks, dispatch_control,
+        ensure_user_mode_runtime_dir, exportd_identity, format_shutdown_record,
+        host_lstat_is_symlink, load_and_apply_fstab_with_policy,
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
         read_enabled_overrides, setup_service_cgroup, unmount_shutdown_targets,
     };
@@ -1397,6 +1398,7 @@ mod runtime {
     use os_services::manager::{ManagerAction, ServiceManager, ShutdownMode};
     use std::collections::BTreeMap;
     use std::fs;
+    use std::io;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::{Duration, Instant};

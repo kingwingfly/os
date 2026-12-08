@@ -70,6 +70,8 @@ export const SIGNING_DOMAIN_DELEGATION_V4 = 'os.delegation.v4';
 export const KERNEL_KIND_KERNEL = 'os.wasm.kernel';
 export const KERNEL_KIND_INITRAMFS = 'os.wasm.initramfs';
 export const KERNEL_KIND_UKI = 'os.wasm.uki';
+export const EXPECTED_ROOT_KIND_ROOT_TEMPLATE = 'os.image.root_template.json.sha384';
+export const EXPECTED_ROOT_KIND_COWFS_ROOT = 'os.cowfs.root.sha384';
 
 export function isV4SigningDomain(domain) {
   return (
@@ -2201,7 +2203,7 @@ function validateWasmDescriptorCommon(desc, allowedKinds, label) {
   assertPlainObjectWithKeys(
     desc,
     ['abi_version', 'kind', 'name', 'version', 'architecture', 'wasm_path', 'sha384'],
-    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'capabilities'],
+    ['initramfs', 'initramfs_sha384', 'default_cmdline', 'expected_root_sha384', 'expected_root_kind', 'capabilities'],
     label,
   );
   if (!isStrictU32Field(desc, 'abi_version') || desc.abi_version !== KERNEL_ABI_VERSION) {
@@ -2245,6 +2247,17 @@ function validateWasmDescriptorCommon(desc, allowedKinds, label) {
   if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
     if (typeof desc.expected_root_sha384 !== 'string' || !HEX96.test(desc.expected_root_sha384)) {
       throw new Error(`${label} expected_root_sha384 must be a 96-character lowercase hex SHA-384 digest.`);
+    }
+  }
+  if (desc.expected_root_kind !== undefined && desc.expected_root_kind !== null) {
+    if (
+      desc.expected_root_kind !== EXPECTED_ROOT_KIND_ROOT_TEMPLATE
+      && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
+    ) {
+      throw new Error(`Unsupported ${label} expected_root_kind '${desc.expected_root_kind}'.`);
+    }
+    if (desc.expected_root_sha384 === undefined || desc.expected_root_sha384 === null) {
+      throw new Error(`${label} expected_root_kind requires expected_root_sha384.`);
     }
   }
   if (desc.capabilities !== undefined) {
@@ -2304,7 +2317,11 @@ async function verifyKernelDescriptorV4Bytes(
     throw new Error('Kernel descriptor initramfs_sha384 does not match release.initramfs.');
   }
   const expectedRoot = options.expectedRootSha384 ?? release.root_template;
-  if (desc.expected_root_sha384 !== undefined && desc.expected_root_sha384 !== null) {
+  if (
+    desc.expected_root_sha384 !== undefined
+    && desc.expected_root_sha384 !== null
+    && desc.expected_root_kind !== EXPECTED_ROOT_KIND_COWFS_ROOT
+  ) {
     if (typeof expectedRoot !== 'string' || !HEX96.test(expectedRoot)) {
       throw new Error('Invalid expected root SHA-384 digest.');
     }

@@ -448,19 +448,24 @@ fn issued_scope_fits(
 /// Returns `true` when an interactive desktop `ServiceMintKind::CloudControl` token should drop
 /// explicit `volumes`/`volume_ids`/`ro_volume_ids` (and registry repo lists) so control-plane
 /// APIs guarded by `has_narrow_resource_pin()` (e.g. `POST /api/cloud/trust/publisher-pins`)
-/// succeed for full desktop sessions (`org_id`/`namespace_id`/`sysroot_id` all `None` and
-/// `cloud_fs == true`), while volume-only or resource-pinned credentials stay strictly blocked
-/// (`#134` live `#1143` `phase3-catalog-and-boot`).
+/// succeed for unpinned interactive desktop sessions (`org_id`/`namespace_id`/`sysroot_id` all
+/// `None` and at least one non-volume desktop capability such as `cloud_fs`, `containers`,
+/// `relay`, or `devices` so the stripped token stays non-empty even when `cloud_fs: false`),
+/// while volume-only or resource-pinned credentials stay strictly blocked (`#134` live `#1143`).
 pub(crate) fn should_strip_volume_pin_for_cloud_control(
     effective_scope: &RemoteScope,
     scope_cap: Option<&RemoteScope>,
 ) -> bool {
-    effective_scope.cloud_fs
+    let has_desktop_cap = effective_scope.cloud_fs
+        || effective_scope.containers
+        || effective_scope.relay
+        || !effective_scope.devices.is_empty();
+    has_desktop_cap
         && effective_scope.org_id.is_none()
         && effective_scope.namespace_id.is_none()
         && effective_scope.sysroot_id.is_none()
-        && !effective_scope.volume_ids.is_empty()
-        && scope_cap.is_none_or(|cap| cap.volume_ids.is_empty())
+        && (!effective_scope.volume_ids.is_empty() || !effective_scope.ro_volume_ids.is_empty())
+        && scope_cap.is_none_or(|cap| cap.volume_ids.is_empty() && cap.ro_volume_ids.is_empty())
 }
 
 pub(crate) fn strip_volume_pin_for_cloud_control(scope: &RemoteScope) -> RemoteScope {
@@ -527,7 +532,10 @@ pub(crate) async fn mint_for_service(
             .is_none_or(|cap| cap.attenuate(&rem.scope) == rem.scope);
         let ok = match kind {
             ServiceMintKind::CloudFs => rem.cloud_access,
-            ServiceMintKind::CloudControl => !strip_for_control || rem.scope.volume_ids.is_empty(),
+            ServiceMintKind::CloudControl => {
+                !strip_for_control
+                    || (rem.scope.volume_ids.is_empty() && rem.scope.ro_volume_ids.is_empty())
+            }
             ServiceMintKind::Volumes => rem.scope.volumes,
             ServiceMintKind::Registry { write } => {
                 if write {

@@ -1140,14 +1140,36 @@ impl Release {
                 ));
             }
         }
+        let root_kind = match obj.get("expected_root_kind") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::String(k)) => {
+                require(
+                    k == "os.image.root_template.json.sha384" || k == "os.cowfs.root.sha384",
+                    "kernel descriptor expected_root_kind is unsupported",
+                )?;
+                Some(k.as_str())
+            }
+            Some(_) => {
+                return Err(Error(
+                    "kernel descriptor expected_root_kind must be a string".into(),
+                ));
+            }
+        };
         match obj.get("expected_root_sha384") {
-            None | Some(serde_json::Value::Null) => {}
+            None | Some(serde_json::Value::Null) => {
+                require(
+                    root_kind.is_none(),
+                    "kernel descriptor expected_root_kind requires expected_root_sha384",
+                )?;
+            }
             Some(serde_json::Value::String(root_sha)) => {
                 unhex::<48>(root_sha)?;
-                require(
-                    root_sha == expected_root_sha384,
-                    "kernel descriptor expected_root_sha384 mismatch with release root image digest",
-                )?;
+                if root_kind != Some("os.cowfs.root.sha384") {
+                    require(
+                        root_sha == expected_root_sha384,
+                        "kernel descriptor expected_root_sha384 mismatch with release root image digest",
+                    )?;
+                }
             }
             Some(_) => {
                 return Err(Error(

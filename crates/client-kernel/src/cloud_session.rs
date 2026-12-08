@@ -11450,7 +11450,23 @@ mod stage1_validation_tests {
         assert!(stripped.registry_repos.is_empty());
         assert_eq!(desktop_scope.attenuate_without_net(&stripped), stripped);
 
-        // Volume-only token (no cloud_fs) stays strictly pinned!
+        // Interactive desktop session with `cloud_fs: false` (Phase 1 default) plus another
+        // desktop capability (`devices` / `containers`) also strips cleanly and stays non-empty.
+        let desktop_no_cfs = RemoteScope {
+            cloud_fs: false,
+            devices: vec!["archive".into()],
+            containers: true,
+            ..desktop_scope.clone()
+        };
+        assert!(crate::should_strip_volume_pin_for_cloud_control(
+            &desktop_no_cfs,
+            None
+        ));
+        let stripped_no_cfs = crate::strip_volume_pin_for_cloud_control(&desktop_no_cfs);
+        assert!(!stripped_no_cfs.is_empty());
+        assert!(stripped_no_cfs.volume_ids.is_empty() && stripped_no_cfs.ro_volume_ids.is_empty());
+
+        // Strictly volume-only token (no cloud_fs, devices, containers, or relay) stays pinned!
         let vol_only = RemoteScope {
             cloud_fs: false,
             ..desktop_scope.clone()
