@@ -1980,6 +1980,16 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
             .unwrap();
     let root_ml_seed: [u8; 32] = fs::read(root.join("root-ml.key")).unwrap().try_into().unwrap();
     let root_slh_sk: [u8; 128] = fs::read(root.join("root-slh.key")).unwrap().try_into().unwrap();
+    run(root, &["keygen", "--alg", "ml-dsa-87", "--out", "rel-ml.key"], true);
+    run(
+        root,
+        &["keygen", "--alg", "slh-dsa-sha2-256s", "--out", "rel-slh.key"],
+        true,
+    );
+    let rel_ml_seed: [u8; 32] = fs::read(root.join("rel-ml.key")).unwrap().try_into().unwrap();
+    let rel_slh_sk: [u8; 128] = fs::read(root.join("rel-slh.key")).unwrap().try_into().unwrap();
+    let rel_ml_pk = os_image::mldsa87_public_key_from_seed(&rel_ml_seed);
+    let rel_slh_pk = os_image::slh_dsa_public_key_from_secret(&rel_slh_sk).unwrap();
     let mut trust = os_image::Trust {
         epoch: 1,
         min_release_seq: 1,
@@ -1993,6 +2003,8 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
     trust
         .add_root_slh_key(&os_image::slh_dsa_public_key_from_secret(&root_slh_sk).unwrap())
         .unwrap();
+    trust.add_release_key(&rel_ml_pk).unwrap();
+    trust.add_release_slh_key(&rel_slh_pk).unwrap();
     let trust_bytes = serde_json::to_vec_pretty(&trust).unwrap();
     let trust_sha384 = os_image::sha384_hex(&trust_bytes);
     fs::write(root.join("delegated-trust.json"), &trust_bytes).unwrap();
@@ -2079,6 +2091,24 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
             .contains("os.recovery=1")
     );
 
+    let rec_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("rec-bundle/recovery-manifest.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        rec_manifest["expected_root_kind"],
+        "os.image.root_template.json.sha384"
+    );
+    let rec_rel = os_image::Release::parse(
+        &fs::read(root.join(format!("rec-bundle/releases/{rec_id}/manifest.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rec_kernel.expected_root_sha384.as_deref(),
+        Some(rec_rel.root_template.as_str())
+    );
+
+    // H1: Signing a release bundle with an `official_public` catalog delegation keypair MUST be
+    // rejected during `xtask verify` (delegations are restricted to `os.catalog.ddi.v4`!).
     run(
         root,
         &[
@@ -2089,6 +2119,42 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
             "del-ml.key",
             "--slh-key-file",
             "del-slh.key",
+            "--root-mldsa-key-file",
+            "root-ml.key",
+            "--root-slh-key-file",
+            "root-slh.key",
+            "--now",
+            "1500",
+        ],
+        true,
+    );
+    run(
+        root,
+        &[
+            "verify",
+            "--bundle",
+            "rec-bundle",
+            "--trust",
+            "delegated-trust.json",
+            "--expected-trust-sha384",
+            &trust_sha384,
+            "--now",
+            "1500",
+        ],
+        false,
+    );
+
+    // Signing with active dual `(release_keys, release_slh_keys)` verifies cleanly.
+    run(
+        root,
+        &[
+            "sign",
+            "--bundle",
+            "rec-bundle",
+            "--key-file",
+            "rel-ml.key",
+            "--slh-key-file",
+            "rel-slh.key",
             "--trust-in",
             "delegated-trust.json",
             "--now",
@@ -2111,7 +2177,17 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
         ],
         true,
     );
-    // Expired delegation at now=2500 fails closed.
+    // Revoked release key fails closed.
+    let mut rev_rel_trust = trust.clone();
+    rev_rel_trust.revoked.insert(os_image::key_id_hex(
+        os_image::ALG_ML_DSA_87,
+        &rel_ml_pk,
+    ));
+    fs::write(
+        root.join("revoked-rel-trust.json"),
+        serde_json::to_vec(&rev_rel_trust).unwrap(),
+    )
+    .unwrap();
     run(
         root,
         &[
@@ -2119,21 +2195,7 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
             "--bundle",
             "rec-bundle",
             "--trust",
-            "delegated-trust.json",
-            "--now",
-            "2500",
-        ],
-        false,
-    );
-    // Revocation floor bump at epoch 2 fails closed.
-    run(
-        root,
-        &[
-            "verify",
-            "--bundle",
-            "rec-bundle",
-            "--trust",
-            "floor-trust.json",
+            "revoked-rel-trust.json",
             "--now",
             "1500",
         ],
@@ -2186,6 +2248,13 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
         trust_sha384
     );
     assert!(root.join("rec-media/recovery-bundle.json").is_file());
+    let rec_bundle_meta: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("rec-media/recovery-bundle.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        rec_bundle_meta["expected_root_kind"],
+        "os.image.root_template.json.sha384"
+    );
     assert!(root.join("rec-media/trust.json").is_file());
     assert!(!root.join("rec-media/bundle/publisher.json").exists());
     run(
@@ -2208,14 +2277,12 @@ fn phase3_cold_root_delegation_uki_and_offline_recovery_media() {
     let mut tampered_uki = rec_kernel;
     tampered_uki.expected_root_sha384 = Some("ff".repeat(48));
     let tampered_bytes = serde_json::to_vec(&tampered_uki).unwrap();
-    let del_ml_seed: [u8; 32] = fs::read(root.join("del-ml.key")).unwrap().try_into().unwrap();
-    let del_slh_sk: [u8; 128] = fs::read(root.join("del-slh.key")).unwrap().try_into().unwrap();
     let tampered_sig = serde_json::to_vec(
         &os_image::sign_dual_v4(
             os_image::SIGNING_DOMAIN_KERNEL_V4,
             &tampered_bytes,
-            &del_ml_seed,
-            &del_slh_sk,
+            &rel_ml_seed,
+            &rel_slh_sk,
         )
         .unwrap(),
     )

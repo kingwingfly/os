@@ -181,6 +181,8 @@ fn write_image(out: &Path, image: &Image) -> Result<String> {
     image.validate()?;
     let bytes = serde_json::to_vec(image)?;
     Image::parse(&bytes)?;
+    // SHA-384 of the canonical serialized `os_image::Image` JSON manifest (`#134` B2: distinct
+    // from an `os-cowfs` cowtree Merkle root head SHA-384 returned by `oci_tar` / `cowfsck`).
     let id = digest(&bytes);
     immutable(&out.join(format!("images/{id}.json")), &bytes)?;
     Ok(id)
@@ -804,6 +806,11 @@ pub fn boot_with_options(
     } else {
         "root=cowfs:UUID=auto rw rootflags=subvol=@ init=/usr/bin/init"
     };
+    // B2 (#134): The packaged OS release UKI pins `expected_root_sha384` strictly to
+    // `release.root_template` (SHA-384 of the `Kind::RootTemplate` `Image` JSON manifest),
+    // verified by `Release::verify_kernel_descriptor_binding` & `ReleaseKernelBinding`.
+    // Runtime catalog DDI mounts enforce their dual-signed `os-cowfs` cowtree Merkle head
+    // separately without colliding with this template JSON digest.
     let kernel_desc = abi::boot::default_uki_descriptor(
         "3.0.0-os",
         &client_kernel_sha384,
@@ -898,6 +905,7 @@ pub fn boot_with_options(
             "uki_kind": abi::boot::KERNEL_KIND_UKI,
             "default_cmdline": default_cmdline,
             "expected_root_sha384": root_template_id,
+            "expected_root_kind": "os.image.root_template.json.sha384",
             "offline_only": true,
         }))?;
         replace(&out.join("recovery-manifest.json"), &rec_meta)?;
@@ -996,19 +1004,13 @@ pub fn verify(bundle: &Path, trust: Option<&Trust>) -> Result<String> {
 }
 
 /// Verify a pure-PQC v4 release bundle using mandatory dual `ML-DSA-87` + `SLH-DSA-SHA2-256s`
-/// signatures (`os.release.v4`, `os.kernel.v4`, `os.image.v4`). When `now` is `Some(ts)`,
-/// embedded [`os_image::SignedColdRootDelegationV4`] entries in `trust.delegations` are also
-/// evaluated at Unix timestamp `ts`.
+/// signatures (`os.release.v4`, `os.kernel.v4`, `os.image.v4`) against active non-revoked
+/// `(release_keys, release_slh_keys)` in `trust` (H1: embedded `official_public` catalog
+/// delegations are restricted strictly to `os.catalog.ddi.v4`).
 pub fn verify_at(bundle: &Path, trust: Option<&Trust>, now: Option<u64>) -> Result<String> {
+    let _ = now;
     let verify_sig = |t: &Trust, domain: &str, data: &[u8], sig: &[u8]| -> Result<()> {
-        match now {
-            Some(ts) => {
-                t.verify_dual_at(domain, data, sig, ts)?;
-            }
-            None => {
-                t.verify_dual(domain, data, sig)?;
-            }
-        }
+        t.verify_dual(domain, data, sig)?;
         Ok(())
     };
     let bytes = read_regular(&bundle.join("release.json"))?;
@@ -1252,6 +1254,7 @@ pub fn stage_recovery_media(
         "uki_kind": kernel_desc.kind,
         "default_cmdline": kernel_desc.default_cmdline,
         "expected_root_sha384": kernel_desc.expected_root_sha384,
+        "expected_root_kind": "os.image.root_template.json.sha384",
         "dual_signature_required": true,
         "domains": [
             SIGNING_DOMAIN_RELEASE_V4,

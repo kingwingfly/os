@@ -1527,7 +1527,7 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
     kbd_page.wait_for(
         READY,
         POLL,
-        r#"(document.querySelector('[data-stage0-boot-menu]')?.textContent || '').includes('Default: os-alt.conf')"#,
+        r#"(document.querySelector('[data-stage0-boot-menu]')?.textContent || '').includes('Default: local:os-alt.conf')"#,
     )?;
     let loader_text = kbd_page
         .evaluate_async("window.osStandaloneConsole.readText('/boot/loader/loader.conf')")?;
@@ -1572,7 +1572,9 @@ fn linux_boot_crypttab(ctx: &SuiteContext<'_>) -> Result<()> {
         .evaluate_async("window.osStandaloneConsole.readText('/proc/cmdline')")?;
     check(
         edited_cmdline.as_str().map(str::trim)
-            == Some("BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw alt_entry=1 stage0_live_edit=42"),
+            == Some(
+                "BOOT_IMAGE=/boot/vmlinuz-alt-wasm root=cowfs:UUID=auto rw rootflags=subvol=@ init=/usr/bin/init alt_entry=1 stage0_live_edit=42",
+            ),
         format!("unexpected live-edited /proc/cmdline: {edited_cmdline}"),
     )?;
 
@@ -2066,7 +2068,7 @@ fn offline_boot_release(ctx: &SuiteContext<'_>) -> Result<()> {
          -> Vec<u8> {
             let mut obj = json!({
                 "format": "os.boot",
-                "version": 3,
+                "version": os_image::RELEASE_VERSION,
                 "default": default_id,
                 "protocol": 2,
                 "schema": 10,

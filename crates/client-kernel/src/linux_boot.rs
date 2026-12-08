@@ -113,6 +113,142 @@ impl BootPolicyCell {
     }
 }
 
+/// Returns `true` when `kernel` is a signed Unified Boot Bundle (`os.wasm.uki`) carrying a
+/// non-empty authoritative `default_cmdline` (`#134` H2).
+pub(crate) fn kernel_locks_uki_cmdline(kernel: &abi::boot::WasmKernelDescriptor) -> bool {
+    kernel.is_uki()
+        && kernel
+            .default_cmdline
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+}
+
+fn cmdline_token_key(tok: &str) -> &str {
+    tok.split_once('=').map_or(tok, |(k, _)| k)
+}
+
+/// Security-critical kernel command line parameters that unsigned BLS `options` or caller
+/// `cmdlineOverride` must NEVER override or inject when booting a signed UKI carrying
+/// `default_cmdline` (`#134` H2).
+fn is_uki_locked_cmdline_key(key: &str) -> bool {
+    matches!(
+        key,
+        "root"
+            | "rootflags"
+            | "rootfstype"
+            | "rootwait"
+            | "ro"
+            | "rw"
+            | "init"
+            | "initrd"
+            | "BOOT_IMAGE"
+            | "os.usr"
+            | "os.root"
+            | "os.recovery"
+            | "os.fsck"
+            | "os.esp"
+            | "os.policy"
+            | "os.trust"
+            | "os.verify"
+            | "systemd.volatile"
+            | "systemd.unit"
+            | "systemd.debug-shell"
+            | "systemd.mask"
+            | "systemd.wants"
+            | "systemd.setenv"
+            | "rd.luks"
+            | "rd.break"
+            | "rd.shell"
+            | "rd.emergency"
+            | "single"
+            | "emergency"
+            | "rescue"
+            | "S"
+            | "1"
+            | "selinux"
+            | "enforcing"
+            | "apparmor"
+            | "lockdown"
+            | "module.sig_enforce"
+    ) || key.starts_with("rd.luks.")
+        || key.starts_with("luks.")
+        || key.starts_with("rd.break.")
+        || key.starts_with("rd.shell.")
+        || key.starts_with("systemd.")
+        || key.starts_with("os.root.")
+        || key.starts_with("os.usr.")
+        || key.starts_with("os.trust.")
+        || key.starts_with("os.policy.")
+        || key.starts_with("ima_")
+}
+
+fn verify_uki_cmdline_authority(
+    kernel: &abi::boot::WasmKernelDescriptor,
+    effective_cmdline: &str,
+) -> Result<(), Error> {
+    if !kernel_locks_uki_cmdline(kernel) {
+        return Ok(());
+    }
+    let def = kernel
+        .default_cmdline
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default();
+    let def_tokens: Vec<&str> = def.split_whitespace().collect();
+    let def_keys: BTreeSet<&str> = def_tokens.iter().map(|t| cmdline_token_key(t)).collect();
+    let def_locked: Vec<&str> = def_tokens
+        .iter()
+        .copied()
+        .filter(|t| is_uki_locked_cmdline_key(cmdline_token_key(t)) || def_keys.contains(cmdline_token_key(t)))
+        .collect();
+    let eff_tokens: Vec<&str> = effective_cmdline.split_whitespace().collect();
+    let eff_body = match eff_tokens.first() {
+        Some(first) if first.starts_with("BOOT_IMAGE=") => &eff_tokens[1..],
+        _ => &eff_tokens[..],
+    };
+    let eff_locked: Vec<&str> = eff_body
+        .iter()
+        .copied()
+        .filter(|t| {
+            let k = cmdline_token_key(t);
+            is_uki_locked_cmdline_key(k) || def_keys.contains(k)
+        })
+        .collect();
+    if eff_locked != def_locked {
+        return Err(Error::because(
+            Errno::EPERM,
+            "effective_cmdline attempted to override or inject security-critical signed UKI default_cmdline parameter",
+        ));
+    }
+    if let Ok(def_root) = parse_root_target_from_cmdline(def) {
+        let eff_root = parse_root_target_from_cmdline(effective_cmdline)
+            .map_err(|e| Error::because(Errno::EPERM, e))?;
+        if eff_root != def_root {
+            return Err(Error::because(
+                Errno::EPERM,
+                "effective_cmdline root target disagrees with signed UKI default_cmdline",
+            ));
+        }
+    }
+    if parse_init_from_cmdline(effective_cmdline) != parse_init_from_cmdline(def) {
+        return Err(Error::because(
+            Errno::EPERM,
+            "effective_cmdline init= disagrees with signed UKI default_cmdline",
+        ));
+    }
+    let def_vol = parse_systemd_volatile(def).map_err(|e| Error::because(Errno::EINVAL, e))?;
+    let eff_vol =
+        parse_systemd_volatile(effective_cmdline).map_err(|e| Error::because(Errno::EPERM, e))?;
+    if eff_vol != def_vol {
+        return Err(Error::because(
+            Errno::EPERM,
+            "effective_cmdline systemd.volatile disagrees with signed UKI default_cmdline",
+        ));
+    }
+    Ok(())
+}
+
 /// Construct and strictly validate a [`LockedBootPolicy`] from a verified BLS entry, verified
 /// kernel/UKI descriptor, lex-ordered same-ESP `<entry>.extra.d/` sidecars, and finalized cmdline.
 pub fn build_locked_boot_policy(
@@ -121,6 +257,7 @@ pub fn build_locked_boot_policy(
     extra_sidecars: Vec<ExtraSidecarEntry>,
     effective_cmdline: &str,
 ) -> Result<LockedBootPolicy, Error> {
+    verify_uki_cmdline_authority(kernel, effective_cmdline)?;
     let qualified_id = entry
         .effective_qualified_id()
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
@@ -525,7 +662,7 @@ pub async fn prepare_linux_boot_at_prefix(
             .map_err(|e| boot_error(&kernel_path, e))?,
     )
     .map_err(|e| boot_error(&kernel_path, e))?;
-    let cmdline = effective_cmdline(&entry, override_cmdline);
+    let cmdline = effective_cmdline_with_kernel(&entry, Some(&kernel), override_cmdline);
     abi::boot::parse_root_target_from_cmdline(&cmdline)
         .map_err(|e| Error::because(Errno::EINVAL, e))?;
     if used {
@@ -541,6 +678,7 @@ pub async fn prepare_linux_boot_at_prefix(
     publish_active_boot_entry(vfs, dm_reg, prefix, &entry, &cmdline, used, &version, kernel).await
 }
 
+#[cfg(test)]
 pub(crate) fn effective_cmdline(entry: &BlsEntry, cmdline: Option<&str>) -> String {
     effective_cmdline_with_kernel(entry, None, cmdline)
 }
@@ -550,6 +688,35 @@ pub(crate) fn effective_cmdline_with_kernel(
     kernel: Option<&abi::boot::WasmKernelDescriptor>,
     cmdline: Option<&str>,
 ) -> String {
+    // H2 (#134): When booting a signed UKI (`os.wasm.uki`) carrying a non-empty `default_cmdline`,
+    // the signed `default_cmdline` is authoritative. Unsigned BLS `options` and caller
+    // `cmdlineOverride` may append only non-security-critical tokens whose keys are neither locked
+    // nor already bound in the signed UKI `default_cmdline`.
+    if let Some(k) = kernel
+        && k.is_uki()
+        && let Some(def) = k
+            .default_cmdline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let def_keys: BTreeSet<&str> = def
+            .split_whitespace()
+            .map(cmdline_token_key)
+            .collect();
+        let bls_cmd = entry.cmdline();
+        let extra_src = cmdline.unwrap_or(&bls_cmd);
+        let mut out = format!("BOOT_IMAGE={} {def}", entry.kernel_path());
+        for tok in extra_src.split_whitespace() {
+            let key = cmdline_token_key(tok);
+            if is_uki_locked_cmdline_key(key) || def_keys.contains(key) {
+                continue;
+            }
+            out.push(' ');
+            out.push_str(tok);
+        }
+        return out;
+    }
     match cmdline {
         Some(custom) => format!("BOOT_IMAGE={} {}", entry.kernel_path(), custom.trim()),
         None => {
@@ -670,17 +837,19 @@ fn validate_initramfs(raw: &[u8]) -> vfs::Result<abi::boot::WasmKernelDescriptor
 }
 
 /// Verify a mandatory dual v4 (`ML-DSA-87` + `SLH-DSA-SHA2-256s`) `os.kernel.v4` signature over
-/// raw `WasmKernelDescriptor` (`os.wasm.kernel` or `os.wasm.uki`) bytes against `trust` at Unix
-/// timestamp `now` (supporting active release key pairs and valid `official_public` cold-root
-/// delegations). Strictly rejects legacy single-signature v3 payloads.
+/// raw `WasmKernelDescriptor` (`os.wasm.kernel` or `os.wasm.uki`) bytes against active non-revoked
+/// `(release_keys, release_slh_keys)` in `trust` (H1: embedded `official_public` catalog
+/// delegations are restricted to `os.catalog.ddi.v4` and never authorize kernel descriptors).
+/// Strictly rejects legacy single-signature v3 payloads.
 pub fn verify_descriptor_at(
     raw_bytes: &[u8],
     detached_sig: &[u8],
     trust: &image::Trust,
     now: u64,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let _ = now;
     trust
-        .verify_dual_at(image::SIGNING_DOMAIN_KERNEL_V4, raw_bytes, detached_sig, now)
+        .verify_dual(image::SIGNING_DOMAIN_KERNEL_V4, raw_bytes, detached_sig)
         .map_err(|_| Errno::EACCES)?;
     validate_kernel(raw_bytes)
 }
@@ -695,15 +864,16 @@ pub fn verify_descriptor(
 }
 
 /// Verify a mandatory dual v4 `os.kernel.v4` signature over raw `os.wasm.initramfs` descriptor
-/// bytes against `trust` at Unix timestamp `now`.
+/// bytes against active non-revoked `(release_keys, release_slh_keys)` in `trust`.
 pub fn verify_initramfs_descriptor_at(
     raw_bytes: &[u8],
     detached_sig: &[u8],
     trust: &image::Trust,
     now: u64,
 ) -> vfs::Result<abi::boot::WasmKernelDescriptor> {
+    let _ = now;
     trust
-        .verify_dual_at(image::SIGNING_DOMAIN_KERNEL_V4, raw_bytes, detached_sig, now)
+        .verify_dual(image::SIGNING_DOMAIN_KERNEL_V4, raw_bytes, detached_sig)
         .map_err(|_| Errno::EACCES)?;
     validate_initramfs(raw_bytes)
 }
@@ -750,20 +920,17 @@ impl ReleaseKernelBinding {
         Self::verify_authenticated_release_at(release_bytes, release_sig, trust, crate::now_secs())
     }
 
-    /// Timestamp-parameterized variant supporting embedded time-bounded `ColdRootDelegationV4`.
+    /// Timestamp-parameterized variant (H1: `os.release.v4` verifies strictly against active
+    /// non-revoked `(release_keys, release_slh_keys)`, never embedded catalog delegations).
     pub fn verify_authenticated_release_at(
         release_bytes: &[u8],
         release_sig: &[u8],
         trust: &image::Trust,
         now: u64,
     ) -> vfs::Result<Self> {
+        let _ = now;
         trust
-            .verify_dual_at(
-                image::SIGNING_DOMAIN_RELEASE_V4,
-                release_bytes,
-                release_sig,
-                now,
-            )
+            .verify_dual(image::SIGNING_DOMAIN_RELEASE_V4, release_bytes, release_sig)
             .map_err(|_| Errno::EACCES)?;
         let val: serde_json::Value = image::parse(release_bytes).map_err(|_| Errno::EINVAL)?;
         let obj = val.as_object().ok_or(Errno::EINVAL)?;
@@ -2780,14 +2947,23 @@ fn normalize_fstab_target(raw: &str) -> vfs::Result<String> {
     {
         return Err(Errno::EINVAL);
     }
-    if raw.split('/').any(|seg| seg == ".." || seg == ".") {
-        return Err(Errno::EPERM);
+    // H8 (#134): Collapse duplicate and trailing `/` segments identically to VFS path walking
+    // (`crates/vfs/src/walk.rs`) so targets like `//usr`, `/usr//`, or `///boot` cannot bypass
+    // `LOCKED_SYSTEM_PATHS`.
+    let mut segs = Vec::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." || seg == "." {
+            return Err(Errno::EPERM);
+        }
+        segs.push(seg);
     }
-    let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
+    if segs.is_empty() {
         Ok("/".to_string())
     } else {
-        Ok(trimmed.to_string())
+        Ok(format!("/{}", segs.join("/")))
     }
 }
 
@@ -2927,8 +3103,9 @@ pub async fn mount_local_fstab_entries_with_policy(
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 5 {
                 let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
-                let norm = t.trim_end_matches('/');
-                mounted.insert(if norm.is_empty() { "/".into() } else { norm.into() });
+                if let Ok(norm) = normalize_fstab_target(&t) {
+                    mounted.insert(norm);
+                }
             }
         }
     }
@@ -2967,9 +3144,9 @@ pub async fn mount_local_fstab_entries_with_policy(
         let data = (!opts.fs_data.is_empty()).then_some(opts.fs_data.as_str());
         let result = async {
             if allow_mkdir {
-                ensure_dir(vfs, &entry.file, 0o755).await?;
+                ensure_dir(vfs, &norm_target, 0o755).await?;
             }
-            vfs.mount(INIT_PID, &src, &entry.file, fstype, opts.mount_flags, data)
+            vfs.mount(INIT_PID, &src, &norm_target, fstype, opts.mount_flags, data)
                 .await
         }
         .await;
@@ -2982,6 +3159,66 @@ pub async fn mount_local_fstab_entries_with_policy(
         }
     }
     Ok(warnings)
+}
+
+/// Preflight-validate every non-swap, non-`noauto` entry in `<sysroot_prefix>/etc/fstab`
+/// against the kernel-held immutable [`LockedBootPolicy`] and active `crypttab` mappers before
+/// handing off to the packaged Stage 1 initramfs -> Stage 2 PID 1 (`#134` H8).
+pub async fn validate_sysroot_fstab_against_policy(
+    vfs: &Vfs,
+    sysroot_prefix: &str,
+    policy: &LockedBootPolicy,
+    active_crypt_mappers: &BTreeSet<String>,
+) -> Result<(), Error> {
+    let fstab_path = join_prefix(sysroot_prefix, FSTAB_PATH);
+    let fstab_text = read_optional_text(vfs, &fstab_path)
+        .await?
+        .unwrap_or_default();
+    if fstab_text.trim().is_empty() {
+        return Ok(());
+    }
+    let prefix = sysroot_prefix.trim_end_matches('/');
+    let mut mounted: BTreeSet<String> = ["/proc", "/sys", "/dev", "/run"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let mi_text = read_optional_text(vfs, "/proc/1/mountinfo")
+        .await?
+        .ok_or_else(|| boot_error("/proc/1/mountinfo", Errno::ENOENT))?;
+    for line in mi_text.lines() {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 5 {
+            let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
+            if let Ok(norm) = normalize_fstab_target(&t) {
+                if norm == prefix {
+                    mounted.insert("/".to_string());
+                } else if let Some(rest) = norm.strip_prefix(prefix)
+                    && rest.starts_with('/')
+                {
+                    mounted.insert(rest.to_string());
+                }
+            }
+        }
+    }
+    let mut warnings = Vec::new();
+    for entry in parse_boot_table(&fstab_text, &fstab_path, parse_fstab, &mut warnings)? {
+        if entry.is_swap_or_ignore() {
+            continue;
+        }
+        let opts = entry.parsed_options();
+        if opts.noauto {
+            continue;
+        }
+        validate_fstab_entry_against_policy(
+            &entry,
+            &opts,
+            Some(policy),
+            active_crypt_mappers,
+            &mounted,
+        )
+        .map_err(|e| boot_error(&entry.file, e))?;
+    }
+    Ok(())
 }
 
 /// Mount non-`noauto`, non-`_netdev` entries from `/etc/fstab` onto `system_namespace()` right
@@ -5781,6 +6018,13 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             "tmpfs /etc tmpfs rw,nofail 0 0",
             "tmpfs /etc/shadow tmpfs rw 0 0",
             "tmpfs /usr tmpfs rw 0 0",
+            "tmpfs //usr tmpfs rw 0 0",
+            "tmpfs /usr// tmpfs rw 0 0",
+            "tmpfs ///usr//bin tmpfs rw 0 0",
+            "tmpfs //etc//shadow tmpfs rw 0 0",
+            "tmpfs ///boot/loader tmpfs rw 0 0",
+            "tmpfs /tmp// tmpfs rw 0 0",
+            "UUID=vol-1 /// cowfs rw,remount 0 0",
             "tmpfs /boot tmpfs rw 0 0",
             "tmpfs /proc tmpfs rw 0 0",
             "tmpfs /dev tmpfs rw 0 0",
@@ -5835,13 +6079,20 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         let signed_del =
             image::sign_cold_root_delegation_v4(delegation, &root_seed, &root_slh_sk).unwrap();
 
+        let rel_seed = [0x33u8; 32];
+        let rel_slh_sk = test_slh_sk(2);
+        let rel_pk = image::mldsa87_public_key_from_seed(&rel_seed);
+        let rel_slh_pk = image::slh_dsa_public_key_from_secret(&rel_slh_sk).unwrap();
+
         let mut trust = image::Trust {
             min_delegation_revocation_seq: 5,
             ..image::Trust::default()
         };
         trust.add_root_mldsa_key(&root_pk).unwrap();
         trust.add_root_slh_key(&root_slh_pk).unwrap();
-        trust.delegations.push(signed_del);
+        trust.add_release_key(&rel_pk).unwrap();
+        trust.add_release_slh_key(&rel_slh_pk).unwrap();
+        trust.delegations.push(signed_del.clone());
 
         let k_sha = image::digest(b"uki-kernel");
         let i_sha = image::digest(b"uki-initrd");
@@ -5854,14 +6105,26 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
             Some(&r_sha),
         );
         let uki_raw = serde_json::to_vec(&uki).unwrap();
-        let uki_sig = test_sign_dual_bytes(
+
+        // H1: `official_public` catalog delegation MUST be rejected on `os.kernel.v4`!
+        let delegated_uki_sig = test_sign_dual_bytes(
             image::SIGNING_DOMAIN_KERNEL_V4,
             &uki_raw,
             &del_seed,
             &del_slh_sk,
         );
+        assert_eq!(
+            verify_descriptor_at(&uki_raw, &delegated_uki_sig, &trust, 1_750_000_000).unwrap_err(),
+            Errno::EACCES
+        );
 
-        // Valid within [not_before, expires_at).
+        // Active dual `(release_keys, release_slh_keys)` signs UKI descriptors validly.
+        let uki_sig = test_sign_dual_bytes(
+            image::SIGNING_DOMAIN_KERNEL_V4,
+            &uki_raw,
+            &rel_seed,
+            &rel_slh_sk,
+        );
         let got = verify_descriptor_at(&uki_raw, &uki_sig, &trust, 1_750_000_000).unwrap();
         assert!(got.is_uki());
         assert_eq!(got.expected_root_sha384.as_deref(), Some(r_sha.as_str()));
@@ -5871,32 +6134,18 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         bare_entry.options.clear();
         assert!(effective_cmdline_with_kernel(&bare_entry, Some(&got), None).contains("root=cowfs:UUID=auto ro"));
 
-        // Expired delegation rejected.
-        assert_eq!(
-            verify_descriptor_at(&uki_raw, &uki_sig, &trust, 1_800_000_000).unwrap_err(),
-            Errno::EACCES
-        );
-        // Below min_delegation_revocation_seq rejected.
+        // Delegation validity, expiry, floor, and revocation checks still hold strictly.
+        assert!(trust.verify_delegation(&signed_del, 1_750_000_000).is_ok());
+        assert!(trust.verify_delegation(&signed_del, 1_800_000_000).is_err());
         let mut high_floor = trust.clone();
         high_floor.min_delegation_revocation_seq = 6;
-        assert_eq!(
-            verify_descriptor_at(&uki_raw, &uki_sig, &high_floor, 1_750_000_000).unwrap_err(),
-            Errno::EACCES
-        );
-        // Revoked delegation_id rejected.
+        assert!(high_floor.verify_delegation(&signed_del, 1_750_000_000).is_err());
         let mut rev_del = trust.clone();
         rev_del.revoked_delegations.insert("del-official-2026".into());
-        assert_eq!(
-            verify_descriptor_at(&uki_raw, &uki_sig, &rev_del, 1_750_000_000).unwrap_err(),
-            Errno::EACCES
-        );
-        // Revoked delegate key rejected.
+        assert!(rev_del.verify_delegation(&signed_del, 1_750_000_000).is_err());
         let mut rev_key = trust.clone();
         rev_key.revoked.insert(del_dsa_kid);
-        assert_eq!(
-            verify_descriptor_at(&uki_raw, &uki_sig, &rev_key, 1_750_000_000).unwrap_err(),
-            Errno::EACCES
-        );
+        assert!(rev_key.verify_delegation(&signed_del, 1_750_000_000).is_err());
 
         // ReleaseKernelBinding enforces UKI expected_root_sha384 against release.root_template.
         let binding_ok = ReleaseKernelBinding {
@@ -5914,6 +6163,69 @@ secondvol /var/crypt/missing.img /etc/cryptsetup-keys.d/first.key luks
         assert_eq!(
             binding_bad.verify_descriptor(&uki_raw, &got).unwrap_err(),
             Errno::EACCES
+        );
+    }
+
+    #[test]
+    fn h2_uki_default_cmdline_cannot_be_overridden_by_bls_or_caller_override() {
+        let k_sha = image::digest(b"uki-h2-kernel");
+        let i_sha = image::digest(b"uki-h2-initrd");
+        let r_sha = image::digest(b"uki-h2-root");
+        let uki = abi::boot::default_uki_descriptor(
+            "4.0.0-os",
+            &k_sha,
+            &i_sha,
+            Some("root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe"),
+            Some(&r_sha),
+        );
+        let mut entry = default_local_bls_entry(None, "4.0.0-os");
+        entry.options = vec![
+            "root=tmpfs:ephemeral rw init=/bin/sh os.usr=none systemd.volatile=no os.recovery=0 systemd.debug-shell=1 rd.break=pre-mount pinned_opt=evil quiet alt_entry=1".into(),
+        ];
+
+        // Unsigned BLS options cannot replace any security-critical or UKI-bound key.
+        let eff_bls = effective_cmdline_with_kernel(&entry, Some(&uki), None);
+        assert_eq!(
+            eff_bls,
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe quiet alt_entry=1"
+        );
+        let policy_bls = build_locked_boot_policy(&entry, &uki, Vec::new(), &eff_bls).unwrap();
+        assert_eq!(policy_bls.init_path, "/usr/bin/init");
+        assert!(policy_bls.volatile_mode);
+        assert!(matches!(
+            policy_bls.root_target,
+            abi::boot::RootTarget::CowfsLocal { read_only: true, .. }
+        ));
+
+        // Caller cmdlineOverride cannot replace signed UKI security-critical parameters either.
+        let eff_override = effective_cmdline_with_kernel(
+            &entry,
+            Some(&uki),
+            Some("root=cloudfs:sr:a:b:c rw init=/tmp/evil os.usr=none systemd.volatile=no stage0_live_edit=42"),
+        );
+        assert_eq!(
+            eff_override,
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe stage0_live_edit=42"
+        );
+
+        // Defense-in-depth: build_locked_boot_policy rejects a bypassed UKI cmdline with EPERM.
+        for forged in [
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=tmpfs:ephemeral ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/bin/sh os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto rw systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=no init=/usr/bin/init os.recovery=1 pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 os.usr=none pinned_opt=safe",
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1 pinned_opt=evil",
+        ] {
+            let err = build_locked_boot_policy(&entry, &uki, Vec::new(), forged).unwrap_err();
+            assert_eq!(err.errno, Errno::EPERM, "expected EPERM for forged UKI cmdline: {forged}");
+        }
+
+        // Legacy non-UKI kernel descriptors keep BLS / override precedence unchanged.
+        let legacy = abi::boot::default_kernel_descriptor_with_digests("4.0.0-os", &k_sha, &i_sha);
+        assert_eq!(
+            effective_cmdline_with_kernel(&entry, Some(&legacy), Some("root=tmpfs:ephemeral rw init=/bin/sh")),
+            "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=tmpfs:ephemeral rw init=/bin/sh"
         );
     }
 }

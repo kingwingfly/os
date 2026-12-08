@@ -806,7 +806,10 @@ mod helpers {
         err: &io::Error,
         boot_loader_exists: &mut impl FnMut() -> bool,
     ) -> bool {
-        let norm_target = entry.file.trim_end_matches('/');
+        let norm_target = match normalize_fstab_target(&entry.file) {
+            Ok(p) => p,
+            Err(_) => return false,
+        };
         let is_esp_entry = norm_target == abi::boot::BOOT_DIR
             && entry.vfstype == "cowfs"
             && entry.spec == format!("UUID={}", abi::boot::ESP_VOLUME_ID);
@@ -818,19 +821,163 @@ mod helpers {
         missing_dev && boot_loader_exists()
     }
 
+    const LOCKED_SYSTEM_PATHS: &[&str] = &[
+        "/", "/boot", "/usr", "/etc", "/proc", "/dev", "/sys", "/run",
+    ];
+
+    /// Canonicalize an `/etc/fstab` target by collapsing duplicate and trailing `/` segments
+    /// (matching VFS path walking so `//usr`, `/usr//`, and `///boot` cannot bypass
+    /// `LOCKED_SYSTEM_PATHS`) and rejecting relative paths, `.`, `..`, NUL, and control chars
+    /// (`#134` H8).
+    pub fn normalize_fstab_target(raw: &str) -> Result<String, &'static str> {
+        if raw.is_empty()
+            || !raw.starts_with('/')
+            || raw.contains('\0')
+            || raw.chars().any(char::is_control)
+        {
+            return Err("EINVAL: invalid fstab target path");
+        }
+        let mut segs = Vec::new();
+        for seg in raw.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            if seg == ".." || seg == "." {
+                return Err("EPERM: traversal component in fstab target path");
+            }
+            segs.push(seg);
+        }
+        if segs.is_empty() {
+            Ok("/".to_string())
+        } else {
+            Ok(format!("/{}", segs.join("/")))
+        }
+    }
+
+    fn is_locked_system_path(norm_target: &str) -> bool {
+        LOCKED_SYSTEM_PATHS.iter().any(|&p| {
+            norm_target == p || (p != "/" && norm_target.starts_with(&format!("{p}/")))
+        })
+    }
+
+    fn is_canonical_default_system_fstab_entry(
+        norm_target: &str,
+        entry: &abi::boot::FstabEntry,
+        opts: &abi::boot::FstabOptions,
+    ) -> bool {
+        let is_bind = (opts.mount_flags & abi::mount_flags::MS_BIND) != 0;
+        let is_remount = (opts.mount_flags & abi::mount_flags::MS_REMOUNT) != 0;
+        if is_bind || is_remount {
+            return false;
+        }
+        match norm_target {
+            "/" => matches!(entry.vfstype.as_str(), "cowfs" | "cloudfs" | "tmpfs"),
+            "/boot" => {
+                entry.vfstype == "cowfs"
+                    && entry.spec == format!("UUID={}", abi::boot::ESP_VOLUME_ID)
+            }
+            "/usr" => {
+                entry.vfstype == "image" && (opts.mount_flags & abi::mount_flags::MS_RDONLY) != 0
+            }
+            _ => false,
+        }
+    }
+
+    fn policy_root_is_read_only(policy: &abi::boot::LockedBootPolicy) -> bool {
+        match &policy.root_target {
+            abi::boot::RootTarget::CowfsLocal { read_only, .. }
+            | abi::boot::RootTarget::CloudFs { read_only, .. }
+            | abi::boot::RootTarget::Oci { read_only, .. }
+            | abi::boot::RootTarget::RemoteCowfs { read_only, .. } => *read_only,
+            abi::boot::RootTarget::Ephemeral => false,
+        }
+    }
+
+    fn validate_fstab_entry_against_policy(
+        entry: &abi::boot::FstabEntry,
+        opts: &abi::boot::FstabOptions,
+        policy: Option<&abi::boot::LockedBootPolicy>,
+        active_crypt_mappers: &std::collections::BTreeSet<String>,
+        already_mounted: &std::collections::BTreeSet<String>,
+        boot_loader_exists: &mut impl FnMut() -> bool,
+    ) -> Result<String, &'static str> {
+        let norm_target = normalize_fstab_target(&entry.file)?;
+        let src = abi::boot::resolve_fstab_source(&entry.spec, &entry.vfstype);
+
+        let is_remote_fs = entry.spec.starts_with("remote:")
+            || src.starts_with("remote:")
+            || matches!(entry.vfstype.as_str(), "sharefs" | "cloudfs");
+        if is_remote_fs && !opts.netdev {
+            return Err("EPERM: remote filesystem in fstab requires _netdev");
+        }
+
+        for candidate in [entry.spec.as_str(), src.as_str()] {
+            if let Some(mapper) = candidate.strip_prefix("/dev/mapper/")
+                && (mapper.is_empty()
+                    || mapper.contains(['/', '\\', '\0'])
+                    || mapper == "."
+                    || mapper == ".."
+                    || !active_crypt_mappers.contains(mapper))
+            {
+                return Err("EPERM: /dev/mapper source was not unlocked by Stage 1 crypttab");
+            }
+        }
+
+        let is_remount = (opts.mount_flags & abi::mount_flags::MS_REMOUNT) != 0;
+        if is_locked_system_path(&norm_target) {
+            if is_remount {
+                return Err("EPERM: remounting locked system path is forbidden");
+            }
+            let is_canonical = is_canonical_default_system_fstab_entry(&norm_target, entry, opts);
+            let allowed_existing = already_mounted.contains(&norm_target) && is_canonical;
+            let allowed_embedded_esp = norm_target == abi::boot::BOOT_DIR
+                && is_canonical
+                && match policy {
+                    None => true,
+                    Some(p) => p.source.is_local() && boot_loader_exists(),
+                };
+            if !allowed_existing && !allowed_embedded_esp {
+                return Err("EPERM: shadowing locked system path violates boot policy");
+            }
+        }
+
+        if norm_target == "/tmp" {
+            let required_tmp_flags = abi::mount_flags::MS_NODEV | abi::mount_flags::MS_NOSUID;
+            if is_remount || (opts.mount_flags & required_tmp_flags) != required_tmp_flags {
+                return Err("EPERM: /tmp requires nodev,nosuid and forbids remount");
+            }
+        }
+        if is_remount
+            && policy.is_some_and(policy_root_is_read_only)
+            && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+        {
+            return Err("EPERM: cannot remount read-only boot root rw");
+        }
+
+        if policy.is_some_and(|p| p.volatile_mode)
+            && (norm_target == "/var"
+                || norm_target.starts_with("/var/")
+                || norm_target == "/etc"
+                || norm_target.starts_with("/etc/"))
+            && entry.vfstype != "tmpfs"
+            && (opts.mount_flags & abi::mount_flags::MS_RDONLY) == 0
+        {
+            return Err("EPERM: persistent writable mount over /var or /etc forbidden under systemd.volatile=yes");
+        }
+
+        Ok(norm_target)
+    }
+
     /// Mount `/etc/fstab` entries in order during Stage 2 PID 1 startup (when `only_netdev = false`,
     /// skipping `_netdev` so offline boot never blocks) or upon `cloud-online` activation
-    /// (`only_netdev = true`). Always skips `noauto`, `swap`/`ignore`, and targets already listed
-    /// in `/proc/self/mountinfo`. Honors `nofail` (logs warning without failing).
-    ///
-    /// When `boot_loader_exists` reports that `/boot/loader/loader.conf` is already populated on
-    /// the root filesystem (standalone console / CloudFS roots without a separate local ESP volume),
-    /// an `ENOENT`/`ENODEV` failure for `UUID=os-esp-boot-v1 /boot cowfs` is treated as already
-    /// satisfied while all other mandatory fstab errors remain strictly fail-closed.
-    pub fn apply_fstab_mounts_with_esp_check<F, E>(
+    /// (`only_netdev = true`). Strictly enforces [`abi::boot::LockedBootPolicy`] and active
+    /// `crypttab` mappers BEFORE honoring `nofail` or executing any mount (`#134` H8).
+    pub fn apply_fstab_mounts_with_policy<F, E>(
         fstab_text: &str,
         mountinfo_text: &str,
         only_netdev: bool,
+        policy: Option<&abi::boot::LockedBootPolicy>,
+        active_crypt_mappers: &std::collections::BTreeSet<String>,
         mut boot_loader_exists: E,
         mut mount_fn: F,
     ) -> Vec<String>
@@ -843,8 +990,9 @@ mod helpers {
             let cols: Vec<&str> = line.split_whitespace().collect();
             if cols.len() >= 5 {
                 let t = abi::mount_ctl::unescape_mountinfo(cols[4]);
-                let norm = t.trim_end_matches('/');
-                mounted.insert(if norm.is_empty() { "/".into() } else { norm.into() });
+                if let Ok(norm) = normalize_fstab_target(&t) {
+                    mounted.insert(norm);
+                }
             }
         }
         let mut errors = Vec::new();
@@ -856,16 +1004,33 @@ mod helpers {
             if opts.noauto {
                 continue;
             }
+            // Run policy validation strictly BEFORE `nofail` tolerance on matching entries (and
+            // always on non-`noauto` entries during the local boot pass so `remote:` lacking
+            // `_netdev` and locked system-path shadowing fail closed).
+            let should_validate = !only_netdev || opts.netdev;
+            if !should_validate {
+                continue;
+            }
+            let norm_target = match validate_fstab_entry_against_policy(
+                &entry,
+                &opts,
+                policy,
+                active_crypt_mappers,
+                &mounted,
+                &mut boot_loader_exists,
+            ) {
+                Ok(t) => t,
+                Err(reason) => {
+                    errors.push(format!("{}: {reason}", entry.file));
+                    continue;
+                }
+            };
             if only_netdev && !opts.netdev {
                 continue;
             }
             if !only_netdev && opts.netdev {
                 continue;
             }
-            let norm_target = {
-                let t = entry.file.trim_end_matches('/');
-                if t.is_empty() { "/".to_string() } else { t.to_string() }
-            };
             if mounted.contains(&norm_target) {
                 continue;
             }
@@ -877,7 +1042,7 @@ mod helpers {
                 Some(entry.vfstype.as_str())
             };
             let data = (!opts.fs_data.is_empty()).then_some(opts.fs_data.as_str());
-            match mount_fn(&src, &entry.file, fstype, opts.mount_flags, data) {
+            match mount_fn(&src, &norm_target, fstype, opts.mount_flags, data) {
                 Ok(()) => {
                     mounted.insert(norm_target);
                 }
@@ -891,6 +1056,124 @@ mod helpers {
             }
         }
         errors
+    }
+
+    #[cfg(test)]
+    pub fn apply_fstab_mounts_with_esp_check<F, E>(
+        fstab_text: &str,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        boot_loader_exists: E,
+        mount_fn: F,
+    ) -> Vec<String>
+    where
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+        E: FnMut() -> bool,
+    {
+        let empty_mappers = std::collections::BTreeSet::new();
+        apply_fstab_mounts_with_policy(
+            fstab_text,
+            mountinfo_text,
+            only_netdev,
+            None,
+            &empty_mappers,
+            boot_loader_exists,
+            mount_fn,
+        )
+    }
+
+    /// Read `/etc/fstab`, `/run/os/boot-policy.json` (fail-closed when present or required), and
+    /// `/run/crypttab/status.json`, then enforce [`abi::boot::LockedBootPolicy`] before applying
+    /// matching mounts (`#134` H8).
+    pub fn load_and_apply_fstab_with_policy<R, P, C, E, F>(
+        read_fstab: R,
+        read_policy: P,
+        read_crypttab_status: C,
+        mountinfo_text: &str,
+        only_netdev: bool,
+        boot_loader_exists: E,
+        mount_fn: F,
+    ) -> Result<(), Vec<String>>
+    where
+        R: FnOnce() -> io::Result<String>,
+        P: FnOnce() -> io::Result<String>,
+        C: FnOnce() -> io::Result<String>,
+        E: FnMut() -> bool,
+        F: FnMut(&str, &str, Option<&str>, u64, Option<&str>) -> io::Result<()>,
+    {
+        let fstab = match read_fstab() {
+            Ok(text) => text,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+            {
+                return Ok(());
+            }
+            Err(err) => {
+                return Err(vec![format!("read {}: {err}", abi::boot::FSTAB_PATH)]);
+            }
+        };
+        if fstab.trim().is_empty() {
+            return Ok(());
+        }
+        let policy_raw = read_policy().map_err(|err| {
+            vec![format!(
+                "read locked boot policy {}: {err}",
+                abi::boot::BOOT_POLICY_PATH
+            )]
+        })?;
+        let policy: abi::boot::LockedBootPolicy =
+            serde_json::from_str(&policy_raw).map_err(|err| {
+                vec![format!(
+                    "invalid locked boot policy {}: {err}",
+                    abi::boot::BOOT_POLICY_PATH
+                )]
+            })?;
+        policy.validate().map_err(|err| {
+            vec![format!(
+                "invalid locked boot policy {}: {err}",
+                abi::boot::BOOT_POLICY_PATH
+            )]
+        })?;
+        let active_mappers: std::collections::BTreeSet<String> = match read_crypttab_status() {
+            Ok(text) => serde_json::from_str::<
+                std::collections::BTreeMap<String, abi::boot::CryptMappingStatus>,
+            >(&text)
+            .map_err(|err| {
+                vec![format!(
+                    "invalid crypttab status {}: {err}",
+                    abi::boot::CRYPTTAB_STATUS_PATH
+                )]
+            })?
+            .into_keys()
+            .collect(),
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || os_posix::errno_of(&err) == Some(Errno::ENOENT) =>
+            {
+                std::collections::BTreeSet::new()
+            }
+            Err(err) => {
+                return Err(vec![format!(
+                    "read {}: {err}",
+                    abi::boot::CRYPTTAB_STATUS_PATH
+                )]);
+            }
+        };
+        let errors = apply_fstab_mounts_with_policy(
+            &fstab,
+            mountinfo_text,
+            only_netdev,
+            Some(&policy),
+            &active_mappers,
+            boot_loader_exists,
+            mount_fn,
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
     }
 
     #[cfg(test)]
@@ -908,6 +1191,7 @@ mod helpers {
 
     /// Read `/etc/fstab` distinguishing missing (`ENOENT`/`NotFound`) from unreadable files
     /// (`EACCES`/`EIO`/invalid UTF-8), then mount matching entries (`USER2-P1-05`).
+    #[cfg(test)]
     pub fn load_and_apply_fstab_with_esp_check<R, E, F>(
         read_fstab: R,
         mountinfo_text: &str,
@@ -973,7 +1257,7 @@ mod runtime {
         ACCEPTS_PER_TICK, CgroupOps, ControlClient, DirStat, FailedUnits, RETAINED_RESCUE_PATH,
         SHUTDOWN_UNMOUNT_TARGETS, UserRuntimeDirOps, admit_control, apply_enabled_overrides_map,
         build_graph, build_system_graph, dispatch_control, ensure_user_mode_runtime_dir,
-        exportd_identity, format_shutdown_record, load_and_apply_fstab_with_esp_check,
+        exportd_identity, format_shutdown_record, load_and_apply_fstab_with_policy,
         load_units_from_dir, lookup_passwd_uid_gid, prepare_user_runtime_dir,
         read_enabled_overrides, setup_service_cgroup, unmount_shutdown_targets,
     };
@@ -1882,8 +2166,10 @@ mod runtime {
 
     fn mount_system_fstab(only_netdev: bool) -> Result<(), Vec<String>> {
         let mountinfo = fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-        let res = load_and_apply_fstab_with_esp_check(
+        let res = load_and_apply_fstab_with_policy(
             || fs::read_to_string(abi::boot::FSTAB_PATH),
+            || fs::read_to_string(abi::boot::BOOT_POLICY_PATH),
+            || fs::read_to_string(abi::boot::CRYPTTAB_STATUS_PATH),
             &mountinfo,
             only_netdev,
             || Path::new(abi::boot::BOOT_LOADER_CONF).is_file(),
@@ -2853,5 +3139,160 @@ tmpfs                 /mnt/strict-fail  tmpfs   rw                       0 0
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn h8_pid1_fstab_enforces_locked_boot_policy_and_collapses_duplicate_slashes() {
+        let policy = abi::boot::LockedBootPolicy {
+            version: abi::boot::LOCKED_BOOT_POLICY_VERSION,
+            qualified_id: "local:os-local.conf".into(),
+            source: abi::boot::BlsEntrySource::Local,
+            entry_id: "os-local.conf".into(),
+            uki_sha384: "aa".repeat(48),
+            initrd_sha384: Some("bb".repeat(48)),
+            default_cmdline: Some(
+                "root=cowfs:UUID=vol-1 ro systemd.volatile=yes init=/usr/bin/init".into(),
+            ),
+            expected_root_sha384: Some("cc".repeat(48)),
+            extra_sidecars: Vec::new(),
+            effective_cmdline:
+                "BOOT_IMAGE=/boot/vmlinuz-os-wasm root=cowfs:UUID=vol-1 ro systemd.volatile=yes init=/usr/bin/init"
+                    .into(),
+            root_target: abi::boot::RootTarget::CowfsLocal {
+                volume_uuid: Some("vol-1".into()),
+                subvol: "@".into(),
+                read_only: true,
+            },
+            volatile_mode: true,
+            init_path: "/usr/bin/init".into(),
+            locked_at_stage: "stage1".into(),
+        };
+        let policy_json = serde_json::to_string(&policy).unwrap();
+        let mut crypt_map = std::collections::BTreeMap::new();
+        crypt_map.insert(
+            "vault0".to_string(),
+            abi::boot::CryptMappingStatus {
+                name: "vault0".into(),
+                type_name: "LUKS2".into(),
+                device_path: "/dev/mapper/vault0".into(),
+                backing_path: "UUID=enc-1".into(),
+                cipher: "aes-xts-plain64".into(),
+                key_bits: 512,
+                kdf: "argon2id".into(),
+                sector_size: 4096,
+                data_offset: 16384,
+                data_size: 1024 * 1024,
+                read_only: false,
+                uuid: "enc-1".into(),
+                label: "vault0".into(),
+                dm_minor: 0,
+            },
+        );
+        let crypt_json = serde_json::to_string(&crypt_map).unwrap();
+        let mountinfo = "1 0 0:1 / / ro - cowfs cowfs:vol-1 ro\n\
+                         2 1 0:2 / /boot ro - cowfs cowfs:os-esp-boot-v1 ro\n\
+                         3 1 0:3 / /usr ro - image os-base ro\n\
+                         4 1 0:4 / /tmp rw,nosuid,nodev - tmpfs tmpfs rw\n";
+
+        // 1. Missing or corrupt `/run/os/boot-policy.json` fails closed without mounting anything.
+        let mut called = false;
+        let missing_err = load_and_apply_fstab_with_policy(
+            || Ok("tmpfs /mnt/ok tmpfs rw,nosuid,nodev 0 0\n".into()),
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+            || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "ENOENT")),
+            mountinfo,
+            false,
+            || true,
+            |_, _, _, _, _| {
+                called = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!called);
+        assert!(missing_err[0].contains(abi::boot::BOOT_POLICY_PATH));
+
+        // 2. Duplicate/trailing slashes shadowing locked paths, unlisted mappers, missing _netdev,
+        //    weakened /tmp, remounting RO root rw, and writable persistent /var under volatile mode
+        //    are ALL rejected even when `nofail` is set!
+        for bad in [
+            "tmpfs //usr tmpfs rw,nofail 0 0\n",
+            "tmpfs /usr// tmpfs rw,nofail 0 0\n",
+            "tmpfs ///usr//bin tmpfs rw 0 0\n",
+            "tmpfs //etc//shadow tmpfs rw,nofail 0 0\n",
+            "tmpfs ///boot tmpfs rw,nofail 0 0\n",
+            "tmpfs /mnt/../usr tmpfs rw 0 0\n",
+            "tmpfs /tmp// tmpfs rw 0 0\n",
+            "UUID=vol-1 /// cowfs rw,remount 0 0\n",
+            "tmpfs /mnt/data tmpfs rw,remount 0 0\n",
+            "/dev/mapper/evil /mnt/evil cowfs rw,nofail 0 0\n",
+            "remote:volume:v1 /mnt/rem cowfs rw,nofail 0 0\n",
+            "cloud-pub /mnt/pub sharefs ro,nofail 0 0\n",
+            "/dev/mapper/vault0 /var cowfs rw,nofail 0 0\n",
+        ] {
+            let mut mounted_any = false;
+            let errs = load_and_apply_fstab_with_policy(
+                || Ok(bad.into()),
+                || Ok(policy_json.clone()),
+                || Ok(crypt_json.clone()),
+                mountinfo,
+                false,
+                || true,
+                |_, _, _, _, _| {
+                    mounted_any = true;
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert!(!mounted_any, "policy violation still invoked mount: {bad}");
+            assert!(
+                errs.iter().any(|e| e.contains("EPERM")),
+                "expected EPERM for {bad}, got {errs:?}"
+            );
+        }
+
+        // 3. `_netdev` pass also blocks shadowing `//usr` with `_netdev,nofail`.
+        let mut net_mounted = false;
+        let net_err = load_and_apply_fstab_with_policy(
+            || Ok("cloudfs:org/ns/sr //usr cloudfs rw,_netdev,nofail 0 0\n".into()),
+            || Ok(policy_json.clone()),
+            || Ok(crypt_json.clone()),
+            mountinfo,
+            true,
+            || true,
+            |_, _, _, _, _| {
+                net_mounted = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(!net_mounted);
+        assert!(net_err[0].contains("EPERM"));
+
+        // 4. Canonical target collapsing applies to allowed mounts and active crypttab mapper passes.
+        let mut targets = Vec::new();
+        load_and_apply_fstab_with_policy(
+            || {
+                Ok(concat!(
+                    "UUID=vol-1 / cowfs ro,subvol=@ 0 1\n",
+                    "UUID=os-esp-boot-v1 /boot cowfs rw,subvol=@ 0 2\n",
+                    "os-base /usr image ro 0 0\n",
+                    "/dev/mapper/vault0 /mnt//vault/ cowfs rw,nodev,nosuid 0 0\n",
+                    "tmpfs /var tmpfs rw,nodev,nosuid 0 0\n",
+                )
+                .into())
+            },
+            || Ok(policy_json),
+            || Ok(crypt_json),
+            mountinfo,
+            false,
+            || true,
+            |_, tgt, _, _, _| {
+                targets.push(tgt.to_string());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(targets, vec!["/mnt/vault", "/var"]);
     }
 }

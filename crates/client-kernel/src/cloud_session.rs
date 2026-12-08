@@ -897,7 +897,7 @@ async fn cloud_api(
 }
 
 #[derive(Clone, Debug, Default)]
-struct SysrootCatalogMeta {
+pub(crate) struct SysrootCatalogMeta {
     catalog_id: Option<String>,
     expected_root_sha384: Option<String>,
     storage_class: Option<String>,
@@ -1300,18 +1300,11 @@ impl Kernel {
                 })?;
             (cs, st.cloud_session_gen)
         };
-        if !cs.scope.volumes || cs.page_token.is_empty() {
+        check_cloud_esp_ro_scope(&cs.scope, volume_id)?;
+        if cs.page_token.is_empty() {
             return Err(Error::because(
                 Errno::EACCES,
                 "Cloud session scope does not permit reading remote volumes.",
-            ));
-        }
-        if cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(volume_id, false) {
-            return Err(Error::because(
-                Errno::EACCES,
-                format!(
-                    "Cloud session scope must explicitly authorize read-only access to boot volume '{volume_id}'."
-                ),
             ));
         }
         let mut cred = Cred::root();
@@ -1371,9 +1364,11 @@ impl Kernel {
         read_only: bool,
         cs: &CloudSession,
         pid: Option<u32>,
-        expected_uki_root_sha384: Option<&str>,
+        expected_uki_cowtree_root_sha384: Option<&str>,
         expected_image_ref: Option<&str>,
         expected_catalog_id: Option<&str>,
+        expected_volume_id: Option<&str>,
+        expected_tenant: Option<&str>,
     ) -> Result<(vfs::MountedFs, String), Error> {
         if !read_only {
             return Err(Error::because(
@@ -1410,212 +1405,123 @@ impl Kernel {
             ));
         }
 
-        // Collect & cross-check any authoritative pinned root digest (`expected_root_sha384` from
-        // dual-signed catalog DDI claim, sysroot labels, and optional UKI `expected_root_sha384`).
-        let mut pinned_root: Option<cowtree::CasDigest> = None;
-        let mut merge_pin = |raw: &str, label: &str| -> Result<(), Error> {
-            let parsed = parse_pinned_root_sha384(raw, label)
-                .map_err(|msg| Error::because(Errno::EACCES, msg))?;
-            if parsed == cowtree::CasDigest::ZERO {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    format!("{label} cannot be all-zero"),
-                ));
-            }
-            if let Some(prev) = pinned_root
-                && prev != parsed
-            {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    format!("conflicting pinned root SHA-384 in {label}"),
-                ));
-            }
-            pinned_root = Some(parsed);
-            Ok(())
-        };
-        if let Some(ref exp) = cat_meta.expected_root_sha384 {
-            merge_pin(exp, "catalog.expected_root_sha384")?;
-        }
-        for key in ["os.root.sha384", "os.cowfs.root_sha384", "os.cowfs.pinned_root"] {
-            if let Some(raw) = record.labels.get(key) {
-                merge_pin(raw, key)?;
-            }
-        }
-        if let Some(uki_root) = expected_uki_root_sha384 {
-            merge_pin(uki_root, "uki.expected_root_sha384")?;
-        }
+        // Collect & cross-check authoritative cowtree Merkle head pins (`#134` B2: packaged
+        // release `root_template` JSON SHA-384 is validated separately via `ReleaseKernelBinding`
+        // and stripped by `resolve_uki_cowtree_root_pin` before reaching here).
+        let pinned_root = merge_oci_cowtree_root_pins(
+            cat_meta.expected_root_sha384.as_deref(),
+            &record.labels,
+            expected_uki_cowtree_root_sha384,
+        )?;
 
         if self.state.borrow().cloud_session_gen != generation {
             return Err(Errno::ESTALE.into());
         }
 
-        // Path A: Image-backed `os-cowfs` catalog DDI claim (`#134` Phase 3, `volume_id` + verified
-        // `expected_root_sha384` bound to a dual-signed v4 catalog entry).
-        if let Some(raw_vol) = record.volume_id.as_deref().filter(|s| !s.is_empty())
-            && (cat_meta.catalog_id.is_some() || record.image_ref.is_none())
-        {
-            if !cs.scope.volumes {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    "OCI os-cowfs DDI attach requires Volumes scope",
-                ));
+        match select_oci_sysroot_transport(
+            record,
+            &cat_meta,
+            &cs.scope,
+            pid.is_none(),
+            pinned_root,
+            expected_volume_id,
+            expected_tenant,
+        )? {
+            OciSysrootTransport::RemoteCowfs {
+                volume_id: vol_id,
+                tenant,
+                expected_digest,
+                public_unencrypted: is_official_public,
+            } => {
+                let token = if let Some(caller_pid) = pid {
+                    let rem = crate::mint_for_service(
+                        &self.state,
+                        caller_pid,
+                        crate::ServiceMintKind::CloudControl,
+                    )
+                    .await?;
+                    if !rem.scope.volumes {
+                        return Err(Error::because(
+                            Errno::EACCES,
+                            "service scope does not permit remote volumes",
+                        ));
+                    }
+                    rem.token
+                } else {
+                    cs.page_token.clone()
+                };
+                if token.is_empty() {
+                    return Err(Error::because(Errno::EACCES, "missing remote volume token"));
+                }
+                let mut cred = Cred::root();
+                cred.token = Some(token);
+                let opts = vfs::vblk::CowfsMountOptions {
+                    subvol: subvol.into(),
+                    ro: true,
+                    excl: false,
+                    refresh: false,
+                    remote: true,
+                    takeover: false,
+                    tenant: Some(tenant),
+                    public_unencrypted: is_official_public,
+                };
+                let (vblk, devfs, cowfs_ctx) = {
+                    let rt = self.vfs_rt.borrow();
+                    (
+                        Rc::clone(&rt.vblk),
+                        Rc::clone(&rt.dev_fs),
+                        Rc::clone(&rt.cowfs_ctx),
+                    )
+                };
+                let remote_src = format!("remote:volume:{vol_id}");
+                let mounted = crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
+                    (&remote_src, None),
+                    &opts,
+                    true,
+                    Some(expected_digest),
+                    (self.state.clone(), pid, cred),
+                    vblk,
+                    devfs,
+                    cowfs_ctx.clone(),
+                )
+                .await
+                .map_err(Error::from)?;
+                if self.state.borrow().cloud_session_gen != generation {
+                    drop(mounted);
+                    let _ = crate::remote_volume_bridge::close_mounts(&cowfs_ctx, false).await;
+                    return Err(Errno::ESTALE.into());
+                }
+                Ok((mounted, format!("oci-cowfs:{vol_id}")))
             }
-            let Some(expected_digest) = pinned_root else {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    format!(
-                        "OCI catalog sysroot '{id}' requires a verified expected_root_sha384 pin"
-                    ),
-                ));
-            };
-            let (vol_id, tenant) = resolve_canonical_remote_cowfs_coords(
-                &record.org_slug,
-                &record.namespace_slug,
-                &record.slug,
-                Some(raw_vol),
-                record.tenant.as_deref(),
-            )
-            .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
-            if pid.is_none()
-                && (cs.scope.volume_ids.is_empty() || !cs.scope.allows_volume(&vol_id, false))
-            {
-                return Err(Error::because(
-                    Errno::EACCES,
-                    format!(
-                        "Cloud session scope must explicitly authorize read-only volume '{vol_id}'"
-                    ),
-                ));
-            }
-            let token = if let Some(caller_pid) = pid {
-                let rem = crate::mint_for_service(
-                    &self.state,
-                    caller_pid,
-                    crate::ServiceMintKind::CloudControl,
+            OciSysrootTransport::OciRegistry { repo, reference } => {
+                let source = format!("oci:{repo}@{reference}");
+                let opts = vfs::vblk::CowfsMountOptions {
+                    subvol: subvol.into(),
+                    ro: true,
+                    ..vfs::vblk::CowfsMountOptions::parse(None)?
+                };
+                let mut cred = Cred::root();
+                if pid.is_none() {
+                    cred.token = Some(cs.page_token.clone());
+                }
+                let (vblk, devfs) = {
+                    let rt = self.vfs_rt.borrow();
+                    (rt.vblk.clone(), rt.dev_fs.clone())
+                };
+                let mounted = crate::oci_bridge::mount_oci_cowfs(
+                    &source,
+                    &opts,
+                    (self.state.clone(), pid, cred),
+                    vblk,
+                    devfs,
                 )
                 .await?;
-                if !rem.scope.volumes {
-                    return Err(Error::because(
-                        Errno::EACCES,
-                        "service scope does not permit remote volumes",
-                    ));
+                if self.state.borrow().cloud_session_gen != generation {
+                    return Err(Errno::ESTALE.into());
                 }
-                rem.token
-            } else {
-                cs.page_token.clone()
-            };
-            if token.is_empty() {
-                return Err(Error::because(Errno::EACCES, "missing remote volume token"));
+                Ok((mounted, source))
             }
-            let is_official_public = cat_meta.storage_class.as_deref()
-                == Some("os-cowfs-ddi-public")
-                || cat_meta.zk_encrypted == Some(false);
-            let mut cred = Cred::root();
-            cred.token = Some(token);
-            let opts = vfs::vblk::CowfsMountOptions {
-                subvol: subvol.into(),
-                ro: true,
-                excl: false,
-                refresh: false,
-                remote: true,
-                takeover: false,
-                tenant: Some(tenant),
-                public_unencrypted: is_official_public,
-            };
-            let (vblk, devfs, cowfs_ctx) = {
-                let rt = self.vfs_rt.borrow();
-                (
-                    Rc::clone(&rt.vblk),
-                    Rc::clone(&rt.dev_fs),
-                    Rc::clone(&rt.cowfs_ctx),
-                )
-            };
-            let remote_src = format!("remote:volume:{vol_id}");
-            let mounted = crate::remote_volume_bridge::mount_remote_cowfs_pinned_root(
-                (&remote_src, None),
-                &opts,
-                true,
-                Some(expected_digest),
-                (self.state.clone(), pid, cred),
-                vblk,
-                devfs,
-                cowfs_ctx.clone(),
-            )
-            .await
-            .map_err(Error::from)?;
-            if self.state.borrow().cloud_session_gen != generation {
-                drop(mounted);
-                let _ = crate::remote_volume_bridge::close_mounts(&cowfs_ctx, false).await;
-                return Err(Errno::ESTALE.into());
-            }
-            return Ok((mounted, format!("oci-cowfs:{vol_id}")));
         }
-
-        // Path B: Digest-pinned OCI registry snapshot claim (`oci:<repo>@sha256:...`).
-        if !cs.scope.registry_pull {
-            return Err(Error::because(
-                Errno::EACCES,
-                "OCI boot/attach requires registry_pull",
-            ));
-        }
-        if pid.is_none()
-            && (cs.scope.registry_repos.is_empty()
-                || !cs
-                    .scope
-                    .registry_repos
-                    .iter()
-                    .all(|repo| os_oci::valid_repo_name(repo) && !repo.contains('*')))
-        {
-            return Err(Error::because(
-                Errno::EACCES,
-                "Stage 1 OCI boot requires explicit non-wildcard registry_repos scope",
-            ));
-        }
-        let image = record
-            .image_ref
-            .as_deref()
-            .and_then(os_oci::OciReference::parse)
-            .filter(|r| r.is_digest && os_oci::parse_sha256_digest(&r.reference).is_some())
-            .ok_or_else(|| {
-                Error::because(
-                    Errno::EINVAL,
-                    format!("{id} requires a verified catalog volume or digest-pinned image_ref"),
-                )
-            })?;
-        if pid.is_none() && !cs.scope.allows_registry(&image.repo, false) {
-            return Err(Error::because(
-                Errno::EACCES,
-                format!(
-                    "Stage 1 OCI session scope does not authorize repository '{}'",
-                    image.repo
-                ),
-            ));
-        }
-        let source = format!("oci:{}@{}", image.repo, image.reference);
-        let opts = vfs::vblk::CowfsMountOptions {
-            subvol: subvol.into(),
-            ro: true,
-            ..vfs::vblk::CowfsMountOptions::parse(None)?
-        };
-        let mut cred = Cred::root();
-        if pid.is_none() {
-            cred.token = Some(cs.page_token.clone());
-        }
-        let (vblk, devfs) = {
-            let rt = self.vfs_rt.borrow();
-            (rt.vblk.clone(), rt.dev_fs.clone())
-        };
-        let mounted = crate::oci_bridge::mount_oci_cowfs(
-            &source,
-            &opts,
-            (self.state.clone(), pid, cred),
-            vblk,
-            devfs,
-        )
-        .await?;
-        if self.state.borrow().cloud_session_gen != generation {
-            return Err(Errno::ESTALE.into());
-        }
-        Ok((mounted, source))
     }
 
     fn boot_cloud_session_is_current(&self, generation: u64) -> bool {
@@ -2307,6 +2213,8 @@ impl Kernel {
                         None,
                         None,
                         None,
+                        req.volume_id.as_deref(),
+                        req.tenant.as_deref(),
                     )
                     .await?;
                 (mounted.backing, FsType::Cowfs, source, true)
@@ -3445,8 +3353,8 @@ impl Kernel {
         } else {
             abi::boot::BlsEntrySource::Local
         };
-        if let (Some(t), Some(v)) = (opt_cloud_esp_tenant, opt_cloud_esp_vol) {
-            match &requested_esp_source {
+        match (opt_cloud_esp_tenant, opt_cloud_esp_vol) {
+            (Some(t), Some(v)) => match &requested_esp_source {
                 abi::boot::BlsEntrySource::Cloud { tenant, volume_id }
                     if tenant == t && volume_id == v => {}
                 _ => {
@@ -3458,7 +3366,17 @@ impl Kernel {
                         requested_label.unwrap_or_default().into(),
                     ));
                 }
+            },
+            (Some(_), None) | (None, Some(_)) => {
+                return Ok(fail_to_stage0(
+                    abi::boot::Stage1FailureKind::NotBootable,
+                    "Incomplete Cloud /boot ESP coordinates in boot options.".into(),
+                    Some("both cloudEspTenant and cloudEspVolumeId are required together".into()),
+                    None,
+                    requested_label.unwrap_or_default().into(),
+                ));
             }
+            (None, None) => {}
         }
 
         let (state, kernel_desc, extra_sidecars, esp_read_only_flag) = match &requested_esp_source {
@@ -3515,6 +3433,15 @@ impl Kernel {
                     }
                 };
                 let chosen = preset.unwrap_or(&state.selected);
+                if !chosen.source.is_local() {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Refusing non-local BLS entry against local ESP.".into(),
+                        Some(format!("source={:?}", chosen.source)),
+                        None,
+                        chosen.id.clone(),
+                    ));
+                }
                 let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
                     &esp.fs,
                     chosen,
@@ -3610,6 +3537,18 @@ impl Kernel {
                     }
                 };
                 let chosen = preset.unwrap_or(&state.selected);
+                if chosen.source != requested_esp_source {
+                    return Ok(fail_to_stage0(
+                        abi::boot::Stage1FailureKind::NotBootable,
+                        "Selected BLS entry source does not match opened Cloud /boot ESP.".into(),
+                        Some(format!(
+                            "entry={:?}, esp={requested_esp_source:?}",
+                            chosen.source
+                        )),
+                        None,
+                        chosen.qualified_id.clone(),
+                    ));
+                }
                 let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel_fs(
                     &*cloud_esp.backing.fs,
                     chosen,
@@ -3987,6 +3926,24 @@ impl Kernel {
                         chosen_bls_entry.id.clone(),
                     ));
                 };
+                let uki_cowtree_pin = match resolve_uki_cowtree_root_pin(
+                    kernel_desc.expected_root_sha384.as_deref(),
+                    security
+                        .binding
+                        .as_ref()
+                        .and_then(|b| b.root_template_sha384.as_deref()),
+                ) {
+                    Ok(pin) => pin,
+                    Err(msg) => {
+                        return Ok(fail_to_stage0(
+                            abi::boot::Stage1FailureKind::NotBootable,
+                            msg.into(),
+                            Some("EACCES".into()),
+                            Some(root),
+                            chosen_bls_entry.qualified_id.clone(),
+                        ));
+                    }
+                };
                 match self
                     .mount_verified_oci_sysroot(
                         &id,
@@ -3994,9 +3951,11 @@ impl Kernel {
                         *read_only,
                         &cs,
                         None,
-                        kernel_desc.expected_root_sha384.as_deref(),
+                        uki_cowtree_pin,
                         boot_opts.and_then(|o| o.cloud_image_ref.as_deref()),
                         boot_opts.and_then(|o| o.cloud_catalog_id.as_deref()),
+                        boot_opts.and_then(|o| o.cloud_volume_id.as_deref()),
+                        boot_opts.and_then(|o| o.cloud_tenant.as_deref()),
                     )
                     .await
                 {
@@ -5762,7 +5721,33 @@ impl Kernel {
                 }
             };
 
+            let active_crypt_set: std::collections::BTreeSet<String> =
+                attempt.crypt_mappers.iter().cloned().collect();
             if let Some(initramfs_img) = stage1_initramfs {
+                // H8 (#134): Preflight-validate `/sysroot/etc/fstab` against the kernel-held
+                // immutable `LockedBootPolicy` and active `crypttab` mappers before pivoting to
+                // the packaged initramfs / Stage 2 PID 1 (which also enforces `/run/os/boot-policy.json`).
+                if let Err(e) = self
+                    .with_page_scope(
+                        false,
+                        crate::linux_boot::validate_sysroot_fstab_against_policy(
+                            &vfs,
+                            "/sysroot",
+                            &locked_policy,
+                            &active_crypt_set,
+                        ),
+                    )
+                    .await
+                {
+                    let detail = e.to_string();
+                    return Ok(abort_before_pivot(
+                        RecoveryReason::IoError {
+                            errno: format!("{:?}", e.errno),
+                            detail: detail.clone(),
+                        },
+                        format!("Refusing /etc/fstab mount outside locked boot policy: {detail}"),
+                    ));
+                }
                 if mounted_root_is_cloud && !self.boot_cloud_session_is_current(boot_cloud_gen) {
                     return Ok(abort_before_pivot(
                         RecoveryReason::IoError {
@@ -5928,9 +5913,11 @@ impl Kernel {
                                     }
                                 }
                                 banners.extend(
-                                    crate::linux_boot::mount_local_fstab_entries(
+                                    crate::linux_boot::mount_local_fstab_entries_with_policy(
                                         &vfs,
                                         !mounted_root_rdonly && !info.ephemeral_if_unmodified,
+                                        Some(&locked_policy),
+                                        &active_crypt_set,
                                     )
                                     .await?,
                                 );
@@ -7209,6 +7196,29 @@ impl Kernel {
         let preset = boot_opts
             .as_ref()
             .and_then(|o| o.boot_entry_override.as_ref());
+        // H11 (#134): Standalone boot exclusively mounts the local ESP (`os-esp-boot-v1`).
+        // Reject any `cloud:` entry ID, `cloud:` preset, or Cloud ESP coordinate option before
+        // touching the local ESP filesystem.
+        if let Err(detail) = validate_standalone_local_esp_request(
+            explicit_entry_id,
+            preset,
+            boot_opts.as_ref().and_then(|o| o.cloud_esp_tenant.as_deref()),
+            boot_opts
+                .as_ref()
+                .and_then(|o| o.cloud_esp_volume_id.as_deref()),
+        ) {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: "EINVAL".into(),
+                    detail: detail.clone(),
+                },
+                profile_vol_hint,
+                Vec::new(),
+                format!("Standalone boot cannot load a Cloud ESP entry against the local ESP: {detail}"),
+                None,
+            ));
+        }
         let clock: Rc<dyn Fn() -> abi::fs::Timespec> = Rc::new(now_timespec);
         let (esp_cfg, esp_binder) = bind_dirty_flush_timer(
             CowFsConfig::local_browser(clock.clone()).with_arena(ArenaConfig::fixed_32mib()),
@@ -7269,6 +7279,22 @@ impl Kernel {
             }
         };
         let chosen_bls_entry = preset.unwrap_or(&esp_state.selected).clone();
+        if !chosen_bls_entry.source.is_local() {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: "EINVAL".into(),
+                    detail: format!(
+                        "selected BLS entry source {:?} does not match local ESP",
+                        chosen_bls_entry.source
+                    ),
+                },
+                profile_vol_hint,
+                Vec::new(),
+                "Standalone boot refuses non-local BLS entries against the local ESP.".into(),
+                None,
+            ));
+        }
         let chosen_oneshot_used = preset.is_none() && esp_state.oneshot_used;
         let kernel_desc = match crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
@@ -7315,7 +7341,8 @@ impl Kernel {
                 }
             };
         let mut explicit_snapshot: Option<(String, String)> = None;
-        if preset.is_none()
+        if !crate::linux_boot::kernel_locks_uki_cmdline(&kernel_desc)
+            && preset.is_none()
             && explicit_entry_id.is_none()
             && custom_cmdline.is_none()
             && !chosen_oneshot_used
@@ -8214,6 +8241,33 @@ impl Kernel {
             }
         }
 
+        // H10 (#134): Check `/sysroot<init_path>` strictly BEFORE composing/overlaying the
+        // packaged `/usr` DDI so default `os.usr` never masks an imported native ELF (`\x7fELF`)
+        // or non-Wasm `/usr/bin/init` (`ENOEXEC`), matching desktop Stage 1 boot.
+        let standalone_init_path = abi::boot::parse_init_from_cmdline(&effective_cmdline);
+        if let Err(init_err) =
+            validate_stage2_init_in_sysroot_detailed(&vfs, &standalone_init_path).await
+            && init_err.errno == Errno::ENOEXEC
+        {
+            return Ok(enter_recovery(
+                &profile,
+                RecoveryReason::IoError {
+                    errno: "ENOEXEC".into(),
+                    detail: format!(
+                        "errno=ENOEXEC, init={standalone_init_path}, reason={}",
+                        init_err.message
+                    ),
+                },
+                Some(info.volume_uuid),
+                Vec::new(),
+                format!(
+                    "Root filesystem is not bootable (ENOEXEC): {}.",
+                    init_err.message
+                ),
+                fsck_report,
+            ));
+        }
+
         // Compose Stage 2 `/usr` strictly from verified Release v2 `base` + `extensions`
         // unless the BLS cmdline specified `os.usr=none`.
         if mount_ddi_usr {
@@ -8947,6 +9001,308 @@ impl Kernel {
 
 /// Derive canonical remote CowFS `(volume_id, tenant)` solely from parsed `sr:<org>:<ns>:<slug>`
 /// coordinates and reject any conflicting caller-supplied hint (`BOOT-R2-P1-07`).
+/// Verify that `scope` explicitly authorizes read-only access to Cloud `/boot` ESP `volume_id`
+/// without wildcards (`#134` H11). Accepts both exact single-ESP RO scopes and unioned Stage 0
+/// scopes (e.g. `[root_volume_id, esp_volume_id]`, even when `volumes_ro == false` for a distinct
+/// writable Cloud root volume) while `open_cloud_esp_ro` mounts the ESP strictly read-only.
+pub(crate) fn check_cloud_esp_ro_scope(scope: &RemoteScope, volume_id: &str) -> Result<(), Error> {
+    if !scope.volumes {
+        return Err(Error::because(
+            Errno::EACCES,
+            "Cloud session scope does not permit reading remote volumes.",
+        ));
+    }
+    if scope.volume_ids.is_empty()
+        || !scope
+            .volume_ids
+            .iter()
+            .all(|v| abi::auth_v2::valid_id(v))
+        || !scope.allows_volume(volume_id, false)
+    {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!(
+                "Cloud session scope must explicitly authorize read-only access to boot volume '{volume_id}'."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Reject any `cloud:` entry identifier, `cloud:` preset, or Cloud ESP coordinate option in
+/// standalone boot (`boot_stage1_standalone`), which exclusively opens the local ESP (`#134` H11).
+pub(crate) fn validate_standalone_local_esp_request(
+    explicit_entry_id: Option<&str>,
+    preset: Option<&abi::boot::BlsEntry>,
+    cloud_esp_tenant: Option<&str>,
+    cloud_esp_volume_id: Option<&str>,
+) -> std::result::Result<(), String> {
+    if cloud_esp_tenant.map(str::trim).is_some_and(|s| !s.is_empty())
+        || cloud_esp_volume_id
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    {
+        return Err("Cloud ESP coordinates are not permitted in standalone local-ESP boot".into());
+    }
+    if let Some(p) = preset {
+        let qid = p.effective_qualified_id()?;
+        if !p.source.is_local() || !qid.starts_with("local:") {
+            return Err(format!(
+                "boot entry preset '{qid}' targets a Cloud ESP (expected local:)"
+            ));
+        }
+    }
+    if let Some(raw_id) = explicit_entry_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let (src, _) = abi::boot::parse_local_or_qualified_bls_id(raw_id)?;
+        if !src.is_local() {
+            return Err(format!(
+                "boot entry '{raw_id}' targets a Cloud ESP (expected local:)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the `os-cowfs` cowtree Merkle-head pin carried by a verified Stage 1 kernel/UKI
+/// descriptor when mounting an OCI catalog DDI sysroot (`#134` B2).
+///
+/// Packaged OS release UKIs bind `expected_root_sha384` to the dual-signed `os.release.v4`
+/// `Kind::RootTemplate` `Image` JSON manifest digest (`release.root_template`), which is verified
+/// separately against `ReleaseKernelBinding::root_template_sha384`. Comparing that JSON-manifest
+/// digest against an OCI catalog DDI's `os-cowfs` cowtree Merkle root head always produces a
+/// spurious `EACCES` conflict.
+///
+/// - Packaged release UKI (`uki == release_root_template_sha384`): returns `Ok(None)` so Stage 1
+///   enforces the catalog DDI's dual-signed cowtree Merkle root head pin without colliding.
+/// - Mismatched release UKI (`uki != release_root_template_sha384` when both `Some`): fails closed.
+/// - Dedicated root-pinned UKI (`release_root_template_sha384 == None`, `uki == Some(d)`): returns
+///   `Ok(Some(d))` so `merge_oci_cowtree_root_pins` enforces exact equality with the catalog head.
+pub(crate) fn resolve_uki_cowtree_root_pin<'a>(
+    uki_expected_root: Option<&'a str>,
+    release_root_template_sha384: Option<&str>,
+) -> std::result::Result<Option<&'a str>, &'static str> {
+    match (uki_expected_root, release_root_template_sha384) {
+        (Some(uki), Some(tpl)) if uki == tpl => Ok(None),
+        (Some(_), Some(_)) => {
+            Err("UKI expected_root_sha384 conflicts with authenticated release.root_template")
+        }
+        (Some(uki), None) => Ok(Some(uki)),
+        (None, _) => Ok(None),
+    }
+}
+
+/// Merge and cross-check all authoritative `os-cowfs` cowtree Merkle-head SHA-384 pins for an
+/// OCI catalog sysroot (`#134` B2). Rejects malformed, all-zero, or conflicting digests (`EACCES`).
+pub(crate) fn merge_oci_cowtree_root_pins(
+    catalog_expected_root_sha384: Option<&str>,
+    labels: &std::collections::BTreeMap<String, String>,
+    uki_cowtree_root_sha384: Option<&str>,
+) -> Result<Option<cowtree::CasDigest>, Error> {
+    let mut pinned_root: Option<cowtree::CasDigest> = None;
+    let mut merge_pin = |raw: &str, label: &str| -> Result<(), Error> {
+        let parsed = parse_pinned_root_sha384(raw, label)
+            .map_err(|msg| Error::because(Errno::EACCES, msg))?;
+        if parsed == cowtree::CasDigest::ZERO {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!("{label} cannot be all-zero"),
+            ));
+        }
+        if let Some(prev) = pinned_root
+            && prev != parsed
+        {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!("conflicting pinned root SHA-384 in {label}"),
+            ));
+        }
+        pinned_root = Some(parsed);
+        Ok(())
+    };
+    if let Some(exp) = catalog_expected_root_sha384 {
+        merge_pin(exp, "catalog.expected_root_sha384")?;
+    }
+    for key in ["os.root.sha384", "os.cowfs.root_sha384", "os.cowfs.pinned_root"] {
+        if let Some(raw) = labels.get(key) {
+            merge_pin(raw, key)?;
+        }
+    }
+    if let Some(uki_root) = uki_cowtree_root_sha384 {
+        merge_pin(uki_root, "uki.expected_root_sha384")?;
+    }
+    Ok(pinned_root)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OciSysrootTransport {
+    RemoteCowfs {
+        volume_id: String,
+        tenant: String,
+        expected_digest: cowtree::CasDigest,
+        public_unencrypted: bool,
+    },
+    OciRegistry {
+        repo: String,
+        reference: String,
+    },
+}
+
+/// Select the authoritative Stage 1 / attach transport and verify exact Cloud scope for an OCI
+/// sysroot (`#134` B1), aligned with Worker's canonical materialized-volume vs digest-pinned
+/// registry claim contract and Stage 0 `bootCloudScope()`.
+pub(crate) fn select_oci_sysroot_transport(
+    record: &abi::sysroot::SysrootRecord,
+    cat_meta: &SysrootCatalogMeta,
+    scope: &RemoteScope,
+    enforce_stage_scope: bool,
+    pinned_root: Option<cowtree::CasDigest>,
+    expected_volume_id: Option<&str>,
+    expected_tenant: Option<&str>,
+) -> Result<OciSysrootTransport, Error> {
+    let raw_vol = record
+        .volume_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_tenant = record
+        .tenant
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(vol) = raw_vol
+        && (cat_meta.catalog_id.is_some() || record.image_ref.is_none())
+    {
+        let Some(rec_tenant) = raw_tenant else {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!(
+                    "OCI catalog sysroot '{}' has volume_id '{vol}' without required tenant",
+                    record.id
+                ),
+            ));
+        };
+        if !scope.volumes {
+            return Err(Error::because(
+                Errno::EACCES,
+                "OCI os-cowfs DDI attach requires Volumes scope",
+            ));
+        }
+        let Some(expected_digest) = pinned_root else {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "OCI catalog sysroot '{}' requires a verified expected_root_sha384 pin",
+                    record.id
+                ),
+            ));
+        };
+        let (vol_id, tenant) = resolve_canonical_remote_cowfs_coords(
+            &record.org_slug,
+            &record.namespace_slug,
+            &record.slug,
+            Some(vol),
+            Some(rec_tenant),
+        )
+        .map_err(|msg| Error::because(Errno::EINVAL, msg))?;
+        if let Some(want_vol) = expected_volume_id.map(str::trim).filter(|s| !s.is_empty())
+            && want_vol != vol_id
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!(
+                    "caller volume_id '{want_vol}' conflicts with authoritative sysroot volume_id '{vol_id}'"
+                ),
+            ));
+        }
+        if let Some(want_ten) = expected_tenant.map(str::trim).filter(|s| !s.is_empty())
+            && want_ten != tenant
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                format!(
+                    "caller tenant '{want_ten}' conflicts with authoritative sysroot tenant '{tenant}'"
+                ),
+            ));
+        }
+        if enforce_stage_scope
+            && (scope.volume_ids.is_empty()
+                || !scope.volume_ids.iter().all(|v| abi::auth_v2::valid_id(v))
+                || !scope.allows_volume(&vol_id, false))
+        {
+            return Err(Error::because(
+                Errno::EACCES,
+                format!(
+                    "Cloud session scope must explicitly authorize read-only volume '{vol_id}'"
+                ),
+            ));
+        }
+        if cat_meta.storage_class.as_deref() == Some("os-cowfs-ddi-public")
+            && cat_meta.zk_encrypted == Some(true)
+        {
+            return Err(Error::because(
+                Errno::EINVAL,
+                "contradictory catalog encryption metadata (public storage_class with zk_encrypted=true)",
+            ));
+        }
+        let public_unencrypted = cat_meta.storage_class.as_deref() == Some("os-cowfs-ddi-public")
+            || cat_meta.zk_encrypted == Some(false);
+        return Ok(OciSysrootTransport::RemoteCowfs {
+            volume_id: vol_id,
+            tenant,
+            expected_digest,
+            public_unencrypted,
+        });
+    }
+
+    // Path B: Digest-pinned OCI registry snapshot claim (`<repo>@sha256:<64hex>`).
+    let image = record
+        .image_ref
+        .as_deref()
+        .and_then(os_oci::OciReference::parse)
+        .filter(|r| r.is_digest && os_oci::parse_sha256_digest(&r.reference).is_some())
+        .ok_or_else(|| {
+            Error::because(
+                Errno::EINVAL,
+                format!(
+                    "{} requires a materialized (tenant, volume_id) or digest-pinned image_ref",
+                    record.id
+                ),
+            )
+        })?;
+    if !scope.registry_pull {
+        return Err(Error::because(
+            Errno::EACCES,
+            "OCI boot/attach requires registry_pull",
+        ));
+    }
+    if enforce_stage_scope
+        && (scope.registry_repos.is_empty()
+            || !scope
+                .registry_repos
+                .iter()
+                .all(|repo| os_oci::valid_repo_name(repo) && !repo.contains('*')))
+    {
+        return Err(Error::because(
+            Errno::EACCES,
+            "Stage 1 OCI boot requires explicit non-wildcard registry_repos scope",
+        ));
+    }
+    if enforce_stage_scope && !scope.allows_registry(&image.repo, false) {
+        return Err(Error::because(
+            Errno::EACCES,
+            format!(
+                "Stage 1 OCI session scope does not authorize repository '{}'",
+                image.repo
+            ),
+        ));
+    }
+    Ok(OciSysrootTransport::OciRegistry {
+        repo: image.repo,
+        reference: image.reference,
+    })
+}
+
 pub(crate) fn resolve_canonical_remote_cowfs_coords(
     org_slug: &str,
     namespace_slug: &str,
@@ -10326,5 +10682,273 @@ mod stage1_validation_tests {
         assert!(ns.borrow().entry(stale_id).is_none());
         assert!(ns.borrow().entry(child_id).is_some());
         drop(busy_pin);
+    }
+
+    #[test]
+    fn b2_uki_root_template_digest_does_not_collide_with_catalog_cowtree_head() {
+        let root_template_sha = "11".repeat(48);
+        let cowtree_head_sha = "22".repeat(48);
+        let other_sha = "33".repeat(48);
+
+        // Packaged release UKI binds `expected_root_sha384 == release.root_template`: stripped
+        // before merging cowtree Merkle head pins so catalog DDI boot does not spuriously EACCES!
+        let uki_pin =
+            resolve_uki_cowtree_root_pin(Some(&root_template_sha), Some(&root_template_sha))
+                .unwrap();
+        assert_eq!(uki_pin, None);
+        let merged = merge_oci_cowtree_root_pins(
+            Some(&cowtree_head_sha),
+            &std::collections::BTreeMap::new(),
+            uki_pin,
+        )
+        .unwrap()
+        .expect("catalog pin preserved");
+        assert_eq!(
+            merged,
+            parse_pinned_root_sha384(&cowtree_head_sha, "test").unwrap()
+        );
+
+        // Tampered UKI whose `expected_root_sha384` disagrees with `release.root_template` fails closed!
+        assert!(resolve_uki_cowtree_root_pin(Some(&other_sha), Some(&root_template_sha)).is_err());
+
+        // Dedicated root-pinned UKI (no release `root_template` binding) MUST match catalog head.
+        let dedicated_pin = resolve_uki_cowtree_root_pin(Some(&cowtree_head_sha), None).unwrap();
+        assert_eq!(dedicated_pin, Some(cowtree_head_sha.as_str()));
+        assert!(
+            merge_oci_cowtree_root_pins(
+                Some(&cowtree_head_sha),
+                &std::collections::BTreeMap::new(),
+                dedicated_pin,
+            )
+            .is_ok()
+        );
+        let conflict = merge_oci_cowtree_root_pins(
+            Some(&cowtree_head_sha),
+            &std::collections::BTreeMap::new(),
+            Some(&other_sha),
+        )
+        .unwrap_err();
+        assert_eq!(conflict.errno, Errno::EACCES);
+    }
+
+    #[test]
+    fn b1_oci_transport_selection_matches_materialized_volume_and_registry_scopes() {
+        let head_sha = "aa".repeat(48);
+        let digest = parse_pinned_root_sha384(&head_sha, "test").unwrap();
+        let make_rec = |tenant: Option<&str>, volume_id: Option<&str>, image_ref: Option<&str>| {
+            abi::sysroot::SysrootRecord {
+                id: "sr:acme:default:app".into(),
+                org_id: "org:acme".into(),
+                org_slug: "acme".into(),
+                namespace_id: "ns:acme:default".into(),
+                namespace_slug: "default".into(),
+                slug: "app".into(),
+                display_name: "App".into(),
+                backing: abi::sysroot::SysrootBacking::Oci,
+                tenant: tenant.map(str::to_owned),
+                volume_id: volume_id.map(str::to_owned),
+                image_ref: image_ref.map(str::to_owned),
+                do_name: None,
+                labels: std::collections::BTreeMap::new(),
+                created_by: 1,
+                created_at: 1,
+            }
+        };
+        let cat_meta = SysrootCatalogMeta {
+            catalog_id: Some("ddi:acme:app:1.0.0".into()),
+            expected_root_sha384: Some(head_sha.clone()),
+            storage_class: Some("os-cowfs-ddi-zk".into()),
+            zk_encrypted: Some(true),
+        };
+        let mat_rec = make_rec(
+            Some("org-acme"),
+            Some("sr_acme_default_app"),
+            Some("ddi:acme:app:1.0.0"),
+        );
+        let mut vol_scope = RemoteScope::default();
+        vol_scope.volumes = true;
+        vol_scope.volumes_ro = true;
+        vol_scope.volume_ids = vec!["sr_acme_default_app".into()];
+
+        // Materialized canonical (tenant, volume_id) + matching Volumes scope selects RemoteCowfs.
+        assert_eq!(
+            select_oci_sysroot_transport(
+                &mat_rec,
+                &cat_meta,
+                &vol_scope,
+                true,
+                Some(digest),
+                Some("sr_acme_default_app"),
+                Some("org-acme"),
+            )
+            .unwrap(),
+            OciSysrootTransport::RemoteCowfs {
+                volume_id: "sr_acme_default_app".into(),
+                tenant: "org-acme".into(),
+                expected_digest: digest,
+                public_unencrypted: false,
+            }
+        );
+        // Missing Volumes scope fails closed with EACCES.
+        let mut reg_only = RemoteScope::default();
+        reg_only.registry_pull = true;
+        reg_only.registry_repos = vec!["acme/app".into()];
+        assert_eq!(
+            select_oci_sysroot_transport(&mat_rec, &cat_meta, &reg_only, true, Some(digest), None, None)
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        // Missing tenant on volume-backed OCI claim fails closed with EINVAL.
+        let no_tenant = make_rec(None, Some("sr_acme_default_app"), Some("ddi:acme:app:1.0.0"));
+        assert_eq!(
+            select_oci_sysroot_transport(&no_tenant, &cat_meta, &vol_scope, true, Some(digest), None, None)
+                .unwrap_err()
+                .errno,
+            Errno::EINVAL
+        );
+        // Unmaterialized catalog claim (no volume_id, bare ddi: ref) fails closed with EINVAL.
+        let unmat = make_rec(None, None, Some("ddi:acme:app:1.0.0"));
+        assert_eq!(
+            select_oci_sysroot_transport(&unmat, &cat_meta, &reg_only, true, Some(digest), None, None)
+                .unwrap_err()
+                .errno,
+            Errno::EINVAL
+        );
+        // Digest-pinned registry-only catalog claim selects OciRegistry with explicit repo scope.
+        let digest_ref = format!("acme/app@sha256:{}", "cd".repeat(32));
+        let reg_rec = make_rec(None, None, Some(&digest_ref));
+        assert_eq!(
+            select_oci_sysroot_transport(&reg_rec, &cat_meta, &reg_only, true, Some(digest), None, None)
+                .unwrap(),
+            OciSysrootTransport::OciRegistry {
+                repo: "acme/app".into(),
+                reference: format!("sha256:{}", "cd".repeat(32)),
+            }
+        );
+    }
+
+    #[test]
+    fn h10_pre_overlay_standalone_elf_init_returns_enoexec() {
+        let root_fs = Rc::new(MemFs::new(
+            FsId("mem:h10-root".into()),
+            1,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let sysroot_fs = Rc::new(MemFs::new(
+            FsId("mem:h10-sysroot".into()),
+            2,
+            0,
+            0,
+            0o755,
+            Box::new(|| (0, 0)),
+        ));
+        let cred = Cred::root();
+        let rr = root_fs.root();
+        block_on(root_fs.mkdir(&cred, &rr, "sysroot", 0o755)).unwrap();
+        let sr = sysroot_fs.root();
+        let usr = block_on(sysroot_fs.mkdir(&cred, &sr, "usr", 0o755)).unwrap();
+        let bin = block_on(sysroot_fs.mkdir(&cred, &usr.handle, "bin", 0o755)).unwrap();
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf.extend_from_slice(b"native-linux-init");
+        let mut wo = OpenOptions::new();
+        wo.write(true);
+        let (_init_ent, oh) =
+            block_on(sysroot_fs.create(&cred, &bin.handle, "init", 0o755, &wo)).unwrap();
+        block_on(sysroot_fs.write_at(&oh, &elf, vfs::WriteAt::Offset(0))).unwrap();
+        block_on(sysroot_fs.release(&oh)).unwrap();
+
+        let root_backing = Rc::new(MountBacking::new(root_fs as Rc<dyn Filesystem>, FsType::TmpFs));
+        let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0))));
+        let vfs = block_on(Vfs::boot("test-h10", root_backing, "tmpfs", factory)).unwrap();
+        let ns = vfs.system_namespace();
+        let _ = block_on(vfs.mount_on_namespace(
+            &ns,
+            &cred,
+            Rc::new(MountBacking::new(sysroot_fs as Rc<dyn Filesystem>, FsType::TmpFs)),
+            None,
+            "sysroot",
+            "/sysroot",
+            MountFlags::default(),
+            0,
+            None,
+        ))
+        .unwrap();
+
+        let err = block_on(validate_stage2_init_in_sysroot_detailed(&vfs, "/usr/bin/init"))
+            .unwrap_err();
+        assert_eq!(err.errno, Errno::ENOEXEC);
+        assert!(err.message.contains("ELF"), "unexpected message: {}", err.message);
+    }
+
+    #[test]
+    fn h11_standalone_rejects_cloud_esp_and_preserves_unioned_ro_esp_scope() {
+        let mut cloud_preset = abi::boot::default_local_bls_entry(None, "4.0.0-os");
+        cloud_preset = cloud_preset
+            .with_source(abi::boot::BlsEntrySource::Cloud {
+                tenant: "org-acme".into(),
+                volume_id: "sr_acme_default_esp".into(),
+            })
+            .unwrap();
+        // Standalone boot MUST reject `cloud:` entry ID, `cloud:` preset, and Cloud ESP opts.
+        assert!(
+            validate_standalone_local_esp_request(
+                Some("cloud:org-acme/sr_acme_default_esp/os-local.conf"),
+                None,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_standalone_local_esp_request(None, Some(&cloud_preset), None, None).is_err()
+        );
+        assert!(
+            validate_standalone_local_esp_request(None, None, Some("org-acme"), None).is_err()
+        );
+        assert!(
+            validate_standalone_local_esp_request(None, None, None, Some("sr_acme_default_esp"))
+                .is_err()
+        );
+        let local_preset = abi::boot::default_local_bls_entry(None, "4.0.0-os");
+        assert!(
+            validate_standalone_local_esp_request(
+                Some("local:os-local.conf"),
+                Some(&local_preset),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+
+        // Unioned Stage 0 scope (distinct RW Cloud root + RO Cloud ESP) authorizes ESP RO reopen.
+        let mut unioned = RemoteScope::default();
+        unioned.volumes = true;
+        unioned.volumes_ro = false;
+        unioned.volume_ids = vec![
+            "sr_acme_default_root".into(),
+            "sr_acme_default_esp".into(),
+        ];
+        assert!(check_cloud_esp_ro_scope(&unioned, "sr_acme_default_esp").is_ok());
+        // Scope missing the Cloud ESP volume or using empty wildcard fails closed with EACCES.
+        let mut root_only = unioned.clone();
+        root_only.volume_ids = vec!["sr_acme_default_root".into()];
+        assert_eq!(
+            check_cloud_esp_ro_scope(&root_only, "sr_acme_default_esp")
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
+        let mut wildcard = unioned.clone();
+        wildcard.volume_ids.clear();
+        assert_eq!(
+            check_cloud_esp_ro_scope(&wildcard, "sr_acme_default_esp")
+                .unwrap_err()
+                .errno,
+            Errno::EACCES
+        );
     }
 }

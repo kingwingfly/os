@@ -874,6 +874,8 @@ pub async fn import_oci_tar_layers_into_cowfs<H: HeadStore + 'static, P: PackSto
 
     Ok(OciImportReport {
         volume: head.volume.0,
+        // Canonical `os-cowfs` cowtree Merkle root head SHA-384 (`#134` B2).
+        // Distinct from an `os.release` `Kind::RootTemplate` `Image` JSON manifest SHA-384.
         root: digest_to_hex(&head.root),
         epoch: head.epoch,
         snapshot: snap_out,
@@ -1629,8 +1631,11 @@ fn set_host_mode(path: &std::path::Path, mode: u16) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
+        // Never silently drop executable (`+x`) or permission bits on WASI / non-Unix hosts
+        // (`#134` H10): WASI callers must pass `os_posix::chmod` via
+        // `import_tar_to_directory_with_ops`.
         let _ = (path, mode);
-        Ok(())
+        Err(Errno::EOPNOTSUPP)
     }
 }
 
@@ -1697,13 +1702,17 @@ fn remove_host_lower_only(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn ensure_host_parent_dir(
+fn ensure_host_parent_dir<M>(
     root: &std::path::Path,
     comps: &[String],
     created_in_layer: &mut HashSet<String>,
     inodes_created: &mut usize,
     max_inodes: usize,
-) -> Result<std::path::PathBuf> {
+    set_mode: &mut M,
+) -> Result<std::path::PathBuf>
+where
+    M: FnMut(&std::path::Path, u16) -> Result<()>,
+{
     let mut cur = root.to_path_buf();
     let mut path_acc = String::new();
     for comp in comps {
@@ -1722,7 +1731,7 @@ fn ensure_host_parent_dir(
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 charge_inode(inodes_created, max_inodes)?;
                 std::fs::create_dir(&cur).map_err(|_| Errno::EIO)?;
-                set_host_mode(&cur, 0o755)?;
+                set_mode(&cur, 0o755)?;
                 created_in_layer.insert(path_acc.clone());
             }
             Err(_) => return Err(Errno::EIO),
@@ -1840,14 +1849,18 @@ fn verify_host_symlinks_in_tree(
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn hash_dir_recursive(
+fn hash_dir_recursive<G>(
     dir: &std::path::Path,
     rel_prefix: &str,
     hasher: &mut sha2::Sha384,
     entries: &mut u64,
     total_bytes: &mut u64,
     depth: usize,
-) -> Result<()> {
+    get_mode: &mut G,
+) -> Result<()>
+where
+    G: FnMut(&std::path::Path, &std::fs::Metadata) -> Result<u32>,
+{
     if depth > 256 {
         return Err(Errno::ELOOP);
     }
@@ -1876,11 +1889,11 @@ fn hash_dir_recursive(
         *entries = entries.saturating_add(1);
         hasher.update((rel.len() as u64).to_be_bytes());
         hasher.update(rel.as_bytes());
-        hasher.update(host_mode(&meta).to_be_bytes());
+        hasher.update((get_mode(&full, &meta)? & 0o7777).to_be_bytes());
         let ft = meta.file_type();
         if ft.is_dir() {
             hasher.update(b"D");
-            hash_dir_recursive(&full, &rel, hasher, entries, total_bytes, depth + 1)?;
+            hash_dir_recursive(&full, &rel, hasher, entries, total_bytes, depth + 1, get_mode)?;
         } else if ft.is_symlink() {
             hasher.update(b"L");
             let target = std::fs::read_link(&full).map_err(|_| Errno::EIO)?;
@@ -1912,8 +1925,25 @@ fn hash_dir_recursive(
 
 /// Compute a deterministic canonical SHA-384 digest over a directory tree without following
 /// symlinks, returning `(sha384_hex, entry_count, total_file_bytes)`.
+///
+/// NOTE (`#134` H9): This digest hashes a host directory tree (`os.ddi.tree.sha384.v1`); it is
+/// **NOT** an `os-cowfs` cowtree Merkle root head digest and must not be registered in a catalog
+/// entry as a cowfs `root_digest_sha384`.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn compute_directory_tree_sha384(dir: &std::path::Path) -> Result<(String, u64, u64)> {
+    compute_directory_tree_sha384_with_mode(dir, |_, meta| Ok(host_mode(meta)))
+}
+
+/// Like [`compute_directory_tree_sha384`], accepting a mode-reader hook so `wasm32-wasip1`
+/// callers (`importctl`) can query real POSIX permission bits via `os_posix::stat`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn compute_directory_tree_sha384_with_mode<G>(
+    dir: &std::path::Path,
+    mut get_mode: G,
+) -> Result<(String, u64, u64)>
+where
+    G: FnMut(&std::path::Path, &std::fs::Metadata) -> Result<u32>,
+{
     let meta = std::fs::symlink_metadata(dir).map_err(|e| match e.kind() {
         io::ErrorKind::NotFound => Errno::ENOENT,
         io::ErrorKind::PermissionDenied => Errno::EACCES,
@@ -1926,7 +1956,15 @@ pub fn compute_directory_tree_sha384(dir: &std::path::Path) -> Result<(String, u
     hasher.update(b"os.ddi.tree.sha384.v1");
     let mut entries = 0u64;
     let mut total_bytes = 0u64;
-    hash_dir_recursive(dir, "", &mut hasher, &mut entries, &mut total_bytes, 0)?;
+    hash_dir_recursive(
+        dir,
+        "",
+        &mut hasher,
+        &mut entries,
+        &mut total_bytes,
+        0,
+        &mut get_mode,
+    )?;
     let out: [u8; 48] = hasher.finalize().into();
     Ok((os_image::hex(&out), entries, total_bytes))
 }
@@ -1942,21 +1980,53 @@ pub fn import_tar_to_directory(
     target_dir: &std::path::Path,
     opts: &OciTarImportOptions,
 ) -> Result<DirImportReport> {
-    import_tar_to_directory_with_symlink(bytes, target_dir, opts, create_host_symlink)
+    import_tar_to_directory_with_ops(
+        bytes,
+        target_dir,
+        opts,
+        create_host_symlink,
+        set_host_mode,
+        |_, meta| Ok(host_mode(meta)),
+    )
 }
 
-/// Like [`import_tar_to_directory`], accepting an explicit symlink-creation callback so stable
-/// `wasm32-wasip1` callers (`importctl`) can create symlinks via `os_posix::symlinkat` without
-/// relying on unstable `wasi_ext`.
+/// Like [`import_tar_to_directory`], accepting an explicit symlink-creation callback.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub fn import_tar_to_directory_with_symlink<F>(
     bytes: &[u8],
     target_dir: &std::path::Path,
     opts: &OciTarImportOptions,
-    mut make_symlink: F,
+    make_symlink: F,
 ) -> Result<DirImportReport>
 where
     F: FnMut(&str, &std::path::Path) -> Result<()>,
+{
+    import_tar_to_directory_with_ops(
+        bytes,
+        target_dir,
+        opts,
+        make_symlink,
+        set_host_mode,
+        |_, meta| Ok(host_mode(meta)),
+    )
+}
+
+/// Like [`import_tar_to_directory`], accepting explicit `make_symlink`, `set_mode`, and `get_mode`
+/// callbacks so `wasm32-wasip1` callers (`importctl`) preserve symlinks and POSIX permission bits
+/// (including `+x` on `/usr/bin/init`, `#134` H10) via `os_posix::{symlinkat,chmod,stat}`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub fn import_tar_to_directory_with_ops<F, M, G>(
+    bytes: &[u8],
+    target_dir: &std::path::Path,
+    opts: &OciTarImportOptions,
+    mut make_symlink: F,
+    mut set_mode: M,
+    mut get_mode: G,
+) -> Result<DirImportReport>
+where
+    F: FnMut(&str, &std::path::Path) -> Result<()>,
+    M: FnMut(&std::path::Path, u16) -> Result<()>,
+    G: FnMut(&std::path::Path, &std::fs::Metadata) -> Result<u32>,
 {
     if target_dir.as_os_str().is_empty() {
         return Err(Errno::EINVAL);
@@ -2052,6 +2122,7 @@ where
                     &mut created_in_layer,
                     &mut inodes_created,
                     opts.max_inodes,
+                    &mut set_mode,
                 )?;
                 let canon_path = format!("/{}", comps.join("/"));
                 if name == ".wh..wh..opq" {
@@ -2100,7 +2171,7 @@ where
                             }
                             Err(_) => return Err(Errno::EIO),
                         }
-                        set_host_mode(&dest, mode)?;
+                        set_mode(&dest, mode)?;
                         created_in_layer.insert(canon_path);
                     }
                     tar::EntryType::Regular | tar::EntryType::Continuous => {
@@ -2139,7 +2210,7 @@ where
                             return Err(Errno::EIO);
                         }
                         drop(f);
-                        set_host_mode(&dest, mode)?;
+                        set_mode(&dest, mode)?;
                         created_in_layer.insert(canon_path);
                     }
                     tar::EntryType::Link => {
@@ -2205,7 +2276,8 @@ where
             opts.max_path_bytes,
             0,
         )?;
-        let (tree_sha384, _, _) = compute_directory_tree_sha384(target_dir)?;
+        let (tree_sha384, _, _) =
+            compute_directory_tree_sha384_with_mode(target_dir, &mut get_mode)?;
         Ok(DirImportReport {
             entries_imported: total_entries as u64,
             inodes_created: inodes_created as u64,
@@ -2552,5 +2624,74 @@ mod tests {
             ),
             Errno::EINVAL
         );
+    }
+
+    #[test]
+    fn h10_directory_import_preserves_exec_mode_and_invokes_mode_hook() {
+        let mut elf = vec![0x7f, b'E', b'L', b'F', 2, 1, 1, 0];
+        elf.extend_from_slice(b"exec-init");
+        let archive = build_tar(|b| {
+            append_file(b, "usr/bin/init", 0o755, &elf);
+            append_file(b, "etc/data.txt", 0o644, b"plain");
+        });
+        let tmp_dir =
+            std::env::temp_dir().join(format!("os-cowfs-h10-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        let mut recorded_modes: Vec<(String, u16)> = Vec::new();
+        let rep = import_tar_to_directory_with_ops(
+            &archive,
+            &tmp_dir,
+            &OciTarImportOptions::default(),
+            create_host_symlink,
+            |path, mode| {
+                let rel = path
+                    .strip_prefix(&tmp_dir)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                recorded_modes.push((rel, mode));
+                set_host_mode(path, mode)
+            },
+            |_, meta| Ok(host_mode(meta)),
+        )
+        .unwrap();
+        assert_eq!(rep.entries_imported, 2);
+        assert!(
+            recorded_modes.contains(&("usr".to_string(), 0o755))
+                && recorded_modes.contains(&("usr/bin".to_string(), 0o755))
+                && recorded_modes.contains(&("usr/bin/init".to_string(), 0o755))
+                && recorded_modes.contains(&("etc/data.txt".to_string(), 0o644)),
+            "unexpected recorded set_mode calls: {recorded_modes:?}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let init_mode = std::fs::metadata(tmp_dir.join("usr/bin/init"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(init_mode, 0o755, "ELF init must retain +x mode bits");
+            let data_mode = std::fs::metadata(tmp_dir.join("etc/data.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(data_mode, 0o644);
+        }
+        // Hook errors propagate and roll back newly created target_dir rather than silently dropping +x.
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let err = import_tar_to_directory_with_ops(
+            &archive,
+            &tmp_dir,
+            &OciTarImportOptions::default(),
+            create_host_symlink,
+            |_path, _mode| Err(Errno::EOPNOTSUPP),
+            |_, meta| Ok(host_mode(meta)),
+        )
+        .unwrap_err();
+        assert_eq!(err, Errno::EOPNOTSUPP);
+        assert!(!tmp_dir.exists());
     }
 }

@@ -15,8 +15,9 @@
 
 use crate::sysrootctl::{format_cloud_ctl_open_error, url_encode_param, validate_segment};
 use abi::contract::cowfs_ioctl;
-use abi::registry::{CowfsOciImportReq, CowfsOciImportResp};
+use abi::registry::{CowfsOciImportReq, CowfsOciImportResp, CowfsOciPushReq, CowfsOciPushResp};
 use abi::sysroot::{CLOUD_CTL_DEVICE, CLOUD_CTL_IOCTL, CloudApiIoctlReq, CloudApiIoctlResp};
+use abi::volume::{CowfsFsckReq, CowfsFsckResp};
 use abi::{Call, Errno};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -28,8 +29,7 @@ use cowfs::oci_client::{
     verify_catalog_ddi_v4, verify_official_catalog_ddi_v4,
 };
 use cowfs::oci_tar::{
-    OciTarImportOptions, SetuidPolicy, SymlinkPolicy, compute_directory_tree_sha384,
-    import_tar_to_directory_with_symlink,
+    OciTarImportOptions, SetuidPolicy, SymlinkPolicy, import_tar_to_directory_with_ops,
 };
 use pqc_auth::publisher_key::{
     PUBLISHER_BUNDLE_PLAINTEXT_LEN, PublisherKeyBundle, SLH_DSA_SHA2_256S_PUBLIC_KEY_LEN,
@@ -69,10 +69,11 @@ Usage:
       [--trust-sha384 <96_HEX>] [--delegation <DELEGATION_JSON>]
       [--scope-org <ORG>] [--now <UNIX_SECS>]
       [--claim-org <ORG> --claim-ns <NS> --claim-slug <SLUG>] [--json]
-  importctl push-snapshot <SNAPSHOT_OR_DIR>
+  importctl push-snapshot <COWFS_DEV[@SNAP]|COWPACK_FILE>
       --kind rootfs|boot|sysext|confext|home
       --scope official_public|private|org
-      --slug <SLUG> --version <VER> [--root-sha384 <96_HEX>]
+      --slug <SLUG> --version <VER> [--device <COWFS_DEV>] [--snapshot <SNAP>]
+      [--archive] [--root-sha384 <96_HEX>]
       [--publisher <PUB>] [--org <ORG>]
       [--publisher-key-id <ID>] [--key-epoch <N>]
       [--volume-id <VOL>] [--tenant <TENANT>] [--oci-ref <REF>]
@@ -91,9 +92,15 @@ Notes:
     data blobs are preserved byte-for-byte; only archive safety and quotas are enforced.
 ";
 
+/// Reserved Worker `publisher_org_id` and canonical ID prefix for `official_public` DDIs.
+const OFFICIAL_PUBLISHER_ORG_ID: &str = "official:root";
+const OFFICIAL_ID_SEGMENT: &str = "official_public";
+
 #[derive(Clone, Debug, Deserialize)]
 struct PublisherPinEntry {
     publisher_key_id: String,
+    #[serde(default)]
+    scope_org_id: Option<String>,
     #[serde(default)]
     subject_org_id: Option<String>,
     ml_dsa_87_pk_b64: String,
@@ -104,6 +111,40 @@ struct PublisherPinEntry {
     slh_kid_hex: Option<String>,
     #[serde(default)]
     revoked_at: Option<Value>,
+}
+
+fn normalize_org_id(raw: &str) -> String {
+    if raw.starts_with("org:") {
+        raw.to_owned()
+    } else {
+        format!("org:{raw}")
+    }
+}
+
+fn canonical_catalog_id_for_manifest(manifest: &CatalogDdiManifestV4) -> Result<String, String> {
+    if manifest.scope == CatalogScope::OfficialPublic {
+        if manifest.publisher != OFFICIAL_PUBLISHER {
+            return Err(format!(
+                "official_public manifest publisher '{}' must equal '{OFFICIAL_PUBLISHER}'",
+                manifest.publisher
+            ));
+        }
+        return Ok(format!(
+            "ddi:{OFFICIAL_ID_SEGMENT}:{}:{}",
+            manifest.slug, manifest.version
+        ));
+    }
+    let org_seg = manifest
+        .publisher
+        .strip_prefix("org:")
+        .filter(|s| !s.is_empty() && !s.contains(':') && !s.chars().any(char::is_whitespace))
+        .ok_or_else(|| {
+            format!(
+                "non-official manifest publisher '{}' must have canonical 'org:<slug>' form",
+                manifest.publisher
+            )
+        })?;
+    Ok(format!("ddi:{org_seg}:{}:{}", manifest.slug, manifest.version))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -340,6 +381,7 @@ fn verify_manifest_against_pins(
     dual_sig: &DualSignatureV4,
     pins: &[PublisherPinEntry],
     expected_subject_org_id: Option<&str>,
+    expected_scope_org_id: Option<&str>,
 ) -> Result<(CatalogDdiManifestV4, String, String), String> {
     let manifest = CatalogDdiManifestV4::parse(manifest_bytes)
         .map_err(|e| format!("invalid CatalogDdiManifestV4: {e}"))?;
@@ -349,15 +391,43 @@ fn verify_manifest_against_pins(
                 .into(),
         );
     }
+    if let Some(exp_org) = expected_subject_org_id
+        && exp_org != manifest.publisher
+    {
+        return Err(format!(
+            "signed manifest.publisher '{}' does not match expected subject_org_id '{exp_org}'",
+            manifest.publisher
+        ));
+    }
     let mut last_err: Option<String> = None;
     for pin in pins {
         if pin.publisher_key_id != manifest.publisher_key_id {
             continue;
         }
-        if let (Some(exp_org), Some(pin_org)) = (expected_subject_org_id, pin.subject_org_id.as_deref())
-            && pin_org != exp_org
+        if let (Some(exp_scope), Some(pin_scope)) =
+            (expected_scope_org_id, pin.scope_org_id.as_deref())
+            && pin_scope != exp_scope
         {
             continue;
+        }
+        // H7 (#134): Strictly bind signed `manifest.publisher` to the independent pin's
+        // `subject_org_id` (missing or mismatched `subject_org_id` is ALWAYS rejected!).
+        match pin.subject_org_id.as_deref() {
+            Some(pin_org) if pin_org == manifest.publisher => {}
+            Some(pin_org) => {
+                last_err = Some(format!(
+                    "independent publisher pin '{}' is bound to subject_org_id '{pin_org}', not signed manifest.publisher '{}'",
+                    pin.publisher_key_id, manifest.publisher
+                ));
+                continue;
+            }
+            None => {
+                last_err = Some(format!(
+                    "independent publisher pin '{}' is missing required subject_org_id binding for manifest.publisher '{}'",
+                    pin.publisher_key_id, manifest.publisher
+                ));
+                continue;
+            }
         }
         if pin_is_revoked(pin) {
             last_err = Some(format!(
@@ -401,8 +471,8 @@ fn verify_manifest_against_pins(
     }
     Err(last_err.unwrap_or_else(|| {
         format!(
-            "no active independent publisher pin found for publisher_key_id '{}' (never trusting unpinned catalog metadata)",
-            manifest.publisher_key_id
+            "no active independent publisher pin found for publisher '{}' / publisher_key_id '{}' (never trusting unpinned catalog metadata)",
+            manifest.publisher, manifest.publisher_key_id
         )
     }))
 }
@@ -455,6 +525,10 @@ fn verify_official_manifest(
 }
 
 fn batch_call(call: Call) -> Result<Value, abi::Error> {
+    #[cfg(test)]
+    if let Some(res) = tests::mock_batch_call(&call) {
+        return res;
+    }
     let reply = os_posix::batch(&[call])
         .map_err(|e| abi::Error::because(Errno::EIO, e.to_string()))?;
     reply
@@ -463,6 +537,135 @@ fn batch_call(call: Call) -> Result<Value, abi::Error> {
         .next()
         .ok_or_else(|| abi::Error::from(Errno::EIO))?
         .into_result()
+}
+
+/// Run authoritative kernel `COWFS_IOC_FSCK` against a `/dev/...` `os-cowfs` device or an
+/// `OSCOWA1` `.cowpack` archive to compute & verify its authentic cowtree Merkle root head
+/// (`#134` H9).
+fn fsck_cowfs_snapshot(
+    target_path: &str,
+    expected_volume: Option<String>,
+    snapshot: Option<String>,
+    archive: bool,
+) -> Result<CowfsFsckResp, String> {
+    let opened = batch_call(Call::Open {
+        path: target_path.to_owned(),
+        flags: abi::O_RDONLY,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    })
+    .map_err(|e| {
+        if matches!(e.errno, Errno::EACCES | Errno::EPERM) {
+            format!("permission denied on {target_path}; re-run with sudo")
+        } else {
+            format!("cannot open cowfs target '{target_path}': {e}")
+        }
+    })?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| "cowfs target open returned no fd".to_owned())? as u32;
+    let req = CowfsFsckReq {
+        volume: expected_volume,
+        snapshot,
+        archive,
+    };
+    let res = batch_call(Call::Ioctl {
+        fd: fd.into(),
+        request: cowfs_ioctl::COWFS_IOC_FSCK,
+        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
+    })
+    .map_err(|e| format!("COWFS_IOC_FSCK failed on '{target_path}': {e}"))
+    .and_then(|v| serde_json::from_value::<CowfsFsckResp>(v).map_err(|e| e.to_string()));
+    let _ = batch_call(Call::Close { fd: fd.into() });
+    let resp = res?;
+    if !resp.ok {
+        return Err(format!(
+            "cowfs Merkle fsck failed on '{target_path}': {}",
+            resp.errors.join("; ")
+        ));
+    }
+    if !is_lower_hex_96(&resp.root) || resp.root.bytes().all(|b| b == b'0') {
+        return Err(format!(
+            "cowfs fsck returned invalid or zero cowtree root digest '{}'",
+            resp.root
+        ));
+    }
+    Ok(resp)
+}
+
+/// Upload native `COWP` snapshot packs from an attached `/dev/...` `os-cowfs` device via
+/// `COWFS_IOC_OCI_PUSH` (`#134` H9). `allow_public_unencrypted` is enabled strictly for
+/// `official_public`; `private` and `org` snapshots always remain ZK-encrypted.
+fn push_cowfs_packs_oci(
+    dev_path: &str,
+    reference: &str,
+    snapshot: Option<String>,
+    scope: CatalogScope,
+) -> Result<CowfsOciPushResp, String> {
+    let opened = batch_call(Call::Open {
+        path: dev_path.to_owned(),
+        flags: abi::O_RDONLY,
+        mode: 0,
+        size: None,
+        sha256: None,
+        version: None,
+    })
+    .map_err(|e| {
+        if matches!(e.errno, Errno::EACCES | Errno::EPERM) {
+            format!("permission denied on {dev_path}; re-run with sudo")
+        } else {
+            format!("cannot open cowfs device '{dev_path}': {e}")
+        }
+    })?;
+    let fd = opened["fd"]
+        .as_u64()
+        .ok_or_else(|| "cowfs device open returned no fd".to_owned())? as u32;
+    let req = CowfsOciPushReq {
+        reference: reference.to_owned(),
+        snapshot,
+        tar: false,
+        max_layers_per_shard: None,
+        allow_public_unencrypted: scope == CatalogScope::OfficialPublic,
+    };
+    let res = batch_call(Call::Ioctl {
+        fd: fd.into(),
+        request: cowfs_ioctl::COWFS_IOC_OCI_PUSH,
+        arg: serde_json::to_value(&req).map_err(|e| e.to_string())?,
+    })
+    .map_err(|e| format!("COWP snapshot upload (COWFS_IOC_OCI_PUSH) failed on '{dev_path}': {e}"))
+    .and_then(|v| serde_json::from_value::<CowfsOciPushResp>(v).map_err(|e| e.to_string()));
+    let _ = batch_call(Call::Close { fd: fd.into() });
+    res
+}
+
+/// Verify via `/api/cloud/context` that a remote `cowfs` backing `(tenant, volume_id)` exists
+/// before registering a volume-backed catalog entry (`#134` H9).
+fn verify_remote_backing_volume_exists(
+    volume_id: &str,
+    expected_tenant: Option<&str>,
+) -> Result<String, String> {
+    let ctx = check_status(cloud_api("GET", "/api/cloud/context", None)?)?;
+    let sysroots = ctx["sysroots"]
+        .as_array()
+        .ok_or("cloud context response missing 'sysroots'")?;
+    let found = sysroots.iter().find(|sr| {
+        sr["volume_id"].as_str() == Some(volume_id)
+            && sr["backing"].as_str() == Some("cowfs")
+            && sr["state"].as_str().unwrap_or("ready") == "ready"
+            && expected_tenant.is_none_or(|t| sr["tenant"].as_str() == Some(t))
+    });
+    let Some(sr) = found else {
+        return Err(format!(
+            "backing remote cowfs volume '{volume_id}' not found in /api/cloud/context; push COWP packs with --oci-ref or attach/create the remote cowfs volume first"
+        ));
+    };
+    sr["tenant"]
+        .as_str()
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("backing remote cowfs volume '{volume_id}' has no tenant"))
 }
 
 fn cloud_api(method: &str, path: &str, body: Option<Value>) -> Result<CloudApiIoctlResp, String> {
@@ -687,13 +890,13 @@ fn build_sign_and_maybe_register(
         }
         (CatalogScope::OfficialPublic, _, _) => OFFICIAL_PUBLISHER.to_owned(),
         (CatalogScope::Org, Some(p), _) => p.to_owned(),
-        (CatalogScope::Org, None, Some(o)) => o.to_owned(),
+        (CatalogScope::Org, None, Some(o)) => normalize_org_id(o),
         (CatalogScope::Org, None, None) => {
             return Err("org scope requires --org <ORG> or --publisher <PUB>".into());
         }
         (CatalogScope::Private, Some(p), _) => p.to_owned(),
-        (CatalogScope::Private, None, Some(o)) => o.to_owned(),
-        (CatalogScope::Private, None, None) => "personal".to_owned(),
+        (CatalogScope::Private, None, Some(o)) => normalize_org_id(o),
+        (CatalogScope::Private, None, None) => "org:personal".to_owned(),
     };
     let publisher_key_id = meta
         .publisher_key_id
@@ -853,16 +1056,26 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
         || meta.manifest_out.is_some()
         || meta.sig_out.is_some()
         || meta.register;
+    if meta.register && !target.starts_with("/dev/") {
+        return Err(
+            "--register requires importing into an os-cowfs /dev/... volume so authentic COWP packs and a cowtree Merkle root head are produced (directory extraction yields a non-cowtree tree digest only)"
+                .into(),
+        );
+    }
 
+    let is_cowfs_dev = target.starts_with("/dev/");
     let (entries_imported, uncompressed_bytes, diff_id, root_sha384, inodes_created, volume_out) =
-        if target.starts_with("/dev/") {
+        if is_cowfs_dev {
             let resp = import_tar_into_cowfs_device(
                 tar_path,
                 &target,
-                snapshot,
+                snapshot.clone(),
                 meta.volume_id.clone(),
                 strip_setuid,
             )?;
+            if meta.volume_id.is_none() {
+                meta.volume_id = Some(resp.volume.clone());
+            }
             (
                 resp.entries_imported,
                 resp.uncompressed_bytes,
@@ -891,7 +1104,7 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                 opts.symlink_policy = SymlinkPolicy::RootedAbsolute;
             }
             let raw = read_file_capped(tar_path, MAX_RAW_ARCHIVE_READ_BYTES)?;
-            let rep = import_tar_to_directory_with_symlink(
+            let rep = import_tar_to_directory_with_ops(
                 &raw,
                 Path::new(&target),
                 &opts,
@@ -911,6 +1124,48 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                         Err(Errno::EOPNOTSUPP)
                     }
                 },
+                // H10 (#134): Preserve POSIX permission bits (including `+x` on `/usr/bin/init`)
+                // on `wasm32-wasip1` via `os_posix::chmod` instead of silently dropping them.
+                |path, mode| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(
+                            path,
+                            std::fs::Permissions::from_mode(u32::from(mode)),
+                        )
+                        .map_err(|_| Errno::EIO)
+                    }
+                    #[cfg(target_os = "wasi")]
+                    {
+                        os_posix::chmod(path, u32::from(mode))
+                            .map_err(|e| os_posix::errno_of(&e).unwrap_or(Errno::EIO))
+                    }
+                    #[cfg(not(any(unix, target_os = "wasi")))]
+                    {
+                        let _ = (path, mode);
+                        Err(Errno::EOPNOTSUPP)
+                    }
+                },
+                |path, _meta| {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::MetadataExt;
+                        let _ = path;
+                        Ok(_meta.mode() & 0o7777)
+                    }
+                    #[cfg(target_os = "wasi")]
+                    {
+                        os_posix::stat(path, false)
+                            .map(|st| u32::from(st.mode) & 0o7777)
+                            .map_err(|e| os_posix::errno_of(&e).unwrap_or(Errno::EIO))
+                    }
+                    #[cfg(not(any(unix, target_os = "wasi")))]
+                    {
+                        let _ = path;
+                        Ok(if _meta.is_dir() { 0o755 } else { 0o644 })
+                    }
+                },
             )
             .map_err(|errno| format!("archive safety/import error ({errno:?})"))?;
             (
@@ -922,6 +1177,28 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
                 None,
             )
         };
+
+    // H9 (#134): If registering from a `/dev/...` cowfs device, upload COWP packs (when
+    // `--oci-ref` is supplied) or verify the remote backing cowfs volume exists before signing
+    // and registering metadata.
+    let mut push_resp: Option<CowfsOciPushResp> = None;
+    if is_cowfs_dev && meta.register {
+        let scope = meta
+            .scope
+            .ok_or("missing required --scope <official_public|private|org>")?;
+        if let Some(ref raw_ref) = meta.oci_ref.clone() {
+            let pushed = push_cowfs_packs_oci(&target, raw_ref, snapshot.clone(), scope)?;
+            if pushed.manifest_digest.starts_with("sha256:") {
+                meta.oci_ref = Some(format!("{}@{}", pushed.repo, pushed.manifest_digest));
+            }
+            push_resp = Some(pushed);
+        } else if let Some(ref vol_id) = meta.volume_id.clone() {
+            let tenant = verify_remote_backing_volume_exists(vol_id, meta.tenant.as_deref())?;
+            if meta.tenant.is_none() {
+                meta.tenant = Some(tenant);
+            }
+        }
+    }
 
     let (manifest_json, dual_sig, registered) = if wants_manifest {
         let (mj, ds, reg) =
@@ -935,11 +1212,13 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
         let out = json!({
             "target": target,
             "volume": volume_out,
+            "digest_kind": if is_cowfs_dev { "cowtree_head_sha384" } else { "directory_tree_sha384" },
             "entries_imported": entries_imported,
             "inodes_created": inodes_created,
             "uncompressed_bytes": uncompressed_bytes,
             "diff_id": diff_id,
             "root_digest_sha384": root_sha384,
+            "push": push_resp,
             "manifest_json": manifest_json,
             "dual_signature": dual_sig,
             "registered": registered,
@@ -969,12 +1248,15 @@ fn cmd_import_tar(args: &[String], as_json: bool) -> Result<String, String> {
 
 fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
     let Some(source) = args.first() else {
-        return Err("usage: importctl push-snapshot <SNAPSHOT_OR_DIR> --kind <K> --scope <S> --slug <SLUG> --version <VER> [OPTIONS]".into());
+        return Err("usage: importctl push-snapshot <COWFS_DEV[@SNAP]|COWPACK_FILE> --kind <K> --scope <S> --slug <SLUG> --version <VER> [OPTIONS]".into());
     };
     if source.starts_with('-') {
-        return Err(format!("expected snapshot or directory before flag '{source}'"));
+        return Err(format!("expected cowfs device or .cowpack archive before flag '{source}'"));
     }
     let mut root_sha384: Option<String> = None;
+    let mut device: Option<String> = None;
+    let mut snapshot: Option<String> = None;
+    let mut archive = false;
     let mut meta = PublishMetaArgs::default();
     let mut i = 1;
     while i < args.len() {
@@ -991,33 +1273,115 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
                 }
                 root_sha384 = Some(raw.clone());
             }
+            "--device" => {
+                i += 1;
+                device = Some(args.get(i).ok_or("missing value for --device")?.clone());
+            }
+            "--snapshot" => {
+                i += 1;
+                snapshot = Some(args.get(i).ok_or("missing value for --snapshot")?.clone());
+            }
+            "--archive" => archive = true,
             other => return Err(format!("unknown option '{other}'")),
         }
         i += 1;
     }
 
-    let mut size_bytes: Option<u64> = None;
-    let resolved_root = match root_sha384 {
-        Some(r) => r,
-        None => {
-            let p = Path::new(source);
-            if p.is_dir() {
-                let (digest, _entries, bytes) = compute_directory_tree_sha384(p)
-                    .map_err(|e| format!("cannot hash directory '{source}': {e:?}"))?;
-                size_bytes = Some(bytes);
-                digest
-            } else {
-                return Err(
-                    "missing required --root-sha384 <96-hex> (or pass an existing directory path)"
-                        .into(),
-                );
-            }
+    // H9 (#134): Never substitute a plain directory hash (`compute_directory_tree_sha384`) or
+    // unchecked `--root-sha384` for an authentic `os-cowfs` cowtree Merkle root head, and never
+    // register catalog metadata without uploading `COWP` packs or verifying a committed backing
+    // remote `cowfs` volume!
+    if Path::new(source).is_dir() {
+        return Err(format!(
+            "cannot push plain host directory '{source}': directory tree hashes are NOT os-cowfs cowtree Merkle roots; import into a /dev/... cowfs volume first (e.g. `importctl import-tar <tar> --target /dev/vdN --snapshot <snap>`)"
+        ));
+    }
+
+    let (target_path, is_cowfs_dev, is_archive) = if let Some(ref dev) = device {
+        if !dev.starts_with("/dev/") {
+            return Err(format!("--device '{dev}' must be a /dev/... cowfs device"));
         }
+        if let Some((vol_part, snap_part)) = source.split_once('@') {
+            if snapshot.is_none() && !snap_part.is_empty() {
+                snapshot = Some(snap_part.to_owned());
+            }
+            if meta.volume_id.is_none() && !vol_part.is_empty() && !vol_part.contains('/') {
+                meta.volume_id = Some(vol_part.to_owned());
+            }
+        } else if meta.volume_id.is_none() && !source.contains('/') {
+            meta.volume_id = Some(source.clone());
+        }
+        (dev.clone(), true, false)
+    } else if source.starts_with("/dev/") {
+        if let Some((dev_part, snap_part)) = source.split_once('@') {
+            if snapshot.is_none() && !snap_part.is_empty() {
+                snapshot = Some(snap_part.to_owned());
+            }
+            (dev_part.to_owned(), true, false)
+        } else {
+            (source.clone(), true, false)
+        }
+    } else if archive || source.ends_with(".cowpack") {
+        if meta.register {
+            return Err(
+                "cannot --register directly from a local .cowpack file without uploading COWP packs via a /dev/... cowfs device"
+                    .into(),
+            );
+        }
+        (source.clone(), false, true)
+    } else {
+        return Err(format!(
+            "push-snapshot requires an attached /dev/... cowfs device (or --device /dev/vdN, or a .cowpack archive) to verify the authentic cowtree Merkle root and upload COWP packs; refusing unchecked metadata-only publish for '{source}'"
+        ));
     };
-    if meta.volume_id.is_none() && !Path::new(source).is_dir() {
-        let vol = source.split('@').next().unwrap_or(source);
-        if !vol.is_empty() && !vol.contains('/') {
-            meta.volume_id = Some(vol.to_owned());
+
+    let fsck = fsck_cowfs_snapshot(
+        &target_path,
+        meta.volume_id.clone(),
+        snapshot.clone(),
+        is_archive,
+    )?;
+    if let Some(ref supplied) = root_sha384
+        && !ct_eq_str(supplied, &fsck.root)
+    {
+        return Err(format!(
+            "--root-sha384 ({supplied}) disagrees with verified cowfs Merkle root ({})",
+            fsck.root
+        ));
+    }
+    if let Some(ref existing_vol) = meta.volume_id {
+        if existing_vol != &fsck.volume {
+            return Err(format!(
+                "--volume-id '{existing_vol}' disagrees with verified cowfs volume '{}'",
+                fsck.volume
+            ));
+        }
+    } else if !fsck.volume.is_empty() {
+        meta.volume_id = Some(fsck.volume.clone());
+    }
+    let resolved_root = fsck.root.clone();
+
+    let scope = meta
+        .scope
+        .ok_or("missing required --scope <official_public|private|org>")?;
+    let mut size_bytes: Option<u64> = None;
+    let mut push_resp: Option<CowfsOciPushResp> = None;
+    if is_cowfs_dev {
+        if let Some(raw_ref) = meta.oci_ref.clone() {
+            let pushed = push_cowfs_packs_oci(&target_path, &raw_ref, snapshot.clone(), scope)?;
+            size_bytes = Some(pushed.bytes_pushed);
+            if pushed.manifest_digest.starts_with("sha256:") {
+                meta.oci_ref = Some(format!("{}@{}", pushed.repo, pushed.manifest_digest));
+            }
+            push_resp = Some(pushed);
+        } else if meta.register {
+            let vol_id = meta.volume_id.clone().ok_or(
+                "--register without --oci-ref requires a verified remote cowfs --volume-id",
+            )?;
+            let tenant = verify_remote_backing_volume_exists(&vol_id, meta.tenant.as_deref())?;
+            if meta.tenant.is_none() {
+                meta.tenant = Some(tenant);
+            }
         }
     }
 
@@ -1027,7 +1391,12 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
     if as_json {
         let out = json!({
             "source": source,
+            "volume": fsck.volume,
+            "epoch": fsck.epoch,
+            "packs_verified": fsck.packs_verified,
+            "digest_kind": "cowtree_head_sha384",
             "root_digest_sha384": resolved_root,
+            "push": push_resp,
             "manifest_json": manifest_json,
             "dual_signature": dual_sig,
             "registered": registered,
@@ -1037,7 +1406,16 @@ fn cmd_push_snapshot(args: &[String], as_json: bool) -> Result<String, String> {
             serde_json::to_string_pretty(&out).unwrap_or_else(|_| "{}".into())
         ))
     } else {
-        let mut msg = format!("prepared snapshot manifest for {source} (root={resolved_root})\n");
+        let mut msg = format!(
+            "verified cowfs snapshot for {source} (volume={}, root={resolved_root}, packs_verified={})\n",
+            fsck.volume, fsck.packs_verified
+        );
+        if let Some(ref pushed) = push_resp {
+            msg.push_str(&format!(
+                "uploaded {} COWP packs ({} bytes) -> {}@{}\n",
+                pushed.packs_pushed, pushed.bytes_pushed, pushed.repo, pushed.manifest_digest
+            ));
+        }
         if let Some(ref sig) = dual_sig {
             msg.push_str(&format!(
                 "dual-signed os.catalog.ddi.v4 (mldsa={} slh={})\n",
@@ -1064,6 +1442,7 @@ fn cmd_verify_manifest(args: &[String], as_json: bool) -> Result<String, String>
     let mut pin_path: Option<String> = None;
     let mut delegation_path: Option<String> = None;
     let mut trust_sha384: Option<String> = None;
+    let mut scope_org: Option<String> = None;
     let mut now: Option<u64> = None;
 
     let mut i = 1;
@@ -1085,6 +1464,10 @@ fn cmd_verify_manifest(args: &[String], as_json: bool) -> Result<String, String>
             "--trust-sha384" => {
                 i += 1;
                 trust_sha384 = Some(args.get(i).ok_or("missing value for --trust-sha384")?.clone());
+            }
+            "--scope-org" => {
+                i += 1;
+                scope_org = Some(args.get(i).ok_or("missing value for --scope-org")?.clone());
             }
             "--now" => {
                 i += 1;
@@ -1134,7 +1517,14 @@ fn cmd_verify_manifest(args: &[String], as_json: bool) -> Result<String, String>
             return Err("--trust-sha384 applies only to official_public os.trust verification".into());
         }
         let pins = parse_pins_json(&pin_bytes)?;
-        verify_manifest_against_pins(&manifest_bytes, &dual_sig, &pins, None)?
+        let exp_scope = scope_org.as_deref().map(normalize_org_id);
+        verify_manifest_against_pins(
+            &manifest_bytes,
+            &dual_sig,
+            &pins,
+            Some(manifest.publisher.as_str()),
+            exp_scope.as_deref(),
+        )?
     };
 
     if as_json {
@@ -1204,7 +1594,7 @@ fn build_dual_sig_from_catalog_item(
 fn check_catalog_item_matches_manifest(
     item: &Value,
     manifest: &CatalogDdiManifestV4,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let check_str = |field: &str, expected: &str| -> Result<(), String> {
         let actual = item
             .get(field)
@@ -1217,6 +1607,32 @@ fn check_catalog_item_matches_manifest(
         }
         Ok(())
     };
+    let check_opt_str = |field: &str, expected: Option<&str>| -> Result<(), String> {
+        let actual = match item.get(field) {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(format!(
+                    "catalog item '{field}' must be a string or null"
+                ));
+            }
+        };
+        if actual != expected {
+            return Err(format!(
+                "catalog item '{field}' ({actual:?}) disagrees with signed manifest ({expected:?})"
+            ));
+        }
+        Ok(())
+    };
+    let canonical_id = canonical_catalog_id_for_manifest(manifest)?;
+    check_str("id", &canonical_id)?;
+    check_str("publisher", &manifest.publisher)?;
+    let expected_pub_org_id = if manifest.scope == CatalogScope::OfficialPublic {
+        OFFICIAL_PUBLISHER_ORG_ID
+    } else {
+        manifest.publisher.as_str()
+    };
+    check_str("publisher_org_id", expected_pub_org_id)?;
     check_str("scope", manifest.scope.as_str())?;
     check_str("kind", manifest.kind.as_str())?;
     check_str("slug", &manifest.slug)?;
@@ -1238,14 +1654,18 @@ fn check_catalog_item_matches_manifest(
     } else {
         ENCRYPTION_MODE_ENCRYPTED
     };
-    if let Some(enc) = item.get("encryption_mode").and_then(Value::as_str)
-        && enc != expected_enc
+    if let Some(ref m_enc) = manifest.encryption_mode
+        && m_enc != expected_enc
     {
         return Err(format!(
-            "catalog item encryption_mode '{enc}' violates scope policy (expected '{expected_enc}')"
+            "signed manifest encryption_mode '{m_enc}' violates scope policy (expected '{expected_enc}')"
         ));
     }
-    Ok(())
+    check_str("encryption_mode", expected_enc)?;
+    check_opt_str("tenant", manifest.tenant.as_deref())?;
+    check_opt_str("volume_id", manifest.volume_id.as_deref())?;
+    check_opt_str("oci_ref", manifest.oci_ref.as_deref())?;
+    Ok(canonical_id)
 }
 
 fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
@@ -1350,7 +1770,20 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
         .ok_or("catalog item missing manifest_json")?;
     let manifest = CatalogDdiManifestV4::parse(manifest_json.as_bytes())
         .map_err(|e| format!("invalid signed manifest_json: {e}"))?;
-    check_catalog_item_matches_manifest(&item, &manifest)?;
+    let canonical_id = check_catalog_item_matches_manifest(&item, &manifest)?;
+    if id_or_ref.starts_with("ddi:") {
+        if canonical_id != *id_or_ref {
+            return Err(format!(
+                "requested catalog id '{id_or_ref}' disagrees with verified canonical manifest id '{canonical_id}'"
+            ));
+        }
+    } else if manifest.oci_ref.as_deref() != Some(id_or_ref.as_str()) && canonical_id != *id_or_ref
+    {
+        return Err(format!(
+            "requested oci_ref '{id_or_ref}' disagrees with signed manifest oci_ref ({:?})",
+            manifest.oci_ref
+        ));
+    }
 
     // Independently verify BOTH ML-DSA-87 and SLH-DSA-SHA2-256s signatures against pinned trust
     // (NEVER trusting raw pubkeys embedded in catalog metadata!).
@@ -1372,6 +1805,14 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
                 "official_public entry missing delegation_json (pass --delegation <file>)".into(),
             );
         };
+        if let Some(outer_del_id) = item.get("delegation_id").and_then(Value::as_str)
+            && outer_del_id != delegation.delegation.delegation_id
+        {
+            return Err(format!(
+                "catalog item delegation_id '{outer_del_id}' disagrees with signed delegation '{}'",
+                delegation.delegation.delegation_id
+            ));
+        }
         let dual_sig = build_dual_sig_from_catalog_item(
             &item,
             &delegation.delegation.dsa_kid_hex,
@@ -1399,17 +1840,37 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
             let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
             parse_pins_json(&bytes)?
         };
-        let subject_org_id = item["publisher_org_id"].as_str();
+        let exp_scope = scope_org.as_deref().map(normalize_org_id);
         let mut last_err: Option<String> = None;
         let mut verified_pair: Option<(String, String)> = None;
         for pin in &pins {
             if pin.publisher_key_id != manifest.publisher_key_id {
                 continue;
             }
-            if let (Some(exp_org), Some(pin_org)) = (subject_org_id, pin.subject_org_id.as_deref())
-                && pin_org != exp_org
+            if let (Some(es), Some(ps)) = (exp_scope.as_deref(), pin.scope_org_id.as_deref())
+                && ps != es
             {
                 continue;
+            }
+            // H7 (#134): Strictly bind `pin.subject_org_id` to signed `manifest.publisher`
+            // (which `check_catalog_item_matches_manifest` already proved matches outer row
+            // `publisher` and `publisher_org_id`).
+            match pin.subject_org_id.as_deref() {
+                Some(pin_org) if pin_org == manifest.publisher => {}
+                Some(pin_org) => {
+                    last_err = Some(format!(
+                        "independent publisher pin '{}' is bound to subject_org_id '{pin_org}', not signed manifest.publisher '{}'",
+                        pin.publisher_key_id, manifest.publisher
+                    ));
+                    continue;
+                }
+                None => {
+                    last_err = Some(format!(
+                        "independent publisher pin '{}' is missing required subject_org_id binding",
+                        pin.publisher_key_id
+                    ));
+                    continue;
+                }
             }
             if pin_is_revoked(pin) {
                 last_err = Some(format!(
@@ -1452,14 +1913,14 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
         verified_pair.ok_or_else(|| {
             last_err.unwrap_or_else(|| {
                 format!(
-                    "no active independent publisher pin matched publisher_key_id '{}' (refusing to trust catalog metadata)",
-                    manifest.publisher_key_id
+                    "no active independent publisher pin matched publisher '{}' / publisher_key_id '{}' (refusing to trust catalog metadata)",
+                    manifest.publisher, manifest.publisher_key_id
                 )
             })
         })?
     };
 
-    let catalog_id = item["id"].as_str().unwrap_or(id_or_ref);
+    let catalog_id = canonical_id.as_str();
     let claimed = match (claim_org, claim_ns, claim_slug) {
         (Some(org), Some(ns), Some(slug)) => {
             validate_segment(&org)?;
@@ -1490,14 +1951,24 @@ fn cmd_pull_oci(args: &[String], as_json: bool) -> Result<String, String> {
         let out = json!({
             "verified": true,
             "catalog_id": catalog_id,
+            "publisher": manifest.publisher,
             "scope": manifest.scope.as_str(),
             "kind": manifest.kind.as_str(),
             "slug": manifest.slug,
             "version": manifest.version,
+            "publisher_key_id": manifest.publisher_key_id,
+            "key_epoch": manifest.key_epoch,
             "root_digest_sha384": manifest.root_digest_sha384,
+            "encryption_mode": if manifest.scope == CatalogScope::OfficialPublic {
+                ENCRYPTION_MODE_PUBLIC_UNENCRYPTED
+            } else {
+                ENCRYPTION_MODE_ENCRYPTED
+            },
+            "tenant": manifest.tenant,
+            "volume_id": manifest.volume_id,
+            "oci_ref": manifest.oci_ref,
             "mldsa_kid_hex": dsa_kid,
             "slh_kid_hex": slh_kid,
-            "item": item,
             "claim": claimed,
         });
         Ok(format!(
@@ -1645,9 +2116,11 @@ mod tests {
     use std::cell::RefCell;
 
     type MockFn = Box<dyn FnMut(&str, &str, Option<Value>) -> Result<CloudApiIoctlResp, String>>;
+    type MockBatchFn = Box<dyn FnMut(&Call) -> Result<Value, abi::Error>>;
 
     thread_local! {
         static MOCK: RefCell<Option<MockFn>> = RefCell::new(None);
+        static MOCK_BATCH: RefCell<Option<MockBatchFn>> = RefCell::new(None);
     }
 
     pub(super) fn mock_cloud_api(
@@ -1656,6 +2129,20 @@ mod tests {
         body: Option<Value>,
     ) -> Option<Result<CloudApiIoctlResp, String>> {
         MOCK.with(|cell| cell.borrow_mut().as_mut().map(|f| f(method, path, body)))
+    }
+
+    pub(super) fn mock_batch_call(call: &Call) -> Option<Result<Value, abi::Error>> {
+        MOCK_BATCH.with(|cell| cell.borrow_mut().as_mut().map(|f| f(call)))
+    }
+
+    fn with_mock_batch<T>(
+        f: impl FnMut(&Call) -> Result<Value, abi::Error> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        MOCK_BATCH.with(|c| *c.borrow_mut() = Some(Box::new(f)));
+        let res = body();
+        MOCK_BATCH.with(|c| *c.borrow_mut() = None);
+        res
     }
 
     fn with_mock<T>(
@@ -1845,6 +2332,7 @@ mod tests {
                     body: json!({
                         "item": {
                             "id": "ddi:acme:my-rootfs:1.0.0",
+                            "publisher": "org:acme",
                             "scope": "org",
                             "kind": "rootfs",
                             "slug": "my-rootfs",
@@ -1854,6 +2342,9 @@ mod tests {
                             "key_epoch": 2,
                             "root_digest_sha384": root_hex,
                             "encryption_mode": "encrypted",
+                            "tenant": null,
+                            "volume_id": null,
+                            "oci_ref": null,
                             "manifest_json": manifest_json,
                             "mldsa_sig_b64": mldsa_b64,
                             "slh_sig_b64": slh_b64,
@@ -1891,6 +2382,307 @@ mod tests {
         )
         .unwrap_err();
         assert!(eacces_err.contains("sudo"), "{eacces_err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h7_rejects_publisher_pin_and_outer_catalog_row_mismatches() {
+        let bundle =
+            PublisherKeyBundle::from_bytes(&[0x6bu8; PUBLISHER_BUNDLE_PLAINTEXT_LEN]).unwrap();
+        let pks = bundle.public_keys();
+        let root_hex = "ab".repeat(48);
+        let manifest = CatalogDdiManifestV4 {
+            schema_version: CATALOG_DDI_VERSION,
+            publisher: "org:acme".into(),
+            scope: CatalogScope::Org,
+            kind: DdiKind::Rootfs,
+            slug: "app".into(),
+            version: "1.2.3".into(),
+            publisher_key_id: "pk-acme-1".into(),
+            key_epoch: 3,
+            root_digest_sha384: root_hex.clone(),
+            encryption_mode: Some(ENCRYPTION_MODE_ENCRYPTED.into()),
+            oci_ref: Some(format!("acme/app@sha256:{}", "cd".repeat(32))),
+            volume_id: Some("sr_acme_default_app".into()),
+            tenant: Some("org-acme".into()),
+            description: None,
+            architecture: Some("wasm32".into()),
+            size_bytes: Some(128),
+            created_at: Some(1_700_000_000),
+        };
+        let manifest_json = serde_json::to_string(&manifest).unwrap();
+        let dual_sig = sign_catalog_manifest_dual(&manifest_json, &bundle).unwrap();
+
+        let mk_pin = |subject: Option<&str>, scope: Option<&str>| PublisherPinEntry {
+            publisher_key_id: "pk-acme-1".into(),
+            scope_org_id: scope.map(str::to_owned),
+            subject_org_id: subject.map(str::to_owned),
+            ml_dsa_87_pk_b64: URL_SAFE_NO_PAD.encode(&pks.ml_dsa_87_pk),
+            dsa_kid_hex: Some(pks.dsa_kid_hex.clone()),
+            slh_dsa_sha2_256s_pk_b64: URL_SAFE_NO_PAD.encode(&pks.slh_dsa_sha2_256s_pk),
+            slh_kid_hex: Some(pks.slh_kid_hex.clone()),
+            revoked_at: None,
+        };
+
+        // Matching pin passes.
+        assert!(
+            verify_manifest_against_pins(
+                manifest_json.as_bytes(),
+                &dual_sig,
+                &[mk_pin(Some("org:acme"), Some("org:acme"))],
+                Some("org:acme"),
+                Some("org:acme"),
+            )
+            .is_ok()
+        );
+        // Missing `subject_org_id` on pin MUST fail even with valid dual signature!
+        assert!(
+            verify_manifest_against_pins(
+                manifest_json.as_bytes(),
+                &dual_sig,
+                &[mk_pin(None, Some("org:acme"))],
+                Some("org:acme"),
+                Some("org:acme"),
+            )
+            .is_err()
+        );
+        // Pin bound to a different `subject_org_id` (`org:evil`) MUST fail even with valid dual sig!
+        assert!(
+            verify_manifest_against_pins(
+                manifest_json.as_bytes(),
+                &dual_sig,
+                &[mk_pin(Some("org:evil"), Some("org:acme"))],
+                Some("org:acme"),
+                Some("org:acme"),
+            )
+            .is_err()
+        );
+        // Cross-scope pin (`scope_org_id = org:other`) MUST NOT satisfy `--scope-org acme`.
+        assert!(
+            verify_manifest_against_pins(
+                manifest_json.as_bytes(),
+                &dual_sig,
+                &[mk_pin(Some("org:acme"), Some("org:other"))],
+                Some("org:acme"),
+                Some("org:acme"),
+            )
+            .is_err()
+        );
+
+        let valid_row = json!({
+            "id": "ddi:acme:app:1.2.3",
+            "publisher": "org:acme",
+            "publisher_org_id": "org:acme",
+            "scope": "org",
+            "kind": "rootfs",
+            "slug": "app",
+            "version": "1.2.3",
+            "publisher_key_id": "pk-acme-1",
+            "key_epoch": 3,
+            "root_digest_sha384": root_hex,
+            "encryption_mode": "encrypted",
+            "tenant": "org-acme",
+            "volume_id": "sr_acme_default_app",
+            "oci_ref": format!("acme/app@sha256:{}", "cd".repeat(32)),
+        });
+        assert_eq!(
+            check_catalog_item_matches_manifest(&valid_row, &manifest).unwrap(),
+            "ddi:acme:app:1.2.3"
+        );
+
+        // Mutating ANY single outer catalog row field MUST fail parity verification!
+        for (field, spoof) in [
+            ("id", json!("ddi:evil:app:1.2.3")),
+            ("publisher", json!("org:evil")),
+            ("publisher_org_id", json!("org:evil")),
+            ("scope", json!("private")),
+            ("kind", json!("sysext")),
+            ("slug", json!("other")),
+            ("version", json!("9.9.9")),
+            ("publisher_key_id", json!("pk-other")),
+            ("key_epoch", json!(4)),
+            ("root_digest_sha384", json!("ff".repeat(48))),
+            ("encryption_mode", json!("public_unencrypted")),
+            ("tenant", json!("org-evil")),
+            ("tenant", Value::Null),
+            ("volume_id", json!("sr_evil_default_app")),
+            ("volume_id", Value::Null),
+            ("oci_ref", json!("evil/app:latest")),
+            ("oci_ref", Value::Null),
+        ] {
+            let mut tampered = valid_row.clone();
+            tampered[field] = spoof;
+            assert!(
+                check_catalog_item_matches_manifest(&tampered, &manifest).is_err(),
+                "expected mismatch error when tampering outer field '{field}'"
+            );
+        }
+    }
+
+    #[test]
+    fn h9_push_snapshot_rejects_plain_dir_and_uploads_verified_cowp_packs() {
+        let base = std::env::temp_dir().join(format!("os-importctl-h9-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let bundle =
+            PublisherKeyBundle::from_bytes(&[0x7cu8; PUBLISHER_BUNDLE_PLAINTEXT_LEN]).unwrap();
+        let key_path = base.join("pub.key.json");
+        fs::write(
+            &key_path,
+            serde_json::to_vec(&json!({
+                "publisher_key_id": "pk-acme-h9",
+                "key_epoch": 1,
+                "offline_bundle_b64": URL_SAFE_NO_PAD.encode(bundle.to_bytes().as_slice()),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. Plain host directory is REJECTED (never hashed as a cowtree Merkle root).
+        let (dir_err, _) = run_inner(&sv(&[
+            "push-snapshot",
+            base.to_str().unwrap(),
+            "--kind",
+            "rootfs",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--slug",
+            "app",
+            "--version",
+            "1.0.0",
+        ]))
+        .unwrap_err();
+        assert!(dir_err.contains("cowtree"), "{dir_err}");
+
+        // 2. Unchecked `--root-sha384` without a `/dev/...` device is REJECTED.
+        let fake_root = "de".repeat(48);
+        let (raw_err, _) = run_inner(&sv(&[
+            "push-snapshot",
+            "sr_acme_default_app",
+            "--root-sha384",
+            &fake_root,
+            "--kind",
+            "rootfs",
+            "--scope",
+            "org",
+            "--org",
+            "acme",
+            "--slug",
+            "app",
+            "--version",
+            "1.0.0",
+            "--sign-key",
+            key_path.to_str().unwrap(),
+            "--register",
+        ]))
+        .unwrap_err();
+        assert!(raw_err.contains("/dev/"), "{raw_err}");
+
+        // 3. `/dev/vd1@v1` verifies real cowtree Merkle root via `COWFS_IOC_FSCK`, uploads COWP
+        //    packs via `COWFS_IOC_OCI_PUSH` with `allow_public_unencrypted = false` (org ZK),
+        //    pins `oci_ref` to `repo@sha256:...`, and registers the verified manifest!
+        let real_root = "42".repeat(48);
+        let sha256_dig = format!("sha256:{}", "99".repeat(32));
+        let real_root_c = real_root.clone();
+        let sha256_c = sha256_dig.clone();
+        let pushed_out = with_mock_batch(
+            move |call| match call {
+                Call::Open { path, .. } => {
+                    assert_eq!(path, "/dev/vd1");
+                    Ok(json!({ "fd": 7 }))
+                }
+                Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_FSCK => {
+                    let req: CowfsFsckReq = serde_json::from_value(arg.clone()).unwrap();
+                    assert_eq!(req.snapshot.as_deref(), Some("v1"));
+                    assert!(!req.archive);
+                    Ok(serde_json::to_value(CowfsFsckResp {
+                        ok: true,
+                        volume: "sr_acme_default_app".into(),
+                        format_version: 2,
+                        epoch: 4,
+                        root: real_root_c.clone(),
+                        subvols_checked: 1,
+                        nodes_verified: 10,
+                        extents_verified: 3,
+                        packs_verified: 2,
+                        orphan_inodes: 0,
+                        errors: Vec::new(),
+                    })
+                    .unwrap())
+                }
+                Call::Ioctl { request, arg, .. } if *request == cowfs_ioctl::COWFS_IOC_OCI_PUSH => {
+                    let req: CowfsOciPushReq = serde_json::from_value(arg.clone()).unwrap();
+                    assert_eq!(req.reference, "acme/app:1.0.0");
+                    assert_eq!(req.snapshot.as_deref(), Some("v1"));
+                    assert!(!req.tar);
+                    assert!(
+                        !req.allow_public_unencrypted,
+                        "org scope must keep COWP packs ZK-encrypted"
+                    );
+                    Ok(serde_json::to_value(CowfsOciPushResp {
+                        repo: "acme/app".into(),
+                        reference: "1.0.0".into(),
+                        manifest_digest: sha256_c.clone(),
+                        media_type: "application/vnd.os.cowfs.snapshot.v1+json".into(),
+                        shards: 1,
+                        packs_pushed: 2,
+                        bytes_pushed: 8192,
+                    })
+                    .unwrap())
+                }
+                Call::Close { .. } => Ok(json!({})),
+                other => Err(abi::Error::because(Errno::EINVAL, format!("{other:?}"))),
+            },
+            || {
+                with_mock(
+                    move |method, path, body| {
+                        assert_eq!(method, "POST");
+                        assert_eq!(path, "/api/cloud/catalog");
+                        let b = body.unwrap();
+                        assert_eq!(b["publisher"], "org:acme");
+                        assert_eq!(b["root_digest_sha384"], real_root);
+                        assert_eq!(b["volume_id"], "sr_acme_default_app");
+                        assert_eq!(b["oci_ref"], format!("acme/app@{sha256_dig}"));
+                        assert_eq!(b["encryption_mode"], "encrypted");
+                        Ok(CloudApiIoctlResp {
+                            status: 201,
+                            body: json!({ "item": { "id": "ddi:acme:app:1.0.0" } }),
+                        })
+                    },
+                    || {
+                        run_inner(&sv(&[
+                            "push-snapshot",
+                            "/dev/vd1@v1",
+                            "--kind",
+                            "rootfs",
+                            "--scope",
+                            "org",
+                            "--org",
+                            "acme",
+                            "--slug",
+                            "app",
+                            "--version",
+                            "1.0.0",
+                            "--oci-ref",
+                            "acme/app:1.0.0",
+                            "--sign-key",
+                            key_path.to_str().unwrap(),
+                            "--register",
+                            "--json",
+                        ]))
+                    },
+                )
+            },
+        )
+        .unwrap();
+        let pv: Value = serde_json::from_str(&pushed_out).unwrap();
+        assert_eq!(pv["digest_kind"], "cowtree_head_sha384");
+        assert_eq!(pv["push"]["packs_pushed"], 2);
+        assert_eq!(pv["registered"]["item"]["id"], "ddi:acme:app:1.0.0");
 
         let _ = fs::remove_dir_all(&base);
     }

@@ -1847,6 +1847,24 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
+        if !esp_state.selected.source.is_local() {
+            drop(esp_dirty_guard);
+            let _ = esp.fs.close_clean().await;
+            return Ok(self
+                .enter_recovery(
+                    RecoveryReason::IoError {
+                        errno: "EINVAL".to_string(),
+                        detail: format!(
+                            "refusing non-local BLS entry source {:?} against local ESP",
+                            esp_state.selected.source
+                        ),
+                    },
+                    profile_vol_hint,
+                    Vec::new(),
+                    "Cannot boot a non-local BLS entry against the local ESP.".to_string(),
+                )
+                .await);
+        }
         let kernel_res = crate::linux_boot::verify_esp_boot_kernel(
             &esp.fs,
             &esp_state.selected,
@@ -1881,7 +1899,11 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                     .await);
             }
         };
-        let mut effective_cmdline = esp_state.selected.full_proc_cmdline();
+        let mut effective_cmdline = crate::linux_boot::effective_cmdline_with_kernel(
+            &esp_state.selected,
+            Some(&kernel_desc),
+            None,
+        );
         let mut parsed_bls_target =
             match abi::boot::parse_root_target_from_cmdline(&effective_cmdline) {
                 Ok(t) => t,
@@ -1905,7 +1927,8 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
         // selected the default local entry (`os-local.conf` with `root=cowfs:UUID=...`), while
         // still honoring any explicit non-default or oneshot BLS entry on the ESP!
         let mut explicit_snapshot: Option<(String, String)> = None;
-        if !esp_state.oneshot_used
+        if !crate::linux_boot::kernel_locks_uki_cmdline(&kernel_desc)
+            && !esp_state.oneshot_used
             && esp_state.selected.id == abi::boot::BOOT_DEFAULT_ENTRY_ID
             && matches!(parsed_bls_target, abi::boot::RootTarget::CowfsLocal { .. })
         {

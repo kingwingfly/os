@@ -290,10 +290,14 @@ fn verify_bundle_core_at(
     images: &[(Vec<u8>, Vec<u8>)],
     now: u64,
 ) -> std::result::Result<serde_json::Value, image::Error> {
+    let _ = now;
     let trust = Trust::parse(trust_bytes)?;
     let release_id = image::digest(release_bytes);
+    // H1 defense-in-depth: `os.release.v4` and `os.image.v4` must verify strictly against active
+    // non-revoked `(release_keys, release_slh_keys)` — never embedded `official_public` catalog
+    // delegations (`os.catalog.ddi.v4` only).
     let (signer, signer_slh) =
-        trust.verify_dual_at(SIGNING_DOMAIN_RELEASE_V4, release_bytes, release_sig, now)?;
+        trust.verify_dual(SIGNING_DOMAIN_RELEASE_V4, release_bytes, release_sig)?;
     let release = Release::parse(release_bytes)?;
     trust.check_release_seq(&release)?;
     let effective_seq = release.effective_release_seq()?;
@@ -308,7 +312,7 @@ fn verify_bundle_core_at(
         if image::digest(img_bytes) != *expected_id {
             return Err(image::Error("image manifest digest mismatch".into()));
         }
-        trust.verify_dual_at(SIGNING_DOMAIN_IMAGE_V4, img_bytes, img_sig, now)?;
+        trust.verify_dual(SIGNING_DOMAIN_IMAGE_V4, img_bytes, img_sig)?;
         let img = Image::parse(img_bytes)?;
         let expected_kind = match idx {
             0 => Kind::Boot,
