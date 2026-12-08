@@ -510,14 +510,20 @@ pub(crate) fn is_digest_oci_claim(sr: &SysrootRecord) -> bool {
 /// and `require_iam(..., true)`) NEVER admit a `volume_id = None` digest claim solely via
 /// `registry_pull` when `scope.volume_ids` is non-empty!
 pub(crate) fn scope_matches_sysroot_read(scope: &RemoteScope, sr: &SysrootRecord) -> bool {
-    scope_matches_sysroot_inner(scope, sr, false)
+    scope_matches_sysroot_inner(scope, sr, false, false)
 }
 
+#[cfg(test)]
 pub(crate) fn scope_matches_sysroot_write(scope: &RemoteScope, sr: &SysrootRecord) -> bool {
-    scope_matches_sysroot_inner(scope, sr, true)
+    scope_matches_sysroot_inner(scope, sr, true, false)
 }
 
-fn scope_matches_sysroot_inner(scope: &RemoteScope, sr: &SysrootRecord, write: bool) -> bool {
+fn scope_matches_sysroot_inner(
+    scope: &RemoteScope,
+    sr: &SysrootRecord,
+    write: bool,
+    volume_pin_restricted: bool,
+) -> bool {
     let oci_pull_ok = !write
         && sr.volume_id.is_none()
         && scope.registry_pull
@@ -528,9 +534,13 @@ fn scope_matches_sysroot_inner(scope: &RemoteScope, sr: &SysrootRecord, write: b
                 .as_deref()
                 .and_then(catalog::split_digest_pinned_oci_ref)
                 .is_some_and(|(_, repo, _)| scope.allows_registry(&repo, false)));
+    // Phase 3 R8 (`R7-H6`): When `volume_pin_restricted` is set (derived transport child whose
+    // parent `volume_ids` pin was cleared, or legacy pre-R7 credential lacking pin provenance),
+    // an empty `volume_ids` list is NEVER treated as an unrestricted wildcard.
+    let effective_unpinned = scope.volume_ids.is_empty() && !volume_pin_restricted;
     let volume_ok = match sr.volume_id.as_deref() {
-        Some(id) => scope.volume_ids.is_empty() || scope.volume_ids.iter().any(|pin| pin == id),
-        None => scope.volume_ids.is_empty() || scope.cloud_fs || oci_pull_ok,
+        Some(id) => effective_unpinned || scope.volume_ids.iter().any(|pin| pin == id),
+        None => effective_unpinned || (!volume_pin_restricted && scope.cloud_fs) || oci_pull_ok,
     };
     scope.org_id.as_deref().is_none_or(|id| id == sr.org_id)
         && scope
@@ -588,16 +598,18 @@ fn is_companion_ro_volume_for_digest_oci_claim(
 /// Authorize a `StorageVolume`, `ClusterState`, or `Registry` tenant shard (`u<uid>` or `org-<slug>`),
 /// enforcing hybrid `policy_epoch` checks and live GCP-style IAM (including per-sysroot Governed Tags
 /// and Explicit Deny when `volume_id` matches a registered `cowfs` sysroot).
-pub(crate) fn scope_matches_resource(
+fn scope_matches_resource_inner(
     scope: &RemoteScope,
     org: &str,
     namespace: Option<&str>,
     sysroot: Option<&str>,
     volume: Option<&str>,
+    volume_pin_restricted: bool,
 ) -> bool {
+    let effective_unpinned = scope.volume_ids.is_empty() && !volume_pin_restricted;
     let volume_ok = match volume {
-        Some(id) => scope.volume_ids.is_empty() || scope.volume_ids.iter().any(|pin| pin == id),
-        None => scope.volume_ids.is_empty() || scope.cloud_fs,
+        Some(id) => effective_unpinned || scope.volume_ids.iter().any(|pin| pin == id),
+        None => effective_unpinned || (!volume_pin_restricted && scope.cloud_fs),
     };
     scope.org_id.as_deref().is_none_or(|id| id == org)
         && scope
@@ -650,8 +662,9 @@ pub(crate) fn authorize_tenant_with_trust_pin(
     service: TenantService<'_>,
     pinned_trust_sha384: Option<&str>,
     require_trust_pin: bool,
+    allow_companion_ro: bool,
 ) -> Option<TenantGrant> {
-    authorize_tenant_at_with_pin(
+    authorize_tenant_at_with_pin_opts(
         db,
         cred_uid,
         is_node,
@@ -663,6 +676,7 @@ pub(crate) fn authorize_tenant_with_trust_pin(
         service,
         pinned_trust_sha384,
         require_trust_pin,
+        allow_companion_ro,
         auth::now(),
     )
 }
@@ -680,7 +694,7 @@ pub(crate) fn authorize_tenant_at(
     service: TenantService<'_>,
     now: u64,
 ) -> Option<TenantGrant> {
-    authorize_tenant_at_with_pin(
+    authorize_tenant_at_with_pin_opts(
         db,
         cred_uid,
         is_node,
@@ -692,10 +706,12 @@ pub(crate) fn authorize_tenant_at(
         service,
         None,
         false,
+        true,
         now,
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn authorize_tenant_at_with_pin(
     db: &Db,
@@ -709,6 +725,39 @@ pub(crate) fn authorize_tenant_at_with_pin(
     service: TenantService<'_>,
     pinned_trust_sha384: Option<&str>,
     require_trust_pin: bool,
+    now: u64,
+) -> Option<TenantGrant> {
+    authorize_tenant_at_with_pin_opts(
+        db,
+        cred_uid,
+        is_node,
+        sa_principal,
+        scope,
+        session_key,
+        asked_tenant,
+        allow_unrestricted_other_user,
+        service,
+        pinned_trust_sha384,
+        require_trust_pin,
+        true,
+        now,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_tenant_at_with_pin_opts(
+    db: &Db,
+    cred_uid: u32,
+    is_node: bool,
+    sa_principal: Option<&str>,
+    scope: &mut RemoteScope,
+    session_key: Option<&str>,
+    asked_tenant: Option<&str>,
+    allow_unrestricted_other_user: bool,
+    service: TenantService<'_>,
+    pinned_trust_sha384: Option<&str>,
+    require_trust_pin: bool,
+    allow_companion_ro: bool,
     now: u64,
 ) -> Option<TenantGrant> {
     if is_guest_id(cred_uid) {
@@ -803,7 +852,8 @@ pub(crate) fn authorize_tenant_at_with_pin(
                 }),
             None => None,
         };
-        let companion_ro_esp = matches!(service, TenantService::Volume { .. })
+        let companion_ro_esp = allow_companion_ro
+            && matches!(service, TenantService::Volume { .. })
             && volume.is_some_and(|v| {
                 is_companion_ro_volume_for_digest_oci_claim(
                     db,
@@ -3041,10 +3091,7 @@ fn check_fork_target(
     let Some(ns) = get_namespace(db, org_id, namespace) else {
         return false;
     };
-    caller
-        .scope
-        .as_ref()
-        .is_none_or(|scope| scope_matches_resource(scope, org_id, Some(&ns.id), Some(target), None))
+    caller.includes_resource(org_id, Some(&ns.id), Some(target), None)
         && crate::iam::check_permission_actor(
             db,
             org_id,
@@ -3212,17 +3259,18 @@ fn list_user_sysroots(db: &Db, caller: &ApiCaller) -> Vec<SysrootRecord> {
                 continue;
             }
             for sr in list_namespace_sysroots(db, &ns.id) {
-                let companion_esp = caller.scope.as_ref().is_some_and(|sc| {
-                    sr.volume_id.as_deref().is_some_and(|v| {
-                        is_companion_ro_volume_for_digest_oci_claim(
-                            db,
-                            sc,
-                            &sr.org_id,
-                            v,
-                            Some(sr.namespace_id.as_str()),
-                        )
-                    })
-                });
+                let companion_esp = caller.allows_companion_ro()
+                    && caller.scope.as_ref().is_some_and(|sc| {
+                        sr.volume_id.as_deref().is_some_and(|v| {
+                            is_companion_ro_volume_for_digest_oci_claim(
+                                db,
+                                sc,
+                                &sr.org_id,
+                                v,
+                                Some(sr.namespace_id.as_str()),
+                            )
+                        })
+                    });
                 if !caller.includes_sysroot_read(&sr) && !companion_esp {
                     continue;
                 }
@@ -3324,15 +3372,39 @@ impl ApiCaller {
     pub(crate) fn pinned_sr(&self) -> Option<&str> {
         self.scope.as_ref().and_then(|s| s.sysroot_id.as_deref())
     }
+    pub(crate) fn is_volume_pin_restricted(&self) -> bool {
+        self.cred
+            .as_ref()
+            .is_some_and(|c| c.volume_pin_restricted())
+    }
+    pub(crate) fn allows_companion_ro(&self) -> bool {
+        self.cred
+            .as_ref()
+            .is_none_or(|c| c.has_pin_provenance_v2())
+    }
     pub(crate) fn includes_sysroot_read(&self, sr: &SysrootRecord) -> bool {
+        let restricted = self.is_volume_pin_restricted();
         self.scope
             .as_ref()
-            .is_none_or(|scope| scope_matches_sysroot_read(scope, sr))
+            .is_none_or(|scope| scope_matches_sysroot_inner(scope, sr, false, restricted))
     }
     pub(crate) fn includes_sysroot_write(&self, sr: &SysrootRecord) -> bool {
+        let restricted = self.is_volume_pin_restricted();
         self.scope
             .as_ref()
-            .is_none_or(|scope| scope_matches_sysroot_write(scope, sr))
+            .is_none_or(|scope| scope_matches_sysroot_inner(scope, sr, true, restricted))
+    }
+    pub(crate) fn includes_resource(
+        &self,
+        org: &str,
+        namespace: Option<&str>,
+        sysroot: Option<&str>,
+        volume: Option<&str>,
+    ) -> bool {
+        let restricted = self.is_volume_pin_restricted();
+        self.scope.as_ref().is_none_or(|scope| {
+            scope_matches_resource_inner(scope, org, namespace, sysroot, volume, restricted)
+        })
     }
     pub(crate) fn forced_ro(&self) -> bool {
         self.scope.as_ref().is_some_and(|s| s.sysroot_ro)
@@ -3366,10 +3438,7 @@ impl ApiCaller {
                 .scope
                 .as_ref()
                 .is_some_and(|s| !s.volume_ids.is_empty())
-            || self
-                .cred
-                .as_ref()
-                .is_some_and(|c| c.volume_pin_restricted())
+            || self.is_volume_pin_restricted()
     }
     pub(crate) fn allows_org(&self, db: &Db, org_id: &str) -> bool {
         self.pinned_org().is_none_or(|p| p == org_id)
@@ -5523,15 +5592,7 @@ pub(crate) fn create_sysroot_with_verified_catalog_and_backing_db(
             };
             ((None::<String>, None::<String>), coords)
         };
-    if caller.scope.as_ref().is_some_and(|scope| {
-        !scope_matches_resource(
-            scope,
-            &org.id,
-            Some(&ns.id),
-            Some(&sr_id),
-            volume_id.as_deref(),
-        )
-    }) {
+    if !caller.includes_resource(&org.id, Some(&ns.id), Some(&sr_id), volume_id.as_deref()) {
         return Reply::error(
             "Cannot create an unmapped volume with a volume-scoped credential",
             403,
@@ -5662,15 +5723,12 @@ fn require_same_tenant_claim_fork_auth(
                 ));
             }
             if caller.pinned_ns().is_some_and(|p| p != src_sr.namespace_id)
-                || caller.scope.as_ref().is_some_and(|s| {
-                    !scope_matches_resource(
-                        s,
-                        &org.id,
-                        Some(&src_sr.namespace_id),
-                        Some(&src_sr.id),
-                        Some(src_vol),
-                    )
-                })
+                || !caller.includes_resource(
+                    &org.id,
+                    Some(&src_sr.namespace_id),
+                    Some(&src_sr.id),
+                    Some(src_vol),
+                )
             {
                 return Err(Reply::error(
                     "Catalog claim exceeds credential source resource scope",
@@ -6025,15 +6083,12 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
 
             if let Some(src_vol) = same_tenant_vol {
                 let target_vol = cowfs_volume_id_for(&org.slug, &ns.slug, &body.slug);
-                if caller.scope.as_ref().is_some_and(|scope| {
-                    !scope_matches_resource(
-                        scope,
-                        &org.id,
-                        Some(&ns.id),
-                        Some(&sr_id),
-                        Some(target_vol.as_str()),
-                    )
-                }) {
+                if !caller.includes_resource(
+                    &org.id,
+                    Some(&ns.id),
+                    Some(&sr_id),
+                    Some(target_vol.as_str()),
+                ) {
                     return (
                         Err(Reply::error(
                             "Cannot create an unmapped volume with a volume-scoped credential",
@@ -6153,9 +6208,7 @@ pub(crate) async fn materialize_oci_catalog_claim_http(
                 if !verified.is_public_unencrypted_artifact {
                     return (Err(err_encrypted_registry_only_claim_unsupported()), false);
                 }
-                if caller.scope.as_ref().is_some_and(|scope| {
-                    !scope_matches_resource(scope, &org.id, Some(&ns.id), Some(&sr_id), None)
-                }) {
+                if !caller.includes_resource(&org.id, Some(&ns.id), Some(&sr_id), None) {
                     return (
                         Err(Reply::error(
                             "Cannot create an unmapped sysroot with a resource-scoped credential",
@@ -8359,21 +8412,18 @@ pub async fn handle(
                     let target = cowfs_volume_id_for(&org.slug, &target_ns.slug, &target_slug);
                     if caller.pinned_ns().is_some_and(|p| p != src_ns.id)
                         || caller.volume_forced_ro(&target)
-                        || caller.scope.as_ref().is_some_and(|s| {
-                            !scope_matches_resource(
-                                s,
-                                &org.id,
-                                Some(&src_ns.id),
-                                Some(&source.id),
-                                Some(src.as_str()),
-                            ) || !scope_matches_resource(
-                                s,
-                                &org.id,
-                                Some(&target_ns.id),
-                                Some(&target_sr_id),
-                                Some(target.as_str()),
-                            )
-                        })
+                        || !caller.includes_resource(
+                            &org.id,
+                            Some(&src_ns.id),
+                            Some(&source.id),
+                            Some(src.as_str()),
+                        )
+                        || !caller.includes_resource(
+                            &org.id,
+                            Some(&target_ns.id),
+                            Some(&target_sr_id),
+                            Some(target.as_str()),
+                        )
                     {
                         return (
                             Err(Reply::error("Fork exceeds credential resource scope", 403)),
@@ -12438,6 +12488,30 @@ mod security_tests {
             )
             .is_some(),
             "R6-H4: matching live pinned_trust_sha384 must pass companion RO check"
+        );
+        // R7-H7: Same valid trust pin & scope MUST fail companion RO when `allow_companion_ro` is
+        // `false` (legacy pre-R7 credential lacking `pin_provenance_v2: true`).
+        let mut s_legacy_comp = merged_scope.clone();
+        assert!(
+            authorize_tenant_at_with_pin_opts(
+                &db,
+                701,
+                false,
+                None,
+                &mut s_legacy_comp,
+                None,
+                Some("org-r5org"),
+                false,
+                TenantService::Volume {
+                    volume_id: Some("sr_r5org_default_esp"),
+                },
+                Some(&trust_sha384),
+                true,
+                false,
+                now,
+            )
+            .is_none(),
+            "R7-H7: companion RO must fail closed when allow_companion_ro == false"
         );
         let wrong_pin = "fe".repeat(48);
         for bad_pin in [None, Some(wrong_pin.as_str())] {

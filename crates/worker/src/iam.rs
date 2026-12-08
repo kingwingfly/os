@@ -1094,21 +1094,12 @@ fn scoped_resource(
 ) -> Option<IamResource> {
     let resource = resolve_resource(db, org_id, org_slug, resource_id)?;
     let sr = resource.sysroot.as_ref();
-    caller
-        .scope
-        .as_ref()
-        .is_none_or(|scope| match sr {
-            Some(s) if write => crate::tenancy::scope_matches_sysroot_write(scope, s),
-            Some(s) => crate::tenancy::scope_matches_sysroot_read(scope, s),
-            None => crate::tenancy::scope_matches_resource(
-                scope,
-                org_id,
-                resource.namespace.as_deref(),
-                None,
-                None,
-            ),
-        })
-        .then_some(resource)
+    match sr {
+        Some(s) if write => caller.includes_sysroot_write(s),
+        Some(s) => caller.includes_sysroot_read(s),
+        None => caller.includes_resource(org_id, resource.namespace.as_deref(), None, None),
+    }
+    .then_some(resource)
 }
 
 pub(crate) fn require_iam(

@@ -798,6 +798,7 @@ fn mint_sa_credential_with_io_and_pin(
         "org_id": sa.org_id,
         "cgroup": "/services/sa",
         "scope": scope,
+        "pin_provenance_v2": true,
     });
     if let Some(r) = io_rbps {
         placement["io_rbps"] = json!(r);
@@ -3214,6 +3215,16 @@ pub async fn handle_org_route(
                 let req_scope = body.scope.unwrap_or_else(default_sa_scope);
                 if !crate::creds::valid_scope_ro_volume_ids(&req_scope) {
                     return Reply::error("Invalid ro_volume_ids in scope", 400);
+                }
+                if caller
+                    .cred
+                    .as_ref()
+                    .is_some_and(|c| !c.has_pin_provenance_v2())
+                {
+                    return Reply::error(
+                        "Legacy credential lacks pin provenance; re-authenticate to impersonate",
+                        403,
+                    );
                 }
                 let scope = act_as_scope(caller.scope.as_ref(), Some(req_scope.clone()));
                 if let Some(parent_scope) = caller.scope.as_ref()

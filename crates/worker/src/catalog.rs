@@ -2854,10 +2854,27 @@ fn require_org_publish_iam(
     org_id: &str,
     org_slug: &str,
 ) -> std::result::Result<(), Reply> {
+    require_org_publish_iam_inner(db, caller, org_id, org_slug, false)
+}
+
+fn require_org_publish_iam_inner(
+    db: &Db,
+    caller: &ApiCaller,
+    org_id: &str,
+    org_slug: &str,
+    allow_explicit_volume_ids: bool,
+) -> std::result::Result<(), Reply> {
     if caller.machine_credential() || is_guest_id(caller.uid) {
         return Err(Reply::error("Permission denied", 403));
     }
-    if caller.forced_ro() || caller.has_narrow_resource_pin() {
+    let blocked_pin = if allow_explicit_volume_ids {
+        caller.pinned_ns().is_some()
+            || caller.pinned_sr().is_some()
+            || caller.is_volume_pin_restricted()
+    } else {
+        caller.has_narrow_resource_pin()
+    };
+    if caller.forced_ro() || blocked_pin {
         return Err(Reply::error(
             "Credential scope does not allow organization catalog publishing",
             403,
@@ -6386,10 +6403,24 @@ pub(crate) fn prepare_verify_backing_preflight_db(
     body: VerifyCatalogBackingReq,
 ) -> std::result::Result<(crate::storage_do::CatalogVerifyBackingRequest, &'static str, bool), Reply>
 {
+    // Phase 3 R8 (`#1249`/`#1250`): On read-only `verify-backing`, allow an explicit positive
+    // `volume_ids` pin (no namespace/sysroot pin and not `volume_pin_restricted`) when `volume_id`
+    // is present and authorized by `scope.allows_volume(v, false)`, keeping `volumes: false`
+    // registry-only creds denied (`R6-M11`) and unlisted sibling volumes denied (`R5-M6`).
+    let allow_explicit_volume_pin = caller.pinned_ns().is_none()
+        && caller.pinned_sr().is_none()
+        && !caller.is_volume_pin_restricted()
+        && body.volume_id.as_deref().is_some_and(|v| {
+            valid_volume_id(v)
+                && caller
+                    .scope
+                    .as_ref()
+                    .is_some_and(|sc| sc.allows_volume(v, false))
+        });
     if is_guest_id(caller.uid)
         || caller.machine_credential()
         || caller.forced_ro()
-        || caller.has_narrow_resource_pin()
+        || (!allow_explicit_volume_pin && caller.has_narrow_resource_pin())
     {
         return Err(Reply::error(
             "Credential scope does not permit catalog backing verification",
@@ -6583,7 +6614,13 @@ pub(crate) fn prepare_verify_backing_preflight_db(
             if is_org_deleting(db, &org_view.org.id) {
                 return Err(Reply::error("Organization is being deleted", 409));
             }
-            require_org_publish_iam(db, caller, &org_view.org.id, &org_view.org.slug)?;
+            require_org_publish_iam_inner(
+                db,
+                caller,
+                &org_view.org.id,
+                &org_view.org.slug,
+                allow_explicit_volume_pin,
+            )?;
             // Phase 3 R6 (R5-M6): Require volume/sysroot read auth when checking a `volume_id`
             // so a registry-publish-only grant cannot probe missing/encryption/root volume state.
             if let Some(ref v) = volume_id {
@@ -13170,6 +13207,83 @@ pub(super) mod tests {
             .status,
             403,
             "R6-M11: registry-push-only cred with volumes=false must fail verify-backing on volume_id"
+        );
+
+        // 5. #1249/#1250: Interactive desktop session with explicit `volume_ids` + `volumes: true`
+        // + `cloud_fs: true` + `registry_push: true` passes read-only `verify-backing` strictly for
+        // an allowed `volume_id`, while rejecting unlisted sibling volumes and `oci_ref`-only calls.
+        let desktop_vol_alice = ApiCaller {
+            uid: alice.uid,
+            username: alice.username.clone(),
+            sa_principal: None,
+            session_key: None,
+            scope: Some(RemoteScope {
+                cloud_fs: true,
+                registry_push: true,
+                volumes: true,
+                volume_ids: vec!["vol-allowed".into()],
+                ..Default::default()
+            }),
+            cred: None,
+        };
+        assert!(
+            prepare_verify_backing_preflight_db(
+                &db,
+                &desktop_vol_alice,
+                VerifyCatalogBackingReq {
+                    visibility: Some("org".into()),
+                    scope: None,
+                    org_id: Some("org:acme".into()),
+                    org: None,
+                    tenant: None,
+                    volume_id: Some("vol-allowed".into()),
+                    oci_ref: None,
+                    expected_root_sha384: ROOT_DIGEST_A.into(),
+                    zk_encrypted: Some(true),
+                },
+            )
+            .is_ok(),
+            "#1250: explicit volume_ids desktop token must pass verify-backing for listed volume_id"
+        );
+        assert_eq!(
+            prepare_verify_backing_preflight_db(
+                &db,
+                &desktop_vol_alice,
+                VerifyCatalogBackingReq {
+                    visibility: Some("org".into()),
+                    scope: None,
+                    org_id: Some("org:acme".into()),
+                    org: None,
+                    tenant: None,
+                    volume_id: Some("vol-unlisted".into()),
+                    oci_ref: None,
+                    expected_root_sha384: ROOT_DIGEST_A.into(),
+                    zk_encrypted: Some(true),
+                },
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert_eq!(
+            prepare_verify_backing_preflight_db(
+                &db,
+                &desktop_vol_alice,
+                VerifyCatalogBackingReq {
+                    visibility: Some("org".into()),
+                    scope: None,
+                    org_id: Some("org:acme".into()),
+                    org: None,
+                    tenant: None,
+                    volume_id: None,
+                    oci_ref: Some(format!("acme/app@sha256:{}", "11".repeat(32))),
+                    expected_root_sha384: ROOT_DIGEST_A.into(),
+                    zk_encrypted: Some(true),
+                },
+            )
+            .unwrap_err()
+            .status,
+            403
         );
     }
 }

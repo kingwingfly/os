@@ -68,6 +68,8 @@ enum PlacementMeta {
         hard_expires: Option<u64>,
         #[serde(default)]
         volume_pin_restricted: bool,
+        #[serde(default)]
+        pin_provenance_v2: bool,
     },
     Node {
         instance_id: String,
@@ -80,6 +82,8 @@ enum PlacementMeta {
         hard_expires: Option<u64>,
         #[serde(default)]
         volume_pin_restricted: bool,
+        #[serde(default)]
+        pin_provenance_v2: bool,
     },
     ServiceAccount {
         instance_id: String,
@@ -94,6 +98,8 @@ enum PlacementMeta {
         io_wbps: Option<u64>,
         #[serde(default)]
         volume_pin_restricted: bool,
+        #[serde(default)]
+        pin_provenance_v2: bool,
     },
     Bootstrap {
         node_id: String,
@@ -170,10 +176,32 @@ impl Credential {
     pub fn is_node(&self) -> bool {
         matches!(self.placement_meta(), Some(PlacementMeta::Node { .. }))
     }
-    /// Monotonic server-side flag (`R6-H12`) stamped whenever a credential is derived from a
-    /// parent carrying a non-empty positive `volume_ids` pin and drops `volume_ids` (e.g. a
+    /// Phase 3 R8 (`R7-H7`): True when this credential carries v2 pin and companion-RO provenance
+    /// (`pin_provenance_v2: true`). Pre-R7 credentials lacking this marker fail closed: treated as
+    /// `volume_pin_restricted()`, denied companion-RO elevation, rejected for derivation / `actAs`,
+    /// and revoked on renewal so surviving pre-R7 derived children are never grandfathered.
+    pub fn has_pin_provenance_v2(&self) -> bool {
+        matches!(
+            self.placement_meta(),
+            Some(
+                PlacementMeta::Browser {
+                    pin_provenance_v2: true,
+                    ..
+                } | PlacementMeta::Node {
+                    pin_provenance_v2: true,
+                    ..
+                } | PlacementMeta::ServiceAccount {
+                    pin_provenance_v2: true,
+                    ..
+                }
+            )
+        )
+    }
+    /// Monotonic server-side flag (`R6-H12` + `R7-H7`) stamped whenever a credential is derived
+    /// from a parent carrying a non-empty positive `volume_ids` pin and drops `volume_ids` (e.g. a
     /// single-repo `oci_bridge::derive()` transport token or `net`/`overlay` token), keeping
-    /// `ApiCaller::has_narrow_resource_pin()` enforced across all cloud control-plane routes.
+    /// `ApiCaller::has_narrow_resource_pin()` and per-sysroot/resource scope checks enforced.
+    /// Also fails closed (`true`) for pre-R7 credentials missing `pin_provenance_v2: true`.
     pub fn volume_pin_restricted(&self) -> bool {
         matches!(
             self.placement_meta(),
@@ -181,11 +209,20 @@ impl Credential {
                 PlacementMeta::Browser {
                     volume_pin_restricted: true,
                     ..
+                } | PlacementMeta::Browser {
+                    pin_provenance_v2: false,
+                    ..
                 } | PlacementMeta::Node {
                     volume_pin_restricted: true,
                     ..
+                } | PlacementMeta::Node {
+                    pin_provenance_v2: false,
+                    ..
                 } | PlacementMeta::ServiceAccount {
                     volume_pin_restricted: true,
+                    ..
+                } | PlacementMeta::ServiceAccount {
+                    pin_provenance_v2: false,
                     ..
                 }
             )
@@ -1124,182 +1161,22 @@ pub async fn internal(
             let pinned_trust_sha384 =
                 crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
             let pinned_trust_recheck = pinned_trust_sha384.clone();
-            enum VerifyVolumeErr {
-                Forbidden,
-                SessionChanged,
-            }
             let outcome = transact(state, move |db| {
-                let Some(cred) = resolve_service_cred(db, &token, has_cookie, &cookie_ns) else {
-                    return (Err(VerifyVolumeErr::Forbidden), false);
-                };
-                if expected_uid.is_some_and(|exp| cred.uid != exp) {
-                    return (Err(VerifyVolumeErr::SessionChanged), false);
-                }
-                let resolved = (|| {
-                        let mut scope = cred.scope()?;
-                        if !scope.volumes
-                            || cred.job().is_some()
-                            || cred.instance_id().is_none()
-                            || os_core::permissions::is_guest_id(cred.uid)
-                            || cred.check_instance(instance.as_deref()).is_err()
-                        {
-                            return None;
-                        }
-                        let unrestricted_volume_scope = !scope.volumes_ro
-                            && scope.volume_ids.is_empty()
-                            && scope.ro_volume_ids.is_empty();
-                        let sa_p = cred.sa_principal();
-                        let tg = crate::tenancy::authorize_tenant_with_trust_pin(
-                            db,
-                            cred.uid,
-                            cred.is_node(),
-                            sa_p.as_deref(),
-                            &mut scope,
-                            cred.ns.strip_prefix("session."),
-                            asked_tenant.as_deref(),
-                            false,
-                            crate::tenancy::TenantService::Volume {
-                                volume_id: asked_volume.as_deref(),
-                            },
-                            pinned_trust_sha384.as_deref(),
-                            true,
-                        )?;
-                        if tg.force_ro {
-                            scope.volumes_ro = true;
-                        }
-                        let tenant_admin = unrestricted_volume_scope
-                            && !scope.sysroot_ro
-                            && scope.namespace_id.is_none()
-                            && scope.sysroot_id.is_none()
-                            && tg.admin
-                            && tg.tenant.strip_prefix("org-").is_none_or(|slug| {
-                                let org = format!("org:{slug}");
-                                crate::iam::check_tenant_permission(
-                                    db,
-                                    &org,
-                                    slug,
-                                    &org,
-                                    Some("org"),
-                                    None,
-                                    cred.uid,
-                                    sa_p.as_deref(),
-                                    "volume.admin",
-                                )
-                                .allowed
-                            });
-                        let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
-                            crate::tenancy::resolve_caller_pqc_keys(db, &cred);
-                        let iam_allowed_kids = if include_iam_kids && tg.volume_write {
-                            asked_volume.as_deref().map(|vol| {
-                                crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol)
-                                    .map(|dir| {
-                                        dir.members
-                                            .into_iter()
-                                            .map(|m| m.kem_kid_hex)
-                                            .collect::<Vec<_>>()
-                                    })
-                                    .unwrap_or_default()
-                            })
-                        } else {
-                            None
-                        };
-                        // Phase 3 R2 H4: Re-verify source catalog DDI non-revocation, active
-                        // cold-root delegation (against `OS_IMAGE_TRUST_SHA384` + rotated trust),
-                        // active independent consumer pin, and cross-workspace visibility at
-                        // volume-grant time for all `SysrootBacking::Oci` claims.
-                        if !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
-                            db,
-                            &tg.tenant,
-                            tg.sysroot_id.as_deref(),
-                            cred.uid,
-                            cred.is_node(),
-                            sa_p.as_deref(),
-                            cred.ns.strip_prefix("session."),
-                            scope.org_id.as_deref(),
-                            pinned_trust_sha384.as_deref(),
-                            auth::now(),
-                        ) {
-                            return None;
-                        }
-                        // Phase 3 R7 (`R6-H4`): Also verify `scope.sysroot_id` against live trust
-                        // pin when it differs from `tg.sysroot_id` (companion RO ESP volume grant).
-                        if scope.sysroot_id.as_deref().is_some()
-                            && scope.sysroot_id.as_deref() != tg.sysroot_id.as_deref()
-                            && !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
-                                db,
-                                &tg.tenant,
-                                scope.sysroot_id.as_deref(),
-                                cred.uid,
-                                cred.is_node(),
-                                sa_p.as_deref(),
-                                cred.ns.strip_prefix("session."),
-                                scope.org_id.as_deref(),
-                                pinned_trust_sha384.as_deref(),
-                                auth::now(),
-                            )
-                        {
-                            return None;
-                        }
-                        // Phase 3 (#134, `R6-H5` + `R6-H7`): grant `PublicUnencrypted` ONLY when
-                        // unlocked human `root` targets a verified, non-revoked `official_public`
-                        // `catalog_ddis` volume (or dual-signed `sig_version = 4` staging row)
-                        // anchored to `OS_IMAGE_TRUST_SHA384`, carrying the signed root digest and
-                        // staging revision into STORAGE's grant for epoch-0 -> epoch-1 seal check.
-                        let public_policy = if tg.allow_public_unencrypted {
-                            pinned_trust_sha384.as_deref().and_then(|pin| {
-                                crate::tenancy::catalog::volume_public_unencrypted_policy(
-                                    db,
-                                    &tg.tenant,
-                                    asked_volume.as_deref(),
-                                    tg.sysroot_id.as_deref(),
-                                    cred.uid,
-                                    sa_p.as_deref(),
-                                    cred.is_node(),
-                                    Some(pin),
-                                    auth::now(),
-                                )
-                            })
-                        } else {
-                            None
-                        };
-                        let allow_public_unencrypted = public_policy.is_some();
-                        let expected_public_root_sha384 = public_policy
-                            .as_ref()
-                            .map(|p| p.expected_root_sha384.clone());
-                        let public_staging_revision =
-                            public_policy.as_ref().and_then(|p| p.staging_revision);
-                        let has_pending = !crate::tenancy::list_pending_volume_revocations(
-                            db,
-                            &tg.tenant,
-                            asked_volume.as_deref(),
-                        )
-                        .is_empty();
-                        let grant = crate::storage_do::VerifiedVolumeGrant {
-                            grant: crate::storage_do::Grant {
-                                tenant_admin,
-                                can_read: tg.volume_read,
-                                can_write: tg.volume_write,
-                                volume_generation: tg.volume_generation,
-                                fork_generation: None,
-                                fork_destination: None,
-                                tenant: tg.tenant,
-                                ns: cred.ns,
-                                owner: cred.token,
-                                scope,
-                                admin: tg.admin,
-                                kem_kid_hex,
-                                dsa_kid_hex,
-                                ml_dsa_87_pk_b64,
-                                caller_keys,
-                                allow_public_unencrypted,
-                                expected_public_root_sha384,
-                                public_staging_revision,
-                            },
-                            iam_allowed_kids,
-                        };
-                        Some((grant, has_pending))
-                    })();
-                (resolved.ok_or(VerifyVolumeErr::Forbidden), false)
+                (
+                    resolve_verified_volume_grant_db(
+                        db,
+                        &token,
+                        has_cookie,
+                        &cookie_ns,
+                        expected_uid,
+                        instance.as_deref(),
+                        asked_tenant.as_deref(),
+                        asked_volume.as_deref(),
+                        include_iam_kids,
+                        pinned_trust_sha384.as_deref(),
+                    ),
+                    false,
+                )
             })?;
             match outcome {
                 Err(VerifyVolumeErr::Forbidden) => crate::api::errno_reply(&Errno::EACCES.into()),
@@ -1334,110 +1211,31 @@ pub async fn internal(
                         );
                         crate::api::errno_reply(&Errno::EIO.into())
                     } else {
-                        // Re-verify credential liveness, expected UID, and live tenant/IAM state
-                        // after the async revocation drain await.
-                        let expected_tenant = grant.grant.tenant.clone();
-                        let grant_allow_public = grant.grant.allow_public_unencrypted;
-                        let grant_expected_public_root =
-                            grant.grant.expected_public_root_sha384.clone();
-                        let grant_public_staging_rev = grant.grant.public_staging_revision;
-                        let still_valid = transact(state, move |db| {
-                            let Some(cred) = resolve_service_cred(
-                                db,
-                                &token_recheck,
-                                has_cookie,
-                                &cookie_ns_recheck,
-                            ) else {
-                                return (Err(VerifyVolumeErr::Forbidden), false);
-                            };
-                            if expected_uid.is_some_and(|exp| cred.uid != exp) {
-                                return (Err(VerifyVolumeErr::SessionChanged), false);
-                            }
-                            let ok = (|| {
-                                let mut scope = cred.scope()?;
-                                if !scope.volumes
-                                    || cred.job().is_some()
-                                    || cred.instance_id().is_none()
-                                    || os_core::permissions::is_guest_id(cred.uid)
-                                    || cred.check_instance(instance_recheck.as_deref()).is_err()
-                                {
-                                    return None;
-                                }
-                                let sa_p = cred.sa_principal();
-                                let tg = crate::tenancy::authorize_tenant_with_trust_pin(
+                        // Phase 3 R8 (`R7-H8`): Rebuild and return a FRESH `VerifiedVolumeGrant`
+                        // from live post-drain DB state (`can_write`, `volume_generation`, keys,
+                        // `iam_allowed_kids`, `expected_public_root_sha384`,
+                        // `public_staging_revision`) instead of returning the stale pre-drain grant.
+                        let expected_tenant = grant.grant.tenant;
+                        let refreshed = transact(state, move |db| {
+                            (
+                                resolve_verified_volume_grant_post_drain_db(
                                     db,
-                                    cred.uid,
-                                    cred.is_node(),
-                                    sa_p.as_deref(),
-                                    &mut scope,
-                                    cred.ns.strip_prefix("session."),
+                                    &expected_tenant,
+                                    &token_recheck,
+                                    has_cookie,
+                                    &cookie_ns_recheck,
+                                    expected_uid,
+                                    instance_recheck.as_deref(),
                                     asked_tenant_recheck.as_deref(),
-                                    false,
-                                    crate::tenancy::TenantService::Volume {
-                                        volume_id: asked_volume_recheck.as_deref(),
-                                    },
+                                    asked_volume_recheck.as_deref(),
+                                    include_iam_kids,
                                     pinned_trust_recheck.as_deref(),
-                                    true,
-                                )?;
-                                let still_catalog_active =
-                                    crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
-                                        db,
-                                        &tg.tenant,
-                                        tg.sysroot_id.as_deref(),
-                                        cred.uid,
-                                        cred.is_node(),
-                                        sa_p.as_deref(),
-                                        cred.ns.strip_prefix("session."),
-                                        scope.org_id.as_deref(),
-                                        pinned_trust_recheck.as_deref(),
-                                        auth::now(),
-                                    )
-                                    && (scope.sysroot_id.is_none()
-                                        || scope.sysroot_id.as_deref() == tg.sysroot_id.as_deref()
-                                        || crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
-                                            db,
-                                            &tg.tenant,
-                                            scope.sysroot_id.as_deref(),
-                                            cred.uid,
-                                            cred.is_node(),
-                                            sa_p.as_deref(),
-                                            cred.ns.strip_prefix("session."),
-                                            scope.org_id.as_deref(),
-                                            pinned_trust_recheck.as_deref(),
-                                            auth::now(),
-                                        ));
-                                let still_allow_public = !grant_allow_public
-                                    || (tg.allow_public_unencrypted
-                                        && pinned_trust_recheck.as_deref().is_some_and(|pin| {
-                                            crate::tenancy::catalog::volume_public_unencrypted_policy(
-                                                db,
-                                                &tg.tenant,
-                                                asked_volume_recheck.as_deref(),
-                                                tg.sysroot_id.as_deref(),
-                                                cred.uid,
-                                                sa_p.as_deref(),
-                                                cred.is_node(),
-                                                Some(pin),
-                                                auth::now(),
-                                            )
-                                            .is_some_and(|pol| {
-                                                grant_expected_public_root.as_deref()
-                                                    == Some(pol.expected_root_sha384.as_str())
-                                                    && grant_public_staging_rev
-                                                        == pol.staging_revision
-                                            })
-                                        }));
-                                Some(
-                                    tg.tenant == expected_tenant
-                                        && still_catalog_active
-                                        && still_allow_public,
-                                )
-                            })()
-                            .unwrap_or(false);
-                            (if ok { Ok(()) } else { Err(VerifyVolumeErr::Forbidden) }, false)
+                                ),
+                                false,
+                            )
                         })?;
-                        match still_valid {
-                            Ok(()) => Reply::ok(json!(grant)),
+                        match refreshed {
+                            Ok(fresh_grant) => Reply::ok(json!(fresh_grant)),
                             Err(VerifyVolumeErr::Forbidden) => {
                                 crate::api::errno_reply(&Errno::EACCES.into())
                             }
@@ -1485,88 +1283,43 @@ pub async fn internal(
                 return Ok(Some(crate::api::errno_reply(&Errno::EINVAL.into())));
             }
             let vol_owned = vol_id.to_owned();
+            let vol_recheck = vol_owned.clone();
+            let token_recheck = token.clone();
+            let instance_recheck = instance.clone();
+            let asked_tenant_recheck = asked_tenant.clone();
+            let cookie_ns_recheck = cookie_ns.clone();
             let pinned_trust_members =
                 crate::tenancy::catalog::pinned_trust_sha384_from_env(env);
+            let pinned_trust_members_recheck = pinned_trust_members.clone();
             let outcome = transact(state, move |db| {
-                let result = resolve_service_cred(db, &token, has_cookie, &cookie_ns).and_then(
-                    |cred| {
-                        if expected_uid.is_some_and(|exp| cred.uid != exp) {
-                            return Some(Err(409u16));
-                        }
-                        let mut scope = cred.scope()?;
-                        if !scope.volumes
-                            || cred.job().is_some()
-                            || cred.instance_id().is_none()
-                            || os_core::permissions::is_guest_id(cred.uid)
-                            || cred.check_instance(instance.as_deref()).is_err()
-                        {
-                            return None;
-                        }
-                        let sa_p = cred.sa_principal();
-                        let tg = crate::tenancy::authorize_tenant_with_trust_pin(
-                            db,
-                            cred.uid,
-                            cred.is_node(),
-                            sa_p.as_deref(),
-                            &mut scope,
-                            cred.ns.strip_prefix("session."),
-                            asked_tenant.as_deref(),
-                            false,
-                            crate::tenancy::TenantService::Volume {
-                                volume_id: Some(&vol_owned),
-                            },
-                            pinned_trust_members.as_deref(),
-                            true,
-                        )?;
-                        if !tg.volume_read && !tg.volume_write {
-                            return None;
-                        }
-                        if !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
-                            db,
-                            &tg.tenant,
-                            tg.sysroot_id.as_deref(),
-                            cred.uid,
-                            cred.is_node(),
-                            sa_p.as_deref(),
-                            cred.ns.strip_prefix("session."),
-                            scope.org_id.as_deref(),
-                            pinned_trust_members.as_deref(),
-                            auth::now(),
-                        ) {
-                            return None;
-                        }
-                        let has_pending = !crate::tenancy::list_pending_volume_revocations(
-                            db,
-                            &tg.tenant,
-                            Some(&vol_owned),
-                        )
-                        .is_empty();
-                        let dir =
-                            crate::tenancy::list_volume_member_keys(db, &tg.tenant, &vol_owned)?;
-                        Some(Ok((dir, has_pending)))
-                    },
-                );
-                (result, false)
+                (
+                    resolve_volume_member_keys_db(
+                        db,
+                        &token,
+                        has_cookie,
+                        &cookie_ns,
+                        expected_uid,
+                        instance.as_deref(),
+                        asked_tenant.as_deref(),
+                        &vol_owned,
+                        pinned_trust_members.as_deref(),
+                    ),
+                    false,
+                )
             })?;
-            let outcome = match outcome {
-                Some(Err(409)) => {
-                    return Ok(Some(Reply {
-                        status: 409,
-                        body: json!({
-                            "error": "cloud_session_changed",
-                            "message": "Signed-in cloud account changed",
-                        }),
-                        cookie: None,
-                        commit: false,
-                    }));
-                }
-                Some(Ok(pair)) => Some(pair),
-                _ => None,
-            };
             match outcome {
-                None => crate::api::errno_reply(&Errno::EACCES.into()),
-                Some((dir, false)) => Reply::ok(json!(dir)),
-                Some((dir, true)) => {
+                Err(VerifyVolumeErr::SessionChanged) => Reply {
+                    status: 409,
+                    body: json!({
+                        "error": "cloud_session_changed",
+                        "message": "Signed-in cloud account changed",
+                    }),
+                    cookie: None,
+                    commit: false,
+                },
+                Err(VerifyVolumeErr::Forbidden) => crate::api::errno_reply(&Errno::EACCES.into()),
+                Ok((dir, false)) => Reply::ok(json!(dir)),
+                Ok((dir, true)) => {
                     if let Err(err) = crate::tenancy::drain_pending_volume_revocations(
                         env,
                         state,
@@ -1581,7 +1334,41 @@ pub async fn internal(
                         );
                         crate::api::errno_reply(&Errno::EIO.into())
                     } else {
-                        Reply::ok(json!(dir))
+                        // Phase 3 R8 (`R7-H8`): Re-authorize and re-read member keys after async
+                        // revocation drain instead of returning the stale pre-drain directory.
+                        let expected_tenant = dir.tenant;
+                        let refreshed = transact(state, move |db| {
+                            (
+                                resolve_volume_member_keys_post_drain_db(
+                                    db,
+                                    &expected_tenant,
+                                    &token_recheck,
+                                    has_cookie,
+                                    &cookie_ns_recheck,
+                                    expected_uid,
+                                    instance_recheck.as_deref(),
+                                    asked_tenant_recheck.as_deref(),
+                                    &vol_recheck,
+                                    pinned_trust_members_recheck.as_deref(),
+                                ),
+                                false,
+                            )
+                        })?;
+                        match refreshed {
+                            Ok(fresh_dir) => Reply::ok(json!(fresh_dir)),
+                            Err(VerifyVolumeErr::Forbidden) => {
+                                crate::api::errno_reply(&Errno::EACCES.into())
+                            }
+                            Err(VerifyVolumeErr::SessionChanged) => Reply {
+                                status: 409,
+                                body: json!({
+                                    "error": "cloud_session_changed",
+                                    "message": "Signed-in cloud account changed",
+                                }),
+                                cookie: None,
+                                commit: false,
+                            },
+                        }
                     }
                 }
             }
@@ -2040,6 +1827,7 @@ pub async fn internal(
                     "instance_id": asked.instance_id,
                     "cgroup": asked.cgroup.as_deref().unwrap_or("/user"),
                     "scope": asked.scope,
+                    "pin_provenance_v2": true,
                 });
                 db.run(
                     "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2362,6 +2150,7 @@ pub async fn internal(
                     "enrollment_id": asked.enrollment_id,
                     "cgroup": "/services/kubelet",
                     "scope": effective_scope,
+                    "pin_provenance_v2": true,
                 });
                 db.run(
                     "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) VALUES(?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0)",
@@ -3042,6 +2831,15 @@ fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Repl
             true,
         );
     }
+    if !parent.has_pin_provenance_v2() {
+        return (
+            crate::api::errno_reply(&Error::because(
+                Errno::EACCES,
+                "legacy credential lacks pin provenance; re-authenticate to derive",
+            )),
+            false,
+        );
+    }
     let Some(parent_scope) = parent.scope() else {
         return (crate::api::errno_reply(&Errno::EACCES.into()), false);
     };
@@ -3124,6 +2922,7 @@ fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Repl
             "enrollment_id": parent.enrollment_id(),
             "cgroup": asked.cgroup.as_deref().unwrap_or("/services/kubelet"),
             "scope": new_scope,
+            "pin_provenance_v2": true,
         })
     } else {
         json!({
@@ -3131,6 +2930,7 @@ fn derive_service_cred_core(db: &mut Db, asked: &DeriveAsked, now: u64) -> (Repl
             "instance_id": asked.instance_id,
             "cgroup": asked.cgroup.as_deref().unwrap_or("/user"),
             "scope": new_scope,
+            "pin_provenance_v2": true,
         })
     };
     if let Some(hard) = hard_expires
@@ -3220,6 +3020,11 @@ fn renew_service_creds_in_db(db: &mut Db, ns: &str, hashes: &[String], now: u64)
                 continue;
             }
             if cred.is_service_account() {
+                revoked.push(hash.clone());
+                continue;
+            }
+            if !cred.has_pin_provenance_v2() {
+                db.revoke(ns, hash);
                 revoked.push(hash.clone());
                 continue;
             }
@@ -3670,6 +3475,352 @@ pub(crate) fn verify_registry_bearer_db_with_pin(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VerifyVolumeErr {
+    Forbidden,
+    SessionChanged,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_verified_volume_grant_db(
+    db: &Db,
+    token: &str,
+    has_cookie: bool,
+    cookie_ns: &str,
+    expected_uid: Option<u32>,
+    instance: Option<&str>,
+    asked_tenant: Option<&str>,
+    asked_volume: Option<&str>,
+    include_iam_kids: bool,
+    pinned_trust_sha384: Option<&str>,
+) -> std::result::Result<(crate::storage_do::VerifiedVolumeGrant, bool), VerifyVolumeErr> {
+    let Some(cred) = resolve_service_cred(db, token, has_cookie, cookie_ns) else {
+        return Err(VerifyVolumeErr::Forbidden);
+    };
+    if expected_uid.is_some_and(|exp| cred.uid != exp) {
+        return Err(VerifyVolumeErr::SessionChanged);
+    }
+    let resolved = (|| {
+        let mut scope = cred.scope()?;
+        if !scope.volumes
+            || cred.job().is_some()
+            || cred.instance_id().is_none()
+            || os_core::permissions::is_guest_id(cred.uid)
+            || cred.check_instance(instance).is_err()
+        {
+            return None;
+        }
+        let unrestricted_volume_scope = !scope.volumes_ro
+            && scope.volume_ids.is_empty()
+            && scope.ro_volume_ids.is_empty();
+        let sa_p = cred.sa_principal();
+        let tg = crate::tenancy::authorize_tenant_with_trust_pin(
+            db,
+            cred.uid,
+            cred.is_node(),
+            sa_p.as_deref(),
+            &mut scope,
+            cred.ns.strip_prefix("session."),
+            asked_tenant,
+            false,
+            crate::tenancy::TenantService::Volume {
+                volume_id: asked_volume,
+            },
+            pinned_trust_sha384,
+            true,
+            cred.has_pin_provenance_v2(),
+        )?;
+        if tg.force_ro {
+            scope.volumes_ro = true;
+        }
+        let tenant_admin = unrestricted_volume_scope
+            && !scope.sysroot_ro
+            && scope.namespace_id.is_none()
+            && scope.sysroot_id.is_none()
+            && tg.admin
+            && tg.tenant.strip_prefix("org-").is_none_or(|slug| {
+                let org = format!("org:{slug}");
+                crate::iam::check_tenant_permission(
+                    db,
+                    &org,
+                    slug,
+                    &org,
+                    Some("org"),
+                    None,
+                    cred.uid,
+                    sa_p.as_deref(),
+                    "volume.admin",
+                )
+                .allowed
+            });
+        let (kem_kid_hex, dsa_kid_hex, ml_dsa_87_pk_b64, caller_keys) =
+            crate::tenancy::resolve_caller_pqc_keys(db, &cred);
+        let iam_allowed_kids = if include_iam_kids && tg.volume_write {
+            asked_volume.map(|vol| {
+                crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol)
+                    .map(|dir| {
+                        dir.members
+                            .into_iter()
+                            .map(|m| m.kem_kid_hex)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        } else {
+            None
+        };
+        let now = auth::now();
+        // Phase 3 R2 H4: Re-verify source catalog DDI non-revocation, active cold-root delegation
+        // (against `OS_IMAGE_TRUST_SHA384` + rotated trust), active independent consumer pin, and
+        // cross-workspace visibility at volume-grant time for all `SysrootBacking::Oci` claims.
+        if !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+            db,
+            &tg.tenant,
+            tg.sysroot_id.as_deref(),
+            cred.uid,
+            cred.is_node(),
+            sa_p.as_deref(),
+            cred.ns.strip_prefix("session."),
+            scope.org_id.as_deref(),
+            pinned_trust_sha384,
+            now,
+        ) {
+            return None;
+        }
+        // Phase 3 R7 (`R6-H4`): Also verify `scope.sysroot_id` against live trust pin when it
+        // differs from `tg.sysroot_id` (companion RO ESP volume grant).
+        if scope.sysroot_id.as_deref().is_some()
+            && scope.sysroot_id.as_deref() != tg.sysroot_id.as_deref()
+            && !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+                db,
+                &tg.tenant,
+                scope.sysroot_id.as_deref(),
+                cred.uid,
+                cred.is_node(),
+                sa_p.as_deref(),
+                cred.ns.strip_prefix("session."),
+                scope.org_id.as_deref(),
+                pinned_trust_sha384,
+                now,
+            )
+        {
+            return None;
+        }
+        // Phase 3 (#134, `R6-H5` + `R6-H7`): grant `PublicUnencrypted` ONLY when unlocked human
+        // `root` targets a verified, non-revoked `official_public` `catalog_ddis` volume (or
+        // dual-signed `sig_version = 4` staging row) anchored to `OS_IMAGE_TRUST_SHA384`, carrying
+        // the signed root digest and staging revision into STORAGE's grant for epoch-0 -> epoch-1
+        // seal check.
+        let public_policy = if tg.allow_public_unencrypted {
+            pinned_trust_sha384.and_then(|pin| {
+                crate::tenancy::catalog::volume_public_unencrypted_policy(
+                    db,
+                    &tg.tenant,
+                    asked_volume,
+                    tg.sysroot_id.as_deref(),
+                    cred.uid,
+                    sa_p.as_deref(),
+                    cred.is_node(),
+                    Some(pin),
+                    now,
+                )
+            })
+        } else {
+            None
+        };
+        let allow_public_unencrypted = public_policy.is_some();
+        let expected_public_root_sha384 = public_policy
+            .as_ref()
+            .map(|p| p.expected_root_sha384.clone());
+        let public_staging_revision = public_policy.as_ref().and_then(|p| p.staging_revision);
+        let has_pending = !crate::tenancy::list_pending_volume_revocations(
+            db,
+            &tg.tenant,
+            asked_volume,
+        )
+        .is_empty();
+        let grant = crate::storage_do::VerifiedVolumeGrant {
+            grant: crate::storage_do::Grant {
+                tenant_admin,
+                can_read: tg.volume_read,
+                can_write: tg.volume_write,
+                volume_generation: tg.volume_generation,
+                fork_generation: None,
+                fork_destination: None,
+                tenant: tg.tenant,
+                ns: cred.ns,
+                owner: cred.token,
+                scope,
+                admin: tg.admin,
+                kem_kid_hex,
+                dsa_kid_hex,
+                ml_dsa_87_pk_b64,
+                caller_keys,
+                allow_public_unencrypted,
+                expected_public_root_sha384,
+                public_staging_revision,
+            },
+            iam_allowed_kids,
+        };
+        Some((grant, has_pending))
+    })();
+    resolved.ok_or(VerifyVolumeErr::Forbidden)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_verified_volume_grant_post_drain_db(
+    db: &Db,
+    expected_tenant: &str,
+    token: &str,
+    has_cookie: bool,
+    cookie_ns: &str,
+    expected_uid: Option<u32>,
+    instance: Option<&str>,
+    asked_tenant: Option<&str>,
+    asked_volume: Option<&str>,
+    include_iam_kids: bool,
+    pinned_trust_sha384: Option<&str>,
+) -> std::result::Result<crate::storage_do::VerifiedVolumeGrant, VerifyVolumeErr> {
+    let (fresh, _) = resolve_verified_volume_grant_db(
+        db,
+        token,
+        has_cookie,
+        cookie_ns,
+        expected_uid,
+        instance,
+        asked_tenant,
+        asked_volume,
+        include_iam_kids,
+        pinned_trust_sha384,
+    )?;
+    if fresh.grant.tenant != expected_tenant {
+        return Err(VerifyVolumeErr::Forbidden);
+    }
+    Ok(fresh)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_volume_member_keys_db(
+    db: &Db,
+    token: &str,
+    has_cookie: bool,
+    cookie_ns: &str,
+    expected_uid: Option<u32>,
+    instance: Option<&str>,
+    asked_tenant: Option<&str>,
+    vol_id: &str,
+    pinned_trust_sha384: Option<&str>,
+) -> std::result::Result<(crate::pack_gateway::VolumeMembersKeysResponse, bool), VerifyVolumeErr> {
+    let Some(cred) = resolve_service_cred(db, token, has_cookie, cookie_ns) else {
+        return Err(VerifyVolumeErr::Forbidden);
+    };
+    if expected_uid.is_some_and(|exp| cred.uid != exp) {
+        return Err(VerifyVolumeErr::SessionChanged);
+    }
+    let resolved = (|| {
+        let mut scope = cred.scope()?;
+        if !scope.volumes
+            || cred.job().is_some()
+            || cred.instance_id().is_none()
+            || os_core::permissions::is_guest_id(cred.uid)
+            || cred.check_instance(instance).is_err()
+        {
+            return None;
+        }
+        let sa_p = cred.sa_principal();
+        let tg = crate::tenancy::authorize_tenant_with_trust_pin(
+            db,
+            cred.uid,
+            cred.is_node(),
+            sa_p.as_deref(),
+            &mut scope,
+            cred.ns.strip_prefix("session."),
+            asked_tenant,
+            false,
+            crate::tenancy::TenantService::Volume {
+                volume_id: Some(vol_id),
+            },
+            pinned_trust_sha384,
+            true,
+            cred.has_pin_provenance_v2(),
+        )?;
+        if !tg.volume_read && !tg.volume_write {
+            return None;
+        }
+        let now = auth::now();
+        if !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+            db,
+            &tg.tenant,
+            tg.sysroot_id.as_deref(),
+            cred.uid,
+            cred.is_node(),
+            sa_p.as_deref(),
+            cred.ns.strip_prefix("session."),
+            scope.org_id.as_deref(),
+            pinned_trust_sha384,
+            now,
+        ) {
+            return None;
+        }
+        if scope.sysroot_id.as_deref().is_some()
+            && scope.sysroot_id.as_deref() != tg.sysroot_id.as_deref()
+            && !crate::tenancy::catalog::verify_volume_grant_catalog_claim_if_oci(
+                db,
+                &tg.tenant,
+                scope.sysroot_id.as_deref(),
+                cred.uid,
+                cred.is_node(),
+                sa_p.as_deref(),
+                cred.ns.strip_prefix("session."),
+                scope.org_id.as_deref(),
+                pinned_trust_sha384,
+                now,
+            )
+        {
+            return None;
+        }
+        let has_pending = !crate::tenancy::list_pending_volume_revocations(
+            db,
+            &tg.tenant,
+            Some(vol_id),
+        )
+        .is_empty();
+        let dir = crate::tenancy::list_volume_member_keys(db, &tg.tenant, vol_id)?;
+        Some((dir, has_pending))
+    })();
+    resolved.ok_or(VerifyVolumeErr::Forbidden)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_volume_member_keys_post_drain_db(
+    db: &Db,
+    expected_tenant: &str,
+    token: &str,
+    has_cookie: bool,
+    cookie_ns: &str,
+    expected_uid: Option<u32>,
+    instance: Option<&str>,
+    asked_tenant: Option<&str>,
+    vol_id: &str,
+    pinned_trust_sha384: Option<&str>,
+) -> std::result::Result<crate::pack_gateway::VolumeMembersKeysResponse, VerifyVolumeErr> {
+    let (fresh, _) = resolve_volume_member_keys_db(
+        db,
+        token,
+        has_cookie,
+        cookie_ns,
+        expected_uid,
+        instance,
+        asked_tenant,
+        vol_id,
+        pinned_trust_sha384,
+    )?;
+    if fresh.tenant != expected_tenant {
+        return Err(VerifyVolumeErr::Forbidden);
+    }
+    Ok(fresh)
+}
+
 /// Phase 3 R4 H4 + H3: Digest- and claim-holder-scoped live check for `StorageVolume` registry
 /// pull reads (`backfill_mode = "check_digest"`), returning `{ allowed, backfill }`.
 #[allow(clippy::too_many_arguments)]
@@ -3764,6 +3915,7 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
             };
             Reply::ok(json!({
                 "allowed": allowed,
+                "holder_readability_checked": true,
                 "backfill": backfill,
                 "release_trust_json": release_trust_json,
                 "claim_generation": claim_generation,
@@ -3845,6 +3997,7 @@ pub(crate) fn check_registry_bearer_digest_db_with_pin(
             };
             Reply::ok(json!({
                 "allowed": allowed,
+                "holder_readability_checked": true,
                 "backfill": backfill,
                 "release_trust_json": release_trust_json,
                 "claim_generation": claim_generation,
@@ -4625,6 +4778,7 @@ mod persisted_tests {
             "instance_id": "inst-1",
             "cgroup": "/user",
             "scope": RemoteScope::full(),
+            "pin_provenance_v2": true,
         })
         .to_string();
         let sr1 = "sr:acme:prod:one";
@@ -4908,6 +5062,7 @@ mod persisted_tests {
                 "instance_id": "inst-r7",
                 "cgroup": "/user",
                 "scope": stamped,
+                "pin_provenance_v2": true,
             });
             db.run(
                 "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
@@ -5090,6 +5245,473 @@ mod persisted_tests {
             db.credential_of("c-oci-bridge-2", "session.r7")
                 .unwrap()
                 .volume_pin_restricted()
+        );
+    }
+
+    #[test]
+    fn r8_worker_r7_h4_h6_h7_h8_closures() {
+        let mut db = Db::test_authority();
+        let now = auth::now();
+        crate::test_sql::user(&mut db, 802, "r8user");
+        db.run(
+            "INSERT INTO sessions(key, uid, expires, sudo_until) VALUES('r8', 802, ?, 0)",
+            vec![int(now + 3600)],
+        );
+        let owner = crate::tenancy::ApiCaller {
+            uid: 802,
+            username: "r8user".into(),
+            sa_principal: None,
+            session_key: Some("r8".into()),
+            scope: None,
+            cred: None,
+        };
+        assert_eq!(
+            crate::tenancy::create_org_db(
+                &mut db,
+                &owner,
+                os_cloud_iam::tenancy::CreateOrgReq {
+                    slug: "r8org".into(),
+                    display_name: "R8 Org".into(),
+                },
+                Some(16),
+            )
+            .status,
+            201
+        );
+        let mk_sr = |db: &mut Db, slug: &str, vol: Option<&str>, backing: &str, img: Option<&str>| {
+            let id = format!("sr:r8org:default:{slug}");
+            let tenant = vol.map(|_| "org-r8org");
+            db.run(
+                "INSERT INTO sysroots(id, org_id, namespace_id, slug, display_name, backing, tenant, volume_id, image_ref, labels_json, created_by, created_at, state, generation, catalog_id, expected_root_sha384, oci_pin_verified) \
+                 VALUES(?, 'org:r8org', 'ns:r8org:default', ?, ?, ?, ?, ?, ?, '{}', 802, ?, 'ready', 'gen-1', NULL, ?, 1)",
+                vec![
+                    text(&id),
+                    text(slug),
+                    text(slug),
+                    text(backing),
+                    tenant.into(),
+                    vol.into(),
+                    img.into(),
+                    int(now),
+                    text(&"cd".repeat(48)),
+                ],
+            );
+            crate::tenancy::get_sysroot_by_id(db, &id).unwrap()
+        };
+        let _sr_v1 = mk_sr(&mut db, "v1", Some("sr_r8org_default_v1"), "cowfs", None);
+        let sr_v2 = mk_sr(&mut db, "v2", Some("sr_r8org_default_v2"), "cowfs", None);
+        let sr_esp = mk_sr(&mut db, "esp", Some("sr_r8org_default_esp"), "cowfs", None);
+        let dig = "aa".repeat(32);
+        let sr_oci = mk_sr(
+            &mut db,
+            "oci-root",
+            None,
+            "oci",
+            Some(&format!("r8org/app@sha256:{dig}")),
+        );
+
+        let seed_cred = |db: &mut Db, raw_tok: &str, scope: &RemoteScope, provenance_v2: bool| {
+            let hash = auth::token_hash(raw_tok);
+            let mut stamped = scope.clone();
+            crate::iam::stamp_epoch(db, &mut stamped).unwrap();
+            let mut placement = json!({
+                "kind": "browser",
+                "instance_id": "inst-r8",
+                "cgroup": "/user",
+                "scope": stamped,
+            });
+            if provenance_v2 {
+                placement["pin_provenance_v2"] = json!(true);
+            }
+            db.run(
+                "INSERT OR REPLACE INTO credentials(token, ns, pid, uid, gid, groups, umask, started, owner, expires, placement, generation, cloud_access) \
+                 VALUES(?, 'session.r8', 0, 802, 802, '[802]', 18, ?, 'owner-r8', ?, ?, NULL, 1)",
+                vec![
+                    text(&hash),
+                    int(now),
+                    int(now + 3600),
+                    text(&placement.to_string()),
+                ],
+            );
+            hash
+        };
+
+        // 1. R7-H4 (AUTHORITY): pull-check HTTP 200 responses include `holder_readability_checked: true`
+        // for both PAT and session bearer credentials.
+        let mut pat_scope = RemoteScope {
+            org_id: Some("org:r8org".into()),
+            registry_pull: true,
+            registry_repos: vec!["r8org/other".into()],
+            ..Default::default()
+        };
+        crate::iam::stamp_epoch(&db, &mut pat_scope).unwrap();
+        let pat_resp = crate::api::create_pat_db(
+            &mut db,
+            802,
+            os_cloud_iam::identity::CreatePatReq {
+                label: "r8-pull".into(),
+                ttl_secs: Some(3600),
+                scope: Some(pat_scope),
+            },
+        );
+        assert_eq!(pat_resp.status, 201);
+        let pat_hash = auth::token_hash(pat_resp.body["token"].as_str().unwrap());
+        let pat_chk = check_registry_bearer_digest_db_with_pin(
+            &db,
+            802,
+            "org-r8org",
+            Some("pat"),
+            Some(&pat_hash),
+            Some("r8org/other"),
+            Some(&dig),
+            &[],
+            false,
+            false,
+            None,
+        );
+        assert_eq!(pat_chk.status, 200);
+        assert_eq!(pat_chk.body["holder_readability_checked"], json!(true));
+
+        let sess_pull_hash = seed_cred(
+            &mut db,
+            "tok-sess-pull",
+            &RemoteScope {
+                org_id: Some("org:r8org".into()),
+                registry_pull: true,
+                registry_repos: vec!["r8org/other".into()],
+                ..Default::default()
+            },
+            true,
+        );
+        let sess_chk = check_registry_bearer_digest_db_with_pin(
+            &db,
+            802,
+            "org-r8org",
+            Some("session.r8"),
+            Some(&sess_pull_hash),
+            Some("r8org/other"),
+            Some(&dig),
+            &[],
+            false,
+            false,
+            None,
+        );
+        assert_eq!(sess_chk.status, 200);
+        assert_eq!(sess_chk.body["holder_readability_checked"], json!(true));
+
+        // 2. R7-H6: Derived single-repo or transport-only (`net`/`overlay`) child with
+        // `volume_pin_restricted == true` MUST NOT read/write/patch/delete sibling sysroots!
+        let parent_hash = seed_cred(
+            &mut db,
+            "tok-parent-v1",
+            &RemoteScope {
+                org_id: Some("org:r8org".into()),
+                volumes: true,
+                volume_ids: vec!["sr_r8org_default_v1".into()],
+                cloud_fs: true,
+                registry_pull: true,
+                registry_repos: vec!["r8org/*".into()],
+                ..Default::default()
+            },
+            true,
+        );
+        let (r_drv, committed) = derive_service_cred_core(
+            &mut db,
+            &DeriveAsked {
+                ns: "session.r8".into(),
+                instance_id: "inst-r8".into(),
+                parent_hash: parent_hash.clone(),
+                new_hash: "c-r8-reg".into(),
+                scope: RemoteScope {
+                    volumes: false,
+                    registry_pull: true,
+                    registry_repos: vec!["r8org/app".into()],
+                    ..Default::default()
+                },
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: false,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert!(committed && r_drv.status == 200);
+        let reg_child = db.credential_of("c-r8-reg", "session.r8").unwrap();
+        assert!(reg_child.has_pin_provenance_v2());
+        assert!(reg_child.volume_pin_restricted());
+        let reg_caller = crate::tenancy::ApiCaller {
+            uid: 802,
+            username: "r8user".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: reg_child.scope(),
+            cred: Some(reg_child),
+        };
+        assert!(!reg_caller.includes_sysroot_read(&sr_v2));
+        assert!(!reg_caller.includes_sysroot_write(&sr_v2));
+        assert!(!reg_caller.includes_sysroot_write(&sr_oci));
+        assert!(
+            reg_caller.includes_sysroot_read(&sr_oci),
+            "exact-repo digest OCI claim read discovery must stay allowed for oci_bridge"
+        );
+        assert_eq!(
+            crate::tenancy::prepare_sysroot_delete_db(&mut db, &reg_caller, "r8org", "default", "v2")
+                .status,
+            403
+        );
+        assert_eq!(
+            crate::tenancy::prepare_sysroot_delete_db(
+                &mut db, &reg_caller, "r8org", "default", "oci-root"
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            crate::iam::require_iam(
+                &db,
+                "org:r8org",
+                "r8org",
+                &sr_v2.id,
+                &reg_caller,
+                "sysroot.roots.mount_rw",
+                true
+            )
+            .unwrap_err()
+            .status,
+            403
+        );
+        assert!(!reg_caller.includes_resource(
+            "org:r8org",
+            Some("ns:r8org:default"),
+            Some(&sr_v2.id),
+            Some("sr_r8org_default_v2")
+        ));
+
+        // 3. R7-H7: Legacy pre-R7 credential lacking `pin_provenance_v2` fails closed:
+        // `volume_pin_restricted() == true`, companion-RO denied, derive rejected, renewal revokes.
+        let companion_scope = RemoteScope {
+            org_id: Some("org:r8org".into()),
+            sysroot_id: Some(sr_oci.id.clone()),
+            volumes: true,
+            volumes_ro: true,
+            volume_ids: vec![sr_esp.volume_id.clone().unwrap()],
+            ..Default::default()
+        };
+        let legacy_hash = seed_cred(&mut db, "tok-legacy-comp", &companion_scope, false);
+        let v2_comp_tok = "tok-v2-comp";
+        let _v2_hash = seed_cred(&mut db, v2_comp_tok, &companion_scope, true);
+        let legacy_cred = db.credential_of(&legacy_hash, "session.r8").unwrap();
+        let v2_cred = db.credential_of(&_v2_hash, "session.r8").unwrap();
+        assert!(!legacy_cred.has_pin_provenance_v2());
+        assert!(legacy_cred.volume_pin_restricted());
+        assert!(v2_cred.has_pin_provenance_v2());
+        assert!(!v2_cred.volume_pin_restricted());
+        let legacy_caller = crate::tenancy::ApiCaller {
+            uid: 802,
+            username: "r8user".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: legacy_cred.scope(),
+            cred: Some(legacy_cred),
+        };
+        let v2_caller = crate::tenancy::ApiCaller {
+            uid: 802,
+            username: "r8user".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: v2_cred.scope(),
+            cred: Some(v2_cred),
+        };
+        assert!(!legacy_caller.allows_companion_ro());
+        assert!(legacy_caller.has_narrow_resource_pin());
+        assert!(!legacy_caller.includes_sysroot_write(&sr_v2));
+        assert!(v2_caller.allows_companion_ro());
+        // Legacy pre-R7 browser cred with erased empty `volume_ids: []` and `cloud_fs: true`
+        // is also forced `volume_pin_restricted() == true` and blocked from sibling sysroots!
+        let legacy_erased_hash = seed_cred(
+            &mut db,
+            "tok-legacy-erased",
+            &RemoteScope {
+                org_id: Some("org:r8org".into()),
+                cloud_fs: true,
+                volumes: false,
+                ..Default::default()
+            },
+            false,
+        );
+        let legacy_erased = db.credential_of(&legacy_erased_hash, "session.r8").unwrap();
+        assert!(legacy_erased.volume_pin_restricted());
+        let legacy_erased_caller = crate::tenancy::ApiCaller {
+            uid: 802,
+            username: "r8user".into(),
+            sa_principal: None,
+            session_key: None,
+            scope: legacy_erased.scope(),
+            cred: Some(legacy_erased),
+        };
+        assert!(legacy_erased_caller.has_narrow_resource_pin());
+        assert!(!legacy_erased_caller.includes_sysroot_read(&sr_v2));
+        assert!(!legacy_erased_caller.includes_sysroot_write(&sr_v2));
+        assert_eq!(
+            crate::tenancy::prepare_sysroot_delete_db(
+                &mut db,
+                &legacy_erased_caller,
+                "r8org",
+                "default",
+                "v2",
+            )
+            .status,
+            403
+        );
+        assert_eq!(
+            resolve_verified_volume_grant_db(
+                &db,
+                "tok-legacy-comp",
+                false,
+                "",
+                Some(802),
+                Some("inst-r8"),
+                Some("org-r8org"),
+                Some("sr_r8org_default_esp"),
+                false,
+                None,
+            )
+            .unwrap_err(),
+            VerifyVolumeErr::Forbidden,
+            "R7-H7: legacy cred without pin_provenance_v2 must be denied companion-RO elevation"
+        );
+        let (leg_drv, _) = derive_service_cred_core(
+            &mut db,
+            &DeriveAsked {
+                ns: "session.r8".into(),
+                instance_id: "inst-r8".into(),
+                parent_hash: legacy_hash.clone(),
+                new_hash: "c-laundered".into(),
+                scope: companion_scope,
+                cloud_access: false,
+                umask: None,
+                cgroup: None,
+                revoke_parent: false,
+                requested_expires: None,
+            },
+            now,
+        );
+        assert_eq!(leg_drv.status, 403, "R7-H7: legacy cred cannot derive new v2 child");
+        let (renew_reply, _) =
+            renew_service_creds_in_db(&mut db, "session.r8", std::slice::from_ref(&legacy_hash), now);
+        assert_eq!(renew_reply.body["revoked"], json!([legacy_hash]));
+        assert!(db.credential_of(&legacy_hash, "session.r8").is_none());
+        let (renew_v2, _) =
+            renew_service_creds_in_db(&mut db, "session.r8", std::slice::from_ref(&_v2_hash), now);
+        assert_eq!(renew_v2.body["revoked"], json!([]));
+        assert!(db.credential_of(&_v2_hash, "session.r8").is_some());
+        let _ = v2_comp_tok;
+
+        // 4. R7-H8: Post-drain `verify-volume` & `volume-members-keys` rebuild fresh grants from
+        // live post-drain DB state (downgraded `can_write`, rotated `volume_generation`, tenant check).
+        let (pre_grant, _) = resolve_verified_volume_grant_db(
+            &db,
+            "tok-parent-v1",
+            false,
+            "",
+            Some(802),
+            Some("inst-r8"),
+            Some("org-r8org"),
+            Some("sr_r8org_default_v1"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(pre_grant.grant.can_write);
+        assert_eq!(pre_grant.grant.volume_generation.as_deref(), Some("gen-1"));
+        assert!(pre_grant.iam_allowed_kids.is_some());
+        // Simulate concurrent write downgrade (viewer role) + volume generation bump during drain.
+        db.run(
+            "UPDATE org_members SET role = 'viewer' WHERE org_id = 'org:r8org' AND uid = 802",
+            vec![],
+        );
+        db.run(
+            "UPDATE sysroots SET generation = 'gen-2' WHERE id = 'sr:r8org:default:v1'",
+            vec![],
+        );
+        let post_grant = resolve_verified_volume_grant_post_drain_db(
+            &db,
+            "org-r8org",
+            "tok-parent-v1",
+            false,
+            "",
+            Some(802),
+            Some("inst-r8"),
+            Some("org-r8org"),
+            Some("sr_r8org_default_v1"),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(post_grant.grant.can_read);
+        assert!(
+            !post_grant.grant.can_write,
+            "R7-H8: post-drain grant must reflect write downgrade"
+        );
+        assert!(post_grant.grant.scope.volumes_ro);
+        assert!(post_grant.iam_allowed_kids.is_none());
+        assert_eq!(
+            post_grant.grant.volume_generation.as_deref(),
+            Some("gen-2"),
+            "R7-H8: post-drain grant must reflect fresh volume_generation"
+        );
+        assert_eq!(
+            resolve_verified_volume_grant_post_drain_db(
+                &db,
+                "org-other",
+                "tok-parent-v1",
+                false,
+                "",
+                Some(802),
+                Some("inst-r8"),
+                Some("org-r8org"),
+                Some("sr_r8org_default_v1"),
+                false,
+                None,
+            )
+            .unwrap_err(),
+            VerifyVolumeErr::Forbidden
+        );
+        let post_dir = resolve_volume_member_keys_post_drain_db(
+            &db,
+            "org-r8org",
+            "tok-parent-v1",
+            false,
+            "",
+            Some(802),
+            Some("inst-r8"),
+            Some("org-r8org"),
+            "sr_r8org_default_v1",
+            None,
+        )
+        .unwrap();
+        assert_eq!(post_dir.tenant, "org-r8org");
+        // Removing membership during drain denies post-drain `volume-members-keys`!
+        db.run(
+            "DELETE FROM org_members WHERE org_id = 'org:r8org' AND uid = 802",
+            vec![],
+        );
+        assert_eq!(
+            resolve_volume_member_keys_post_drain_db(
+                &db,
+                "org-r8org",
+                "tok-parent-v1",
+                false,
+                "",
+                Some(802),
+                Some("inst-r8"),
+                Some("org-r8org"),
+                "sr_r8org_default_v1",
+                None,
+            )
+            .unwrap_err(),
+            VerifyVolumeErr::Forbidden
         );
     }
 }
