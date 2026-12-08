@@ -6611,7 +6611,14 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
     return node;
   };
 
-  const launchStandalonePair = ({ isolated, initialProfile, onClaimHook = null, search = '?standalone=1' }) => {
+  const launchStandalonePair = ({
+    isolated,
+    initialProfile,
+    onClaimHook = null,
+    onCloseHook = null,
+    search = '?standalone=1',
+    consoleObj = console,
+  }) => {
     const idb = makeMemProfileIdb(initialProfile);
     const locks = createMockWebLocks();
     const rawStore = createBootProfileStore({ idb, locks });
@@ -6679,6 +6686,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       async close_clean_root() {
         this.closed = true;
         closeLog.push({ mode: 'isolated', uuid: this.opened?.uuid ?? null });
+        if (onCloseHook) await onCloseHook('isolated', this.opened?.uuid ?? null);
         return JSON.stringify({ ok: true });
       }
     };
@@ -6719,6 +6727,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
           async close_clean_with_prune() {
             closed = true;
             closeLog.push({ mode: 'non-isolated', uuid: opened.uuid });
+            if (onCloseHook) await onCloseHook('non-isolated', opened.uuid);
             return { ok: true };
           },
         };
@@ -6778,7 +6787,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       Blob: class { constructor(p) { this.parts = p; } },
       Uint8Array, ArrayBuffer,
       structuredClone: v => JSON.parse(JSON.stringify(v)),
-      console, setTimeout, clearTimeout,
+      console: consoleObj, setTimeout, clearTimeout,
       addEventListener() {},
       removeEventListener() {},
       postMessage(msg) { queueMicrotask(() => hostOnMsg?.({ data: msg })); },
@@ -6827,7 +6836,7 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       },
       addEventListener() {},
       removeEventListener() {},
-      console, setTimeout, clearTimeout,
+      console: consoleObj, setTimeout, clearTimeout,
       __vmCreateOfflineInstaller: () => mockInstaller,
       __vmCreateBootProfileStore: () => profileStore,
       __vmCreateCowfsStore: () => ({ async listVolumes() { return []; } }),
@@ -6938,6 +6947,118 @@ test('Phase 3 R6 (R5-H20 & R5-M26): standalone rebootWithBootEntry propagates co
       assert.equal(env.bootLog[1].opts?.cmdlineOverride, 'root=cowfs:UUID=auto rw os.test=r5h20', 'R5-H20: CAS-loss retry must preserve cmdlineOverride');
     } else {
       assert.equal(env.bootLog[1].oneshot, 'os-target.conf', 'R5-H20 non-COI: CAS-loss retry must preserve bootEntry via /boot/loader/oneshot');
+    }
+  }
+
+  // (c) R6-H18: Failed IndexedDB `claimVolumeUuid` on BOTH cold boot AND standalone menu reboot
+  //     (in both isolated and non-isolated modes, including when secondary close also throws!)
+  //     MUST close/prune the unclaimed candidate root, preserve the original claim error, revert
+  //     cached bootProfile, and reject subsequent runtime/file RPCs with ENODEV (0 stranded writes).
+  for (const isolated of [true, false]) {
+    for (const throwOnClose of [false, true]) {
+      const warns = [];
+      const quietConsole = { ...console, warn: (...a) => { warns.push(a.map(String).join(' ')); } };
+      // (c1) Cold boot claim failure
+      const coldEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        consoleObj: quietConsole,
+        onClaimHook: async () => {
+          throw new Error('IDB TransactionInactiveError (cold)');
+        },
+        onCloseHook: throwOnClose ? async () => { throw new Error('secondary close failure (cold)'); } : null,
+      });
+      const coldRes = await coldEnv.api.ready;
+      assert.equal(coldRes.error, 'IDB TransactionInactiveError (cold)', `R6-H18 cold (${isolated}, closeFail=${throwOnClose}): must preserve original error`);
+      assert.equal(coldEnv.closeLog.length, 1, `R6-H18 cold (${isolated}): must invoke close_clean_with_prune`);
+      assert.equal(coldEnv.closeLog[0].uuid, 'vol-prov-1');
+      const coldSync = coldEnv.rpcLog.filter(r => r.cmd === 'sync_boot_profile').at(-1);
+      assert.equal(coldSync?.args?.bootProfile?.root, 'ephemeral');
+      if (throwOnClose) {
+        assert.ok(warns.some(w => w.includes('failed to close unclaimed root')), 'R6-H18: must log secondary close error');
+      }
+      await assert.rejects(
+        () => coldEnv.api.writeFile('/etc/stranded-cold', 'nope'),
+        err => err?.errno === 'ENODEV',
+        `R6-H18 cold (${isolated}, closeFail=${throwOnClose}): writeFile must fail with ENODEV after failed claim`,
+      );
+      await assert.rejects(
+        () => coldEnv.api.exec('echo stranded'),
+        err => err?.errno === 'ENODEV',
+        `R6-H18 cold (${isolated}, closeFail=${throwOnClose}): exec must fail with ENODEV after failed claim`,
+      );
+      await assert.rejects(
+        () => coldEnv.callWorkerDirect('write_file', { path: '/etc/direct', bytes: [1] }),
+        err => err?.errno === 'ENODEV',
+      );
+      assert.equal(coldEnv.volumes.get('vol-prov-1').size, 0, 'R6-H18 cold: 0 writes may land on unclaimed candidate');
+
+      // (c2) Standalone menu reboot claim failure + clean recovery once IDB works again
+      warns.length = 0;
+      let failMenuClaim = false;
+      let failMenuClose = false;
+      const menuEnv = launchStandalonePair({
+        isolated,
+        initialProfile: { version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false },
+        consoleObj: quietConsole,
+        onClaimHook: async () => {
+          if (failMenuClaim) {
+            failMenuClose = throwOnClose;
+            throw new Error('IDB TransactionInactiveError (menu)');
+          }
+          return null;
+        },
+        onCloseHook: async () => {
+          if (failMenuClose) throw new Error('secondary close failure (menu)');
+        },
+      });
+      await menuEnv.api.ready;
+      await menuEnv.profileStore.save({ version: 1, root: 'ephemeral', default_user: 'user', generation: null, recovery: false });
+      menuEnv.closeLog.length = 0;
+      failMenuClaim = true;
+
+      await assert.rejects(
+        () => menuEnv.api.rebootWithBootEntry('local:os-alt.conf'),
+        err => err?.message === 'IDB TransactionInactiveError (menu)',
+        `R6-H18 menu (${isolated}, closeFail=${throwOnClose}): must preserve original error`,
+      );
+      const unclaimedUuid = menuEnv.bootLog.at(-1).uuid;
+      assert.ok(
+        menuEnv.closeLog.some(c => c.uuid === unclaimedUuid),
+        `R6-H18 menu (${isolated}): must invoke close_clean_with_prune for unclaimed candidate ${unclaimedUuid}`,
+      );
+      const menuSync = menuEnv.rpcLog.filter(r => r.cmd === 'sync_boot_profile').at(-1);
+      assert.equal(menuSync?.args?.bootProfile?.root, 'ephemeral');
+      if (throwOnClose) {
+        assert.ok(warns.some(w => w.includes('failed to close unclaimed root')), 'R6-H18 menu: must log secondary close error');
+      }
+      await assert.rejects(
+        () => menuEnv.api.writeFile('/etc/stranded-menu', 'nope'),
+        err => err?.errno === 'ENODEV',
+        `R6-H18 menu (${isolated}, closeFail=${throwOnClose}): writeFile must fail with ENODEV`,
+      );
+      await assert.rejects(
+        () => menuEnv.api.exec('echo stranded'),
+        err => err?.errno === 'ENODEV',
+        `R6-H18 menu (${isolated}, closeFail=${throwOnClose}): exec must fail with ENODEV`,
+      );
+      await assert.rejects(
+        () => menuEnv.api.readFile('/etc/stranded-menu'),
+        err => err?.errno === 'ENODEV',
+      );
+      await assert.rejects(
+        () => menuEnv.api.mkdir('/tmp/stranded'),
+        err => err?.errno === 'ENODEV',
+      );
+      assert.equal(menuEnv.volumes.get(unclaimedUuid).size, 0, 'R6-H18 menu: 0 writes may land on unclaimed candidate');
+
+      // Recovery: once IndexedDB recovers, a subsequent menu reboot succeeds cleanly.
+      failMenuClaim = false;
+      failMenuClose = false;
+      const recovered = await menuEnv.api.rebootWithBootEntry('local:os-alt.conf');
+      assert.equal(recovered.status.stage, 'stage2');
+      await menuEnv.api.writeFile('/etc/recovered', 'ok');
+      assert.equal(await menuEnv.api.readText('/etc/recovered'), 'ok');
     }
   }
 });

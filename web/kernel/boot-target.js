@@ -152,6 +152,8 @@ export function parseCanonicalBootRoot(cmdline) {
     if (token.startsWith('root=')) {
       hasRoot = true;
       root = token.slice(5);
+    } else if (token === 'root') {
+      hasRoot = true;
     } else if (token.startsWith('rootflags=')) {
       rootflags = token.slice(10);
     } else if (token === 'ro' || token === 'rw') {
@@ -165,25 +167,26 @@ export function parseCanonicalBootRoot(cmdline) {
     else if (flag === 'public_unencrypted') publicUnencrypted = true;
   }
   if (!hasRoot) {
-    return { valid: false, root: '', canonical: null, rootflags, readOnly, backing: null, error: 'Missing root= kernel parameter.' };
+    return { valid: false, hasRoot: false, root: '', canonical: null, rootflags, readOnly, backing: null, error: 'Missing root= kernel parameter.' };
   }
   if (!root) {
-    return { valid: false, root: '', canonical: null, rootflags, readOnly, backing: null, error: 'Empty root= kernel parameter.' };
+    return { valid: false, hasRoot: true, root: '', canonical: null, rootflags, readOnly, backing: null, error: 'Empty root= kernel parameter.' };
   }
   if (root === 'ephemeral' || root === 'tmpfs:ephemeral') {
-    return { valid: true, root, canonical: 'ephemeral', rootflags, readOnly, backing: null, error: null };
+    return { valid: true, hasRoot: true, root, canonical: 'ephemeral', rootflags, readOnly, backing: null, error: null };
   }
   if (root.startsWith('cowfs:UUID=') || root.startsWith('UUID=')) {
     const rest = root.startsWith('cowfs:UUID=') ? root.slice(11) : root.slice(5);
     if (!rest) {
-      return { valid: false, root, canonical: null, rootflags, readOnly, backing: null, error: 'Empty root=UUID= value.' };
+      return { valid: false, hasRoot: true, root, canonical: null, rootflags, readOnly, backing: null, error: 'Empty root=UUID= value.' };
     }
-    return { valid: true, root, canonical: `cowfs:UUID=${rest}`, rootflags, readOnly, backing: null, error: null };
+    return { valid: true, hasRoot: true, root, canonical: `cowfs:UUID=${rest}`, rootflags, readOnly, backing: null, error: null };
   }
   const match = /^(cloudfs:|cowfs:sr:|oci:sr:)(.*)$/.exec(root);
   if (!match) {
     return {
       valid: false,
+      hasRoot: true,
       root,
       canonical: null,
       rootflags,
@@ -199,6 +202,7 @@ export function parseCanonicalBootRoot(cmdline) {
   if (coords.length !== 3 || !coords.every(s => SLUG_RE.test(s))) {
     return {
       valid: false,
+      hasRoot: true,
       root,
       canonical: null,
       rootflags,
@@ -212,6 +216,7 @@ export function parseCanonicalBootRoot(cmdline) {
   if (backing === 'cowfs' && publicUnencrypted && !readOnly) {
     return {
       valid: false,
+      hasRoot: true,
       root,
       canonical: null,
       rootflags,
@@ -223,7 +228,7 @@ export function parseCanonicalBootRoot(cmdline) {
   const canonical = backing === 'cloudfs'
     ? `cloudfs:${orgSlug}:${nsSlug}:${slug}`
     : `${backing}:sr:${orgSlug}:${nsSlug}:${slug}`;
-  return { valid: true, root, canonical, rootflags, readOnly, backing, orgSlug, nsSlug, slug, error: null };
+  return { valid: true, hasRoot: true, root, canonical, rootflags, readOnly, backing, orgSlug, nsSlug, slug, error: null };
 }
 
 // Validate explicit Stage 0 boot-override fields (entry ID, preset source identity,
@@ -335,18 +340,41 @@ export function validateExplicitBootOverride(override) {
       };
     }
   }
+  if (override.cloudImageRef !== undefined && override.cloudImageRef !== null) {
+    if (typeof override.cloudImageRef !== 'string' || !override.cloudImageRef.trim()) {
+      return {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Invalid OCI image reference in boot options.',
+        detail: 'cloudImageRef must be a non-empty string.',
+        ...(effectiveEntry ? { entry_id: effectiveEntry } : {}),
+      };
+    }
+  }
   if (override.cmdlineOverride !== undefined && override.cmdlineOverride !== null) {
-    if (typeof override.cmdlineOverride !== 'string' || !override.cmdlineOverride.trim()) {
+    if (typeof override.cmdlineOverride !== 'string') {
+      return {
+        kind: 'not_bootable',
+        errno: 'EINVAL',
+        message: 'Invalid kernel command-line override.',
+        detail: 'cmdlineOverride must be a string.',
+        ...(effectiveEntry ? { entry_id: effectiveEntry } : {}),
+      };
+    }
+    if (!override.cmdlineOverride.trim()) {
       return {
         kind: 'not_bootable',
         errno: 'EINVAL',
         message: 'Empty kernel command-line override.',
-        detail: 'cmdlineOverride must contain a valid root= parameter.',
+        detail: 'cmdlineOverride must be a non-empty string.',
         ...(effectiveEntry ? { entry_id: effectiveEntry } : {}),
       };
     }
+    // Phase 3 R6-M27: Allow signed-UKI cmdline edits omitting `root=` (e.g. `quiet`,
+    // `systemd.volatile=yes`); Stage 1 merges unlocked args onto the signed UKI default_cmdline
+    // (and still rejects missing `root=` for non-UKI entries). Validate strictly when `root=` is present.
     const parsedRoot = parseCanonicalBootRoot(override.cmdlineOverride);
-    if (!parsedRoot.valid) {
+    if (parsedRoot.hasRoot && !parsedRoot.valid) {
       return {
         kind: 'not_bootable',
         errno: 'EINVAL',

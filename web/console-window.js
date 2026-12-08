@@ -102,6 +102,7 @@ function zeroizeBufferSafe(buf) {
 if (IS_WORKER) {
   let runtime = null;
   let kernel = null;
+  let closingKernel = false;
   let wasmBindgenCached = null;
   let executorMod = null;
   let store = null;
@@ -621,6 +622,12 @@ if (IS_WORKER) {
     }
   }
 
+  function requireActiveRuntime() {
+    if (closingKernel || (!kernel && !runtime)) {
+      throw Object.assign(new Error('Standalone runtime is not mounted.'), { errno: 'ENODEV' });
+    }
+  }
+
   self.onmessage = async ({ data }) => {
     const { id, cmd, args = {} } = data;
     try {
@@ -757,9 +764,11 @@ if (IS_WORKER) {
           break;
         }
         case 'status':
+          requireActiveRuntime();
           result = kernel ? JSON.parse(kernel.standalone_status()) : runtime.status();
           break;
         case 'boot_menu_inspect':
+          requireActiveRuntime();
           result = kernel ? JSON.parse(await kernel.boot_menu_inspect()) : await runtime.boot_menu_inspect();
           break;
         case 'reboot_with_boot_entry': {
@@ -835,6 +844,7 @@ if (IS_WORKER) {
           break;
         }
         case 'exec': {
+          requireActiveRuntime();
           if (kernel && executorMod) {
             const st = JSON.parse(kernel.standalone_status());
             const cp = st.console_proc;
@@ -856,52 +866,63 @@ if (IS_WORKER) {
           break;
         }
         case 'read_file':
+          requireActiveRuntime();
           result = [...(kernel
             ? await kernel.standalone_read_file(args.path, Boolean(args.sudo))
             : await runtime.read_file(args.path, Boolean(args.sudo)))];
           break;
         case 'write_file':
+          requireActiveRuntime();
           result = kernel
             ? await kernel.standalone_write_file(args.path, new Uint8Array(args.bytes), args.mode ?? 0o644, Boolean(args.sudo))
             : await runtime.write_file(args.path, new Uint8Array(args.bytes), args.mode ?? 0o644, Boolean(args.sudo));
           break;
         case 'mkdir':
+          requireActiveRuntime();
           if (kernel) await kernel.standalone_mkdir(args.path, args.mode ?? 0o755, Boolean(args.sudo));
           else await runtime.mkdir(args.path, args.mode ?? 0o755, Boolean(args.sudo));
           result = true;
           break;
         case 'unlink':
+          requireActiveRuntime();
           if (kernel) await kernel.standalone_unlink(args.path, Boolean(args.sudo));
           else await runtime.unlink(args.path, Boolean(args.sudo));
           result = true;
           break;
         case 'stat':
+          requireActiveRuntime();
           result = kernel
             ? JSON.parse(await kernel.standalone_stat(args.path, args.follow ?? true, Boolean(args.sudo)))
             : await runtime.stat(args.path, args.follow ?? true, Boolean(args.sudo));
           break;
         case 'statfs':
+          requireActiveRuntime();
           result = kernel
             ? JSON.parse(await kernel.standalone_statfs(args.path))
             : await runtime.statfs(args.path);
           break;
         case 'readdir':
+          requireActiveRuntime();
           result = kernel
             ? JSON.parse(await kernel.standalone_readdir(args.path, Boolean(args.sudo)))
             : await runtime.readdir(args.path, Boolean(args.sudo));
           break;
         case 'sync_fs':
+          requireActiveRuntime();
           result = kernel ? JSON.parse(await kernel.standalone_sync_fs()) : await runtime.sync_fs();
           break;
         case 'snapshot':
+          requireActiveRuntime();
           result = kernel ? JSON.parse(await kernel.standalone_snapshot(args.name)) : await runtime.snapshot(args.name);
           break;
         case 'run_cowfsck':
+          requireActiveRuntime();
           result = kernel
             ? JSON.parse(await kernel.standalone_run_cowfsck(store, args.volumeUuid ?? null))
             : await runtime.run_cowfsck(args.volumeUuid ?? null);
           break;
         case 'rollback_snapshot':
+          requireActiveRuntime();
           await refreshStandaloneTrustForReboot();
           if (kernel) {
             const rolledUuid = await kernel.standalone_rollback_fork(store, args.snapshotName);
@@ -916,6 +937,7 @@ if (IS_WORKER) {
           }
           break;
         case 'fork_from_recovery':
+          requireActiveRuntime();
           await refreshStandaloneTrustForReboot();
           if (kernel) {
             const nextProfile = structuredClone(lastBootArgs.bootProfile);
@@ -929,6 +951,7 @@ if (IS_WORKER) {
           }
           break;
         case 'switch_root_attempt':
+          requireActiveRuntime();
           if (kernel) await kernel.standalone_switch_root_attempt(args.callerPid, args.newroot, args.initPath);
           else await runtime.switch_root_attempt(args.callerPid, args.newroot, args.initPath);
           result = true;
@@ -937,22 +960,42 @@ if (IS_WORKER) {
           result = await store.listVolumes({ probeLocks: args.probeLocks ?? true });
           break;
         case 'flush_for_suspend':
-          result = kernel
-            ? JSON.parse(await kernel.flush_root())
-            : (runtime ? await runtime.flush_for_suspend() : null);
+          result = closingKernel
+            ? null
+            : kernel
+              ? JSON.parse(await kernel.flush_root())
+              : (runtime ? await runtime.flush_for_suspend() : null);
           break;
         case 'close_clean_with_prune':
           cancelPendingCrypttabPrompts('shutdown');
-          if (kernel) {
-            await stopStandalonePid1();
-            result = JSON.parse(await kernel.close_clean_root());
-          } else {
-          if (runtime) {
-            result = await runtime.close_clean_with_prune();
+          if (kernel && !closingKernel) {
+            const activeKernel = kernel;
+            closingKernel = true;
+            try {
+              await stopStandalonePid1();
+              if (executorMod) {
+                if (standaloneSessionId) {
+                  await Promise.resolve(executorMod.endWorkspace?.(standaloneSessionId)).catch(() => {});
+                }
+                await Promise.resolve(executorMod.resetMountHost?.()).catch(() => {});
+                await Promise.resolve(executorMod.reconcile?.()).catch(() => {});
+              }
+              kernel = null;
+              self.kernel = null;
+              standaloneSessionId = '';
+              result = JSON.parse(await activeKernel.close_clean_root());
+            } finally {
+              closingKernel = false;
+              kernel = null;
+              self.kernel = null;
+              standaloneSessionId = '';
+            }
+          } else if (runtime) {
+            const activeRuntime = runtime;
             runtime = null;
+            result = await activeRuntime.close_clean_with_prune();
           } else {
             result = null;
-          }
           }
           break;
         default:
@@ -1762,6 +1805,17 @@ async function runStandaloneOfflineBoot(params) {
     output.scrollTop = output.scrollHeight;
   }
 
+  // Phase 3 R6-H18: Always restore cached profile, close/prune the unclaimed candidate root,
+  // and invalidate active worker runtime dispatch before rethrowing a claimVolumeUuid error.
+  async function cleanupFailedVolumeClaim(fallbackProfile) {
+    await rpc.call('sync_boot_profile', { bootProfile: fallbackProfile }).catch(syncErr => {
+      console.warn('[console-window] failed to restore boot profile after claim error:', syncErr);
+    });
+    await rpc.call('close_clean_with_prune').catch(closeErr => {
+      console.warn('[console-window] failed to close unclaimed root after claim error:', closeErr);
+    });
+  }
+
   async function bootSequence() {
     transcriptLines.push('[stage0] Loading local BootProfile (os-boot-profile-v1)...');
     render();
@@ -1876,7 +1930,7 @@ async function runStandaloneOfflineBoot(params) {
               writerMode: transition.writerMode,
             });
           } catch (err) {
-            await rpc.call('sync_boot_profile', { bootProfile: freshProfile }).catch(() => {});
+            await cleanupFailedVolumeClaim(freshProfile);
             throw err;
           }
           if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {
@@ -1990,7 +2044,7 @@ async function runStandaloneOfflineBoot(params) {
                 writerMode: transition.writerMode,
               });
             } catch (err) {
-              await rpc.call('sync_boot_profile', { bootProfile: freshProfile }).catch(() => {});
+              await cleanupFailedVolumeClaim(freshProfile);
               throw err;
             }
             if (!claim.won && claim.volumeUuid && claim.volumeUuid !== transition.volumeUuid) {

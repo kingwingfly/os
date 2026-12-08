@@ -3553,4 +3553,253 @@ self.__r6Test = {
     assert.equal(bootAttempts.length, 1, `${label} must only boot after interactive recovery selection`);
     assert.equal(bootAttempts[0].bootEntry, 'local:os-default.conf', label);
   }
+
+  // --- 6. R6-H17: Preset-only stored selection (no bootEntry) + equivalent ?boot_entry= retains pin ---
+  const { validateExplicitBootOverride } = await import('../web/kernel/boot-target.js');
+  const localPreset = {
+    id: 'os-app.conf',
+    source: { kind: 'local' },
+    qualified_id: 'local:os-app.conf',
+    title: 'App Preset',
+    linux: '/vmlinuz-os-wasm',
+    options: ['root=oci:sr:acme:default:app ro'],
+  };
+  for (const urlParam of ['os-app.conf', 'local:os-app.conf']) {
+    const presetEquiv = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(urlParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({
+          bootEntryOverride: localPreset,
+          cloudImageRef: refA,
+          cloudCatalogId: 'cat-a',
+        }),
+      }),
+    });
+    assert.equal(presetEquiv.bootOverrideError, undefined, `R6-H17 (${urlParam}): unexpected error`);
+    assert.equal(presetEquiv.bootEntry, 'local:os-app.conf');
+    assert.equal(presetEquiv.bootEntryFromUrl, true);
+    assert.deepEqual(presetEquiv.bootEntryOverride, localPreset);
+    assert.equal(presetEquiv.cloudImageRef, refA, `R6-H17 (${urlParam}): must preserve stored cloudImageRef`);
+    assert.equal(presetEquiv.cloudCatalogId, 'cat-a');
+  }
+  // Preset-only with bare `id` (omitting `source` and `qualified_id`) also matches bare and `local:`.
+  const minimalPreset = { id: 'os-app.conf', title: 'Minimal', linux: '/vmlinuz-os-wasm', options: ['root=oci:sr:acme:default:app ro'] };
+  for (const urlParam of ['os-app.conf', 'local:os-app.conf']) {
+    const ov = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(urlParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntryOverride: minimalPreset, cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(ov.bootOverrideError, undefined);
+    assert.deepEqual(ov.bootEntryOverride, minimalPreset);
+    assert.equal(ov.cloudImageRef, refA);
+  }
+  // Without URL ?boot_entry=, preset-only selection preserves override & pin without inventing bootEntry.
+  const presetNoUrl = readBootOverride({
+    search: '',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({ bootEntryOverride: localPreset, cloudImageRef: refA }),
+    }),
+  });
+  assert.equal(presetNoUrl.bootEntry, undefined);
+  assert.deepEqual(presetNoUrl.bootEntryOverride, localPreset);
+  assert.equal(presetNoUrl.cloudImageRef, refA);
+  assert.equal(presetNoUrl.bootOverrideError, undefined);
+
+  // Different entry ID or distinct `cloud:` source supersedes preset-only stored selection.
+  for (const otherParam of ['os-other.conf', 'cloud:org-acme/vol-esp/os-app.conf']) {
+    const replaced = readBootOverride({
+      search: `?boot_entry=${encodeURIComponent(otherParam)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntryOverride: localPreset, cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(replaced.bootOverrideError, undefined);
+    assert.equal(replaced.bootEntryOverride, undefined, `R6-H17: ${otherParam} must drop preset`);
+    assert.equal(replaced.cloudImageRef, undefined, `R6-H17: ${otherParam} must drop pin`);
+  }
+  // Cloud preset-only retains pin on matching `cloud:` URL and drops it on bare/`local:`.
+  const cloudPreset = {
+    id: 'os-app.conf',
+    source: { kind: 'cloud', tenant: 'org-acme', volume_id: 'vol-esp' },
+    qualified_id: 'cloud:org-acme/vol-esp/os-app.conf',
+    title: 'Cloud App',
+    linux: '/vmlinuz-os-wasm',
+    options: ['root=oci:sr:acme:default:app ro'],
+  };
+  const cloudPresetMatch = readBootOverride({
+    search: '?boot_entry=cloud:org-acme/vol-esp/os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: cloudPreset,
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(cloudPresetMatch.bootOverrideError, undefined);
+  assert.equal(cloudPresetMatch.cloudImageRef, refA);
+  assert.deepEqual(cloudPresetMatch.bootEntryOverride, cloudPreset);
+  const cloudPresetVsLocal = readBootOverride({
+    search: '?boot_entry=os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: cloudPreset,
+        cloudEspTenant: 'org-acme',
+        cloudEspVolumeId: 'vol-esp',
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(cloudPresetVsLocal.bootOverrideError, undefined);
+  assert.equal(cloudPresetVsLocal.bootEntryOverride, undefined);
+  assert.equal(cloudPresetVsLocal.cloudImageRef, undefined);
+
+  // Mismatched/invalid preset-only overrides reject cleanly with EINVAL (without silently dropping pin
+  // when URL targets either conflicted ID, while unrelated recovery URL can still supersede).
+  for (const [label, badPreset, search] of [
+    ['mismatched qualified_id (no URL)', { id: 'os-app.conf', qualified_id: 'local:os-other.conf' }, ''],
+    ['mismatched qualified_id (URL matches id)', { id: 'os-app.conf', qualified_id: 'local:os-other.conf' }, '?boot_entry=os-app.conf'],
+    ['mismatched qualified_id (URL matches qid)', { id: 'os-app.conf', qualified_id: 'local:os-other.conf' }, '?boot_entry=local:os-other.conf'],
+    ['bare qualified_id', { id: 'os-app.conf', qualified_id: 'os-app.conf' }, '?boot_entry=local:os-app.conf'],
+    ['missing id with qualified_id', { qualified_id: 'local:os-app.conf' }, '?boot_entry=local:os-app.conf'],
+    ['invalid local source tenant', { id: 'os-app.conf', source: { kind: 'local', tenant: 'org-acme' } }, '?boot_entry=os-app.conf'],
+    ['invalid id traversal (no URL)', { id: '../evil.conf' }, ''],
+    ['non-object preset (no URL)', 'not-an-object', ''],
+  ]) {
+    const res = readBootOverride({
+      search,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntryOverride: badPreset, cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(res.bootOverrideError?.kind, 'not_bootable', `R6-H17 (${label})`);
+    assert.equal(res.bootOverrideError?.errno, 'EINVAL', `R6-H17 (${label})`);
+  }
+  const rescueSupersedesBadPreset = readBootOverride({
+    search: '?boot_entry=local:os-rescue.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: { id: 'os-app.conf', qualified_id: 'local:os-other.conf' },
+        cloudImageRef: refA,
+      }),
+    }),
+  });
+  assert.equal(rescueSupersedesBadPreset.bootOverrideError, undefined);
+  assert.equal(rescueSupersedesBadPreset.bootEntry, 'local:os-rescue.conf');
+  assert.equal(rescueSupersedesBadPreset.bootEntryOverride, undefined);
+  assert.equal(rescueSupersedesBadPreset.cloudImageRef, undefined);
+
+  // Live client.js boot() check: preset-only + bare ?boot_entry=os-app.conf catches recreated refB!
+  stage0Events.length = 0;
+  bootAttempts.length = 0;
+  signInCalls.length = 0;
+  const livePresetOv = readBootOverride({
+    search: '?boot_entry=os-app.conf',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({
+        bootEntryOverride: localPreset,
+        cloudImageRef: refA,
+        cloudCatalogId: 'cat-a',
+      }),
+    }),
+  });
+  await bootSb.__r6Test.boot({ ...livePresetOv, testStores });
+  assert.equal(stage0Events.length, 1, 'R6-H17: live boot must keep refA and reject recreated refB');
+  assert.equal(stage0Events[0]?.failure?.kind, 'not_bootable');
+  assert.match(stage0Events[0]?.failure?.message ?? '', /image reference conflicts/i);
+  assert.equal(signInCalls.length, 0);
+
+  // --- 7. R6-M27: Allow signed-UKI cmdline edits omitting root= while validating root= strictly ---
+  assert.deepEqual(
+    { valid: parseCanonicalBootRoot('quiet').valid, hasRoot: parseCanonicalBootRoot('quiet').hasRoot },
+    { valid: false, hasRoot: false },
+  );
+  for (const ukiEdit of ['quiet', 'systemd.volatile=yes', 'quiet loglevel=3 systemd.volatile=yes']) {
+    assert.equal(validateExplicitBootOverride({ cmdlineOverride: ukiEdit }), null, `R6-M27: should allow '${ukiEdit}'`);
+    const urlUki = readBootOverride({
+      search: `?cmdline=${encodeURIComponent(ukiEdit)}`,
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cloudImageRef: refA }),
+      }),
+    });
+    assert.equal(urlUki.bootOverrideError, undefined, `R6-M27 URL '${ukiEdit}'`);
+    assert.equal(urlUki.cmdlineOverride, ukiEdit);
+    assert.equal(urlUki.cloudImageRef, refA);
+    assert.equal(isBootOverrideRootReplaced(urlUki, 'root=oci:sr:acme:default:app ro'), false);
+    const storedUki = readBootOverride({
+      search: '',
+      pathname: '/',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cmdlineOverride: ukiEdit }),
+      }),
+    });
+    assert.equal(storedUki.bootOverrideError, undefined, `R6-M27 stored '${ukiEdit}'`);
+    assert.equal(storedUki.cmdlineOverride, ukiEdit);
+  }
+  for (const badRootEdit of ['quiet root=', 'quiet root=oci:sr:BAD', 'quiet root', 'root=unknown:foo', 'root=cowfs:sr:acme:default:app rw rootflags=public_unencrypted']) {
+    assert.equal(validateExplicitBootOverride({ cmdlineOverride: badRootEdit })?.errno, 'EINVAL', `R6-M27 must still reject '${badRootEdit}'`);
+    assert.equal(readBootOverride({ search: `?cmdline=${encodeURIComponent(badRootEdit)}`, pathname: '/' }).bootOverrideError?.errno, 'EINVAL');
+  }
+  assert.equal(validateExplicitBootOverride({ cmdlineOverride: '' })?.errno, 'EINVAL');
+  assert.equal(validateExplicitBootOverride({ cmdlineOverride: '   ' })?.errno, 'EINVAL');
+
+  // --- 8. R6-M28: Reject non-string (and blank) stored cmdlineOverride / cloudImageRef ---
+  for (const badVal of [123, 0, false, true, {}, [], '', '   ']) {
+    const badStoredCmd = readBootOverride({
+      search: '',
+      pathname: '/terminal.html',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cmdlineOverride: badVal }),
+      }),
+    });
+    assert.equal(badStoredCmd?.bootOverrideError?.kind, 'not_bootable', `R6-M28 cmdline=${JSON.stringify(badVal)}`);
+    assert.equal(badStoredCmd?.bootOverrideError?.errno, 'EINVAL', `R6-M28 cmdline=${JSON.stringify(badVal)}`);
+
+    const badStoredImg = readBootOverride({
+      search: '',
+      pathname: '/terminal.html',
+      sessionStorage: makeStorage({
+        'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cloudImageRef: badVal }),
+      }),
+    });
+    assert.equal(badStoredImg?.bootOverrideError?.kind, 'not_bootable', `R6-M28 cloudImageRef=${JSON.stringify(badVal)}`);
+    assert.equal(badStoredImg?.bootOverrideError?.errno, 'EINVAL', `R6-M28 cloudImageRef=${JSON.stringify(badVal)}`);
+  }
+  // Non-string stored cmdlineOverride is rejected even when a valid URL ?cmdline= is also present.
+  const badStoredCmdWithUrl = readBootOverride({
+    search: `?cmdline=${encodeURIComponent('root=oci:sr:acme:default:app ro')}`,
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cmdlineOverride: 42, cloudImageRef: refA }),
+    }),
+  });
+  assert.equal(badStoredCmdWithUrl.bootOverrideError?.errno, 'EINVAL');
+  // Live client.js boot() check: non-string stored cloudImageRef must NOT fall back to sr.image_ref!
+  stage0Events.length = 0;
+  bootAttempts.length = 0;
+  signInCalls.length = 0;
+  const liveBadImgOv = readBootOverride({
+    search: '',
+    pathname: '/',
+    sessionStorage: makeStorage({
+      'os-boot-override': JSON.stringify({ bootEntry: 'os-app.conf', cloudImageRef: { bad: true } }),
+    }),
+  });
+  await bootSb.__r6Test.boot({ ...liveBadImgOv, testStores });
+  assert.equal(stage0Events.length, 1, 'R6-M28: malformed cloudImageRef must pause at stage0_menu');
+  assert.equal(stage0Events[0]?.failure?.errno, 'EINVAL');
+  assert.equal(signInCalls.length, 0);
 });
