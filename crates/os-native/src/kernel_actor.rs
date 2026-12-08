@@ -199,6 +199,65 @@ async fn mount_returning_id_seam(
         .await
 }
 
+/// R6-H8 (#134) seam wrapper for `CowFs::has_dirty_overlay` (`@p3-r7-vfs-cli`, `#1233`).
+/// Integrator 1-line swap: `fs.has_dirty_overlay()`.
+fn cowfs_has_dirty_overlay_seam<H: cowtree::HeadStore, P: cowtree::PackStore>(
+    fs: &CowFs<H, P>,
+) -> bool {
+    fs.ms_until_dirty_deadline().is_some() || fs.pending_commit_op_id().is_some()
+}
+
+/// R6-B1 (#134) seam wrapper for `Vfs::move_mount_root_expected` (`@p3-r7-vfs-cli`, `#1233`).
+/// Integrator 1-line swap: `vfs.move_mount_root_expected(pid, source, target, flags, expected_root_source).await`.
+async fn move_mount_root_expected_seam(
+    vfs: &Vfs,
+    pid: u32,
+    source: &str,
+    target: &str,
+    flags: u64,
+    expected_root_source: Option<vfs::MountId>,
+) -> vfs::Result<vfs::MountId> {
+    if (flags & mount_flags::MS_MOVE) == 0
+        || (flags & (mount_flags::MS_BIND | mount_flags::MS_REMOUNT)) != 0
+    {
+        return Err(Errno::EINVAL);
+    }
+    let proc_ns = vfs
+        .process_namespace(pid)
+        .unwrap_or_else(|_| vfs.system_namespace());
+    let ns_root_id = proc_ns.borrow().root_mount_id();
+    let targets_ns_root = matches!(
+        vfs.resolve_open(
+            pid,
+            StartAnchor::AtFdCwd,
+            target,
+            abi::O_PATH | abi::O_NOFOLLOW,
+        )
+        .await,
+        Ok(vfs::WalkResult::Found { ref pin, ref entry, .. })
+            if pin.id() == ns_root_id && entry.handle.node == pin.root_node()
+    );
+    if targets_ns_root {
+        match vfs
+            .resolve_open(pid, StartAnchor::AtFdCwd, source, abi::O_PATH)
+            .await
+        {
+            Ok(vfs::WalkResult::Found { pin, entry, .. })
+                if entry.handle.node == pin.root_node()
+                    && proc_ns.borrow().contains_mount(pin.id()) =>
+            {
+                if expected_root_source != Some(pin.id()) {
+                    return Err(Errno::EACCES);
+                }
+            }
+            Ok(_) => return Err(Errno::EINVAL),
+            Err(e) => return Err(e),
+        }
+    }
+    vfs.mount_returning_id(pid, source, target, None, flags, None)
+        .await
+}
+
 /// Shared single-threaded Stage 1 `/sysroot` `os.cowfs.root.sha384` head-pin verification state
 /// bridging `Call::Mount` target inspection and the async `FsType::Cowfs` system mounter
 /// (`#134` R4-H17 / R5-H12).
@@ -284,6 +343,17 @@ impl NativeSysrootPinContext {
             None if expected.is_some() => Err(Errno::EACCES),
             None => Ok(()),
         }
+    }
+
+    /// Return the exact verified Stage 1 `/sysroot` [`vfs::MountId`] matching the active signed
+    /// head pin, or `None` if no matching `/sysroot` mount has been verified yet (`#134` R6-B1).
+    pub(crate) fn expected_switch_root_mount_id(&self) -> Option<vfs::MountId> {
+        let expected = (*self.expected_pin.borrow())?;
+        self.verified_root
+            .borrow()
+            .as_ref()
+            .filter(|vr| vr.root_digest == expected)
+            .map(|vr| vr.mount_id)
     }
 
     /// Verify that the exact [`vfs::MountId`] being promoted to `/` by `switch_root` (`MS_MOVE`)
@@ -2569,6 +2639,15 @@ impl KernelActor {
                                 if !existing.has_subvol(&opts.subvol) {
                                     return Err(Errno::ENOENT);
                                 }
+                                // R6-H8 (#134): Require a clean, quiescent handle before reusing a
+                                // live `CowFs` subvolume view during pinned `/sysroot` acquisition
+                                // so `current_head().root` covers every visible byte.
+                                if root_pin_ctx_m.is_acquiring_sysroot()
+                                    && root_pin_ctx_m.has_expected_pin()
+                                    && cowfs_has_dirty_overlay_seam(&existing)
+                                {
+                                    return Err(Errno::EBUSY);
+                                }
                                 root_pin_ctx_m.verify_if_acquiring(
                                     &existing.volume_id().0,
                                     None,
@@ -2601,6 +2680,19 @@ impl KernelActor {
                         if source.strip_prefix("volume:") == Some(abi::boot::ESP_VOLUME_ID)
                             && let Some(esp_fs) = esp_cf_m.borrow().clone()
                         {
+                            // R6-H8 (#134): Require the requested subvolume to exist, reject a
+                            // dirty overlay during pinned `/sysroot` acquisition, and mount/wrap
+                            // the exact requested `opts.subvol` instead of unconditionally serving
+                            // `esp_fs.root()`.
+                            if !esp_fs.has_subvol(&opts.subvol) {
+                                return Err(Errno::ENOENT);
+                            }
+                            if root_pin_ctx_m.is_acquiring_sysroot()
+                                && root_pin_ctx_m.has_expected_pin()
+                                && cowfs_has_dirty_overlay_seam(&esp_fs)
+                            {
+                                return Err(Errno::EBUSY);
+                            }
                             root_pin_ctx_m.verify_if_acquiring(
                                 abi::boot::ESP_VOLUME_ID,
                                 None,
@@ -2608,10 +2700,14 @@ impl KernelActor {
                                 &esp_fs.current_head().root,
                             )?;
                             let esp_ro = ro || esp_fs.is_read_only();
-                            let root = esp_fs.root();
-                            let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&esp_fs)));
+                            let view = esp_fs.open_subvol_view(&opts.subvol)?;
+                            let root = view.root();
+                            let dev = Rc::new(cowfs_volume_device_for_subvol(
+                                Rc::clone(&esp_fs),
+                                &opts.subvol,
+                            ));
                             let backing = Rc::new(
-                                MountBacking::new(esp_fs as Rc<dyn Filesystem>, FsType::Cowfs)
+                                MountBacking::new(view, FsType::Cowfs)
                                     .with_ceilings(esp_ro, false)
                                     .with_volume_device(dev),
                             );
@@ -3923,6 +4019,111 @@ impl KernelActor {
         }
     }
 
+    /// Shared checked mount implementation invoked by BOTH `KernelCmd::Mount` (Wasm `host_mount`
+    /// used by packaged `early_init.wasm` and `switch_root`) AND RPC `Call::Mount` (`#134` R4-H17
+    /// / R5-H12 / R6-B1). Binds `os.cowfs.root.sha384` head-pin verification strictly to Stage 1
+    /// PID 1 `/sysroot` acquisition, commits the exact attached `MountId`, and verifies the exact
+    /// source `MountId` strictly BEFORE mutating `/` on `switch_root` (`MS_MOVE`).
+    pub(crate) async fn mount_checked(
+        &self,
+        pid: u32,
+        source: &str,
+        target: &str,
+        fstype: Option<&str>,
+        flags: u64,
+        data: Option<&str>,
+    ) -> vfs::Result<()> {
+        let proc_ns = self
+            .vfs
+            .process_namespace(pid)
+            .unwrap_or_else(|_| self.vfs.system_namespace());
+        let is_stage1_unswitched = pid == 1 && !proc_ns.borrow().is_root_switched();
+        let is_stage1_move = is_stage1_unswitched
+            && (flags & mount_flags::MS_MOVE) != 0
+            && (flags & (mount_flags::MS_BIND | mount_flags::MS_REMOUNT)) == 0;
+        if is_stage1_move && self.sysroot_pin_ctx.has_expected_pin() {
+            let expected_root_source = self.sysroot_pin_ctx.expected_switch_root_mount_id();
+            let moved_id = move_mount_root_expected_seam(
+                &self.vfs,
+                pid,
+                source,
+                target,
+                flags,
+                expected_root_source,
+            )
+            .await?;
+            if proc_ns.borrow().is_root_switched() {
+                self.sysroot_pin_ctx.verify_switch_root_mount_id(moved_id)?;
+                self.sysroot_pin_ctx
+                    .verify_switch_root_mount_id(proc_ns.borrow().root_mount_id())?;
+            }
+            return Ok(());
+        }
+
+        let is_sysroot_acquire = if is_stage1_unswitched
+            && fstype == Some("cowfs")
+            && (flags
+                & (mount_flags::MS_BIND | mount_flags::MS_MOVE | mount_flags::MS_REMOUNT))
+                == 0
+        {
+            let cwd = self.vfs.getcwd(pid).await.unwrap_or_else(|_| "/".into());
+            if is_stage1_sysroot_mount_target(&cwd, target) {
+                true
+            } else if let (Ok(sys_st), Ok(tgt_st)) = (
+                self.vfs.statat(1, StartAnchor::Root, "/sysroot", false).await,
+                self.vfs.statat(pid, StartAnchor::AtFdCwd, target, true).await,
+            ) {
+                sys_st.dev == tgt_st.dev && sys_st.ino == tgt_st.ino
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let _acquire_guard = self.sysroot_pin_ctx.begin_acquire(is_sysroot_acquire);
+        if is_sysroot_acquire {
+            let mount_id = mount_returning_id_seam(
+                &self.vfs,
+                pid,
+                source,
+                target,
+                fstype,
+                flags,
+                data,
+            )
+            .await?;
+            if let Err(e) = self.sysroot_pin_ctx.commit_acquire(mount_id) {
+                let detached = {
+                    let mut ns_mut = proc_ns.borrow_mut();
+                    if ns_mut.contains_mount(mount_id) {
+                        ns_mut.detach_subtree(mount_id).ok()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entries) = detached {
+                    for entry in entries {
+                        let _ = entry.root_open.close().await;
+                        if let Some(att) = entry.parent {
+                            let _ = att.mountpoint_open.close().await;
+                        }
+                    }
+                }
+                return Err(e);
+            }
+            Ok(())
+        } else {
+            self.vfs
+                .mount(pid, source, target, fstype, flags, data)
+                .await?;
+            if is_stage1_move && proc_ns.borrow().is_root_switched() {
+                self.sysroot_pin_ctx
+                    .verify_switch_root_mount_id(proc_ns.borrow().root_mount_id())?;
+            }
+            Ok(())
+        }
+    }
+
     /// Execute one `KernelCmd` inside the single-threaded `LocalSet` Kernel Actor.
     pub async fn handle_cmd(&mut self, cmd: KernelCmd) {
         match cmd {
@@ -4308,9 +4509,10 @@ impl KernelActor {
                 data,
                 reply,
             } => {
+                // R6-B1 (#134): Route Wasm `host_mount` (`early_init.wasm` / `switch_root`)
+                // through the exact same checked mount helper as RPC `Call::Mount`.
                 let res = self
-                    .vfs
-                    .mount(
+                    .mount_checked(
                         pid,
                         source.as_deref().unwrap_or(""),
                         &target,
@@ -6084,149 +6286,20 @@ impl KernelActor {
                 fstype,
                 flags,
                 data,
-            } => {
-                // R4-H17 / R5-H12 (#134): Bind `os.cowfs.root.sha384` head-pin verification
-                // strictly to Stage 1 PID 1 `/sysroot` acquisition, require a verified pending
-                // record when pinned, record its exact attached `MountId`, and verify that exact
-                // `MountId` is promoted when PID 1 executes `switch_root` (`MS_MOVE` onto `/`).
-                let proc_ns = self
-                    .vfs
-                    .process_namespace(pid)
-                    .unwrap_or_else(|_| self.vfs.system_namespace());
-                let is_stage1_unswitched = pid == 1 && !proc_ns.borrow().is_root_switched();
-                let is_stage1_move = is_stage1_unswitched
-                    && (flags & mount_flags::MS_MOVE) != 0
-                    && (flags & (mount_flags::MS_BIND | mount_flags::MS_REMOUNT)) == 0;
-                let switch_root_preflight = if is_stage1_move
-                    && self.sysroot_pin_ctx.has_expected_pin()
-                {
-                    let ns_root_id = proc_ns.borrow().root_mount_id();
-                    let targets_ns_root = matches!(
-                        self.vfs
-                            .resolve_open(
-                                pid,
-                                StartAnchor::AtFdCwd,
-                                &target,
-                                abi::O_PATH | abi::O_NOFOLLOW,
-                            )
-                            .await,
-                        Ok(vfs::WalkResult::Found { ref pin, ref entry, .. })
-                            if pin.id() == ns_root_id && entry.handle.node == pin.root_node()
-                    );
-                    if targets_ns_root {
-                        match self
-                            .vfs
-                            .resolve_open(pid, StartAnchor::AtFdCwd, &source, abi::O_PATH)
-                            .await
-                        {
-                            Ok(vfs::WalkResult::Found { pin, entry, .. })
-                                if entry.handle.node == pin.root_node()
-                                    && proc_ns.borrow().contains_mount(pin.id()) =>
-                            {
-                                self.sysroot_pin_ctx.verify_switch_root_mount_id(pin.id())
-                            }
-                            Ok(_) => Err(Errno::EINVAL),
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        Ok(())
-                    }
-                } else {
-                    Ok(())
-                };
-                if let Err(e) = switch_root_preflight {
-                    ret_err(e)
-                } else {
-                    let is_sysroot_acquire = if is_stage1_unswitched
-                        && fstype.as_deref() == Some("cowfs")
-                        && (flags
-                            & (mount_flags::MS_BIND
-                                | mount_flags::MS_MOVE
-                                | mount_flags::MS_REMOUNT))
-                            == 0
-                    {
-                        let cwd = self.vfs.getcwd(pid).await.unwrap_or_else(|_| "/".into());
-                        if is_stage1_sysroot_mount_target(&cwd, &target) {
-                            true
-                        } else if let (Ok(sys_st), Ok(tgt_st)) = (
-                            self.vfs.statat(1, StartAnchor::Root, "/sysroot", false).await,
-                            self.vfs.statat(pid, StartAnchor::AtFdCwd, &target, true).await,
-                        ) {
-                            sys_st.dev == tgt_st.dev && sys_st.ino == tgt_st.ino
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    let _acquire_guard = self.sysroot_pin_ctx.begin_acquire(is_sysroot_acquire);
-                    if is_sysroot_acquire {
-                        match mount_returning_id_seam(
-                            &self.vfs,
-                            pid,
-                            &source,
-                            &target,
-                            fstype.as_deref(),
-                            flags,
-                            data.as_deref(),
-                        )
-                        .await
-                        {
-                            Ok(mount_id) => {
-                                if let Err(e) = self.sysroot_pin_ctx.commit_acquire(mount_id) {
-                                    let detached = {
-                                        let mut ns_mut = proc_ns.borrow_mut();
-                                        if ns_mut.contains_mount(mount_id) {
-                                            ns_mut.detach_subtree(mount_id).ok()
-                                        } else {
-                                            None
-                                        }
-                                    };
-                                    if let Some(entries) = detached {
-                                        for entry in entries {
-                                            let _ = entry.root_open.close().await;
-                                            if let Some(att) = entry.parent {
-                                                let _ = att.mountpoint_open.close().await;
-                                            }
-                                        }
-                                    }
-                                    ret_err(e)
-                                } else {
-                                    ret_ok(Value::Null)
-                                }
-                            }
-                            Err(e) => ret_err(e),
-                        }
-                    } else {
-                        match self
-                            .vfs
-                            .mount(
-                                pid,
-                                &source,
-                                &target,
-                                fstype.as_deref(),
-                                flags,
-                                data.as_deref(),
-                            )
-                            .await
-                        {
-                            Ok(()) => {
-                                if is_stage1_move
-                                    && proc_ns.borrow().is_root_switched()
-                                    && let Err(e) = self.sysroot_pin_ctx.verify_switch_root_mount_id(
-                                        proc_ns.borrow().root_mount_id(),
-                                    )
-                                {
-                                    ret_err(e)
-                                } else {
-                                    ret_ok(Value::Null)
-                                }
-                            }
-                            Err(e) => ret_err(e),
-                        }
-                    }
-                }
-            }
+            } => match self
+                .mount_checked(
+                    pid,
+                    &source,
+                    &target,
+                    fstype.as_deref(),
+                    flags,
+                    data.as_deref(),
+                )
+                .await
+            {
+                Ok(()) => ret_ok(Value::Null),
+                Err(e) => ret_err(e),
+            },
             Call::Umount2 { target, flags } => match self.vfs.umount2(pid, &target, flags).await {
                 Ok(()) => ret_ok(Value::Null),
                 Err(e) => ret_err(e),
@@ -8840,4 +8913,520 @@ fn r4_h17_native_root_pin_bound_strictly_to_sysroot_acquisition() {
         unpinned.verify_switch_root_mount_id(vfs::MountId(99)),
         Ok(())
     );
+}
+
+#[tokio::test]
+async fn r6_b1_and_r6_h8_kernel_cmd_mount_enforces_pin_pre_move_and_subvol_hygiene() {
+    let dir = std::env::temp_dir().join(format!("r6-b1-{}", crate::dev_backend::new_uuid_v4()));
+    fs::create_dir(&dir).unwrap();
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            let hs = Rc::new(NativeSqliteHeadStore::open(&dir).unwrap());
+            let ps = Rc::new(NativePackStore::open(&dir).unwrap());
+            let now = Timespec {
+                sec: 1_735_011_000,
+                nsec: 0,
+            };
+            let clk: Rc<dyn Fn() -> Timespec> = Rc::new(move || now);
+            let rcred = Cred::root();
+            let mut wo = abi::fs::OpenOptions::new();
+            wo.write(true);
+            let mut ro = abi::fs::OpenOptions::new();
+            ro.read(true);
+
+            // Prepare a real CowFS root volume (`vol-good`) with `@` and `@app` subvolumes.
+            let good_vol = VolumeId("vol-good".into());
+            CowFs::format_volume(&*hs, &*ps, good_vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let good_rw = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    good_vol.clone(),
+                    CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            good_rw.create_subvol("@app", 0o755).await.unwrap();
+            let root_h = good_rw.root();
+            good_rw.mkdir(&rcred, &root_h, "carrier", 0o755).await.unwrap();
+            let app_view = good_rw.open_subvol_view("@app").unwrap();
+            let app_root = app_view.root();
+            let (_, aoh) = app_view
+                .create(&rcred, &app_root, "tag", 0o644, &wo)
+                .await
+                .unwrap();
+            app_view
+                .write_at(&aoh, b"subvol-app", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            app_view.release(&aoh).await.unwrap();
+            let good_head = good_rw.commit_tx_group().await.unwrap();
+
+            // R6-H8 Case 3: dirty uncommitted overlay on an already-open RW `CowFs` is detected
+            // by `cowfs_has_dirty_overlay_seam` before verifying `current_head().root`!
+            assert!(!cowfs_has_dirty_overlay_seam(&good_rw));
+            let (_, doh) = app_view
+                .create(&rcred, &app_root, "dirty", 0o644, &wo)
+                .await
+                .unwrap();
+            app_view
+                .write_at(&doh, b"uncommitted", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            app_view.release(&doh).await.unwrap();
+            assert!(
+                cowfs_has_dirty_overlay_seam(&good_rw),
+                "R6-H8: uncommitted overlay write must be rejected during pinned acquisition"
+            );
+            let committed_head = good_rw.commit_tx_group().await.unwrap();
+            assert!(!cowfs_has_dirty_overlay_seam(&good_rw));
+            assert_ne!(committed_head.root, good_head.root);
+            drop(app_view);
+            good_rw.close_clean().await.unwrap();
+
+            // R6-H8 Case 3b: Preopened ESP reuse verifies requested subvol exists and serves
+            // the requested subvol (`@alt`), never silently falling back to `esp_fs.root()`.
+            let esp_vol = VolumeId(abi::boot::ESP_VOLUME_ID.into());
+            CowFs::format_volume(&*hs, &*ps, esp_vol.clone(), 0, 0, 0o755, now)
+                .await
+                .unwrap();
+            let esp_fs = Rc::new(
+                CowFs::open(
+                    Rc::clone(&hs),
+                    Rc::clone(&ps),
+                    esp_vol.clone(),
+                    CowFsOpenMode::ReadWrite(cowtree::WriterMode::Exclusive),
+                    CowFsConfig::local_native(Rc::clone(&clk)),
+                )
+                .await
+                .unwrap(),
+            );
+            esp_fs.create_subvol("@alt", 0o755).await.unwrap();
+            let alt_view = esp_fs.open_subvol_view("@alt").unwrap();
+            let alt_root = alt_view.root();
+            let (_, eoh) = alt_view
+                .create(&rcred, &alt_root, "which", 0o644, &wo)
+                .await
+                .unwrap();
+            alt_view
+                .write_at(&eoh, b"from-alt", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            alt_view.release(&eoh).await.unwrap();
+            let eroot = esp_fs.root();
+            let (_, roh) = esp_fs
+                .create(&rcred, &eroot, "which", 0o644, &wo)
+                .await
+                .unwrap();
+            esp_fs
+                .write_at(&roh, b"from-primary", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            esp_fs.release(&roh).await.unwrap();
+            esp_fs.commit_tx_group().await.unwrap();
+            assert!(!esp_fs.has_subvol("@missing"));
+            let alt_ent = alt_view.lookup(&rcred, &alt_root, "which").await.unwrap();
+            let alt_oh = alt_view.open(&rcred, &alt_ent.handle, &ro).await.unwrap();
+            let mut alt_buf = [0u8; 32];
+            let alt_n = alt_view.read_at(&alt_oh, &mut alt_buf, 0).await.unwrap();
+            assert_eq!(&alt_buf[..alt_n], b"from-alt");
+            alt_view.release(&alt_oh).await.unwrap();
+            drop(alt_view);
+
+            // Build a Stage 1 `KernelActor` with a signed head pin and exercise `KernelCmd::Mount`
+            // (the exact `wasi_host.rs` `host_mount` dispatch path used by `early_init.wasm`).
+            let initramfs = Rc::new(MemFs::new(
+                FsId("tmpfs:r6-b1-stage1".into()),
+                1,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let sysroot_pin_ctx = NativeSysrootPinContext::default();
+            sysroot_pin_ctx.set_expected_pin(Some(committed_head.root));
+            let pin_m = sysroot_pin_ctx.clone();
+            let hs_m = Rc::clone(&hs);
+            let ps_m = Rc::clone(&ps);
+            let clk_m = Rc::clone(&clk);
+            let esp_m = Rc::clone(&esp_fs);
+            let factory = vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0)));
+            factory.register_async_system_mounter(
+                FsType::Cowfs,
+                move |_cred, source, _flags, data| {
+                    let pin_m = pin_m.clone();
+                    let hs_m = Rc::clone(&hs_m);
+                    let ps_m = Rc::clone(&ps_m);
+                    let clk_m = Rc::clone(&clk_m);
+                    let esp_m = Rc::clone(&esp_m);
+                    Box::pin(async move {
+                        let subvol = data
+                            .as_deref()
+                            .and_then(|d| d.strip_prefix("subvol="))
+                            .unwrap_or("@");
+                        if source == "volume:bad-head" {
+                            let wrong_digest = cowtree::Digest::from_slice(&[0xee; 48]).unwrap();
+                            pin_m.verify_if_acquiring("bad-head", None, subvol, &wrong_digest)?;
+                        }
+                        if source.strip_prefix("volume:") == Some(abi::boot::ESP_VOLUME_ID) {
+                            if !esp_m.has_subvol(subvol) {
+                                return Err(Errno::ENOENT);
+                            }
+                            if pin_m.is_acquiring_sysroot()
+                                && pin_m.has_expected_pin()
+                                && cowfs_has_dirty_overlay_seam(&esp_m)
+                            {
+                                return Err(Errno::EBUSY);
+                            }
+                            pin_m.verify_if_acquiring(
+                                abi::boot::ESP_VOLUME_ID,
+                                None,
+                                subvol,
+                                &esp_m.current_head().root,
+                            )?;
+                            let view = esp_m.open_subvol_view(subvol)?;
+                            let root = view.root();
+                            let dev = Rc::new(cowfs_volume_device_for_subvol(
+                                Rc::clone(&esp_m),
+                                subvol,
+                            ));
+                            return Ok(MountedFs {
+                                backing: Rc::new(
+                                    MountBacking::new(view, FsType::Cowfs)
+                                        .with_ceilings(true, false)
+                                        .with_volume_device(dev),
+                                ),
+                                root,
+                                root_in_fs: "/".into(),
+                            });
+                        }
+                        let vid = VolumeId(
+                            source.strip_prefix("volume:").unwrap_or(&source).to_string(),
+                        );
+                        let fs = Rc::new(
+                            CowFs::open(
+                                hs_m,
+                                ps_m,
+                                vid,
+                                CowFsOpenMode::ReadOnly,
+                                CowFsConfig::local_native(clk_m).with_subvol(subvol),
+                            )
+                            .await?,
+                        );
+                        if let Err(e) = pin_m.verify_if_acquiring(
+                            &fs.volume_id().0,
+                            None,
+                            subvol,
+                            &fs.current_head().root,
+                        ) {
+                            let _ = fs.close_clean().await;
+                            return Err(e);
+                        }
+                        let root = fs.root();
+                        let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
+                        Ok(MountedFs {
+                            backing: Rc::new(
+                                MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
+                                    .with_ceilings(true, false)
+                                    .with_volume_device(dev),
+                            ),
+                            root,
+                            root_in_fs: "/".into(),
+                        })
+                    })
+                },
+            );
+            let vfs = Vfs::boot(
+                "r6-b1-test",
+                Rc::new(MountBacking::new(initramfs, FsType::TmpFs)),
+                "tmpfs",
+                Rc::new(factory),
+            )
+            .await
+            .unwrap();
+            let sys_ns = vfs.system_namespace();
+            let initial_root_id = sys_ns.borrow().root_mount_id();
+            for p in ["/sysroot", "/decoy", "/carrier"] {
+                vfs.mkdirat(1, StartAnchor::Root, p, 0o755).await.unwrap();
+            }
+            for (name, p) in [("decoy", "/decoy"), ("carrier", "/carrier")] {
+                let mfs = Rc::new(MemFs::new(
+                    FsId(format!("tmpfs:{name}")),
+                    2,
+                    0,
+                    0,
+                    0o755,
+                    Box::new(|| (0, 0)),
+                ));
+                vfs.mount_on_namespace(
+                    &sys_ns,
+                    &rcred,
+                    Rc::new(MountBacking::new(mfs, FsType::TmpFs)),
+                    None,
+                    "tmpfs",
+                    p,
+                    MountFlags::default(),
+                    0,
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+
+            let wake = WakeBus::new();
+            let (cmd_tx, _cmd_rx) = mpsc::unbounded_channel::<KernelCmd>();
+            let hook_tx = cmd_tx.clone();
+            let hangup_tx = cmd_tx.clone();
+            let ptys = PtyTable::new(
+                Arc::new(move |pgrp, signal| {
+                    let _ = hook_tx.send(KernelCmd::KillPgrp { pgrp, signal });
+                }),
+                Arc::new(move |number, pgrp, sid| {
+                    let _ = hangup_tx.send(KernelCmd::PtyHangup { number, pgrp, sid });
+                }),
+            );
+            let loop_reg = LoopRegistry::new();
+            let gui_caller = Rc::new(Cell::new(None));
+            let headless_gui = Rc::new(HeadlessHostAdapter::default());
+            let gui_reg = GuiDeviceRegistry::new(
+                Rc::clone(&headless_gui) as Rc<dyn os_gui_proto::GuiHostSink>,
+                Rc::clone(&gui_caller),
+            );
+            let (overlay, tun_sink) =
+                NativeOverlayRuntime::new(NativeOverlayConfig::default(), Arc::clone(&wake));
+            let tun_reg = Rc::new(TunRegistry::with_policy(
+                tun_sink,
+                Rc::clone(&gui_caller),
+                TunPolicy {
+                    allow_root_open: false,
+                },
+            ));
+            let dev_backend = crate::dev_backend::build_native_dev_backend(
+                loop_reg.clone(),
+                gui_reg,
+                Rc::clone(&tun_reg),
+            );
+            let dev_fs = Rc::new(DevTmpFs::new(
+                FsId("devtmpfs:r6-b1".into()),
+                3,
+                Box::new(|| (0, 0)),
+                dev_backend,
+            ));
+            let gui_reg = Rc::clone(&dev_fs.backend().inner().registry);
+            let tun_reg = Rc::clone(&dev_fs.backend().registry);
+            let proc_table = Rc::new(RefCell::new(LocalProcessTable::new(
+                InstanceIdentity {
+                    instance: "r6-b1-test".into(),
+                    host: "local".into(),
+                },
+                1,
+            )));
+            proc_table.borrow_mut().boot_init("local", 1).unwrap();
+            let mut actor = KernelActor {
+                instance_id: "r6-b1-test".into(),
+                state_dir: dir.clone(),
+                release: None,
+                boot_profile: NativeBootProfile::default(),
+                vfs: vfs.clone(),
+                proc_table,
+                accounts: LocalAccountStore::new(),
+                head_store: Rc::clone(&hs),
+                pack_store: Rc::clone(&ps),
+                cowfs_mounts: Rc::new(RefCell::new(Vec::new())),
+                root_cowfs: Rc::new(RefCell::new(None)),
+                root_volume_uuid: Rc::new(RefCell::new(None)),
+                sysroot_pin_ctx: sysroot_pin_ctx.clone(),
+                dev_fs,
+                dev_pts: Rc::new(DevPtsFs::new(
+                    FsId("devpts:r6-b1".into()),
+                    4,
+                    Box::new(|| (0, 0)),
+                    DefaultDeviceBackend,
+                )),
+                vblk: Rc::new(VblkRegistry::new()),
+                loop_reg,
+                gui_reg,
+                gui_caller,
+                _headless_gui: headless_gui,
+                tun_reg,
+                overlay,
+                socks: UnixSocketTable::new(),
+                mount_host: MountHostServer::new(),
+                kubelet_host: crate::kubelet::KubeletHostServer::new(),
+                netd_host: crate::netd::NetdHostServer::default(),
+                export_bridge: NativeExportBridge::default(),
+                exportd_pids: HashSet::new(),
+                exportd_sha384: None,
+                init_pids: HashSet::new(),
+                init_sha384: None,
+                kubelet_pids: HashSet::new(),
+                kubelet_sha384: None,
+                netd_pids: HashSet::new(),
+                netd_sha384: None,
+                trusted_gui_digests: HashMap::new(),
+                verified_gui_images: HashMap::new(),
+                gui_unit_images: HashMap::new(),
+                sig_ctrls: HashMap::new(),
+                rights_side_table: HashMap::new(),
+                next_rights_handle: 1,
+                wake,
+                ptys,
+                clock: Rc::clone(&clk),
+                closed: false,
+            };
+
+            async fn send_mount(
+                actor: &mut KernelActor,
+                src: &str,
+                tgt: &str,
+                fstype: Option<&str>,
+                flags: u64,
+                data: Option<&str>,
+            ) -> vfs::Result<()> {
+                let (reply, rx) = tokio::sync::oneshot::channel();
+                let cmd = KernelCmd::Mount {
+                    pid: 1,
+                    source: Some(src.to_string()),
+                    target: tgt.to_string(),
+                    fstype: fstype.map(str::to_string),
+                    flags,
+                    data: data.map(str::to_string),
+                    reply,
+                };
+                actor.handle_cmd(cmd).await;
+                rx.await.unwrap()
+            }
+
+            // 1. Mismatching CowFS head via `KernelCmd::Mount` (`host_mount`) MUST fail closed!
+            let bad_res = send_mount(
+                &mut actor,
+                "volume:bad-head",
+                "/sysroot",
+                Some("cowfs"),
+                mount_flags::MS_RDONLY,
+                None,
+            )
+            .await;
+            assert_eq!(bad_res, Err(Errno::EACCES));
+            assert!(sysroot_pin_ctx.verified_root().is_none());
+
+            // 2. `switch_root` `MS_MOVE` before any verified `/sysroot` MUST fail closed BEFORE
+            // mutating the namespace!
+            let early_move = send_mount(
+                &mut actor,
+                "/decoy",
+                "/",
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            )
+            .await;
+            assert_eq!(early_move, Err(Errno::EACCES));
+            assert!(!sys_ns.borrow().is_root_switched());
+            assert_eq!(sys_ns.borrow().root_mount_id(), initial_root_id);
+
+            // 2b. R6-H8 Case 3b: nonexistent ESP subvolume fails with ENOENT; dirty ESP fails
+            // pinned `/sysroot` acquisition with EBUSY.
+            let missing_esp = send_mount(
+                &mut actor,
+                &format!("volume:{}", abi::boot::ESP_VOLUME_ID),
+                "/sysroot",
+                Some("cowfs"),
+                mount_flags::MS_RDONLY,
+                Some("subvol=@missing"),
+            )
+            .await;
+            assert_eq!(missing_esp, Err(Errno::ENOENT));
+            let eroot_dirty = esp_fs.root();
+            let (_, e_dirty_oh) = esp_fs
+                .create(&rcred, &eroot_dirty, "pending", 0o644, &wo)
+                .await
+                .unwrap();
+            esp_fs
+                .write_at(&e_dirty_oh, b"dirty-esp", abi::fs::WriteAt::Offset(0))
+                .await
+                .unwrap();
+            esp_fs.release(&e_dirty_oh).await.unwrap();
+            let dirty_esp = send_mount(
+                &mut actor,
+                &format!("volume:{}", abi::boot::ESP_VOLUME_ID),
+                "/sysroot",
+                Some("cowfs"),
+                mount_flags::MS_RDONLY,
+                Some("subvol=@alt"),
+            )
+            .await;
+            assert_eq!(dirty_esp, Err(Errno::EBUSY));
+            esp_fs.commit_tx_group().await.unwrap();
+
+            // 3. Matching CowFS head via `KernelCmd::Mount` succeeds and binds exact `MountId`.
+            let ok_res = send_mount(
+                &mut actor,
+                "volume:vol-good",
+                "/sysroot",
+                Some("cowfs"),
+                mount_flags::MS_RDONLY,
+                None,
+            )
+            .await;
+            assert_eq!(ok_res, Ok(()));
+            let verified = sysroot_pin_ctx
+                .verified_root()
+                .expect("verified sysroot must be recorded");
+            assert_eq!(verified.root_digest, committed_head.root);
+
+            // 4. Non-root `MS_MOVE` (e.g. `/carrier` -> `/sysroot/carrier`) still succeeds.
+            let carrier_move = send_mount(
+                &mut actor,
+                "/carrier",
+                "/sysroot/carrier",
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            )
+            .await;
+            assert_eq!(carrier_move, Ok(()));
+            assert!(!sys_ns.borrow().is_root_switched());
+
+            // 5. Wrong `MountId` (`MS_MOVE` of `/decoy` onto `/`) via `KernelCmd::Mount` MUST fail
+            // with EACCES strictly BEFORE switching `/`!
+            let wrong_move = send_mount(
+                &mut actor,
+                "/decoy",
+                "/",
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            )
+            .await;
+            assert_eq!(wrong_move, Err(Errno::EACCES));
+            assert!(
+                !sys_ns.borrow().is_root_switched(),
+                "R6-B1: wrong MountId must be rejected BEFORE mutating /"
+            );
+            assert_eq!(sys_ns.borrow().root_mount_id(), initial_root_id);
+
+            // 6. Exact verified `/sysroot` `MountId` promotes cleanly to `/`.
+            let good_move = send_mount(
+                &mut actor,
+                "/sysroot",
+                "/",
+                None,
+                mount_flags::MS_MOVE,
+                None,
+            )
+            .await;
+            assert_eq!(good_move, Ok(()));
+            assert!(sys_ns.borrow().is_root_switched());
+            assert_eq!(sys_ns.borrow().root_mount_id(), verified.mount_id);
+
+            esp_fs.close_clean().await.unwrap();
+        })
+        .await;
+    let _ = fs::remove_dir_all(&dir);
 }

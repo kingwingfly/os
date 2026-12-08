@@ -1701,7 +1701,7 @@ mod tests {
             volume_tokens: Default::default(),
             stripped_control_tokens: Default::default(),
             explicit_proc_scope_ceilings: BTreeMap::new(),
-            next_proc_cred_gen: 0,
+            next_proc_cred_gen: 1,
             proc_cred_gen: BTreeMap::new(),
             pending_detach: false,
             attached_devices: BTreeMap::new(),

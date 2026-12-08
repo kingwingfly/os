@@ -31,7 +31,7 @@ use abi::auth_v2::{self, DetachInstance, MintServiceCred, RemoteScope};
 use abi::contract::{fs_magic, mount_flags, umount_flags};
 use abi::{Errno, Error, S_IFDIR, S_IFREG};
 use cowfs::{CowFs, CowFsConfig, CowFsVolumeDevice};
-use cowtree::{ArenaConfig, COWFS_FORMAT_VERSION, HeadStore, RootObject, VolumeId};
+use cowtree::{ArenaConfig, COWFS_FORMAT_VERSION, HeadStore, VolumeId};
 use image::{Image, Kind, Node};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -447,6 +447,10 @@ async fn populate_ephemeral_memfs(fs: &MemFs, root_template: Option<&Image>) -> 
 #[derive(Default)]
 struct Stage1BootAttempt {
     sysroot: Option<vfs::MountId>,
+    /// R6-H11 (#134): When bind rollback or carrier restoration encounters an un-unwound boot
+    /// mount, foreign descendant, or preserved carrier under `/sysroot`, refuse to call
+    /// `detach_subtree(self.sysroot)` in `cleanup`.
+    preserve_sysroot_on_cleanup: bool,
     crypt_mappers: Vec<String>,
     root: Option<Rc<CowFs<JsCowfsStore, JsCowfsStore>>>,
     root_dirty: Option<DirtyFlushGuard>,
@@ -457,14 +461,30 @@ struct Stage1BootAttempt {
 }
 
 impl Stage1BootAttempt {
-    async fn cleanup(self, kernel: &Kernel) -> vfs::Result<()> {
-        let mut result = Ok(());
+    fn detach_sysroot_on_cleanup(
+        &self,
+        ns: &Rc<RefCell<vfs::MountNamespace>>,
+    ) -> vfs::Result<()> {
         if let Some(id) = self.sysroot {
+            if self.preserve_sysroot_on_cleanup {
+                // R6-H11 (#134): Preserve the contaminated `/sysroot` subtree so foreign
+                // overmounts / descendants and un-restored carriers are NOT detached.
+                return Err(Errno::EBUSY);
+            }
             // Detach this attempt's entire subtree, including /sysroot/boot, even if a
             // disconnected remote root can no longer resolve individual mountpoints.
-            let ns = kernel.vfs_rt.borrow().vfs.system_namespace();
-            result = ns.borrow_mut().detach_subtree(id).map(drop);
+            ns.borrow_mut().detach_subtree(id).map(drop)?;
         }
+        Ok(())
+    }
+
+    async fn cleanup(self, kernel: &Kernel) -> vfs::Result<()> {
+        let mut result = if self.sysroot.is_some() {
+            let ns = kernel.vfs_rt.borrow().vfs.system_namespace();
+            self.detach_sysroot_on_cleanup(&ns)
+        } else {
+            Ok(())
+        };
         if !self.crypt_mappers.is_empty() {
             let dm_reg = kernel.vfs_rt.borrow().dm_reg.clone();
             let root_cred = Cred::root();
@@ -4636,24 +4656,11 @@ impl Kernel {
                             chosen_bls_entry.qualified_id.clone(),
                         ));
                     }
-                    if let Ok(raw_root) = js_store.get_node(&snap_rec.root).await
-                        && let Ok(root_obj) = RootObject::decode_verified(&snap_rec.root, &raw_root)
-                        && root_obj.subvols.contains_key("@home")
-                    {
-                        let home_cfg = CowFsConfig::local_browser(Rc::clone(&clock))
-                            .with_arena(ArenaConfig::fixed_32mib())
-                            .with_subvol("@home");
-                        if let Ok(home_fs) = CowFs::open(
-                            Rc::clone(&js_store),
-                            Rc::clone(&js_store),
-                            vol_id,
-                            cowfs::CowFsOpenMode::Snapshot(snapshot.clone()),
-                            home_cfg,
-                        )
-                        .await
-                        {
-                            opened_ro_home_cowfs = Some(Rc::new(home_fs));
-                        }
+                    // R6-H9 (#134): Never reopen `@home` by mutable snapshot name; retain the
+                    // already-verified `snap_fs` handle and open `@home` directly via
+                    // `open_subvol_view("@home")` at mount time.
+                    if snap_fs.has_subvol("@home") {
+                        opened_ro_home_cowfs = Some(Rc::clone(&snap_fs));
                     }
                     {
                         let (vblk, dev_fs, cowfs_ctx) = {
@@ -5316,20 +5323,29 @@ impl Kernel {
             let preserve_unmodified = mounted_root_rdonly || info.ephemeral_if_unmodified;
 
             // Mount RO `@home` subvolume on snapshot roots or RW `@home` subvolume on RW roots (Codex #32).
-            if let Some(home_fs) = opened_ro_home_cowfs.take()
+            if let Some(snap_parent) = opened_ro_home_cowfs.take()
                 && vfs
                     .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
                     .await
                     .is_ok_and(|st| st.kind() == S_IFDIR)
             {
-                let home_backing = MountBacking::new(
-                    Rc::clone(&home_fs) as Rc<dyn Filesystem>,
-                    FsType::Cowfs,
-                )
-                .with_ceilings(true, false)
-                .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
-                    &home_fs,
-                ))));
+                let home_view = match snap_parent.open_subvol_view("@home") {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Ok(abort_before_pivot(
+                            RecoveryReason::IoError {
+                                errno: format!("{e:?}"),
+                                detail: format!("open @home subvol view failed: {e:?}"),
+                            },
+                            format!("Failed to open @home subvolume view ({e:?})."),
+                        ));
+                    }
+                };
+                let home_backing = MountBacking::new(home_view, FsType::Cowfs)
+                    .with_ceilings(true, false)
+                    .with_volume_device(Rc::new(
+                        crate::boot_stage::cowfs_volume_device_for_subvol(snap_parent, "@home"),
+                    ));
                 let home_backing = Rc::new(home_backing);
                 if let Err(e) = vfs
                     .mount_on_namespace(
@@ -6162,7 +6178,9 @@ impl Kernel {
                 }
                 if let Some(err) = carrier_err {
                     for (_sub, id, attachment) in moved_carriers.into_iter().rev() {
-                        let _ = sys_ns.borrow_mut().move_mount(id, attachment);
+                        if sys_ns.borrow_mut().move_mount(id, attachment).is_err() {
+                            attempt.preserve_sysroot_on_cleanup = true;
+                        }
                     }
                     let detail = err.to_string();
                     return Ok(abort_before_pivot(
@@ -6174,13 +6192,14 @@ impl Kernel {
                     ));
                 }
                 if let Some(o) = opts.as_ref() {
-                    let mut applied_binds: Vec<(String, vfs::MountId)> = Vec::new();
+                    let mut applied_binds = crate::boot_stage::TrackedBootMounts::default();
                     for (bm, _norm) in o.bind_mounts.iter().zip(validated_bind_targets.iter()) {
-                        // R2-H8 / R2-H9 / R3-H14 / R4-H21 / R5-H13 (#134): Validate desktop
-                        // `bind_mounts` against the locked boot policy, apply `MS_BIND | MS_RDONLY`
-                        // atomically, and fail closed on ANY error — unwinding ONLY exact
-                        // boot-created `MountId`s (`UMOUNT_NOFOLLOW`) in reverse, surfacing every
-                        // cleanup error, and refusing to restore contaminated carriers.
+                        // R2-H8 / R2-H9 / R3-H14 / R4-H21 / R5-H13 / R6-H10 (#134): Validate
+                        // desktop `bind_mounts` against the locked boot policy, apply
+                        // `MS_BIND | MS_RDONLY` atomically, and fail closed on ANY error —
+                        // unwinding ONLY exact boot-created owned subtrees (`UMOUNT_NOFOLLOW`) in
+                        // reverse, surfacing every cleanup error, refusing to restore contaminated
+                        // carriers, and preserving `/sysroot` on outer cleanup (`R6-H11`).
                         match self
                             .with_page_scope(
                                 false,
@@ -6195,7 +6214,7 @@ impl Kernel {
                             )
                             .await
                         {
-                            Ok(applied) => applied_binds.push(applied),
+                            Ok((dst, ids)) => applied_binds.record(dst, ids),
                             Err(mut e) => {
                                 let (cleanup_errors, remaining_ids) = self
                                     .with_page_scope(
@@ -6217,13 +6236,20 @@ impl Kernel {
                                         ),
                                     );
                                 }
-                                crate::boot_stage::restore_moved_carriers_checked(
-                                    &sys_ns,
-                                    moved_carriers,
-                                    &remaining_ids,
-                                    &mut e,
-                                )
-                                .await;
+                                let carrier_preserved =
+                                    crate::boot_stage::restore_moved_carriers_checked(
+                                        &sys_ns,
+                                        moved_carriers,
+                                        &remaining_ids,
+                                        &mut e,
+                                    )
+                                    .await;
+                                if !cleanup_errors.is_empty()
+                                    || !remaining_ids.is_empty()
+                                    || carrier_preserved
+                                {
+                                    attempt.preserve_sysroot_on_cleanup = true;
+                                }
                                 let detail = e.to_string();
                                 return Ok(abort_before_pivot(
                                     RecoveryReason::IoError {
@@ -6326,7 +6352,8 @@ impl Kernel {
                     }
                 }
 
-                let tracked_mounts = std::cell::RefCell::new(Vec::new());
+                let tracked_mounts =
+                    std::cell::RefCell::new(crate::boot_stage::TrackedBootMounts::default());
                 let pivot = self
                     .with_page_scope(
                         false,
@@ -6338,7 +6365,7 @@ impl Kernel {
                             async {
                                 if let Some(o) = opts.as_ref() {
                                     for bm in &o.bind_mounts {
-                                        let applied =
+                                        let (dst, ids) =
                                             crate::linux_boot::validate_and_apply_boot_bind_mount_tracked(
                                                 &vfs,
                                                 "",
@@ -6348,7 +6375,7 @@ impl Kernel {
                                                 &locked_policy,
                                             )
                                             .await?;
-                                        tracked_mounts.borrow_mut().push(applied);
+                                        tracked_mounts.borrow_mut().record(dst, ids);
                                     }
                                 }
                                 banners.extend(
@@ -6372,6 +6399,9 @@ impl Kernel {
                     )
                     .await;
                 if let Err(e) = pivot {
+                    if tracked_mounts.borrow().blocked_rollback {
+                        attempt.preserve_sysroot_on_cleanup = true;
+                    }
                     let detail = e.to_string();
                     let _ = vfs.close(INIT, oldroot_fd).await;
                     return Ok(abort_before_pivot(
@@ -8209,24 +8239,10 @@ impl Kernel {
                         None,
                     ));
                 }
-                if let Ok(raw_root) = js_store.get_node(&snap_rec.root).await
-                    && let Ok(root_obj) = RootObject::decode_verified(&snap_rec.root, &raw_root)
-                    && root_obj.subvols.contains_key("@home")
-                {
-                    let hcfg = CowFsConfig::local_browser(Rc::clone(&clock))
-                        .with_arena(ArenaConfig::fixed_32mib())
-                        .with_subvol("@home");
-                    if let Ok(hfs) = CowFs::open(
-                        Rc::clone(&js_store),
-                        Rc::clone(&js_store),
-                        vol_id,
-                        cowfs::CowFsOpenMode::Snapshot(snapshot.clone()),
-                        hcfg,
-                    )
-                    .await
-                    {
-                        opened_ro_home = Some(Rc::new(hfs));
-                    }
+                // R6-H9 (#134): Never reopen `@home` by mutable snapshot name; retain the
+                // already-verified `snap_fs` handle and open `@home` via `open_subvol_view`.
+                if snap_fs.has_subvol("@home") {
+                    opened_ro_home = Some(Rc::clone(&snap_fs));
                 }
                 {
                     let (vblk, dev_fs, cowfs_ctx) = {
@@ -8613,20 +8629,20 @@ impl Kernel {
         );
 
         let preserve_unmodified = root_rdonly || info.ephemeral_if_unmodified;
-        if let Some(home_fs) = opened_ro_home.take()
+        if let Some(snap_parent) = opened_ro_home.take()
             && vfs
                 .statat(INIT, StartAnchor::Root, "/sysroot/home", false)
                 .await
                 .is_ok_and(|st| st.kind() == S_IFDIR)
         {
-            let home_backing = MountBacking::new(
-                Rc::clone(&home_fs) as Rc<dyn Filesystem>,
-                FsType::Cowfs,
-            )
-            .with_ceilings(true, false)
-            .with_volume_device(Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(
-                &home_fs,
-            ))));
+            let home_view = snap_parent
+                .open_subvol_view("@home")
+                .map_err(|e| fail(Error::from(e)))?;
+            let home_backing = MountBacking::new(home_view, FsType::Cowfs)
+                .with_ceilings(true, false)
+                .with_volume_device(Rc::new(
+                    crate::boot_stage::cowfs_volume_device_for_subvol(snap_parent, "@home"),
+                ));
             let home_backing = Rc::new(home_backing);
             vfs.mount_on_namespace(
                 &sys_ns,
@@ -9138,6 +9154,7 @@ impl Kernel {
         let login_pid = {
             let mut st = self.state.borrow_mut();
             let pid = st.table.spawn(spec, now_secs()).map_err(fail)?.pid;
+            st.bump_proc_cred_gen(pid);
             let _ = st.table.set_tty(
                 if host.is_empty() { "standalone" } else { host },
                 pid,
@@ -11095,7 +11112,7 @@ mod stage1_validation_tests {
             volume_tokens: Default::default(),
             stripped_control_tokens: Default::default(),
             explicit_proc_scope_ceilings: BTreeMap::new(),
-            next_proc_cred_gen: 0,
+            next_proc_cred_gen: 1,
             proc_cred_gen: BTreeMap::new(),
             pending_detach: false,
             attached_devices: BTreeMap::new(),
@@ -12418,7 +12435,7 @@ mod stage1_validation_tests {
                 volume_tokens: Default::default(),
                 stripped_control_tokens: Default::default(),
                 explicit_proc_scope_ceilings: BTreeMap::new(),
-                next_proc_cred_gen: 0,
+                next_proc_cred_gen: 1,
                 proc_cred_gen: BTreeMap::new(),
                 pending_detach: false,
                 attached_devices: BTreeMap::new(),
@@ -12555,6 +12572,280 @@ mod stage1_validation_tests {
             assert!(st.stripped_control_tokens.contains("tok-strip-rev"));
             st.retire_revoked_remote_token("tok-strip-rev");
             assert!(!st.stripped_control_tokens.contains("tok-strip-rev"));
+
+            // R6-H12: Reject attenuation that drops non-empty positive `volume_ids` while
+            // retaining control-plane capabilities (`cloud_fs`, `registry_*`, `containers`, etc.).
+            let pinned_parent = RemoteScope {
+                cloud_fs: true,
+                volumes: true,
+                volume_ids: vec!["vol-root".into()],
+                registry_pull: true,
+                ..RemoteScope::default()
+            };
+            let drop_volumes_req = RemoteScope {
+                cloud_fs: true,
+                volumes: false,
+                ..RemoteScope::default()
+            };
+            let drop_volumes_eff = pinned_parent.attenuate(&drop_volumes_req);
+            assert!(drop_volumes_eff.volume_ids.is_empty());
+            assert!(crate::drops_positive_volume_pin_with_control_caps(
+                &pinned_parent,
+                &drop_volumes_eff
+            ));
+            let disjoint_req = RemoteScope {
+                cloud_fs: true,
+                volumes: true,
+                volume_ids: vec!["vol-other".into()],
+                ..RemoteScope::default()
+            };
+            let disjoint_eff = pinned_parent.attenuate(&disjoint_req);
+            assert!(disjoint_eff.volume_ids.is_empty());
+            assert!(crate::drops_positive_volume_pin_with_control_caps(
+                &pinned_parent,
+                &disjoint_eff
+            ));
+            let reg_only_req = RemoteScope {
+                volumes: false,
+                registry_pull: true,
+                ..RemoteScope::default()
+            };
+            assert!(crate::drops_positive_volume_pin_with_control_caps(
+                &pinned_parent,
+                &pinned_parent.attenuate(&reg_only_req)
+            ));
+            let same_vol_eff = pinned_parent.attenuate(&RemoteScope {
+                cloud_fs: true,
+                volumes: true,
+                volume_ids: vec!["vol-root".into()],
+                ..RemoteScope::default()
+            });
+            assert!(!crate::drops_positive_volume_pin_with_control_caps(
+                &pinned_parent,
+                &same_vol_eff
+            ));
+            // Cached credential that dropped `scope_cap`'s positive `volume_ids` is denied.
+            let leaked_ctrl = mk_cred("tok-leak", drop_volumes_eff.clone(), true);
+            assert_eq!(
+                crate::decide_cached_remote_for_service(
+                    &leaked_ctrl,
+                    false,
+                    Some(&pinned_parent),
+                    Some(&pinned_parent),
+                    crate::ServiceMintKind::CloudControl,
+                ),
+                crate::CachedRemoteDecision::Deny
+            );
+
+            // R6-H13: `!cloud_access` `NetEgress`/`Overlay` exception requires an affirmative
+            // `LocalCred.allowed_remote_scope` (NEVER `explicit_proc_scope_ceilings` alone!), and
+            // `retire_revoked_remote_token` zeros any retained explicit ceiling.
+            let net_scope = RemoteScope {
+                net: Some(abi::net_ctl::NetScope {
+                    rules: vec![abi::net_ctl::EgressRule {
+                        host: abi::net_ctl::HostMatch::Exact("example.com".into()),
+                        ports: vec![abi::net_ctl::PortRange {
+                            start: 443,
+                            end: 443,
+                        }],
+                        tls: Default::default(),
+                    }],
+                    quota: Default::default(),
+                }),
+                ro_volume_ids: vec!["vol-esp".into()],
+                ..RemoteScope::default()
+            };
+            assert!(
+                !crate::explicit_no_cloud_service_grant(
+                    crate::ServiceMintKind::NetEgress,
+                    None,
+                    Some(&net_scope),
+                ),
+                "ceiling alone without affirmative LocalCred.allowed_remote_scope must NOT grant NetEgress"
+            );
+            assert!(crate::explicit_no_cloud_service_grant(
+                crate::ServiceMintKind::NetEgress,
+                Some(&net_scope),
+                Some(&net_scope),
+            ));
+            let rev_id = st.table.proc(pid).unwrap().cred.identity.clone();
+            let rev_pid = st
+                .table
+                .spawn(
+                    kernel::proc_table::SpawnSpec::new(
+                        "/usr/bin/net-worker",
+                        kernel::proc_table::LocalCred {
+                            identity: rev_id.clone(),
+                            umask: 0o022,
+                            cloud_access: true,
+                            allowed_remote_scope: None,
+                            remote: None,
+                        },
+                        "browser",
+                    ),
+                    20,
+                )
+                .unwrap()
+                .pid;
+            let rev_g = st.bump_proc_cred_gen(rev_pid);
+            assert_ne!(rev_g, 0, "R6-M18: fresh PID generation must never be 0");
+            st.narrow_explicit_proc_scope_ceiling(rev_pid, net_scope.clone());
+            let rev_g2 = st.proc_cred_gen(rev_pid);
+            st.bind_minted_remote_checked(
+                "browser",
+                rev_pid,
+                rev_g2,
+                mk_cred("tok-net-rev", net_scope.clone(), false),
+                false,
+            )
+            .unwrap();
+            st.retire_revoked_remote_token("tok-net-rev");
+            assert!(!st.table.proc(rev_pid).unwrap().cred.cloud_access);
+            let post_rev_cap = st.effective_proc_scope_cap(rev_pid).unwrap();
+            assert!(!post_rev_cap.has_net(), "revoked ceiling must lose NetEgress");
+            assert!(
+                post_rev_cap.ro_volume_ids.contains(&"vol-esp".to_string()),
+                "zeroed ceiling preserves ro_volume_ids write denial"
+            );
+
+            // R6-H14: Explicit remote bearer broader than persistent `effective_proc_scope_cap`
+            // is rejected with EACCES before `set_cred`, and device consumers consult full cap.
+            let dev_cap = RemoteScope {
+                devices: vec!["audio".into()],
+                ..RemoteScope::default()
+            };
+            let broader_dev = RemoteScope {
+                devices: vec!["audio".into(), "gpu".into()],
+                ..RemoteScope::default()
+            };
+            assert_eq!(
+                crate::validate_explicit_remote_against_ceiling(Some(&dev_cap), &broader_dev)
+                    .unwrap_err()
+                    .errno,
+                Errno::EACCES
+            );
+            assert_eq!(
+                crate::validate_explicit_remote_against_ceiling(
+                    Some(&pinned_parent),
+                    &drop_volumes_eff
+                )
+                .unwrap_err()
+                .errno,
+                Errno::EACCES
+            );
+            assert!(
+                crate::validate_explicit_remote_against_ceiling(Some(&dev_cap), &dev_cap).is_ok()
+            );
+
+            // R6-H15: `clear_all_remote_cred_tracking` disables `cloud_access` on a bearerless
+            // process mid-`clear_remote_for_refresh_preserving_ceiling` BEFORE clearing ceilings.
+            let mid_pid = st
+                .table
+                .spawn(
+                    kernel::proc_table::SpawnSpec::new(
+                        "/usr/bin/mid-refresh",
+                        kernel::proc_table::LocalCred {
+                            identity: rev_id,
+                            umask: 0o022,
+                            cloud_access: true,
+                            allowed_remote_scope: None,
+                            remote: None,
+                        },
+                        "browser",
+                    ),
+                    21,
+                )
+                .unwrap()
+                .pid;
+            let mid_g = st.bump_proc_cred_gen(mid_pid);
+            st.bind_minted_remote_checked(
+                "browser",
+                mid_pid,
+                mid_g,
+                mk_cred("tok-mid-narrow", pinned_parent.clone(), true),
+                false,
+            )
+            .unwrap();
+            st.clear_remote_for_refresh_preserving_ceiling(mid_pid, "tok-mid-narrow");
+            assert!(st.table.proc(mid_pid).unwrap().cred.remote.is_none());
+            assert!(st.table.proc(mid_pid).unwrap().cred.cloud_access);
+            st.clear_all_remote_cred_tracking();
+            assert!(
+                !st.table.proc(mid_pid).unwrap().cred.cloud_access,
+                "R6-H15: bearerless narrowed process mid-refresh must lose cloud_access on session invalidation"
+            );
+            assert!(st.explicit_proc_scope_ceilings.is_empty());
+
+            // R6-M18: Exited & cleared PID followed by fresh generation never aliases 0 or old gen.
+            let old_gen = st.proc_cred_gen(mid_pid);
+            assert_ne!(old_gen, 0);
+            st.clear_proc_cred_tracking(mid_pid);
+            let new_gen = st.bump_proc_cred_gen(mid_pid);
+            assert_ne!(new_gen, 0);
+            assert_ne!(new_gen, old_gen);
+
+            // R6-H11: `Stage1BootAttempt::cleanup` preserves contaminated `/sysroot` subtree when
+            // `preserve_sysroot_on_cleanup` is true, and detaches normally when false.
+            let root_fs = Rc::new(vfs::fs::memfs::MemFs::new(
+                vfs::FsId("mem:r6-h11-root".into()),
+                76,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let factory = Rc::new(vfs::DefaultFilesystemFactory::new(Rc::new(|| (0, 0))));
+            let kvfs = vfs::now_or_never(vfs::Vfs::boot(
+                "r6-h11-test",
+                Rc::new(vfs::MountBacking::new(root_fs, vfs::FsType::TmpFs)),
+                "tmpfs",
+                factory,
+            ))
+            .unwrap()
+            .unwrap();
+            let rcred = vfs::Cred::root();
+            let kns = kvfs.system_namespace();
+            vfs::now_or_never(kvfs.mkdirat(1, vfs::StartAnchor::Root, "/sysroot", 0o755))
+                .unwrap()
+                .unwrap();
+            let sr_fs = Rc::new(vfs::fs::memfs::MemFs::new(
+                vfs::FsId("mem:r6-h11-sr".into()),
+                77,
+                0,
+                0,
+                0o755,
+                Box::new(|| (0, 0)),
+            ));
+            let sr_id = vfs::now_or_never(kvfs.mount_on_namespace(
+                &kns,
+                &rcred,
+                Rc::new(vfs::MountBacking::new(sr_fs, vfs::FsType::TmpFs)),
+                None,
+                "tmpfs",
+                "/sysroot",
+                vfs::MountFlags::default(),
+                0,
+                None,
+            ))
+            .unwrap()
+            .unwrap();
+            let blocked_attempt = Stage1BootAttempt {
+                sysroot: Some(sr_id),
+                preserve_sysroot_on_cleanup: true,
+                ..Stage1BootAttempt::default()
+            };
+            assert_eq!(blocked_attempt.detach_sysroot_on_cleanup(&kns), Err(Errno::EBUSY));
+            assert!(
+                kns.borrow().contains_mount(sr_id),
+                "R6-H11: Stage1BootAttempt::cleanup must NOT detach preserved /sysroot"
+            );
+            let clean_attempt = Stage1BootAttempt {
+                sysroot: Some(sr_id),
+                preserve_sysroot_on_cleanup: false,
+                ..Stage1BootAttempt::default()
+            };
+            assert_eq!(clean_attempt.detach_sysroot_on_cleanup(&kns), Ok(()));
+            assert!(!kns.borrow().contains_mount(sr_id));
         }
 
         // R3-H19: `/api/volumes/...` endpoints on `/dev/cloud-ctl` mint `ServiceMintKind::Volumes`.

@@ -371,6 +371,10 @@ pub struct LocalProcessTable {
     host_wait_grace_until_ms: BTreeMap<u32, u64>,
     cgroups: CgroupTable,
     closed_scopes: BTreeSet<String>,
+    /// PIDs whose cached remote bearer was cleared mid-refresh (`clear_remote_for_refresh`) while
+    /// retaining `cloud_access = true`, so session invalidation revokes them even while bearerless
+    /// (`#134` R6-H15).
+    refresh_pending_pids: BTreeSet<u32>,
 }
 
 fn validate_exec_vectors(path: &str, argv: &[String], env: &[String]) -> Result<(), Error> {
@@ -417,6 +421,7 @@ impl LocalProcessTable {
             host_wait_grace_until_ms: BTreeMap::new(),
             cgroups: CgroupTable::new(),
             closed_scopes: BTreeSet::new(),
+            refresh_pending_pids: BTreeSet::new(),
         }
     }
 
@@ -525,15 +530,34 @@ impl LocalProcessTable {
 
     /// Clear `pid`'s cached remote token so a stale policy epoch or expired credential can be
     /// re-minted in place WITHOUT attenuating `proc.cred.cloud_access` or `allowed_remote_scope`.
-    /// Returns `true` if `token` was cleared from `pid`.
+    /// Records `pid` in `refresh_pending_pids` so session invalidation revokes it even before
+    /// re-mint completes (`#134` R6-H15). Returns `true` if `token` was cleared from `pid`.
     pub fn clear_remote_for_refresh(&mut self, pid: u32, token: &str) -> bool {
         if let Some(p) = self.procs.get_mut(&pid)
             && p.cred.remote.as_ref().is_some_and(|r| r.token == token)
         {
             p.cred.remote = None;
+            self.refresh_pending_pids.insert(pid);
             return true;
         }
         false
+    }
+
+    /// Disable `cloud_access`, clear any remote bearer, and zero any existing
+    /// `allowed_remote_scope` (preserving `ro_volume_ids`) for every PID in `pids` AND every PID
+    /// currently awaiting re-mint after [`Self::clear_remote_for_refresh`] (`#134` R6-H15).
+    pub fn revoke_cloud_access_for_refresh_and_pids(&mut self, pids: impl IntoIterator<Item = u32>) {
+        let mut target_pids = std::mem::take(&mut self.refresh_pending_pids);
+        target_pids.extend(pids);
+        for pid in target_pids {
+            if let Some(p) = self.procs.get_mut(&pid) {
+                p.cred.remote = None;
+                p.cred.cloud_access = false;
+                if let Some(cap) = &mut p.cred.allowed_remote_scope {
+                    *cap = intersect_remote_scope(cap, &RemoteScope::default());
+                }
+            }
+        }
     }
 
     fn pid_in_use(&self, candidate: u32) -> bool {
@@ -826,6 +850,7 @@ impl LocalProcessTable {
             // attenuating to `false` without an explicit replacement clears any ambient remote cred.
             let next_cloud = proc.cred.cloud_access && spec.cloud_access;
             proc.cred.cloud_access = next_cloud;
+            let clear_refresh = spec.new_remote.is_some() || !next_cloud;
             if let Some(mut new_remote) = spec.new_remote {
                 new_remote.cloud_access &= next_cloud;
                 proc.cred.remote = Some(new_remote);
@@ -833,6 +858,9 @@ impl LocalProcessTable {
                 proc.cred.remote = None;
             } else if let Some(rem) = &mut proc.cred.remote {
                 rem.cloud_access &= next_cloud;
+            }
+            if clear_refresh {
+                self.refresh_pending_pids.remove(&pid);
             }
             proc.execed = true;
             proc.loading = false;
@@ -925,6 +953,9 @@ impl LocalProcessTable {
             last_cont_seq: 0,
         };
         self.procs.insert(child_pid, child.clone());
+        if self.refresh_pending_pids.contains(&parent_pid) {
+            self.refresh_pending_pids.insert(child_pid);
+        }
         Ok(child)
     }
 
@@ -1307,6 +1338,7 @@ impl LocalProcessTable {
             {
                 let reaped = self.procs.remove(cpid).unwrap();
                 self.host_wait_grace_until_ms.remove(cpid);
+                self.refresh_pending_pids.remove(cpid);
                 let proc_cgroups: Vec<String> =
                     self.procs.values().map(|p| p.cgroup.clone()).collect();
                 self.cgroups
@@ -1361,6 +1393,7 @@ impl LocalProcessTable {
         }
         let reaped = self.procs.remove(&pid).unwrap();
         self.host_wait_grace_until_ms.remove(&pid);
+        self.refresh_pending_pids.remove(&pid);
         let proc_cgroups: Vec<String> = self.procs.values().map(|p| p.cgroup.clone()).collect();
         self.cgroups
             .prune_retired(|root| proc_cgroups.iter().any(|cg| in_subtree(cg, root)));
@@ -1934,6 +1967,7 @@ impl LocalProcessTable {
             }
             let old_token = proc.cred.remote.as_ref().map(|r| r.token.clone());
             proc.cred.remote = Some(rem);
+            self.refresh_pending_pids.remove(&pid);
             old_token.filter(|old| {
                 proc.cred.remote.as_ref().map(|r| r.token.as_str()) != Some(old.as_str())
             })
@@ -1995,6 +2029,7 @@ impl LocalProcessTable {
                 Some(rem) => {
                     proc.cred.cloud_access = prev_cloud_access && rem.cloud_access;
                     proc.cred.remote = Some(rem);
+                    self.refresh_pending_pids.remove(&pid);
                 }
                 None if identity_changed => {
                     // Contract §2.4: privilege drop MUST clear ambient remote credential and strip
@@ -2002,6 +2037,7 @@ impl LocalProcessTable {
                     // `set_remote_scope_cap` and `os-native` `login`/`sudo` are not poisoned).
                     proc.cred.remote = None;
                     proc.cred.cloud_access = false;
+                    self.refresh_pending_pids.remove(&pid);
                     if let Some(cap) = &mut proc.cred.allowed_remote_scope {
                         *cap = intersect_remote_scope(cap, &RemoteScope::default());
                     }
@@ -2062,6 +2098,7 @@ impl LocalProcessTable {
             if let Some(rem) = explicit_remote {
                 proc.cred.cloud_access = prev_cloud_access && rem.cloud_access;
                 proc.cred.remote = Some(rem);
+                self.refresh_pending_pids.remove(&pid);
             }
             old_token.filter(|old| {
                 proc.cred.remote.as_ref().map(|r| r.token.as_str()) != Some(old.as_str())
@@ -2085,6 +2122,7 @@ impl LocalProcessTable {
                 return Vec::new();
             };
             proc.cred.cloud_access = false;
+            self.refresh_pending_pids.remove(&pid);
             if let Some(cap) = &mut proc.cred.allowed_remote_scope {
                 *cap = intersect_remote_scope(cap, &RemoteScope::default());
             }
@@ -3849,5 +3887,53 @@ mod tests {
             Errno::EPERM
         );
         assert!(!t.proc(atten.pid).unwrap().cred.cloud_access);
+    }
+
+    #[test]
+    fn r6_h15_session_invalidation_revokes_bearerless_refresh_and_ceiling_pids() {
+        let mut t = table_with_init();
+        t.boot_init("host-a", 1).unwrap();
+
+        let mk_cloud_proc = |t: &mut LocalProcessTable, name: &str| {
+            let mut cred = LocalCred::local_only(id(1000), 0o022);
+            cred.cloud_access = true;
+            t.spawn(SpawnSpec::new(name, cred, "host-a"), 10).unwrap().pid
+        };
+        let refreshing_pid = mk_cloud_proc(&mut t, "/usr/bin/refreshing");
+        let ceiling_only_pid = mk_cloud_proc(&mut t, "/usr/bin/ceiling-only");
+        let untouched_pid = mk_cloud_proc(&mut t, "/usr/bin/shell");
+
+        let narrow_tok = RemoteCredRef {
+            token: "tok-narrow-refresh".into(),
+            uid: 1000,
+            gid: 1000,
+            groups: vec![1000],
+            instance_id: "inst-1".into(),
+            lineage: "lin-1".into(),
+            cloud_access: true,
+            scope: RemoteScope {
+                cloud_fs: true,
+                volumes: true,
+                volume_ids: vec!["vol-a".into()],
+                ..RemoteScope::default()
+            },
+        };
+        t.bind_minted_remote("host-a", refreshing_pid, narrow_tok)
+            .unwrap();
+        assert!(t.clear_remote_for_refresh(refreshing_pid, "tok-narrow-refresh"));
+        // Fork mid-refresh: child inherits bearerless `cloud_access = true` AND refresh marker.
+        let forked_child = t.fork("host-a", refreshing_pid, false, 11).unwrap().pid;
+        assert!(t.proc(refreshing_pid).unwrap().cred.remote.is_none());
+        assert!(t.proc(refreshing_pid).unwrap().cred.cloud_access);
+        assert!(t.proc(forked_child).unwrap().cred.cloud_access);
+
+        // Session invalidation must disable `cloud_access` on refreshing PID, its mid-refresh
+        // forked child, AND any PID carrying an explicit ceiling, while leaving an untouched
+        // fresh interactive shell intact.
+        t.revoke_cloud_access_for_refresh_and_pids([ceiling_only_pid]);
+        assert!(!t.proc(refreshing_pid).unwrap().cred.cloud_access);
+        assert!(!t.proc(forked_child).unwrap().cred.cloud_access);
+        assert!(!t.proc(ceiling_only_pid).unwrap().cred.cloud_access);
+        assert!(t.proc(untouched_pid).unwrap().cred.cloud_access);
     }
 }
