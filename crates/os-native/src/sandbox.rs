@@ -149,10 +149,7 @@ fn resolve_sandbox_oci_trust(
     }
     if let Some(trust) = auth.trust.as_ref() {
         let has_release_pair = !trust.release_keys.is_empty() && !trust.release_slh_keys.is_empty();
-        let has_delegation = !trust.delegations.is_empty()
-            && !trust.root_mldsa_keys.is_empty()
-            && !trust.root_slh_keys.is_empty();
-        if trust.validate().is_err() || (!has_release_pair && !has_delegation) {
+        if trust.validate().is_err() || !has_release_pair {
             return Err(Errno::EACCES);
         }
         return Ok((Some(trust.clone()), false));

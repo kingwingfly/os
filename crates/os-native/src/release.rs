@@ -272,12 +272,9 @@ pub fn load_external_trust(bundle: &Path, path: &Path) -> Result<Trust, String> 
     }
     let trust = Trust::parse(&read_regular(&anchor)?).map_err(|e| format!("parse --trust: {e}"))?;
     let has_release_pair = !trust.release_keys.is_empty() && !trust.release_slh_keys.is_empty();
-    let has_delegation = !trust.delegations.is_empty()
-        && !trust.root_mldsa_keys.is_empty()
-        && !trust.root_slh_keys.is_empty();
-    if !has_release_pair && !has_delegation {
+    if !has_release_pair {
         return Err(
-            "--trust must contain active dual (ML-DSA-87 + SLH-DSA-SHA2-256s) release keys or a cold-root delegation"
+            "--trust must contain active dual (ML-DSA-87 + SLH-DSA-SHA2-256s) release keys"
                 .into(),
         );
     }
