@@ -56,11 +56,69 @@ pub(crate) fn oci_registry_grant_matches(
         && requested.attenuate_without_net(issued) == *issued
 }
 
+pub(crate) fn normalize_oci_tenant(tenant: Option<&str>) -> vfs::Result<Option<String>> {
+    let Some(raw) = tenant.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !abi::boot::valid_bls_source_segment(raw) {
+        return Err(Errno::EINVAL);
+    }
+    Ok(Some(raw.to_string()))
+}
+
+pub(crate) fn build_oci_token_auth_headers(
+    instance: &str,
+    token: &str,
+    tenant: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("X-OS-Instance".into(), instance.to_string()),
+        ("X-Process-Token".into(), token.to_string()),
+    ];
+    if let Some(tenant) = tenant.map(str::trim).filter(|s| !s.is_empty()) {
+        headers.push(("X-OS-Tenant".into(), tenant.to_string()));
+    }
+    headers
+}
+
+pub(crate) fn resolve_oci_ioctl_tenant(
+    proc_remote_scope: Option<&abi::auth_v2::RemoteScope>,
+    proc_scope_cap: Option<&abi::auth_v2::RemoteScope>,
+    session_scope: Option<&abi::auth_v2::RemoteScope>,
+    cloud_uid: Option<u32>,
+) -> vfs::Result<Option<String>> {
+    let mut pinned_org: Option<&str> = None;
+    for org in [proc_remote_scope, proc_scope_cap, session_scope]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.org_id.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(prev) = pinned_org
+            && prev != org
+        {
+            return Err(Errno::EACCES);
+        }
+        pinned_org = Some(org);
+    }
+    if let Some(org_id) = pinned_org {
+        let slug = org_id
+            .strip_prefix("org:")
+            .filter(|s| !s.is_empty())
+            .ok_or(Errno::EINVAL)?;
+        let tenant = format!("org-{slug}");
+        return normalize_oci_tenant(Some(&tenant));
+    }
+    Ok(cloud_uid.map(|uid| format!("org-personal-{uid}")))
+}
+
 /// Browser transport implementing [`OciTransport`] backed by `self.ociRegistryFetch` and an
 /// attenuated `ServiceAuth v2` registry credential revoked on drop.
 pub(crate) struct BrowserOciTransport {
     token: String,
     instance: String,
+    tenant: Option<String>,
     state: Rc<RefCell<crate::State>>,
 }
 
@@ -71,9 +129,11 @@ impl BrowserOciTransport {
         cred: &Cred,
         repo: &str,
         write: bool,
+        tenant: Option<String>,
     ) -> vfs::Result<Self> {
         use abi::auth_v2::{DeriveServiceCred, Request, Response};
         let requested_scope = oci_registry_request_scope(repo, write)?;
+        let requested_tenant = normalize_oci_tenant(tenant.as_deref())?;
         let (generation, session_gen) = {
             let s = state.borrow();
             (s.account_epoch, s.cloud_session_gen)
@@ -126,6 +186,25 @@ impl BrowserOciTransport {
             crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
             return Err(Errno::EACCES);
         }
+        let effective_tenant = match issued.scope.org_id.as_deref() {
+            Some(org_id) => {
+                let Some(slug) = org_id.strip_prefix("org:").filter(|s| !s.is_empty()) else {
+                    crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
+                    return Err(Errno::EACCES);
+                };
+                let pinned = format!("org-{slug}");
+                if !abi::boot::valid_bls_source_segment(&pinned)
+                    || requested_tenant
+                        .as_deref()
+                        .is_some_and(|asked| asked != pinned)
+                {
+                    crate::revoke_remote_tokens_state(&state, vec![issued.token]).await;
+                    return Err(Errno::EACCES);
+                }
+                Some(pinned)
+            }
+            None => requested_tenant,
+        };
         state
             .borrow_mut()
             .volume_tokens
@@ -133,6 +212,7 @@ impl BrowserOciTransport {
         Ok(Self {
             token: issued.token,
             instance: instance_id,
+            tenant: effective_tenant,
             state,
         })
     }
@@ -163,8 +243,19 @@ impl OciTransport for BrowserOciTransport {
                 return Err(Errno::EACCES);
             }
             let fields = js_sys::Object::new();
+            let mut has_tenant = false;
             for (k, v) in headers {
+                if k.eq_ignore_ascii_case("X-OS-Tenant") {
+                    has_tenant = true;
+                }
                 js_sys::Reflect::set(&fields, &k.as_str().into(), &v.as_str().into())
+                    .map_err(|_| Errno::EINVAL)?;
+            }
+            if !has_tenant
+                && let Some(ref tenant) = self.tenant
+                && !tenant.is_empty()
+            {
+                js_sys::Reflect::set(&fields, &"X-OS-Tenant".into(), &tenant.as_str().into())
                     .map_err(|_| Errno::EINVAL)?;
             }
             let reply = fetch_oci(method, url, &fields, &js_sys::Uint8Array::from(body))
@@ -204,10 +295,7 @@ impl OciTransport for BrowserOciTransport {
     }
 
     fn token_auth_headers(&self) -> Vec<(String, String)> {
-        vec![
-            ("X-OS-Instance".into(), self.instance.clone()),
-            ("X-Process-Token".into(), self.token.clone()),
-        ]
+        build_oci_token_auth_headers(&self.instance, &self.token, self.tenant.as_deref())
     }
 }
 
@@ -247,7 +335,15 @@ pub(crate) async fn mount_oci_cowfs_with_options(
         let instance_id = state.borrow().instance_id.clone();
         crate::oci_trust_for_instance(&instance_id)
     };
-    let transport = BrowserOciTransport::derive(state, pid, &cred, &oci_ref.repo, false).await?;
+    let transport = BrowserOciTransport::derive(
+        state,
+        pid,
+        &cred,
+        &oci_ref.repo,
+        false,
+        opts.tenant.clone(),
+    )
+    .await?;
     let client = OciClient::new("", Rc::new(transport));
     let allow_public_unencrypted = opts.public_unencrypted && opts.ro;
     let effective_crypto = match crypto {
@@ -374,5 +470,83 @@ mod tests {
         let mut extra = req.clone();
         extra.volumes = true;
         assert!(!oci_registry_grant_matches(&extra, "acme/prod/app", false));
+
+        // R4-B1: Stage 0 claim-scoped grant (`org_id` + `sysroot_id`) stays valid.
+        let mut claim_pinned = req;
+        claim_pinned.org_id = Some("org:acme".into());
+        claim_pinned.sysroot_id = Some("sr:acme:default:app".into());
+        assert!(oci_registry_grant_matches(
+            &claim_pinned,
+            "acme/prod/app",
+            false
+        ));
+    }
+
+    #[test]
+    fn r4_b1_browser_oci_transport_tenant_headers_and_ioctl_resolution() {
+        assert_eq!(
+            build_oci_token_auth_headers("inst-1", "tok-1", None),
+            vec![
+                ("X-OS-Instance".into(), "inst-1".into()),
+                ("X-Process-Token".into(), "tok-1".into()),
+            ]
+        );
+        assert_eq!(
+            build_oci_token_auth_headers("inst-1", "tok-1", Some("   ")),
+            vec![
+                ("X-OS-Instance".into(), "inst-1".into()),
+                ("X-Process-Token".into(), "tok-1".into()),
+            ]
+        );
+        assert_eq!(
+            build_oci_token_auth_headers("inst-1", "tok-1", Some("org-acme")),
+            vec![
+                ("X-OS-Instance".into(), "inst-1".into()),
+                ("X-Process-Token".into(), "tok-1".into()),
+                ("X-OS-Tenant".into(), "org-acme".into()),
+            ]
+        );
+        assert_eq!(normalize_oci_tenant(Some("org-personal-0")), Ok(Some("org-personal-0".into())));
+        assert_eq!(normalize_oci_tenant(Some("  ")), Ok(None));
+        assert_eq!(normalize_oci_tenant(Some("org-bad/tenant")), Err(Errno::EINVAL));
+        assert_eq!(normalize_oci_tenant(Some("org-bad\r\nX-Evil: 1")), Err(Errno::EINVAL));
+
+        // Unpinned session defaults browser OCI ioctl uploads to `org-personal-<uid>`.
+        let unpinned = RemoteScope::default();
+        assert_eq!(
+            resolve_oci_ioctl_tenant(None, None, Some(&unpinned), Some(0)),
+            Ok(Some("org-personal-0".into()))
+        );
+        assert_eq!(
+            resolve_oci_ioctl_tenant(None, None, Some(&unpinned), Some(1001)),
+            Ok(Some("org-personal-1001".into()))
+        );
+        // Org-pinned credential resolves to `org-<slug>`.
+        let org_pinned = RemoteScope {
+            org_id: Some("org:acme".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_oci_ioctl_tenant(Some(&org_pinned), None, Some(&unpinned), Some(1001)),
+            Ok(Some("org-acme".into()))
+        );
+        // Conflicting org pins fail closed with EACCES.
+        let other_org = RemoteScope {
+            org_id: Some("org:other".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_oci_ioctl_tenant(Some(&org_pinned), Some(&other_org), Some(&unpinned), Some(1001)),
+            Err(Errno::EACCES)
+        );
+        // Malformed org_id fails closed with EINVAL.
+        let bad_org = RemoteScope {
+            org_id: Some("not-an-org".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_oci_ioctl_tenant(None, None, Some(&bad_org), Some(1001)),
+            Err(Errno::EINVAL)
+        );
     }
 }

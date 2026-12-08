@@ -13888,12 +13888,23 @@ impl Kernel {
                 let oci_ref = os_oci::OciReference::parse(ref_str)
                     .ok_or_else(|| abi::Error::from(Errno::EINVAL))?;
                 let cred = vfs.process_cred(pid)?;
+                let tenant = {
+                    let st = self.state.borrow();
+                    let proc = st.table.proc(pid);
+                    crate::oci_bridge::resolve_oci_ioctl_tenant(
+                        proc.and_then(|p| p.cred.remote.as_ref().map(|r| &r.scope)),
+                        proc.and_then(|p| p.cred.allowed_remote_scope.as_ref()),
+                        st.cloud_session.as_ref().map(|cs| &cs.scope),
+                        st.cloud_session.as_ref().map(|cs| cs.cloud_uid),
+                    )?
+                };
                 let transport = crate::oci_bridge::BrowserOciTransport::derive(
                     self.state.clone(),
                     Some(pid),
                     &cred,
                     &oci_ref.repo,
                     is_push,
+                    tenant,
                 )
                 .await?;
                 vblk.ioctl_fd_stream(

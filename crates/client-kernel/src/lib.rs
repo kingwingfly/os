@@ -450,13 +450,13 @@ fn has_desktop_cap(scope: &RemoteScope) -> bool {
 }
 
 /// Returns `true` when an interactive desktop `ServiceMintKind::CloudControl` token should drop
-/// explicit `volumes`/`volume_ids`/`ro_volume_ids` (while keeping `registry_*` intact, since
-/// `has_narrow_resource_pin()` does not inspect registry permissions) so control-plane APIs
-/// guarded by `has_narrow_resource_pin()` (e.g. `POST /api/cloud/trust/publisher-pins`) and
-/// catalog APIs (`GET/POST /api/cloud/catalog`) succeed for unpinned interactive desktop sessions
-/// (`org_id`/`namespace_id`/`sysroot_id` all `None` and at least one non-volume desktop
-/// capability such as `cloud_fs`, `containers`, `relay`, or `devices`), while volume-only or
-/// resource-pinned credentials stay strictly blocked (`#134` live `#1143`, `#1161`).
+/// explicit `volumes`/`volume_ids` (while ALWAYS preserving `ro_volume_ids` write-denial pins and
+/// `registry_*` intact — `R4-H11`, `#134` live `#1143`, `#1161`) so control-plane APIs guarded by
+/// `has_narrow_resource_pin()` and catalog APIs (`GET/POST /api/cloud/catalog`) succeed for
+/// unpinned interactive desktop sessions (`org_id`/`namespace_id`/`sysroot_id` all `None` and at
+/// least one non-volume desktop capability such as `cloud_fs`, `containers`, `relay`, or `devices`),
+/// while volume-only or resource-pinned credentials stay strictly blocked and RO-pinned volumes
+/// (such as a read-only Cloud ESP) remain write-protected via Worker `sysroot_forced_ro`.
 pub(crate) fn should_strip_volume_pin_for_cloud_control(
     effective_scope: &RemoteScope,
     scope_cap: Option<&RemoteScope>,
@@ -465,7 +465,8 @@ pub(crate) fn should_strip_volume_pin_for_cloud_control(
         && effective_scope.org_id.is_none()
         && effective_scope.namespace_id.is_none()
         && effective_scope.sysroot_id.is_none()
-        && (!effective_scope.volume_ids.is_empty() || !effective_scope.ro_volume_ids.is_empty())
+        && (!effective_scope.volume_ids.is_empty()
+            || (effective_scope.volumes && !effective_scope.ro_volume_ids.is_empty()))
         && scope_cap.is_none_or(|cap| cap.volume_ids.is_empty() && cap.ro_volume_ids.is_empty())
 }
 
@@ -473,12 +474,12 @@ pub(crate) fn strip_volume_pin_for_cloud_control(scope: &RemoteScope) -> RemoteS
     let mut out = scope.clone();
     out.volumes = false;
     out.volume_ids.clear();
-    out.ro_volume_ids.clear();
     out
 }
 
 pub(crate) fn can_transition_control_strip_cache(
     cached_scope: &RemoteScope,
+    cached_stripped_for_cloud_control: bool,
     effective_scope: &RemoteScope,
     scope_cap: Option<&RemoteScope>,
     kind: ServiceMintKind,
@@ -487,22 +488,21 @@ pub(crate) fn can_transition_control_strip_cache(
     let want_strip = matches!(kind, ServiceMintKind::CloudControl)
         && should_strip
         && has_desktop_cap(cached_scope)
-        && (!cached_scope.volume_ids.is_empty() || !cached_scope.ro_volume_ids.is_empty());
-    let was_stripped = should_strip
+        && (cached_scope.volumes || !cached_scope.volume_ids.is_empty());
+    let mut expected_stripped = strip_volume_pin_for_cloud_control(effective_scope);
+    if expected_stripped.policy_epoch.is_none() {
+        expected_stripped.policy_epoch = cached_scope.policy_epoch;
+    }
+    // R4-H23 (#134): Never infer prior `CloudControl` stripping from `!volumes` alone, and never
+    // broaden `Registry` permissions (which `strip_volume_pin_for_cloud_control` preserves intact).
+    let was_stripped = cached_stripped_for_cloud_control
+        && should_strip
         && has_desktop_cap(cached_scope)
         && !cached_scope.volumes
         && cached_scope.volume_ids.is_empty()
-        && cached_scope.ro_volume_ids.is_empty()
-        && match kind {
-            ServiceMintKind::Volumes => effective_scope.volumes,
-            ServiceMintKind::Registry { write: true } => {
-                !cached_scope.registry_push && effective_scope.registry_push
-            }
-            ServiceMintKind::Registry { write: false } => {
-                !cached_scope.registry_pull && effective_scope.registry_pull
-            }
-            _ => false,
-        };
+        && *cached_scope == expected_stripped
+        && matches!(kind, ServiceMintKind::Volumes)
+        && effective_scope.volumes;
     want_strip || was_stripped
 }
 
@@ -530,6 +530,7 @@ pub(crate) async fn mint_for_service(
 ) -> std::result::Result<RemoteCredRef, Error> {
     let (
         existing,
+        existing_stripped,
         cloud_allowed,
         cgroup,
         io_at_mint,
@@ -547,8 +548,14 @@ pub(crate) async fn mint_for_service(
             .filter(|p| p.state != ProcState::Zombie)
             .ok_or_else(|| Error::from(Errno::ESRCH))?;
         let io = s.table.cgroups().effective_io_limit(&proc.cgroup);
+        let existing_stripped = proc
+            .cred
+            .remote
+            .as_ref()
+            .is_some_and(|r| s.stripped_control_tokens.contains(&r.token));
         (
             proc.cred.remote.clone(),
+            existing_stripped,
             proc.cred.cloud_access,
             proc.cgroup.clone(),
             io,
@@ -570,6 +577,8 @@ pub(crate) async fn mint_for_service(
         && session_effective_scope
             .as_ref()
             .is_some_and(|s| should_strip_volume_pin_for_cloud_control(s, scope_cap.as_ref()));
+    let mut strip_base_override: Option<RemoteScope> = None;
+    let mut existing_matches_effective = true;
     if let Some(rem) = existing {
         let cap_ok = scope_cap
             .as_ref()
@@ -577,8 +586,7 @@ pub(crate) async fn mint_for_service(
         let ok = match kind {
             ServiceMintKind::CloudFs => rem.cloud_access,
             ServiceMintKind::CloudControl => {
-                !strip_for_control
-                    || (rem.scope.volume_ids.is_empty() && rem.scope.ro_volume_ids.is_empty())
+                !strip_for_control || (!rem.scope.volumes && rem.scope.volume_ids.is_empty())
             }
             ServiceMintKind::Volumes => rem.scope.volumes,
             ServiceMintKind::Registry { write } => {
@@ -594,15 +602,32 @@ pub(crate) async fn mint_for_service(
         if ok && cap_ok {
             return Ok(rem);
         }
-        // If `rem` was previously stripped for general `CloudControl` (or still carries volume
-        // pins while the caller now requests unpinned `CloudControl`), allow re-minting strictly
-        // within `cs.scope ∩ scope_cap` (which `issued_scope_fits` re-verifies post-await).
+        // If `rem` was explicitly stripped by `mint_for_service` for general `CloudControl` (or
+        // still carries volume pins while the caller now requests unpinned `CloudControl`), allow
+        // re-minting strictly within `cs.scope ∩ scope_cap` without broadening any explicitly
+        // attenuated per-process credential (`R4-H23`).
         let is_control_strip_upgrade = cap_ok
             && session_effective_scope.as_ref().is_some_and(|eff| {
-                can_transition_control_strip_cache(&rem.scope, eff, scope_cap.as_ref(), kind)
+                can_transition_control_strip_cache(
+                    &rem.scope,
+                    existing_stripped,
+                    eff,
+                    scope_cap.as_ref(),
+                    kind,
+                )
             });
         if !is_control_strip_upgrade {
             return Err(Errno::EACCES.into());
+        }
+        if strip_for_control {
+            existing_matches_effective = session_effective_scope.as_ref().is_some_and(|eff| {
+                let mut expected = eff.clone();
+                if expected.policy_epoch.is_none() {
+                    expected.policy_epoch = rem.scope.policy_epoch;
+                }
+                rem.scope == expected
+            });
+            strip_base_override = Some(rem.scope);
         }
     }
     let Some(cs) = cloud_session else {
@@ -679,10 +704,17 @@ pub(crate) async fn mint_for_service(
             "process local identity does not match active cloud session owner",
         ));
     }
-    let mint_scope = if strip_for_control {
-        strip_volume_pin_for_cloud_control(&effective_scope)
+    let (mint_scope, record_stripped_for_control) = if strip_for_control {
+        let base = match strip_base_override.as_ref() {
+            Some(prev) => kernel::proc_table::intersect_remote_scope(&effective_scope, prev),
+            None => effective_scope.clone(),
+        };
+        (
+            strip_volume_pin_for_cloud_control(&base),
+            existing_matches_effective,
+        )
     } else {
-        effective_scope.clone()
+        (effective_scope.clone(), false)
     };
     let (instance_id, host_proof) = ensure_remote_attached_state(state).await?;
     let mint_req = auth_v2::Request::MintServiceCred(MintServiceCred {
@@ -823,7 +855,10 @@ pub(crate) async fn mint_for_service(
                                 &cs.scope,
                                 p.cred.allowed_remote_scope.as_ref(),
                                 &issued.scope,
-                            ),
+                            )
+                            && strip_base_override
+                                .as_ref()
+                                .is_none_or(|prev| issued_scope_fits(prev, None, &issued.scope)),
                         p.cred.identity.clone(),
                         p.cgroup.clone(),
                         s.proc_account_epoch.get(&pid).copied(),
@@ -851,11 +886,21 @@ pub(crate) async fn mint_for_service(
                 }
                 Some((host, _, _, cur_cg, _)) => {
                     match s.table.bind_minted_remote(&host, pid, rem.clone()) {
-                        Ok(displaced) => Ok((
-                            displaced,
-                            cur_cg.clone(),
-                            s.table.cgroups().effective_io_limit(&cur_cg),
-                        )),
+                        Ok(displaced) => {
+                            for tok in &displaced {
+                                s.stripped_control_tokens.remove(tok);
+                            }
+                            if record_stripped_for_control {
+                                s.stripped_control_tokens.insert(rem.token.clone());
+                            } else {
+                                s.stripped_control_tokens.remove(&rem.token);
+                            }
+                            Ok((
+                                displaced,
+                                cur_cg.clone(),
+                                s.table.cgroups().effective_io_limit(&cur_cg),
+                            ))
+                        }
                         Err(e) => Err(e.errno),
                     }
                 }
@@ -903,6 +948,7 @@ pub(crate) async fn revoke_remote_tokens_state(state: &Rc<RefCell<State>>, token
     let (instance_id, host_proof) = {
         let mut s = state.borrow_mut();
         for token in &tokens {
+            s.stripped_control_tokens.remove(token);
             if !s.pending_revocations.contains(token) {
                 s.pending_revocations.push(token.clone());
             }
@@ -1039,6 +1085,9 @@ pub(crate) struct State {
     pub(crate) host_epoch: u64,
     pub(crate) pending_revocations: Vec<String>,
     pub(crate) volume_tokens: BTreeSet<String>,
+    /// Tokens minted strictly by `mint_for_service` with `strip_volume_pin_for_cloud_control`
+    /// applied to an un-attenuated session effective scope (`R4-H23`).
+    pub(crate) stripped_control_tokens: BTreeSet<String>,
     pub(crate) attached_devices: BTreeMap<String, String>,
     pub(crate) init_state: Init,
     pub(crate) login_session: LoginSession,
@@ -1384,6 +1433,7 @@ impl Kernel {
             host_epoch: 0,
             pending_revocations: Vec::new(),
             volume_tokens: Default::default(),
+            stripped_control_tokens: Default::default(),
             attached_devices: BTreeMap::new(),
             init_state,
             login_session,
@@ -1601,6 +1651,7 @@ impl Kernel {
                 }
                 let mut active_tokens = state.table.active_remote_tokens();
                 active_tokens.extend(std::mem::take(&mut state.volume_tokens));
+                state.stripped_control_tokens.clear();
                 for tok in &active_tokens {
                     state.table.drop_revoked_remote_token(tok);
                 }
@@ -3457,6 +3508,7 @@ impl Kernel {
             s.pending_detach = false;
             s.pending_revocations.clear();
             s.volume_tokens.clear();
+            s.stripped_control_tokens.clear();
             let mut list = Vec::new();
             for pid in s.table.all_pids() {
                 if let Some(p) = s.table.proc(pid)
@@ -4648,6 +4700,7 @@ mod tests {
             host_epoch: 0,
             pending_revocations: Vec::new(),
             volume_tokens: Default::default(),
+            stripped_control_tokens: Default::default(),
             attached_devices: std::collections::BTreeMap::new(),
             init_state: super::Init::new("boot-1".into(), 100),
             login_session: super::LoginSession::new(

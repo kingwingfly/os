@@ -157,6 +157,106 @@ pub type NativeCowFs = Rc<CowFs<NativeSqliteHeadStore, NativePackStore>>;
 type CowFsMountList = Rc<RefCell<Vec<NativeCowFs>>>;
 type RootCowFsCell = Rc<RefCell<Option<NativeCowFs>>>;
 
+/// Identity and pre-reap Merkle root digest of the verified Stage 1 `/sysroot` CowFS mount
+/// (`#134` R4-H17).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeVerifiedRoot {
+    pub volume_id: String,
+    pub snapshot: Option<String>,
+    pub root_digest: cowtree::Digest,
+}
+
+/// Shared single-threaded Stage 1 `/sysroot` `os.cowfs.root.sha384` head-pin verification state
+/// bridging `Call::Mount` target inspection and the async `FsType::Cowfs` system mounter
+/// (`#134` R4-H17).
+#[derive(Clone, Default)]
+pub(crate) struct NativeSysrootPinContext {
+    expected_pin: Rc<RefCell<Option<cowtree::Digest>>>,
+    verified_root: Rc<RefCell<Option<NativeVerifiedRoot>>>,
+    acquiring_sysroot: Rc<Cell<bool>>,
+    pending_verified: Rc<RefCell<Option<NativeVerifiedRoot>>>,
+}
+
+pub(crate) struct SysrootAcquireGuard {
+    acquiring_sysroot: Rc<Cell<bool>>,
+    pending_verified: Rc<RefCell<Option<NativeVerifiedRoot>>>,
+}
+
+impl Drop for SysrootAcquireGuard {
+    fn drop(&mut self) {
+        self.acquiring_sysroot.set(false);
+        *self.pending_verified.borrow_mut() = None;
+    }
+}
+
+impl NativeSysrootPinContext {
+    pub(crate) fn set_expected_pin(&self, pin: Option<cowtree::Digest>) {
+        *self.expected_pin.borrow_mut() = pin;
+    }
+
+    pub(crate) fn begin_acquire(&self, acquiring: bool) -> SysrootAcquireGuard {
+        self.acquiring_sysroot.set(acquiring);
+        *self.pending_verified.borrow_mut() = None;
+        SysrootAcquireGuard {
+            acquiring_sysroot: Rc::clone(&self.acquiring_sysroot),
+            pending_verified: Rc::clone(&self.pending_verified),
+        }
+    }
+
+    pub(crate) fn is_acquiring_sysroot(&self) -> bool {
+        self.acquiring_sysroot.get()
+    }
+
+    pub(crate) fn verify_if_acquiring(
+        &self,
+        volume_id: &str,
+        snapshot: Option<&str>,
+        actual_root: &cowtree::Digest,
+    ) -> vfs::Result<()> {
+        if !self.acquiring_sysroot.get() {
+            return Ok(());
+        }
+        verify_native_cowfs_root_pin(actual_root, *self.expected_pin.borrow())?;
+        *self.pending_verified.borrow_mut() = Some(NativeVerifiedRoot {
+            volume_id: volume_id.to_string(),
+            snapshot: snapshot.map(str::to_string),
+            root_digest: *actual_root,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn commit_acquire(&self) {
+        if let Some(verified) = self.pending_verified.borrow_mut().take() {
+            *self.verified_root.borrow_mut() = Some(verified);
+        }
+    }
+
+    pub(crate) fn verified_root(&self) -> Option<NativeVerifiedRoot> {
+        self.verified_root.borrow().clone()
+    }
+}
+
+fn is_stage1_sysroot_mount_target(cwd: &str, target: &str) -> bool {
+    let combined = if target.starts_with('/') {
+        target.to_string()
+    } else if cwd == "/" {
+        format!("/{target}")
+    } else {
+        format!("{cwd}/{target}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in combined.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.as_slice() == ["sysroot"]
+}
+
 /// Complete `!Send` kernel state owned exclusively by the single-threaded Kernel Actor.
 pub struct KernelActor {
     pub instance_id: String,
@@ -171,6 +271,7 @@ pub struct KernelActor {
     pub cowfs_mounts: CowFsMountList,
     pub root_cowfs: RootCowFsCell,
     pub root_volume_uuid: Rc<RefCell<Option<String>>>,
+    pub(crate) sysroot_pin_ctx: NativeSysrootPinContext,
     pub dev_fs: Rc<DevTmpFs<NativeDevBackend>>,
     pub dev_pts: Rc<DevPtsFs<DefaultDeviceBackend>>,
     pub vblk: Rc<VblkRegistry>,
@@ -1010,21 +1111,11 @@ async fn open_or_create_native_esp(
             }
             let uuid =
                 default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
-            let mut default_bls = abi::boot::default_local_bls_entry(uuid, version);
-            if let Some((kernel_raw, _)) = signed_kernel
-                && let Ok(desc) = abi::boot::parse_kernel_descriptor(kernel_raw)
-                && desc.is_uki()
-                && let Some(def) = desc
-                    .default_cmdline
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                default_bls.options = vec![def.to_string()];
-                if def.split_whitespace().any(|t| t == "os.recovery=1") {
-                    default_bls.title = "OS Recovery (CowFS)".into();
-                }
-            }
+            let default_bls = seeded_native_default_bls_entry(
+                uuid,
+                version,
+                signed_kernel.map(|(raw, _)| raw),
+            );
             native_cowfs_write_file(
                 &fs,
                 &["loader", "entries"],
@@ -1059,12 +1150,19 @@ async fn open_or_create_native_esp(
             ("initramfs-os.img.sig", upg.initramfs_sig),
         ];
         let mut needs_upgrade = false;
+        let mut prev_kernel_raw: Option<Vec<u8>> = None;
         for (name, expected) in defaults {
             match native_cowfs_read_file(&fs, &[name]).await {
-                Ok(existing) if existing.as_slice() == expected => {}
-                Ok(_) | Err(Errno::ENOENT) => {
+                Ok(existing) => {
+                    if name == "vmlinuz-os-wasm" {
+                        prev_kernel_raw = Some(existing.clone());
+                    }
+                    if existing.as_slice() != expected {
+                        needs_upgrade = true;
+                    }
+                }
+                Err(Errno::ENOENT) => {
                     needs_upgrade = true;
-                    break;
                 }
                 Err(e) => {
                     let _ = fs.abort_close().await;
@@ -1072,11 +1170,45 @@ async fn open_or_create_native_esp(
                 }
             }
         }
-        if needs_upgrade {
+        // R4-H15 (#134): Recognize and refresh an unmodified generated stock default BLS entry
+        // from the authenticated incoming kernel/UKI descriptor within the same CowFS tx group
+        // without overwriting user-customized title/kernel/initrd/options (matching browser ESP).
+        let refreshed_bls = match native_cowfs_read_file(
+            &fs,
+            &["loader", "entries", abi::boot::BOOT_DEFAULT_ENTRY_ID],
+        )
+        .await
+        {
+            Ok(existing_raw) => stock_native_default_bls_refresh_for_upgrade(
+                &existing_raw,
+                prev_kernel_raw.as_deref(),
+                default_local_uuid,
+                version,
+                upg.kernel_raw,
+            ),
+            Err(Errno::ENOENT) => None,
+            Err(e) => {
+                let _ = fs.abort_close().await;
+                return Err(e);
+            }
+        };
+        if needs_upgrade || refreshed_bls.is_some() {
             let upgrade: vfs::Result<()> = async {
                 let _defer = fs.defer_auto_commit();
-                for (name, bytes) in defaults {
-                    native_cowfs_write_file(&fs, &[], name, bytes, 0o644).await?;
+                if needs_upgrade {
+                    for (name, bytes) in defaults {
+                        native_cowfs_write_file(&fs, &[], name, bytes, 0o644).await?;
+                    }
+                }
+                if let Some(ref bls_bytes) = refreshed_bls {
+                    native_cowfs_write_file(
+                        &fs,
+                        &["loader", "entries"],
+                        abi::boot::BOOT_DEFAULT_ENTRY_ID,
+                        bls_bytes,
+                        0o644,
+                    )
+                    .await?;
                 }
                 fs.commit_tx_group().await?;
                 Ok(())
@@ -1090,6 +1222,99 @@ async fn open_or_create_native_esp(
     }
     let read_only = fs.is_read_only();
     Ok((fs, read_only))
+}
+
+const NATIVE_STOCK_RECOVERY_DEFAULT_CMDLINE: &str =
+    "root=cowfs:UUID=auto ro systemd.volatile=yes init=/usr/bin/init os.recovery=1";
+
+fn seeded_native_default_bls_entry(
+    uuid: Option<&str>,
+    version: &str,
+    signed_kernel_raw: Option<&[u8]>,
+) -> abi::boot::BlsEntry {
+    let mut entry = abi::boot::default_local_bls_entry(uuid, version);
+    if let Some(raw) = signed_kernel_raw
+        && let Ok(desc) = abi::boot::parse_kernel_descriptor(raw)
+        && desc.is_uki()
+        && let Some(def) = desc
+            .default_cmdline
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        entry.options = vec![def.to_string()];
+        if def.split_whitespace().any(|t| t == "os.recovery=1") {
+            entry.title = "OS Recovery (CowFS)".into();
+        }
+    }
+    entry
+}
+
+fn native_bls_matches_stock_ignoring_version(
+    existing: &abi::boot::BlsEntry,
+    stock: &abi::boot::BlsEntry,
+) -> bool {
+    existing.title == stock.title
+        && existing.machine_id == stock.machine_id
+        && existing.sort_key == stock.sort_key
+        && existing.linux == stock.linux
+        && existing.initrd == stock.initrd
+        && existing.options == stock.options
+        && existing.architecture == stock.architecture
+}
+
+fn stock_native_default_bls_refresh_for_upgrade(
+    existing_raw: &[u8],
+    prev_kernel_raw: Option<&[u8]>,
+    default_local_uuid: Option<&str>,
+    version: &str,
+    kernel_raw: &[u8],
+) -> Option<Vec<u8>> {
+    let existing_text = std::str::from_utf8(existing_raw).ok()?;
+    let existing_entry =
+        abi::boot::parse_bls_entry(abi::boot::BOOT_DEFAULT_ENTRY_ID, existing_text).ok()?;
+    let desc = abi::boot::parse_kernel_descriptor(kernel_raw).ok()?;
+    if !desc.is_bootable_kernel() {
+        return None;
+    }
+    let clean_uuid =
+        default_local_uuid.filter(|u| !u.is_empty() && *u != "ephemeral" && *u != "auto");
+    let stock_auto = abi::boot::default_local_bls_entry(None, version);
+    let stock_uuid = clean_uuid.map(|u| abi::boot::default_local_bls_entry(Some(u), version));
+    let mut stock_recovery = abi::boot::default_local_bls_entry(None, version);
+    stock_recovery.title = "OS Recovery (CowFS)".into();
+    stock_recovery.options = vec![NATIVE_STOCK_RECOVERY_DEFAULT_CMDLINE.into()];
+    let prev_auto =
+        prev_kernel_raw.map(|raw| seeded_native_default_bls_entry(None, version, Some(raw)));
+    let prev_uuid = prev_kernel_raw
+        .zip(clean_uuid)
+        .map(|(raw, u)| seeded_native_default_bls_entry(Some(u), version, Some(raw)));
+
+    let matched_std_auto = native_bls_matches_stock_ignoring_version(&existing_entry, &stock_auto);
+    let matched_std_uuid = stock_uuid
+        .as_ref()
+        .is_some_and(|s| native_bls_matches_stock_ignoring_version(&existing_entry, s));
+    let matched_prev_or_recovery =
+        native_bls_matches_stock_ignoring_version(&existing_entry, &stock_recovery)
+            || prev_auto
+                .as_ref()
+                .is_some_and(|s| native_bls_matches_stock_ignoring_version(&existing_entry, s))
+            || prev_uuid
+                .as_ref()
+                .is_some_and(|s| native_bls_matches_stock_ignoring_version(&existing_entry, s));
+    if !matched_std_auto && !matched_std_uuid && !matched_prev_or_recovery {
+        return None;
+    }
+    let target_uuid = if matched_std_auto && !desc.is_uki() {
+        None
+    } else {
+        clean_uuid
+    };
+    let refreshed = seeded_native_default_bls_entry(target_uuid, version, Some(kernel_raw));
+    if native_bls_matches_stock_ignoring_version(&existing_entry, &refreshed) {
+        return None;
+    }
+    Some(abi::boot::format_bls_entry(&refreshed).into_bytes())
 }
 
 fn native_unix_now_secs() -> u64 {
@@ -1955,8 +2180,7 @@ impl KernelActor {
         let root_cowfs: RootCowFsCell = Rc::new(RefCell::new(None));
         let esp_cowfs_cell: RootCowFsCell = Rc::new(RefCell::new(None));
         let root_volume_uuid: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
-        let expected_cowfs_root_pin: Rc<RefCell<Option<cowtree::Digest>>> =
-            Rc::new(RefCell::new(None));
+        let sysroot_pin_ctx = NativeSysrootPinContext::default();
 
         let dev_backend = build_native_dev_backend_with_vblk_and_dm(
             loop_reg.clone(),
@@ -2086,7 +2310,7 @@ impl KernelActor {
             let root_cf_m = Rc::clone(&root_cowfs);
             let esp_cf_m = Rc::clone(&esp_cowfs_cell);
             let root_uuid_m = Rc::clone(&root_volume_uuid);
-            let root_pin_m = Rc::clone(&expected_cowfs_root_pin);
+            let root_pin_ctx_m = sysroot_pin_ctx.clone();
             let state_dir_m = state_dir.clone();
             let profile_m = boot_profile.clone();
 
@@ -2107,7 +2331,7 @@ impl KernelActor {
                     let root_cf_m = Rc::clone(&root_cf_m);
                     let esp_cf_m = Rc::clone(&esp_cf_m);
                     let root_uuid_m = Rc::clone(&root_uuid_m);
-                    let root_pin_m = Rc::clone(&root_pin_m);
+                    let root_pin_ctx_m = root_pin_ctx_m.clone();
                     let state_dir_m = state_dir_m.clone();
                     let mut profile_m = profile_m.clone();
 
@@ -2120,6 +2344,7 @@ impl KernelActor {
                         }
                         let opts = CowfsMountOptions::parse(data.as_deref())?;
                         let ro = flags.rdonly || opts.ro;
+                        let acquiring_sysroot = root_pin_ctx_m.is_acquiring_sysroot();
 
                         // Case 1: `/dev/loopN` read-only `.cowpack` archive mount.
                         if let Some(loop_idx) = parse_loop_device_path(&source) {
@@ -2133,6 +2358,15 @@ impl KernelActor {
                             let fs = Rc::new(
                                 open_archive_cowfs(reader, format!("loop{loop_idx}"), cfg).await?,
                             );
+                            if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
+                                &format!("loop{loop_idx}"),
+                                None,
+                                &fs.current_head().root,
+                            ) {
+                                let _ = fs.close_clean().await;
+                                drop(guard);
+                                return Err(e);
+                            }
                             let root = fs.root();
                             let backing = Rc::new(
                                 MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
@@ -2168,6 +2402,15 @@ impl KernelActor {
                                     return Err(e);
                                 }
                             };
+                            if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
+                                &format!("dm:{dm_name}"),
+                                None,
+                                &fs.current_head().root,
+                            ) {
+                                let _ = fs.close_clean().await;
+                                drop(dm_guard);
+                                return Err(e);
+                            }
                             let root = fs.root();
                             let backing = Rc::new(
                                 MountBacking::new(fs as Rc<dyn Filesystem>, FsType::Cowfs)
@@ -2206,12 +2449,11 @@ impl KernelActor {
                                 )
                                 .await?,
                             );
-                            if root_cf_m.borrow().is_none()
-                                && let Err(e) = verify_native_cowfs_root_pin(
-                                    &fs.current_head().root,
-                                    *root_pin_m.borrow(),
-                                )
-                            {
+                            if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
+                                vol,
+                                Some(snap),
+                                &fs.current_head().root,
+                            ) {
                                 let _ = fs.close_clean().await;
                                 return Err(e);
                             }
@@ -2259,10 +2501,16 @@ impl KernelActor {
 
                         // Case 3b: Reuse the already-open Stage 1 independent ESP (`volume:os-esp-boot-v1`)
                         // when Stage 1 `early_init` mounts `/sysroot/boot` or Stage 2 mounts `/boot`
-                        // (`BOOT-R3-P1-03`).
+                        // (`BOOT-R3-P1-03`). When explicitly selected as `/sysroot` itself, enforce
+                        // the signed UKI `os.cowfs.root.sha384` head pin (`R4-H17`).
                         if source.strip_prefix("volume:") == Some(abi::boot::ESP_VOLUME_ID)
                             && let Some(esp_fs) = esp_cf_m.borrow().clone()
                         {
+                            root_pin_ctx_m.verify_if_acquiring(
+                                abi::boot::ESP_VOLUME_ID,
+                                None,
+                                &esp_fs.current_head().root,
+                            )?;
                             let esp_ro = ro || esp_fs.is_read_only();
                             let root = esp_fs.root();
                             let dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&esp_fs)));
@@ -2343,12 +2591,11 @@ impl KernelActor {
                                     let _ = fs.close_clean().await;
                                     return Err(e);
                                 }
-                                if (source == "/dev/vd0" || root_cf_m.borrow().is_none())
-                                    && let Err(e) = verify_native_cowfs_root_pin(
-                                        &fs.current_head().root,
-                                        *root_pin_m.borrow(),
-                                    )
-                                {
+                                if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
+                                    &uuid,
+                                    None,
+                                    &fs.current_head().root,
+                                ) {
                                     let _ = fs.close_clean().await;
                                     return Err(e);
                                 }
@@ -2380,12 +2627,11 @@ impl KernelActor {
                                         .await?,
                                 );
                                 let mounted_head = fs.current_head();
-                                if (source == "/dev/vd0" || root_cf_m.borrow().is_none())
-                                    && let Err(e) = verify_native_cowfs_root_pin(
-                                        &mounted_head.root,
-                                        *root_pin_m.borrow(),
-                                    )
-                                {
+                                if let Err(e) = root_pin_ctx_m.verify_if_acquiring(
+                                    &fs.volume_id().0,
+                                    None,
+                                    &mounted_head.root,
+                                ) {
                                     let _ = fs.close_clean().await;
                                     return Err(e);
                                 }
@@ -2409,9 +2655,15 @@ impl KernelActor {
                             }
                         };
 
-                        // Update `/dev/vd0` and `/run/os/root` for the live mounted root `CowFs`!
+                        // Update `/dev/vd0` and `/run/os/root` strictly for the Stage 1 `/sysroot`
+                        // root acquisition (never for later independent non-root CowFS mounts,
+                        // e.g. after mounting a snapshot root at `/sysroot`, `R4-H17`).
                         let vol_dev = Rc::new(CowFsVolumeDevice::from_mounted(Rc::clone(&fs)));
-                        if source == "/dev/vd0" || root_cf_m.borrow().is_none() {
+                        let bind_as_root = acquiring_sysroot
+                            || (source == "/dev/vd0"
+                                && root_pin_ctx_m.verified_root().is_none()
+                                && root_cf_m.borrow().is_none());
+                        if bind_as_root {
                             if let Err(e) = rebind_vblk_slot(
                                 &vblk_m,
                                 &dev_m,
@@ -3020,7 +3272,7 @@ impl KernelActor {
                         .into(),
                 );
             }
-            *expected_cowfs_root_pin.borrow_mut() = uki_cowtree_pin;
+            sysroot_pin_ctx.set_expected_pin(uki_cowtree_pin);
             let esp_backing = Rc::new(
                 MountBacking::new(Rc::clone(&esp_fs) as Rc<dyn Filesystem>, FsType::Cowfs)
                     .with_ceilings(esp_ro, false)
@@ -3139,6 +3391,7 @@ impl KernelActor {
             cowfs_mounts,
             root_cowfs,
             root_volume_uuid,
+            sysroot_pin_ctx,
             dev_fs,
             dev_pts,
             vblk,
@@ -5733,21 +5986,53 @@ impl KernelActor {
                 fstype,
                 flags,
                 data,
-            } => match self
-                .vfs
-                .mount(
-                    pid,
-                    &source,
-                    &target,
-                    fstype.as_deref(),
-                    flags,
-                    data.as_deref(),
-                )
-                .await
-            {
-                Ok(()) => ret_ok(Value::Null),
-                Err(e) => ret_err(e),
-            },
+            } => {
+                // R4-H17 (#134): Bind `os.cowfs.root.sha384` head-pin verification strictly to
+                // Stage 1 PID 1 `/sysroot` acquisition (never spuriously checking later non-root
+                // CowFS mounts or skipping preopened ESP when mounted as `/sysroot`).
+                let is_sysroot_acquire = if pid == 1
+                    && !self.vfs.system_namespace().borrow().is_root_switched()
+                    && fstype.as_deref() == Some("cowfs")
+                    && (flags
+                        & (mount_flags::MS_BIND | mount_flags::MS_MOVE | mount_flags::MS_REMOUNT))
+                        == 0
+                {
+                    let cwd = self.vfs.getcwd(pid).await.unwrap_or_else(|_| "/".into());
+                    if is_stage1_sysroot_mount_target(&cwd, &target) {
+                        true
+                    } else if let (Ok(sys_st), Ok(tgt_st)) = (
+                        self.vfs.statat(1, StartAnchor::Root, "/sysroot", false).await,
+                        self.vfs.statat(pid, StartAnchor::AtFdCwd, &target, true).await,
+                    ) {
+                        sys_st.dev == tgt_st.dev && sys_st.ino == tgt_st.ino
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let _acquire_guard = self.sysroot_pin_ctx.begin_acquire(is_sysroot_acquire);
+                match self
+                    .vfs
+                    .mount(
+                        pid,
+                        &source,
+                        &target,
+                        fstype.as_deref(),
+                        flags,
+                        data.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(()) => {
+                        if is_sysroot_acquire {
+                            self.sysroot_pin_ctx.commit_acquire();
+                        }
+                        ret_ok(Value::Null)
+                    }
+                    Err(e) => ret_err(e),
+                }
+            }
             Call::Umount2 { target, flags } => match self.vfs.umount2(pid, &target, flags).await {
                 Ok(()) => ret_ok(Value::Null),
                 Err(e) => ret_err(e),
@@ -8153,4 +8438,149 @@ fn r3_h11_native_uki_cowtree_root_pin_enforces_exact_head() {
         verify_native_cowfs_root_pin(&dig_b, Some(dig_a)),
         Err(Errno::EACCES)
     );
+}
+
+#[test]
+fn r4_h15_native_esp_upgrade_refreshes_stock_bls_without_overwriting_custom() {
+    let tpl = "44".repeat(48);
+    let rec_cmd = NATIVE_STOCK_RECOVERY_DEFAULT_CMDLINE;
+    let rec_uki = abi::boot::default_uki_descriptor(
+        "3.0.1-os",
+        &"11".repeat(48),
+        &"22".repeat(48),
+        Some(rec_cmd),
+        Some(&tpl),
+    );
+    let rec_raw = serde_json::to_vec(&rec_uki).unwrap();
+
+    // Unmodified stock `rw` entry upgrades cleanly to recovery UKI `ro` entry.
+    let stock_rw = abi::boot::default_local_bls_entry(None, "3.0.0-os");
+    assert!(abi::boot::check_uki_requested_root_conflict(&stock_rw, &rec_uki, None, false).is_err());
+    let upgraded_raw = stock_native_default_bls_refresh_for_upgrade(
+        abi::boot::format_bls_entry(&stock_rw).as_bytes(),
+        None,
+        None,
+        "3.0.1-os",
+        &rec_raw,
+    )
+    .expect("stock rw BLS entry must refresh on authenticated recovery UKI upgrade");
+    let upgraded = abi::boot::parse_bls_entry(
+        abi::boot::BOOT_DEFAULT_ENTRY_ID,
+        std::str::from_utf8(&upgraded_raw).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(upgraded.title, "OS Recovery (CowFS)");
+    assert_eq!(upgraded.options, vec![rec_cmd.to_string()]);
+    assert!(abi::boot::check_uki_requested_root_conflict(&upgraded, &rec_uki, None, false).is_ok());
+
+    // User-customized title/kernel/initrd/options are NEVER overwritten.
+    for mutate in [
+        (|e: &mut abi::boot::BlsEntry| e.title = "Custom Title".into()) as fn(&mut _),
+        |e| e.linux = "/vmlinuz-custom".into(),
+        |e| e.initrd = vec!["/initrd-custom.img".into()],
+        |e| e.options = vec!["root=cowfs:UUID=auto rw quiet".into()],
+    ] {
+        let mut custom = stock_rw.clone();
+        mutate(&mut custom);
+        assert!(
+            stock_native_default_bls_refresh_for_upgrade(
+                abi::boot::format_bls_entry(&custom).as_bytes(),
+                None,
+                None,
+                "3.0.1-os",
+                &rec_raw,
+            )
+            .is_none()
+        );
+    }
+
+    // Recovery UKI -> standard generic kernel refreshes stock recovery entry back to `rw`.
+    let generic = abi::boot::default_kernel_descriptor("3.0.2-os");
+    let generic_raw = serde_json::to_vec(&generic).unwrap();
+    let back_raw = stock_native_default_bls_refresh_for_upgrade(
+        &upgraded_raw,
+        Some(&rec_raw),
+        None,
+        "3.0.2-os",
+        &generic_raw,
+    )
+    .expect("stock recovery BLS entry must refresh back to rw for standard kernel");
+    let back = abi::boot::parse_bls_entry(
+        abi::boot::BOOT_DEFAULT_ENTRY_ID,
+        std::str::from_utf8(&back_raw).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(back.title, "OS Local (CowFS)");
+    assert!(back.options[0].contains(" rw "));
+    assert!(!back.options[0].contains("os.recovery=1"));
+}
+
+#[test]
+fn r4_h17_native_root_pin_bound_strictly_to_sysroot_acquisition() {
+    let pin = cowtree::Digest::from_hex(&"aa".repeat(48)).unwrap();
+    let other = cowtree::Digest::from_hex(&"bb".repeat(48)).unwrap();
+    let ctx = NativeSysrootPinContext::default();
+    ctx.set_expected_pin(Some(pin));
+
+    // Target path helper handles absolute, relative, trailing slash, and `..`.
+    assert!(is_stage1_sysroot_mount_target("/", "/sysroot"));
+    assert!(is_stage1_sysroot_mount_target("/", "/sysroot/"));
+    assert!(is_stage1_sysroot_mount_target("/", "sysroot"));
+    assert!(is_stage1_sysroot_mount_target("/tmp", "../sysroot"));
+    assert!(!is_stage1_sysroot_mount_target("/", "/sysroot/boot"));
+    assert!(!is_stage1_sysroot_mount_target("/", "/mnt/other"));
+
+    // Case 3b: Preopened ESP mounted at `/sysroot/boot` (`acquiring = false`) is NOT checked.
+    {
+        let _g = ctx.begin_acquire(false);
+        assert_eq!(
+            ctx.verify_if_acquiring(abi::boot::ESP_VOLUME_ID, None, &other),
+            Ok(())
+        );
+    }
+    assert!(ctx.verified_root().is_none());
+
+    // Case 3b: Preopened ESP selected as `/sysroot` (`acquiring = true`) MUST enforce pin.
+    {
+        let _g = ctx.begin_acquire(true);
+        assert_eq!(
+            ctx.verify_if_acquiring(abi::boot::ESP_VOLUME_ID, None, &other),
+            Err(Errno::EACCES)
+        );
+    }
+    assert!(ctx.verified_root().is_none());
+
+    // Uncommitted `/sysroot` verify (e.g. attach failed after mounter returned) does NOT persist.
+    {
+        let _g = ctx.begin_acquire(true);
+        assert_eq!(
+            ctx.verify_if_acquiring(abi::boot::ESP_VOLUME_ID, None, &pin),
+            Ok(())
+        );
+    }
+    assert!(ctx.verified_root().is_none());
+
+    // Case 2: Snapshot root mounted at `/sysroot` verifies pin and records snapshot identity.
+    {
+        let _g = ctx.begin_acquire(true);
+        assert_eq!(
+            ctx.verify_if_acquiring("vol-1", Some("snap-1"), &pin),
+            Ok(())
+        );
+        ctx.commit_acquire();
+    }
+    assert_eq!(
+        ctx.verified_root(),
+        Some(NativeVerifiedRoot {
+            volume_id: "vol-1".into(),
+            snapshot: Some("snap-1".into()),
+            root_digest: pin,
+        })
+    );
+
+    // Later independent non-root CowFS mount is NOT spuriously checked against boot-root digest.
+    {
+        let _g = ctx.begin_acquire(false);
+        assert_eq!(ctx.verify_if_acquiring("vol-2", None, &other), Ok(()));
+    }
 }

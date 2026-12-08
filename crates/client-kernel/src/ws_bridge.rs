@@ -179,6 +179,7 @@ mod tests {
             host_epoch: 0,
             pending_revocations: Vec::new(),
             volume_tokens: Default::default(),
+            stripped_control_tokens: Default::default(),
             pending_detach: false,
             attached_devices: BTreeMap::new(),
             init_state: Init::new("boot-1".into(), now),

@@ -736,6 +736,8 @@ pub(crate) async fn pivot_stage1_mounts(
     let ns = vfs.system_namespace();
     let context = vfs.process_fs_context(1)?;
     let original = context.borrow().clone();
+    let pre_mounts: std::collections::BTreeSet<vfs::MountId> =
+        ns.borrow().mounts().keys().copied().collect();
     let mut moved = Vec::new();
     let result = async {
         for (path, id, attachment) in mounts {
@@ -757,6 +759,46 @@ pub(crate) async fn pivot_stage1_mounts(
     .await;
     if let Err(mut error) = result {
         *context.borrow_mut() = original;
+        // R4-H21 (#134): Defense-in-depth rollback — detach any new child mounts attached under
+        // moved carriers during `before_promotion` BEFORE restoring carriers back to Stage 1 so
+        // earlier child binds can never leak into Stage 1 on a later failure.
+        let new_child_ids: Vec<vfs::MountId> = {
+            let ns_ref = ns.borrow();
+            let moved_ids: Vec<vfs::MountId> = moved.iter().map(|(_, id, _)| *id).collect();
+            let mut ids: Vec<vfs::MountId> = ns_ref
+                .mounts()
+                .keys()
+                .copied()
+                .filter(|mid| {
+                    !pre_mounts.contains(mid)
+                        && moved_ids
+                            .iter()
+                            .any(|&carrier| carrier != *mid && ns_ref.is_mount_ancestor(carrier, *mid))
+                })
+                .collect();
+            ids.reverse();
+            ids
+        };
+        let mut detached_entries = Vec::new();
+        for mid in new_child_ids {
+            let res = {
+                let mut ns_mut = ns.borrow_mut();
+                if ns_mut.contains_mount(mid) {
+                    Some(ns_mut.detach_subtree(mid))
+                } else {
+                    None
+                }
+            };
+            if let Some(Ok(entries)) = res {
+                detached_entries.extend(entries);
+            }
+        }
+        for entry in detached_entries {
+            let _ = entry.root_open.close().await;
+            if let Some(att) = entry.parent {
+                let _ = att.mountpoint_open.close().await;
+            }
+        }
         for (path, id, attachment) in moved.into_iter().rev() {
             if let Err(undo) = ns.borrow_mut().move_mount(id, attachment) {
                 error = abi::Error::because(undo, format!("{error}, restoring {path}: {undo:?}"));
@@ -2251,6 +2293,28 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
                                     )
                                     .await)
                             }
+                            BootOpenError::HeadPinMismatch {
+                                volume,
+                                expected,
+                                actual,
+                            } => {
+                                let detail = format!(
+                                    "Signed UKI os.cowfs.root.sha384 head pin mismatch on {volume} (expected {}, got {})",
+                                    expected.to_hex(),
+                                    actual.to_hex(),
+                                );
+                                Ok(self
+                                    .enter_recovery(
+                                        RecoveryReason::IoError {
+                                            errno: "EACCES".to_string(),
+                                            detail: detail.clone(),
+                                        },
+                                        Some(volume),
+                                        Vec::new(),
+                                        &detail,
+                                    )
+                                    .await)
+                            }
                             BootOpenError::Errno(Errno::EPROTONOSUPPORT) => Ok(self
                                 .enter_recovery(
                                     RecoveryReason::IncompatibleFormat {
@@ -2994,20 +3058,25 @@ impl<H: HeadStore + 'static, P: PackStore + 'static, B: BlobStore + Clone + 'sta
             self.fsck_report = Some(report);
         }
 
-        // Persist first-boot minted volume UUID in the active BootProfile & `/run/os/boot-profile.json`.
-        if (opened.newly_created || self.boot_profile.pending_provision)
-            && let RootSpec::CowFs {
-                ref mut volume_uuid,
-                ..
-            } = self.boot_profile.root
-        {
-            if volume_uuid.is_none() {
-                *volume_uuid = Some(opened.volume_uuid.clone());
-            }
+        // Persist first-boot minted volume UUID in the active BootProfile & `/run/os/boot-profile.json`,
+        // including when a locked writable `UUID=auto` UKI converts a non-`CowFs` profile (`R3-H12`/`R4-H19`).
+        let may_persist = opened.newly_created || self.boot_profile.pending_provision;
+        if may_persist {
+            let before_root = self.boot_profile.root.clone();
+            let before_pending = self.boot_profile.pending_provision;
+            crate::cloud_session::persist_provisioned_cowfs_profile_root(
+                &mut self.boot_profile,
+                &opened.volume_uuid,
+                writer_mode,
+                true,
+                false,
+            );
             self.boot_profile.pending_provision = false;
-            let profile_bytes =
-                serde_json::to_vec_pretty(&self.boot_profile).map_err(|_| Errno::EIO)?;
-            write_file_on_vfs(&self.vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await?;
+            if self.boot_profile.root != before_root || before_pending {
+                let profile_bytes =
+                    serde_json::to_vec_pretty(&self.boot_profile).map_err(|_| Errno::EIO)?;
+                write_file_on_vfs(&self.vfs, BOOT_PROFILE_PATH, &profile_bytes, 0o444).await?;
+            }
         }
 
         let info = MountedRootInfo {
